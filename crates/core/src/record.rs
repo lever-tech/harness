@@ -6,7 +6,7 @@ use crate::{
     argv::{self, Shell},
     conversation::{Message, PROMPT_LIMIT, Role},
     error::{Error, Result},
-    model::{CacheTtl, Effort, Wire},
+    model::{CacheTtl, Dialect, Effort, Wire},
     policy::{Action, Approval},
     text,
     url::Url,
@@ -20,6 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const DETAIL_LIMIT: usize = 4096;
 /// The most bytes of a policy record's `why`.
 pub const WHY_LIMIT: usize = 8192;
+/// Most agent profile descriptions a settings record holds.
+pub const AGENT_DESCRIPTIONS_LIMIT: usize = 256;
+/// Most total bytes of agent profile descriptions (names and values).
+pub const AGENT_DESCRIPTIONS_BYTES_LIMIT: usize = 64 * 1024;
 
 /// Parent dispatch identity. The session tree identifies the parent; the
 /// durable policy-batch boundary disambiguates call IDs reused after an edit.
@@ -105,9 +109,10 @@ pub struct McpRecord {
     pub load: Option<String>,
 }
 
-/// What a turn runs with and the request never carries: the session's name,
-/// the profile and explicit effort that answer, optionally the shells, all
-/// of them, in place of the header's, and what the person turned off.
+/// What a turn runs with besides the frame: the session's name, the profile
+/// and effort (profile default or override) that answer, optionally the
+/// shells, all of them, in place of the header's, and what the person turned
+/// off.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -121,6 +126,9 @@ pub struct Settings {
     /// is every other session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub off: BTreeMap<String, BTreeSet<String>>,
+    /// One-line descriptions of agent profiles this session may start, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_descriptions: BTreeMap<String, String>,
 }
 
 /// One thing a conversation has of a tool, turned `on` or off: the MCP
@@ -142,10 +150,22 @@ impl Settings {
             matches!(tool.as_str(), "mcp" | "agent") && named && !names.is_empty()
         };
 
+        let described = |(name, desc): (&String, &String)| {
+            text::valid_label(name) && text::valid_description(desc)
+        };
+        let description_bytes: usize = self
+            .agent_descriptions
+            .iter()
+            .map(|(name, desc)| name.len() + desc.len())
+            .sum();
+
         applies
             && self.name.as_deref().is_none_or(text::valid_label)
             && text::valid_label(&self.profile)
             && self.off.iter().all(switched)
+            && self.agent_descriptions.len() <= AGENT_DESCRIPTIONS_LIMIT
+            && description_bytes <= AGENT_DESCRIPTIONS_BYTES_LIMIT
+            && self.agent_descriptions.iter().all(described)
     }
 
     /// Whether the person turned `name` of `tool` off.
@@ -183,8 +203,9 @@ impl Settings {
 pub struct Frame {
     pub endpoint: String,
     pub wire: Wire,
+    #[serde(default, skip_serializing_if = "Dialect::is_standard")]
+    pub dialect: Dialect,
     pub model: String,
-    pub effort: Option<Effort>,
     pub max_tokens: Option<u32>,
     pub instructions: String,
     pub tools: Vec<Value>,
@@ -195,6 +216,7 @@ impl Frame {
     pub fn valid(&self) -> bool {
         let named = |tool: &Value| tool.get("name").is_some_and(Value::is_string);
         Url::endpoint(&self.endpoint).is_ok()
+            && self.dialect.valid_for(self.wire)
             && text::valid(&self.model, 256)
             && self.instructions.len() <= PROMPT_LIMIT
             && self.max_tokens != Some(0)
@@ -203,6 +225,7 @@ impl Frame {
     pub fn system(&self) -> Message {
         Message::text(Role::System, self.instructions.trim_end().to_owned())
     }
+
     pub fn tool(&self, name: &str) -> Option<&Value> {
         (self.tools.iter()).find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
     }
@@ -226,6 +249,23 @@ impl Frame {
         })
     }
 }
+/// Whether a request answers the user, prepares a context checkpoint, or
+/// keeps the prefix a provider caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    #[default]
+    Reply,
+    Summary,
+    Warm,
+}
+
+impl Purpose {
+    pub fn is_reply(&self) -> bool {
+        matches!(self, Self::Reply)
+    }
+}
+
 /// One HTTP exchange with the model, as raw facts: never content, a key, or
 /// a header. `retry_ms` is set when another attempt follows. `output_ms` is
 /// when the stream's output first and last grew, since the attempt began, and
@@ -235,9 +275,9 @@ impl Frame {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Attempt {
-    /// A summary-only request, not usage for the active model projection.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub summary: bool,
+    /// What the request was for: a reply, a compaction summary, or a warm.
+    #[serde(default, skip_serializing_if = "Purpose::is_reply")]
+    pub purpose: Purpose,
     pub attempt: u32,
     pub http_status: u16,
     pub error: Option<String>,
@@ -346,7 +386,7 @@ impl Attempt {
         } else if self.output_ms.is_some() {
             total.add(None, None);
         }
-        if self.summary {
+        if self.purpose == Purpose::Summary {
             total.last = last;
         }
     }
@@ -425,5 +465,71 @@ mod tests {
             assert_eq!(total.prompt, if metered { 100 } else { 0 });
             assert_eq!(total.completion, u64::from(metered));
         }
+    }
+
+    #[test]
+    fn attempt_purpose_serde_and_legacy_field_rejection() {
+        let reply = Attempt::default();
+        let encoded = serde_json::to_value(&reply).unwrap();
+        assert!(encoded.get("purpose").is_none());
+        let decoded: Attempt = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.purpose, Purpose::Reply);
+
+        for (purpose, wire) in [(Purpose::Summary, "summary"), (Purpose::Warm, "warm")] {
+            let attempt = Attempt {
+                purpose,
+                ..Attempt::default()
+            };
+            let encoded = serde_json::to_value(&attempt).unwrap();
+            assert_eq!(encoded["purpose"], wire);
+            let decoded: Attempt = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.purpose, purpose);
+        }
+
+        let mut legacy = serde_json::to_value(Attempt::default()).unwrap();
+        legacy["summary"] = json!(true);
+        assert!(serde_json::from_value::<Attempt>(legacy).is_err());
+
+        let legacy_result = json!({"status": "exited", "artifact": "old"});
+        assert!(serde_json::from_value::<crate::conversation::ToolResult>(legacy_result).is_err());
+    }
+
+    #[test]
+    fn settings_agent_descriptions_respect_count_byte_and_text_bounds() {
+        let base = || Settings {
+            name: None,
+            profile: "lead".into(),
+            effort: None,
+            shells: None,
+            off: BTreeMap::new(),
+            agent_descriptions: BTreeMap::new(),
+        };
+
+        let mut at_count = base();
+        for i in 0..AGENT_DESCRIPTIONS_LIMIT {
+            at_count
+                .agent_descriptions
+                .insert(format!("p{i}"), "ok".into());
+        }
+        assert!(at_count.valid());
+        at_count
+            .agent_descriptions
+            .insert("overflow".into(), "ok".into());
+        assert!(!at_count.valid());
+
+        let mut over_bytes = base();
+        let chunk = "x".repeat(text::DESCRIPTION_LIMIT);
+        for i in 0..65 {
+            over_bytes
+                .agent_descriptions
+                .insert(format!("p{i:02}"), chunk.clone());
+        }
+        assert!(!over_bytes.valid());
+
+        let mut bad_sep = base();
+        bad_sep
+            .agent_descriptions
+            .insert("fast".into(), "a\u{2028}b".into());
+        assert!(!bad_sep.valid());
     }
 }

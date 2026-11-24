@@ -25,6 +25,7 @@ mod warm;
 
 use crate::{
     fold::State,
+    protocol::Runtime,
     record::{Accepted, Done, Outcome, Record, Seq},
     retry::Budget,
 };
@@ -35,9 +36,10 @@ use lh_core::{
     },
     error::{Error, Fact, Result},
     grant::Grant,
+    media::Media,
     model::{Effort, ModelResult},
     policy::{self, Action, Approval},
-    record::{Dispatch, Failure, Frame, InputOrigin},
+    record::{Dispatch, Failure, Frame, InputOrigin, Purpose},
     status::{Ledger, Phase, Status, Timing},
     time::{Moment, Wall},
     tool::ShellCall,
@@ -81,6 +83,8 @@ pub struct Config {
     pub compact_prompt: Option<String>,
     /// The efforts the profile offers; unset, those its wire takes.
     pub efforts: Option<Vec<Effort>>,
+    /// The profile's default effort, when settings carry none.
+    pub default_effort: Option<Effort>,
 }
 
 /// What a profile says of one of its shells besides where and how it runs:
@@ -119,21 +123,15 @@ impl Config {
 pub enum Input {
     /// Change only the named settings; name and effort may wait for idle.
     Settings {
-        client: String,
-        key: u64,
         change: Box<settings::SettingsChange>,
     },
     /// Summarize an idle session, optionally emphasizing the user’s focus.
-    Compact {
-        client: String,
-        key: u64,
-        focus: Option<String>,
-    },
+    Compact { focus: Option<String> },
     /// Send the prefix the next turn would send to the provider, for the
     /// least answer it takes, so that it keeps the prefix. It is no turn:
     /// nothing joins the conversation, and only the exchange is written
     /// down.
-    Warm { client: String, key: u64 },
+    Warm,
     /// A client or a parent sends a prompt. `key` is the sender's own number
     /// for it: the same one twice is taken once.
     Prompt {
@@ -144,6 +142,8 @@ pub enum Input {
         /// The bytes of `text` the sender wrote, when files sent along
         /// follow them.
         own: Option<usize>,
+        /// Media files attached to the prompt, stored in `objects/`.
+        files: Vec<Media>,
         origin: InputOrigin,
         /// The sender's grant, which a parent's prompt must bring: the
         /// session is carved out of it again before the prompt is taken.
@@ -151,17 +151,13 @@ pub enum Input {
     },
     /// Go on with a turn that failed, was stopped or was cut by a restart,
     /// with no new prompt, in a session that is idle.
-    Continue {
-        attended: bool,
-        client: String,
-        key: u64,
-    },
+    Continue { attended: bool },
     /// No agent this session started runs, and none ended a turn it was
     /// not told of: the answer to the `Rest` of the same key.
     Rested { key: u64 },
     /// Go back to the context as it was after record `to`, in a session
     /// that is idle.
-    Rewind { client: String, key: u64, to: Seq },
+    Rewind { to: Seq },
     /// A sender takes queued prompts back.
     Withdraw { inputs: Vec<u64> },
     /// The user stops the turn.
@@ -199,22 +195,8 @@ pub enum Input {
     },
     /// The deadline passed.
     Tick,
-}
-
-impl Input {
-    /// Who sent it and under which key, for an input whose sender hears of
-    /// a refusal.
-    pub fn sender(&self) -> Option<(&str, u64)> {
-        match self {
-            Self::Settings { client, key, .. }
-            | Self::Compact { client, key, .. }
-            | Self::Warm { client, key }
-            | Self::Prompt { client, key, .. }
-            | Self::Continue { client, key, .. }
-            | Self::Rewind { client, key, .. } => Some((client, *key)),
-            _ => None,
-        }
-    }
+    /// Whether the network is reachable, as `Probe` asked.
+    Probed { online: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -270,6 +252,8 @@ pub enum Effect {
     Sync,
     /// Ask the model.
     Request { id: u64, request: Box<Request> },
+    /// Ask whether the network is reachable; `Probed` answers.
+    Probe,
     /// Stop a request; its `Replied` still comes.
     Abort { id: u64 },
     /// Copy the files a call loads into the object store, so that what the
@@ -292,32 +276,17 @@ pub enum Effect {
     Rest { key: u64 },
     /// Tell the views something no record holds.
     Live(Live),
-    /// A warm request ended: the provider took the prefix, or said why
-    /// not. The attempt is in the log either way.
-    Warmed { error: Option<Error> },
     /// A sender's input was not taken.
-    Refused {
-        client: String,
-        key: u64,
-        error: Error,
-    },
+    Refused(Error),
     /// The machine met a state it cannot explain and takes no more input.
     /// The log is whole up to the last `Append`.
     Fault(Error),
 }
 
-/// Whether a request answers the user, prepares a context checkpoint, or
-/// keeps the prefix a provider caches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Purpose {
-    Reply,
-    Summary,
-    Warm,
-}
-
 pub struct Request {
     pub purpose: Purpose,
     pub frame: Frame,
+    pub effort: Option<Effort>,
     pub messages: Vec<Arc<Message>>,
     /// From 1, within one model call.
     pub attempt: u32,
@@ -333,8 +302,6 @@ pub enum ToolRequest {
 /// Bytes a call loads that are not a value yet: the host snapshots them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outside {
-    /// An attachment's file in the session directory.
-    Attachment(String),
     /// A file under a mount, as `MOUNT/PATH`, or a directory there, whose
     /// list it is.
     Mounted(String),
@@ -379,7 +346,7 @@ pub struct AgentCall {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Live {
     Delta(Delta),
-    /// Text a broken reply showed is not kept: the retry starts over.
+    /// Output a broken reply showed is not kept: the retry starts over.
     Dropped,
     /// The user is asked about a call: which rule asks, and every input
     /// the call would be given, frozen.
@@ -419,10 +386,6 @@ pub struct Machine {
     /// The user stopped the turn: it ends at the first point it can.
     stopping: bool,
     requests: u64,
-    compacting: Option<compact::Compacting>,
-    /// The frame a warm request sends, while it is out: the session's own,
-    /// with the least output its provider takes.
-    warm: Option<Frame>,
     summary_failed: bool,
     pending_settings: settings::SettingsChange,
     effects: Vec<Effect>,
@@ -444,8 +407,6 @@ impl Machine {
             ledger: None,
             stopping: false,
             requests: 0,
-            compacting: None,
-            warm: None,
             summary_failed: false,
             pending_settings: settings::SettingsChange::default(),
             effects: Vec::new(),
@@ -478,9 +439,57 @@ impl Machine {
         &self.state
     }
 
+    pub fn is_idle(&self) -> bool {
+        matches!(self.stage, Stage::Idle)
+    }
+
+    /// Whether a warm request is in flight. A warm is never retried.
+    pub fn is_warming(&self) -> bool {
+        matches!(
+            &self.stage,
+            Stage::Request(requesting) if matches!(requesting.call.mode, request::RequestMode::Warm)
+        )
+    }
+
+    /// Whether `input` will start new work from an idle session, rather than
+    /// being refused immediately (`NothingToWarm`, `NothingToCompact`, or
+    /// `NothingToContinue`).
+    pub fn will_start(&self, input: &Input) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+
+        match input {
+            Input::Prompt { .. } => true,
+            Input::Continue { .. } => self.resumable().is_some(),
+            Input::Compact { .. } => self.state.frame().is_some() && self.has_new_work(),
+            Input::Warm => self.warmable(),
+            _ => false,
+        }
+    }
+
     /// The running turn's phase and times, as every view shows them.
     pub fn status(&self, now: Moment) -> Option<Status> {
         self.ledger.as_ref().map(|ledger| ledger.snapshot(now))
+    }
+
+    /// Authoritative runtime affordances and context gauge derived from the
+    /// current machine state and configuration.
+    pub fn runtime(&self) -> Runtime {
+        let efforts = self.config.efforts.clone().or_else(|| {
+            self.state
+                .frame()
+                .map(|frame| frame.wire.efforts().to_vec())
+        });
+        Runtime {
+            ended: self.state.ended().cloned(),
+            can_continue: self.is_idle() && self.resumable().is_some(),
+            can_compact: self.is_idle() && self.state.frame().is_some() && self.has_new_work(),
+            context_used: self.compaction_context(),
+            context_tokens: self.compaction_threshold(),
+            pending_settings: self.settings_pending(),
+            efforts,
+        }
     }
 
     /// The raw model window declared by the owner configuration.
@@ -506,6 +515,14 @@ impl Machine {
     pub fn asked(&self) -> Option<Live> {
         match &self.stage {
             Stage::Approval(reply) => reply.asked(),
+            _ => None,
+        }
+    }
+
+    /// The call waiting for approval, whole, for reports to watchers and ancestors.
+    pub fn waiting_approval(&self) -> Option<crate::protocol::Asked> {
+        match &self.stage {
+            Stage::Approval(reply) => reply.waiting(),
             _ => None,
         }
     }
@@ -551,19 +568,16 @@ impl Machine {
 
     fn dispatch(&mut self, input: Input, now: Now) -> Result<()> {
         match input {
-            Input::Settings {
-                client,
-                key,
-                change,
-            } => self.settings(client, key, *change),
-            Input::Compact { client, key, focus } => self.manual_compact(client, key, focus, now),
-            Input::Warm { client, key } => self.manual_warm(client, key, now),
+            Input::Settings { change } => self.settings(*change),
+            Input::Compact { focus } => self.manual_compact(focus, now),
+            Input::Warm => self.manual_warm(now),
             Input::Prompt {
                 attended,
                 client,
                 key,
                 text,
                 own,
+                files,
                 origin,
                 grant,
             } => self.prompt(
@@ -573,6 +587,7 @@ impl Machine {
                     key,
                     text,
                     own,
+                    files,
                     at_ms: now.wall.millis(),
                     origin,
                 },
@@ -580,15 +595,11 @@ impl Machine {
                 attended,
                 now,
             ),
-            Input::Continue {
-                attended,
-                client,
-                key,
-            } => self.go_on(client, key, attended, now),
+            Input::Continue { attended } => self.go_on(attended, now),
             Input::Rested { key } => self.rested(key, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
             Input::Stop => self.stop(now),
-            Input::Rewind { client, key, to } => self.rewind(client, key, to),
+            Input::Rewind { to } => self.rewind(to),
             Input::Answer {
                 call,
                 approval,
@@ -600,6 +611,7 @@ impl Machine {
             Input::Ruled { call, ruling } => self.ruled(&call, ruling, now),
             Input::Ran { call, ran } => self.ran(&call, ran, now),
             Input::Tick => self.tick(now),
+            Input::Probed { online } => self.probed(online, now),
         }
     }
 
@@ -644,7 +656,7 @@ impl Machine {
 
         // Refused input must not change the grant.
         if let Err(error) = self.state.check_input(&input) {
-            self.effects.push(Effect::Refused { client, key, error });
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
@@ -662,7 +674,7 @@ impl Machine {
             Ok(grant) => grant,
             Err(why) => {
                 let error = Error::new("NotStartable").with(Fact::Detail("why", why));
-                self.effects.push(Effect::Refused { client, key, error });
+                self.effects.push(Effect::Refused(error));
                 return Ok(());
             }
         };
@@ -760,10 +772,10 @@ impl Machine {
         self.deliver()?;
 
         if self.should_compact() {
-            return self.start_compact(None, false, now);
+            return self.start_compact(None, compact::CompactMode::Auto, now);
         }
 
-        self.request(1, Default::default(), now)
+        self.request(request::RequestMode::Reply.into(), now)
     }
 
     /// Moves every queued prompt into the context. True if there was one.
@@ -773,6 +785,7 @@ impl Machine {
         for input in &queued {
             let message = Message {
                 own: input.own,
+                files: input.files.clone(),
                 ..Message::text(Role::User, input.text.clone())
             };
 
@@ -802,7 +815,6 @@ impl Machine {
             timing,
         }))?;
         self.stage = Stage::Idle;
-        self.compacting = None;
         self.stopping = false;
         self.settle_settings()?;
 
@@ -819,7 +831,7 @@ impl Machine {
     }
 
     fn stop(&mut self, now: Now) -> Result<()> {
-        if self.state.turn().is_none() || self.stopping {
+        if self.is_idle() || self.stopping {
             return Ok(());
         }
         self.stopping = true;
@@ -828,8 +840,12 @@ impl Machine {
             Stage::Idle => Ok(()),
 
             Stage::Request(requesting) => {
-                self.phase(now, Phase::Stopping, None);
                 self.effects.push(Effect::Abort { id: requesting.id });
+
+                if matches!(requesting.call.mode, request::RequestMode::Warm) {
+                    return self.warmed(Some(Error::new(Error::CANCELLED)), now);
+                }
+                self.phase(now, Phase::Stopping, None);
                 self.stage = Stage::Request(requesting);
                 Ok(())
             }

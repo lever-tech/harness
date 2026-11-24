@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type Sent = Arc<Mutex<Vec<(String, String, Vec<(String, String)>, Vec<u8>)>>>;
+pub(crate) type Sent = Arc<Mutex<Vec<(String, String, Vec<(String, String)>, Vec<u8>)>>>;
 pub(super) struct Script {
     replies: VecDeque<Vec<u8>>,
     sent: Sent,
@@ -28,7 +28,7 @@ impl Script {
     }
 }
 
-fn remote() -> RemoteMcp {
+pub(crate) fn remote() -> RemoteMcp {
     RemoteMcp {
         url: "https://resource.invalid/mcp".into(),
         allow_http: false,
@@ -73,7 +73,18 @@ fn script(net: &mut net::Network, replies: Vec<Vec<u8>>) -> Sent {
     });
     sent
 }
-fn token(clock: &Clock, fresh: bool) -> Token {
+pub(crate) const ENDPOINT: &str = "https://issuer.invalid/token";
+pub(crate) fn refreshed(access: &str) -> Vec<u8> {
+    let body = json!({
+        "access_token": access,
+        "refresh_token": "synthetic-next-refresh",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "scope": "tools"
+    });
+    response(200, "", body)
+}
+pub(crate) fn token(clock: &Clock, fresh: bool) -> Token {
     Token {
         access_token: "synthetic-access".into(),
         refresh_token: Some("synthetic-refresh".into()),
@@ -81,7 +92,31 @@ fn token(clock: &Clock, fresh: bool) -> Token {
         refresh_at_ms: clock.wall_ms() + if fresh { 30_000 } else { 0 },
         scopes: vec!["tools".into()],
         client_id: "registered-client".into(),
+        token_endpoint: ENDPOINT.into(),
+        login_id: "synthetic-login-id".into(),
     }
+}
+/// A store under `state` holding `token`, and an OAuth on it answered by `replies`.
+pub(crate) fn seeded(
+    state: &std::path::Path,
+    remote: &RemoteMcp,
+    clock: &Clock,
+    token: Token,
+    replies: Vec<Vec<u8>>,
+) -> (Store, OAuth, Sent) {
+    let (end, flag) = until(clock);
+    let store = Store::new(state, "server", remote).unwrap();
+    let held = store.lock(clock, (end, &flag)).unwrap();
+    held.put(Some(token), None).unwrap();
+    drop(held);
+    let mut oauth = OAuth::new(remote, store.clone(), test_client(clock), clock);
+    let sent = script(&mut oauth.net, replies);
+    (store, oauth, sent)
+}
+fn saved(store: &Store, clock: &Clock) -> super::super::store::Record {
+    let (end, flag) = until(clock);
+    let held = store.lock(clock, (end, &flag)).unwrap();
+    held.read().unwrap().unwrap()
 }
 fn until(clock: &Clock) -> (std::time::Instant, crate::cancel::Flag) {
     (
@@ -98,7 +133,7 @@ fn dormant_profiles_run_nothing_and_token_files_are_private_atomic_and_bound() {
     let clock = Clock::test(None);
     let (end, flag) = until(&clock);
     let store = Store::new(tmp.path(), "server", &remote).unwrap();
-    let _oauth = OAuth::new(&remote, store.clone(), &clock).unwrap();
+    let _oauth = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
     assert!(!tmp.path().join("mcp").exists());
     let held = store.lock(&clock, (end, &flag)).unwrap();
     let generation = held.put(Some(token(&clock, true)), None).unwrap();
@@ -142,89 +177,25 @@ fn dormant_profiles_run_nothing_and_token_files_are_private_atomic_and_bound() {
 }
 
 #[test]
-fn refresh_tombstones_before_exchange_and_never_reuses_a_spent_refresh() {
-    let tmp = tempdir();
-    let remote = remote();
-    let clock = Clock::test(None);
-    let (end, flag) = until(&clock);
-    let store = Store::new(tmp.path(), "server", &remote).unwrap();
-    store
-        .lock(&clock, (end, &flag))
-        .unwrap()
-        .put(Some(token(&clock, false)), None)
-        .unwrap();
-    let mut oauth = OAuth::new(&remote, store.clone(), &clock).unwrap();
-    let mut replies = discovery_replies();
-    replies.push(response(
-        400,
-        "",
-        json!({"error":"invalid_grant","secret":"synthetic-refresh"}),
-    ));
-    let sent = script(&mut oauth.net, replies);
-    assert_eq!(
-        oauth.token((end, &flag)).unwrap_err().name(),
-        "LoginRequired"
-    );
-    assert!(
-        store
-            .lock(&clock, (end, &flag))
-            .unwrap()
-            .read()
-            .unwrap()
-            .unwrap()
-            .token
-            .is_none()
-    );
-    assert_eq!(
-        oauth.token((end, &flag)).unwrap_err().name(),
-        "LoginRequired"
-    );
-    let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 4);
-    assert!(
-        String::from_utf8_lossy(&sent[3].3)
-            .contains("resource=https%3A%2F%2Fresource.invalid%2Fmcp")
-    );
-    assert_eq!(sent[0].2[3], ("X-Tenant".into(), "synthetic-tenant".into()));
-    assert!(
-        sent[1..]
-            .iter()
-            .all(|(_, _, headers, _)| headers.is_empty())
-    );
-}
-
-#[test]
 fn concurrent_refresh_and_refusal_use_generations_not_stale_snapshots() {
     let tmp = tempdir();
     let remote = remote();
     let clock = Clock::test(None);
     let (end, flag) = until(&clock);
-    let store = Store::new(tmp.path(), "server", &remote).unwrap();
-    let old = store
-        .lock(&clock, (end, &flag))
-        .unwrap()
-        .put(Some(token(&clock, false)), None)
-        .unwrap();
-    let mut first = OAuth::new(&remote, store.clone(), &clock).unwrap();
-    let mut replies = discovery_replies();
-    replies.push(response(200,"",json!({"access_token":"synthetic-new-access","refresh_token":"rotated-refresh","token_type":"Bearer","expires_in":3600,"scope":"tools"})));
-    let sent = script(&mut first.net, replies);
-    assert_eq!(first.token((end, &flag)).unwrap(), "synthetic-new-access");
-    let mut second = OAuth::new(&remote, store.clone(), &clock).unwrap();
+    let replies = vec![refreshed("synthetic-new-access")];
+    let (store, mut first, sent) =
+        seeded(tmp.path(), &remote, &clock, token(&clock, false), replies);
+    let old = saved(&store, &clock).generation;
+    assert_eq!(first.token((end, &flag)).unwrap().0, "synthetic-new-access");
+    let mut second = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
     let no_network = script(&mut second.net, vec![]);
-    assert_eq!(second.token((end, &flag)).unwrap(), "synthetic-new-access");
-    store.refuse(&old).unwrap();
-    assert!(
-        store
-            .lock(&clock, (end, &flag))
-            .unwrap()
-            .read()
-            .unwrap()
-            .unwrap()
-            .token
-            .is_some()
+    assert_eq!(
+        second.token((end, &flag)).unwrap().0,
+        "synthetic-new-access"
     );
-    assert_eq!(sent.lock().unwrap().len(), 4);
+    store.refuse(&old).unwrap();
+    assert!(saved(&store, &clock).token.is_some());
+    assert_eq!(sent.lock().unwrap().len(), 1);
     assert!(no_network.lock().unwrap().is_empty());
     second.refused();
     assert_eq!(
@@ -238,8 +209,8 @@ fn pkce_state_issuer_and_resource_bind_the_browser_exchange() {
     let remote = remote();
     let clock = Clock::test(None);
     let (end, flag) = until(&clock);
-    let mut net = net::Network::new(&clock).unwrap();
-    script(&mut net, discovery_replies());
+    let mut net = net::Network::new(test_client(&clock), &clock);
+    let sent = script(&mut net, discovery_replies());
     let meta = discovery::discover(
         &remote,
         remote.oauth.as_ref().unwrap(),
@@ -247,6 +218,13 @@ fn pkce_state_issuer_and_resource_bind_the_browser_exchange() {
         (end, &flag),
     )
     .unwrap();
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent[0].2[3], ("X-Tenant".into(), "synthetic-tenant".into()));
+    assert!(
+        sent[1..]
+            .iter()
+            .all(|(_, _, headers, _)| headers.is_empty())
+    );
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let url = authorization(
         &remote,
@@ -297,7 +275,7 @@ fn discovery_cannot_change_resource_issuer_or_challenge_origin() {
             r
         },
     ] {
-        let mut net = net::Network::new(&clock).unwrap();
+        let mut net = net::Network::new(test_client(&clock), &clock);
         script(&mut net, replies);
         assert!(
             discovery::discover(
@@ -317,38 +295,22 @@ fn failed_save_never_uses_the_fresh_token_and_keeps_the_tombstone() {
     let remote = remote();
     let clock = Clock::test(None);
     let (end, flag) = until(&clock);
-    let store = Store::new(tmp.path(), "server", &remote).unwrap();
-    store
-        .lock(&clock, (end, &flag))
-        .unwrap()
-        .put(Some(token(&clock, false)), None)
-        .unwrap();
+    let replies = vec![refreshed("must-not-use-fresh-token")];
+    let (store, mut oauth, sent) =
+        seeded(tmp.path(), &remote, &clock, token(&clock, false), replies);
     store
         .fail_save
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut oauth = OAuth::new(&remote, store.clone(), &clock).unwrap();
-    let mut replies = discovery_replies();
-    replies.push(response(200,"",json!({"access_token":"must-not-use-fresh-token", "token_type":"Bearer", "expires_in":3600})));
-    let sent = script(&mut oauth.net, replies);
     assert_eq!(
         oauth.token((end, &flag)).unwrap_err().name(),
         "InjectedSaveFailure"
     );
-    assert!(
-        store
-            .lock(&clock, (end, &flag))
-            .unwrap()
-            .read()
-            .unwrap()
-            .unwrap()
-            .token
-            .is_none()
-    );
+    assert!(saved(&store, &clock).token.is_none());
     assert_eq!(
         oauth.token((end, &flag)).unwrap_err().name(),
         "LoginRequired"
     );
-    assert_eq!(sent.lock().unwrap().len(), 4);
+    assert_eq!(sent.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -357,7 +319,7 @@ fn public_registration_is_one_bounded_exchange_and_rejects_client_secrets() {
     let (end, flag) = until(&clock);
     let remote = remote();
     for secret in [false, true] {
-        let mut net = net::Network::new(&clock).unwrap();
+        let mut net = net::Network::new(test_client(&clock), &clock);
         let mut registered = json!({"client_id":"synthetic-registered", "token_endpoint_auth_method":"none", "redirect_uris":["http://127.0.0.1:1234/callback"]});
         if secret {
             registered["client_secret"] = json!("must-not-accept");
@@ -443,7 +405,7 @@ fn oauth_response_and_token_lifetime_limits_are_explicit() {
         json!({"access_token":"a","token_type":"Basic","expires_in":3600}),
         json!({"access_token":"a","token_type":"Bearer","expires_in":3600,"scope":"wrong"}),
     ] {
-        let mut net = net::Network::new(&clock).unwrap();
+        let mut net = net::Network::new(test_client(&clock), &clock);
         script(&mut net, vec![response(200, "", value)]);
         assert!(
             token::grant(
@@ -453,7 +415,8 @@ fn oauth_response_and_token_lifetime_limits_are_explicit() {
                 "registered",
                 None,
                 &["tools".into()],
-                (end, &flag)
+                "login".into(),
+                (end, &flag),
             )
             .is_err()
         );
@@ -468,7 +431,7 @@ fn authorization_code_login_saves_before_use_and_logout_supersedes_a_pending_log
         let clock = Clock::test(None);
         let (end, flag) = until(&clock);
         let store = Store::new(tmp.path(), "server", &remote).unwrap();
-        let mut oauth = OAuth::new(&remote, store.clone(), &clock).unwrap();
+        let mut oauth = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
         let mut replies = discovery_replies();
         replies.push(response(200,"",json!({"access_token":"synthetic-login-token","refresh_token":"synthetic-login-refresh","token_type":"Bearer","expires_in":3600})));
         let sent = script(&mut oauth.net, replies);
@@ -504,10 +467,9 @@ fn authorization_code_login_saves_before_use_and_logout_supersedes_a_pending_log
             assert_eq!(sent.lock().unwrap().len(), 3);
         } else {
             result.unwrap();
-            assert_eq!(
-                held.read().unwrap().unwrap().token.unwrap().access_token,
-                "synthetic-login-token"
-            );
+            let saved = held.read().unwrap().unwrap().token.unwrap();
+            assert_eq!(saved.access_token, "synthetic-login-token");
+            assert_eq!(saved.token_endpoint, ENDPOINT);
             let sent = sent.lock().unwrap();
             assert_eq!(sent.len(), 4);
             let body = String::from_utf8_lossy(&sent[3].3);
@@ -538,7 +500,7 @@ fn capability_advertisements_are_not_a_prerequisite_for_code_and_s256() {
         meta.as_object_mut().unwrap().remove(field);
     }
     replies[2] = response(200, "", meta);
-    let mut net = net::Network::new(&clock).unwrap();
+    let mut net = net::Network::new(test_client(&clock), &clock);
     script(&mut net, replies);
     let meta = discovery::discover(
         &remote,
@@ -558,4 +520,177 @@ fn capability_advertisements_are_not_a_prerequisite_for_code_and_s256() {
     assert!(url.contains("response_type=code"));
     assert!(url.contains("code_challenge_method=S256"));
     assert!(!url.contains("client_secret"));
+}
+
+#[test]
+fn a_cached_token_endpoint_is_refreshed_directly_and_rediscovered_only_on_404_or_405() {
+    const OLD: &str = "https://issuer.invalid/old-token";
+    let not_found = || response(404, "", json!({}));
+    let ok = || refreshed("synthetic-refreshed");
+    let rediscovered = Some((ENDPOINT, "synthetic-next-refresh"));
+    let invalid_grant = json!({"error":"invalid_grant","secret":"synthetic-refresh"});
+    let retried = || [vec![not_found()], discovery_replies(), vec![ok()]].concat();
+    let cases = [
+        (
+            ENDPOINT,
+            vec![ok()],
+            Ok("synthetic-refreshed"),
+            1,
+            rediscovered,
+        ),
+        (OLD, retried(), Ok("synthetic-refreshed"), 5, rediscovered),
+        (
+            OLD,
+            [
+                vec![response(405, "", json!({}))],
+                discovery_replies(),
+                vec![ok()],
+            ]
+            .concat(),
+            Ok("synthetic-refreshed"),
+            5,
+            rediscovered,
+        ),
+        (
+            ENDPOINT,
+            vec![response(400, "", invalid_grant)],
+            Err("LoginRequired"),
+            1,
+            None,
+        ),
+        (
+            ENDPOINT,
+            vec![b"not-http".to_vec()],
+            Err("TransportFailed"),
+            1,
+            None,
+        ),
+        (
+            ENDPOINT,
+            [vec![not_found()], discovery_replies()].concat(),
+            Err("LoginRequired"),
+            4,
+            Some((ENDPOINT, "synthetic-refresh")),
+        ),
+        (
+            OLD,
+            [
+                vec![not_found()],
+                discovery_replies(),
+                vec![response(405, "", json!({}))],
+            ]
+            .concat(),
+            Err("LoginRequired"),
+            5,
+            Some((OLD, "synthetic-refresh")),
+        ),
+        (
+            OLD,
+            vec![not_found(), response(500, "", json!({}))],
+            Err("OAuthDiscoveryFailed"),
+            2,
+            Some((OLD, "synthetic-refresh")),
+        ),
+    ];
+    for (endpoint, replies, expected, requests, kept) in cases {
+        let tmp = tempdir();
+        let remote = remote();
+        let clock = Clock::test(None);
+        let (end, flag) = until(&clock);
+        let mut cached = token(&clock, false);
+        cached.token_endpoint = endpoint.into();
+        let (store, mut oauth, sent) = seeded(tmp.path(), &remote, &clock, cached, replies);
+        let got = oauth.token((end, &flag));
+        let access = got.as_ref().map(|(access, _)| access.as_str());
+        assert_eq!(access.map_err(Error::name), expected);
+        if let Ok((_, identity)) = got {
+            let expected = super::super::Identity {
+                binding: store.binding.clone(),
+                issuer: "https://issuer.invalid/tenant".into(),
+                client_id: "registered-client".into(),
+                login_id: "synthetic-login-id".into(),
+            };
+            assert_eq!(identity, expected);
+        }
+        let kept_now = saved(&store, &clock).token;
+        let kept_now = kept_now.as_ref().map(|t| {
+            (
+                t.token_endpoint.as_str(),
+                t.refresh_token.as_deref().unwrap(),
+            )
+        });
+        assert_eq!(kept_now, kept);
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), requests);
+            assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("POST", endpoint));
+            assert!(sent[0].2.is_empty());
+            let body = String::from_utf8_lossy(&sent[0].3);
+            assert!(body.contains("resource=https%3A%2F%2Fresource.invalid%2Fmcp"));
+            if expected.is_ok() {
+                let last = &sent[requests - 1];
+                assert_eq!((last.0.as_str(), last.1.as_str()), ("POST", ENDPOINT));
+            }
+        }
+        // A tombstone is never refreshed again; a restored token still is.
+        match kept {
+            None => assert_eq!(
+                oauth.token((end, &flag)).unwrap_err().name(),
+                "LoginRequired"
+            ),
+            Some(_) if expected.is_err() => {
+                script(&mut oauth.net, vec![ok()]);
+                assert!(oauth.token((end, &flag)).is_ok());
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+#[test]
+fn a_token_file_from_before_login_ids_asks_to_sign_in() {
+    let tmp = tempdir();
+    let clock = Clock::test(None);
+    let (_, mut oauth, _) = seeded(tmp.path(), &remote(), &clock, token(&clock, true), vec![]);
+    let path = tmp.path().join("mcp/credentials/server.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for field in ["login_id", "token_endpoint"] {
+        record["token"].as_object_mut().unwrap().remove(field);
+    }
+    std::fs::write(&path, record.to_string()).unwrap();
+
+    let (end, flag) = until(&clock);
+    let error = oauth.token((end, &flag)).unwrap_err();
+    let hint = crate::mcp::Failure::Failed("sign in: run `lh mcp login server`".into());
+    assert_eq!(
+        super::super::credentials::failure(error, Some("server")),
+        hint
+    );
+}
+
+#[test]
+fn token_endpoint_validation_rejects_insecure_or_malformed_urls() {
+    let clock = Clock::test(None);
+    let oversized = format!("https://issuer.invalid/{}", "a".repeat(4096));
+    for invalid in [
+        "http://issuer.invalid/token",
+        "https://issuer.invalid/token?query=1",
+        "not-a-url",
+        oversized.as_str(),
+    ] {
+        let mut t = token(&clock, true);
+        t.token_endpoint = invalid.into();
+        assert!(t.validate().is_err());
+    }
+    let long = "a".repeat(129);
+    for login_id in ["", long.as_str(), "synthetic login", "synthetic\u{7f}"] {
+        let mut t = token(&clock, true);
+        t.login_id = login_id.into();
+        assert!(t.validate().is_err());
+    }
+    assert!(token(&clock, true).validate().is_ok());
+}
+
+fn test_client(clock: &Clock) -> Arc<Client> {
+    Arc::new(Client::with_environment(None, false, &[], clock.clone()).unwrap())
 }

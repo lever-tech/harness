@@ -3,11 +3,12 @@ use lh_daemon::{
     actor::{Mail, Sink},
     connection::{Connection, House, PAGE_RECORDS, SUBSCRIPTIONS},
     journal::Journal,
-    registry::{PARENT, Post, Registry},
+    registry::{Post, Registry},
 };
 use lh_session::{
+    client::{Mirror, WantStep},
     machine::Input,
-    protocol::{Down, Event, Launch, Mirror, Up, VERSION, Want},
+    protocol::{Down, Event, Launch, PARENT_CLIENT, Up, VERSION},
     record::Record,
 };
 use std::{
@@ -112,8 +113,11 @@ impl Stage {
     fn subscriber(&mut self, session: &str) -> Sink<Event> {
         self.take(Up::Subscribe {
             session: session.into(),
+            after: None,
         });
-        let Mail::Subscribe(sink) = self.registry.host().mail[session].try_recv().unwrap() else {
+        let Mail::Subscribe { view: sink, .. } =
+            self.registry.host().mail[session].try_recv().unwrap()
+        else {
             panic!("subscription")
         };
         sink
@@ -123,7 +127,7 @@ impl Stage {
 #[test]
 fn hello_is_first_and_agrees_on_version_and_client_identity() {
     for client in [
-        PARENT,
+        PARENT_CLIENT,
         "",
         "aa",
         "00000000000000AA",
@@ -274,25 +278,118 @@ fn a_hello_of_another_version_is_read_for_what_every_version_says() {
 }
 
 #[test]
+fn concurrent_arrivals_during_yield_follow_its_decision() {
+    let greeted =
+        |down: &Receiver<Down>| matches!(down.try_recv(), Ok(Down::Hello { version: VERSION }));
+
+    // A same-build client arriving while an upgrade Yield is in flight is not
+    // greeted on a dying daemon, and neither is one arriving after it left.
+    let mut stage = Stage::new();
+    stage.connection.take(hello("another"));
+    let (mut second, second_down) = stage.another();
+    second.take(hello(BUILD));
+    assert!(second_down.try_recv().is_err());
+
+    assert!(!stage.deliver());
+    assert!(stage.down.try_recv().is_err());
+    assert!(stage.connection.is_closed());
+    assert!(second_down.try_recv().is_err());
+    assert!(second.is_closed());
+
+    let (mut third, third_down) = stage.another();
+    third.take(hello(BUILD));
+    assert!(third_down.try_recv().is_err());
+    assert!(third.is_closed());
+
+    // When a turn is running, the daemon stays and greets both the yielding
+    // client and any concurrent arrival.
+    let mut stage = Stage::new();
+    stage.hello();
+    stage.create();
+    let (next, down) = stage.another();
+    drop(std::mem::replace(&mut stage.connection, next));
+    stage.connection.take(hello("another"));
+
+    let (mut concurrent, concurrent_down) = stage.another();
+    concurrent.take(hello(BUILD));
+    assert!(concurrent_down.try_recv().is_err());
+
+    assert!(stage.deliver());
+    assert!(greeted(&down));
+    assert!(!stage.connection.is_closed());
+    assert!(greeted(&concurrent_down));
+    assert!(!concurrent.is_closed());
+
+    // An unserved other-version hello never inflates the client count.
+    let other = format!(
+        r#"{{"type":"hello","version":{},"novel":[1],"build":"{BUILD}"}}"#,
+        VERSION + 1
+    );
+    let mut stage = Stage::new();
+    stage.connection.read(other.as_bytes());
+    assert!(greeted(&stage.down));
+    assert!(stage.connection.is_closed());
+
+    let (mut next, next_down) = stage.another();
+    next.take(hello("another"));
+    assert!(!stage.deliver());
+    assert!(next_down.try_recv().is_err());
+    assert!(next.is_closed());
+
+    // An unserved hello awaiting Yield faults on any second hello instead of
+    // re-entering greet or inflating the client count.
+    let other_new = format!(
+        r#"{{"type":"hello","version":{},"novel":[1],"build":"another"}}"#,
+        VERSION + 1
+    );
+    let mut stage = Stage::new();
+    stage.connection.read(other_new.as_bytes());
+    assert!(!stage.connection.is_closed());
+    stage.connection.read(other_new.as_bytes());
+    assert!(stage.connection.is_closed());
+
+    let mut stage = Stage::new();
+    stage.connection.read(other_new.as_bytes());
+    stage.connection.take(hello(BUILD));
+    assert!(stage.connection.is_closed());
+    assert!(!stage.deliver());
+}
+
+#[test]
 fn subscriptions_are_tagged_replaced_and_left() {
     let mut stage = Stage::new();
     stage.hello();
     let session = stage.create();
     let mut first = stage.subscriber(&session);
     let mut second = stage.subscriber(&session);
-    assert!(!first.send(Event::Status(None)));
-    assert!(second.send(Event::Status(None)));
+    assert!(!first.send(Event::Status {
+        status: None,
+        runtime: Default::default()
+    }));
+    assert!(second.send(Event::Status {
+        status: None,
+        runtime: Default::default()
+    }));
     assert!(
-        matches!(stage.down.try_recv().unwrap(), Down::Event { session: id, event: Event::Status(None) } if id == session)
+        matches!(stage.down.try_recv().unwrap(), Down::Event { session: id, event: Event::Status { status: None, .. } } if id == session)
     );
     stage.take(Up::Leave {
         session: session.clone(),
     });
-    assert!(!second.send(Event::Status(None)));
+    assert!(!second.send(Event::Status {
+        status: None,
+        runtime: Default::default()
+    }));
     let mut third = stage.subscriber(&session);
-    assert!(third.send(Event::Status(None)));
+    assert!(third.send(Event::Status {
+        status: None,
+        runtime: Default::default()
+    }));
     drop(stage.connection);
-    assert!(!third.send(Event::Status(None)));
+    assert!(!third.send(Event::Status {
+        status: None,
+        runtime: Default::default()
+    }));
 }
 
 #[test]
@@ -315,9 +412,10 @@ fn one_down_refusal_closes_every_subscription_and_future_action() {
     for session in ["first", "second"] {
         connection.take(Up::Subscribe {
             session: session.into(),
+            after: None,
         });
         let Post::Mail {
-            mail: Mail::Subscribe(sink),
+            mail: Mail::Subscribe { view: sink, .. },
             ..
         } = posts.try_recv().unwrap()
         else {
@@ -326,9 +424,15 @@ fn one_down_refusal_closes_every_subscription_and_future_action() {
         sinks.push(sink);
     }
     available.store(false, Ordering::Release);
-    assert!(!sinks[0].send(Event::Status(None)));
+    assert!(!sinks[0].send(Event::Status {
+        status: None,
+        runtime: Default::default()
+    }));
     available.store(true, Ordering::Release);
-    assert!(!sinks[1].send(Event::Status(None)));
+    assert!(!sinks[1].send(Event::Status {
+        status: None,
+        runtime: Default::default()
+    }));
     assert!(connection.is_closed());
     connection.take(Up::Watch);
     assert!(posts.try_recv().is_err());
@@ -340,14 +444,15 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     stage.hello();
     let session = stage.create();
     stage.take(Up::Prompt {
+        tag: 7,
         session: session.clone(),
         key: 7,
         text: "hello".into(),
         load: Vec::new(),
     });
     stage.take(Up::Compact {
+        tag: 8,
         session: session.clone(),
-        key: 8,
         focus: Some("focus".into()),
     });
     stage.take(Up::Withdraw {
@@ -364,13 +469,13 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         note: Some("not this".into()),
     });
     stage.take(Up::Rewind {
+        tag: 9,
         session: session.clone(),
-        key: 9,
         to: 4,
     });
     stage.take(Up::Set {
+        tag: 10,
         session: session.clone(),
-        key: 10,
         name: Some(String::new()),
         effort: Some(Effort::High),
         profile: None,
@@ -378,8 +483,8 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         switch: None,
     });
     stage.take(Up::Set {
+        tag: 11,
         session: session.clone(),
-        key: 11,
         name: Some("review".into()),
         effort: None,
         profile: None,
@@ -394,10 +499,8 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         })
         .collect();
     assert!(matches!(&inputs[0], Input::Prompt { own: None,
-        attended: false, client, key: 7, text, origin: InputOrigin::View, grant: None } if client == CLIENT && text == "hello"));
-    assert!(
-        matches!(&inputs[1], Input::Compact { client, key: 8, focus: Some(focus) } if client == CLIENT && focus == "focus")
-    );
+        attended: false, client, key: 7, text, origin: InputOrigin::View, grant: None, files: _ } if client == CLIENT && text == "hello"));
+    assert!(matches!(&inputs[1], Input::Compact { focus: Some(focus) } if focus == "focus"));
     assert!(matches!(&inputs[2], Input::Withdraw { inputs } if inputs == &[7]));
     assert!(matches!(&inputs[3], Input::Stop));
     assert!(matches!(
@@ -405,23 +508,17 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         Input::Answer { call, approval: Approval::Deny, note: Some(note) }
             if call == "call" && note == "not this"
     ));
-    assert!(matches!(&inputs[5], Input::Rewind { client, key: 9, to: 4 } if client == CLIENT));
+    assert!(matches!(&inputs[5], Input::Rewind { to: 4 }));
 
     // An empty name clears it; what is absent stays.
     let changes = [
         (10, Some(None), Some(Some(Effort::High))),
         (11, Some(Some("review")), None),
     ];
-    for (input, (wanted, name, effort)) in inputs[6..].iter().zip(changes) {
-        let Input::Settings {
-            client,
-            key,
-            change,
-        } = input
-        else {
+    for (input, (_wanted, name, effort)) in inputs[6..].iter().zip(changes) {
+        let Input::Settings { change } = input else {
             panic!("a change of settings");
         };
-        assert_eq!((client.as_str(), *key), (CLIENT, wanted));
         assert_eq!(change.name.as_ref().map(Option::as_deref), name);
         assert_eq!(change.effort, effort);
     }
@@ -435,8 +532,8 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         on: false,
     };
     let moved = |key, words: &[&str]| Up::Set {
+        tag: key,
         session: session.clone(),
-        key,
         name: None,
         effort: None,
         profile: Some("other".into()),
@@ -453,13 +550,13 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     let changes: Vec<_> = mail
         .filter_map(|mail| match mail {
             Mail::Submit {
-                input: Input::Settings { key, change, .. },
+                input: Input::Settings { change },
                 ..
-            } => Some((key, change)),
+            } => Some(change),
             _ => None,
         })
         .collect();
-    let [(12, change)] = &changes[..] else {
+    let [change] = &changes[..] else {
         panic!("one change of settings");
     };
     assert_eq!(change.profile.as_deref(), Some("other"));
@@ -470,8 +567,8 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     assert_eq!(change.switch.as_ref(), Some(&off));
     assert!(matches!(
         stage.down.try_recv().unwrap(),
-        Down::Event { session: id, event: Event::Refused { key: 13, error, .. } }
-            if id == session && error == "InvalidArgv"
+        Down::Failed { tag: 13, error }
+            if error.code == "InvalidArgv"
     ));
     stage.connection.take(Up::Seen {
         session: session.clone(),
@@ -488,11 +585,11 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
     stage.take(Up::Read {
         tag: 2,
         session: session.clone(),
-        from: 0,
+        before: 2,
         limit: PAGE_RECORDS,
     });
     let Mail::Read {
-        from: 0,
+        before: 2,
         limit: PAGE_RECORDS,
         mut reply,
     } = stage.registry.host().mail[&session].try_recv().unwrap()
@@ -503,14 +600,14 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
         stage.down.try_recv().is_err(),
         "take did not wait for a reply"
     );
-    assert!(reply.send(Ok(opening())));
+    assert!(reply.send(Ok((0, opening()))));
     assert!(
         matches!(stage.down.try_recv().unwrap(), Down::Page { tag: 2, records, .. } if records.len() == 2)
     );
     stage.take(Up::Read {
         tag: 3,
         session: "missing".into(),
-        from: 0,
+        before: 1,
         limit: 1,
     });
     assert!(matches!(
@@ -520,11 +617,11 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
     stage.take(Up::Read {
         tag: 4,
         session,
-        from: 0,
+        before: 1,
         limit: PAGE_RECORDS + 1,
     });
     assert!(
-        matches!(stage.down.try_recv().unwrap(), Down::Failed { tag: 4, error } if error == "PageLimit")
+        matches!(stage.down.try_recv().unwrap(), Down::Failed { tag: 4, error } if error.code == "PageLimit")
     );
 
     let (registry, posts) = channel();
@@ -593,17 +690,20 @@ fn watch_replaces_its_sink_and_subscription_capacity_is_bounded() {
     for index in 0..SUBSCRIPTIONS {
         connection.take(Up::Subscribe {
             session: index.to_string(),
+            after: None,
         });
         posts.try_recv().unwrap();
         assert!(!connection.is_closed());
     }
     connection.take(Up::Subscribe {
         session: "0".into(),
+        after: None,
     });
     posts.try_recv().unwrap();
     assert!(!connection.is_closed(), "replacement needs no extra slot");
     connection.take(Up::Subscribe {
         session: "overflow".into(),
+        after: None,
     });
     assert!(connection.is_closed());
     assert!(!second.send(Down::Briefs { briefs: vec![] }));
@@ -638,36 +738,41 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
     };
     connection.take(Up::Subscribe {
         session: session.clone(),
+        after: None,
     });
     connection.take(Up::Prompt {
+        tag: 1,
         session: session.clone(),
         key: 1,
         text: "hello".into(),
         load: Vec::new(),
     });
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     loop {
-        let Down::Event { event, .. } = heard(&down) else {
-            panic!("event")
+        let event = match heard(&down) {
+            Down::Event { event, .. } => event,
+            Down::Done { .. } => continue,
+            other => panic!("event, got {other:?}"),
         };
         let done = matches!(&event, Event::Record { record, .. } if matches!(record.as_ref(), Record::Done(_)));
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
         if done {
             break;
         }
     }
     assert_eq!(mirror.glance.turns, 1);
     assert!(mirror.history().next() > 2);
-    while let Some(Want::Read { from, limit }) = mirror.want(true) {
+    let mut tag = 0;
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, true) {
         connection.take(Up::Read {
             tag: 2,
             session: session.clone(),
-            from,
+            before,
             limit,
         });
         loop {
             if let Down::Page { from, records, .. } = heard(&down) {
-                mirror.page(from, records);
+                mirror.page(tag, from, records, None, 0);
                 break;
             }
         }
@@ -681,14 +786,16 @@ fn unopened_prompt_is_refused_directly_without_a_subscription() {
     let mut stage = Stage::new();
     stage.hello();
     stage.take(Up::Prompt {
+        tag: 9,
         session: "missing".into(),
         key: 9,
         text: "keep me".into(),
         load: Vec::new(),
     });
-    assert!(matches!(stage.down.try_recv().unwrap(), Down::Event {
-        session, event: Event::Refused { client, key: 9, .. }
-    } if session == "missing" && client == CLIENT));
+    assert!(matches!(
+        stage.down.try_recv().unwrap(),
+        Down::Failed { tag: 9, .. }
+    ));
 }
 
 /// Where a session begins, and where each of its shells runs, are the
@@ -771,6 +878,7 @@ fn attendance(attended: bool) {
     let state = lh_session::fold::State::replay(&opening()).unwrap();
     let (mut machine, _) = lh_session::machine::Machine::new(config, state).unwrap();
     connection.take(Up::Prompt {
+        tag: 1,
         session: "root".into(),
         key: 1,
         text: "work".into(),
@@ -794,6 +902,7 @@ fn a_prompt_goes_with_its_files_and_the_files_of_a_profile_are_listed() {
     let session = stage.create();
 
     stage.take(Up::Prompt {
+        tag: 7,
         session: session.clone(),
         key: 7,
         text: "see @docs/notes".into(),
@@ -824,4 +933,38 @@ fn a_prompt_goes_with_its_files_and_the_files_of_a_profile_are_listed() {
     let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
     assert_eq!(names, ["review/notes"]);
     assert_eq!(files[0].about, "What review reads.");
+}
+
+#[test]
+fn prompt_refusal_is_delivered_via_down_failed_with_structured_wire_error() {
+    let mut stage = Stage::new();
+    stage.hello();
+    let session = stage.create();
+
+    stage.take(Up::Prompt {
+        tag: 42,
+        session: session.clone(),
+        key: 99,
+        text: "bad prompt".into(),
+        load: Vec::new(),
+    });
+    let Mail::Submit { mut taken, .. } = stage.registry.host().mail[&session].try_recv().unwrap()
+    else {
+        panic!("submit")
+    };
+    let error = lh_session::protocol::WireError::from(
+        &lh_core::Error::new("InvalidPrompt")
+            .with(lh_core::error::Fact::Told("empty or too large".into())),
+    );
+    assert!(taken.send(Err(error)));
+
+    let Down::Failed { tag, error } = stage.down.try_recv().unwrap() else {
+        panic!("expected Down::Failed")
+    };
+    assert_eq!(tag, 42);
+    assert_eq!(error.code, "InvalidPrompt");
+    assert!(!error.summary.contains('\n'));
+    assert!(
+        error.summary.contains("InvalidPrompt") || error.summary.contains("empty or too large")
+    );
 }

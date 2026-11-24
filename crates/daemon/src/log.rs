@@ -160,10 +160,68 @@ impl Log {
         Ok(())
     }
 
-    /// Up to `limit` records from `from` on.
-    pub fn read(&self, from: Seq, limit: usize) -> Result<Vec<Record>> {
-        let first = (from as usize).min(self.offsets.len() - 1);
-        let last = first.saturating_add(limit).min(self.offsets.len() - 1);
+    /// Up to `limit` records ending at `before`, bounded by `max_bytes`.
+    /// Always takes at least one record when `before > 0` and `limit > 0`,
+    /// checking each subsequent record's byte size before adding it so a
+    /// single oversized record never causes a page to exceed `RECORD_LIMIT`.
+    pub fn read_before(
+        &self,
+        before: Seq,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Seq, Vec<Record>)> {
+        let end = (before as usize).min(self.offsets.len() - 1);
+        if end == 0 || limit == 0 {
+            return Ok((end as Seq, Vec::new()));
+        }
+
+        let mut start = end;
+        let mut total = 0usize;
+        while start > 0 && (end - start) < limit {
+            let next = start - 1;
+            let size = (self.offsets[start] - self.offsets[next]) as usize;
+            if start < end && total.saturating_add(size) > max_bytes {
+                break;
+            }
+            total = total.saturating_add(size);
+            start = next;
+        }
+
+        let records = self.read_range(start, end)?;
+        Ok((start as Seq, records))
+    }
+
+    /// Records `after..len`, if within `max_records` and `max_bytes`.
+    /// Returns `Ok(None)` when `after` is out of range or exceeds either bound.
+    pub fn read_after(
+        &self,
+        after: Seq,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<Record>>> {
+        let len = self.offsets.len() - 1;
+        let first = after as usize;
+        if first > len {
+            return Ok(None);
+        }
+        if first == len {
+            return Ok(Some(Vec::new()));
+        }
+        if len - first > max_records {
+            return Ok(None);
+        }
+        let byte_len = (self.offsets[len] - self.offsets[first]) as usize;
+        if byte_len > max_bytes {
+            return Ok(None);
+        }
+
+        self.read_range(first, len).map(Some)
+    }
+
+    fn read_range(&self, first: usize, last: usize) -> Result<Vec<Record>> {
+        if first >= last {
+            return Ok(Vec::new());
+        }
 
         let mut bytes = vec![0; (self.offsets[last] - self.offsets[first]) as usize];
         self.file.read_exact_at(&mut bytes, self.offsets[first])?;

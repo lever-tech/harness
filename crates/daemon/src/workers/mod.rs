@@ -24,7 +24,13 @@ use lh_core::{
     error::{Error, Fact, Result},
     grant::Grant,
 };
-use lh_host::{cancel::Flag, clock::Clock, config::Config, http::Client, mcp::Servers};
+use lh_host::{
+    cancel::Flag,
+    clock::Clock,
+    config::{Config, LoadedFiles},
+    http::Client,
+    mcp::Servers,
+};
 use lh_session::{
     fold::State,
     machine::{Input, Job as CallJob, Outside, Request, ToolRequest},
@@ -35,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::Sender,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
@@ -43,9 +49,17 @@ use std::{
 
 pub struct Host {
     settings: Arc<Settings>,
-    /// What a change of profile read, until the session has taken it.
-    remade: Option<Arc<Settings>>,
+    /// Metadata of the configuration and prompt files last checked or loaded.
+    files: LoadedFiles,
+    /// Launch-time `--model` override, preserved across config refreshes and
+    /// cleared on an explicit `/profile` switch.
+    model_override: Option<String>,
+    /// What a change of profile read, until the session has taken it, and
+    /// whether adopting it came from an explicit `/profile` switch.
+    remade: Option<(Arc<Settings>, bool)>,
     request: Option<Job<u64>>,
+    /// Where the last request went: what a probe asks a route to.
+    endpoint: String,
     effect: Option<Job<String>>,
     agent: Option<Job<String>>,
     registry: Option<Registry>,
@@ -62,24 +76,14 @@ struct Settings {
     /// What the session's requests are named by to a provider's cache.
     key: String,
     clock: Clock,
-    servers: Servers,
-    /// Shared HTTP client so consecutive requests reuse kept-alive connections.
-    client: Mutex<Option<Arc<Client>>>,
+    servers: Arc<Servers>,
+    /// Private, transient ChatGPT routing state. Never logged or persisted.
+    affinity: Mutex<Option<String>>,
 }
 
 impl Settings {
     fn client(&self) -> Result<Arc<Client>> {
-        let mut slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(client) = slot.as_ref() {
-            return Ok(client.clone());
-        }
-        let client = Arc::new(Client::new(
-            self.config.profile.ca_file.as_deref(),
-            self.config.profile.proxy_env,
-            self.clock.clone(),
-        )?);
-        *slot = Some(client.clone());
-        Ok(client)
+        self.servers.client()
     }
 }
 
@@ -90,11 +94,53 @@ struct Job<K> {
     thread: JoinHandle<()>,
 }
 
+/// Spawns one worker thread with a cancellation flag, completion marker, and
+/// guaranteed terminal reply on panic or spawn failure.
+fn spawn_job<K: Clone + Send + 'static>(
+    name: &'static str,
+    key: K,
+    back: Handle,
+    work: impl FnOnce(K, &Flag, &Handle) -> Input + Send + 'static,
+    failed: fn(K, Error) -> Input,
+) -> Option<Job<K>> {
+    let cancel = Arc::new(Flag::new(false));
+    let flag = cancel.clone();
+    let completed = Arc::new(AtomicBool::new(false));
+    let done = completed.clone();
+    let id = key.clone();
+    let reply = back.clone();
+    let spawned = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let input = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(id.clone(), &flag, &reply)
+            })) {
+                Ok(input) => input,
+                Err(_) => failed(id, Error::new("WorkerPanicked")),
+            };
+            done.store(true, Ordering::Release);
+            reply.send(input);
+        });
+    match spawned {
+        Ok(thread) => Some(Job {
+            key,
+            cancel,
+            completed,
+            thread,
+        }),
+        Err(error) => {
+            back.send(failed(key, Error::from(error)));
+            None
+        }
+    }
+}
+
 impl Host {
     /// Binds effects to immutable resolved configuration, a session
     /// directory, and the record the session's log begins with.
     pub fn new(config: Config, directory: &Path, born: &Record, clock: Clock) -> Self {
-        let servers = Servers::configured(clock.clone(), &config);
+        let files = config.loaded_files().clone();
+        let servers = Arc::new(Servers::configured(clock.clone(), &config));
         Self {
             settings: Arc::new(Settings {
                 config,
@@ -102,14 +148,91 @@ impl Host {
                 key: request::key(born),
                 servers,
                 clock,
-                client: Mutex::new(None),
+                affinity: Mutex::new(None),
             }),
+            files,
+            model_override: None,
             remade: None,
             request: None,
+            endpoint: String::new(),
             effect: None,
             agent: None,
             registry: None,
         }
+    }
+
+    fn is_child(&self) -> bool {
+        self.registry
+            .as_ref()
+            .is_some_and(|registry| registry.parent.contains('/'))
+    }
+
+    /// Resolves `config` against the session's current directory, shells, and
+    /// grant without installing it yet.
+    fn resolve(&self, config: &Config, state: &State) -> Result<Remade> {
+        let directory = state.directory().ok_or(Error::new("InvalidSession"))?;
+        // A profile is read again for a session at rest: only the shells
+        // the profile has got since run where its record says, and no
+        // override of the session's start is read again.
+        let shells = lh_host::config::shells(config, state.shells(), &[], directory)?;
+
+        // A profile change is not a new session: its retries keep the
+        // spread of its own id.
+        let id = self
+            .registry
+            .as_ref()
+            .map(|registry| registry.parent.as_str())
+            .unwrap_or_default();
+        let (frame, mut machine) = open::framed(config, id);
+
+        // The tree and whatever binds the session from above stay: only
+        // its own layer is the profile's.
+        let mut grant = state
+            .grant()
+            .ok_or(Error::new("InvalidSession"))?
+            .as_ref()
+            .clone();
+        grant.layers[0] = machine.grant.own().clone();
+        machine.grant = grant;
+
+        Ok(Remade {
+            frame,
+            config: machine,
+            effort: config.effort(),
+            shells,
+            agent_descriptions: config.profile.agent_descriptions.clone(),
+        })
+    }
+
+    /// Preserves a launch-time `--model` override across config refreshes.
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model_override = model;
+        self
+    }
+
+    fn stage(&mut self, config: Config, from_switch: bool) {
+        let old = &self.settings;
+        // Reuse live MCP servers and HTTP client whenever server definitions
+        // and transport settings are unchanged.
+        let same_servers = old.config.profile.mcp_servers == config.profile.mcp_servers
+            && old.config.profile.ca_file == config.profile.ca_file
+            && old.config.profile.proxy_env == config.profile.proxy_env;
+        let servers = if same_servers {
+            old.servers.clone()
+        } else {
+            Arc::new(Servers::configured(old.clock.clone(), &config))
+        };
+        self.remade = Some((
+            Arc::new(Settings {
+                config,
+                directory: old.directory.clone(),
+                key: old.key.clone(),
+                clock: old.clock.clone(),
+                servers,
+                affinity: Mutex::new(None),
+            }),
+            from_switch,
+        ));
     }
     /// Gives asynchronous child calls the registry that owns this session.
     pub fn with_registry(mut self, parent: String, inbox: Sender<Post>) -> Self {
@@ -137,6 +260,7 @@ impl Workers for Host {
             back.send(request::failed(id, Error::new("WorkerLimit")));
             return;
         }
+        self.endpoint.clone_from(&request.frame.endpoint);
         self.request = request::start(self.settings.clone(), id, request, back);
     }
 
@@ -259,59 +383,90 @@ impl Workers for Host {
     fn remake(&mut self, profile: &str, state: &State) -> Result<Remade> {
         // An agent is carved out of the session that started it, which
         // alone says what profile it is of.
-        let child = |registry: &Registry| registry.parent.contains('/');
-
-        if self.registry.as_ref().is_some_and(child) {
+        if self.is_child() {
             let why = "only a session a person began changes its profile";
             return Err(Error::new("NotARootSession").with(Fact::Reason(why.into())));
         }
 
-        let old = &self.settings;
         let profile = Some(profile).filter(|profile| !profile.is_empty());
+        let mut config = Config::load(&self.settings.config.path, profile)?;
+        config.auto = self.settings.config.auto;
+
+        let remade = self.resolve(&config, state)?;
+        self.stage(config, true);
+
+        Ok(remade)
+    }
+
+    /// Checks whether any loaded configuration file changed on disk and, if
+    /// this root session's effective configuration changed, stages the updated
+    /// profile for adoption. Editing unrelated profiles, theme, or keys is a
+    /// no-op that keeps live MCP servers and avoids duplicate frames.
+    ///
+    /// As with `remake` and session resume, shells the session already has
+    /// keep their resolved launch target/cwd (`lh_host::config::shells`), while
+    /// added or removed shells take effect immediately.
+    fn refresh(&mut self, state: &State) -> Result<Option<Remade>> {
+        if self.is_child() || !self.files.changed() {
+            return Ok(None);
+        }
+
+        let old = &self.settings;
+        let profile = state
+            .settings()
+            .map(|settings| settings.profile.as_str())
+            .filter(|profile| !profile.is_empty());
 
         let mut config = Config::load(&old.config.path, profile)?;
         config.auto = old.config.auto;
+        if let Some(model) = &self.model_override {
+            config.profile.id = model.clone();
+        }
 
-        let directory = state.directory().ok_or(Error::new("InvalidSession"))?;
-        // A profile is read again for a session at rest: only the shells
-        // the profile has got since run where its record says, and no
-        // override of the session's start is read again.
-        let shells = lh_host::config::shells(&config, state.shells(), &[], directory)?;
+        // Preserve `--effort`, `/effort <level>`, and `/effort off` overrides
+        // across repeated edits as long as the updated profile still offers
+        // that effort.
+        let current_effort = state.settings().and_then(|settings| settings.effort);
+        let effort_overridden =
+            old.config.effort.is_some() || current_effort != old.config.profile.effort;
+        let desired_effort = if effort_overridden {
+            match current_effort {
+                Some(effort) if config.set_effort(effort).is_ok() => Some(effort),
+                None => None,
+                Some(_) => config.profile.effort,
+            }
+        } else {
+            config.profile.effort
+        };
 
-        // A profile change is not a new session: its retries keep the
-        // spread of its own id.
-        let id = self
-            .registry
-            .as_ref()
-            .map(|registry| registry.parent.as_str())
-            .unwrap_or_default();
-        let (frame, mut machine) = open::framed(&config, id);
+        let mut remade = self.resolve(&config, state)?;
+        remade.effort = desired_effort;
 
-        // The tree and whatever binds the session from above stay: only
-        // its own layer is the profile's.
-        let mut grant = state
-            .grant()
-            .ok_or(Error::new("InvalidSession"))?
-            .as_ref()
-            .clone();
-        grant.layers[0] = machine.grant.own().clone();
-        machine.grant = grant;
+        let same_frame = state.frame() == Some(&remade.frame);
+        let same_grant = state.grant().map(Arc::as_ref) == Some(&remade.config.grant);
+        let same_shells = state.shells() == remade.shells;
+        let same_effort = current_effort == remade.effort;
+        let same_agent_descriptions = state
+            .settings()
+            .map(|settings| &settings.agent_descriptions)
+            == Some(&remade.agent_descriptions);
+        let same_profile = old.config.name == config.name
+            && old.config.profile == config.profile
+            && old.config.prompts == config.prompts;
 
-        let servers = Servers::configured(old.clock.clone(), &config);
-        self.remade = Some(Arc::new(Settings {
-            config,
-            directory: old.directory.clone(),
-            key: old.key.clone(),
-            clock: old.clock.clone(),
-            servers,
-            client: Mutex::new(None),
-        }));
+        if same_frame
+            && same_grant
+            && same_shells
+            && same_effort
+            && same_agent_descriptions
+            && same_profile
+        {
+            self.files = config.loaded_files().clone();
+            return Ok(None);
+        }
 
-        Ok(Remade {
-            frame,
-            config: machine,
-            shells,
-        })
+        self.stage(config, false);
+        Ok(Some(remade))
     }
 
     /// The shell `name` of the profile, resolved where the session already
@@ -325,7 +480,11 @@ impl Workers for Host {
         previous_cwd: Option<&Path>,
         state: &State,
     ) -> Result<Shell> {
-        let settings = self.remade.as_ref().unwrap_or(&self.settings);
+        let settings = self
+            .remade
+            .as_ref()
+            .map(|(s, _)| s)
+            .unwrap_or(&self.settings);
         let launch_dir = state.directory().ok_or(Error::new("InvalidSession"))?;
         let target = match words.is_empty() {
             true => None,
@@ -342,17 +501,32 @@ impl Workers for Host {
         )
     }
 
-    fn loaded(&mut self, prompt: &mut String, load: &[String]) -> Result<()> {
-        load::along(&self.settings, prompt, load)
+    fn loaded(
+        &mut self,
+        prompt: &mut String,
+        files: &mut Vec<lh_core::media::Media>,
+        load: &[String],
+    ) -> Result<()> {
+        load::along(&self.settings, prompt, files, load)
     }
 
     /// Calls and requests that begin from now on are the new profile's.
     fn adopt(&mut self, taken: bool) {
-        if let Some(settings) = self.remade.take()
+        if let Some((settings, from_switch)) = self.remade.take()
             && taken
         {
+            if from_switch {
+                self.model_override = None;
+            }
+            self.files = settings.config.loaded_files().clone();
             self.settings = settings;
         }
+    }
+
+    fn reachable(&mut self) -> bool {
+        let client = self.settings.client().ok();
+
+        lh_host::network::reachable(client.and_then(|client| client.peer(&self.endpoint)))
     }
 }
 

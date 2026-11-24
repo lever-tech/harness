@@ -200,15 +200,15 @@ fn undo_redo_and_paste() {
     let mut editor = Composer::new();
     typing(&mut editor, "one");
     editor.paste("\n世界\x1b[2J\t\0\r").unwrap();
-    assert_eq!(editor.text(), "one\n世界[2J");
+    assert_eq!(editor.text(), "one\n世界[2J\n");
     typing(&mut editor, "two");
     for (key, expected) in [
-        ("ctrl+z", "one\n世界[2J|"),
+        ("ctrl+z", "one\n世界[2J\n|"),
         ("ctrl+z", "one|"),
         ("ctrl+z", "|"),
         ("ctrl+shift+z", "one|"),
-        ("ctrl+shift+z", "one\n世界[2J|"),
-        ("ctrl+shift+z", "one\n世界[2Jtwo|"),
+        ("ctrl+shift+z", "one\n世界[2J\n|"),
+        ("ctrl+shift+z", "one\n世界[2J\ntwo|"),
     ] {
         press(&mut editor, key);
         assert_at(&mut editor, expected);
@@ -216,8 +216,27 @@ fn undo_redo_and_paste() {
     press(&mut editor, "left");
     typing(&mut editor, "X");
     press(&mut editor, "ctrl+z");
-    assert_at(&mut editor, "one\n世界[2Jtw|o");
+    assert_at(&mut editor, "one\n世界[2J\ntw|o");
     typing(&mut editor, "Y");
     press(&mut editor, "ctrl+shift+z");
-    assert_at(&mut editor, "one\n世界[2JtwY|o");
+    assert_at(&mut editor, "one\n世界[2J\ntwY|o");
+}
+
+/// Single-line composers ignore newline chords and turn pasted newlines into spaces.
+#[test]
+fn single_line_ignores_newlines_and_flattens_paste() {
+    let mut editor = Composer::single_line();
+    typing(&mut editor, "hello");
+    assert!(!press(&mut editor, "enter"));
+    assert!(!press(&mut editor, "ctrl+j"));
+    assert!(!press(&mut editor, "ctrl+m"));
+    assert_at(&mut editor, "hello|");
+
+    editor.paste("\r\nworld\nagain\rdone").unwrap();
+    assert_at(&mut editor, "hello world again done|");
+
+    // Multiline composers normalize CR, CRLF and LF alike to LF.
+    let mut multi = Composer::new();
+    multi.paste("a\rb\r\nc\nd").unwrap();
+    assert_at(&mut multi, "a\nb\nc\nd|");
 }

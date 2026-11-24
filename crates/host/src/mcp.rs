@@ -104,19 +104,6 @@ impl Target<'_> {
             Self::Http(remote) => Settings::Http(remote.clone()),
         }
     }
-
-    fn start(
-        self,
-        name: &str,
-        until: Until<'_>,
-        clock: &Clock,
-        context: Option<&credentials::Context>,
-    ) -> Result<Server, Failure> {
-        match self {
-            Self::Stdio(launch) => Server::start(name, launch, until, clock),
-            Self::Http(remote) => Server::remote(remote, name, context, until, clock),
-        }
-    }
 }
 impl Launch<'_> {
     fn settings(&self) -> Settings {
@@ -194,16 +181,32 @@ pub(crate) trait Transport: Send {
     fn close(&mut self);
 }
 
+/// Stable cryptographic identity for same-principal OAuth token rotation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub binding: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub login_id: String,
+}
+
+pub(crate) type Headers = Vec<(String, String)>;
+
 /// What proves us to one server. Knows credentials, not messages.
 pub(crate) trait Credentials: Send {
-    fn headers(&mut self, until: Until<'_>) -> Result<Vec<(String, String)>, Failure>;
+    fn headers(&mut self, until: Until<'_>) -> Result<Headers, Failure>;
     fn refused(&mut self, challenge: &str);
+    fn acquire(&mut self, until: Until<'_>) -> Result<(Headers, Option<Identity>), Failure> {
+        let headers = self.headers(until)?;
+        Ok((headers, None))
+    }
 }
 
 /// The lazy servers owned by one host, serialized individually, never across I/O.
 pub struct Servers {
     clock: Clock,
     context: Option<credentials::Context>,
+    client: Mutex<Option<Arc<crate::http::Client>>>,
     running: Mutex<BTreeMap<String, Arc<Mutex<Option<Server>>>>>,
 }
 
@@ -218,10 +221,6 @@ struct Server {
     healthy: bool,
     #[cfg(test)]
     stdio: Option<Arc<Mutex<stdio::Stdio>>>,
-}
-/// The legacy runtime's model view of a result.
-pub fn content(result: &Value) -> (String, bool) {
-    describe::content(result)
 }
 /// The model-facing tool catalog.
 pub fn listing<'a>(tools: impl IntoIterator<Item = &'a Tool>, dropped: usize) -> String {

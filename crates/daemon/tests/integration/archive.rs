@@ -24,10 +24,16 @@ fn sessions(dir: &Dir) -> PathBuf {
 }
 
 fn owner(dir: &Dir) -> Sender<Post> {
+    owner_with(dir, 64)
+}
+
+/// An owner that runs `most` filesystem jobs at once.
+fn owner_with(dir: &Dir, most: usize) -> Sender<Post> {
     let root = sessions(dir);
     lh_host::file::create_dir(&root).unwrap();
 
-    let (registry, posts) = Registry::new(root, Threads, 8);
+    let (mut registry, posts) = Registry::new(root, Threads, 8);
+    registry.fs_most(most);
     let inbox = registry.inbox();
 
     thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
@@ -110,7 +116,8 @@ fn begun_named(inbox: &Sender<Post>, id: &str) -> (String, String) {
     begun_with(inbox, Some(id))
 }
 
-fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
+/// A session with no turn yet.
+fn created(inbox: &Sender<Post>, id: Option<&str>) -> String {
     let (sender, made) = channel();
     let create = Post::Create {
         tree: None,
@@ -121,7 +128,12 @@ fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
         reply: sender.into(),
     };
     inbox.send(create).ok().unwrap();
-    let root = heard(&made).unwrap();
+
+    heard(&made).unwrap()
+}
+
+fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
+    let root = created(inbox, id);
 
     // An agent of it, which has answered.
     let (told, said) = reply();
@@ -173,6 +185,24 @@ fn leftovers_from_a_daemon_that_died_are_gone_at_the_next_start() {
 }
 
 #[test]
+fn past_the_filesystem_limit_nothing_on_disk_moves() {
+    let dir = Dir::new();
+    let inbox = owner_with(&dir, 0);
+    let (kept, away) = (created(&inbox, None), created(&inbox, None));
+    archive(&inbox, &away, false).unwrap();
+
+    assert_eq!(delete(&inbox, &kept).unwrap_err().name(), "FsBusy");
+    assert_eq!(fork(&inbox, &kept).unwrap_err().name(), "FsBusy");
+    assert_eq!(archive(&inbox, &away, true).unwrap_err().name(), "FsBusy");
+
+    let leftovers = std::fs::read_dir(dir.0.path()).unwrap();
+    assert_eq!(leftovers.count(), 2, "sessions and archive only");
+    assert!(sessions(&dir).join(&kept).is_dir());
+    assert!(dir.0.path().join("archive").join(&away).is_dir());
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
 fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     let dir = Dir::new();
     let inbox = owner(&dir);
@@ -197,7 +227,10 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     // Nobody knows it any more: a view of it is told so, and it is not
     // put away twice.
     let (view, events) = channel();
-    let mail = Mail::Subscribe(view.into());
+    let mail = Mail::Subscribe {
+        after: None,
+        view: view.into(),
+    };
     let post = Post::Mail {
         id: root.clone(),
         mail,
@@ -207,7 +240,7 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     let Event::Fault(fault) = heard(&events) else {
         panic!("a fault");
     };
-    assert!(fault.starts_with("UnknownSession"), "{fault}");
+    assert!(fault.code.starts_with("UnknownSession"), "{fault}");
     assert_eq!(
         archive(&inbox, &root, false).unwrap_err().name(),
         "UnknownSession"
@@ -446,4 +479,39 @@ fn an_off_list_root_is_deleted_by_its_exact_id() {
     assert!(!root.exists());
 
     inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn shutdown_cancels_and_joins_in_flight_fs_worker_cleanly() {
+    let dir = Dir::new();
+    let root = sessions(&dir);
+    lh_host::file::create_dir(&root).unwrap();
+
+    let (registry, posts) = Registry::new(root.clone(), Threads, 8);
+    let inbox = registry.inbox();
+    let thread = thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
+
+    let (id, _) = begun(&inbox);
+    let (reply_tx, reply_rx) = channel();
+    inbox
+        .send(Post::Fork {
+            id,
+            reply: reply_tx.into(),
+        })
+        .unwrap();
+    inbox.send(Post::Close).unwrap();
+
+    // Joining the registry thread guarantees `Registry::drop` -> `FsJobs::drop`
+    // has cancelled and joined the FS worker before returning.
+    thread.join().unwrap();
+
+    // The fork either finished cleanly before cancel or was cancelled cleanly;
+    // either way no partial `.fork-*` directory remains beside `sessions`.
+    let _ = reply_rx.try_recv();
+    let leftovers: Vec<_> = std::fs::read_dir(dir.0.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".fork-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover partial fork: {leftovers:?}");
 }

@@ -7,11 +7,12 @@ pub mod sse;
 
 use lh_core::{
     base64, compaction, conversation, diagnostic, digest, error, json, media, model, record, text,
-    time, url, usage,
+    time, usage,
 };
 
 pub mod anthropic;
 pub mod chat;
+pub mod gemini;
 pub mod responses;
 
 pub mod request;
@@ -44,18 +45,22 @@ pub(crate) fn thinking(block: &Value) -> bool {
 /// The name a backend reads a replayed reply's reasoning under. On the chat
 /// wire, most take `reasoning`; a gateway whose thinking mode checks every
 /// assistant message takes `reasoning_content`, present even when the reply
-/// had no reasoning text.
+/// had no reasoning text. Google's takes none back: it asks for thinking in
+/// `thinking_config` and streams its summaries as `<thought>` text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Reasoning {
     #[default]
     Text,
     Content,
+    Gemini,
 }
 impl Reasoning {
-    pub(crate) fn field(self) -> &'static str {
+    /// `None` where the backend takes no reasoning text back.
+    pub(crate) fn field(self) -> Option<&'static str> {
         match self {
-            Self::Text => "reasoning",
-            Self::Content => "reasoning_content",
+            Self::Text => Some("reasoning"),
+            Self::Content => Some("reasoning_content"),
+            Self::Gemini => None,
         }
     }
 }
@@ -90,6 +95,98 @@ fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
     }
     out.push_str(text);
     Ok(())
+}
+
+/// Parses an SSE event whose JSON payload names its own `type`, verifies
+/// that any explicit SSE `event:` header matches that `type`, and passes the
+/// parsed value and borrowed `type` name to `handle`.
+pub(crate) fn typed_event<T>(
+    event: &Event,
+    handle: impl FnOnce(&Value, &str) -> Result<T>,
+) -> Result<T> {
+    let value = crate::json::value(&event.data)?;
+    let name = crate::json::text(&value, "type")?;
+    if !matches!(event.name.as_str(), "" | "message") && event.name != name {
+        return Err(Error::new("InvalidStream"));
+    }
+    handle(&value, name)
+}
+
+/// Rejects a completed reply that carries neither non-whitespace text nor any
+/// tool call.
+pub(crate) fn ensure_non_empty(message: &Message) -> Result<()> {
+    let blank = message
+        .content
+        .as_deref()
+        .is_none_or(|text| text.trim().is_empty());
+    if blank && message.tool_calls.is_empty() {
+        return Err(Error::new(Error::EMPTY_RESPONSE));
+    }
+    Ok(())
+}
+
+/// Renders an optional leading text part followed by each file attachment
+/// (preceded by an optional label prefix) using the wire's text type and
+/// file-part encoder.
+pub(crate) fn media_parts<'a>(
+    text_type: &str,
+    text: Option<&str>,
+    files: impl IntoIterator<Item = (Option<String>, &'a media::Media)>,
+    urls: &mut Urls,
+    render: impl Fn(&media::Media, &str) -> Value,
+) -> Vec<Value> {
+    let part = |text: &str| json!({"type": text_type, "text": text});
+    let mut parts: Vec<Value> = text.map(part).into_iter().collect();
+    for (prefix, file) in files {
+        if let Some(prefix) = prefix {
+            parts.push(part(&(prefix + &file.label())));
+        }
+        let url = urls.url(&file.sha256);
+        parts.push(render(file, &url));
+    }
+    parts
+}
+
+/// Accumulates files (and optional result blocks) across consecutive
+/// `Role::Tool` messages, flushing them into one trailing user message when the
+/// batch ends.
+#[derive(Default)]
+pub(crate) struct ToolBatch<'a> {
+    blocks: Vec<Value>,
+    files: Vec<(String, &'a media::Media)>,
+}
+
+impl<'a> ToolBatch<'a> {
+    pub(crate) fn push_block(&mut self, block: Value) {
+        self.blocks.push(block);
+    }
+
+    pub(crate) fn push_files(&mut self, id: &str, files: &'a [media::Media]) {
+        self.files
+            .extend(files.iter().map(|file| (format!("call {id}: "), file)));
+    }
+
+    /// Flushes into `prefix` and `wired` when `messages[index]` ends a
+    /// `Role::Tool` run and there is anything to emit.
+    pub(crate) fn flush_if_end(
+        &mut self,
+        messages: &[Message],
+        index: usize,
+        prefix: &mut Prefix,
+        wired: &mut Vec<Value>,
+        render: impl FnOnce(std::vec::Drain<'_, (String, &'a media::Media)>) -> Vec<Value>,
+    ) {
+        let end = messages[index].role == Role::Tool
+            && messages.get(index + 1).is_none_or(|m| m.role != Role::Tool);
+        if !end || (self.blocks.is_empty() && self.files.is_empty()) {
+            return;
+        }
+        let mut content = std::mem::take(&mut self.blocks);
+        content.extend(render(self.files.drain(..)));
+        let value = json!({"role": "user", "content": content});
+        prefix.add(&value);
+        wired.push(value);
+    }
 }
 fn index(value: &Value, key: &str) -> Result<usize> {
     crate::json::field(value, key)?
@@ -171,7 +268,7 @@ impl Prefix {
 /// Where a request goes and what it carries besides the tools and the
 /// conversation. `cache_key` routes every turn of a session to the same
 /// prompt cache, where the wire has one; `cache_ttl` is how long Claude keeps
-/// it; `reasoning` is how the backend wants a reply's thinking named back.
+/// it; `reasoning` is how the backend asks for thinking and takes it back.
 #[derive(Clone, Copy, Default)]
 pub struct Target<'a> {
     pub endpoint: &'a str,
@@ -192,7 +289,7 @@ pub struct Request {
     /// Replies whose reasoning this request leaves out: a seal that does not
     /// go, or, on Claude, thinking after a changed prefix. Chat counts a reply
     /// after a changed prefix only when it has no reasoning text, since the
-    /// text goes instead.
+    /// text goes instead; on Gemini, which takes no text, any reply with it.
     pub unsent: usize,
 }
 /// Checks a recorded message's provider state, if it has one: Responses'
@@ -206,6 +303,7 @@ fn check(message: &Message) -> Result<()> {
         Wire::OpenaiResponses => responses::validate_replay(message),
         Wire::ChatCompletions => chat::validate_replay(message),
         Wire::AnthropicMessages => anthropic::validate_replay(message),
+        Wire::GeminiInteractions => gemini::validate_replay(message),
     }
 }
 /// The request body to `to`. `digest` hashes the prefix and the call IDs
@@ -232,7 +330,7 @@ pub(crate) fn request(
         .map(|m| seals(wire, endpoint, model, m))
         .collect();
     let unsent = (messages.iter().zip(&seals))
-        .filter(|(m, sealed)| !**sealed && drops(wire, m))
+        .filter(|(m, sealed)| !**sealed && drops(wire, to.reasoning, m))
         .count();
     let left = |(m, sealed): (&Message, &bool)| m.provider_state.is_some() && !sealed;
     let messages: Cow<[Message]> = match messages.iter().zip(&seals).any(left) {
@@ -259,6 +357,7 @@ pub(crate) fn request(
             }
         }
         Wire::AnthropicMessages => anthropic::request(to, tools, &messages, urls, digest)?,
+        Wire::GeminiInteractions => gemini::request(to, tools, &messages, urls, digest)?,
     };
     request.unsent += unsent;
 
@@ -273,27 +372,62 @@ pub(crate) fn request(
 
     Ok(request)
 }
+const CHAT_RESERVED: &[&str] = &[
+    "extra_body",
+    "max_tokens",
+    "messages",
+    "model",
+    "reasoning_effort",
+    "stream",
+    "stream_options",
+    "tools",
+];
+const RESPONSES_RESERVED: &[&str] = &[
+    "include",
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "model",
+    "parallel_tool_calls",
+    "prompt_cache_key",
+    "reasoning",
+    "store",
+    "stream",
+    "tools",
+];
+const ANTHROPIC_RESERVED: &[&str] = &[
+    "cache_control",
+    "max_tokens",
+    "messages",
+    "model",
+    "output_config",
+    "stream",
+    "system",
+    "tools",
+];
+const GEMINI_RESERVED: &[&str] = &[
+    "generation_config",
+    "input",
+    "model",
+    "store",
+    "stream",
+    "system_instruction",
+    "tools",
+];
+
+pub fn reserved_keys(wire: Wire) -> &'static [&'static str] {
+    match wire {
+        Wire::ChatCompletions => CHAT_RESERVED,
+        Wire::OpenaiResponses => RESPONSES_RESERVED,
+        Wire::AnthropicMessages => ANTHROPIC_RESERVED,
+        Wire::GeminiInteractions => GEMINI_RESERVED,
+    }
+}
+
 /// Body fields the harness writes itself: those of a request with every
 /// option set. `extra_body` may not replace them.
 pub fn reserved(wire: Wire, key: &str) -> bool {
-    let effort = Some(Effort::High);
-    let system = Message::text(Role::System, "-".into());
-    let to = Target {
-        max_tokens: Some(1),
-        effort,
-        ..Target::default()
-    };
-    // Only the keys matter here, not what the prefix hashes to.
-    let digest: Digest = |_| [0; 32];
-    let body = request(
-        wire,
-        &to,
-        vec![json!({})],
-        &[system],
-        &mut Urls::default(),
-        digest,
-    );
-    body.is_ok_and(|request| request.body.get(key).is_some())
+    reserved_keys(wire).contains(&key)
 }
 
 /// Whether `message`'s seal, the provider's own copy, goes in a request to
@@ -311,19 +445,22 @@ fn seals(wire: Wire, endpoint: &str, model: &str, message: &Message) -> bool {
         || summary(replay).unwrap_or_default() == message.reasoning.as_deref().unwrap_or("");
     replay.endpoint == endpoint
         && replay.wire == wire
-        && (wire == Wire::AnthropicMessages || replay.model == model)
+        && (matches!(wire, Wire::AnthropicMessages | Wire::GeminiInteractions)
+            || replay.model == model)
         && said
         && check(message).is_ok()
 }
 /// Whether `message` loses reasoning when its seal does not go: Responses
 /// and Claude send reasoning only in their own seal, so every other reply
 /// with reasoning counts. Chat sends reasoning as text, so only a sealed
-/// reply with no reasoning text counts.
-fn drops(wire: Wire, message: &Message) -> bool {
+/// reply with no reasoning text counts, except to Gemini, which takes none.
+fn drops(wire: Wire, reasoning: Reasoning, message: &Message) -> bool {
     let sealed = (message.provider_state.as_ref())
         .is_some_and(|r| r.wire == Wire::ChatCompletions || summary(r).is_some());
     match wire {
-        Wire::ChatCompletions => sealed && message.reasoning.is_none(),
+        Wire::ChatCompletions if reasoning != Reasoning::Gemini => {
+            sealed && message.reasoning.is_none()
+        }
         _ => sealed || message.reasoning.is_some(),
     }
 }
@@ -333,6 +470,7 @@ fn summary(replay: &Replay) -> Option<String> {
     match replay.wire {
         Wire::OpenaiResponses => responses::summary(replay),
         Wire::AnthropicMessages => anthropic::summary(replay),
+        Wire::GeminiInteractions => gemini::summary(replay),
         Wire::ChatCompletions => None,
     }
 }
@@ -412,8 +550,66 @@ mod tests {
     #[test]
     fn a_replys_reasoning_goes_in_the_field_its_backend_reads() {
         assert_eq!(Reasoning::default(), Reasoning::Text);
-        assert_eq!(Reasoning::Text.field(), "reasoning");
-        assert_eq!(Reasoning::Content.field(), "reasoning_content");
+        assert_eq!(Reasoning::Text.field(), Some("reasoning"));
+        assert_eq!(Reasoning::Content.field(), Some("reasoning_content"));
+        assert_eq!(Reasoning::Gemini.field(), None);
+        for (endpoint, reasoning) in [
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                Reasoning::Gemini,
+            ),
+            (
+                "https://opencode.ai/zen/v1/chat/completions",
+                Reasoning::Content,
+            ),
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                Reasoning::Text,
+            ),
+        ] {
+            let dialect = model::Dialect::detect(Wire::ChatCompletions, endpoint);
+            assert_eq!(request::reasoning(dialect), reasoning);
+        }
+        assert_eq!(request::reasoning(model::Dialect::ChatGpt), Reasoning::Text);
+    }
+
+    #[test]
+    fn reserved_lists_match_full_request_top_level_keys_for_every_wire() {
+        let system = Message::text(Role::System, "-".into());
+        let digest: Digest = |_| [0; 32];
+
+        for wire in Wire::ALL {
+            let mut actual = std::collections::BTreeSet::new();
+            for reasoning in [Reasoning::Text, Reasoning::Content, Reasoning::Gemini] {
+                let to = Target {
+                    max_tokens: Some(1),
+                    effort: Some(Effort::High),
+                    reasoning,
+                    ..Target::default()
+                };
+                let built = request(
+                    wire,
+                    &to,
+                    vec![json!({})],
+                    std::slice::from_ref(&system),
+                    &mut Urls::default(),
+                    digest,
+                )
+                .unwrap();
+                actual.extend(built.body.as_object().unwrap().keys().cloned());
+            }
+            let actual: Vec<&str> = actual.iter().map(String::as_str).collect();
+
+            assert_eq!(actual, reserved_keys(wire), "wire {wire:?}");
+            for key in &actual {
+                assert!(
+                    reserved(wire, key),
+                    "missing reserved key {key} on {wire:?}"
+                );
+            }
+            assert!(!reserved(wire, "temperature"));
+            assert!(!reserved(wire, "unknown_extra_field"));
+        }
     }
 }
 

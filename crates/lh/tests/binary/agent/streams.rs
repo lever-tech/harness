@@ -1,8 +1,8 @@
-/// Chat and Responses continue a broken stream from the text it showed;
-/// Claude has no reply to continue from, so a broken stream drops what it
-/// showed and the retry sends the same request.
+/// Every wire drops what a broken stream showed and retries with the exact
+/// same request body so prompt caches stay intact and no backend sees a
+/// trailing assistant turn.
 #[test]
-fn broken_stream_continues_from_the_text_already_shown() {
+fn broken_stream_drops_shown_text_and_retries_same_request_on_every_wire() {
     for wire in WIRES {
         let truncated = match wire {
             "chat_completions" => cut(json!({"content":"shown-text"})),
@@ -14,29 +14,15 @@ fn broken_stream_continues_from_the_text_already_shown() {
             _ => claude_cut(),
         };
         let replies = vec![response(&truncated), response(&stream(wire, None))];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire}));
+        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}}}));
         let output = run_in(tmp.path());
         assert!(output.status.success(), "{wire}: {}", stderr(&output));
         assert_eq!(kinds(&output, "attempt"), 2, "{wire}");
         let requests = peer.finish();
         assert_eq!(requests.len(), 2, "{wire}");
-        if wire == "anthropic_messages" {
-            assert_eq!(kinds(&output, "dropped"), 1);
-            assert_eq!(requests[0].body, requests[1].body);
-            assert!(!logged(tmp.path()).contains("shown-text"));
-            continue;
-        }
-        // The second attempt sends the shown text back as an assistant message.
-        let body = body(&requests[1]);
-        let input = body.get("messages").or(body.get("input")).unwrap();
-        let last = input.as_array().unwrap().last().unwrap();
-        assert_eq!(last["role"], "assistant", "{wire}");
-        assert!(last.to_string().contains("shown-text"), "{wire}");
-        let log = log(tmp.path());
-        let assistant = answers(&log);
-        assert_eq!(assistant.len(), 2, "{wire}");
-        assert_eq!(assistant[0]["message"]["content"], "shown-text", "{wire}");
-        assert!(assistant[0]["usage"].is_null());
+        assert_eq!(kinds(&output, "dropped"), 1, "{wire}");
+        assert_eq!(requests[0].body, requests[1].body, "{wire}");
+        assert!(!logged(tmp.path()).contains("shown-text"), "{wire}");
     }
 }
 fn claude_cut() -> String {
@@ -52,7 +38,7 @@ fn claude_cut() -> String {
 #[test]
 fn a_broken_claude_stream_out_of_retries_drops_nothing_more() {
     let replies = vec![response(&claude_cut()); 1 + RETRIES];
-    let (tmp, peer) = fixture(replies, json!({"wire":"anthropic_messages"}));
+    let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":"anthropic_messages"}}}));
     let output = run_in(tmp.path());
     assert_eq!(output.status.code(), Some(1));
     // Each retry follows a drop, the last attempt none: a drop comes after the
@@ -87,14 +73,16 @@ fn a_broken_claude_stream_out_of_retries_drops_nothing_more() {
 }
 
 #[test]
-fn reasoning_only_truncation_continues() {
+fn reasoning_only_truncation_drops_and_retries_unchanged() {
     let truncated = cut(json!({"reasoning":"half a thought"}));
     let (tmp, peer) = fixture(vec![response(&truncated), response(&chat(None))], json!({}));
-    assert!(run_in(tmp.path()).status.success());
-    let body = body(&peer.finish()[1]);
-    let last = body["messages"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(last["role"], "assistant");
-    assert_eq!(last["reasoning"], "half a thought");
+    let output = run_in(tmp.path());
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(kinds(&output, "dropped"), 1);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, requests[1].body);
+    assert!(!logged(tmp.path()).contains("half a thought"));
 }
 
 /// Blank final replies, and on Chat a completed reply of only a thought, are
@@ -110,7 +98,7 @@ fn blank_final_replies_retry_without_changing_history_on_each_wire() {
             _ => answer(wire, " \t\n "),
         };
         let replies = vec![answer(wire, ""), blank, answer(wire, "usable answer")];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire,"retry_budget_s":5}));
+        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}},"retry_budget_s":5}));
         lh_testkit::succeeded(&run(tmp.path(), "answer"));
         let requests = peer.stop();
         assert_eq!(requests.len(), 3, "{wire}");

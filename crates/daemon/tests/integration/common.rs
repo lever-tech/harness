@@ -71,7 +71,7 @@ pub fn opening() -> Vec<Record> {
         {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
          "directory": "/", "created_ms": 1},
         {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
-         "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
+         "model": "m", "max_tokens": null, "instructions": "be brief",
          "tools": [{"name": "shell", "parameters": {"properties": {}}}],
          "extra_body": null, "cache_ttl": null},
     ]);
@@ -88,7 +88,7 @@ pub fn grant(auto: bool) -> lh_core::grant::Grant {
         },
         lh_core::grant::Layer {
             profile: "default".into(),
-            agents: [("reviewer".into(), lh_core::grant::Edge::Carved)].into(),
+            agents: ["reviewer".into()].into(),
             ..Default::default()
         },
     )
@@ -150,6 +150,7 @@ pub fn prompt(key: u64, text: &str) -> Mail {
         client: CLIENT.into(),
         key,
         text: text.into(),
+        files: Vec::new(),
         origin: InputOrigin::View,
     })
 }
@@ -255,6 +256,7 @@ impl Host for Threads {
                     effort: None,
                     shells: None,
                     off: std::collections::BTreeMap::new(),
+                    agent_descriptions: std::collections::BTreeMap::new(),
                 }));
 
                 let mut config = config();

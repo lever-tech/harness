@@ -364,29 +364,24 @@ fn sources(session: &Session) -> Vec<Outside> {
 }
 
 #[test]
-fn a_file_is_frozen_by_the_host_before_the_gate_and_the_gate_sees_the_value() {
+fn an_attachment_in_objects_resolves_directly_without_freeze_and_enforces_value_limit() {
     let (mut session, file) = attached();
+    let expected = file
+        .value_ref()
+        .expect("attachment fits within VALUE_LIMIT");
     session.prompt("use it");
     reply(
         &mut session,
         vec![call("c", json!({"command": "wc", "load": "note.pdf"}))],
     );
 
-    assert_eq!(sources(&session), [Outside::Attachment(file.file())]);
-    assert!(!session.has(|effect| matches!(effect, Effect::Consult { .. })));
-    assert!(policy(&session, "c").is_none());
-
-    session.feed(Input::Frozen {
-        call: "c".into(),
-        frozen: Ok(vec![value(7)]),
-    });
-
-    // The program is shown the frozen value, not a name it would resolve.
+    // Already in `objects/`: resolves directly to `Consult` with no `Freeze`.
+    assert!(!session.has(|effect| matches!(effect, Effect::Freeze { .. })));
     let input = session.effects.iter().find_map(|effect| match effect {
         Effect::Consult { input, .. } => Some(input.clone()),
         _ => None,
     });
-    let loads = json!([stdin("note.pdf", value(7))]);
+    let loads = json!([stdin("note.pdf", expected.clone())]);
     assert_eq!(input.unwrap()["loads"], loads);
 
     session.feed(Input::Ruled {
@@ -399,10 +394,43 @@ fn a_file_is_frozen_by_the_host_before_the_gate_and_the_gate_sees_the_value() {
 
     assert_eq!(
         policy(&session, "c").unwrap().loads,
-        [stdin("note.pdf", value(7))]
+        [stdin("note.pdf", expected.clone())]
     );
-    assert_eq!(job(&mut session).loads, [stdin("note.pdf", value(7))]);
+    assert_eq!(job(&mut session).loads, [stdin("note.pdf", expected)]);
     assert!(State::replay(&session.log).is_ok());
+
+    // An oversized attachment (> VALUE_LIMIT) is refused cleanly without freeze or consult.
+    let mut big = file;
+    big.name = Some("huge.pdf".into());
+    big.bytes = lh_core::value::VALUE_LIMIT as usize + 1;
+    let mut session = Session::new(auto());
+    session.feed(Input::Prompt {
+        attended: true,
+        client: CLIENT.into(),
+        key: 1,
+        text: "look".into(),
+        own: None,
+        files: vec![big],
+        origin: lh_core::record::InputOrigin::View,
+        grant: None,
+    });
+    reply(
+        &mut session,
+        vec![call("over", json!({"command": "wc", "load": "huge.pdf"}))],
+    );
+    assert!(!session.has(|effect| matches!(effect, Effect::Freeze { .. })));
+    assert!(!session.has(|effect| matches!(effect, Effect::Consult { .. })));
+    let tool = session
+        .log
+        .iter()
+        .find_map(|r| match r {
+            Record::Message { message, .. } if message.tool_call_id.as_deref() == Some("over") => {
+                message.content.as_deref()
+            }
+            _ => None,
+        })
+        .expect("refused tool message");
+    assert!(tool.contains("over the 16 MiB load limit"), "{tool}");
 }
 
 #[test]

@@ -40,15 +40,6 @@ pub enum Code {
     End,
     PageUp,
     PageDown,
-    /// The wheel: not a key of the keyboard, and no binding names it.
-    WheelUp,
-    WheelDown,
-    /// The primary mouse button, pressed on a cell: no binding names it.
-    Click,
-    /// The primary button, moved with a cell under it.
-    Drag,
-    /// The primary button, let go of, on a cell.
-    Release,
     /// A key the UI has no use for, such as F1.
     Other,
 }
@@ -194,11 +185,6 @@ impl Key {
             Code::End => "end",
             Code::PageUp => "pgup",
             Code::PageDown => "pgdn",
-            Code::WheelUp => "wheel up",
-            Code::WheelDown => "wheel down",
-            Code::Click => "click",
-            Code::Drag => "drag",
-            Code::Release => "release",
             Code::Other => "other",
         };
         name.push_str(code);

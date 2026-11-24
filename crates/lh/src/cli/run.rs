@@ -3,7 +3,10 @@
 //! A client like the terminal, with nobody at it. It follows its own prompt:
 //! the turn that takes it, and that turn's end. A question in a tree a
 //! person attends is left for them, and this leaves saying so.
-use super::{Invocation, exit_code, invalid, prompt, resolve::Wanted};
+use super::{
+    Invocation, exit_code, invalid, prompt,
+    resolve::{self, Wanted},
+};
 use lh_core::{
     conversation::Role,
     error::{Error, Fact, Result},
@@ -21,14 +24,14 @@ use std::{
     time::Duration,
 };
 
-/// The tag of the request for a new session.
-const CREATE: u64 = 0;
-
 /// The tag of the request for the profile's loadable mount files.
 const LOADABLE: u64 = 1;
 
 /// The tag of the request to put a finished session away.
 const ARCHIVE: u64 = 2;
+
+/// The tag of the prompt or continue submitted by this run.
+const SUBMIT: u64 = 3;
 
 /// This client's number for its one prompt.
 const KEY: u64 = 1;
@@ -66,25 +69,28 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         // It is what a session is made with, and this one is made.
         return Err(invalid("--auto needs --session new", None));
     }
-    if named != "new" && invocation.has("shell") {
-        // Where a session's shells run is fixed when it begins.
-        return Err(invalid("--shell needs --session new", None));
+    if named != "new" && invocation.all("shell").len() > 1 {
+        return Err(invalid(
+            "at most one --shell may be given for an existing session",
+            None,
+        ));
     }
     if invocation.has("archive") && named.contains('/') {
         return Err(invalid("--archive needs a root session", None));
     }
     let wanted = Wanted::read(invocation)?;
 
-    // An owner started here needs a configuration before it starts: one that
-    // is missing is said before anything is asked or made.
-    super::ensure_config(invocation)?;
-
     let _signals = Signals::install()?;
     let mut connection = super::connect(invocation, false, None)?;
 
+    let mut seen = |down: &Down| match json {
+        true => line(&mut *out, down),
+        false => Ok(()),
+    };
+
     let (session, profile) = match named {
         "new" => {
-            let session = create(&mut connection, invocation, out, json)?;
+            let session = resolve::create(&mut connection, invocation, &mut seen)?;
 
             if !json {
                 writeln!(std::io::stderr(), "session {session}")?;
@@ -93,7 +99,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             (session, profile)
         }
         id => {
-            let brief = super::resolve::brief(&mut connection, id)?;
+            let brief = resolve::brief(&mut connection, id)?;
             let profile = invocation
                 .get("profile")
                 .map_or(brief.profile, str::to_owned);
@@ -102,10 +108,6 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     };
 
     // The prompt goes to the session that was asked for, or not at all.
-    let mut seen = |down: &Down| match json {
-        true => line(&mut *out, down),
-        false => Ok(()),
-    };
     wanted.settle(&mut connection, &session, named == "new", &mut seen)?;
 
     let load = match text.as_deref() {
@@ -118,6 +120,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
 
     connection.send(&Up::Subscribe {
         session: session.clone(),
+        after: None,
     })?;
     let mut mine = Mine {
         going: text.is_none(),
@@ -125,14 +128,15 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     };
     connection.send(&match text {
         Some(text) => Up::Prompt {
+            tag: SUBMIT,
             session: session.clone(),
             key: KEY,
             text,
             load,
         },
         None => Up::Continue {
+            tag: SUBMIT,
             session: session.clone(),
-            key: KEY,
         },
     })?;
 
@@ -191,12 +195,14 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             }
         }
 
-        let Down::Event { session: of, event } = down else {
-            continue;
+        let event = match down {
+            Down::Failed { tag: SUBMIT, error } => {
+                writeln!(std::io::stderr(), "lh: {}", error.display_detail())?;
+                return Ok(exit_code(&error.code).max(1));
+            }
+            Down::Event { session: of, event } if of == session => event,
+            _ => continue,
         };
-        if of != session {
-            continue;
-        }
 
         if let Some(code) = mine.follow(event, connection.identity(), &session)? {
             if !json && !mine.stopping && !mine.answer.is_empty() {
@@ -263,18 +269,8 @@ impl Mine {
                 return Ok(Some(4));
             }
 
-            Event::Refused {
-                client: of,
-                key,
-                error,
-            } if of == client && key == KEY => {
-                writeln!(std::io::stderr(), "lh: {error}")?;
-
-                return Ok(Some(exit_code(&error).max(1)));
-            }
-
             Event::Fault(error) => {
-                writeln!(std::io::stderr(), "lh: {error}")?;
+                writeln!(std::io::stderr(), "lh: {}", error.display_detail())?;
 
                 return Ok(Some(1));
             }
@@ -308,105 +304,62 @@ fn stop(connection: &mut Connection, session: &str, mine: &Mine) -> Result<bool>
     Ok(true)
 }
 
-/// Makes the session, unattended: nobody is here to answer, so an ask ends the turn.
-fn create(
-    connection: &mut Connection,
-    invocation: &Invocation<'_>,
-    out: &mut dyn Write,
-    json: bool,
-) -> Result<String> {
-    let directory = std::env::current_dir()?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| Error::new("InvalidDirectory"))?;
-
-    connection.send(&Up::Create {
-        tag: CREATE,
-        profile: invocation.get("profile").unwrap_or_default().into(),
-        directory,
-        shells: super::shells(invocation)?,
-        auto: invocation.has("auto"),
-    })?;
-
-    loop {
-        let down = connection
-            .events
-            .recv_timeout(client::WAIT)
-            .map_err(|_| Error::new("DaemonClosed"))?;
-
-        if json {
-            line(out, &down)?;
-        }
-
-        match down {
-            Down::Created {
-                tag: CREATE,
-                session,
-            } => return Ok(session),
-
-            Down::Failed { tag: CREATE, error } => {
-                return Err(Error::new("SessionNotCreated").with(Fact::Told(error)));
-            }
-
-            _ => {}
-        }
-    }
-}
-
 /// The files a prompt may send along for `profile`, filtered to names that
 /// can be spelled as `@MOUNT/PATH`.
 fn loadable(connection: &mut Connection, profile: &str) -> Result<Vec<Loadable>> {
-    connection.send(&Up::Loadable {
+    let up = Up::Loadable {
         tag: LOADABLE,
         profile: profile.to_owned(),
-    })?;
+    };
 
-    loop {
-        let down = connection
-            .events
-            .recv_timeout(client::WAIT)
-            .map_err(|_| Error::new("DaemonClosed"))?;
-
-        match down {
+    resolve::ask(
+        connection,
+        &up,
+        Some(client::WAIT),
+        |_| Ok(()),
+        |down| match down {
             Down::Loadable {
                 tag: LOADABLE,
                 files,
-            } => return Ok(files.into_iter().filter(Loadable::spelled).collect()),
+            } => Some(Ok(files.into_iter().filter(Loadable::spelled).collect())),
 
             Down::Failed {
                 tag: LOADABLE,
                 error,
-            } => return Err(Error::new("FilesNotListed").with(Fact::Told(error))),
+            } => {
+                Some(Err(Error::new("FilesNotListed")
+                    .with(Fact::Told(error.display_detail().to_owned()))))
+            }
 
-            _ => {}
-        }
-    }
+            _ => None,
+        },
+    )
 }
 
 /// Puts `session` away once its turn has completed cleanly.
 fn archive(connection: &mut Connection, session: &str) -> Result<()> {
-    connection.send(&Up::Archive {
+    let up = Up::Archive {
         tag: ARCHIVE,
         session: session.to_owned(),
-    })?;
+    };
 
-    loop {
-        let down = connection
-            .events
-            .recv_timeout(client::WAIT)
-            .map_err(|_| Error::new("DaemonClosed"))?;
-
-        match down {
-            Down::Done { tag: ARCHIVE } => return Ok(()),
+    resolve::ask(
+        connection,
+        &up,
+        Some(client::WAIT),
+        |_| Ok(()),
+        |down| match down {
+            Down::Done { tag: ARCHIVE } => Some(Ok(())),
 
             Down::Failed {
                 tag: ARCHIVE,
                 error,
-            } => return Err(Error::new("SessionNotArchived").with(Fact::Told(error))),
+            } => Some(Err(Error::new("SessionNotArchived")
+                .with(Fact::Told(error.display_detail().to_owned())))),
 
-            _ => {}
-        }
-    }
+            _ => None,
+        },
+    )
 }
 
 /// With `--json`, every message as it came, one a line: the protocol is the schema.

@@ -10,7 +10,7 @@ use crate::{
 };
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{
-    file::{Directory, Locked},
+    file::{self, Directory, Locked, Open},
     socket::{self as host, reader::Reader},
 };
 use lh_session::protocol::{Down, Up};
@@ -35,6 +35,11 @@ use std::{
 };
 
 pub const NAME: &str = "daemon.sock";
+pub const LOG: &str = "daemon.log";
+pub const LOG_PREVIOUS: &str = "daemon.log.1";
+/// Diagnostic logs larger than this are rotated on daemon startup, under the
+/// exclusive state-directory lock.
+pub const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// JSON bytes, not counting the newline. Four maximum log lines plus an
 /// envelope fit without encoding records as strings and escaping them twice.
 pub const LINE_LIMIT: usize = crate::transport::LINE_LIMIT;
@@ -66,6 +71,16 @@ impl Server {
     /// `build` is which lh this owner is, as its clients say theirs: see
     /// `Up::Hello`. An owner with an empty one leaves for no client.
     pub fn bind(path: &Path, build: String, journal: Journal) -> Result<Self> {
+        Self::bind_with(path, build, |_| journal)
+    }
+
+    /// Like [`Server::bind`], constructing the [`Journal`] inside `make_journal`
+    /// only after the exclusive state-directory lock is acquired.
+    pub fn bind_with(
+        path: &Path,
+        build: String,
+        make_journal: impl FnOnce(&Directory) -> Journal,
+    ) -> Result<Self> {
         let _directory = if path.exists() {
             Directory::open(path)?
         } else {
@@ -82,6 +97,7 @@ impl Server {
         let Ok(gate) = Locked::take(gate)? else {
             return Err(Error::new("SocketInUse"));
         };
+        let journal = make_journal(&directory);
         let bound = host::PrivateSocket::bind(directory, NAME, ".daemon.lock")?;
 
         // Whoever accepts waits in `poll`, beside what else may wake it: an
@@ -147,13 +163,31 @@ impl Server {
     }
 }
 
+/// Opens `daemon.log` for appending, rotating it to `daemon.log.1` (or
+/// truncating as a fallback) when it exceeds `LOG_MAX_BYTES`. Call while
+/// holding the exclusive state-directory lock.
+pub fn open_log(state: &Directory) -> Result<std::fs::File> {
+    if let Some(existing) = file::missing(state.file(LOG, Open::Read))?
+        && existing.metadata()?.len() > LOG_MAX_BYTES
+    {
+        drop(existing);
+        if state.rename(LOG, LOG_PREVIOUS).is_ok() {
+            let _ = state.sync();
+        } else if let Ok(file) = state.file(LOG, Open::Write) {
+            let _ = file.set_len(0);
+        }
+    }
+
+    state.file(LOG, Open::Either)
+}
+
 /// Tells a peer that there is no room for it, and why, then lets it go.
 /// The write is bounded, so a peer that never reads costs this one wait.
 fn refuse(mut stream: UnixStream) -> Error {
     let error = Error::new("ConnectionCapacity");
     let down = Down::Failed {
         tag: 0,
-        error: error.report(false),
+        error: lh_session::protocol::WireError::from(&error),
     };
 
     // A peer that is gone, or that will not read, is refused either way:
@@ -459,13 +493,17 @@ mod tests {
     fn sized_down(length: usize) -> Down {
         let mut down = Down::Failed {
             tag: 0,
-            error: String::new(),
+            error: lh_session::protocol::WireError {
+                code: "X".into(),
+                summary: String::new(),
+                detail: None,
+            },
         };
         let overhead = encode(&down, LINE_LIMIT).unwrap().len();
         let Down::Failed { error, .. } = &mut down else {
             unreachable!();
         };
-        *error = "x".repeat(length - overhead);
+        error.summary = "x".repeat(length - overhead);
         down
     }
 
@@ -552,6 +590,7 @@ mod tests {
             effort: None,
             shells: None,
             off: std::collections::BTreeMap::new(),
+            agent_descriptions: std::collections::BTreeMap::new(),
         };
         let overhead = serde_json::to_vec(&Record::Settings(settings.clone()))
             .unwrap()
@@ -564,9 +603,78 @@ mod tests {
             tag: u64::MAX,
             session: "a".repeat(2048),
             from: u64::MAX,
-            records: vec![record; crate::transport::PAGE_RECORDS],
+            records: vec![record],
         };
         let bytes = encode(&page, LINE_LIMIT).unwrap();
         assert!(bytes.len() <= LINE_LIMIT + 1);
+    }
+
+    #[test]
+    fn open_log_keeps_at_limit_and_rotates_over_limit() {
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let log = state.path().join(LOG);
+        let prev = state.path().join(LOG_PREVIOUS);
+
+        // Exactly at LOG_MAX_BYTES: untouched, no rotation.
+        file::create_file(&log, &vec![b'a'; LOG_MAX_BYTES as usize]).unwrap();
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), LOG_MAX_BYTES);
+        assert!(!prev.exists());
+
+        // One byte over LOG_MAX_BYTES: rotated to daemon.log.1 and fresh daemon.log created.
+        file::replace_with(&state, LOG, &[&vec![b'b'; LOG_MAX_BYTES as usize + 1]]).unwrap();
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(&prev).unwrap().len(), LOG_MAX_BYTES + 1);
+    }
+
+    #[test]
+    fn open_log_handles_rename_failure_and_symlinks_safely() {
+        use std::os::unix::fs::symlink;
+
+        // (a) When daemon.log.1 is a non-empty directory, rename fails and
+        // open_log falls back to truncating daemon.log to 0.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let log = state.path().join(LOG);
+        let prev = state.path().join(LOG_PREVIOUS);
+        file::create_dir(&prev).unwrap();
+        file::create_file(&prev.join("blocker"), b"x").unwrap();
+        file::create_file(&log, &vec![b'a'; LOG_MAX_BYTES as usize + 1]).unwrap();
+
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert!(prev.is_dir());
+
+        // (b) When daemon.log is a symlink, open_log rejects it.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let target = dir.path().join("outside");
+        file::create_file(&target, b"keep").unwrap();
+        symlink(&target, state.path().join(LOG)).unwrap();
+        assert!(open_log(&state).is_err());
+
+        // (c) When daemon.log.1 is a symlink, rotation atomically replaces the
+        // symlink itself without modifying its target.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let log = state.path().join(LOG);
+        let prev = state.path().join(LOG_PREVIOUS);
+        let target = dir.path().join("outside");
+        file::create_file(&target, b"untouched").unwrap();
+        symlink(&target, &prev).unwrap();
+        file::create_file(&log, &vec![b'c'; LOG_MAX_BYTES as usize + 1]).unwrap();
+
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert!(
+            !std::fs::symlink_metadata(&prev)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::metadata(&prev).unwrap().len(), LOG_MAX_BYTES + 1);
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
     }
 }

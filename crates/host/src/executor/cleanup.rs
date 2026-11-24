@@ -15,9 +15,17 @@ impl OwnedChild {
         }
         // Drain during grace so a full output pipe does not prevent graceful exit.
         let mut grace = CleanupBudget::new(capture.clock, Duration::from_millis(200));
+        let until = grace.until;
         let clock = capture.clock;
-        while !(capture.eof() && exited(self.pid()).unwrap_or(false)) {
-            let Some(polled) = grace.poll(clock, || capture.poll()) else {
+        loop {
+            let leader_exited = exited(self.pid()).unwrap_or(false);
+            if leader_exited {
+                capture.exit = ExitWatch::Disarmed;
+            }
+            if capture.eof() && leader_exited {
+                break;
+            }
+            let Some(polled) = grace.poll(clock, || capture.poll(until, None)) else {
                 break;
             };
             if let Err(error) = polled
@@ -35,6 +43,7 @@ impl OwnedChild {
         let _ = child.kill();
         let exit = child.wait()?;
         self.0.take();
+        capture.exit = ExitWatch::Disarmed;
         Ok(exit)
     }
 }
@@ -50,35 +59,132 @@ impl Drop for OwnedChild {
         }
     }
 }
-/// The longest a quiet supervisor waits before it looks at the flag and the
-/// deadline again.
+/// Poll slice used for synthetic test clocks, frozen-clock cleanup budgets,
+/// and when no exit watch can be created.
 const TICK: Duration = Duration::from_millis(50);
-/// A socket that turns readable when child `pid` exits, or is reaped: a
-/// thread waits for the exit, without reaping, and then closes its end.
-fn exit_signal(pid: libc::pid_t) -> Option<UnixStream> {
-    let (exit, signal) = pair().ok()?;
-    let waiter = move || {
-        // SAFETY: zero-initialized siginfo storage and an exact owned child ID;
-        // WNOWAIT leaves the reaping to the supervisor.
-        while unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
+
+/// Pollable notification that an owned child exited, without reaping it.
+enum ExitWatch {
+    /// Descriptor that becomes readable (`POLLIN`) on exit.
+    Fd(OwnedFd),
+    /// The child had already exited (`ESRCH`) before registration attached;
+    /// report exit immediately without sleeping in `poll`.
+    Exited,
+    /// No active exit watch (already observed, or not watching a live child).
+    Disarmed,
+    /// Could not create an exit watch; fall back to `TICK`-bounded polls.
+    Unavailable,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("a child's exit is watched on macOS and Linux only");
+
+impl ExitWatch {
+    fn new(pid: libc::pid_t) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            exit_watch_kqueue(pid)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            exit_watch_pidfd(pid)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn exit_watch_kqueue(pid: libc::pid_t) -> ExitWatch {
+    // SAFETY: `kqueue` takes no pointers and returns a new, solely owned
+    // descriptor on success. Kqueues are not inherited across `fork`.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return ExitWatch::Unavailable;
+    }
+    // SAFETY: `kqueue` just returned this live descriptor; `OwnedFd` takes sole ownership.
+    let kq = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `kq` is live and solely owned here; `F_SETFD` only sets close-on-exec.
+    if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return ExitWatch::Unavailable;
+    }
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    loop {
+        // SAFETY: `kq` is a live kqueue descriptor, `change` is one initialized
+        // registration, and no output buffer or timeout is passed.
+        let rc = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
             )
-        } != 0
-            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-        {}
+        };
+        if rc == 0 {
+            return ExitWatch::Fd(kq);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            // `pid` is our owned, unreaped child: `ESRCH` means it already
+            // exited into a zombie before `kevent` attached.
+            return ExitWatch::Exited;
+        }
+        return ExitWatch::Unavailable;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exit_watch_pidfd(pid: libc::pid_t) -> ExitWatch {
+    // Pass flags = 0 (Linux 5.3+) rather than `PIDFD_NONBLOCK` (Linux 5.10+):
+    // we only `poll()` and `close()` the descriptor, never `waitid(P_PIDFD)`.
+    // SAFETY: `SYS_pidfd_open` accepts `(pid_t, unsigned int)` and returns a
+    // new close-on-exec descriptor on success or -1 with errno set.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if fd >= 0 {
+        // SAFETY: `pidfd_open` just returned this live descriptor; `OwnedFd` takes sole ownership.
+        return ExitWatch::Fd(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => ExitWatch::Exited,
+        Some(libc::ENOSYS | libc::EPERM) => exit_watch_thread(pid),
+        _ => ExitWatch::Unavailable,
+    }
+}
+
+/// Without `pidfd_open` (old kernels, seccomp): a thread waits for `pid`
+/// without reaping it, then closes its end of a socket pair.
+#[cfg(target_os = "linux")]
+fn exit_watch_thread(pid: libc::pid_t) -> ExitWatch {
+    let Ok((exit, signal)) = pair() else {
+        return ExitWatch::Unavailable;
+    };
+    let waiter = move || {
+        // SAFETY: zeroed siginfo storage and an exact owned child ID;
+        // WNOWAIT leaves the reaping to the supervisor.
+        let wait = || unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags)
+        };
+        let interrupted = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+        while wait() != 0 && interrupted() {}
         drop(signal);
     };
-    thread::Builder::new()
-        .name("exit".into())
-        .spawn(waiter)
-        .ok()?;
-    Some(exit)
+    let spawned = std::thread::Builder::new().name("exit".into()).spawn(waiter);
+
+    spawned.map_or(ExitWatch::Unavailable, |_| ExitWatch::Fd(OwnedFd::from(exit)))
 }
+
 /// Whether child `pid` exited, without reaping it.
 pub fn exited(pid: libc::pid_t) -> Result<bool> {
     loop {

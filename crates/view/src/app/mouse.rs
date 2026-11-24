@@ -43,10 +43,20 @@ impl App {
             return;
         }
 
-        // The wheel goes three rows, without changing focus: over a draft
-        // that shows only a part of itself in the draft, anywhere else in
-        // the history.
+        // The wheel goes three rows, without changing focus: over an open
+        // review in the review, over a draft that shows only a part of itself
+        // in the draft, anywhere else in the history.
         if let Some(way) = way {
+            if self.review.is_some() && row < self.review_rows {
+                let delta = match way {
+                    Way::On => 3,
+                    Way::Back => -3,
+                };
+
+                self.scroll_review(delta);
+                return;
+            }
+
             let over = row >= self.editor_top && self.focus() != Focus::Question;
 
             if !over || !self.view.composer.wheel(way == Way::On, 3) {
@@ -73,6 +83,7 @@ impl App {
             }
         } else if row >= self.editor_top {
             self.view.base = Focus::Composer;
+            self.view.composer.click(row - self.editor_top, column);
         } else if row + 1 == self.editor_top && column < self.badge {
             // The parent's name goes to the parent; the rest lists them all.
             match self.parent_at(column) {

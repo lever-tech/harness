@@ -5,7 +5,7 @@ fn a_burst_of_output_is_not_a_measured_decode_rate() {
     use std::{io::Write, net::TcpListener, thread};
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (tmp, _) = fixture(Vec::new(), json!({"endpoint":endpoint}));
+    let (tmp, _) = fixture(Vec::new(), json!({"model":{"provider":{"endpoint":endpoint}}}));
     let dir = tmp.path().to_owned();
     let serving = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
@@ -87,12 +87,10 @@ fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
     assert_eq!(stderr, "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: \"lh config default\" prints one to start from\n");
     assert!(!dir.join("state/lh").exists());
     let peer = Peer::start(vec![response(&chat(None))]);
-    let config = json!({"endpoint":peer.url,"model":"fixture","allow_http":true});
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
     fs::create_dir_all(dir.join("config/lh")).unwrap();
-    write(
-        &dir.join("config/lh/config.yaml"),
-        lh_testkit::config(config),
-    );
+    write(&dir.join("config/lh/config.yaml"), lh_testkit::single(profile));
     let output = crate::command::output(lh(dir).args(args));
     lh_testkit::succeeded(&output);
     assert_eq!(stdout(&output), "finished\n");

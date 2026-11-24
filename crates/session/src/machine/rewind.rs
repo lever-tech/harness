@@ -1,5 +1,5 @@
 //! Going back: the context becomes what it was at an earlier record.
-use super::{Effect, Machine, Stage};
+use super::{Effect, Machine};
 use crate::record::{Record, Seq};
 use lh_core::error::{Error, Result};
 
@@ -12,9 +12,9 @@ impl Machine {
     /// A session at work, a point the log does not hold and a point whose
     /// context is the one in force are the sender's to hear of: nothing is
     /// written.
-    pub(super) fn rewind(&mut self, client: String, key: u64, to: Seq) -> Result<()> {
+    pub(super) fn rewind(&mut self, to: Seq) -> Result<()> {
         let error = match self.rewind_point(to) {
-            _ if !matches!(self.stage, Stage::Idle) => Error::new("SessionBusy"),
+            _ if !self.is_idle() => Error::new("SessionBusy"),
             None => Error::new("NothingToRewind"),
 
             Some(to) => {
@@ -24,7 +24,7 @@ impl Machine {
             }
         };
 
-        self.effects.push(Effect::Refused { client, key, error });
+        self.effects.push(Effect::Refused(error));
         Ok(())
     }
 

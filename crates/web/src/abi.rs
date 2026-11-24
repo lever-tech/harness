@@ -44,6 +44,14 @@ impl Engine {
         Self::default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_pool_bytes(pool_bytes: usize) -> Self {
+        Self {
+            coordinator: Coordinator::with_pool_bytes(pool_bytes),
+            ..Self::default()
+        }
+    }
+
     /// The writable room for `len` bytes of input, or nothing where that is
     /// no length to write. A room not taken is lost.
     pub fn room(&mut self, len: u32) -> Option<&mut [u8]> {
@@ -127,6 +135,14 @@ pub extern "C" fn lh_room(len: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn lh_take(len: u32) -> u32 {
     engine(|engine| engine.take(len).map_or(0, address))
+}
+
+/// The palette's commands, framed as an answer is: the same for every page.
+#[unsafe(no_mangle)]
+pub extern "C" fn lh_commands() -> u32 {
+    let commands = crate::coordinator::commands::commands();
+
+    engine(|engine| engine.frame(&commands).map_or(0, address))
 }
 
 /// The most one raw line of the owner's may be, byte for byte.

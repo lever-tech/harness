@@ -9,9 +9,10 @@ use lh_daemon::{
     log::Log,
 };
 use lh_session::{
+    client::{Mirror, WantStep},
     fold::State,
     machine::{Delta, Exchange, Input, Job, Request, settings::SettingsChange},
-    protocol::{Event, Mirror, Want},
+    protocol::{Event, Up},
     record::Record,
 };
 use serde_json::{Value, json};
@@ -191,10 +192,13 @@ impl Workers for Notes {
         let mut config = config();
         config.grant.layers[0].profile = profile.into();
 
+        let effort = config.default_effort;
         Ok(Remade {
             frame,
             config,
+            effort,
             shells: state.shells().to_vec(),
+            agent_descriptions: Default::default(),
         })
     }
 
@@ -233,7 +237,12 @@ impl Workers for Notes {
     }
 
     /// A file holds its own name, but for `nosuch`, which there is not.
-    fn loaded(&mut self, prompt: &mut String, load: &[String]) -> Result<()> {
+    fn loaded(
+        &mut self,
+        prompt: &mut String,
+        _files: &mut Vec<lh_core::media::Media>,
+        load: &[String],
+    ) -> Result<()> {
         for name in load {
             if name == "nosuch" {
                 return Err(Error::new("UnknownMount"));
@@ -250,6 +259,13 @@ fn create(dir: &Dir) -> Actor<Notes> {
     actor
 }
 
+/// A new session's actor, in a directory of its own.
+fn actor() -> (Dir, Actor<Notes>) {
+    let dir = Dir::new();
+    let actor = create(&dir);
+    (dir, actor)
+}
+
 fn open(dir: &Dir, ms: u64) -> Actor<Notes> {
     let path = dir.log();
     let (actor, _mailbox) = Actor::open(&dir.0, config(), Notes::at(&path), now(ms)).unwrap();
@@ -258,7 +274,13 @@ fn open(dir: &Dir, ms: u64) -> Actor<Notes> {
 
 fn subscribe(actor: &mut Actor<Notes>, room: usize) -> Receiver<Event> {
     let (view, events) = sync_channel(room);
-    assert!(actor.deliver(Mail::Subscribe(view.into()), now(0)));
+    assert!(actor.deliver(
+        Mail::Subscribe {
+            after: None,
+            view: view.into()
+        },
+        now(0)
+    ));
     events
 }
 
@@ -272,9 +294,7 @@ fn seen(events: &Receiver<Event>) -> Vec<String> {
             }
             Event::Record { seq, record } => format!("{seq}:{}", kind(&record)),
             Event::Live(_) => "live".into(),
-            Event::Status(status) => format!("status:{}", phase(&status)),
-            Event::Refused { error, .. } => format!("refused:{error}"),
-            Event::Taken { .. } => "taken".into(),
+            Event::Status { status, .. } => format!("status:{}", phase(&status)),
             Event::Fault(error) => format!("fault:{error}"),
         })
         .collect()
@@ -290,25 +310,24 @@ fn phase(status: &Option<lh_core::status::Status>) -> String {
     }
 }
 
-fn read(actor: &mut Actor<Notes>, from: u64, limit: usize) -> Vec<String> {
+fn read_before(actor: &mut Actor<Notes>, before: u64, limit: usize) -> (u64, Vec<String>) {
     let (reply, records) = channel();
     actor.deliver(
         Mail::Read {
-            from,
+            before,
             limit,
             reply: reply.into(),
         },
         now(0),
     );
 
-    let records = records.recv().unwrap().unwrap();
-    records.iter().map(kind).collect()
+    let (from, records) = records.recv().unwrap().unwrap();
+    (from, records.iter().map(kind).collect())
 }
 
 #[test]
 fn nothing_leaves_before_it_is_written() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     let events = subscribe(&mut actor, 64);
 
     assert!(actor.deliver(prompt(1, "hello"), now(1_000)));
@@ -350,26 +369,29 @@ fn nothing_leaves_before_it_is_written() {
 
 #[test]
 fn a_view_pages_the_history() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
 
     actor.deliver(prompt(1, "hello"), now(1_000));
     actor.deliver(replied(1, answer("hi")), now(1_500));
 
-    assert_eq!(read(&mut actor, 0, 2), ["session", "frame"]);
     assert_eq!(
-        read(&mut actor, 8, 100),
-        ["message:assistant", "done:completed"]
+        read_before(&mut actor, 2, 2),
+        (0, vec!["session".into(), "frame".into()])
     );
-    assert_eq!(read(&mut actor, 10, 100), [] as [&str; 0]);
-    assert_eq!(read(&mut actor, 900, 100), [] as [&str; 0]);
+    assert_eq!(
+        read_before(&mut actor, 10, 2),
+        (8, vec!["message:assistant".into(), "done:completed".into()])
+    );
+    assert_eq!(read_before(&mut actor, 0, 100), (0, Vec::<String>::new()));
+    assert_eq!(
+        read_before(&mut actor, 900, 2),
+        (8, vec!["message:assistant".into(), "done:completed".into()])
+    );
 }
 
 #[test]
 fn a_reopened_session_goes_on() {
-    let dir = Dir::new();
-
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     actor.deliver(prompt(1, "hello"), now(1_000));
     actor.deliver(replied(1, answer("hi")), now(1_500));
     drop(actor);
@@ -393,8 +415,7 @@ fn a_reopened_session_goes_on() {
 
 #[test]
 fn a_log_has_one_owner() {
-    let dir = Dir::new();
-    let actor = create(&dir);
+    let (dir, actor) = actor();
 
     let second = Log::open(&dir.0).map(|_| ());
     assert_eq!(second.unwrap_err().name(), "SessionBusy");
@@ -442,9 +463,7 @@ fn a_broken_line_inside_fails_the_open() {
 
 #[test]
 fn a_crash_inside_a_command_is_told_to_the_model() {
-    let dir = Dir::new();
-
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     actor.deliver(prompt(1, "list"), now(1_000));
     actor.deliver(replied(1, calls(&[("a", "ls"), ("b", "pwd")])), now(1_500));
 
@@ -461,13 +480,16 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
     let mut actor = open(&dir, 60_000);
     assert_eq!(actor.workers().asked, [], "a recovered turn runs nothing");
     assert_eq!(
-        read(&mut actor, 9, 100),
-        [
-            "policy",
-            "message:interrupted",
-            "message:not_run",
-            "done:failed"
-        ]
+        read_before(&mut actor, 13, 4),
+        (
+            9,
+            vec![
+                "policy".into(),
+                "message:interrupted".into(),
+                "message:not_run".into(),
+                "done:failed".into(),
+            ]
+        )
     );
     drop(actor);
 
@@ -479,8 +501,7 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
 
 #[test]
 fn a_view_that_falls_behind_is_dropped() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
 
     let slow = subscribe(&mut actor, 2);
     let fast = subscribe(&mut actor, 64);
@@ -492,8 +513,11 @@ fn a_view_that_falls_behind_is_dropped() {
     assert_eq!(seen(&slow), ["head:3:idle", "3:input"]);
     assert_eq!(seen(&fast).len(), 10);
 
-    // It comes back from the record after the last one it holds.
-    assert_eq!(read(&mut actor, 4, 2), ["started", "note"]);
+    // It comes back by reading backward before record 6.
+    assert_eq!(
+        read_before(&mut actor, 6, 2),
+        (4, vec!["started".into(), "note".into()])
+    );
 }
 
 #[test]
@@ -508,7 +532,14 @@ fn a_thread_runs_the_session_until_it_is_closed() {
     let handle = actor.handle();
 
     let (view, events) = sync_channel(64);
-    assert!(handle.mail(Mail::Subscribe(view.into())).is_ok());
+    assert!(
+        handle
+            .mail(Mail::Subscribe {
+                after: None,
+                view: view.into()
+            })
+            .is_ok()
+    );
     assert!(handle.mail(prompt(1, "hello")).is_ok());
 
     let session = thread::spawn(move || actor.run(mailbox, || now(1_000)));
@@ -544,32 +575,39 @@ fn a_session_must_begin_with_its_header() {
 /// with `more`, all the way to the log's beginning.
 fn catch_up(actor: &mut Actor<Notes>, events: &Receiver<Event>, mirror: &mut Mirror, more: bool) {
     for event in events.try_iter() {
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
     }
 
-    while let Some(Want::Read { from, limit }) = mirror.want(more) {
+    let mut tag = 0;
+
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, more) {
         let (reply, records) = channel();
         actor.deliver(
             Mail::Read {
-                from,
+                before,
                 limit,
                 reply: reply.into(),
             },
             now(0),
         );
 
-        let records = records.recv().unwrap().unwrap();
-        mirror.page(from, records.into_iter().map(Arc::new).collect());
+        let (from, records) = records.recv().unwrap().unwrap();
+        mirror.page(
+            tag,
+            from,
+            records.into_iter().map(Arc::new).collect(),
+            None,
+            0,
+        );
     }
 }
 
 #[test]
 fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
 
     let early_events = subscribe(&mut actor, 64);
-    let mut early = Mirror::new(4);
+    let mut early = Mirror::new("s").paged(4);
 
     actor.deliver(prompt(1, "hello"), now(1_000));
     actor.deliver(replied(1, answer("hi")), now(1_500));
@@ -586,7 +624,7 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
 
     // It joins while the second reply streams, and reads back in pages.
     let late_events = subscribe(&mut actor, 64);
-    let mut late = Mirror::new(4);
+    let mut late = Mirror::new("s").paged(4);
 
     actor.deliver(delta("llo"), now(2_300));
 
@@ -658,17 +696,14 @@ fn reopening_sweeps_only_unfinished_objects() {
 
 #[test]
 fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     let (taken, events) = channel();
-    let profile = |key, name: &str| {
+    let profile = |name: &str| {
         let change = SettingsChange {
             profile: Some(name.into()),
             ..SettingsChange::default()
         };
         let input = Input::Settings {
-            client: CLIENT.into(),
-            key,
             change: Box::new(change),
         };
 
@@ -678,15 +713,13 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             taken: taken.clone().into(),
         }
     };
-    let shell = |key, name: &str, words: &[&str]| {
+    let shell = |name: &str, words: &[&str]| {
         let words = words.iter().map(|word| (*word).to_owned()).collect();
         let change = SettingsChange {
             shell: Some((name.into(), words)),
             ..SettingsChange::default()
         };
         let input = Input::Settings {
-            client: CLIENT.into(),
-            key,
             change: Box::new(change),
         };
 
@@ -700,31 +733,31 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
     let lines_of = |dir: &Dir| lines(&dir.log());
 
     // Whoever sent a change hears what came of it.
-    let refused = |events: &Receiver<Taken>| events.try_recv().unwrap().err();
+    let refused = |events: &Receiver<Taken>| events.try_recv().unwrap().err().map(|e| e.code);
 
     // A session at work is refused before anything is read.
     actor.deliver(prompt(1, "hello"), now(1_000));
     asked(&mut actor);
-    actor.deliver(profile(2, "other"), now(1_100));
+    actor.deliver(profile("other"), now(1_100));
     assert_eq!(asked(&mut actor), [Asked::Adopt(false)]);
     assert_eq!(refused(&events).as_deref(), Some("SessionBusy"));
     actor.deliver(replied(1, answer("hi")), now(1_500));
 
     // What the workers cannot read is refused in their words.
-    actor.deliver(profile(3, "nosuch"), now(2_000));
+    actor.deliver(profile("nosuch"), now(2_000));
     let nosuch = [Asked::Remake("nosuch".into()), Asked::Adopt(false)];
     assert_eq!(asked(&mut actor), nosuch);
     assert_eq!(refused(&events).as_deref(), Some("UnknownProfile"));
 
     // What the session does not take, the workers do not take up.
     let end = lines(&dir.log());
-    actor.deliver(profile(4, "broken"), now(2_100));
+    actor.deliver(profile("broken"), now(2_100));
     let broken = [Asked::Remake("broken".into()), Asked::Adopt(false)];
     assert_eq!(asked(&mut actor), broken);
     assert_eq!(refused(&events).as_deref(), Some("InvalidRecord"));
     assert_eq!(lines(&dir.log()), end);
 
-    actor.deliver(profile(5, "other"), now(2_200));
+    actor.deliver(profile("other"), now(2_200));
     let taken = [Asked::Remake("other".into()), Asked::Adopt(true)];
     assert_eq!(asked(&mut actor), taken);
     assert_eq!(refused(&events), None);
@@ -757,20 +790,20 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
         shell.cwd.clone()
     };
 
-    actor.deliver(shell(6, "shell", &["/srv"]), now(2_300));
+    actor.deliver(shell("shell", &["/srv"]), now(2_300));
     assert_eq!(asked(&mut actor), launched("shell", (None, None), true));
     assert_eq!(refused(&events), None);
     assert_eq!(cwd(&actor), Some(PathBuf::from("/srv")));
 
     // A shell that moved keeps the directory it ran in before, which is
     // where a target of `-` goes back to.
-    actor.deliver(shell(7, "shell", &["/opt"]), now(2_400));
+    actor.deliver(shell("shell", &["/opt"]), now(2_400));
     let moved = (Some("/srv"), None);
     assert_eq!(asked(&mut actor), launched("shell", moved, true));
     assert_eq!(refused(&events), None);
     assert_eq!(cwd(&actor), Some(PathBuf::from("/opt")));
 
-    actor.deliver(shell(8, "shell", &["-"]), now(2_500));
+    actor.deliver(shell("shell", &["-"]), now(2_500));
     let back = (Some("/opt"), Some("/srv"));
     assert_eq!(asked(&mut actor), launched("shell", back, true));
     assert_eq!(refused(&events), None);
@@ -778,7 +811,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
 
     // A shell the session lacks changes nothing.
     let end = lines_of(&dir);
-    actor.deliver(shell(9, "db", &["psql"]), now(2_600));
+    actor.deliver(shell("db", &["psql"]), now(2_600));
     assert_eq!(asked(&mut actor), launched("db", (None, None), false));
     assert_eq!(refused(&events).as_deref(), Some("UnknownShell"));
     assert_eq!(lines_of(&dir), end);
@@ -793,8 +826,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
 
 #[test]
 fn a_parent_hears_that_its_message_was_not_taken() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     let events = subscribe(&mut actor, 64);
     let (sender, taken) = channel();
 
@@ -811,9 +843,10 @@ fn a_parent_hears_that_its_message_was_not_taken() {
     let input = Input::Prompt {
         own: None,
         attended: false,
-        client: lh_daemon::registry::PARENT.into(),
+        client: lh_session::protocol::PARENT_CLIENT.into(),
         key: 7,
         text,
+        files: Vec::new(),
         origin: lh_core::record::InputOrigin::Parent { dispatch },
         grant: None,
     };
@@ -827,15 +860,14 @@ fn a_parent_hears_that_its_message_was_not_taken() {
     actor.deliver(mail, now(1_000));
 
     let why = taken.try_recv().unwrap().unwrap_err();
-    assert!(why.starts_with("NotStartable"), "{why}");
+    assert!(why.code.starts_with("NotStartable"), "{why}");
     assert_eq!(lines(&dir.log()), end);
     assert_eq!(seen(&events), ["head:3:idle"]);
 }
 
 #[test]
 fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     let events = subscribe(&mut actor, 64);
     let (sender, taken) = channel();
     let sent = |actor: &mut Actor<Notes>, key, load: &[&str]| {
@@ -857,7 +889,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
     assert_eq!(lines(&dir.log()), end);
     // Only the sender hears of it: a view is told what happened.
     assert_eq!(seen(&events), ["head:3:idle"]);
-    assert_eq!(taken.try_recv().unwrap(), Err("UnknownMount".into()));
+    assert_eq!(taken.try_recv().unwrap().unwrap_err().code, "UnknownMount");
     assert!(actor.workers().asked.is_empty());
 
     // What is kept is what the model reads.
@@ -880,4 +912,352 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
         .collect();
     let whole = ("hello\n\na/b\n\nc/d", Some(5));
     assert_eq!(texts, [whole, whole]);
+}
+
+#[test]
+fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
+    let (_dir, mut actor) = actor();
+    let (taken, events) = channel();
+    let (warm_done, _warm_events) = channel();
+
+    // Complete one turn so the session has a prefix to warm.
+    actor.deliver(prompt(1, "hello"), now(1_000));
+    actor.deliver(replied(1, answer("hi")), now(1_500));
+
+    // Start a warm request; the session is now busy with no active turn.
+    actor.deliver(
+        Mail::Warm {
+            input: Input::Warm,
+            done: warm_done.into(),
+        },
+        now(2_000),
+    );
+    actor.workers().asked.clear();
+
+    let profile = Mail::Submit {
+        input: Input::Settings {
+            change: Box::new(SettingsChange {
+                profile: Some("other".into()),
+                ..SettingsChange::default()
+            }),
+        },
+        load: Vec::new(),
+        taken: taken.clone().into(),
+    };
+    actor.deliver(profile, now(2_100));
+    assert_eq!(
+        std::mem::take(&mut actor.workers().asked),
+        [Asked::Adopt(false)],
+    );
+    assert_eq!(
+        events.try_recv().unwrap().err().map(|e| e.code).as_deref(),
+        Some("SessionBusy"),
+    );
+
+    let shell = Mail::Submit {
+        input: Input::Settings {
+            change: Box::new(SettingsChange {
+                shell: Some(("shell".into(), vec!["bash".into(), "-c".into()])),
+                ..SettingsChange::default()
+            }),
+        },
+        load: Vec::new(),
+        taken: taken.into(),
+    };
+    actor.deliver(shell, now(2_200));
+    assert_eq!(
+        std::mem::take(&mut actor.workers().asked),
+        [Asked::Adopt(false)],
+    );
+    assert_eq!(
+        events.try_recv().unwrap().err().map(|e| e.code).as_deref(),
+        Some("SessionBusy"),
+    );
+}
+
+#[test]
+fn two_hundred_records_page_in_two_round_trips() {
+    use lh_session::protocol::PAGE_RECORDS;
+
+    let (_dir, mut actor) = actor();
+    let mut turn = 1u64;
+    while actor.machine().state().next() < 200 {
+        actor.deliver(prompt(turn, &format!("msg-{turn}")), now(turn * 100));
+        actor.deliver(
+            replied(turn, answer(&format!("ans-{turn}"))),
+            now(turn * 100 + 50),
+        );
+        turn += 1;
+    }
+    let total = actor.machine().state().next();
+    assert!(
+        total >= 200 && total <= 2 * PAGE_RECORDS as u64,
+        "total={total}"
+    );
+    let events = subscribe(&mut actor, 64);
+    let mut mirror = Mirror::new("s");
+    for event in events.try_iter() {
+        mirror.apply(event, None, 0, 0);
+    }
+
+    let mut trips = 0usize;
+    let mut tag = 0;
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, true) {
+        trips += 1;
+        let (reply, records) = channel();
+        actor.deliver(
+            Mail::Read {
+                before,
+                limit,
+                reply: reply.into(),
+            },
+            now(0),
+        );
+        let (from, records) = records.recv().unwrap().unwrap();
+        mirror.page(
+            tag,
+            from,
+            records.into_iter().map(Arc::new).collect(),
+            None,
+            0,
+        );
+    }
+
+    assert_eq!(trips, 2, "200 records should page in 2 round-trips");
+    assert_eq!(mirror.history().first(), 0);
+    assert_eq!(mirror.history().next(), total);
+}
+
+#[test]
+fn reads_keep_to_their_byte_budget_record_limit_and_line_limit() {
+    use lh_core::conversation::{Message, Role};
+    use lh_session::protocol::{Down, PAGE_BYTES, PAGE_RECORDS};
+
+    let dir = Dir::new();
+    let mut log = Log::create(&dir.0).unwrap();
+    for record in &opening() {
+        log.append(record).unwrap();
+    }
+
+    // One record near `RECORD_LIMIT`, far past `PAGE_BYTES`, then two that
+    // pass it together, though far fewer than `PAGE_RECORDS`.
+    let text = |fill: &str, bytes: usize| Record::Message {
+        input: None,
+        message: Box::new(Message::text(Role::User, fill.repeat(bytes))),
+    };
+    log.append(&text("a", lh_daemon::log::RECORD_LIMIT - (1 << 20)))
+        .unwrap();
+    log.append(&text("b", PAGE_BYTES / 2 + 1024)).unwrap();
+    log.append(&text("c", PAGE_BYTES / 2 + 1024)).unwrap();
+    let len = log.len();
+    assert_eq!(len, 5);
+
+    // Backward, a page holds at least one record, and fits one line.
+    let mut pages = Vec::new();
+    let mut before = len;
+    while before > 0 {
+        let (from, page) = log.read_before(before, PAGE_RECORDS, PAGE_BYTES).unwrap();
+        pages.push((from, page.len()));
+        let line = serde_json::to_vec(&Down::Page {
+            tag: 1,
+            session: "s1".into(),
+            from,
+            records: page.into_iter().map(Arc::new).collect(),
+        })
+        .unwrap();
+        assert!(line.len() <= lh_daemon::socket::LINE_LIMIT);
+        before = from;
+    }
+    assert_eq!(pages, [(4, 1), (3, 1), (2, 1), (0, 2)]);
+
+    // A limit of zero gives an empty page where it was asked.
+    let (from, page) = log.read_before(len, 0, PAGE_BYTES).unwrap();
+    assert_eq!(from, len);
+    assert!(page.is_empty());
+
+    // Forward: past the end is nothing, the end is empty, and what would
+    // pass the budget is refused whole.
+    let after = |after: u64| {
+        let read = log.read_after(after, PAGE_RECORDS, PAGE_BYTES).unwrap();
+        read.map(|records| records.len())
+    };
+    assert_eq!(after(len + 1), None);
+    assert_eq!(after(len), Some(0));
+    assert_eq!(after(2), None);
+    assert_eq!(after(len - 1), Some(1));
+}
+
+#[test]
+fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_when_over_budget() {
+    use lh_core::usage::Usage;
+    use lh_session::protocol::PAGE_RECORDS;
+
+    let (_dir, mut actor) = actor();
+
+    let events_1 = subscribe(&mut actor, 64);
+    let mut mirror = Mirror::new("s");
+    catch_up(&mut actor, &events_1, &mut mirror, true);
+
+    let mut reply_1 = answer("first");
+    reply_1.usage = Some(
+        Usage::parse(&serde_json::json!({"prompt_tokens": 120, "completion_tokens": 30})).unwrap(),
+    );
+    actor.deliver(prompt(1, "one"), now(1_000));
+    actor.deliver(replied(1, reply_1), now(1_500));
+    catch_up(&mut actor, &events_1, &mut mirror, true);
+
+    let after_turn_1 = mirror.history().next();
+    assert_eq!(mirror.glance.turns, 1);
+    assert_eq!(mirror.glance.usage.prompt, 120);
+    assert_eq!(mirror.glance.usage.completion, 30);
+
+    // Disconnect the first subscriber, complete a second turn while offline.
+    drop(events_1);
+    mirror.lose();
+    let mut reply_2 = answer("second");
+    reply_2.usage = Some(
+        Usage::parse(&serde_json::json!({"prompt_tokens": 240, "completion_tokens": 60})).unwrap(),
+    );
+    actor.deliver(prompt(2, "two"), now(2_000));
+    actor.deliver(replied(2, reply_2), now(2_500));
+
+    // Reconnect with `after = Some(after_turn_1)`: bounded catchup arrives in
+    // Event::Head without needing any Read round-trip and without double-counting.
+    let WantStep::Send(Up::Subscribe { after, .. }) = mirror.want(&mut 0, false) else {
+        panic!("expected subscribe")
+    };
+    assert_eq!(after, Some(after_turn_1));
+    let (view_2, events_2) = sync_channel(64);
+    assert!(actor.deliver(
+        Mail::Subscribe {
+            after,
+            view: view_2.into(),
+        },
+        now(3_000),
+    ));
+    for event in events_2.try_iter() {
+        mirror.apply(event, None, 0, 0);
+    }
+
+    assert_eq!(
+        mirror.want(&mut 0, false),
+        WantStep::Idle,
+        "catchup should need no Read"
+    );
+    assert_eq!(mirror.glance.turns, 2);
+    assert_eq!(mirror.glance.usage.prompt, 360);
+    assert_eq!(mirror.glance.usage.completion, 90);
+    assert_eq!(mirror.history().nodes().len(), 2);
+    assert_eq!(mirror.history().first(), 0);
+    assert_eq!(mirror.history().next(), actor.machine().state().next());
+
+    // Now disconnect and advance past PAGE_RECORDS so catchup is omitted and
+    // Mirror falls back to resetting records and requesting a backward page.
+    drop(events_2);
+    mirror.lose();
+    let before_gap = mirror.history().next();
+    for i in 0..25u64 {
+        let req = 3 + i;
+        actor.deliver(prompt(10 + i, &format!("p{i}")), now(4_000 + i * 100));
+        actor.deliver(replied(req, answer(&format!("a{i}"))), now(4_050 + i * 100));
+    }
+    assert!(actor.machine().state().next() - before_gap > PAGE_RECORDS as u64);
+
+    let (view_3, events_3) = sync_channel(64);
+    assert!(actor.deliver(
+        Mail::Subscribe {
+            after: Some(before_gap),
+            view: view_3.into(),
+        },
+        now(10_000),
+    ));
+    for event in events_3.try_iter() {
+        mirror.apply(event, None, 0, 0);
+    }
+    assert!(mirror.history().nodes().is_empty());
+    assert!(matches!(
+        mirror.want(&mut 0, false),
+        WantStep::Send(Up::Read { .. })
+    ));
+}
+
+#[test]
+fn event_status_publishes_runtime_transitions_for_pending_settings_rewind_and_compact() {
+    use lh_core::model::Effort;
+
+    let (_dir, mut actor) = actor();
+    let events = subscribe(&mut actor, 64);
+    let _head: Vec<_> = events.try_iter().collect();
+
+    let statuses = |events: &std::sync::mpsc::Receiver<Event>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Status { runtime, .. } => Some(runtime),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Start turn 1 and change effort mid-turn: pending_settings flips true.
+    actor.deliver(prompt(1, "first"), now(1_000));
+    let _ = statuses(&events);
+
+    actor.deliver(
+        Mail::Input(Input::Settings {
+            change: Box::new(SettingsChange {
+                effort: Some(Some(Effort::High)),
+                ..SettingsChange::default()
+            }),
+        }),
+        now(1_100),
+    );
+    let mid = statuses(&events);
+    assert!(
+        mid.iter().any(|rt| rt.pending_settings),
+        "mid-turn settings change must publish pending_settings = true: {mid:?}"
+    );
+
+    // Finish turn 1: pending_settings clears and can_compact becomes true.
+    actor.deliver(replied(1, answer("done")), now(1_500));
+    let end = statuses(&events);
+    let last = end.last().expect("status after turn end");
+    assert!(!last.pending_settings);
+    assert!(last.can_compact);
+    assert!(!last.can_continue);
+    let after_turn_1 = actor.machine().state().next() - 1;
+
+    // Compact while idle: once compaction replies, can_compact flips false.
+    actor.deliver(Mail::Input(Input::Compact { focus: None }), now(2_000));
+    let _ = statuses(&events);
+    actor.deliver(replied(2, answer("summary")), now(2_500));
+    let after_compact = statuses(&events);
+    let last = after_compact.last().expect("status after compact");
+    assert!(
+        !last.can_compact,
+        "after compaction completes, can_compact must flip false: {last:?}"
+    );
+
+    // Start turn 2 and stop it: once the aborted request settles, can_continue flips true.
+    actor.deliver(prompt(2, "second"), now(3_000));
+    let _ = statuses(&events);
+    actor.deliver(Mail::Input(Input::Stop), now(3_100));
+    let mut cancelled = answer("");
+    cancelled.result = Err(lh_core::Error::new(lh_core::Error::CANCELLED));
+    actor.deliver(replied(3, cancelled), now(3_200));
+    let after_stop = statuses(&events);
+    let last = after_stop.last().expect("status after stop");
+    assert!(
+        last.can_continue,
+        "after stopping a turn, can_continue must flip true: {last:?}"
+    );
+
+    // Rewind back to turn 1: can_continue flips false.
+    actor.deliver(Mail::Input(Input::Rewind { to: after_turn_1 }), now(3_500));
+    let after_rewind = statuses(&events);
+    let last = after_rewind.last().expect("status after rewind");
+    assert!(
+        !last.can_continue,
+        "after rewinding to a completed turn, can_continue must flip false: {last:?}"
+    );
 }

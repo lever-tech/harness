@@ -7,7 +7,7 @@ fn recalling() -> App {
     let mut app = following();
     let prompts = vec!["go on".into(), "fix the\nlogin".into()];
 
-    let recalled = Occurrence::Down(Down::Recall { prompts });
+    let recalled = Occurrence::Down(Down::Recall { tag: 1, prompts });
     assert!(app.handle(recalled, 0).is_empty());
     app
 }
@@ -46,10 +46,12 @@ fn the_command_lists_them_and_the_one_chosen_goes_in_the_draft() {
     kind(&mut app, "recall");
     assert!(enter(&mut app).is_empty());
 
-    assert_eq!(
-        border(&mut app).trim_end_matches('─'),
-        "─ recall · a prompt written before "
+    let top = border(&mut app);
+    assert!(
+        top.starts_with("─ recall · a prompt written before ─"),
+        "{top}"
     );
+    assert!(top.ends_with(" 1/2 ─"), "{top}");
 
     let listed = listed(&mut app);
     assert_eq!(listed[0], "go on");

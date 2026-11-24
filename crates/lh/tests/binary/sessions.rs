@@ -6,7 +6,8 @@ use super::{
 use lh_daemon::client::Connection;
 use lh_host::file::{self, Directory};
 use lh_session::{
-    protocol::{Down, Mirror, Up},
+    client::Mirror,
+    protocol::{Down, Up},
     record::Outcome,
     roster::Brief,
 };
@@ -33,7 +34,7 @@ fn inventory_with(
     connection
         .send(&Up::Set {
             session: template.clone(),
-            key: 43,
+            tag: 43,
             name: Some(String::new()),
             effort: None,
             profile: None,
@@ -106,7 +107,7 @@ fn name(connection: &mut Connection, id: &str, name: &str) {
     connection
         .send(&Up::Set {
             session: id.into(),
-            key: 42,
+            tag: 42,
             name: Some(name.into()),
             effort: None,
             profile: None,
@@ -124,7 +125,7 @@ fn a_session_nothing_was_sent_to_is_not_listed_and_keeps_only_a_draft() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, false);
     let path = owner.state.join("sessions").join(&session);
 
@@ -144,15 +145,12 @@ fn a_session_nothing_was_sent_to_is_not_listed_and_keeps_only_a_draft() {
     // The first prompt makes it, and the list shows it from then on.
     daemon::prompt(&mut connection, &session, 1);
     assert_eq!(
-        daemon::done(&connection, &mut Mirror::new(4)),
+        daemon::done(&connection, &mut Mirror::new("s").paged(4)),
         Outcome::Completed
     );
     assert!(path.join("log.jsonl").is_file());
     assert!(!path.join("log.draft").exists());
     assert_ne!(listed(), "");
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -375,7 +373,7 @@ fn a_copy_does_not_bear_the_name_of_what_it_copies() {
     let provider = Peer::start(Vec::new());
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (_owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, false);
     name(&mut connection, &session, "errand");
 
@@ -395,8 +393,6 @@ fn a_copy_does_not_bear_the_name_of_what_it_copies() {
         brief.id == session && brief.name.as_deref() == Some("errand")
     });
 
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
 
@@ -406,7 +402,7 @@ fn fork_prints_the_id_of_a_copy_that_goes_on_alone_from_what_the_first_held() {
     let provider = Peer::start(vec![reply("first-reply"), reply("second-reply")]);
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, false);
 
     let lh = |words: &[&str]| {
@@ -451,9 +447,6 @@ fn fork_prints_the_id_of_a_copy_that_goes_on_alone_from_what_the_first_held() {
     let unknown = lh(&["fork", "nosuch"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(unknown.stdout.is_empty());
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -529,4 +522,88 @@ fn a_session_is_deleted_with_its_agents_from_the_command_line() {
     drop(connection);
     watch.owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
+}
+
+#[test]
+fn fork_applies_profile_name_and_effort_to_the_copy() {
+    let reply = |text: &str| response(&chat(None).replace("finished", text));
+    let provider = Peer::start(vec![reply("first-reply"), reply("second-reply")]);
+    let root = tempdir();
+    let mut fixture = lh_testkit::profile("first-model", &provider.url);
+    fixture["shells"] = lh_testkit::default_shell(lh_testkit::sh());
+    let mut second = lh_testkit::profile("second-model", &provider.url);
+    second["shells"] = lh_testkit::default_shell(lh_testkit::sh());
+    lh_testkit::write(
+        &root.path().join("config.json"),
+        serde_json::json!({
+            "default": "fixture",
+            "profiles": {
+                "fixture": fixture,
+                "second": second,
+            },
+        }),
+    );
+    let (_owner, mut connection) = Owner::start(root.path());
+    let session = daemon::create(&mut connection, false);
+
+    let lh = |words: &[&str]| {
+        let mut command = crate::lh(root.path());
+        command.args(words).args(["--state-dir", "daemon"]);
+
+        super::command::output(&mut command)
+    };
+    lh_testkit::succeeded(&lh(&["run", "--session", &session, "--prompt", "hi"]));
+
+    let forked = lh(&[
+        "fork",
+        "--profile",
+        "second",
+        "--name",
+        "branch",
+        "--effort",
+        "high",
+        &session,
+    ]);
+    lh_testkit::succeeded(&forked);
+    let copy = String::from_utf8(forked.stdout).unwrap();
+    let copy = copy.strip_suffix('\n').unwrap();
+
+    // The copy uses the new profile; the original is untouched.
+    lh_testkit::succeeded(&lh(&["run", "--session", copy, "--prompt", "next"]));
+
+    let listed = lh(&["sessions", "--json"]);
+    lh_testkit::succeeded(&listed);
+    let briefs: Vec<lh_session::roster::Brief> = String::from_utf8(listed.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let copy_brief = briefs.iter().find(|b| b.id == copy).unwrap();
+    assert_eq!(copy_brief.profile, "second");
+    assert_eq!(copy_brief.name.as_deref(), Some("branch"));
+
+    let orig_brief = briefs.iter().find(|b| b.id == session).unwrap();
+    assert_eq!(orig_brief.profile, "fixture");
+    assert_eq!(orig_brief.name, None);
+
+    let requests = provider.finish();
+    assert_eq!(lh_testkit::body(&requests[1])["model"], "second-model");
+
+    // A failed settle on fork deletes the copy so no orphan remains.
+    let before = String::from_utf8(lh(&["sessions", "--json"]).stdout)
+        .unwrap()
+        .lines()
+        .count();
+    let failed = lh(&["fork", "--profile", "nosuch", &session]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    let after = String::from_utf8(lh(&["sessions", "--json"]).stdout)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(after, before);
+
+    // Invalid positional session IDs fail at parse time with exit 2.
+    let bad = lh(&["fork", "../bad"]);
+    assert_eq!(bad.status.code(), Some(2));
 }

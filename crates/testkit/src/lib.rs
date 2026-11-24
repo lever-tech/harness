@@ -310,34 +310,7 @@ pub fn advance(dir: &Path, by: Duration) {
     fs::rename(next, file).unwrap();
 }
 pub fn write(path: &Path, value: impl std::borrow::Borrow<Value>) {
-    let value = value.borrow();
-    let flat = value
-        .get("profiles")
-        .and_then(Value::as_object)
-        .is_some_and(|profiles| {
-            profiles
-                .values()
-                .any(|profile| profile.get("endpoint").is_some())
-                || [
-                    "policy",
-                    "shell",
-                    "shells",
-                    "mounts",
-                    "private_mounts",
-                    "mcp_servers",
-                    "retry_budget_s",
-                ]
-                .iter()
-                .any(|key| value.get(key).is_some())
-        });
-    let translated;
-    let value = if flat {
-        translated = config(value.clone());
-        &translated
-    } else {
-        value
-    };
-    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(value.borrow()).unwrap()).unwrap();
 }
 pub fn records(path: &Path) -> Vec<Value> {
     (fs::read_to_string(path).unwrap().lines())
@@ -360,7 +333,38 @@ pub fn events(values: &[Value]) -> String {
         .collect()
 }
 pub fn call(index: usize, id: &str, command: &str) -> Value {
-    json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":serde_json::to_string(&json!({"command":command})).unwrap()}})
+    tool_call(index, id, "shell", json!({ "command": command }))
+}
+/// One chat completions call of `tool` with `arguments`.
+pub fn tool_call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {
+    let arguments = arguments.to_string();
+    json!({"index":index,"id":id,"type":"function","function":{"name":tool,"arguments":arguments}})
+}
+/// The items of a captured request, whatever its wire.
+pub fn items(captured: &Captured) -> Vec<Value> {
+    let body = body(captured);
+    let items = body["messages"].as_array().or(body["input"].as_array());
+    let mut flat = Vec::new();
+    for item in items.unwrap() {
+        match (&body["system"], item["content"].as_array()) {
+            (Value::Array(_), Some(blocks)) => flat.extend(blocks.iter().cloned()),
+            _ => flat.push(item.clone()),
+        }
+    }
+    flat
+}
+/// The text a captured request gives as the result of call `id`: string
+/// content only, as the chat and responses wires send it.
+pub fn tool_result(captured: &Captured, id: &str) -> String {
+    let items = items(captured);
+    let found = items.iter().find(|item| {
+        item["tool_call_id"] == id
+            || (item["type"] == "function_call_output" && item["call_id"] == id)
+            || (item["type"] == "tool_result" && item["tool_use_id"] == id)
+    });
+    let found = found.unwrap_or_else(|| panic!("no result for {id}"));
+    let text = found.get("content").or(found.get("output")).unwrap();
+    text.as_str().unwrap().to_owned()
 }
 /// An OpenAI responses stream: the text "finished", or `calls`.
 pub fn responses(calls: Option<Value>) -> String {

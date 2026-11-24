@@ -50,7 +50,7 @@ impl State {
     /// commands run through and where, and the MCP servers and the
     /// profiles for an agent that the conversation has.
     fn standing(&self) -> Vec<(&str, String)> {
-        let tools = self.frame.iter().flat_map(|frame| &frame.tools);
+        let tools = self.frame().into_iter().flat_map(|frame| &frame.tools);
         let names = tools.filter_map(|tool| tool["name"].as_str());
         let listed = |names: Vec<&str>| match names.as_slice() {
             [] => "none".into(),
@@ -61,7 +61,8 @@ impl State {
 
         for name in names {
             let now = match name {
-                "mcp" | "agent" => self.has(name).map(listed),
+                "mcp" => self.has(name).map(listed),
+                "agent" => self.has(name).map(|names| self.agents_listed(names)),
                 shell => self.shell(shell).map(shown),
             };
 
@@ -69,6 +70,22 @@ impl State {
         }
 
         facts
+    }
+
+    fn agents_listed(&self, names: Vec<&str>) -> String {
+        if names.is_empty() {
+            return "none".into();
+        }
+        let descriptions = self
+            .settings
+            .as_ref()
+            .map(|settings| &settings.agent_descriptions);
+        let item = |name: &str| match descriptions.and_then(|map| map.get(name)) {
+            Some(desc) => format!("{name} ({desc})"),
+            None => name.to_owned(),
+        };
+
+        names.into_iter().map(item).collect::<Vec<_>>().join(", ")
     }
 
     /// What a context of `sources` says of each tool: what the last note

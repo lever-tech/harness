@@ -22,7 +22,7 @@ fn ended(connection: &Connection, session: &str) -> Outcome {
                         return done.outcome;
                     }
                 }
-                Event::Fault(error) | Event::Refused { error, .. } => panic!("{error}"),
+                Event::Fault(error) => panic!("{error}"),
                 _ => {}
             },
             Down::Failed { error, .. } => panic!("{error}"),
@@ -43,14 +43,15 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
     });
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, false);
     let going = |key| Up::Continue {
+        tag: key,
         session: session.clone(),
-        key,
     };
 
     let prompt = Up::Prompt {
+        tag: 1,
         session: session.clone(),
         key: 1,
         text: "only-prompt".into(),
@@ -69,21 +70,13 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
 
     client.send(&going(3)).unwrap();
     loop {
-        match daemon::next(&client) {
-            Down::Event {
-                event: Event::Refused { key, error, .. },
-                ..
-            } => {
-                assert_eq!((key, error.as_str()), (3, "NothingToContinue"));
-                break;
-            }
-            Down::Failed { error, .. } => panic!("{error}"),
-            _ => {}
+        if let Down::Failed { tag, error } = daemon::next(&client) {
+            assert_eq!((tag, error.code.as_str()), (3, "NothingToContinue"));
+            break;
         }
     }
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 }
 
 /// What a flow does with a provider that failed: the same command until it
@@ -91,17 +84,13 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
 #[test]
 fn run_goes_on_with_a_failed_turn_and_prints_its_answer() {
     use crate::command::output;
-    use lh_testkit::{config, sh, succeeded, write};
-    use serde_json::json;
+    use lh_testkit::{default_shell, profile, sh, single, succeeded, write};
 
     let root = tempdir();
     let peer = Peer::start(vec![REFUSAL.to_vec(), response(&chat(None))]);
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint": peer.url, "model": "m", "wire": "chat_completions", "shell": sh()
-        })),
-    );
+    let mut profile = profile("m", &peer.url);
+    profile["shells"] = default_shell(sh());
+    write(&root.path().join("config.json"), single(profile));
     let (owner, _connection) = Owner::start(root.path());
     let run = |words: &[&str]| {
         let mut command = crate::lh(root.path());

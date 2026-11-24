@@ -4,7 +4,7 @@ use crate::actor::Handle;
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
-    model::{CacheTtl, Wire},
+    model::{CacheTtl, Dialect, Wire},
     usage::{Cost, Usage},
 };
 use lh_host::{
@@ -16,21 +16,18 @@ use lh_host::{
 use lh_session::{
     machine::{Delta, Exchange, Input, Request, Sent},
     record::Record,
+    retry,
 };
 use lh_wire::{
     self as wire,
     event::Event,
-    request::{backend_host, body, cache_key},
+    request::{body, cache_key, reasoning},
     stream::{self, Head, Reply},
 };
 use std::{
     io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    sync::{Arc, PoisonError},
 };
 
 /// Starts a request worker; spawn failure is also one terminal reply.
@@ -40,19 +37,16 @@ pub(super) fn start(
     request: Request,
     back: Handle,
 ) -> Option<Job<u64>> {
-    let cancel = Arc::new(Flag::new(false));
-    let flag = cancel.clone();
-    let completed = Arc::new(AtomicBool::new(false));
-    let done = completed.clone();
-    let reply = back.clone();
-    let spawned = thread::Builder::new()
-        .name("provider".into())
-        .spawn(move || {
+    super::spawn_job(
+        "provider",
+        id,
+        back,
+        move |id, flag, reply| {
             let summary =
                 super::media::summary(request.messages.iter().map(|message| message.as_ref()));
             let mut exchange = empty(Error::new("WorkerPanicked"));
             let result = catch_unwind(AssertUnwindSafe(|| {
-                perform(&settings, id, request, &flag, &reply, &mut exchange)
+                perform(&settings, id, request, flag, reply, &mut exchange)
             }));
             match result {
                 Ok(Err(error)) => exchange.result = Err(error),
@@ -62,27 +56,20 @@ pub(super) fn start(
             exchange.result = exchange
                 .result
                 .map_err(|error| super::media::annotate(error, summary.as_deref()));
-            if cancel::check(&flag).is_err() {
+            if cancel::check(flag).is_err() {
                 exchange.result = Err(Error::new(Error::CANCELLED));
             }
-            done.store(true, Ordering::Release);
-            reply.send(Input::Replied {
+            // A connection the path dropped may have taken its pool with it.
+            if exchange.result.as_ref().is_err_and(retry::network_fault) {
+                settings.servers.clear_pool();
+            }
+            Input::Replied {
                 request: id,
                 exchange: Box::new(exchange),
-            });
-        });
-    match spawned {
-        Ok(thread) => Some(Job {
-            key: id,
-            cancel,
-            completed,
-            thread,
-        }),
-        Err(error) => {
-            back.send(failed(id, Error::from(error)));
-            None
-        }
-    }
+            }
+        },
+        failed,
+    )
 }
 
 /// Gives even a failure before encoding truthful absent transport evidence.
@@ -154,7 +141,14 @@ fn perform(
         messages.insert(0, request.frame.system());
     }
     let mut urls = super::media::urls(settings, &messages)?;
-    let encoded = body(&request.frame, &messages, &mut urls, key, file::sha256)?;
+    let encoded = body(
+        &request.frame,
+        request.effort,
+        &messages,
+        &mut urls,
+        key,
+        file::sha256,
+    )?;
     evidence.sent = Sent {
         body_sha256: encoded.sha256,
         prefix: encoded.prefix,
@@ -167,34 +161,37 @@ fn perform(
         .as_deref()
         .map(|command| auth::api_key(config, command, flag, &settings.clock))
         .transpose()?;
-    let backend = backend_host(&request.frame.endpoint);
-    let headers = inference::headers(
+    let dialect = request.frame.dialect;
+    let headers = request_headers(
+        settings,
         request.frame.wire,
-        backend.as_deref(),
+        dialect,
         secret.as_deref(),
         key,
-        None,
     );
     let client = settings.client()?;
     let started = settings.clock.moment();
     let response = client.post(
         &request.frame.endpoint,
-        http::Request {
-            body: &encoded.bytes,
-            headers: &headers,
-            response_limit: 256 * 1024 * 1024,
-            ..http::Request::default()
-        },
+        http_request(&encoded.bytes, &headers),
         flag,
     )?;
-    evidence.status = response.status;
-    evidence.request_id = response.request_id.clone();
-    evidence.retry_after_ms = response
+    let head = Head {
+        status: response.status,
+        event_stream: inference::event_stream(&response),
+        retry_after: inference::retry_after(&response),
+        request_id: inference::request_id(&response),
+        affinity: inference::codex_turn_state(&response),
+    };
+    evidence.status = head.status;
+    evidence.request_id.clone_from(&head.request_id);
+    evidence.retry_after_ms = head
         .retry_after
-        .filter(|_| matches!(response.status, 429 | 500..=599))
+        .filter(|_| lh_core::diagnostic::honors_retry_after(head.status))
         .map(|seconds| seconds.saturating_mul(1000));
     let mut reply = Response {
         response,
+        head,
         clock: &settings.clock,
         secret: secret.as_deref(),
         id,
@@ -204,13 +201,17 @@ fn perform(
     };
     let decoded = match request.frame.wire {
         lh_core::model::Wire::ChatCompletions => {
-            stream::decode::<wire::chat::Decoder>(&mut reply, started)
+            let decoder = wire::chat::Decoder::new(reasoning(dialect));
+            stream::decode(decoder, &mut reply, started)
         }
         lh_core::model::Wire::OpenaiResponses => {
-            stream::decode::<wire::responses::Decoder>(&mut reply, started)
+            stream::decode(wire::responses::Decoder::default(), &mut reply, started)
         }
         lh_core::model::Wire::AnthropicMessages => {
-            stream::decode::<wire::anthropic::Decoder>(&mut reply, started)
+            stream::decode(wire::anthropic::Decoder::default(), &mut reply, started)
+        }
+        lh_core::model::Wire::GeminiInteractions => {
+            stream::decode(wire::gemini::Decoder::default(), &mut reply, started)
         }
     };
     evidence.result = decoded.result.map_err(|error| {
@@ -231,6 +232,13 @@ fn perform(
     evidence.output_ms = decoded.output_ms;
     evidence.answer_ms = decoded.answer_ms;
     evidence.request_id = decoded.request_id;
+    record_affinity(
+        settings,
+        dialect,
+        decoded.status,
+        evidence.result.is_ok(),
+        decoded.affinity,
+    );
 
     // Only Claude is asked to keep a prompt, and charges for keeping it.
     let frame = &request.frame;
@@ -247,6 +255,55 @@ fn perform(
     evidence.cold_usd_estimate = priced
         .and_then(|(usage, rates)| cold_estimate(frame.wire, frame.cache_ttl, &usage, &rates));
     Ok(())
+}
+
+/// HTTP request bounds for one provider call: the inference idle limit and
+/// streaming body limit, with no total deadline while bytes keep arriving.
+fn http_request<'a>(body: &'a [u8], headers: &'a [(String, String)]) -> http::Request<'a> {
+    http::Request {
+        body,
+        headers,
+        timeout_ms: lh_config::settings::IDLE_TIMEOUT_S * 1000,
+        response_limit: 256 * 1024 * 1024,
+        ..http::Request::default()
+    }
+}
+
+/// Builds provider headers including any transient in-memory ChatGPT turn affinity.
+fn request_headers(
+    settings: &Settings,
+    wire: Wire,
+    dialect: Dialect,
+    secret: Option<&str>,
+    key: &str,
+) -> Vec<(String, String)> {
+    let affinity = settings
+        .affinity
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    inference::headers(wire, dialect, secret, key, affinity.as_deref())
+}
+
+/// Keeps the latest ChatGPT turn-state affinity in memory only after a 200 OK
+/// exchange succeeds; never logs or persists it.
+fn record_affinity(
+    settings: &Settings,
+    dialect: Dialect,
+    status: u16,
+    ok: bool,
+    affinity: Option<String>,
+) {
+    if dialect == Dialect::ChatGpt
+        && status == 200
+        && ok
+        && let Some(affinity) = affinity
+    {
+        *settings
+            .affinity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(affinity);
+    }
 }
 
 /// What the prompt alone would cost with none of it cached: about the price of
@@ -272,6 +329,7 @@ fn cold_estimate(
 
 struct Response<'a, 'http> {
     response: http::Response<'http>,
+    head: Head,
     clock: &'a Clock,
     secret: Option<&'a str>,
     id: u64,
@@ -309,13 +367,7 @@ impl Reply for Response<'_, '_> {
     }
     /// Reports the response head without payloads or credentials.
     fn head(&self) -> Head {
-        Head {
-            status: self.response.status,
-            event_stream: self.response.event_stream,
-            retry_after: self.response.retry_after,
-            request_id: self.response.request_id.clone(),
-            affinity: None,
-        }
+        self.head.clone()
     }
     /// Reports transport bytes actually read, not decoded text length.
     fn bytes(&self) -> usize {
@@ -433,5 +485,72 @@ mod tests {
         );
 
         assert_eq!(estimate, Some(1_000.0 * 3.0 / 1_000_000.0));
+    }
+
+    #[test]
+    fn chatgpt_turn_affinity_is_kept_after_a_200_and_sent_only_to_chatgpt() {
+        let dir = lh_testkit::tempdir();
+        let path = dir.path().join("config.json");
+        let endpoint = "https://chatgpt.com/backend-api/codex/responses";
+        lh_testkit::write(
+            &path,
+            lh_testkit::single(lh_testkit::profile("gpt-5", endpoint)),
+        );
+        let config = lh_host::config::Config::load(&path, None).unwrap();
+        let clock = Clock::test(None);
+        let born: Record = serde_json::from_value(json!({"type": "session", "version": VERSION,
+            "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+            "directory": dir.path(), "created_ms": 1}))
+        .unwrap();
+        let mut host = super::super::Host::new(config, dir.path(), &born, clock.clone());
+        let settings = host.settings.clone();
+        let sent = |dialect| {
+            let headers = request_headers(&settings, Wire::OpenaiResponses, dialect, None, "sess");
+            let turn = headers
+                .into_iter()
+                .find(|(name, _)| name == "x-codex-turn-state");
+            turn.map(|(_, value)| value)
+        };
+
+        // Only a successful 200 on the ChatGPT dialect is kept, and a later
+        // failure leaves it.
+        let replies = [
+            (Dialect::ChatGpt, 429, false, "limited"),
+            (Dialect::ChatGpt, 200, false, "broken"),
+            (Dialect::Standard, 200, true, "elsewhere"),
+            (Dialect::ChatGpt, 200, true, "kept"),
+            (Dialect::ChatGpt, 500, false, "failed"),
+        ];
+        for (index, (dialect, status, ok, token)) in replies.into_iter().enumerate() {
+            assert_eq!(sent(Dialect::ChatGpt).is_some(), index > 3);
+            record_affinity(&settings, dialect, status, ok, Some(token.into()));
+        }
+
+        assert_eq!(sent(Dialect::ChatGpt).as_deref(), Some("kept"));
+        assert_eq!(sent(Dialect::Standard), None);
+
+        // The token never reaches a record, and a remade profile forgets it.
+        let shells = lh_host::config::shells(&settings.config, &[], &[], dir.path()).unwrap();
+        let (mut opening, machine) =
+            crate::open::configured(&settings.config, (shells, dir.path().into()), "s1", &clock);
+        opening.push(Record::Grant(Box::new(machine.grant)));
+        assert!(!serde_json::to_string(&opening).unwrap().contains("kept"));
+
+        use crate::actor::Workers as _;
+        let state = lh_session::fold::State::replay(&opening).unwrap();
+        host.remake("", &state).unwrap();
+        host.adopt(true);
+        assert_eq!(*host.settings.affinity.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn provider_requests_use_idle_timeout_within_retry_budget() {
+        let idle = lh_config::settings::IDLE_TIMEOUT_S;
+        let request = http_request(b"{}", &[]);
+
+        assert_eq!(request.timeout_ms, idle * 1000);
+        assert!(request.deadline.is_none());
+        assert!(idle <= lh_config::settings::RETRY_BUDGET_S_DEFAULT);
+        assert!(u64::from(request.timeout_ms) <= retry::Budget::default().elapsed_ms);
     }
 }

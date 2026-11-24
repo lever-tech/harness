@@ -70,6 +70,10 @@ pub enum Action {
     Stop,
     /// Go on with a turn that did not end well.
     Continue,
+    /// Warm the provider's cache for this session's prefix.
+    Warm,
+    /// Take a queued prompt back before the turn runs it.
+    Withdraw,
     Compact,
     Rewind,
     Name,
@@ -250,6 +254,20 @@ pub static COMMANDS: &[Command] = &[
         &[(H, "c")],
     ),
     named(
+        "warm",
+        "warm the provider's cache for this session",
+        Action::Warm,
+        Argument::None,
+        &[],
+    ),
+    named(
+        "withdraw",
+        "take a queued prompt back",
+        Action::Withdraw,
+        Argument::None,
+        &[],
+    ),
+    named(
         "compact",
         "summarize the context now, with a focus if given",
         Action::Compact,
@@ -422,22 +440,22 @@ pub static COMMANDS: &[Command] = &[
     key(
         "scroll a line",
         Action::Scroll(Scroll::Line(Way::On)),
-        &[(H, "ctrl+e"), (C, "alt+down")],
+        &[(H, "ctrl+e"), (C, "alt+down"), (Q, "down"), (Q, "j")],
     ),
     key(
         "scroll a line back",
         Action::Scroll(Scroll::Line(Way::Back)),
-        &[(H, "ctrl+y"), (C, "alt+up")],
+        &[(H, "ctrl+y"), (C, "alt+up"), (Q, "up"), (Q, "k")],
     ),
     key(
         "scroll half a screen",
         Action::Scroll(Scroll::Half(Way::On)),
-        &[(H, "ctrl+d")],
+        &[(H, "ctrl+d"), (Q, "ctrl+d")],
     ),
     key(
         "scroll half a screen back",
         Action::Scroll(Scroll::Half(Way::Back)),
-        &[(H, "ctrl+u")],
+        &[(H, "ctrl+u"), (Q, "ctrl+u")],
     ),
     key(
         "scroll a screen",
@@ -467,7 +485,11 @@ pub static COMMANDS: &[Command] = &[
         &[(H, "h"), (H, "left")],
     ),
     key("copy", Action::Copy, &[(H, "y")]),
-    key("read in your editor", Action::Read, &[(H, "e")]),
+    key(
+        "read in your editor",
+        Action::Read,
+        &[(H, "e"), (Q, "ctrl+g")],
+    ),
     named(
         "search",
         "find a line of the session, and go to it",

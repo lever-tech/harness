@@ -3,7 +3,6 @@ use super::common::*;
 use lh_core::{
     argv::{Argv, InputMode, Shell},
     conversation::{AgentAction, Call, Message, Role, Skip, Status},
-    grant::Edge,
     policy::{Action, Approval},
     status::Phase,
 };
@@ -23,7 +22,7 @@ fn offered(policy: Value) -> Config {
 
     own.servers.insert("server".into(), vec!["*".into()]);
     for profile in ["coder", "other"] {
-        own.agents.insert(profile.into(), Edge::Carved);
+        own.agents.insert(profile.into());
     }
     config
 }
@@ -967,7 +966,7 @@ fn a_policy_program_reads_where_a_shells_commands_run() {
 }
 
 #[test]
-fn a_shell_that_reads_its_command_on_stdin_has_no_load() {
+fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
     let mut session = two_shells(auto());
     session.prompt("feed");
     batch(
@@ -1005,6 +1004,16 @@ fn a_shell_that_reads_its_command_on_stdin_has_no_load() {
     assert_eq!(planned.cwd, None);
     assert_eq!(planned.timeout, 30);
     assert_eq!(planned.output_bytes, 1024);
+
+    // Bare `load` without a command never spawns the shell, so it is allowed
+    // on a stdin shell too.
+    let mut session = two_shells(auto());
+    session.prompt("read");
+    batch(
+        &mut session,
+        vec![call("read", "raw", json!({"load": "/"}))],
+    );
+    assert!(session.has(|effect| matches!(effect, Effect::Freeze { call, .. } if call == "read")));
 }
 
 #[test]
@@ -1119,6 +1128,22 @@ fn a_wait_in_the_same_batch_sees_the_child_created_by_its_send() {
     session.ran("send", Status::Exited);
     let ToolRequest::Agent(request) = running(&session, "wait") else {
         panic!("agent wait")
+    };
+    assert!(
+        matches!(&request.arguments.action, AgentAction::Wait { names, .. } if names == &["worker"])
+    );
+}
+
+#[test]
+fn duplicate_wait_names_are_deduplicated_in_order() {
+    let mut session = parent(offered(json!({})));
+    session.prompt("wait");
+    batch(
+        &mut session,
+        vec![call("wait", "agent", json!({"wait": ["worker", "worker"]}))],
+    );
+    let ToolRequest::Agent(request) = running(&session, "wait") else {
+        panic!("agent request")
     };
     assert!(
         matches!(&request.arguments.action, AgentAction::Wait { names, .. } if names == &["worker"])

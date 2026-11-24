@@ -31,6 +31,7 @@ fn ctrl_c_stops_the_turn_and_keeps_the_draft() {
         assert_eq!(
             enter(&mut app),
             [Intent::Send(Up::Prompt {
+                tag: 3,
                 session: "root".into(),
                 key: 1,
                 text: "keep this draft".into(),
@@ -109,7 +110,13 @@ fn an_idle_ctrl_c_neither_leaves_nor_warns() {
             },
             100,
         );
-        app.handle(event(Event::Status(None)), 200);
+        app.handle(
+            event(Event::Status {
+                status: None,
+                runtime: Default::default(),
+            }),
+            200,
+        );
         assert!(press(&mut app, control('c')).is_empty());
         assert!(!text(&mut app).contains("leaves"));
 

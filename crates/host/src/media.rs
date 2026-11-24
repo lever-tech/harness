@@ -6,17 +6,6 @@ use lh_core::media::{Kind, Media};
 
 use crate::file;
 
-/// `Media::store` for the host: an inherent method cannot be added to the
-/// core's `Media` from here.
-pub trait Store {
-    fn store(&self, dir: &file::Directory, bytes: &[u8]) -> lh_core::error::Result<()>;
-}
-impl Store for Media {
-    fn store(&self, dir: &file::Directory, bytes: &[u8]) -> lh_core::error::Result<()> {
-        file::replace_with(dir, &self.file(), &[bytes])
-    }
-}
-
 fn name(kind: Kind) -> &'static str {
     match kind {
         Kind::Png => "PNG",
@@ -37,21 +26,28 @@ fn names(kinds: &[Kind]) -> String {
     }
 }
 
+/// The file type `bytes` starts with, by its leading signature alone.
+pub fn magic(bytes: &[u8]) -> Option<Kind> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(Kind::Png)
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some(Kind::Jpeg)
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some(Kind::Webp)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(Kind::Gif)
+    } else if bytes.starts_with(b"%PDF-") {
+        Some(Kind::Pdf)
+    } else {
+        None
+    }
+}
+
 /// What `bytes` is, if it is a whole file of an `allowed` type; else why
 /// not, as a sentence about `what` (`stdout`, or a path).
 pub fn detect(bytes: &[u8], allowed: &[Kind], what: &str) -> Result<Media, String> {
     let takes = names(allowed);
-    let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Kind::Png
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Kind::Jpeg
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Kind::Webp
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Kind::Gif
-    } else if bytes.starts_with(b"%PDF-") {
-        Kind::Pdf
-    } else {
+    let Some(kind) = magic(bytes) else {
         return Err(format!("{what} is not {takes}: convert it"));
     };
     if !allowed.contains(&kind) {
@@ -466,7 +462,7 @@ mod tests {
         );
         assert_eq!(detect(&late, &KINDS, "stdout").unwrap().width, 4);
         let mut media = detect(&png(1600, 900), &KINDS, "stdout").unwrap();
-        assert_eq!(media.file(), format!("media-{}.png", media.sha256));
+        assert_eq!(media.filename(), format!("{}.png", media.sha256));
         media.bytes = 812 * 1024;
         assert_eq!(media.label(), "image/png 1600x900, 812 KiB");
         media.name = Some("chart.png".into());
@@ -475,7 +471,7 @@ mod tests {
         // A document has no pixels, and its record leaves them out.
         let media = detect(&pdf(3000), &KINDS, "stdout").unwrap();
         assert_eq!(media.label(), "application/pdf, 3 KiB");
-        assert_eq!(media.filename(), format!("media-{}.pdf", media.sha256));
+        assert_eq!(media.filename(), format!("{}.pdf", media.sha256));
         let record = serde_json::to_value(&media).unwrap();
         assert!(record.get("width").is_none() && record["type"] == "application/pdf");
         assert_eq!(serde_json::from_value::<Media>(record).unwrap(), media);

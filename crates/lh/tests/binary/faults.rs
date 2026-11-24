@@ -356,10 +356,10 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         assert_eq!(lines.last().unwrap()["type"], "done", "{context}");
         assert_eq!(requests.len(), count + 1, "{context}");
         extends(wire, requests);
-        // Claude takes no reply to continue from: after a broken stream the
-        // same request goes again.
+        // No wire continues from a broken stream: after a retried cut or stall
+        // the exact same request goes again.
         for (n, fault) in faults[..count].iter().enumerate() {
-            if claude_retries(wire, fault, &expected[n]) {
+            if broken_retry(fault, &expected[n]) {
                 assert_eq!(requests[n].body, requests[n + 1].body, "{context}");
             }
         }
@@ -452,8 +452,8 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
     }
 }
 
-fn claude_retries(wire: &str, fault: &Fault, expected: &Expected) -> bool {
-    wire == "anthropic_messages" && matches!(fault, Cut | Stall) && expected.retry_ms.is_some()
+fn broken_retry(fault: &Fault, expected: &Expected) -> bool {
+    matches!(fault, Cut | Stall) && expected.retry_ms.is_some()
 }
 /// The index of the first request of the model call that request `n` is in.
 fn first_of_call(faults: &[Fault], n: usize) -> usize {

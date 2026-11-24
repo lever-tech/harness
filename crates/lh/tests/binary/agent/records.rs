@@ -12,7 +12,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
         response(&chat(Some(calls))),
         response(&chat(None)),
     ];
-    let (tmp, peer) = fixture(replies, json!({"reasoning_effort":"low"}));
+    let (tmp, peer) = fixture(replies, json!({"effort":"low"}));
     let output = run(tmp.path(), "fixture");
     lh_testkit::succeeded(&output);
     let url = peer.url.clone();
@@ -42,11 +42,11 @@ fn the_log_numbers_turns_and_carries_the_facts() {
             &json!("chat_completions")
         ]
     );
-    assert_eq!(log[1]["effort"], "low", "the configured effort");
+    assert!(log[1].get("effort").is_none(), "frame carries no effort");
     let settings = [&log[2]["type"], &log[2]["profile"], &log[2]["effort"]];
     assert_eq!(
         settings,
-        [&json!("settings"), &json!("fixture"), &Value::Null]
+        [&json!("settings"), &json!("fixture"), &json!("low")]
     );
     assert_eq!(log[3]["type"], "grant");
     // Idle admission records the prompt's receipt and its run together.
@@ -117,7 +117,7 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
     for stall in [false, true] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (tmp, _) = fixture(Vec::new(), json!({"endpoint":endpoint}));
+        let (tmp, _) = fixture(Vec::new(), json!({"model":{"provider":{"endpoint":endpoint}}}));
         let mut command = turned(tmp.path(), "next message");
         let mut child = command
             .stdout(Stdio::piped())
@@ -158,8 +158,9 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
         let pieces = 8;
         let body = piece.repeat(pieces) + &chat(None);
         socket.write_all(streaming(body.len()).as_bytes()).unwrap();
+        let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S);
         // Past the idle limit, `IDLE_TIMEOUT_S`.
-        let silence = || lh_testkit::advance(tmp.path(), Duration::from_secs(121));
+        let silence = || lh_testkit::advance(tmp.path(), Duration::from_secs(idle + 1));
         if stall {
             socket.write_all(piece.as_bytes()).unwrap();
             lh_testkit::until_closed(&mut socket, silence);
@@ -167,8 +168,9 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
             drop(listener);
         } else {
             // Each gap is under the idle limit; all of them are far over it.
+            let gap = Duration::from_secs(idle / 2);
             for _ in 0..pieces {
-                lh_testkit::advance(tmp.path(), Duration::from_secs(20));
+                lh_testkit::advance(tmp.path(), gap);
                 socket.write_all(piece.as_bytes()).unwrap();
                 // The next gap starts once this piece is through.
                 let text = |line: &str| {
@@ -233,7 +235,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
         sender.send(lh_testkit::read_request(&mut socket)).unwrap();
         let _ = socket.write_all(&response(&chat(None)));
     });
-    let (tmp, _) = fixture(Vec::new(), json!({"endpoint":endpoint}));
+    let (tmp, _) = fixture(Vec::new(), json!({"model":{"provider":{"endpoint":endpoint}}}));
     let mut command = turned(tmp.path(), "first");
     let mut child = command
         .stdout(Stdio::piped())

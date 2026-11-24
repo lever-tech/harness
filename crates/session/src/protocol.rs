@@ -1,39 +1,144 @@
-//! What a session's owner tells its views, and what a view makes of it.
+//! What a session's owner and its views say to each other.
 //!
-//! A view is sent records by number, in order, each after it is on disk. It
-//! folds them with [`History`] and [`Glance`], the code the owner runs, so a
+//! A view is sent records by number, in order, each after it is on disk, and
+//! folds them with [`Glance`] and [`Stream`], the code the owner runs, so a
 //! view never holds a fact the log does not. What is not a record is small
 //! and passing: the reply as it streams, a question, the phase.
 use crate::{
-    history::History,
     machine::{Delta, Live},
     record::{Accepted, Record, Seq},
-    roster::Brief,
+    roster::{Brief, Ended},
 };
 use lh_core::{
     argv::Shell,
     conversation::Role,
+    error::Error,
     model::{CacheTtl, Effort},
     policy::Approval,
-    record::Switch,
-    status::{Phase, Status},
+    record::{Purpose, Switch},
+    status::Status,
+    text,
     usage::{Usage, UsageTotal},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
+    fmt,
     sync::Arc,
 };
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 22;
 
-/// The most bytes of an encoded record, and how many records a read may ask.
+/// Reserved client id for a parent session submitting prompts to a child agent.
+pub const PARENT_CLIENT: &str = "0000000000000000";
+
+/// Whether `client` is a valid external client id: sixteen lowercase hex
+/// digits, not all zero (which is reserved for a parent session).
+pub fn valid_client(client: &str) -> bool {
+    crate::input::valid_client(client) && client != PARENT_CLIENT
+}
+
+/// The most bytes of an encoded record.
 pub const RECORD_LIMIT: usize = 16 * 1024 * 1024;
-pub const PAGE_RECORDS: usize = 4;
+/// The most records one backward page read or subscribe catch-up may carry.
+pub const PAGE_RECORDS: usize = 128;
+/// The byte budget for one backward page read or subscribe catch-up.
+pub const PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// The most bytes of one line the owner sends, excluding the line feed.
-pub const LINE_LIMIT: usize = PAGE_RECORDS * RECORD_LIMIT + 64 * 1024;
+pub const LINE_LIMIT: usize = RECORD_LIMIT + 64 * 1024;
+/// The most files a single `Up::Prompt` may name in `load`.
+pub const LOAD_LIMIT: usize = 64;
+
+/// Maximum UTF-8 bytes of a [`WireError`] code.
+pub const ERROR_CODE_LIMIT: usize = 64;
+/// Maximum UTF-8 bytes of a [`WireError`] single-line summary.
+pub const ERROR_SUMMARY_LIMIT: usize = 512;
+/// Maximum UTF-8 bytes of a [`WireError`] optional multi-line detail.
+pub const ERROR_DETAIL_LIMIT: usize = 8 * 1024;
+
+/// A structured, bounded error sent over the protocol wire.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireError {
+    pub code: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl WireError {
+    /// Builds a bounded wire error, ensuring `summary` is always single-line.
+    pub fn new(code: impl AsRef<str>, summary: impl AsRef<str>, detail: Option<&str>) -> Self {
+        let code = text::prefix(code.as_ref().trim(), ERROR_CODE_LIMIT).to_owned();
+        let single = single_line(summary.as_ref());
+        let summary = text::prefix(&single, ERROR_SUMMARY_LIMIT).to_owned();
+        let detail = detail
+            .map(|text| text::prefix(text, ERROR_DETAIL_LIMIT).to_owned())
+            .filter(|text| !text.is_empty() && text != &summary);
+
+        Self {
+            code,
+            summary,
+            detail,
+        }
+    }
+
+    /// A wire error whose code and summary are the same stable name.
+    pub fn code(code: impl AsRef<str>) -> Self {
+        Self::new(code.as_ref(), code.as_ref(), None)
+    }
+
+    /// Full multi-line detail when present, otherwise the single-line summary.
+    pub fn display_detail(&self) -> &str {
+        self.detail.as_deref().unwrap_or(&self.summary)
+    }
+}
+
+/// Keeps the error's name, single-line summary, and full report when richer.
+impl From<&Error> for WireError {
+    fn from(error: &Error) -> Self {
+        let summary = error.to_string();
+        let report = error.report(false);
+        Self::new(error.name(), &summary, Some(&report))
+    }
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+fn single_line(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines.join(" · ")
+}
+
+/// Authoritative runtime affordances and gauges derived from the owner's
+/// `State` and configuration, rather than re-derived by clients.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Runtime {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
+    #[serde(default)]
+    pub can_continue: bool,
+    #[serde(default)]
+    pub can_compact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub pending_settings: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<Effort>>,
+}
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -108,31 +213,37 @@ pub enum Up {
     Profiles {
         tag: u64,
     },
-    /// Follow a session from its head on.
+    /// Follow a session from its head on. When `after` is within the
+    /// bounded catch-up window of the log head, `Event::Head` carries the
+    /// missed records so a reconnecting client keeps its cache.
     Subscribe {
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Seq>,
     },
     /// Stop following it.
     Leave {
         session: String,
     },
-    /// Records `from..from + limit`. `Page` or `Failed` answers.
+    /// Up to `limit` records ending at `before`, bounded by [`PAGE_BYTES`].
+    /// `Page` or `Failed` answers by `tag`.
     Read {
         tag: u64,
         session: String,
-        from: Seq,
+        before: Seq,
         limit: usize,
     },
     /// `key` is the client's own number for the prompt, and only grows:
-    /// the same one twice is taken once.
+    /// the same one twice is taken once. `Done` or `Failed` answers by `tag`.
     Prompt {
+        tag: u64,
         session: String,
         key: u64,
         text: String,
         /// Files the person sends along, each `MOUNT/PATH` of a mount of
         /// the session's profile, also of one the model does not read.
         /// The text of each follows the prompt's in this order, an empty
-        /// line before it, and the session keeps the prompt so. `Refused`
+        /// line before it, and the session keeps the prompt so. `Failed`
         /// answers a file that cannot be read, and a prompt that is too
         /// long with them: nothing is taken then.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -144,8 +255,11 @@ pub enum Up {
         tag: u64,
         profile: String,
     },
-    /// The prompts people wrote before, in any session. `Recall` answers.
-    Recall,
+    /// The prompts people wrote before, in any session. `Recall` answers
+    /// by `tag`.
+    Recall {
+        tag: u64,
+    },
     /// Take queued prompts back.
     Withdraw {
         session: String,
@@ -166,19 +280,18 @@ pub enum Up {
     /// Go back to the context as it was after record `to`: what is up to
     /// `to` is kept, and a batch of calls `to` is in is kept whole. The
     /// history keeps what came after, and a later rewind can return to it.
-    /// `Refused` answers a session at work, and a point that changes nothing.
+    /// `Done` or `Failed` answers by `tag`.
     Rewind {
+        tag: u64,
         session: String,
-        key: u64,
         to: Seq,
     },
     /// Go on with a turn that failed, was stopped or was cut by a restart:
     /// the model is asked again with the context as it is, and no new
-    /// message. `Refused` answers a session at work, and a context that
-    /// ends with an answer the model finished.
+    /// message. `Done` or `Failed` answers by `tag`.
     Continue {
+        tag: u64,
         session: String,
-        key: u64,
     },
     /// Change the session's settings; what is absent stays. An empty name
     /// clears it, and the effort `default` leaves the choice to the
@@ -195,22 +308,21 @@ pub enum Up {
     /// `switch` turns off for this conversation, or on again, an MCP server
     /// or a profile for agents that its grant holds: no grant changes, and
     /// no other conversation.
-    /// `Refused` answers any of the three during a turn. A change that is
-    /// not refused is answered `Taken`: no record need follow, where
+    /// `Done` or `Failed` answers by `tag`: no record need follow, where
     /// nothing is different or the turn has yet to end.
     Set {
+        tag: u64,
         session: String,
-        key: u64,
         name: Option<String>,
         effort: Option<Effort>,
         profile: Option<String>,
         shell: Option<Launch>,
         switch: Option<Switch>,
     },
-    /// Summarize the context now.
+    /// Summarize the context now. `Done` or `Failed` answers by `tag`.
     Compact {
+        tag: u64,
         session: String,
-        key: u64,
         focus: Option<String>,
     },
     /// Send the prefix the next turn would send to the provider, for the
@@ -283,6 +395,12 @@ pub enum Down {
     Briefs {
         briefs: Vec<Brief>,
     },
+    /// A session began waiting on an approval (`Some`), or is no longer (`None`).
+    /// Sent to watchers so ancestors can review and answer descendants' requests.
+    Asked {
+        session: String,
+        asked: Option<Asked>,
+    },
     /// Sessions that left the list: they were put away.
     Gone {
         sessions: Vec<String>,
@@ -312,6 +430,7 @@ pub enum Down {
     /// The prompts the owner was sent before, the newest first, each once:
     /// as many as it gives at a time. None where it kept none.
     Recall {
+        tag: u64,
         prompts: Vec<String>,
     },
     /// What was asked with `tag` is done, where nothing more is to say.
@@ -321,7 +440,7 @@ pub enum Down {
     /// What was asked with `tag` could not be done.
     Failed {
         tag: u64,
-        error: String,
+        error: WireError,
     },
     /// Something happened in a session the client follows.
     Event {
@@ -385,33 +504,30 @@ impl Loadable {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
     /// Where a subscription begins: records from `next` on will follow, and
-    /// `glance` is the session as of the record before.
+    /// `glance` is the session as of the record before. When the subscriber
+    /// passed `after` within the bounded catch-up window, `catchup` carries
+    /// the missed records `after..next`.
     Head {
         next: Seq,
         glance: Box<Glance>,
         status: Option<Status>,
+        runtime: Runtime,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        catchup: Vec<Arc<Record>>,
     },
     Record {
         seq: Seq,
         record: Arc<Record>,
     },
     Live(Live),
-    /// The turn's phase changed. A view counts the time on from here.
-    Status(Option<Status>),
-    /// A prompt of this view's was not taken.
-    Refused {
-        client: String,
-        key: u64,
-        error: String,
-    },
-    /// A change of this view's was taken: it holds, or will when the turn
-    /// ends.
-    Taken {
-        client: String,
-        key: u64,
+    /// The turn's phase or runtime affordances changed. A view counts the
+    /// time on from here.
+    Status {
+        status: Option<Status>,
+        runtime: Runtime,
     },
     /// The session stopped on an error it could not explain or write.
-    Fault(String),
+    Fault(WireError),
 }
 
 /// One of a session's shells, and the words it is to run with: none, for
@@ -471,7 +587,6 @@ impl Glance {
         match record {
             Record::Frame(frame) => {
                 self.model = frame.model.clone();
-                self.effort = frame.effort;
                 self.cache_ttl = frame.cache_ttl;
                 self.measured = None;
             }
@@ -479,6 +594,7 @@ impl Glance {
             Record::Settings(settings) => {
                 self.name = settings.name.clone();
                 self.profile = settings.profile.clone();
+                self.effort = settings.effort;
 
                 if let Some(shells) = &settings.shells {
                     self.shells.clone_from(shells);
@@ -522,8 +638,10 @@ impl Glance {
             Record::Attempt(attempt) => {
                 self.usage.count(attempt);
 
-                let measures = attempt.error.is_none() && !attempt.summary;
-                if measures && attempt.usage.is_some() {
+                let measures = attempt.error.is_none()
+                    && attempt.purpose != Purpose::Summary
+                    && attempt.usage.is_some();
+                if measures {
                     self.measured = attempt.usage;
                     self.measured_ms = attempt.ended_unix_ms;
                     self.cold_usd = attempt.cold_usd_estimate;
@@ -533,7 +651,6 @@ impl Glance {
             Record::Edit(edit) => {
                 if let Some(frame) = &edit.frame {
                     self.model = frame.model.clone();
-                    self.effort = frame.effort;
                     self.cache_ttl = frame.cache_ttl;
                 }
                 self.measured = None;
@@ -609,183 +726,13 @@ pub struct Question {
     pub loads: Vec<lh_core::value::Load>,
 }
 
-/// What a view needs from its owner next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Want {
-    /// Records `from..from + limit`, to hand to `Mirror::page`.
-    Read { from: Seq, limit: usize },
-    /// A record was missed: subscribe again.
-    Subscribe,
-}
-
-/// A session as one view holds it: a window of the log that ends at its
-/// head, and what the window means.
-pub struct Mirror {
-    /// Records `history.first()..history.next()`.
-    records: VecDeque<Arc<Record>>,
-    history: History,
-    pub glance: Glance,
-    pub status: Option<Status>,
-    pub stream: Stream,
-    pub question: Option<Question>,
-    pub fault: Option<String>,
-    /// An event came that does not follow the last: nothing is taken until
-    /// the next `Head`.
-    lost: bool,
-    /// The first record of the window a lost connection interrupted: after
-    /// the next `Head`, the window is read back at least this far again.
-    resume: Option<Seq>,
-    /// Records it reads back at a time.
-    page: usize,
-}
-
-impl Mirror {
-    pub fn new(page: usize) -> Self {
-        Self {
-            records: VecDeque::new(),
-            history: History::new(0),
-            glance: Glance::default(),
-            status: None,
-            stream: Stream::default(),
-            question: None,
-            fault: None,
-            lost: true,
-            resume: None,
-            page,
-        }
-    }
-
-    pub fn history(&self) -> &History {
-        &self.history
-    }
-
-    pub fn apply(&mut self, event: Event) {
-        match event {
-            Event::Head {
-                next,
-                glance,
-                status,
-            } => {
-                // What was held is kept only if nothing was missed. A
-                // connection that went loses nothing by itself: the head
-                // says whether the log moved while it was away.
-                if self.history.next() != next {
-                    self.records.clear();
-                    self.history = History::new(next);
-                }
-                self.lost = false;
-
-                self.glance = *glance;
-                self.stream = Stream::default();
-                self.question = None;
-                self.fault = None;
-                self.set(status);
-            }
-
-            _ if self.lost => {}
-
-            Event::Record { seq, record } => {
-                if seq != self.history.next() {
-                    self.lost = true;
-                    return;
-                }
-
-                self.glance.apply(&record);
-                self.stream.record(&record);
-                self.history.push(&record);
-                self.records.push_back(record);
-            }
-
-            Event::Live(Live::Asked { call, why, loads }) => {
-                self.question = Some(Question { call, why, loads });
-            }
-            Event::Live(live) => self.stream.live(&live),
-
-            Event::Status(status) => self.set(status),
-            Event::Refused { .. } | Event::Taken { .. } => {}
-            Event::Fault(error) => self.fault = Some(error),
-        }
-    }
-
-    /// The connection to the owner went. The records are kept; what only a
-    /// live connection tells is not, and nothing more is taken until the
-    /// next `Head`.
-    pub fn lose(&mut self) {
-        self.lost = true;
-        self.resume = Some(self.history.first());
-        self.status = None;
-        self.stream = Stream::default();
-        self.question = None;
-    }
-
-    fn set(&mut self, status: Option<Status>) {
-        let asking = matches!(&status, Some(status) if status.phase == Phase::Approval);
-        if !asking {
-            self.question = None;
-        }
-        self.status = status;
-    }
-
-    /// What to ask the owner for. `more` says the user wants to see further
-    /// back than the tree goes; without it, a window is read back only until
-    /// it shows a turn.
-    pub fn want(&self, more: bool) -> Option<Want> {
-        if self.lost {
-            return Some(Want::Subscribe);
-        }
-
-        let first = self.history.first();
-        let shows = self.history.whole() && !self.history.nodes().is_empty();
-        // A reconnect reads back what the loss took from the screen, not
-        // only until some turn shows: that would drop the history the
-        // person already had.
-        let enough = shows && self.resume.is_none_or(|resume| first <= resume);
-        if first == 0 || (enough && !more) {
-            return None;
-        }
-
-        let from = first.saturating_sub(self.page as Seq);
-        Some(Want::Read {
-            from,
-            limit: (first - from) as usize,
-        })
-    }
-
-    /// Takes records read back from `from`. They are kept if they end where
-    /// the window begins: anything else answers a question no longer asked.
-    pub fn page(&mut self, from: Seq, records: Vec<Arc<Record>>) {
-        let joins = from + records.len() as Seq == self.history.first();
-        if self.lost || !joins || records.is_empty() {
-            return;
-        }
-
-        for record in records.into_iter().rev() {
-            self.records.push_front(record);
-        }
-        self.history = History::of(from, self.records.make_contiguous());
-    }
-
-    /// Keeps only the records from `seq` on: a window that would hold more
-    /// than its owner may give up its beginning. `seq` is clamped to the
-    /// window: at or before its first record nothing goes, and at or past
-    /// its next the window is left empty there. Where the log is stays: the
-    /// next record, the glance, the status, the reply arriving and the
-    /// question are not read again from what went. The tree is folded from
-    /// what is kept, so a turn whose `started` went shows when a window
-    /// holds it whole, as any window shows only whole turns. A loss that
-    /// asked to read back to where its window began asks no further back
-    /// than what is kept.
-    pub fn trim_before(&mut self, seq: Seq) {
-        let first = self.history.first();
-        let keep = seq.clamp(first, self.history.next());
-        if keep == first {
-            return;
-        }
-
-        let gone = (keep - first) as usize;
-        self.records.drain(..gone);
-        self.history = History::of(keep, self.records.make_contiguous());
-
-        self.resume = self.resume.map(|resume| resume.max(keep));
-    }
+/// A waiting approval carried over the wire to watchers, whole enough to
+/// review and answer from any ancestor session without subscribing.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asked {
+    pub call: lh_core::conversation::Call,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loads: Vec<lh_core::value::Load>,
 }

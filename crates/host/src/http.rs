@@ -13,6 +13,7 @@ use crate::{
     cancel::{self, Flag},
     clock::Clock,
 };
+pub(crate) use body::LINE_LIMIT;
 use body::{Body, Head, token};
 use lh_core::error::{Error, Fact, Result};
 use lh_core::url::Url;
@@ -43,9 +44,11 @@ pub struct Client {
     clock: Clock,
     /// Connections between requests, oldest first.
     pool: Mutex<Vec<(Key, Idle)>>,
+    /// The address the last `POOL` keys connected to, oldest first.
+    peers: Mutex<Vec<(Key, SocketAddr)>>,
 }
 /// What a connection is good for: the scheme, the origin, and any proxy.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     tls: bool,
     host: String,
@@ -67,7 +70,7 @@ impl Default for Request<'_> {
         Self {
             body: &[],
             headers: &[],
-            timeout_ms: 120_000,
+            timeout_ms: 60_000,
             deadline: None,
             response_limit: 16 * 1024 * 1024,
             content_type: "application/json",
@@ -84,18 +87,8 @@ pub struct Unsent<'a> {
 }
 pub struct Response<'a> {
     pub status: u16,
-    /// Seconds the server asks a client to wait before it tries again.
-    pub retry_after: Option<u64>,
-    /// The provider's ID for this request, for its support.
-    pub request_id: Option<String>,
-    /// Private, transient ChatGPT routing state. Never log or persist it.
-    pub codex_turn_state: Option<String>,
-    /// Whether the body may be an event stream, by its `content-type`.
-    pub event_stream: bool,
     pub bytes: usize,
-    pub(crate) content_type: Option<String>,
-    pub(crate) www_authenticate: Vec<String>,
-    mcp_session_id: Result<Option<String>>,
+    headers: Vec<(String, Vec<u8>)>,
     body: Body<BufReader<Stream<'a>>>,
     limit: usize,
     /// Where the connection goes back once the body ended cleanly.
@@ -147,6 +140,7 @@ impl Client {
             proxies,
             clock,
             pool: Mutex::new(Vec::new()),
+            peers: Mutex::default(),
         })
     }
     fn tls(&self) -> Result<Arc<ClientConfig>> {
@@ -168,7 +162,7 @@ impl Client {
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(index) = pool.iter().rposition(|(k, _)| k == key) {
             let (_, idle) = pool.remove(index);
-            if idle.open() {
+            if idle.open(&self.clock) {
                 return Some(idle);
             }
         }
@@ -181,11 +175,22 @@ impl Client {
         }
         pool.push((key, idle));
     }
-    pub(crate) fn close(&self) {
+    /// Drops all idle keep-alive connections held in the pool.
+    pub fn clear_pool(&self) {
         self.pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+
+    /// The address the last new connection for `url` went to: the
+    /// provider's, or its proxy's.
+    pub fn peer(&self, url: &str) -> Option<SocketAddr> {
+        let url = Url::parse(url).ok()?;
+        let key = Key::of(&url, self.proxies.get(&url));
+        let peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+
+        peers.iter().find(|(k, _)| *k == key).map(|(_, peer)| *peer)
     }
 
     pub fn clock(&self) -> &Clock {
@@ -243,12 +248,7 @@ impl Client {
         let idle = Duration::from_millis(options.timeout_ms.into());
         let head = request(&url, &options)?;
         let proxy = self.proxies.get(&url);
-        let key = Key {
-            tls: url.scheme == "https",
-            host: url.host.clone(),
-            port: url.port,
-            proxy: proxy.map(|proxy| (proxy.host.clone(), proxy.port)),
-        };
+        let key = Key::of(&url, proxy);
         let stream = match self.reuse(&key) {
             Some(open) => Stream::resume(open, flags, idle, &self.clock, options.deadline)?,
             None => self.open(&url, proxy, flags, idle, options.deadline)?,
@@ -406,10 +406,27 @@ impl Client {
             stream
                 .set_deadline(deadline)
                 .map_err(|error| error.with(host(url)))?;
+            let key = Key::of(url, proxy);
+            let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+            peers.retain(|(k, _)| *k != key);
+            if peers.len() == POOL {
+                peers.remove(0);
+            }
+            peers.push((key, *address));
             return Ok(stream);
         }
 
         Err(last.unwrap_or_else(|| Error::new("ConnectFailed").with(host(peer))))
+    }
+}
+impl Key {
+    fn of(url: &Url, proxy: Option<&Url>) -> Self {
+        Self {
+            tls: url.scheme == "https",
+            host: url.host.clone(),
+            port: url.port,
+            proxy: proxy.map(|proxy| (proxy.host.clone(), proxy.port)),
+        }
     }
 }
 fn config(roots: RootCertStore) -> Result<Arc<ClientConfig>> {
@@ -428,24 +445,17 @@ impl<'a> Unsent<'a> {
         let mut reader = BufReader::new(self.stream);
         let head = Head::read(&mut reader)?;
         reader.get_ref().check()?;
+        let framing = head.framing()?;
+        let keep_alive = head.keep_alive();
         Ok(Response {
-            content_type: head.content_type(),
-            www_authenticate: head.www_authenticate(),
-            mcp_session_id: head.mcp_session_id(),
             status: head.status,
-            retry_after: head.retry_after(),
-            request_id: head.request_id(),
-            codex_turn_state: head.codex_turn_state(),
-            event_stream: head.event_stream(),
             bytes: 0,
-            body: Body {
-                framing: head.framing()?,
-                reader,
-            },
+            headers: head.headers,
+            body: Body { framing, reader },
             limit: self.limit,
             client: self.client,
             key: self.key,
-            keep_alive: head.keep_alive(),
+            keep_alive,
         })
     }
 }
@@ -494,11 +504,39 @@ fn tunnel<'a>(mut stream: Stream<'a>, url: &Url) -> Result<Stream<'a>> {
     }
     Ok(reader.into_inner())
 }
-impl Response<'_> {
-    pub(crate) fn take_mcp_session_id(&mut self) -> Result<Option<String>> {
-        std::mem::replace(&mut self.mcp_session_id, Ok(None))
+fn headers_iter<'a, 'b>(
+    headers: &'a [(String, Vec<u8>)],
+    name: &'b str,
+) -> impl Iterator<Item = &'a [u8]> + use<'a, 'b> {
+    headers
+        .iter()
+        .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_slice())
+}
+
+/// Response header lookup, ASCII case-insensitive, in wire order.
+pub(crate) trait Headers {
+    fn raw_headers(&self) -> &[(String, Vec<u8>)];
+
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        headers_iter(self.raw_headers(), name).next()
     }
 
+    fn headers<'a, 'b>(
+        &'a self,
+        name: &'b str,
+    ) -> impl Iterator<Item = &'a [u8]> + use<'a, 'b, Self> {
+        headers_iter(self.raw_headers(), name)
+    }
+}
+
+impl Headers for Response<'_> {
+    fn raw_headers(&self) -> &[(String, Vec<u8>)] {
+        &self.headers
+    }
+}
+
+impl Response<'_> {
     /// The whole body of a 200 reply; any other status is `HttpStatus`.
     pub fn body(mut self) -> Result<Vec<u8>> {
         if self.status != 200 {
@@ -556,21 +594,35 @@ pub(crate) fn tls_acceptor(certificate: &str) -> Arc<rustls::ServerConfig> {
 }
 
 #[cfg(test)]
-type McpFixture<R> = (u16, Option<String>, Vec<String>, Option<String>, R);
+pub(crate) struct Fixture<R> {
+    pub status: u16,
+    headers: Vec<(String, Vec<u8>)>,
+    body: Body<R>,
+}
 
 #[cfg(test)]
-pub(crate) fn mcp_fixture<R: std::io::BufRead>(mut reader: R) -> Result<McpFixture<impl Read>> {
+impl<R> Headers for Fixture<R> {
+    fn raw_headers(&self) -> &[(String, Vec<u8>)] {
+        &self.headers
+    }
+}
+
+#[cfg(test)]
+impl<R: std::io::BufRead> Read for Fixture<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.body.read(buf)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture<R: std::io::BufRead>(mut reader: R) -> Result<Fixture<R>> {
     let head = Head::read(&mut reader)?;
-    Ok((
-        head.status,
-        head.content_type(),
-        head.www_authenticate(),
-        head.mcp_session_id()?,
-        Body {
-            framing: head.framing()?,
-            reader,
-        },
-    ))
+    let framing = head.framing()?;
+    Ok(Fixture {
+        status: head.status,
+        headers: head.headers,
+        body: Body { framing, reader },
+    })
 }
 
 #[cfg(test)]

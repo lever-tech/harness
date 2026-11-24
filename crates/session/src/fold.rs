@@ -12,21 +12,26 @@ use crate::input::{PENDING_LIMIT, valid_client};
 use crate::{
     protocol::Glance,
     record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION},
+    roster::{Ended, SAID},
 };
 use lh_core::{
     argv::{self, Shell},
+    compaction,
     conversation::{
-        Call, Message, PROMPT_LIMIT, Prompt, Skip, Status, ToolResult, Transcript, child_named,
+        Call, Message, PROMPT_LIMIT, Prompt, Role, Skip, Status, ToolResult, Transcript,
+        child_named,
     },
     error::{Error, Result},
     grant::Grant,
     policy,
-    record::{Frame, PolicyRecord, Settings, WHY_LIMIT},
+    record::{Frame, PolicyRecord, Purpose, Settings, WHY_LIMIT},
+    text,
     usage::{Usage, UsageTotal},
     value::{Ref, valid_loads},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    slice,
     sync::Arc,
 };
 
@@ -41,6 +46,8 @@ pub struct Slot {
     /// rewind that carried it over.
     pub placed: Seq,
     pub message: Arc<Message>,
+    /// Cached `compaction::estimate` for `message`.
+    pub(crate) tokens: u64,
 }
 
 /// A context the session had, from the record that began it. Within one,
@@ -54,22 +61,25 @@ struct Context {
 pub struct Turn {
     pub number: u64,
     pub started_ms: u64,
+    pub started_seq: Seq,
 }
 
 pub struct State {
     /// How many records were taken: the address of the next.
     next: Seq,
     header: Option<Header>,
-    frame: Option<Frame>,
+    /// Active frame paired with its cached system-message and tool-definition
+    /// token estimate.
+    frame: Option<(Frame, u64)>,
     settings: Option<Settings>,
     grant: Option<Arc<Grant>>,
 
     /// Every context so far; the last is the one requests send. The earlier
     /// ones are what a rewind restores.
     contexts: Vec<Context>,
-    /// Every message that was ever in a context, by its source: what an
-    /// edit's `Keep` names.
-    messages: BTreeMap<Source, Arc<Message>>,
+    /// Every message that was ever in a context, by its source, with its
+    /// cached token estimate: what an edit's `Keep` names.
+    messages: BTreeMap<Source, (Arc<Message>, u64)>,
     /// The current context's calls and results, checked as they come.
     transcript: Transcript,
 
@@ -94,6 +104,10 @@ pub struct State {
     after_failure: bool,
     /// What a reply that broke off had shown: text the model did not end.
     broken: BTreeSet<Source>,
+    /// How the last turn ended, while no turn runs.
+    ended: Option<Ended>,
+    /// The last non-empty assistant answer of the last completed/ended turn.
+    last_answer: Option<Arc<str>>,
 }
 
 impl Default for State {
@@ -121,6 +135,8 @@ impl Default for State {
             notes: BTreeMap::new(),
             after_failure: false,
             broken: BTreeSet::new(),
+            ended: None,
+            last_answer: None,
         }
     }
 }
@@ -133,6 +149,10 @@ fn invalid() -> Error {
 #[track_caller]
 fn require(holds: bool) -> Result<()> {
     if holds { Ok(()) } else { Err(invalid()) }
+}
+
+fn message_tokens(message: &Message) -> u64 {
+    compaction::estimate(slice::from_ref(message))
 }
 
 impl State {
@@ -156,8 +176,23 @@ impl State {
         &self.glance
     }
 
+    /// How the last turn ended, while no turn runs.
+    pub fn ended(&self) -> Option<&Ended> {
+        self.ended.as_ref()
+    }
+
+    /// The last non-empty assistant answer in the last ended turn.
+    pub fn last_answer(&self) -> Option<&Arc<str>> {
+        self.last_answer.as_ref()
+    }
+
     pub fn frame(&self) -> Option<&Frame> {
-        self.frame.as_ref()
+        self.frame.as_ref().map(|(frame, _)| frame)
+    }
+
+    /// Cached system-message and tool-definition token estimate for the active frame.
+    pub(crate) fn frame_overhead(&self) -> Option<u64> {
+        self.frame.as_ref().map(|(_, overhead)| *overhead)
     }
 
     /// The grant in force: the last the log holds.
@@ -227,6 +262,10 @@ impl State {
         require(valid_client(&input.client) && !self.taken(&input.client, input.key))?;
         require(!input.text.is_empty() && input.text.len() <= PROMPT_LIMIT)?;
         require(input.own.is_none_or(|own| input.text.is_char_boundary(own)))?;
+        require(
+            input.files.len() <= lh_core::media::FILES_LIMIT
+                && input.files.iter().all(lh_core::media::Media::valid),
+        )?;
         require(input.origin.valid() && self.queue().len() < PENDING_LIMIT)
     }
 
@@ -357,7 +396,7 @@ impl State {
 
             Record::Frame(frame) => {
                 require(frame.valid())?;
-                self.frame = Some(frame.clone());
+                self.set_frame(frame);
                 self.measured_len = 0;
             }
 
@@ -383,17 +422,17 @@ impl State {
                 require(!inputs.is_empty() && inputs.iter().all(queued))?;
             }
 
-            Record::Started { turn, .. } => {
+            Record::Started { turn, at_ms } => {
                 require(self.turn.is_none() && *turn == self.turns() + 1)?;
                 require(self.frame.is_some())?;
 
                 self.after_failure = false;
+                self.ended = None;
+                self.last_answer = None;
                 self.turn = Some(Turn {
                     number: *turn,
-                    started_ms: match record {
-                        Record::Started { at_ms, .. } => *at_ms,
-                        _ => 0,
-                    },
+                    started_ms: *at_ms,
+                    started_seq: seq,
                 });
             }
 
@@ -409,17 +448,20 @@ impl State {
 
                 // Only a prompt has a part that is its sender's own, and
                 // that is the part the session took it with.
-                let prompt = match input {
+                let (prompt, expected_files) = match input {
                     Some(id) => {
                         let queued = self.queue().iter().find(|input| input.id == *id);
                         let queued = queued.ok_or_else(invalid)?;
                         require(message.typed())?;
 
-                        queued.own
+                        (queued.own, Some(queued.files.as_slice()))
                     }
-                    None => None,
+                    None => (None, None),
                 };
                 require(message.own == prompt)?;
+                if let Some(expected_files) = expected_files {
+                    require(message.files == expected_files)?;
+                }
 
                 if message.prompt == Some(Prompt::Note) {
                     self.noted(Source::record(seq));
@@ -444,20 +486,19 @@ impl State {
             }
 
             Record::Attempt(attempt) => {
-                // A warm request is no turn's: it measured the prefix that
-                // was already there, and what it failed with is no reply of
-                // this conversation's.
                 require(attempt.valid())?;
 
-                if self.turn.is_some() {
-                    // A summary request measures its own input, not the context.
-                    let measures = attempt.error.is_none() && !attempt.summary;
-                    if measures && attempt.usage.is_some() {
-                        self.measured_len = self.context().len();
-                    }
-                    if !attempt.summary {
-                        self.after_failure = attempt.error.is_some();
-                    }
+                // A summary request measures its own input, not the context.
+                let measures = attempt.error.is_none()
+                    && attempt.purpose != Purpose::Summary
+                    && attempt.usage.is_some();
+                if measures {
+                    self.measured_len = self.context().len();
+                }
+
+                // Only a reply inside a turn can leave a broken reply after it.
+                if self.turn.is_some() && attempt.purpose == Purpose::Reply {
+                    self.after_failure = attempt.error.is_some();
                 }
             }
 
@@ -499,7 +540,7 @@ impl State {
             }
 
             Record::Done(done) => {
-                self.done(done)?;
+                self.done(seq, done)?;
             }
         }
 
@@ -512,15 +553,23 @@ impl State {
         self.contexts.last().expect("a state always has a context")
     }
 
+    fn set_frame(&mut self, frame: &Frame) {
+        let system = message_tokens(&frame.system());
+        let overhead = system.saturating_add(compaction::overhead(frame));
+        self.frame = Some((frame.clone(), overhead));
+    }
+
     fn place(&mut self, source: Source, placed: Seq, message: Arc<Message>) {
+        let tokens = message_tokens(&message);
         self.names.message(source, &message);
-        self.messages.insert(source, message.clone());
+        self.messages.insert(source, (message.clone(), tokens));
 
         let context = self.contexts.last_mut().expect("a context");
         context.slots.push(Slot {
             source,
             placed,
             message,
+            tokens,
         });
     }
 
@@ -547,17 +596,18 @@ impl State {
         let mut slots = Vec::with_capacity(edit.entries.len());
 
         for (index, entry) in edit.entries.iter().enumerate() {
-            let (source, message) = match entry {
+            let (source, message, tokens) = match entry {
                 Entry::Keep(source) => {
-                    let kept = self.messages.get(source).ok_or_else(invalid)?;
-                    (*source, kept.clone())
+                    let (kept, tokens) = self.messages.get(source).ok_or_else(invalid)?;
+                    (*source, kept.clone(), *tokens)
                 }
                 Entry::New(message) => {
                     let source = Source {
                         seq,
                         entry: index as u32 + 1,
                     };
-                    (source, Arc::new((**message).clone()))
+                    let tokens = message_tokens(message);
+                    (source, Arc::new((**message).clone()), tokens)
                 }
             };
 
@@ -565,16 +615,18 @@ impl State {
                 source,
                 placed: seq,
                 message,
+                tokens,
             });
         }
 
         Transcript::sendable(slots.iter().map(|slot| &*slot.message))?;
 
         for slot in &slots {
-            self.messages.insert(slot.source, slot.message.clone());
+            self.messages
+                .insert(slot.source, (slot.message.clone(), slot.tokens));
         }
         if let Some(frame) = &edit.frame {
-            self.frame = Some(frame.clone());
+            self.set_frame(frame);
         }
         self.names.edited(&slots);
 
@@ -594,13 +646,35 @@ impl State {
         Ok(())
     }
 
-    fn done(&mut self, done: &Done) -> Result<()> {
+    fn done(&mut self, seq: Seq, done: &Done) -> Result<()> {
         let turn = self.turn.ok_or_else(invalid)?;
 
         require(done.turn == turn.number && done.timing.valid())?;
         require(self.transcript.pending().is_empty())?;
         require((done.outcome == Outcome::Failed) == done.failure.is_some())?;
 
+        let said = |message: &Message| {
+            let text = message.content.as_deref()?;
+            let says = message.role == Role::Assistant && !text.is_empty();
+            says.then(|| Arc::from(text))
+        };
+        let answer = self
+            .context()
+            .iter()
+            .rev()
+            .take_while(|slot| slot.source.seq > turn.started_seq)
+            .find_map(|slot| said(&slot.message));
+
+        let failure = done.failure.as_ref();
+        let begins = |answer: &Arc<str>| text::prefix(answer.trim_start(), SAID).to_owned();
+
+        self.ended = Some(Ended {
+            seq,
+            outcome: done.outcome,
+            error: failure.and_then(|failure| failure.error.clone()),
+            said: answer.as_ref().map(begins),
+        });
+        self.last_answer = answer;
         self.turn = None;
         self.decided = None;
         Ok(())
@@ -621,7 +695,7 @@ mod tests {
             {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
              "directory": "/", "created_ms": 1},
             {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
-             "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
+             "model": "m", "max_tokens": null, "instructions": "be brief",
              "tools": [], "extra_body": null, "cache_ttl": null},
         ])
     }
@@ -773,5 +847,134 @@ mod tests {
         state.apply(&turn[1]).unwrap();
 
         assert!(state.queue().is_empty());
+    }
+
+    #[test]
+    fn cached_token_estimates_match_compaction_estimate_across_inserts_edits_and_rewinds() {
+        assert_eq!(State::default().frame_overhead(), None);
+
+        let assert_cached = |state: &State| {
+            let frame = state.frame().expect("frame present");
+            let expected_overhead =
+                compaction::estimate(&[frame.system()]).saturating_add(compaction::overhead(frame));
+            assert_eq!(state.frame_overhead(), Some(expected_overhead));
+
+            let messages: Vec<Message> = state
+                .context()
+                .iter()
+                .map(|slot| (*slot.message).clone())
+                .collect();
+            let cached_sum = state
+                .context()
+                .iter()
+                .fold(0_u64, |sum, slot| sum.saturating_add(slot.tokens));
+
+            for slot in state.context() {
+                let expected = compaction::estimate(slice::from_ref(slot.message.as_ref()));
+                assert_eq!(slot.tokens, expected);
+            }
+            assert_eq!(cached_sum, compaction::estimate(&messages));
+        };
+
+        let mut state = State::replay(&two_turns()).unwrap();
+        assert_cached(&state);
+
+        // A refused Frame leaves frame_overhead unchanged.
+        let before_overhead = state.frame_overhead();
+        let bad_frame = records(json!([{
+            "type": "frame",
+            "endpoint": "https://example.test/v1",
+            "wire": "chat_completions",
+            "model": "m",
+            "max_tokens": 0,
+            "instructions": "should not take effect",
+            "tools": [],
+            "extra_body": null,
+            "cache_ttl": null
+        }]));
+        assert!(state.apply(&bad_frame[0]).is_err());
+        assert_eq!(state.frame_overhead(), before_overhead);
+        assert_cached(&state);
+
+        // A refused Edit with a valid replacement frame leaves frame_overhead unchanged.
+        let bad_edit = records(json!([{
+            "type": "edit",
+            "kind": "manual",
+            "entries": [999],
+            "frame": {
+                "endpoint": "https://example.test/v1",
+                "wire": "chat_completions",
+                "model": "m-refused",
+                "max_tokens": null,
+                "instructions": "should also not take effect",
+                "tools": [{"name": "shell"}],
+                "extra_body": null,
+                "cache_ttl": null
+            }
+        }]));
+        assert!(state.apply(&bad_edit[0]).is_err());
+        assert_eq!(state.frame_overhead(), before_overhead);
+        assert_cached(&state);
+
+        // Record 10: a new frame with tool definitions updates frame_overhead.
+        let new_frame = records(json!([{
+            "type": "frame",
+            "endpoint": "https://example.test/v1",
+            "wire": "chat_completions",
+            "model": "m",
+            "max_tokens": null,
+            "instructions": "be thorough and cite sources",
+            "tools": [{
+                "name": "shell",
+                "description": "run a command",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+            }],
+            "extra_body": null,
+            "cache_ttl": null
+        }]));
+        state.apply(&new_frame[0]).unwrap();
+        assert_cached(&state);
+
+        // Record 11: an edit with a new checkpoint, a kept slot, and a replacement frame.
+        let edit = records(json!([{
+            "type": "edit",
+            "kind": "compaction",
+            "entries": [
+                {"role": "assistant", "content": "summary of turn one", "prompt": "checkpoint"},
+                7,
+                8
+            ],
+            "frame": {
+                "endpoint": "https://example.test/v1",
+                "wire": "chat_completions",
+                "model": "m2",
+                "max_tokens": null,
+                "instructions": "short",
+                "tools": [],
+                "extra_body": null,
+                "cache_ttl": null
+            }
+        }]));
+        state.apply(&edit[0]).unwrap();
+        assert_cached(&state);
+
+        // Record 12: another edit keeping the checkpoint and an older slot not in current context.
+        let edit2 = records(json!([{
+            "type": "edit",
+            "kind": "manual",
+            "entries": [[11, 1], 3]
+        }]));
+        state.apply(&edit2[0]).unwrap();
+        assert_cached(&state);
+
+        // Record 13: rewind back to turn 1.
+        let rewind_back = records(json!([{"type": "rewind", "to": 5}]));
+        state.apply(&rewind_back[0]).unwrap();
+        assert_cached(&state);
+
+        // Record 14: rewind forward to the first edit.
+        let rewind_forward = records(json!([{"type": "rewind", "to": 11}]));
+        state.apply(&rewind_forward[0]).unwrap();
+        assert_cached(&state);
     }
 }

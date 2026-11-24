@@ -6,6 +6,21 @@ use serde_json::Value;
 pub(crate) const MESSAGE_LIMIT: usize = 1024;
 pub(crate) const TOKEN_LIMIT: usize = 128;
 
+/// Normalized failure class extracted from provider error envelopes, shared
+/// across HTTP error bodies and streamed SSE error frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    Overflow,
+    Quota,
+    Rejected,
+    Transient,
+}
+
+/// HTTP statuses whose `Retry-After` header informs retry backoff.
+pub fn honors_retry_after(status: u16) -> bool {
+    matches!(status, 429 | 500..=599)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
@@ -17,12 +32,22 @@ pub struct Provider {
 }
 impl Provider {
     pub fn parse(value: &Value) -> Self {
-        let error = value.get("error").filter(|v| !v.is_null()).unwrap_or(value);
+        // Google surfaces may wrap an error object in a 1-element array.
+        let root = value
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(value);
+        let error = root.get("error").filter(|v| !v.is_null()).unwrap_or(root);
         let string = |name| error.get(name).and_then(Value::as_str).map(str::to_owned);
+        let code = error.get("code").and_then(|v| match v {
+            Value::String(text) => Some(text.clone()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        });
         Self {
-            error_type: string("type"),
-            code: string("code"),
-            request_id: value
+            error_type: string("type").or_else(|| string("status")),
+            code,
+            request_id: root
                 .get("request_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
@@ -32,6 +57,153 @@ impl Provider {
                 .or_else(|| string("message")),
             ..Self::default()
         }
+    }
+
+    /// Classifies structured provider evidence uniformly across HTTP and SSE
+    /// error paths so overflow, quota depletion, and final rejections are
+    /// never retried blindly.
+    pub fn kind(&self, status: u16) -> Option<ProviderKind> {
+        if self.is_overflow_for(status) {
+            return Some(ProviderKind::Overflow);
+        }
+
+        let code = self
+            .code
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let kind = self
+            .error_type
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let lower = self
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let tag_in =
+            |names: &[&str]| names.contains(&code.as_str()) || names.contains(&kind.as_str());
+
+        if status == 402
+            || tag_in(&[
+                "402",
+                "billing_error",
+                "billing_hard_limit_reached",
+                "credit_balance_too_low",
+                "insufficient_quota",
+                "payment_required",
+                "quota_exceeded",
+            ])
+            || (status == 429
+                && [
+                    "insufficient_quota",
+                    "exceeded your current quota",
+                    "credit balance is too low",
+                    "monthly spend",
+                    "spending limit",
+                    "billing hard limit",
+                ]
+                .iter()
+                .any(|cue| lower.contains(cue)))
+        {
+            return Some(ProviderKind::Quota);
+        }
+
+        if tag_in(&[
+            "400",
+            "401",
+            "403",
+            "404",
+            "authentication",
+            "authentication_error",
+            "failed_precondition",
+            "invalid_api_key",
+            "invalid_argument",
+            "invalid_request",
+            "invalid_request_error",
+            "missing_thought_signature",
+            "model_not_found",
+            "not_found",
+            "not_found_error",
+            "parameter_unknown",
+            "permission_denied",
+            "permission_error",
+            "unauthenticated",
+        ]) {
+            return Some(ProviderKind::Rejected);
+        }
+
+        if tag_in(&[
+            "500",
+            "502",
+            "503",
+            "504",
+            "529",
+            "api_error",
+            "deadline_exceeded",
+            "gateway_timeout",
+            "overloaded_error",
+            "policy_capacity_unavailable",
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            "server_error",
+            "server_is_overloaded",
+            "service_unavailable",
+            "slow_down",
+            "too_many_requests",
+            "unavailable",
+        ]) {
+            return Some(ProviderKind::Transient);
+        }
+
+        None
+    }
+
+    /// True when this provider diagnostic describes context-window overflow.
+    pub fn is_overflow(&self) -> bool {
+        self.is_overflow_for(self.status)
+    }
+
+    fn is_overflow_for(&self, status: u16) -> bool {
+        let code = self
+            .code
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let kind = self
+            .error_type
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(
+            code.as_str(),
+            "context_length_exceeded" | "model_context_window_exceeded"
+        ) || matches!(
+            kind.as_str(),
+            "context_length_exceeded" | "model_context_window_exceeded"
+        ) {
+            return true;
+        }
+
+        let eligible = status == 0 || status == 200 || matches!(status, 400 | 413 | 422);
+        if !eligible {
+            return false;
+        }
+
+        let lower = self
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let context = lower.contains("context")
+            && ["length", "window", "exceed", "too long"]
+                .iter()
+                .any(|word| lower.contains(word));
+        let prompt = lower.contains("prompt is too long")
+            || (lower.contains("token count") && lower.contains("exceeds the maximum"));
+
+        context || prompt
     }
 
     /// Redact before clipping: clipping first could expose a credential's prefix.
@@ -92,5 +264,59 @@ mod tests {
         }
         .sanitized(&[]);
         assert!(provider.message.unwrap().len() <= MESSAGE_LIMIT);
+    }
+
+    #[test]
+    fn array_wrapped_provider_errors_keep_their_status_and_message() {
+        let google = json!([{
+            "error": {
+                "code": 400,
+                "message": "Function call is missing a thought_signature.",
+                "status": "INVALID_ARGUMENT"
+            }
+        }]);
+        let provider = Provider::parse(&google);
+        assert_eq!(provider.error_type.as_deref(), Some("INVALID_ARGUMENT"));
+        assert_eq!(provider.code.as_deref(), Some("400"));
+        assert_eq!(
+            provider.message.as_deref(),
+            Some("Function call is missing a thought_signature.")
+        );
+    }
+
+    #[test]
+    fn provider_kind_classifies_overflow_quota_rejected_and_transient_uniformly() {
+        let quota_429 = Provider::parse(&json!({
+            "error": {"type": "insufficient_quota", "code": "insufficient_quota", "message": "You exceeded your current quota"}
+        }));
+        assert_eq!(quota_429.kind(429), Some(ProviderKind::Quota));
+
+        let throttle_429 = Provider::parse(&json!({
+            "error": {"type": "rate_limit_error", "message": "Too many requests"}
+        }));
+        assert_eq!(throttle_429.kind(429), Some(ProviderKind::Transient));
+
+        let openrouter_402 = Provider::parse(&json!({
+            "error": {"code": 402, "message": "Insufficient credits"}
+        }));
+        assert_eq!(openrouter_402.code.as_deref(), Some("402"));
+        assert_eq!(openrouter_402.kind(200), Some(ProviderKind::Quota));
+
+        let sse_overflow = Provider::parse(&json!({
+            "error": {"type": "invalid_request_error", "message": "prompt is too long: 210000 tokens > 200000 maximum"}
+        }));
+        assert_eq!(sse_overflow.kind(200), Some(ProviderKind::Overflow));
+        assert!(sse_overflow.is_overflow());
+
+        let sse_rejected = Provider::parse(&json!({
+            "error": {"type": "authentication_error", "message": "invalid x-api-key"}
+        }));
+        assert_eq!(sse_rejected.kind(200), Some(ProviderKind::Rejected));
+
+        assert!(honors_retry_after(429));
+        assert!(honors_retry_after(503));
+        assert!(honors_retry_after(529));
+        assert!(!honors_retry_after(400));
+        assert!(!honors_retry_after(402));
     }
 }

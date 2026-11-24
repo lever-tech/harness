@@ -2,18 +2,23 @@
 //! socket: what the next request carries, what the next command runs
 //! through, and that both are still so under another owner.
 use super::daemon::{self, Owner};
-use lh_daemon::{client::Connection, connection::PAGE_RECORDS};
+use lh_daemon::client::Connection;
 use lh_session::{
-    protocol::{Down, Event, Launch, Mirror, Up},
+    client::Mirror,
+    protocol::{Down, Event, Launch, Up},
     record::Outcome,
 };
-use lh_testkit::{Captured, Peer, body, call, chat, config, response, sh, tempdir, write};
+use lh_testkit::{
+    Captured, Peer, body, call, chat, default_shell, profile, response, sh, shell_entry, tempdir,
+    write,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// Sends a prompt and reads the session until its turn ends.
 fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -> Outcome {
     let prompt = Up::Prompt {
+        tag: key,
         session: session.into(),
         key,
         text: "go".into(),
@@ -26,9 +31,10 @@ fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -
 
 /// Follows the session from its head on.
 pub(super) fn follow(client: &mut Connection, session: &str) -> Mirror {
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     let follow = Up::Subscribe {
         session: session.into(),
+        after: None,
     };
     client.send(&follow).unwrap();
 
@@ -36,7 +42,7 @@ pub(super) fn follow(client: &mut Connection, session: &str) -> Mirror {
         if let Down::Event { event, .. } = daemon::next(client)
             && matches!(event, Event::Head { .. })
         {
-            mirror.apply(event);
+            mirror.apply(event, None, 0, 0);
             return mirror;
         }
     }
@@ -50,8 +56,8 @@ fn set(session: &str, key: u64, profile: Option<&str>, word: Option<&str>) -> Up
     });
 
     Up::Set {
+        tag: key,
         session: session.into(),
-        key,
         name: None,
         effort: None,
         profile: profile.map(str::to_owned),
@@ -81,11 +87,11 @@ fn settle(client: &Connection, mirror: &mut Mirror, ready: impl Fn(&Mirror) -> b
         let Down::Event { event, .. } = daemon::next(client) else {
             continue;
         };
-        if let Event::Refused { error, .. } | Event::Fault(error) = &event {
+        if let Event::Fault(error) = &event {
             panic!("{error}");
         }
 
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
     }
 }
 
@@ -101,17 +107,15 @@ fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell()
     // runs, and the word the person names is its target.
     let line = lh_testkit::shell(&json!(["echo", "$target"]));
 
+    let mut fixture = profile("m", "http://127.0.0.1:1");
+    fixture["shells"] = default_shell(sh());
+    let mut other = profile("n", "http://127.0.0.1:1");
+    other["shells"] = default_shell(line);
     write(
         &root.path().join("config.json"),
-        config(json!({
-            "endpoint": "http://127.0.0.1:1", "wire": "chat_completions",
-            "profiles": {
-                "fixture": {"model": "m", "shell": sh()},
-                "other": {"model": "n", "shell": line},
-            }
-        })),
+        json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
     let mut mirror = follow(&mut client, &session);
     let through = |mirror: &Mirror| mirror.glance.shells[0].launcher.words();
@@ -143,17 +147,18 @@ fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell()
         .send(&set(&session, 4, Some("fixture"), Some("nowhere")))
         .unwrap();
     loop {
-        let Down::Event { event, .. } = daemon::next(&client) else {
-            continue;
-        };
-        if let Event::Refused { key, error, .. } = &event {
-            assert_eq!(*key, 4);
-            assert!(error.starts_with("FileNotFound"), "{error}");
-            assert!(error.contains("shell: shell"), "{error}");
-            break;
+        match daemon::next(&client) {
+            Down::Failed { tag, error } => {
+                assert_eq!(tag, 4);
+                assert_eq!(error.code, "FileNotFound");
+                assert!(error.display_detail().contains("shell: shell"), "{error}");
+                break;
+            }
+            Down::Event { event, .. } => {
+                mirror.apply(event, None, 0, 0);
+            }
+            _ => {}
         }
-
-        mirror.apply(event);
     }
     assert_eq!(mirror.glance.profile, "other");
 
@@ -167,7 +172,6 @@ fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell()
     assert_eq!(through(&mirror), ["echo", again]);
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -175,17 +179,16 @@ fn a_command_line_changes_the_session_before_its_prompt_or_sends_nothing() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
 
+    let mut fixture = profile("m", &provider.url);
+    fixture["shells"] = default_shell(sh());
+    let mut other = profile("n", &provider.url);
+    other["shells"] = default_shell(sh());
+    other["effort"] = json!("high");
     write(
         &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions", "shell": sh(),
-            "profiles": {
-                "fixture": {"model": "m"},
-                "other": {"model": "n", "reasoning_effort": "high"},
-            }
-        })),
+        json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
     let mut mirror = follow(&mut client, &session);
 
@@ -217,7 +220,6 @@ fn a_command_line_changes_the_session_before_its_prompt_or_sends_nothing() {
     assert_eq!(mirror.glance.effort, Some(lh_core::model::Effort::Low));
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 
     let requests: Vec<Value> = provider.finish().iter().map(body).collect();
     assert_eq!(requests.len(), 1);
@@ -240,15 +242,14 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     let elsewhere = elsewhere.canonicalize().unwrap();
     let elsewhere = elsewhere.to_str().unwrap();
 
+    let mut fixture = profile("m", &provider.url);
+    fixture["shells"] = default_shell(sh());
+    let mut other = profile("n", &provider.url);
+    other["shells"] = default_shell(sh());
+    other["effort"] = json!("high");
     write(
         &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions", "shell": sh(),
-            "profiles": {
-                "fixture": {"model": "m"},
-                "other": {"model": "n", "reasoning_effort": "high"},
-            }
-        })),
+        json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
     let (mut owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
@@ -265,13 +266,9 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
         .send(&set(&session, 2, Some("nosuch"), None))
         .unwrap();
     loop {
-        if let Down::Event {
-            event: Event::Refused { key, error, .. },
-            ..
-        } = daemon::next(&client)
-        {
-            assert_eq!(key, 2);
-            assert!(error.starts_with("UnknownProfile"), "{error}");
+        if let Down::Failed { tag, error } = daemon::next(&client) {
+            assert_eq!(tag, 2);
+            assert_eq!(error.code, "UnknownProfile");
             break;
         }
     }
@@ -315,13 +312,9 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
         .send(&set(&session, 7, None, Some("nowhere")))
         .unwrap();
     loop {
-        if let Down::Event {
-            event: Event::Refused { key, error, .. },
-            ..
-        } = daemon::next(&client)
-        {
-            assert_eq!(key, 7);
-            assert!(error.starts_with("FileNotFound"), "{error}");
+        if let Down::Failed { tag, error } = daemon::next(&client) {
+            assert_eq!(tag, 7);
+            assert_eq!(error.code, "FileNotFound");
             break;
         }
     }
@@ -332,17 +325,15 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     drop(client);
     owner.stop(libc::SIGTERM);
     let line = lh_testkit::shell(&json!(["echo", "query:"]));
+    let mut fixture = profile("m", &provider.url);
+    fixture["shells"] = default_shell(sh());
+    let mut other = profile("n", &provider.url);
+    other["shells"] = json!([shell_entry("db", line), shell_entry("shell", sh())]);
     write(
         &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions",
-            "profiles": {
-                "fixture": {"model": "m", "shell": sh()},
-                "other": {"model": "n", "shells": {"db": line, "shell": sh()}},
-            }
-        })),
+        json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let mut mirror = follow(&mut client, &session);
     assert_eq!(mirror.glance.profile, "other");
     assert_eq!(
@@ -357,7 +348,6 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     assert_eq!(now[1].1, through);
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 
     let requests = provider.finish();
     let models: Vec<Value> = (requests.iter())

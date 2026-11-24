@@ -91,6 +91,17 @@ impl Calls {
         })
     }
 
+    /// The planned call waiting on approval, whole, for ancestors and watchers.
+    pub(super) fn waiting(&self) -> Option<crate::protocol::Asked> {
+        let taken = self.taken.as_ref()?;
+
+        Some(crate::protocol::Asked {
+            call: self.calls[self.next].clone(),
+            why: taken.decided.why.clone().unwrap_or_default(),
+            loads: taken.loads.clone(),
+        })
+    }
+
     /// Agents own the phase once no other tool's call is left.
     fn phase(&self) -> Phase {
         let remaining = &self.calls[self.next..];
@@ -224,9 +235,11 @@ impl Machine {
 
             let value = match self.state.meaning(name) {
                 Some(Meaning::Value(value)) => Some(value),
-                Some(Meaning::Attachment(file)) => {
-                    outside.push(Outside::Attachment(file));
-                    None
+                Some(Meaning::Oversized(bytes)) => {
+                    return Err(format!(
+                        "{name:?} is {bytes} bytes, over the {} MiB load limit",
+                        lh_core::value::VALUE_LIMIT / (1024 * 1024)
+                    ));
                 }
                 Some(Meaning::Listing) => {
                     // The names this reply refused hold nothing, so the list

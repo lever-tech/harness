@@ -9,13 +9,13 @@ use lh_core::{
 use lh_daemon::{
     actor::{Handle, Mail, Report},
     registry::{
-        Host, PARENT, Post, Registry, SEEN, SHUTDOWN_WAIT, Start,
+        Host, Post, Registry, SEEN, SHUTDOWN_WAIT, Start,
         agents::{Ask, Reply},
     },
 };
 use lh_session::{
     machine::Input,
-    protocol::{Down, Event, Glance},
+    protocol::{Down, Event, Glance, PARENT_CLIENT},
     record::Outcome,
     roster::{Attention, Brief, Ended},
 };
@@ -41,11 +41,84 @@ fn listed(list: &Receiver<Down>) -> Vec<Brief> {
     }
 }
 
+/// Test-only inspection helpers for `agents::Answer`.
+pub(super) trait AnswerExt {
+    fn text(&self) -> String;
+    fn value(&self) -> Option<&str>;
+    fn parts(&self) -> Vec<(&str, &str)>;
+}
+
+impl AnswerExt for lh_daemon::registry::agents::Answer {
+    fn text(&self) -> String {
+        use lh_daemon::registry::agents::{Answer, Body};
+        match self {
+            Answer::Plain(text) => text.clone(),
+            Answer::Wait { preface, sections } => {
+                let mut text = String::new();
+                if let Some(preface) = preface {
+                    text.push_str(preface);
+                }
+                for (index, section) in sections.iter().enumerate() {
+                    if index > 0 || preface.is_some() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&section.header);
+                    match &section.body {
+                        None => {}
+                        Some(Body::Answer(answer)) => {
+                            text.push('\n');
+                            text.push_str(answer);
+                        }
+                        Some(Body::Note(note)) => {
+                            text.push('\n');
+                            text.push_str(note);
+                        }
+                    }
+                }
+                text.push('\n');
+                text
+            }
+        }
+    }
+
+    fn value(&self) -> Option<&str> {
+        use lh_daemon::registry::agents::{Answer, Body};
+        let Answer::Wait { sections, .. } = self else {
+            return None;
+        };
+        let [section] = sections.as_slice() else {
+            return None;
+        };
+        match &section.body {
+            Some(Body::Answer(answer)) => Some(answer),
+            _ => None,
+        }
+    }
+
+    fn parts(&self) -> Vec<(&str, &str)> {
+        use lh_daemon::registry::agents::{Answer, Body};
+        let Answer::Wait { sections, .. } = self else {
+            return Vec::new();
+        };
+        if sections.len() <= 1 {
+            return Vec::new();
+        }
+        sections
+            .iter()
+            .filter_map(|section| match &section.body {
+                Some(Body::Answer(answer)) => Some((section.name.as_str(), answer.as_ref())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// A reply that lands in a channel.
 pub(super) fn reply() -> (Reply, Receiver<std::result::Result<String, String>>) {
     let (sender, receiver) = channel();
     let reply: Reply = Box::new(move |text| {
-        let _ = sender.send(text.map(|answer| answer.text));
+        let _ = sender.send(text.map(|answer| answer.text()));
+        true
     });
 
     (reply, receiver)
@@ -116,6 +189,7 @@ pub(super) fn idle(mark: u64) -> Report {
         context_used: None,
         phase: None,
         call: None,
+        asked: None,
         ended: None,
         answer: None,
         views: 0,
@@ -223,7 +297,7 @@ impl Stage {
             Mail::Input(Input::Rested { key }) => format!("rested {key}"),
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
             Mail::Warm { .. } => "warm".into(),
-            Mail::Subscribe(_) => "subscribe".into(),
+            Mail::Subscribe { .. } => "subscribe".into(),
             Mail::Read { .. } => "read".into(),
             Mail::Mark(mark) => format!("mark {mark}"),
             Mail::Retire => "retire".into(),
@@ -251,7 +325,10 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: root.clone(),
-        mail: Mail::Subscribe(view.into()),
+        mail: Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        },
     });
     stage.post(Post::Mail {
         id: root.clone(),
@@ -262,13 +339,16 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     let (view, events) = sync_channel(8);
     stage.post(Post::Mail {
         id: "nobody".into(),
-        mail: Mail::Subscribe(view.into()),
+        mail: Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        },
     });
 
     let Ok(Event::Fault(fault)) = events.try_recv() else {
         panic!("a fault");
     };
-    assert!(fault.contains("UnknownSession"), "{fault}");
+    assert!(fault.code.contains("UnknownSession"), "{fault}");
 
     // A session by a name of the caller's is made once, then only found.
     for _ in 0..2 {
@@ -326,7 +406,9 @@ fn a_send_is_answered_by_the_child_or_for_it_when_it_is_gone() {
     let review = stage.child("review");
     for mail in stage.registry.host().mail[&review].try_iter() {
         if let Mail::Submit { mut taken, .. } = mail {
-            taken.send(Err("NotStartable".into()));
+            taken.send(Err(lh_session::protocol::WireError::from(
+                &lh_core::Error::new("NotStartable"),
+            )));
         }
     }
     assert_eq!(
@@ -384,7 +466,7 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
     else {
         panic!("a prompt and its mark");
     };
-    assert_eq!((client.as_str(), *key), (PARENT, 7));
+    assert_eq!((client.as_str(), *key), (PARENT_CLIENT, 7));
     assert!(matches!(origin, InputOrigin::Parent { dispatch } if dispatch.parent_bytes == 7));
 
     // The call is answered once the child has taken the message.
@@ -663,7 +745,10 @@ fn past_the_budget_the_idle_retire_and_their_mail_waits_for_the_answer() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: root.clone(),
-        mail: Mail::Subscribe(view.into()),
+        mail: Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        },
     });
     stage.post(Post::Mail {
         id: root.clone(),
@@ -692,7 +777,10 @@ fn past_the_budget_the_idle_retire_and_their_mail_waits_for_the_answer() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: review.clone(),
-        mail: Mail::Subscribe(view.into()),
+        mail: Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        },
     });
 
     let mut viewed = done(1, 6, "fine");
@@ -965,4 +1053,108 @@ fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
     gone.gone = true;
     stage.says(&root, gone);
     assert!(refused.try_recv().unwrap().is_err());
+}
+
+#[test]
+fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
+    use lh_core::conversation::Call;
+    use lh_session::protocol::{Asked, LINE_LIMIT};
+
+    let mut stage = Stage::new(8);
+    let (tx, rx) = channel();
+    stage.post(Post::Watch(tx.into()));
+    assert!(matches!(rx.try_recv(), Ok(Down::Briefs { .. })));
+
+    let make_asked = |id: &str, cmd: &str| Asked {
+        call: Call::shell(id.into(), format!(r#"{{"command":"{cmd}"}}"#)),
+        why: "rule asks".into(),
+        loads: Vec::new(),
+    };
+    let asking_report = |asked: Asked| Report {
+        phase: Some(Phase::Approval),
+        call: Some(asked.call.id.clone()),
+        asked: Some(asked),
+        ..idle(1)
+    };
+
+    // Child b asks first, then child a asks second.
+    let asked_b = make_asked("cb", "echo b");
+    let asked_a = make_asked("ca", "echo a");
+    stage.post(Post::Report {
+        id: "root/b".into(),
+        life: 0,
+        report: Box::new(asking_report(asked_b)),
+    });
+    stage.post(Post::Report {
+        id: "root/a".into(),
+        life: 0,
+        report: Box::new(asking_report(asked_a)),
+    });
+
+    let mut live = Vec::new();
+    while let Ok(down) = rx.try_recv() {
+        if let Down::Asked { session, asked } = down {
+            live.push((session, asked.map(|a| a.call.id)));
+        }
+    }
+    assert_eq!(
+        live,
+        vec![
+            ("root/b".into(), Some("cb".into())),
+            ("root/a".into(), Some("ca".into())),
+        ]
+    );
+
+    // A late-joining watcher gets Briefs followed by Down::Asked in the same arrival order.
+    let (late_tx, late_rx) = channel();
+    stage.post(Post::Watch(late_tx.into()));
+    assert!(matches!(late_rx.try_recv(), Ok(Down::Briefs { .. })));
+    let mut snapshot = Vec::new();
+    while let Ok(down) = late_rx.try_recv() {
+        if let Down::Asked { session, asked } = down {
+            snapshot.push((session, asked.map(|a| a.call.id)));
+        }
+    }
+    assert_eq!(
+        snapshot,
+        vec![
+            ("root/b".into(), Some("cb".into())),
+            ("root/a".into(), Some("ca".into())),
+        ]
+    );
+
+    // Clearing root/b emits Down::Asked { asked: None }.
+    stage.post(Post::Report {
+        id: "root/b".into(),
+        life: 0,
+        report: Box::new(idle(2)),
+    });
+    let mut cleared = Vec::new();
+    while let Ok(down) = rx.try_recv() {
+        if let Down::Asked { session, asked } = down {
+            cleared.push((session, asked));
+        }
+    }
+    assert_eq!(cleared, vec![("root/b".into(), None)]);
+
+    // An oversized approval over LINE_LIMIT is omitted rather than poisoning watchers.
+    let huge = Asked {
+        call: Call::shell("chuge".into(), "x".repeat(LINE_LIMIT)),
+        why: "huge".into(),
+        loads: Vec::new(),
+    };
+    stage.post(Post::Report {
+        id: "root/huge".into(),
+        life: 0,
+        report: Box::new(asking_report(huge)),
+    });
+    let mut saw_huge = false;
+    while let Ok(down) = rx.try_recv() {
+        if let Down::Asked { session, .. } = down
+            && session == "root/huge"
+        {
+            saw_huge = true;
+        }
+    }
+    assert!(!saw_huge, "oversized Down::Asked must not be sent");
 }

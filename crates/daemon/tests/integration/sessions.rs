@@ -12,7 +12,10 @@ use lh_session::{
     protocol::{Event, Glance},
     record::{Outcome, Record},
 };
-use lh_testkit::{Peer, body, chat, events, response, sh, tempdir, write};
+use lh_testkit::{
+    Captured, Peer, body, chat, default_shell, events, merge_profile, profile, response, sh,
+    shell_entry, tempdir, tool_call, tool_result, write,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -21,6 +24,29 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread::JoinHandle,
 };
+
+fn prof(model: &str, endpoint: &str, extra: Value) -> Value {
+    let mut p = profile(model, endpoint);
+    merge_profile(&mut p, extra);
+    p
+}
+
+/// The parent's profile: the default shell and `agents`.
+fn lead(model: &str, url: &str, agents: Value) -> Value {
+    prof(
+        model,
+        url,
+        json!({"shells": default_shell(sh()), "agents": agents}),
+    )
+}
+
+/// A registry under `root` whose config holds `profiles`.
+fn configured(root: &Path, profiles: Value) -> Running {
+    let config = root.join("config.json");
+    write(&config, json!({ "profiles": profiles }));
+
+    Running::new(root, &config)
+}
 
 struct Running {
     inbox: Sender<Post>,
@@ -58,6 +84,7 @@ impl Running {
             client: "0123456789abcdef".into(),
             key: 1,
             text: "delegate".into(),
+            files: Vec::new(),
             origin: InputOrigin::View,
         }));
         events
@@ -85,17 +112,18 @@ impl Running {
             "parent"
         );
         let (view, events) = mpsc::sync_channel(256);
-        self.mail(Mail::Subscribe(view.into()));
+        self.mail(Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        });
 
         events
     }
 
     /// Takes one change of the parent's settings, and says what came of it.
-    fn change(&self, key: u64, change: SettingsChange) -> lh_daemon::actor::Taken {
+    fn change(&self, _key: u64, change: SettingsChange) -> lh_daemon::actor::Taken {
         let (sender, taken) = mpsc::channel();
         let input = Input::Settings {
-            client: "0123456789abcdef".into(),
-            key,
             change: Box::new(change),
         };
         self.mail(Mail::Submit {
@@ -128,70 +156,133 @@ impl Drop for Running {
     }
 }
 
+/// A reply calling `tool` with `arguments` once.
+fn reply(id: &str, tool: &str, arguments: Value) -> Vec<u8> {
+    response(&chat(Some(json!([tool_call(0, id, tool, arguments)]))))
+}
+
 /// Encodes one agent call without replacing the actual provider decoder.
 fn agent(id: &str, arguments: Value) -> Vec<u8> {
-    response(&chat(Some(
-        json!([{"index":0,"id":id,"type":"function","function":{
-            "name":"agent","arguments":arguments.to_string()
-        }}]),
-    )))
+    reply(id, "agent", arguments)
+}
+
+/// A provider's stream answering `text`.
+fn says(text: &str) -> Vec<u8> {
+    let delta = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]});
+
+    response(&(events(&[delta]) + "data: [DONE]\n\n"))
+}
+
+/// An answer past what a tool shows uncut: `{tag}_START`, `{tag}_MIDDLE`
+/// and `{tag}_END` among 800 lines of multi-byte text.
+fn big(tag: &str) -> String {
+    let digits = "0123456789abcdef".repeat(2);
+    let line = |i: usize| format!("café 🚀 line {i:04}: résumé naïve über {digits}\n");
+    let half = |range: std::ops::Range<usize>| range.map(line).collect::<String>();
+    let big = format!(
+        "{tag}_START\n{}{tag}_MIDDLE\n{}{tag}_END\n",
+        half(0..400),
+        half(400..800)
+    );
+    assert!(big.len() > lh_core::argv::SHELL_OUTPUT_BYTES as usize);
+
+    big
+}
+
+/// The message call `id` was answered with in a log's `records`.
+fn logged<'a>(records: &'a [Value], id: &str) -> &'a Value {
+    let found = records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == id);
+
+    &found.unwrap_or_else(|| panic!("no result for {id}"))["message"]
+}
+
+/// How the parent's turn ended, each record passed to `seen` on the way.
+fn finished(events: &Receiver<Event>, mut seen: impl FnMut(&Record)) -> Outcome {
+    loop {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("session did not finish")
+        {
+            Event::Record { record, .. } => {
+                if let Record::Done(done) = record.as_ref() {
+                    return done.outcome;
+                }
+                seen(&record);
+            }
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+fn wait_completed(events: &Receiver<Event>) {
+    assert_eq!(finished(events, |_| {}), Outcome::Completed);
+}
+
+/// A parent under `root` that sends `review`, which answers `answer`,
+/// waits on it as `wait` says, then runs `command` on `load`: the
+/// parent's last request, and its log.
+fn delegate(
+    root: &Path,
+    answer: &str,
+    wait: Value,
+    command: &str,
+    load: &str,
+) -> (Captured, Vec<Value>) {
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"reviewer","prompt":"review it"}),
+        ),
+        agent("wait", wait),
+        reply("loaded", "shell", json!({"command":command,"load":load})),
+        response(&chat(None)),
+    ]);
+    let child = Peer::start(vec![says(answer)]);
+    let running = configured(
+        root,
+        json!({
+            "parent": lead("parent-model", &parent.url, json!(["reviewer"])),
+            "reviewer": prof("child-model", &child.url, json!({
+                "shells": [shell_entry("box", sh())],
+            })),
+        }),
+    );
+    wait_completed(&running.prompt());
+    drop(running);
+
+    let requests = parent.finish();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(child.finish().len(), 1);
+
+    let log = lh_testkit::records(&root.join("parent/log.jsonl"));
+    (requests.into_iter().last().unwrap(), log)
+}
+
+/// The text of the object `value` names in the parent's `objects/`.
+fn object(root: &Path, value: &Value) -> String {
+    let value: lh_core::value::Ref = serde_json::from_value(value.clone()).unwrap();
+    let objects = lh_host::objects::Objects::open(&root.join("parent")).unwrap();
+    objects.verify(&value).unwrap();
+
+    fs::read_to_string(objects.path(&value.id)).unwrap()
 }
 
 /// The parent sends, waits without a worker thread, and receives the child's answer as context.
 #[test]
 fn send_and_wait_put_child_answer_in_parent_context() {
     let root = tempdir();
-    let parent = Peer::start(vec![
-        agent(
-            "send",
-            json!({"name":"review","profile":"reviewer","prompt":"review it"}),
-        ),
-        agent("wait", json!({"wait":["review"],"store":"answer"})),
-        response(&chat(Some(
-            json!([{"index":0,"id":"loaded","type":"function","function":{"name":"shell","arguments":json!({"command":"cat","load":"answer"}).to_string()}}]),
-        ))),
-        response(&chat(None)),
-    ]);
-    let answer = events(&[
-        json!({"choices":[{"index":0,"delta":{"content":"child answer"},"finish_reason":"stop"}]}),
-    ]) + "data: [DONE]\n\n";
-    let child = Peer::start(vec![response(&answer)]);
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}}
-        }}),
-    );
-    let running = Running::new(root.path(), &config);
-    let events = running.prompt();
-    loop {
-        let event = events
-            .recv_timeout(lh_testkit::HANG)
-            .expect("parent did not finish");
-        match event {
-            Event::Record { record, .. } => {
-                if let Record::Done(done) = record.as_ref() {
-                    assert_eq!(done.outcome, Outcome::Completed);
-                    break;
-                }
-            }
-            Event::Fault(error) => panic!("{error}"),
-            _ => {}
-        }
-    }
-    drop(running);
-    let requests = parent.finish();
-    let messages = body(&requests[3])["messages"].as_array().unwrap().clone();
-    assert!(messages.iter().any(|message| {
-        message["role"] == "tool"
-            && message["content"]
-                .as_str()
-                .unwrap()
-                .contains("child answer")
-    }));
-    let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait = json!({"wait":["review"],"store":"answer"});
+    let (last, parent_records) = delegate(root.path(), "child answer", wait, "cat", "answer");
+
+    let wait_content = tool_result(&last, "wait");
+    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
+    assert!(wait_content.contains("stored as \"answer\": 12 bytes, 0 lines"));
+    assert!(!wait_content.contains("child answer"));
+    assert!(tool_result(&last, "loaded").contains("child answer"));
+
     let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
 
     // An agent's shells are its own profile's, their lines run where its
@@ -204,45 +295,24 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     assert_eq!(child_records[0]["shells"], shell("box"));
     assert_eq!(child_records[0]["directory"], directory);
 
-    let parent_grant = parent_records
-        .iter()
-        .find(|record| record["type"] == "grant")
-        .unwrap();
-    let child_grant = child_records
-        .iter()
-        .find(|record| record["type"] == "grant")
-        .unwrap();
+    let grant = |records: &[Value]| {
+        let found = records.iter().find(|record| record["type"] == "grant");
+        found.unwrap().clone()
+    };
+    let (parent_grant, child_grant) = (grant(&parent_records), grant(&child_records));
     assert_eq!(child_grant["layers"].as_array().unwrap().len(), 2);
     assert_eq!(child_grant["tree"], parent_grant["tree"]);
     assert_eq!(child_grant["tree"]["auto"], true);
-    let value = parent_records
-        .iter()
-        .find_map(|record| {
-            (record["message"]["tool_call_id"] == "wait")
-                .then(|| record["message"]["result"]["value"].clone())
-        })
-        .unwrap();
-    let wait = parent_records
-        .iter()
-        .find(|record| record["message"]["tool_call_id"] == "wait")
-        .unwrap();
-    assert_eq!(wait["message"]["result"]["bound"], "answer");
-    let sent = parent_records
-        .iter()
-        .find(|record| record["message"]["tool_call_id"] == "send")
-        .unwrap();
-    assert!(sent["message"]["result"]["value"].is_null());
-    let loaded = parent_records
-        .iter()
-        .find(|record| record["message"]["tool_call_id"] == "loaded")
-        .unwrap();
-    assert_eq!(loaded["message"]["result"]["value"], value);
-    let value: lh_core::value::Ref = serde_json::from_value(value).unwrap();
-    let objects = lh_host::objects::Objects::open(&root.path().join("parent")).unwrap();
-    objects.verify(&value).unwrap();
-    assert!(std::fs::read_to_string(objects.path(&value.id)).unwrap() == "child answer");
+
+    let wait = &logged(&parent_records, "wait")["result"];
+    assert_eq!(wait["bound"], "answer");
+    assert!(logged(&parent_records, "send")["result"]["value"].is_null());
+    assert_eq!(
+        logged(&parent_records, "loaded")["result"]["value"],
+        wait["value"]
+    );
+    assert_eq!(object(root.path(), &wait["value"]), "child answer");
     assert!(!root.path().join("parent/tool-1.bin").exists());
-    assert_eq!(child.finish().len(), 1);
 }
 
 /// Stop cancels an asynchronous wait while the child is still waiting for its provider.
@@ -262,38 +332,26 @@ fn stop_parent_releases_agent_wait_without_waiting_for_child() {
         started.send(()).unwrap();
         held.recv_timeout(lh_testkit::HANG).unwrap();
     });
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"m"}
-        }}),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("m", &parent.url, json!(["reviewer"])),
+            "reviewer": profile("m", &child.url),
+        }),
     );
-    let running = Running::new(root.path(), &config);
     let events = running.prompt();
     connected.recv_timeout(lh_testkit::HANG).unwrap();
     let mut stopped = false;
-    loop {
-        match events.recv_timeout(lh_testkit::HANG).unwrap() {
-            Event::Record { record, .. } => match record.as_ref() {
-                Record::Message { message, .. }
-                    if message.tool_calls.iter().any(|call| call.id == "wait") =>
-                {
-                    running.mail(Mail::Input(Input::Stop));
-                    stopped = true;
-                }
-                Record::Done(done) => {
-                    assert!(stopped);
-                    assert_eq!(done.outcome, Outcome::Cancelled);
-                    break;
-                }
-                _ => {}
-            },
-            Event::Fault(error) => panic!("{error}"),
-            _ => {}
+    let outcome = finished(&events, |record| {
+        if let Record::Message { message, .. } = record
+            && message.tool_calls.iter().any(|call| call.id == "wait")
+        {
+            running.mail(Mail::Input(Input::Stop));
+            stopped = true;
         }
-    }
+    });
+    assert!(stopped);
+    assert_eq!(outcome, Outcome::Cancelled);
     // Closing cancels the child's request too; the parent has already finished.
     drop(running);
     release.send(()).unwrap();
@@ -304,49 +362,29 @@ fn stop_parent_releases_agent_wait_without_waiting_for_child() {
 /// Parent-only validation is a normal tool error, never a child launched under the wrong profile.
 #[test]
 fn denied_profile_is_a_tool_error() {
-    for (profile, load, expected) in [(
-        "blocked",
-        None::<&str>,
-        "profile \"blocked\" cannot be started here; the profiles are reviewer",
-    )] {
-        let root = tempdir();
-        let parent = Peer::start(vec![
-            agent(
-                "send",
-                json!({"name":"review","profile":profile,"prompt":"review","load":load}),
-            ),
-            response(&chat(None)),
-        ]);
-        let config = root.path().join("config.json");
-        write(
-            &config,
-            json!({"profiles":{
-                "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
-                "reviewer":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"},
-                "blocked":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"}
-            }}),
-        );
-        let running = Running::new(root.path(), &config);
-        let events = running.prompt();
-        loop {
-            if let Event::Record { record, .. } = events.recv_timeout(lh_testkit::HANG).unwrap()
-                && matches!(*record, Record::Done(_))
-            {
-                break;
-            }
-        }
-        drop(running);
-        let requests = parent.finish();
-        assert!(
-            body(&requests[1])["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|message| message["role"] == "tool"
-                    && message["content"].as_str().unwrap().contains(expected))
-        );
-        assert!(!root.path().join("parent/agents/review").exists());
-    }
+    let root = tempdir();
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"blocked","prompt":"review"}),
+        ),
+        response(&chat(None)),
+    ]);
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("m", &parent.url, json!(["reviewer"])),
+            "reviewer": profile("m", "http://127.0.0.1:1"),
+            "blocked": profile("m", "http://127.0.0.1:1"),
+        }),
+    );
+    finished(&running.prompt(), |_| {});
+    drop(running);
+
+    let requests = parent.finish();
+    let expected = "profile \"blocked\" cannot be started here; the profiles are reviewer";
+    assert!(tool_result(&requests[1], "send").contains(expected));
+    assert!(!root.path().join("parent/agents/review").exists());
 }
 
 /// A shell store in the same batch resolves into a child's prompt without reading the log.
@@ -354,30 +392,30 @@ fn denied_profile_is_a_tool_error() {
 fn addressed_agent_load_is_appended_to_the_child_prompt() {
     let root = tempdir();
     let calls = json!([
-        {"index":0,"id":"notes","type":"function","function":{"name":"shell","arguments":json!({"command":"printf 'loaded notes'","store":"notes"}).to_string()}},
-        {"index":1,"id":"send","type":"function","function":{"name":"agent","arguments":json!({"name":"review","profile":"reviewer","prompt":"review it","load":"notes"}).to_string()}},
-        {"index":2,"id":"wait","type":"function","function":{"name":"agent","arguments":json!({"wait":["review"]}).to_string()}}
+        tool_call(
+            0,
+            "notes",
+            "shell",
+            json!({"command":"printf 'loaded notes'","store":"notes"})
+        ),
+        tool_call(
+            1,
+            "send",
+            "agent",
+            json!({"name":"review","profile":"reviewer","prompt":"review it","load":"notes"})
+        ),
+        tool_call(2, "wait", "agent", json!({"wait":["review"]})),
     ]);
     let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let child = Peer::start(vec![response(&chat(None))]);
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"m"}
-        }}),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("m", &parent.url, json!(["reviewer"])),
+            "reviewer": profile("m", &child.url),
+        }),
     );
-    let running = Running::new(root.path(), &config);
-    let events = running.prompt();
-    loop {
-        if let Event::Record { record, .. } = events.recv_timeout(lh_testkit::HANG).unwrap()
-            && let Record::Done(done) = record.as_ref()
-        {
-            assert_eq!(done.outcome, Outcome::Completed);
-            break;
-        }
-    }
+    wait_completed(&running.prompt());
     drop(running);
     let requests = child.finish();
     assert!(
@@ -400,27 +438,28 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
     let root = tempdir();
     let command = format!("head -c {PROMPT_LIMIT} /dev/zero | tr '\\000' x");
     let calls = json!([
-        {"index":0,"id":"notes","type":"function","function":{"name":"shell","arguments":json!({"command":command,"store":"notes"}).to_string()}},
-        {"index":1,"id":"send","type":"function","function":{"name":"agent","arguments":json!({"name":"review","profile":"reviewer","prompt":"review","load":"notes"}).to_string()}}
+        tool_call(
+            0,
+            "notes",
+            "shell",
+            json!({"command":command,"store":"notes"})
+        ),
+        tool_call(
+            1,
+            "send",
+            "agent",
+            json!({"name":"review","profile":"reviewer","prompt":"review","load":"notes"})
+        ),
     ]);
     let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"}
-        }}),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("m", &parent.url, json!(["reviewer"])),
+            "reviewer": profile("m", "http://127.0.0.1:1"),
+        }),
     );
-    let running = Running::new(root.path(), &config);
-    let events = running.prompt();
-    loop {
-        if let Event::Record { record, .. } = events.recv_timeout(lh_testkit::HANG).unwrap()
-            && matches!(*record, Record::Done(_))
-        {
-            break;
-        }
-    }
+    finished(&running.prompt(), |_| {});
     let (reply, answer) = mpsc::channel();
     running
         .inbox
@@ -443,14 +482,13 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                         running: 1,
                         attended: false,
                     },
-                    serde_json::from_value(
-                        json!({"profile":"parent", "agents":{"reviewer":"carved"}}),
-                    )
-                    .unwrap(),
+                    serde_json::from_value(json!({"profile":"parent", "agents":["reviewer"]}))
+                        .unwrap(),
                 )),
             },
             reply: Box::new(move |text| {
                 let _ = reply.send(text);
+                true
             }),
         })
         .unwrap();
@@ -458,17 +496,8 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
     assert!(error.contains("must be text of at most 256 KiB"), "{error}");
     drop(running);
     let requests = parent.finish();
-    assert!(
-        body(&requests[1])["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["role"] == "tool"
-                && message["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("load \"notes\" makes the prompt over 256 KiB"))
-    );
+    let refused = tool_result(&requests[1], "send");
+    assert!(refused.contains("load \"notes\" makes the prompt over 256 KiB"));
     assert!(!root.path().join("parent/agents/review").exists());
 }
 
@@ -477,19 +506,19 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
 fn shells_only(config: &Path, shells: Value) {
     write(
         config,
-        json!({"profiles": {"parent": {
-            "endpoint": "http://127.0.0.1:1",
-            "wire": "chat_completions",
-            "model": "m",
+        json!({"profiles": {"parent": prof("m", "http://127.0.0.1:1", json!({
             "shells": shells,
-        }}}),
+        }))}}),
     );
 }
 
 /// Where the parent's shells run, by name, as a new view's head says.
 fn shell_dirs(running: &Running) -> BTreeMap<String, Option<PathBuf>> {
     let (view, events) = mpsc::sync_channel(8);
-    running.mail(Mail::Subscribe(view.into()));
+    running.mail(Mail::Subscribe {
+        after: None,
+        view: view.into(),
+    });
     let Event::Head { glance, .. } = events.recv_timeout(lh_testkit::HANG).unwrap() else {
         panic!("a head")
     };
@@ -507,7 +536,10 @@ fn a_session_begins_where_each_shell_override_says_it_runs() {
     let other = root.path().join("other");
     fs::create_dir_all(&other).unwrap();
     let config = root.path().join("config.json");
-    shells_only(&config, json!({"shell": sh(), "box": sh()}));
+    shells_only(
+        &config,
+        json!([shell_entry("shell", sh()), shell_entry("box", sh())]),
+    );
     let running = Running::new(root.path(), &config);
     drop(running.begin(
         vec![(Some("box".to_owned()), "other".into())],
@@ -525,7 +557,7 @@ fn a_session_begins_where_each_shell_override_says_it_runs() {
     let work = root.path().join("work");
     fs::create_dir_all(&work).unwrap();
     let config = root.path().join("config.json");
-    shells_only(&config, json!({"shell": sh()}));
+    shells_only(&config, default_shell(sh()));
     let running = Running::new(root.path(), &config);
     drop(running.begin(vec![(None, "work".into())], Some(root.path().into())));
 
@@ -541,7 +573,7 @@ fn a_shell_moves_from_where_it_runs_and_back_to_where_it_ran() {
     fs::create_dir_all(&work).unwrap();
     fs::create_dir_all(&other).unwrap();
     let config = root.path().join("config.json");
-    shells_only(&config, json!({"shell": sh()}));
+    shells_only(&config, default_shell(sh()));
     let running = Running::new(root.path(), &config);
     drop(running.begin(Vec::new(), Some(work.clone())));
 
@@ -564,4 +596,862 @@ fn a_shell_moves_from_where_it_runs_and_back_to_where_it_ran() {
 
     assert_eq!(running.change(4, move_to("-")), Ok(()));
     assert_eq!(shell(&running), Some(there));
+}
+
+/// An oversized unstored child answer is cut under its status header, and
+/// the whole is loadable by the call's number.
+#[test]
+fn oversized_unstored_child_answer_is_cut_and_loadable_by_number() {
+    let root = tempdir();
+    let big = big("MARK");
+    let wait = json!({"wait":["review"]});
+    let (last, records) = delegate(root.path(), &big, wait, "grep -c MARK_MIDDLE", "1");
+
+    let wait_content = tool_result(&last, "wait");
+    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
+    assert!(wait_content.contains("MARK_START"));
+    assert!(wait_content.contains("MARK_END"));
+    assert!(!wait_content.contains("MARK_MIDDLE"));
+    assert!(wait_content.contains("omitted; \"1\" holds the whole output"));
+    assert!(!wait_content.contains('\u{FFFD}'));
+    assert!(tool_result(&last, "loaded").contains("\n1\n"));
+    assert_eq!(
+        object(root.path(), &logged(&records, "wait")["result"]["value"]),
+        big
+    );
+}
+
+/// `wait { store }` on an oversized child answer omits the body, prints cut-load guidance,
+/// and stores the exact bytes on disk for `load`.
+#[test]
+fn wait_store_on_oversized_child_answer_shows_cut_guidance_and_stores_exact_bytes() {
+    let root = tempdir();
+    let big = big("MARK");
+    let wait = json!({"wait":["review"],"store":"big"});
+    let (last, records) = delegate(root.path(), &big, wait, "grep -c MARK_END", "big");
+
+    let wait_content = tool_result(&last, "wait");
+    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
+    assert!(wait_content.contains("stored as \"big\":"));
+    assert!(wait_content.contains("a load without a command shows it cut:"));
+    assert!(!wait_content.contains("MARK_START"));
+    assert!(!wait_content.contains("MARK_END"));
+    assert!(tool_result(&last, "loaded").contains("\n1\n"));
+
+    let wait = &logged(&records, "wait")["result"];
+    assert_eq!(wait["bound"], "big");
+    assert_eq!(object(root.path(), &wait["value"]), big);
+}
+
+/// Multi-child wait stores each newly-given idle child answer as `{number}/{child}` parts,
+/// bounds oversized bodies with `{number}/{child}`, and suppresses parts when already given.
+#[test]
+fn multi_child_wait_exposes_parts_and_respects_known_given() {
+    use std::io::Write;
+
+    let root = tempdir();
+    let big_beta = big("BETA");
+
+    let (both_done_tx, both_done_rx) = mpsc::channel();
+    let replies = [
+        agent(
+            "send_a",
+            json!({"name":"alpha","profile":"a_prof","prompt":"check alpha"}),
+        ),
+        agent(
+            "send_b",
+            json!({"name":"beta","profile":"b_prof","prompt":"check beta"}),
+        ),
+        agent("wait_both", json!({"wait":["alpha","beta"]})),
+        reply(
+            "load_a",
+            "shell",
+            json!({"command": "cat", "load": "2/alpha"}),
+        ),
+        reply(
+            "load_b",
+            "shell",
+            json!({"command": "grep -c BETA_END", "load": "2/beta"}),
+        ),
+        agent("wait_again", json!({"wait":["alpha","beta"]})),
+        agent("stop_idle", json!({"name":"alpha","stop":true})),
+        response(&chat(None)),
+    ];
+    let parent = Peer::serve(replies.len(), move |n, stream| {
+        if n == 2 {
+            both_done_rx.recv_timeout(lh_testkit::HANG).unwrap();
+        }
+        stream.write_all(&replies[n]).unwrap();
+    });
+
+    let alpha_peer = Peer::start(vec![says("alpha exact answer")]);
+    let beta_peer = Peer::start(vec![says(&big_beta)]);
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("parent-model", &parent.url, json!(["a_prof", "b_prof"])),
+            "a_prof": profile("child-model", &alpha_peer.url),
+            "b_prof": profile("child-model", &beta_peer.url),
+        }),
+    );
+    let mut done_children = std::collections::BTreeSet::new();
+    let watch = lh_daemon::actor::Sink::new(move |down: lh_session::protocol::Down| {
+        if let lh_session::protocol::Down::Briefs { briefs } = down {
+            for brief in briefs {
+                if matches!(brief.id.as_str(), "parent/alpha" | "parent/beta")
+                    && brief.ended.is_some()
+                    && brief.phase.is_none()
+                {
+                    done_children.insert(brief.id);
+                }
+            }
+            if done_children.len() == 2 {
+                let _ = both_done_tx.send(());
+                return false;
+            }
+        }
+        true
+    });
+    running.inbox.send(Post::Watch(watch)).unwrap();
+
+    wait_completed(&running.prompt());
+    drop(running);
+    let requests = parent.finish();
+    let last = requests.last().unwrap();
+
+    let wait_both = tool_result(last, "wait_both");
+    assert!(wait_both.contains("alpha (a_prof): done · 1 turn\nalpha exact answer"));
+    assert!(wait_both.contains("beta (b_prof): done · 1 turn\nBETA_START"));
+    assert!(wait_both.contains("omitted; \"2/beta\" holds the whole output"));
+    assert!(tool_result(last, "load_a").contains("alpha exact answer"));
+    assert!(tool_result(last, "load_b").contains("\n1\n"));
+
+    let wait_again = tool_result(last, "wait_again");
+    assert!(wait_again.contains("answer given before; {\"wait\": [\"alpha\"]} repeats it"));
+    assert!(wait_again.contains("answer given before; {\"wait\": [\"beta\"]} repeats it"));
+    assert!(tool_result(last, "stop_idle").contains("alpha is idle: nothing to stop"));
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait_both = &logged(&records, "wait_both")["result"];
+    assert!(wait_both["value"].is_null());
+    let names: Vec<_> = (wait_both["parts"].as_array().unwrap().iter())
+        .map(|part| part["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alpha", "beta"]);
+    let expected_bytes = "alpha exact answer".len() + big_beta.len();
+    assert_eq!(wait_both["output_bytes"], expected_bytes);
+
+    for id in ["wait_again", "stop_idle"] {
+        let result = &logged(&records, id)["result"];
+        assert!(result["value"].is_null());
+        assert!(result["parts"].as_array().is_none_or(Vec::is_empty));
+    }
+    assert_eq!(alpha_peer.finish().len(), 1);
+    assert_eq!(beta_peer.finish().len(), 1);
+}
+
+/// `wait { store, timeout: 0 }` on a still-running child produces no value or binding,
+/// and a subsequent `load` of that store name in the same reply is refused.
+#[test]
+fn wait_store_without_value_leaves_name_unbound_and_refuses_later_load() {
+    use std::io::Write;
+
+    let root = tempdir();
+    let (started, connected) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let child_reply = says("late answer");
+    let child = Peer::serve(1, move |_, stream| {
+        started.send(()).unwrap();
+        held.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&child_reply);
+    });
+
+    let wait = json!({"wait": ["review"], "timeout": 0, "store": "pending"});
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"reviewer","prompt":"work"}),
+        ),
+        response(&chat(Some(json!([
+            tool_call(0, "wait_now", "agent", wait),
+            tool_call(
+                1,
+                "load_pending",
+                "shell",
+                json!({"command": "cat", "load": "pending"})
+            ),
+        ])))),
+        agent("stop_child", json!({"name":"review","stop":true})),
+        response(&chat(None)),
+    ]);
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("parent-model", &parent.url, json!(["reviewer"])),
+            "reviewer": profile("child-model", &child.url),
+        }),
+    );
+    let events = running.prompt();
+    connected.recv_timeout(lh_testkit::HANG).unwrap();
+
+    let outcome = finished(&events, |record| {
+        if let Record::Message { message, .. } = record
+            && message.tool_call_id.as_deref() == Some("stop_child")
+        {
+            let _ = release.send(());
+        }
+    });
+    assert_eq!(outcome, Outcome::Completed);
+    let _ = release.send(());
+    drop(running);
+    let _ = parent.finish();
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait = logged(&records, "wait_now");
+    assert!(wait["result"]["value"].is_null());
+    assert!(wait["result"]["bound"].is_null());
+    let wait_content = wait["content"].as_str().unwrap();
+    assert!(wait_content.contains("review (reviewer): running"));
+    assert!(!wait_content.contains("stored as"));
+    assert_eq!(
+        logged(&records, "load_pending")["result"]["status"],
+        "skipped"
+    );
+    let _ = child.finish();
+}
+
+/// Multi-child `wait` when one child finishes while another still runs emits the preface,
+/// exposes only the finished child as `{number}/{child}`, and lets the parent load it.
+#[test]
+fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
+    use std::io::Write;
+
+    let root = tempdir();
+    let (beta_started, beta_connected) = mpsc::channel();
+    let (release_beta, beta_held) = mpsc::channel();
+    let beta_reply = says("beta late");
+    let beta_peer = Peer::serve(1, move |_, stream| {
+        beta_started.send(()).unwrap();
+        beta_held.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&beta_reply);
+    });
+    let alpha_peer = Peer::start(vec![says("alpha done first")]);
+
+    let replies = [
+        agent(
+            "send_a",
+            json!({"name":"alpha","profile":"a_prof","prompt":"go alpha"}),
+        ),
+        agent(
+            "send_b",
+            json!({"name":"beta","profile":"b_prof","prompt":"go beta"}),
+        ),
+        agent("wait_one", json!({"wait":["alpha","beta"]})),
+        reply(
+            "load_a",
+            "shell",
+            json!({"command": "cat", "load": "2/alpha"}),
+        ),
+        agent("stop_b", json!({"name":"beta","stop":true})),
+        response(&chat(None)),
+    ];
+    let parent = Peer::serve(replies.len(), move |n, stream| {
+        if n == 2 {
+            beta_connected.recv_timeout(lh_testkit::HANG).unwrap();
+        }
+        stream.write_all(&replies[n]).unwrap();
+    });
+
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("parent-model", &parent.url, json!(["a_prof", "b_prof"])),
+            "a_prof": profile("child-model", &alpha_peer.url),
+            "b_prof": profile("child-model", &beta_peer.url),
+        }),
+    );
+    let outcome = finished(&running.prompt(), |record| {
+        if let Record::Message { message, .. } = record
+            && message.tool_call_id.as_deref() == Some("stop_b")
+        {
+            let _ = release_beta.send(());
+        }
+    });
+    assert_eq!(outcome, Outcome::Completed);
+    let _ = release_beta.send(());
+    drop(running);
+    let requests = parent.finish();
+    let last = requests.last().unwrap();
+
+    let wait_one = tool_result(last, "wait_one");
+    assert!(wait_one.starts_with(
+        "alpha is done; the others still run: {\"wait\": [\"beta\"]} waits for them\n\n"
+    ));
+    assert!(wait_one.contains("alpha (a_prof): done · 1 turn\nalpha done first"));
+    assert!(wait_one.contains("beta (b_prof): running"));
+    assert!(tool_result(last, "load_a").contains("alpha done first"));
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait = &logged(&records, "wait_one")["result"];
+    assert!(wait["value"].is_null());
+    let parts = wait["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["name"], "alpha");
+    assert_eq!(wait["output_bytes"], "alpha done first".len());
+    assert_eq!(alpha_peer.finish().len(), 1);
+    let _ = beta_peer.finish();
+}
+
+impl Running {
+    /// Submits a prompt to the parent session and waits for the actor's verdict.
+    fn submit_prompt(&self, key: u64, text: &str) -> lh_daemon::actor::Taken {
+        let (sender, taken) = mpsc::channel();
+        let input = Input::Prompt {
+            client: "0123456789abcdef".into(),
+            key,
+            own: None,
+            attended: false,
+            grant: None,
+            text: text.into(),
+            files: Vec::new(),
+            origin: InputOrigin::View,
+        };
+        self.mail(Mail::Submit {
+            input,
+            load: Vec::new(),
+            taken: sender.into(),
+        });
+
+        taken.recv_timeout(lh_testkit::HANG).unwrap()
+    }
+}
+
+/// Editing the live root session's profile (including via a referenced rules
+/// file) takes effect on the next turn without restarting the daemon.
+#[test]
+fn editing_session_profile_takes_effect_on_next_turn() {
+    let root = tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let rules = root.path().join("rules.md");
+    let config = root.path().join("config.yaml");
+    fs::write(&rules, "rule one").unwrap();
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": prof("model-v1", &peer.url, json!({
+                "rules": [rules.to_str().unwrap()],
+            }))
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "hello"), Ok(()));
+    wait_completed(&events);
+
+    // Edit both the model in config.yaml and the referenced rules file while
+    // the root actor sits idle.
+    fs::write(&rules, "rule two updated").unwrap();
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": prof("model-v2-updated", &peer.url, json!({
+                "rules": [rules.to_str().unwrap()],
+            }))
+        }}),
+    );
+
+    assert_eq!(running.submit_prompt(2, "again"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let first = body(&requests[0]);
+    let second = body(&requests[1]);
+    assert_eq!(first["model"], "model-v1");
+    assert_eq!(first["messages"][0]["content"], "rule one");
+    assert_eq!(second["model"], "model-v2-updated");
+    assert_eq!(second["messages"][0]["content"], "rule two updated");
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let frames = records.iter().filter(|r| r["type"] == "frame").count();
+    assert_eq!(frames, 2);
+}
+
+/// Child sessions are carved out of their parent and skip config-freshness
+/// reloads even when their profile is edited on disk.
+#[test]
+fn editing_config_does_not_affect_child_sessions() {
+    let root = tempdir();
+    let parent_peer = Peer::start(vec![
+        agent(
+            "send_1",
+            json!({"name": "review", "profile": "reviewer", "prompt": "first review"}),
+        ),
+        agent("wait_1", json!({"wait": ["review"]})),
+        response(&chat(None)),
+        agent(
+            "send_2",
+            json!({"name": "review", "prompt": "second review"}),
+        ),
+        agent("wait_2", json!({"wait": ["review"]})),
+        response(&chat(None)),
+    ]);
+    let child_peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": prof("parent-model", &parent_peer.url, json!({
+                "agents": ["reviewer"],
+            })),
+            "reviewer": profile("child-v1", &child_peer.url),
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "delegate 1"), Ok(()));
+    wait_completed(&events);
+
+    // Edit the child's profile on disk while both parent and child are idle.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": prof("parent-model", &parent_peer.url, json!({
+                "agents": ["reviewer"],
+            })),
+            "reviewer": profile("child-v2-edited", &child_peer.url),
+        }}),
+    );
+
+    assert_eq!(running.submit_prompt(2, "delegate 2"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let _ = parent_peer.finish();
+    let child_requests = child_peer.finish();
+    assert_eq!(child_requests.len(), 2);
+    assert_eq!(body(&child_requests[0])["model"], "child-v1");
+    assert_eq!(body(&child_requests[1])["model"], "child-v1");
+
+    let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
+    let child_frames = child_records
+        .iter()
+        .filter(|r| r["type"] == "frame")
+        .count();
+    assert_eq!(child_frames, 1);
+}
+
+/// Invalid edited configuration refuses the next turn cleanly without crashing
+/// the actor or daemon, and fixing the file lets subsequent turns proceed.
+#[test]
+fn invalid_edited_config_refuses_turn_cleanly_and_recovers_after_fix() {
+    let root = tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": profile("model-v1", &peer.url),
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "hello"), Ok(()));
+    wait_completed(&events);
+
+    // Break config.yaml with invalid syntax.
+    fs::write(&config, "profiles:\n  parent:\n    - [unclosed\n").unwrap();
+    let refused = running.submit_prompt(2, "while broken");
+    assert!(refused.is_err(), "broken config should refuse the turn");
+
+    // Fix config.yaml with an updated model and retry on the same live actor.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": profile("model-recovered", &peer.url),
+        }}),
+    );
+    assert_eq!(running.submit_prompt(3, "after fix"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(body(&requests[0])["model"], "model-v1");
+    assert_eq!(body(&requests[1])["model"], "model-recovered");
+}
+
+impl Running {
+    fn with_options(root: &Path, config: &Path, options: Options) -> Self {
+        let clock = Clock::test(None);
+        let host = Host::new(config, clock.clone()).with_root("parent".into(), options);
+        let (registry, mailbox) = Registry::new(root.into(), host, LIVE_BUDGET);
+        let inbox = registry.inbox();
+        let thread = std::thread::spawn(move || registry.run(mailbox, || clock.moment()));
+        Self {
+            inbox,
+            thread: Some(thread),
+        }
+    }
+
+    fn warm(&self, _key: u64) -> lh_daemon::actor::Taken {
+        let (sender, done) = mpsc::channel();
+        let input = Input::Warm {};
+        self.mail(Mail::Warm {
+            input,
+            done: sender.into(),
+        });
+
+        done.recv_timeout(lh_testkit::HANG).unwrap()
+    }
+}
+
+/// Launch-time `--model`, `--effort` and `--shell` overrides and an
+/// in-session `/effort` survive edits of what the session does not use
+/// (theme, keys, another profile: no new frame) and repeated edits of its
+/// rules.
+#[test]
+fn overrides_survive_repeated_config_refreshes() {
+    let root = tempdir();
+    let work = root.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let peer = Peer::start((0..4).map(|_| response(&chat(None))).collect());
+    let rules = root.path().join("rules.md");
+    let config = root.path().join("config.yaml");
+    let edit = |theme: &str, keys: Value, other: &str, rules_text: &str| {
+        fs::write(&rules, rules_text).unwrap();
+        write(
+            &config,
+            json!({"theme": theme, "keys": keys, "profiles": {
+                "parent": prof("default-model", &peer.url, json!({
+                    "effort": "low",
+                    "shells": default_shell(sh()),
+                    "rules": [rules.to_str().unwrap()],
+                })),
+                "other": profile(other, &peer.url),
+            }}),
+        );
+    };
+    edit("dark", json!({}), "other-v1", "rules v1");
+
+    let options = Options {
+        model: Some("override-model".into()),
+        effort: Some(lh_core::model::Effort::High),
+        auto: true,
+        ..Options::default()
+    };
+    let running = Running::with_options(root.path(), &config, options);
+    let events = running.begin(
+        vec![(None, work.to_str().unwrap().into())],
+        Some(root.path().into()),
+    );
+    assert_eq!(running.submit_prompt(1, "turn 1"), Ok(()));
+    wait_completed(&events);
+
+    edit("light", json!({"ctrl+n": "new"}), "other-v2", "rules v1");
+    assert_eq!(running.submit_prompt(2, "turn 2"), Ok(()));
+    wait_completed(&events);
+
+    let medium = SettingsChange {
+        effort: Some(Some(lh_core::model::Effort::Medium)),
+        ..SettingsChange::default()
+    };
+    assert_eq!(running.change(3, medium), Ok(()));
+    for (key, text) in [(4, "rules v2"), (5, "rules v3")] {
+        edit("light", json!({"ctrl+n": "new"}), "other-v2", text);
+        assert_eq!(running.submit_prompt(key, text), Ok(()));
+        wait_completed(&events);
+    }
+    drop(running);
+
+    let requests = peer.finish();
+    let sent: Vec<_> = (requests.iter().map(body))
+        .map(|body| {
+            assert_eq!(body["model"], "override-model");
+            let rules = body["messages"][0]["content"].as_str().unwrap().to_owned();
+            (body["reasoning_effort"].as_str().unwrap().to_owned(), rules)
+        })
+        .collect();
+    let expected = [
+        ("high", "rules v1"),
+        ("high", "rules v1"),
+        ("medium", "rules v2"),
+        ("medium", "rules v3"),
+    ];
+    assert_eq!(sent, expected.map(|(e, r)| (e.to_owned(), r.to_owned())));
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let count = |kind: &str| (records.iter()).filter(|r| r["type"] == kind).count();
+    // The first frame, then one for each rules edit; none for the rest.
+    assert_eq!(count("frame"), 3);
+    let cwd = records[0]["shells"][0]["cwd"].as_str().unwrap();
+    assert_eq!(Path::new(cwd), fs::canonicalize(&work).unwrap());
+    let shells_rewritten =
+        (records.iter()).any(|r| r["type"] == "settings" && !r["shells"].is_null());
+    assert!(!shells_rewritten);
+}
+
+/// `Warm` skips refresh when nothing is warmable (empty draft), refuses cleanly
+/// on broken config without hanging `done`, and picks up fixed config.
+#[test]
+fn warm_skips_refresh_on_draft_and_handles_broken_and_fixed_config() {
+    let root = tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": profile("model-v1", &peer.url),
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+
+    // Edit config while session is still an empty draft, then attempt Warm.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": profile("model-v2", &peer.url),
+        }}),
+    );
+    let refused = running.warm(1);
+    assert!(refused.is_err(), "empty draft cannot warm");
+    // Draft must remain unpromoted with no extra frame written.
+    assert!(!root.path().join("parent/log.jsonl").exists());
+
+    // Now start turn 1 so the session has context (picks up model-v2).
+    assert_eq!(running.submit_prompt(2, "turn 1"), Ok(()));
+    wait_completed(&events);
+
+    // Break config.yaml and send Warm: `done` must receive Err cleanly.
+    fs::write(
+        &config,
+        "profiles:
+  parent:
+    - [broken
+",
+    )
+    .unwrap();
+    let broken = running.warm(3);
+    assert!(broken.is_err(), "broken config must fail Warm cleanly");
+
+    // Fix config.yaml with a new model and Warm again.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": profile("model-warmed", &peer.url),
+        }}),
+    );
+    assert_eq!(running.warm(4), Ok(()));
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(body(&requests[0])["model"], "model-v2");
+    assert_eq!(body(&requests[1])["model"], "model-warmed");
+}
+
+/// Editing a non-frame profile field (such as `policy`) takes effect on the
+/// next turn with zero extra `Record::Frame` entries.
+#[test]
+fn non_frame_profile_edit_takes_effect_without_frame_churn() {
+    let root = tempdir();
+    let peer = Peer::start(vec![
+        response(&chat(None)),
+        reply("call_1", "shell", json!({"command": "echo hi"})),
+        response(&chat(None)),
+    ]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": prof("model-v1", &peer.url, json!({
+                "shells": default_shell(sh()),
+            }))
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "turn 1"), Ok(()));
+    wait_completed(&events);
+
+    // Add a deny policy rule without changing model, instructions, or tools.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": prof("model-v1", &peer.url, json!({
+                "shells": default_shell(sh()),
+                "policy": {"shell": "deny"},
+            }))
+        }}),
+    );
+    assert_eq!(running.submit_prompt(2, "turn 2"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    // The tool call in turn 2 must have been denied by the refreshed policy.
+    let denied = tool_result(&requests[2], "call_1");
+    assert!(denied.contains("denied"), "{denied}");
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let frames = records.iter().filter(|r| r["type"] == "frame").count();
+    let grants = records.iter().filter(|r| r["type"] == "grant").count();
+    assert_eq!(frames, 1, "non-frame edit must not write a duplicate frame");
+    assert_eq!(grants, 2, "updated policy must write a new grant record");
+}
+
+/// Editing `config.yaml` while a turn is in flight does not reload mid-turn
+/// (even if a prompt is queued); the edit takes effect on the next idle turn.
+#[test]
+fn editing_config_while_busy_defers_refresh_until_next_idle_turn() {
+    use std::io::Write;
+
+    let root = tempdir();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let reply = response(&chat(None));
+    let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = call_count.clone();
+    let peer = Peer::serve(3, move |_, stream| {
+        let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(lh_testkit::HANG).unwrap();
+        }
+        let _ = stream.write_all(&reply);
+    });
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": profile("model-v1", &peer.url),
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "in-flight"), Ok(()));
+    started_rx.recv_timeout(lh_testkit::HANG).unwrap();
+
+    // Edit config while turn 1 is in flight and queue turn 2 while still busy.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": profile("model-v2-after-busy", &peer.url),
+        }}),
+    );
+    assert_eq!(running.submit_prompt(2, "queued while busy"), Ok(()));
+
+    // Release turn 1; the queued prompt continues inside the same turn without mid-turn reload.
+    release_tx.send(()).unwrap();
+    wait_completed(&events);
+
+    // Now the actor is idle: turn 3 picks up model-v2-after-busy.
+    assert_eq!(running.submit_prompt(3, "idle after busy"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(body(&requests[0])["model"], "model-v1");
+    assert_eq!(body(&requests[1])["model"], "model-v1");
+    assert_eq!(body(&requests[2])["model"], "model-v2-after-busy");
+}
+
+#[test]
+fn editing_agent_description_and_profile_effort_refreshes_on_next_turn() {
+    let root = tempdir();
+    let config = root.path().join("config.yaml");
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": prof("model-v1", &peer.url, json!({
+                "effort": "low",
+                "agents": ["worker"],
+            })),
+            "worker": prof("worker-model", &peer.url, json!({
+                "description": "Initial triage",
+            }))
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "turn one"), Ok(()));
+    wait_completed(&events);
+
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": prof("model-v1", &peer.url, json!({
+                "effort": "high",
+                "agents": ["worker"],
+            })),
+            "worker": prof("worker-model", &peer.url, json!({
+                "description": "Updated deep analysis",
+            }))
+        }}),
+    );
+
+    assert_eq!(running.submit_prompt(2, "turn two"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let first = body(&requests[0]);
+    let second = body(&requests[1]);
+    assert_eq!(first["reasoning_effort"], "low");
+    assert_eq!(second["reasoning_effort"], "high");
+    assert!(first.to_string().contains("Initial triage"));
+    assert!(second.to_string().contains("Updated deep analysis"));
+}
+
+#[test]
+fn resuming_saved_session_reconciles_obsolete_effort_when_profile_efforts_narrow() {
+    let root = tempdir();
+    let config = root.path().join("config.yaml");
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let mut first_profile = prof("model-v1", &peer.url, json!({"effort": "high"}));
+    first_profile["model"]["efforts"] = json!(["low", "medium", "high"]);
+    write(&config, json!({"profiles": {"parent": first_profile}}));
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "turn one"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    // Narrow offered efforts and change model before cold-resuming the saved session.
+    let mut second_profile = prof("model-v2", &peer.url, json!({"effort": "medium"}));
+    second_profile["model"]["efforts"] = json!(["low", "medium"]);
+    write(&config, json!({"profiles": {"parent": second_profile}}));
+
+    let resumed = Running::new(root.path(), &config);
+    let (view, events) = mpsc::sync_channel(256);
+    resumed.mail(Mail::Subscribe {
+        after: None,
+        view: view.into(),
+    });
+    assert_eq!(resumed.submit_prompt(2, "turn two"), Ok(()));
+    wait_completed(&events);
+    drop(resumed);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let first = body(&requests[0]);
+    let second = body(&requests[1]);
+    assert_eq!(first["model"], "model-v1");
+    assert_eq!(first["reasoning_effort"], "high");
+    assert_eq!(second["model"], "model-v2");
+    assert_eq!(second["reasoning_effort"], "medium");
 }

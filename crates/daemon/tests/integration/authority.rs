@@ -12,18 +12,12 @@ use lh_session::{
     protocol::Event,
     record::{Outcome, Record},
 };
-use lh_testkit::{Peer, chat, response, sh, tempdir, write};
-use serde_json::{Value, json};
+use lh_testkit::{Peer, chat, default_shell, profile, response, sh, tempdir, tool_call, write};
+use serde_json::json;
 use std::{
     sync::{Arc, mpsc},
     thread,
 };
-
-fn call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {
-    json!({"index": index, "id": id, "type": "function", "function": {
-        "name": tool, "arguments": arguments.to_string()
-    }})
-}
 
 fn grant(records: &[Record]) -> &Grant {
     records
@@ -40,13 +34,13 @@ fn grant(records: &[Record]) -> &Grant {
 fn child_authority() {
     let root = tempdir();
     let parent = Peer::start(vec![
-        response(&chat(Some(json!([call(
+        response(&chat(Some(json!([tool_call(
             0,
             "send",
             "agent",
             json!({"name":"child","profile":"child","prompt":"work"})
         )])))),
-        response(&chat(Some(json!([call(
+        response(&chat(Some(json!([tool_call(
             0,
             "wait",
             "agent",
@@ -56,20 +50,20 @@ fn child_authority() {
     ]);
     let child = Peer::start(vec![
         response(&chat(Some(json!([
-            call(
+            tool_call(
                 0,
                 "parent-denies",
                 "shell",
                 json!({"command":"parent-only"})
             ),
-            call(1, "child-denies", "shell", json!({"command":"child-only"})),
-            call(
+            tool_call(1, "child-denies", "shell", json!({"command":"child-only"})),
+            tool_call(
                 2,
                 "private-server",
                 "mcp",
                 json!({"server":"private","tool":"lookup","arguments":{}})
             ),
-            call(
+            tool_call(
                 3,
                 "hidden-tool",
                 "mcp",
@@ -79,17 +73,25 @@ fn child_authority() {
         response(&chat(None)),
     ]);
     let path = root.path().join("config.json");
+    let mut parent_profile = profile("p", &parent.url);
+    parent_profile["shells"] = default_shell(sh());
+    parent_profile["agents"] = json!(["child"]);
+    parent_profile["max_running_agents"] = json!(2);
+    parent_profile["mcp"] = json!([{"server": "servers/shared", "tools": ["get*"]}]);
+    parent_profile["policy"] = json!({"agent": "allow", "shell": {"parent-only": "deny", "child-only": "allow"}, "mcp": "allow"});
+    let mut child_profile = profile("c", &child.url);
+    child_profile["shells"] = default_shell(sh());
+    child_profile["max_running_agents"] = json!(64);
+    child_profile["mcp"] = json!(["servers/shared", "servers/private"]);
+    child_profile["policy"] =
+        json!({"shell": {"parent-only": "allow", "child-only": "deny"}, "mcp": "allow"});
     write(
         &path,
         json!({
-            "mcp_servers": {"shared":{"command":["/bin/false"]}, "private":{"command":["/bin/false"]}},
+            "servers": {"shared": {"command": ["/bin/false"]}, "private": {"command": ["/bin/false"]}},
             "profiles": {
-                "parent": {"endpoint": parent.url, "wire":"chat_completions", "model":"p", "shell": sh(),
-                    "agents":["child"], "max_running_agents":2, "mcp":["shared get*"],
-                    "policy":{"agent":"allow", "shell":{"parent-only":"deny", "child-only":"allow"}, "mcp":"allow"}},
-                "child": {"endpoint": child.url, "wire":"chat_completions", "model":"c", "shell":sh(),
-                    "max_running_agents":64, "mcp":["shared", "private"],
-                    "policy":{"shell":{"parent-only":"allow", "child-only":"deny"}, "mcp":"allow"}}
+                "parent": parent_profile,
+                "child": child_profile,
             }
         }),
     );
@@ -117,7 +119,10 @@ fn child_authority() {
     inbox
         .send(Post::Mail {
             id: "parent".into(),
-            mail: Mail::Subscribe(view.into()),
+            mail: Mail::Subscribe {
+                after: None,
+                view: view.into(),
+            },
         })
         .unwrap();
     inbox
@@ -129,6 +134,7 @@ fn child_authority() {
                 client: "00000000000000aa".into(),
                 key: 1,
                 text: "delegate".into(),
+                files: Vec::new(),
                 origin: InputOrigin::View,
                 grant: None,
             }),
@@ -240,8 +246,6 @@ fn child_start(host: &mut Host, dir: &Directory, birth: Option<&Birth>) {
     // A child is always sent something: the change writes its log.
     handle
         .send(Input::Settings {
-            client: "0123456789abcdef".into(),
-            key: 0,
             change: Box::new(SettingsChange {
                 name: Some(Some("child".into())),
                 ..SettingsChange::default()
@@ -258,11 +262,18 @@ fn child_start(host: &mut Host, dir: &Directory, birth: Option<&Birth>) {
 fn reopened_child_keeps_tree() {
     let root = tempdir();
     let path = root.path().join("config.json");
+    let mut parent_profile = profile("m", "http://127.0.0.1:1");
+    parent_profile["shells"] = default_shell(sh());
+    parent_profile["agents"] = json!(["child"]);
+    parent_profile["max_running_agents"] = json!(2);
+    parent_profile["policy"] = json!({"agent": "allow"});
+    let mut child_profile = profile("m", "http://127.0.0.1:1");
+    child_profile["shells"] = default_shell(sh());
+    child_profile["max_running_agents"] = json!(64);
+    child_profile["policy"] = json!({"shell": "allow"});
     let mut settings = json!({"profiles": {
-        "parent": {"endpoint":"http://127.0.0.1:1", "wire":"chat_completions", "model":"m", "shell":sh(),
-            "agents":["child"], "max_running_agents":2, "policy":{"agent":"allow"}},
-        "child": {"endpoint":"http://127.0.0.1:1", "wire":"chat_completions", "model":"m", "shell":sh(),
-            "max_running_agents":64, "policy":{"shell":"allow"}}
+        "parent": parent_profile,
+        "child": child_profile,
     }});
     write(&path, &settings);
     let clock = Clock::test(None);
@@ -326,16 +337,11 @@ fn unreadable_mount_never_freezes() {
 
     let root = tempdir();
     let path = root.path().join("config.json");
-    write(
-        &path,
-        json!({
-            "mounts": {"readable": root.path()},
-            "private_mounts": {"hidden": root.path()},
-            "profiles": {"parent": {
-                "endpoint": "http://127.0.0.1:1", "wire": "chat_completions", "model": "m", "shell": sh()
-            }}
-        }),
-    );
+    let mut parent = profile("m", "http://127.0.0.1:1");
+    parent["shells"] = default_shell(sh());
+    parent["mounts"] = json!({"readable": root.path()});
+    parent["private_mounts"] = json!({"hidden": root.path()});
+    write(&path, json!({"profiles": {"parent": parent}}));
     let mut config = Config::load(&path, Some("parent")).unwrap();
     config.auto = true;
     let (opening, config) = open::configured(&config, common::here(), "parent", &Clock::test(None));
@@ -351,6 +357,7 @@ fn unreadable_mount_never_freezes() {
             client: common::CLIENT.into(),
             key: 1,
             text: "read".into(),
+            files: Vec::new(),
             origin: InputOrigin::View,
             grant: None,
         },

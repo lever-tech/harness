@@ -17,7 +17,7 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
         stream.write_all(rest.as_bytes()).unwrap();
     });
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let session = tty.session(&owner.state);
@@ -33,7 +33,6 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
     tty.shown("and the second half");
     tty.finished(&owner.state, &session, 1);
     tty.quit();
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }
 
@@ -41,7 +40,7 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
 fn no_color_leaves_every_row_in_the_terminal_colors() {
     let provider = Peer::start(vec![]);
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut tty = Pty::with_env(root.path(), &owner.state, None, &[("NO_COLOR", "1")]);
     tty.session(&owner.state);
@@ -53,7 +52,6 @@ fn no_color_leaves_every_row_in_the_terminal_colors() {
         "{output:?}"
     );
     tty.quit();
-    owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
 
@@ -61,7 +59,7 @@ fn no_color_leaves_every_row_in_the_terminal_colors() {
 fn synchronized_frames_batch_keys_and_keep_terminal_modes_balanced() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let session = tty.session(&owner.state);
@@ -85,7 +83,6 @@ fn synchronized_frames_batch_keys_and_keep_terminal_modes_balanced() {
     tty.send(b"\r");
     tty.finished(&owner.state, &session, 1);
     tty.quit();
-    owner.stop(libc::SIGTERM);
     let requests = provider.finish();
     let body = lh_testkit::body(&requests[0]);
     assert_eq!(
@@ -107,7 +104,7 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
         .collect();
     let provider = Peer::start(replies);
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let session = tty.session(&owner.state);
@@ -131,7 +128,6 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
     });
     tty.shown("typing");
     tty.quit();
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 3);
 }
 
@@ -140,7 +136,7 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
 fn the_draft_is_written_in_the_persons_editor_and_comes_back() {
     let provider = Peer::start(vec![]);
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
 
     // An editor that shows what it was given, and writes its own.
@@ -167,6 +163,5 @@ fn the_draft_is_written_in_the_persons_editor_and_comes_back() {
     assert!(output.contains("given: a first try."), "{output:?}");
 
     tty.quit();
-    owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }

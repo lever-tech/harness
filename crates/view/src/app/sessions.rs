@@ -6,7 +6,7 @@
 //! unless its end stayed in sight: passing through marks nothing.
 use super::{
     App, Intent,
-    menus::{Choice, Stage, confirm, item},
+    menus::{Choice, Stage, StageKind, confirm, item},
     view::View,
 };
 use crate::{
@@ -17,11 +17,7 @@ use crate::{
     roster,
 };
 use lh_core::usage::dollars;
-use lh_front::{
-    Line,
-    line::{Style, token_window, tokens},
-    width::columns,
-};
+use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     protocol::Up,
     record::Seq,
@@ -57,11 +53,12 @@ impl App {
             view.composer.recalls(self.written.iter().cloned());
             view
         });
-        let last = std::mem::replace(&mut self.view, next);
+        let mut last = std::mem::replace(&mut self.view, next);
+        // Only the view on screen reads further back.
+        last.fetch = super::view::Fetch::None;
 
         // A session that was put away is not one to come back to.
         if !std::mem::take(&mut self.orphan) {
-            let mut last = last;
             self.leavings += 1;
             last.left = self.leavings;
 
@@ -70,7 +67,7 @@ impl App {
 
         self.view.rest(false);
         self.pending.clear();
-        self.seen_dwell.forget();
+        self.view.mirror.forget_dwell();
     }
 
     /// Stops following the sessions left longest ago, while more are
@@ -96,10 +93,12 @@ impl App {
         match (listed, self.menus.last()) {
             (false, _) => Some(self.view.session.clone()),
 
-            (true, Some(stage)) if stage.sessions => match stage.menu.chosen() {
-                Some(Choice::Session(session)) => Some(session.clone()),
-                _ => None,
-            },
+            (true, Some(stage)) if matches!(stage.kind, StageKind::Sessions) => {
+                match stage.menu.chosen() {
+                    Some(Choice::Session(session)) => Some(session.clone()),
+                    _ => None,
+                }
+            }
 
             // The key is the list's: in another menu it does nothing.
             (true, _) => None,
@@ -203,6 +202,10 @@ impl App {
 
         for session in sessions {
             self.briefs.remove(session);
+            self.approvals.remove(session);
+            for view in self.views() {
+                view.deferred.remove(session);
+            }
 
             let held = self.hidden.remove(session).is_some();
             if held || *session == self.view.session {
@@ -214,7 +217,8 @@ impl App {
 
         if sessions.contains(&self.view.session) && !self.orphan {
             self.orphan = true;
-            self.menus.retain(|stage| stage.sessions);
+            self.menus
+                .retain(|stage| matches!(stage.kind, StageKind::Sessions));
 
             let listed = lh_session::roster::list(self.briefs.values(), None);
             let first = listed.first().map(|(_, brief)| brief.id.clone());
@@ -263,8 +267,10 @@ impl App {
 
         // Only this one does, or none.
         if count == usize::from(here.is_some()) {
-            if self.view.deferred.take().is_none() {
+            if self.view.deferred.is_empty() {
                 self.tell("no other session needs you".into());
+            } else {
+                self.view.deferred.clear();
             }
             return;
         }
@@ -278,7 +284,7 @@ impl App {
         let session = needing[to].id.clone();
 
         self.show(&session);
-        self.view.deferred = None;
+        self.view.deferred.clear();
     }
 
     /// Asks for a new session of `profile`, or of the owner's default with
@@ -312,17 +318,18 @@ impl App {
     pub(super) fn sessions(&self) -> Stage {
         Stage {
             menu: Menu::new("sessions", self.listing()),
-            text: None,
-            sessions: true,
-            search: None,
-            held: None,
+            kind: StageKind::Sessions,
         }
     }
 
     /// Brings an open list of sessions up to what is known now. The cursor
     /// stays on its session, wherever that has moved.
     pub(super) fn relist(&mut self) {
-        let Some(at) = self.menus.iter().position(|stage| stage.sessions) else {
+        let Some(at) = self
+            .menus
+            .iter()
+            .position(|stage| matches!(stage.kind, StageKind::Sessions))
+        else {
             return;
         };
         let items = self.listing();
@@ -354,15 +361,12 @@ impl App {
     /// Says that the end of the shown session's last turn was looked at,
     /// once it has stayed in sight for a moment.
     pub(super) fn regard(&mut self, now_ms: u64, intents: &mut Vec<Intent>) {
-        let Some(seq) = self.seen_dwell.sample(self.in_sight(), now_ms) else {
+        let in_sight = self.in_sight();
+        let Some(up) = self.view.mirror.sample_seen(in_sight, now_ms) else {
             return;
         };
 
-        self.view.seen = Some(seq);
-        intents.push(Intent::Send(Up::Seen {
-            session: self.view.session.clone(),
-            seq,
-        }));
+        intents.push(Intent::Send(up));
     }
 
     /// The end of a turn nobody has looked at that the person can see now:
@@ -372,7 +376,7 @@ impl App {
         let seq = brief.ended.as_ref()?.seq;
 
         let news = matches!(brief.attention(), Attention::Failed | Attention::Unseen)
-            && self.view.seen < Some(seq);
+            && self.view.mirror.seen() < Some(seq);
         let shown = self.view.mirror.history().next() > seq && self.view.outline.follows();
         let looking = self.focused && self.lost.is_none() && self.menus.is_empty();
 
@@ -501,7 +505,7 @@ impl App {
         if priced {
             said.push((Style::Muted, format!("· {} ", dollars(spent))));
         }
-        if let Some(context) = self.context(own) {
+        if let Some(context) = crate::context(&self.view.mirror) {
             said.push((Style::Muted, format!("· {context} ")));
         }
         if agents > 0 {
@@ -516,21 +520,5 @@ impl App {
             said.push((Style::Muted, format!("· {running} running ")));
         }
         said
-    }
-
-    /// A ratio needs both numbers from the owner. Before an owner reports
-    /// its gauge, the last provider count can still stand on its own.
-    fn context(&self, brief: Option<&Brief>) -> Option<String> {
-        if let Some(brief) = brief
-            && let Some(used) = brief.context_used
-            && let Some(threshold) = brief.context_tokens
-        {
-            return Some(format!("{}/{}", tokens(used), token_window(threshold)));
-        }
-
-        let usage = self.view.mirror.glance.measured?;
-        let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
-
-        Some(tokens(counted))
     }
 }

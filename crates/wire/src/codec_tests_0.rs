@@ -53,13 +53,15 @@ fn len(value: &Value) -> usize {
 
 #[test]
 fn the_reserved_fields_are_those_the_harness_writes() {
-    let chat = "messages stream_options max_tokens reasoning_effort";
+    let chat = "messages stream_options max_tokens reasoning_effort extra_body";
     let responses = "instructions input store include parallel_tool_calls max_output_tokens reasoning prompt_cache_key";
     let anthropic = "system messages max_tokens output_config cache_control";
+    let gemini = "input store system_instruction generation_config";
     for (wire, fields) in [
         (Wire::ChatCompletions, chat),
         (Wire::OpenaiResponses, responses),
         (Wire::AnthropicMessages, anthropic),
+        (Wire::GeminiInteractions, gemini),
     ] {
         for field in fields.split(' ').chain(["model", "stream", "tools"]) {
             assert!(reserved(wire, field), "{field}");
@@ -199,7 +201,7 @@ fn a_seal_stays_with_its_wire_and_model() {
         body(Wire::ChatCompletions)["messages"][1]["reasoning"],
         "thinking"
     );
-    for (wire, sealed) in Wire::ALL.into_iter().zip([false, true, false]) {
+    for (wire, sealed) in Wire::ALL.into_iter().zip([false, true, false, false]) {
         let sent = body(wire)
             .to_string()
             .contains("opaque-synthetic-reasoning");
@@ -221,6 +223,42 @@ fn a_seal_stays_with_its_wire_and_model() {
     assert_eq!(sent.unsent, 1);
     let body = send(Wire::AnthropicMessages, "m", &claude).body;
     assert!(body.to_string().contains("sig-synthetic"));
+    // Gemini's call `extra_content` rides in `provider_state` and stays with
+    // the endpoint, wire, and model that wrote it.
+    let user = Message::text(Role::User, "hi".into());
+    let first = send(Wire::ChatCompletions, "m", std::slice::from_ref(&user));
+    let sig = json!({"google":{"thought_signature":"gemini-sig"}});
+    let mut call_reply = sealed_reply(
+        Wire::ChatCompletions,
+        json!([{"type":"tool_call","id":"c1","extra_content":sig}]),
+    );
+    call_reply.tool_calls = vec![Call::shell("c1".into(), "{}".into())];
+    record(&mut call_reply, &first);
+    let result = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
+    let gemini = vec![user, call_reply, result];
+    let same = send(Wire::ChatCompletions, "m", &gemini);
+    assert_eq!(same.body["messages"][1]["tool_calls"][0]["extra_content"], sig);
+    assert_eq!(same.unsent, 0);
+    for (label, sent) in [
+        ("other model", send(Wire::ChatCompletions, "other", &gemini)),
+        (
+            "other endpoint",
+            super::request(
+                Wire::ChatCompletions,
+                &target("https://b", "m"),
+                Vec::new(),
+                &gemini,
+                &mut Urls::default(),
+                lh_testkit::sha256,
+            )
+            .unwrap(),
+        ),
+        ("responses", send(Wire::OpenaiResponses, "m", &gemini)),
+        ("anthropic", send(Wire::AnthropicMessages, "m", &gemini)),
+    ] {
+        assert!(!sent.body.to_string().contains("gemini-sig"), "{label}");
+        assert_eq!(sent.unsent, 1, "{label}");
+    }
 }
 
 #[test]
@@ -386,6 +424,7 @@ fn stream(wire: Wire, rng: &mut Rng, reply: &Reply) -> Vec<u8> {
         Wire::ChatCompletions => chat(rng, reply),
         Wire::OpenaiResponses => responses(rng, reply),
         Wire::AnthropicMessages => anthropic(rng, reply),
+        Wire::GeminiInteractions => gemini_stream(rng, reply),
     }
 }
 fn chat(rng: &mut Rng, reply: &Reply) -> Vec<u8> {
@@ -605,6 +644,7 @@ fn decoded(wire: Wire, stream: &[u8]) -> Message {
         Wire::ChatCompletions => read::<chat::Decoder>(stream),
         Wire::OpenaiResponses => read::<responses::Decoder>(stream),
         Wire::AnthropicMessages => read::<anthropic::Decoder>(stream),
+        Wire::GeminiInteractions => read::<gemini::Decoder>(stream),
     }
 }
 /// `reply` decoded from a random stream of `wire`, and recorded after the
@@ -624,4 +664,72 @@ fn answered(wire: Wire, rng: &mut Rng, reply: &Reply) -> (Vec<Message>, Request)
         history.push(Message::tool(id.clone(), result, "out".into()));
     }
     (history, first)
+}
+
+fn gemini_stream(rng: &mut Rng, reply: &Reply) -> Vec<u8> {
+    let mut values = vec![json!({
+        "event_type": "interaction.created",
+        "interaction": {"object": "interaction", "model": "gemini-4-neon"}
+    })];
+    let mut index = 0usize;
+    if !reply.reasoning.is_empty() || reply.hidden {
+        values.push(json!({"event_type": "step.start", "index": index, "step": {"type": "thought"}}));
+        for piece in &reply.reasoning {
+            values.push(json!({
+                "event_type": "step.delta",
+                "index": index,
+                "delta": {"type": "thought_summary", "content": {"type": "text", "text": piece}}
+            }));
+        }
+        values.push(json!({
+            "event_type": "step.delta",
+            "index": index,
+            "delta": {"type": "thought_signature", "signature": "sig-opaque"}
+        }));
+        values.push(json!({"event_type": "step.stop", "index": index}));
+        index += 1;
+    }
+    if !reply.text.is_empty() {
+        values.push(json!({"event_type": "step.start", "index": index, "step": {"type": "model_output"}}));
+        for piece in &reply.text {
+            values.push(json!({
+                "event_type": "step.delta",
+                "index": index,
+                "delta": {"type": "text", "text": piece}
+            }));
+        }
+        values.push(json!({"event_type": "step.stop", "index": index}));
+        index += 1;
+    }
+    for (id, arguments) in &reply.calls {
+        values.push(json!({
+            "event_type": "step.start",
+            "index": index,
+            "step": {"type": "function_call", "id": id, "name": "shell", "arguments": {}}
+        }));
+        for piece in arguments {
+            values.push(json!({
+                "event_type": "step.delta",
+                "index": index,
+                "delta": {"type": "arguments_delta", "arguments": piece}
+            }));
+        }
+        values.push(json!({"event_type": "step.stop", "index": index}));
+        index += 1;
+    }
+    let status = if reply.calls.is_empty() {
+        "completed"
+    } else {
+        "requires_action"
+    };
+    values.push(json!({
+        "event_type": "interaction.completed",
+        "interaction": {"status": status}
+    }));
+    let mut out = sse(rng, &values);
+    out.extend_from_slice(b"event: done
+data: [DONE]
+
+");
+    out
 }

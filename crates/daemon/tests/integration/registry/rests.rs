@@ -50,6 +50,7 @@ fn a_rest_is_answered_when_a_child_ends_and_names_it_without_its_words() {
             client,
             key: 5,
             text,
+            files: _,
             origin: InputOrigin::Children,
             grant: None,
         }),

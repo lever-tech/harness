@@ -7,7 +7,7 @@ use lh_session::{
     protocol::{Down, Event, Up},
     record::{Outcome, Record},
 };
-use lh_testkit::{HANG, Peer, body, chat, config, response, tempdir, write};
+use lh_testkit::{HANG, Peer, body, chat, profile, response, tempdir, write};
 use serde_json::json;
 use std::{
     fs,
@@ -32,8 +32,7 @@ impl Drop for Run {
 }
 
 fn agent(id: &str, arguments: serde_json::Value) -> serde_json::Value {
-    json!([{"index":0,"id":id,"type":"function","function":{
-        "name":"agent","arguments":arguments.to_string()}}])
+    json!([lh_testkit::tool_call(0, id, "agent", arguments)])
 }
 
 fn records(path: &Path) -> Vec<Record> {
@@ -96,14 +95,19 @@ fn resting_run(stopped: bool) {
                 .unwrap();
         }
     });
-    let mut settings = config(
-        json!({"endpoint":lead.url,"model":"lead","agents":["worker"],"policy":{"agent":"allow"}}),
+    let mut lead_profile = profile("lead", &lead.url);
+    lead_profile["agents"] = json!(["worker"]);
+    lead_profile["policy"] = json!({"agent": "allow"});
+    let mut worker_profile = lead_profile.clone();
+    worker_profile["model"]["provider"]["endpoint"] = json!(worker.url);
+    worker_profile["agents"] = json!([]);
+    write(
+        &root.path().join("config.json"),
+        json!({
+            "default": "fixture",
+            "profiles": {"fixture": lead_profile, "worker": worker_profile},
+        }),
     );
-    settings["default"] = json!("fixture");
-    settings["profiles"]["worker"] = settings["profiles"]["fixture"].clone();
-    settings["profiles"]["worker"]["endpoint"] = json!(worker.url);
-    settings["profiles"]["worker"]["agents"] = json!([]);
-    write(&root.path().join("config.json"), settings);
     let (mut owner, mut connection) = Owner::start(root.path());
     let mut command = crate::lh(root.path());
     command
@@ -124,7 +128,10 @@ fn resting_run(stopped: bool) {
     let id = session.file_name().unwrap().to_str().unwrap();
     let child = session.join("agents/w");
     connection
-        .send(&Up::Subscribe { session: id.into() })
+        .send(&Up::Subscribe {
+            session: id.into(),
+            after: None,
+        })
         .unwrap();
     assert!(matches!(
         daemon::next(&connection),

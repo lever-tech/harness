@@ -9,11 +9,12 @@ fn a_command_gets_lhs_environment_whole_and_never_the_key() {
     // told apart from where lh runs and its commands follow.
     let conf = dir.join("conf");
     fs::create_dir(&conf).unwrap();
-    configure(
-        &conf,
-        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "api_key_command":"pwd > key-cwd; printf synthetic-fetched","policy":allow()}),
-    );
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["model"]["provider"]["api_key_command"] =
+        json!("pwd > key-cwd; printf synthetic-fetched");
+    profile["policy"] = allow();
+    configure(&conf, profile);
     let mut command = lh(dir);
     for (name, value) in [
         ("FIXTURE_KEY", "synthetic-selected"),
@@ -59,8 +60,8 @@ fn the_shell_runs_commands_and_the_key_command_stays_local() {
         let replies = vec![response(&chat(Some(calls))), response(&chat(None))];
         let (tmp, peer) = fixture(
             replies,
-            json!({"api_key_command":"printf synthetic-local",
-                "policy":{"shell":"allow"},"shell":lh_testkit::shell(&argv)}),
+            json!({"model":{"provider":{"api_key_command":"printf synthetic-local"}},
+                "policy":{"shell":"allow"},"shells":lh_testkit::default_shell(lh_testkit::shell(&argv))}),
         );
         assert_eq!(run(tmp.path(), "fixture").status.code(), Some(0), "{argv}");
         let requests = peer.finish();
@@ -93,8 +94,8 @@ fn probes(ids: &[&str]) -> Vec<Vec<u8>> {
     ids.iter().flat_map(turn).collect()
 }
 fn launched(replies: Vec<Vec<u8>>, shell: Value) -> (lh_testkit::TempDir, Peer) {
-    let extra = json!({"shell":lh_testkit::shell(&shell),"policy":{"shell":"allow"},
-        "api_key_command":"printf synthetic-key"});
+    let extra = json!({"shells":lh_testkit::default_shell(lh_testkit::shell(&shell)),"policy":{"shell":"allow"},
+        "model":{"provider":{"api_key_command":"printf synthetic-key"}}});
     fixture(replies, extra)
 }
 
@@ -112,12 +113,12 @@ fn a_new_session_records_the_shells_it_resolved_where_lh_runs() {
     // A program written with a `/` is the file of the directory the config
     // is written in, wherever lh runs: both are kept, resolved.
     shell[0] = json!("bin/launcher");
-    configure(
-        &dir.join("settings"),
-        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "api_key_command":"printf synthetic-key","policy":{"shell":"allow"},
-            "shell":lh_testkit::shell(&shell)}),
-    );
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["model"]["provider"]["api_key_command"] = json!("printf synthetic-key");
+    profile["policy"] = json!({"shell": "allow"});
+    profile["shells"] = lh_testkit::default_shell(lh_testkit::shell(&shell));
+    configure(&dir.join("settings"), profile);
     let args = turn("settings/config", "./session", "inspect the launcher");
     lh_testkit::succeeded(&crate::command::output(lh(dir).args(args)));
     let log = log(dir);
@@ -208,7 +209,7 @@ fn named_shells_run_through_their_own_launchers_and_share_what_is_stored() {
     let (tmp, peer) = fixture(
         replies,
         json!({
-            "shells": {"one": lh_testkit::sh(), "two": two},
+            "shells": [lh_testkit::shell_entry("one", lh_testkit::sh()), lh_testkit::shell_entry("two", two)],
             "policy": {"one": "allow", "two": {"probe.*": "allow", "printf.*": "deny"}},
         }),
     );
@@ -246,7 +247,7 @@ fn named_shells_run_through_their_own_launchers_and_share_what_is_stored() {
 fn a_profile_with_no_shell_offers_no_tool() {
     let calls = json!([tool_call(0, "any", "shell", json!({"command": "true"}))]);
     let replies = vec![response(&chat(Some(calls))), response(&chat(None))];
-    let (tmp, peer) = fixture(replies, json!({"shells": {}}));
+    let (tmp, peer) = fixture(replies, json!({"shells": []}));
     lh_testkit::succeeded(&run(tmp.path(), "go"));
 
     let requests = peer.finish();
@@ -272,9 +273,11 @@ fn the_shipped_default_shell_is_bash_and_rejects_a_leading_dash() {
         call(1, "two", r#"echo "${BASH_VERSION:+bash}""#)
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
-    let config = json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
-        "api_key_command":"printf synthetic-local","policy":{"shell":"allow"}});
-    write(&tmp.path().join("config"), lh_testkit::config(config));
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["model"]["provider"]["api_key_command"] = json!("printf synthetic-local");
+    profile["policy"] = json!({"shell": "allow"});
+    write(&tmp.path().join("config"), lh_testkit::single(profile));
     assert_eq!(run(tmp.path(), "fixture").status.code(), Some(0));
     let requests = peer.finish();
     let said = tool_result(&requests[1], "one");
@@ -295,7 +298,7 @@ fn proxy_variables_count_only_with_proxy_env() {
     let endpoint = "http://origin.invalid:8080/v1/chat";
     let (tmp, proxy) = fixture(
         vec![response(&chat(None))],
-        json!({"endpoint":endpoint,"proxy_env":true}),
+        json!({"model":{"provider":{"endpoint":endpoint,"proxy_env":true}}}),
     );
     let mut proxied = turned(tmp.path(), "fixture");
     proxied.env("http_proxy", &proxy.url).env("no_proxy", "");

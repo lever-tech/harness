@@ -113,7 +113,39 @@
           # The portable crates must build for the browser target, as
           # `mk wasm-core` runs it. `cargo check` links nothing, so it needs
           # neither clippy nor rustfmt.
-          wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core -p lh-wire -p lh-yaml -p lh-config -p lh-front -p lh-session -p lh-view -p lh-web --target wasm32-unknown-unknown";
+          wasm-core = lint system "wasm-core" [] "sh scripts/wasm-core";
+          audit =
+            let
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [
+                  ./scripts/audit-sessions.py
+                  ./scripts/test-audit-sessions.py
+                ];
+              };
+            in
+            pkgs.runCommand "lh-audit-check" {
+              nativeBuildInputs = [ pkgs.python3 ];
+            } ''
+              python3 -B ${src}/scripts/test-audit-sessions.py
+              touch $out
+            '';
+          web-js =
+            let
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [
+                  ./crates/web/site/transport.mjs
+                  ./crates/web/tests/transport.test.mjs
+                ];
+              };
+            in
+            pkgs.runCommand "lh-web-js-check" {
+              nativeBuildInputs = [ pkgs.nodejs ];
+            } ''
+              node --test ${src}/crates/web/tests/transport.test.mjs
+              touch $out
+            '';
         });
     };
 }

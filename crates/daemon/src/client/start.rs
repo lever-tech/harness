@@ -57,7 +57,7 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
     if let Err(error) = startup_lock(&state, until) {
         return Err(left.unwrap_or(error));
     }
-    let mut log = directory.file("daemon.log", Open::Either)?;
+    let mut log = directory.file(crate::socket::LOG, Open::Either)?;
     // Diagnostic output is append-only across competing launchers.
     // SAFETY: fcntl changes flags on a live file this function owns.
     if unsafe { libc::fcntl(log.as_raw_fd(), libc::F_SETFL, libc::O_APPEND) } < 0 {
@@ -96,7 +96,7 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
     loop {
         // Register before looking: creation between the snapshot and poll is
         // either a queued notification or an invalidated watch, never a lost wake.
-        let watch = Watch::paths(&[path.clone(), state.join("daemon.log")])?;
+        let watch = Watch::paths(&[path.clone(), state.join(crate::socket::LOG)])?;
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::new("DaemonStartupTimeout"));

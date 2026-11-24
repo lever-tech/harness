@@ -206,7 +206,7 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
     };
     let read = |intents: &[Intent]| {
         intents.iter().find_map(|intent| match intent {
-            Intent::Send(Up::Read { tag, from, .. }) => Some((*tag, *from)),
+            Intent::Send(Up::Read { tag, before, .. }) => Some((*tag, *before)),
             _ => None,
         })
     };
@@ -225,16 +225,16 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
     // shows one whole: the second.
     let mut app = app();
     app.open();
-    let (tag, from) = read(&app.handle(head(8), 0)).expect("a turn is asked for");
-    assert_eq!(from, 4);
+    let (tag, before) = read(&app.handle(head(8), 0)).expect("a turn is asked for");
+    assert_eq!(before, 8);
     assert_eq!(
         read(&page(&mut app, tag, 4, turn(2, "two", "second"))),
         None
     );
 
     // Opening the search asks for what is before that.
-    let (tag, from) = read(&press(&mut app, control('r'))).expect("the rest is asked for");
-    assert_eq!(from, 0);
+    let (tag, before) = read(&press(&mut app, control('r'))).expect("the rest is asked for");
+    assert_eq!(before, 4);
     assert!(border(&mut app).starts_with("─ search · reading back, at record 4 ─"));
     assert_eq!(listed(&mut app), ["answer  second", "you     two"]);
 
@@ -243,4 +243,31 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
     assert_eq!(read(&page(&mut app, tag, 0, turn(1, "one", "first"))), None);
     assert!(border(&mut app).starts_with("─ search ─"));
     assert_eq!(listed(&mut app), ["you  two", "you  one"]);
+}
+
+#[test]
+fn again_matches_kind_and_words_case_insensitively_across_blocks() {
+    let mut app = talked();
+    let copied = |app: &mut App| match &press(app, char('y'))[..] {
+        [Intent::Copy(text)] => text.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    // Search for a block kind paired with a word in mixed case.
+    press(&mut app, control('r'));
+    kind(&mut app, "ANSWER");
+    enter(&mut app);
+    assert_eq!(copied(&mut app), "second");
+
+    // Step backward to the earlier answer, skipping prompts and footers.
+    kind(&mut app, "N");
+    assert_eq!(copied(&mut app), "first");
+    kind(&mut app, "N");
+    assert!(text(&mut app).contains("no more above"));
+
+    // Step forward back to the later answer.
+    kind(&mut app, "n");
+    assert_eq!(copied(&mut app), "second");
+    kind(&mut app, "n");
+    assert!(text(&mut app).contains("no more below"));
 }

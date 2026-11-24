@@ -110,7 +110,8 @@ fn in_the_list_the_session_under_the_cursor_goes_and_the_list_stays() {
         [
             leave("root"),
             Intent::Send(Up::Subscribe {
-                session: "other".into()
+                session: "other".into(),
+                after: None
             })
         ]
     );
@@ -156,7 +157,17 @@ fn what_keeps_a_session_is_said_over_the_border() {
     };
 
     let error = "SessionRuns: stop it first".to_owned();
-    app.handle(Occurrence::Down(Down::Failed { tag, error }), 0);
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag,
+            error: lh_session::protocol::WireError {
+                code: error.clone(),
+                summary: error,
+                detail: None,
+            },
+        }),
+        0,
+    );
 
     assert_eq!(over_border(&mut app), "SessionRuns: stop it first");
     assert!(text(&mut app).contains("other"));
@@ -181,7 +192,8 @@ fn with_no_session_left_a_new_one_is_made_and_shown() {
     assert_eq!(
         asked(app.handle(Occurrence::Down(made), 0)),
         [Intent::Send(Up::Subscribe {
-            session: "fresh".into()
+            session: "fresh".into(),
+            after: None
         })]
     );
 

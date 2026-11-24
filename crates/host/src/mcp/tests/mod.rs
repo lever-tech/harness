@@ -112,24 +112,26 @@ impl Fixture {
         let arguments = json!({"a": [1]});
         let arguments = arguments.as_object().unwrap();
         let until = (self.until(), flag);
-        (self.servers).call("fake", &self.launch(), (tool, arguments), until)
+        let raw = (self.servers).call_raw("fake", &self.launch(), (tool, arguments), until)?;
+        Ok(serde_json::from_str(raw.get()).unwrap())
     }
     fn call(&self, tool: &str) -> Result<(String, bool), Failure> {
-        self.call_with(tool, &Flag::new(false))
-            .map(|result| content(&result))
+        self.call_with(tool, &Flag::new(false)).map(test_text)
     }
     /// The text of `tool` called without arguments, on `launch`.
     fn call_in(&self, launch: &Launch, tool: &str) -> Result<(String, bool), Failure> {
         let (arguments, flag) = (Map::new(), Flag::new(false));
         let until = (self.until(), &flag);
-        let call = (self.servers).call("fake", launch, (tool, &arguments), until);
-        call.map(|result| content(&result))
+        let raw = (self.servers).call_raw("fake", launch, (tool, &arguments), until)?;
+        Ok(test_text(serde_json::from_str(raw.get()).unwrap()))
     }
     /// The text of `tool` called without arguments on server `name`.
     fn run(&self, name: &str, launch: &Launch, tool: &str) -> String {
         let (arguments, flag) = (Map::new(), Flag::new(false));
-        let call = (self.servers).call(name, launch, (tool, &arguments), (self.until(), &flag));
-        content(&call.unwrap()).0
+        let raw = (self.servers)
+            .call_raw(name, launch, (tool, &arguments), (self.until(), &flag))
+            .unwrap();
+        test_text(serde_json::from_str(raw.get()).unwrap()).0
     }
     /// Each message the server read, in order.
     fn received(&self) -> Vec<Value> {
@@ -190,3 +192,20 @@ fn incoming(bytes: Vec<u8>) -> Vec<Result<Value, String>> {
 
 #[path = "transport.rs"]
 mod transport;
+
+/// Test-only extraction of joined text parts and `isError` from a `tools/call` JSON result.
+fn test_text(result: Value) -> (String, bool) {
+    let error = result.get("isError") == Some(&Value::Bool(true));
+    let parts = result
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| {
+            (part.get("type").and_then(Value::as_str) == Some("text"))
+                .then(|| part.get("text").and_then(Value::as_str))
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    (parts.join("\n"), error)
+}

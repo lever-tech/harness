@@ -4,12 +4,16 @@ use crate::{
     prompts::Prompts,
     tree::Tree,
 };
-use lh_core::{argv::InputMode, conversation::Message, record::Frame};
+use lh_core::{
+    argv::InputMode,
+    conversation::Message,
+    record::{AGENT_DESCRIPTIONS_BYTES_LIMIT, AGENT_DESCRIPTIONS_LIMIT, Frame},
+};
 use lh_core::{
     error::{Error, Fact, Result},
     json::{self, Int},
     media::Kind,
-    model::{CacheTtl, Effort, Wire},
+    model::{CacheTtl, Dialect, Effort, Wire},
     policy::Policy,
     text,
     url::Url,
@@ -23,20 +27,43 @@ use std::{
 
 /// Bytes of a configuration file.
 pub const LIMIT: usize = 1024 * 1024;
-/// The longest silence allowed while waiting for a response or its next
-/// chunk, in seconds.
-pub const IDLE_TIMEOUT_S: u32 = 120;
+/// The longest silence allowed on a live connection while waiting for a
+/// provider response or its next chunk, in seconds. Dead paths, dropped
+/// sends, and machine sleep fail much sooner via TCP keepalive, unacked-send
+/// limits, and sleep detection; this bound only governs a peer that keeps
+/// TCP alive while prefilling, thinking, or buffering tool calls.
+pub const IDLE_TIMEOUT_S: u32 = 300;
 /// The `mcp` tool's call limit when neither the call nor the server names
 /// one, in seconds.
 pub const MCP_TIMEOUT_S: u32 = 60;
+/// Deadline for running `api_key_command` before failing a provider request,
+/// in seconds.
+pub const API_KEY_TIMEOUT_S: u32 = 60;
+/// Longest `api_key_command` allowed, in bytes.
+pub const API_KEY_COMMAND_LIMIT: usize = 4096;
+/// Tokens kept free at compaction when `compact_reserve` is unset.
+pub const COMPACT_RESERVE_DEFAULT: u32 = 32000;
+/// Agents of one session's whole tree allowed to run at once when unset.
+pub const MAX_RUNNING_AGENTS_DEFAULT: u32 = 32;
+/// Maximum value of `max_running_agents`.
+pub const MAX_RUNNING_AGENTS_LIMIT: u32 = 1024;
+/// Elapsed retry budget when `retry_budget_s` is unset, in seconds.
+pub const RETRY_BUDGET_S_DEFAULT: u32 = 300;
+/// Maximum value of `retry_budget_s`, in seconds.
+pub const RETRY_BUDGET_S_LIMIT: u32 = 1800;
+/// Longest `model.id` allowed, in bytes.
+pub const MODEL_ID_LIMIT: usize = 256;
+/// Longest encoded `extra_body` allowed, in bytes.
+pub const EXTRA_BODY_LIMIT: usize = 4096;
 /// The selected profile, including its resolved model, provider and host paths.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Profile {
     pub endpoint: String,
     pub id: String,
     /// The profile's model id, used to match configured cost rates.
     pub(crate) configured_model: String,
     pub wire: Wire,
+    pub dialect: Dialect,
     pub api_key_command: Option<String>,
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
     pub cache_ttl: Option<CacheTtl>,
@@ -45,11 +72,15 @@ pub struct Profile {
     pub cost: Option<Cost>,
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
+    pub compact_reserve: Int<1, 1_000_000_000>,
     pub compaction: lh_core::compaction::Policy,
     pub media: Vec<Kind>,
     pub mcp: Vec<McpEntry>,
+    pub description: Option<String>,
     pub agents: Vec<String>,
-    pub max_running_agents: Int<1, 1024>,
+    /// One-line descriptions of profiles this profile may start, by name.
+    pub agent_descriptions: BTreeMap<String, String>,
+    pub max_running_agents: Int<1, MAX_RUNNING_AGENTS_LIMIT>,
     pub extra_body: Option<Map<String, Value>>,
     /// The shells in the order written, each a tool of its name.
     pub shells: Vec<ShellSpec>,
@@ -68,7 +99,7 @@ pub struct Profile {
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
     pub proxy_env: bool,
-    pub retry_budget_s: u32,
+    pub retry_budget_s: Int<0, RETRY_BUDGET_S_LIMIT>,
     /// `hidden: true`: left out of the listing, while its name and an
     /// `agents` entry still reach it.
     pub hidden: bool,
@@ -113,16 +144,19 @@ impl Profile {
     /// Fields the wire needs or refuses: Claude needs `max_tokens` and takes
     /// no `none` or `minimal` effort.
     fn validate_wire(&self) -> Result<()> {
+        if !self.dialect.valid_for(self.wire) {
+            return Err(Error::new("InvalidConfig").field("dialect"));
+        }
         let claude = self.wire == Wire::AnthropicMessages;
         if claude && self.max_tokens.is_none() {
             return Err(Error::new("InvalidConfig").field("max_tokens"));
         }
         let offered = |effort: &Effort| self.wire.efforts().contains(effort);
         if !self.effort.iter().all(offered) {
-            return Err(Error::new("InvalidConfig").field("reasoning_effort"));
+            return Err(Error::new("InvalidConfig").field("effort"));
         }
         if !self.efforts.iter().flatten().all(offered) {
-            return Err(Error::new("InvalidConfig").field("reasoning_efforts"));
+            return Err(Error::new("InvalidConfig").field("efforts"));
         }
 
         Ok(())
@@ -132,15 +166,15 @@ impl Profile {
     fn validate(&self) -> Result<()> {
         let efforts = self.efforts.as_deref();
         let invalid = |field| Err(Error::new("InvalidConfig").field(field));
-        if !text::valid(&self.id, 256) {
-            return invalid("model");
+        if !text::valid(&self.id, MODEL_ID_LIMIT) {
+            return invalid("id");
         }
         // The default config's ChatGPT profile ships without a model: one
         // the provider would refuse is refused here, before any request.
         if self.id == "MODEL" {
-            let fix = "set model to the provider's model id".into();
+            let fix = "set id to the provider's model id".into();
             return Err(Error::new("InvalidConfig")
-                .field("model")
+                .field("id")
                 .with(Fact::Detail("fix", fix)));
         }
         // A reply as long as the window leaves no room for the prompt.
@@ -150,10 +184,29 @@ impl Profile {
             return invalid("max_tokens");
         }
         if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.effort)) {
-            return invalid("reasoning_efforts");
+            return invalid("efforts");
         }
         if !self.cost.is_none_or(|cost| cost.valid()) {
             return invalid("cost");
+        }
+        if let Some(description) = &self.description
+            && !text::valid_description(description)
+        {
+            return invalid("description");
+        }
+        let desc_bytes: usize = self
+            .agent_descriptions
+            .iter()
+            .map(|(name, desc)| name.len() + desc.len())
+            .sum();
+        if self.agent_descriptions.len() > AGENT_DESCRIPTIONS_LIMIT
+            || desc_bytes > AGENT_DESCRIPTIONS_BYTES_LIMIT
+            || !self
+                .agent_descriptions
+                .iter()
+                .all(|(name, desc)| text::valid_label(name) && text::valid_description(desc))
+        {
+            return invalid("agents");
         }
         Ok(())
     }
@@ -165,7 +218,7 @@ impl Profile {
             return Err(Error::new("InvalidTransport").field("endpoint"));
         }
         let command = self.api_key_command.as_deref();
-        if !command.is_none_or(|command| text::valid(command, 4096)) {
+        if !command.is_none_or(|command| text::valid(command, API_KEY_COMMAND_LIMIT)) {
             return Err(Error::new("InvalidCredentialSource").field("api_key_command"));
         }
         Ok(())
@@ -199,7 +252,7 @@ pub struct Config {
     pub profiles: Vec<String>,
     pub profile: Profile,
     /// The effort chosen over the profile's default, saved in session settings.
-    /// [`Config::reasoning_effort`] is the one sent.
+    /// [`Config::effort`] is the one sent.
     pub effort: Option<Effort>,
     pub prompts: Prompts,
     /// The configuration file, which an error names.
@@ -217,7 +270,7 @@ impl Config {
         path: &Path,
         tree: &Tree,
         profile: Option<&str>,
-        prompts: impl Fn(&Profile) -> Result<Prompts>,
+        prompts: impl FnMut(&Profile) -> Result<Prompts>,
     ) -> Result<Self> {
         crate::read::parse(path, tree, profile, prompts)
     }
@@ -269,9 +322,9 @@ impl Config {
         let bad_key =
             |key: &String| key.is_empty() || key.len() > 64 || lh_wire::reserved(profile.wire, key);
         if let Some(extra) = &profile.extra_body
-            && (json::encode(extra, 4096).is_err() || extra.keys().any(bad_key))
+            && (json::encode(extra, EXTRA_BODY_LIMIT).is_err() || extra.keys().any(bad_key))
         {
-            return Err(Error::new("InvalidExtraBody"));
+            return Err(Error::new("InvalidExtraBody").field("extra_body"));
         }
         Ok(())
     }
@@ -296,7 +349,7 @@ impl Config {
     }
 
     /// The effort requests carry: the override, else the profile's.
-    pub fn reasoning_effort(&self) -> Option<Effort> {
+    pub fn effort(&self) -> Option<Effort> {
         self.effort.or(self.profile.effort)
     }
 }
@@ -326,34 +379,32 @@ fn with_mounts(text: &str, mounted: &str) -> String {
 pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
     let profile = &cfg.profile;
     // What `load` reads is said once, by the first tool that reads it: the
-    // first shell, else `mcp`, else `agent`. The mounts a profile names come
-    // with what this session itself may read.
-    let mut mounted = crate::prompts::readable(&cfg.prompts.mounts);
+    // first shell, else `mcp`, else `agent`. Without a shell, neither `/` nor
+    // skills can be bare-loaded, so only the mount names are advertised.
+    let mut mounted = if profile.shells.is_empty() {
+        crate::prompts::mounts_only(&cfg.prompts.mounts).to_owned()
+    } else {
+        crate::prompts::readable(&cfg.prompts.mounts)
+    };
     let mut tools = Vec::new();
 
     for shell in &profile.shells {
-        let text = cfg.prompts.shells.get(&shell.name);
-        let text = text.map_or(crate::prompts::SHELL, String::as_str);
-        let schema = lh_core::conversation::shell_schema;
-        let stdin = shell.input == InputMode::Stdin;
-        let shell_mounted = if stdin {
-            String::new()
-        } else {
-            std::mem::take(&mut mounted)
+        let default_text = match shell.input {
+            InputMode::Arg => crate::prompts::SHELL,
+            InputMode::Stdin => crate::prompts::SHELL_STDIN,
         };
-        let mut tool = schema(
+        let text = cfg.prompts.shells.get(&shell.name);
+        let text = text.map_or(default_text, String::as_str);
+        let schema = lh_core::conversation::shell_schema;
+        let shell_mounted = std::mem::take(&mut mounted);
+        let tool = schema(
             &shell.name,
             text,
             shell.timeout_s.0,
             &profile.media,
             &shell_mounted,
+            shell.input,
         );
-
-        // A shell that reads its command from stdin has no `load`: its
-        // stdin is the command itself.
-        if stdin && let Some(properties) = tool["parameters"]["properties"].as_object_mut() {
-            properties.remove("load");
-        }
         tools.push(tool);
     }
 
@@ -365,19 +416,16 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
     }
     if !profile.agents.is_empty() || used_agent {
         let agent = lh_core::conversation::agent_schema;
+        let load_shell = profile.shells.first().map(|shell| shell.name.as_str());
 
         let text = with_mounts(&cfg.prompts.agent, &std::mem::take(&mut mounted));
-        tools.push(agent(
-            &text,
-            profile.max_running_agents.0,
-            profile.shells.first().map(|shell| shell.name.as_str()),
-        ));
+        tools.push(agent(&text, profile.max_running_agents.0, load_shell));
     }
     Frame {
         endpoint: profile.endpoint.clone(),
         wire: profile.wire,
+        dialect: profile.dialect,
         model: profile.id.clone(),
-        effort: cfg.reasoning_effort(),
         max_tokens: profile.max_tokens.map(|n| n.0),
         instructions: cfg.prompts.instructions.clone(),
 

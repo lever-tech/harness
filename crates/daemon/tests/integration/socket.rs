@@ -1,6 +1,5 @@
 use lh_daemon::{
     client,
-    connection::PAGE_RECORDS,
     journal::Journal,
     log,
     registry::Post,
@@ -8,7 +7,8 @@ use lh_daemon::{
 };
 use lh_host::clock::Clock;
 use lh_session::{
-    protocol::{Down, Event, Mirror, Up, VERSION, Want},
+    client::{Mirror, WantStep},
+    protocol::{Down, Event, Up, VERSION},
     record::Record,
 };
 use serde_json::{Value, json};
@@ -47,12 +47,13 @@ fn mirror_page(
     mirror: &mut Mirror,
 ) -> BTreeMap<u64, Arc<Record>> {
     let mut read = BTreeMap::new();
-    while let Some(Want::Read { from, limit }) = mirror.want(true) {
+    let mut tag = 0;
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, true) {
         client
             .send(&Up::Read {
                 tag: 2,
                 session: session.into(),
-                from,
+                before,
                 limit,
             })
             .unwrap();
@@ -62,10 +63,12 @@ fn mirror_page(
                     for (offset, record) in records.iter().enumerate() {
                         read.insert(from + offset as u64, record.clone());
                     }
-                    mirror.page(from, records);
+                    mirror.page(tag, from, records, None, 0);
                     break;
                 }
-                Down::Event { event, .. } => mirror.apply(event),
+                Down::Event { event, .. } => {
+                    mirror.apply(event, None, 0, 0);
+                }
                 other => panic!("wanted page, got {other:?}"),
             }
         }
@@ -75,11 +78,13 @@ fn mirror_page(
 
 fn done(client: &mut Client, mirror: &mut Mirror) {
     loop {
-        let Down::Event { event, .. } = client.receive().unwrap().unwrap() else {
-            panic!("event")
+        let event = match client.receive().unwrap().unwrap() {
+            Down::Event { event, .. } => event,
+            Down::Done { .. } => continue,
+            other => panic!("event, got {other:?}"),
         };
         let done = matches!(&event, Event::Record { record, .. } if matches!(record.as_ref(), Record::Done(_)));
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
         if done {
             break;
         }
@@ -126,17 +131,19 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     client
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     client
         .send(&Up::Prompt {
+            tag: 10,
             session: session.clone(),
             key: 1,
             text: "first".into(),
             load: Vec::new(),
         })
         .unwrap();
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     done(&mut client, &mut mirror);
     mirror_page(&mut client, &session, &mut mirror);
     assert_eq!(mirror.glance.turns, 1);
@@ -150,7 +157,10 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     registry
         .send(Post::Mail {
             id: session.clone(),
-            mail: lh_daemon::actor::Mail::Subscribe(send.into()),
+            mail: lh_daemon::actor::Mail::Subscribe {
+                after: None,
+                view: send.into(),
+            },
         })
         .ok()
         .unwrap();
@@ -174,6 +184,7 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     client
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     let Down::Event {
@@ -183,28 +194,40 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     else {
         panic!("head")
     };
-    mirror.apply(head);
+    mirror.apply(head, None, 0, 0);
     assert!(mirror.history().next() > before);
     assert_eq!(mirror.glance.turns, 2);
     let read = mirror_page(&mut client, &session, &mut mirror);
     assert_eq!(mirror.history().first(), 0);
     let expected =
         log::read(&lh_host::file::Directory::open(&dir.0.path().join(&session)).unwrap()).unwrap();
-    let mut owner = Mirror::new(PAGE_RECORDS);
-    owner.apply(Event::Head {
-        next: 0,
-        glance: Box::default(),
-        status: None,
-    });
+    let mut owner = Mirror::new("s");
+    owner.apply(
+        Event::Head {
+            next: 0,
+            glance: Box::default(),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        },
+        None,
+        0,
+        0,
+    );
     assert_eq!(
         serde_json::to_value(read.values().collect::<Vec<_>>()).unwrap(),
         serde_json::to_value(&expected).unwrap(),
     );
     for (seq, record) in expected.into_iter().enumerate() {
-        owner.apply(Event::Record {
-            seq: seq as u64,
-            record: Arc::new(record),
-        });
+        owner.apply(
+            Event::Record {
+                seq: seq as u64,
+                record: Arc::new(record),
+            },
+            None,
+            0,
+            0,
+        );
     }
     assert_eq!(
         mirror
@@ -377,7 +400,7 @@ fn server_admission_refuses_one_over_and_drop_releases_its_slot() {
     let Down::Failed { tag: 0, error } = overflow.receive().unwrap().unwrap() else {
         panic!("a refusal")
     };
-    assert_eq!(error, "ConnectionCapacity");
+    assert_eq!(error.code, "ConnectionCapacity");
 
     peers.pop();
     let _replacement = Client::connect(server.path(), lh_testkit::HANG).unwrap();

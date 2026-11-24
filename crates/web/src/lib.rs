@@ -28,8 +28,6 @@ pub mod action;
 pub mod blocks;
 pub mod coordinator;
 mod markdown;
-#[cfg(test)]
-mod parity;
 pub mod state;
 
 #[cfg(test)]

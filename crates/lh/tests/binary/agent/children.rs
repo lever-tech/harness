@@ -7,19 +7,29 @@ fn gone(pid: libc::pid_t) -> bool {
 /// children, and each talks to its own peer. Both add fields to each profile.
 fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value)) {
     // A team's commands run through the POSIX shell, as `configure` says.
-    let shell = lh_testkit::sh();
-    let mut config = json!({"default":"lead","allow_http":true,
-        "policy":{"shell":"allow","agent":"allow"},
-        "profiles":{
-            "lead":{"endpoint":lead.url,"model":"lead-model","agents":["worker"],
-                "shell":shell},
-            "worker":{"endpoint":worker.url,"model":"worker-model","shell":shell}}});
-    for (profile, fields) in [("lead", more), ("worker", extra)] {
-        for (key, value) in fields.as_object().unwrap() {
-            config["profiles"][profile][key] = value.clone();
-        }
-    }
-    write(&dir.join("config"), config);
+    let shells = lh_testkit::default_shell(lh_testkit::sh());
+    let policy = json!({"shell": "allow", "agent": "allow"});
+    let mut lead_p = lh_testkit::profile("lead-model", &lead.url);
+    lead_p["model"]["provider"]["allow_http"] = json!(true);
+    lead_p["shells"] = shells.clone();
+    lead_p["policy"] = policy.clone();
+    lead_p["agents"] = json!(["worker"]);
+    let mut worker_p = lh_testkit::profile("worker-model", &worker.url);
+    worker_p["model"]["provider"]["allow_http"] = json!(true);
+    worker_p["shells"] = shells;
+    worker_p["policy"] = policy;
+    lh_testkit::merge_profile(&mut lead_p, more);
+    lh_testkit::merge_profile(&mut worker_p, extra);
+    write(
+        &dir.join("config"),
+        json!({
+            "default": "lead",
+            "profiles": {
+                "lead": lead_p,
+                "worker": worker_p,
+            },
+        }),
+    );
 }
 fn agent(index: usize, id: &str, arguments: Value) -> Value {
     tool_call(index, id, "agent", arguments)
@@ -158,18 +168,25 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
     // The second child holds until a file that never comes, so it still runs
     // when its sibling is done.
     let second = Peer::start(vec![calling("hold", &hold(dir)), finished()]);
-    let shell = lh_testkit::sh();
+    let shells = lh_testkit::default_shell(lh_testkit::sh());
+    let policy = json!({"shell": "allow", "agent": "allow"});
+    let member = |model: &str, endpoint: &str| {
+        let mut p = lh_testkit::profile(model, endpoint);
+        p["model"]["provider"]["allow_http"] = json!(true);
+        p["shells"] = shells.clone();
+        p["policy"] = policy.clone();
+        p
+    };
+    let mut lead_p = member("lead-model", &lead.url);
+    lead_p["agents"] = json!(["a", "b"]);
     write(
         &dir.join("config"),
         json!({
             "default": "lead",
-            "allow_http": true,
-            "policy": {"shell": "allow", "agent": "allow"},
             "profiles": {
-                "lead": {"endpoint": lead.url, "model": "lead-model",
-                    "agents": ["a", "b"], "shell": shell},
-                "a": {"endpoint": first.url, "model": "a-model", "shell": shell},
-                "b": {"endpoint": second.url, "model": "b-model", "shell": shell},
+                "lead": lead_p,
+                "a": member("a-model", &first.url),
+                "b": member("b-model", &second.url),
             }
         }),
     );
@@ -310,8 +327,8 @@ fn a_child_never_sees_its_own_key_or_the_parents() {
     let dir = tmp.path();
     let lead = Peer::start(vec![delegate(), finished()]);
     let worker = Peer::start(vec![calling("env", "sh -c 'env'"), finished()]);
-    let lead_key = json!({"api_key_command":"printf synthetic-lead-key"});
-    let worker_key = json!({"api_key_command":"printf synthetic-worker-key","policy":allow()});
+    let lead_key = json!({"model": {"provider": {"api_key_command": "printf synthetic-lead-key"}}});
+    let worker_key = json!({"model": {"provider": {"api_key_command": "printf synthetic-worker-key"}}, "policy": allow()});
     team(dir, (&lead, &worker), (lead_key, worker_key));
     let mut command = turned(dir, "delegate");
     command.env("LH_TEST_KEPT", "kept");

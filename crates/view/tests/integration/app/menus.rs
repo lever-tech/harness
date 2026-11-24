@@ -4,8 +4,8 @@ use super::*;
 
 fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
     vec![Intent::Send(Up::Set {
+        tag: key + 2,
         session: "root".into(),
-        key,
         name: name.map(str::to_owned),
         effort,
         profile: None,
@@ -16,8 +16,8 @@ fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
 
 fn rewind(key: u64, to: u64) -> Vec<Intent> {
     vec![Intent::Send(Up::Rewind {
+        tag: key + 2,
         session: "root".into(),
-        key,
         to,
     })]
 }
@@ -41,8 +41,8 @@ fn a_slash_on_an_empty_draft_is_a_command_and_its_name_and_a_space_ask_its_argum
     assert_eq!(
         enter(&mut app),
         [Intent::Send(Up::Compact {
+            tag: 3,
             session: "root".into(),
-            key: 1,
             focus: Some("the tests".into()),
         })]
     );
@@ -58,10 +58,10 @@ fn a_slash_on_an_empty_draft_is_a_command_and_its_name_and_a_space_ask_its_argum
     press(&mut app, control('p'));
     kind(&mut app, "compact");
     enter(&mut app);
-    let compact = |key| {
+    let compact = |key: u64| {
         vec![Intent::Send(Up::Compact {
+            tag: key + 2,
             session: "root".into(),
-            key,
             focus: None,
         })]
     };
@@ -115,6 +115,8 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         }),
         0,
     );
@@ -191,10 +193,10 @@ fn a_rewind_from_the_history_is_confirmed_and_gives_a_prompt_back() {
 
 #[test]
 fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
-    let going = |key| {
+    let going = |key: u64| {
         vec![Intent::Send(Up::Continue {
+            tag: key + 2,
             session: "root".into(),
-            key,
         })]
     };
     let mut app = talked();
@@ -202,13 +204,12 @@ fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
     kind(&mut app, "/continue");
     assert_eq!(enter(&mut app), going(1));
 
-    let refused = Event::Refused {
-        client: ME.into(),
-        key: 1,
-        error: "NothingToContinue".into(),
-    };
-    app.handle(event(refused), 0);
-    assert!(text(&mut app).contains("not done: nothing to go on with"));
+    let refused = Occurrence::Down(Down::Failed {
+        tag: 3,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("NothingToContinue")),
+    });
+    app.handle(refused, 0);
+    assert!(text(&mut app).contains("nothing to go on with"));
 
     // And one key from the history.
     press(&mut app, Key::new(Code::Esc));
@@ -227,12 +228,11 @@ fn a_rewind_from_the_palette_lists_the_prompts_and_a_refusal_gives_nothing_back(
     assert!(text(&mut app).contains("back to before this prompt"));
     assert_eq!(enter(&mut app), rewind(1, 0));
 
-    let refused = Event::Refused {
-        client: ME.into(),
-        key: 1,
-        error: "SessionBusy".into(),
-    };
-    app.handle(event(refused), 0);
+    let refused = Occurrence::Down(Down::Failed {
+        tag: 3,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("SessionBusy")),
+    });
+    app.handle(refused, 0);
     assert!(text(&mut app).contains("not done: the session is at work"));
 
     // Somebody else's rewind is not this person's prompt.
@@ -278,7 +278,13 @@ fn a_denial_may_say_what_to_do_instead() {
     ask(&mut app, "c3");
     press(&mut app, char('e'));
     kind(&mut app, "too late");
-    app.handle(event(Event::Status(None)), 0);
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Default::default(),
+        }),
+        0,
+    );
     assert_eq!(app.focus(), Focus::Composer);
 }
 
@@ -316,9 +322,66 @@ fn help_lists_every_key_by_where_it_is_one() {
     assert!(left[0].starts_with("n  deny") && left[0].ends_with("at a question"));
     assert!(left[1].starts_with("e  deny"));
 
-    // What is chosen there runs, when it can: nothing is asked now.
+    // Help only informs: pressing Enter does nothing and leaves Help open.
     assert!(enter(&mut app).is_empty());
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ keys ─"));
+}
+
+#[test]
+fn pressing_enter_in_help_never_answers_a_waiting_approval() {
+    let mut app = following();
+    ask(&mut app, "c1");
+    assert_eq!(app.focus(), Focus::Question);
+
+    // Open Help via the palette while a question waits behind it.
+    press(&mut app, control('p'));
+    kind(&mut app, "help");
+    enter(&mut app);
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ keys ─"));
+
+    // Filter to the approval key and press Enter: nothing is sent.
+    kind(&mut app, "allow once");
+    assert!(listed(&mut app)[0].starts_with("y  allow once"));
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ keys ─"));
+}
+
+#[test]
+fn keybound_new_and_profile_request_profiles_from_the_owner() {
+    let overrides: std::collections::BTreeMap<String, String> = [
+        ("alt+n".into(), "new".into()),
+        ("alt+p".into(), "profile".into()),
+    ]
+    .into();
+    let keymap = lh_view::keys::Keymap::with_overrides(&overrides).unwrap();
+
+    let mut app = following();
+    app.set_keymap(keymap);
+
+    let alt = |ch| Key {
+        alt: true,
+        ..Key::new(Code::Char(ch))
+    };
+
+    assert_eq!(
+        press(&mut app, alt('n')),
+        [Intent::Send(Up::Profiles { tag: 3 })]
+    );
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ new ·"));
+
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    assert_eq!(
+        press(&mut app, alt('p')),
+        [Intent::Send(Up::Profiles { tag: 4 })]
+    );
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ profile ·"));
 }
 
 fn settled(glance: Glance) -> App {
@@ -327,6 +390,8 @@ fn settled(glance: Glance) -> App {
         next: 0,
         glance: Box::new(glance),
         status: None,
+        runtime: Default::default(),
+        catchup: Vec::new(),
     };
 
     app.handle(event(head), 0);
@@ -345,8 +410,8 @@ fn change(key: u64, profile: Option<&str>, shell: Option<(&str, &str)>) -> Vec<I
     };
 
     vec![Intent::Send(Up::Set {
+        tag: key + 2,
         session: "root".into(),
-        key,
         name: None,
         effort: None,
         profile: profile.map(str::to_owned),
@@ -364,11 +429,11 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
     });
 
     kind(&mut app, "/profile");
-    let asks = [Intent::Send(Up::Profiles { tag: 2 })];
+    let asks = [Intent::Send(Up::Profiles { tag: 3 })];
     assert_eq!(press(&mut app, char(' ')), asks);
 
     let offered = Down::Profiles {
-        tag: 2,
+        tag: 3,
         profiles: vec!["sol".into(), "luna".into()],
     };
     app.handle(Occurrence::Down(offered), 0);
@@ -379,7 +444,7 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
     assert!(sol.ends_with("now"));
 
     kind(&mut app, "lu");
-    assert_eq!(enter(&mut app), change(1, Some("luna"), None));
+    assert_eq!(enter(&mut app), change(2, Some("luna"), None));
     assert_eq!(app.focus(), Focus::Composer);
 
     let settings = serde_json::json!({
@@ -392,15 +457,18 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
     kind(&mut app, "/profile");
     press(&mut app, char(' '));
     kind(&mut app, "nosuch");
-    assert_eq!(enter(&mut app), change(2, Some("nosuch"), None));
+    assert_eq!(enter(&mut app), change(4, Some("nosuch"), None));
 
-    let refused = Event::Refused {
-        client: ME.into(),
-        key: 2,
-        error: "UnknownProfile\n  profiles: sol, luna".into(),
-    };
-    app.handle(event(refused), 0);
-    assert!(text(&mut app).contains("not done: UnknownProfile · profiles: sol, luna"));
+    let refused = Occurrence::Down(Down::Failed {
+        tag: 5,
+        error: lh_session::protocol::WireError {
+            code: "UnknownProfile".into(),
+            summary: "UnknownProfile · profiles: sol, luna".into(),
+            detail: Some("UnknownProfile\n  profiles: sol, luna".into()),
+        },
+    });
+    app.handle(refused, 0);
+    assert!(text(&mut app).contains("UnknownProfile · profiles: sol, luna"));
 }
 
 #[test]
@@ -462,13 +530,16 @@ fn a_shell_is_asked_for_by_name_with_where_it_runs() {
     assert!(text(&mut app).contains("db now runs commands as `psql -c test (cwd: /srv)`"));
 
     // What the owner refuses is said: the shell is as it was.
-    let refused = Event::Refused {
-        client: ME.into(),
-        key: 4,
-        error: "ShellFailed\n  shell: db".into(),
-    };
-    app.handle(event(refused), 0);
-    assert!(text(&mut app).contains("not done: ShellFailed · shell: db"));
+    let refused = Occurrence::Down(Down::Failed {
+        tag: 6,
+        error: lh_session::protocol::WireError {
+            code: "ShellFailed".into(),
+            summary: "ShellFailed · shell: db".into(),
+            detail: Some("ShellFailed\n  shell: db".into()),
+        },
+    });
+    app.handle(refused, 0);
+    assert!(text(&mut app).contains("ShellFailed · shell: db"));
 }
 
 #[test]
@@ -485,10 +556,10 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
         off: [("mcp".to_owned(), ["slack".to_owned()].into())].into(),
         ..Glance::default()
     });
-    let switch = |key, name: &str, on| {
+    let switch = |key: u64, name: &str, on| {
         vec![Intent::Send(Up::Set {
+            tag: key + 2,
             session: "root".into(),
-            key,
             name: None,
             effort: None,
             profile: None,
@@ -597,4 +668,48 @@ fn a_menu_clear_is_undone_as_the_draft_s_is() {
     assert_eq!(app.focus(), Focus::Menu);
     let again = text(&mut app);
     assert!(!again.contains("write the draft in your editor"), "{again}");
+}
+
+#[test]
+fn name_menu_is_single_line_while_compact_and_explain_allow_newlines() {
+    let mut app = following();
+
+    // Name menu flattens pasted newlines to spaces and ignores Ctrl+J.
+    kind(&mut app, "/name ");
+    app.handle(Occurrence::Paste("my\nsession".into()), 0);
+    press(&mut app, control('j'));
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Set { name, .. })] if name.as_deref() == Some("my session")),
+        "{sent:?}"
+    );
+
+    // Compact menu opts out of single-line and preserves pasted newlines.
+    kind(&mut app, "/compact ");
+    app.handle(Occurrence::Paste("keep\ntests".into()), 0);
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "keep\ntests"),
+        "{sent:?}"
+    );
+
+    // Explain menu opts out of single-line and preserves pasted and typed newlines.
+    ask(&mut app, "c1");
+    press(&mut app, char('e'));
+    app.handle(Occurrence::Paste("first\rsecond".into()), 0);
+    press(&mut app, control('j'));
+    kind(&mut app, "third");
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            &sent[..],
+            [Intent::Send(Up::Answer {
+                call,
+                approval: Approval::Deny,
+                note: Some(note),
+                ..
+            })] if call == "c1" && note == "first\nsecond\nthird"
+        ),
+        "{sent:?}"
+    );
 }

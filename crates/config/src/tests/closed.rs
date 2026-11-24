@@ -36,7 +36,7 @@ fn records_are_closed_and_missing_and_unknown_fields_keep_their_lines() {
         (
             "profiles:\n  a:\n    typo: true\n",
             3,
-            "allowed fields: model, effort",
+            "allowed fields: model, description, effort",
         ),
         ("profiles:\n  a: {}\n", 2, "missing required field `model`"),
         (
@@ -202,7 +202,7 @@ fn a_profile_without_a_shell_says_what_load_reads_on_the_tool_that_has_it() {
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let mut cfg = parse(&tree, Some("a")).unwrap();
 
-    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.".into();
+    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.\nSkills (load the file before a task it covers; paths inside one are relative to its directory):\n- docs/a/SKILL.md: Does a.".into();
 
     let frame = crate::settings::frame(&cfg, &[]);
     let names: Vec<_> = (frame.tools.iter())
@@ -212,20 +212,32 @@ fn a_profile_without_a_shell_says_what_load_reads_on_the_tool_that_has_it() {
 
     assert_eq!(names, ["mcp", "agent"]);
     assert!(says(0) && !says(1), "{}", frame.tools[0]);
+    // Without a shell, unreadable `/` and skills are not advertised.
+    for tool in &frame.tools {
+        let text = tool.to_string();
+        assert!(!text.contains(crate::prompts::READABLE), "{text}");
+        assert!(!text.contains("SKILL.md"), "{text}");
+    }
 
-    // Without `mcp` it is `agent`'s to say.
+    // Without `mcp` it is `agent`'s to say (mounts only, no skills or `/`).
     let body = format!(
         "profiles:\n  a:\n    model: {INLINE}\n    shells: []\n    agents: [b]\n  b:\n    model: {INLINE}\n"
     );
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let mut cfg = parse(&tree, Some("a")).unwrap();
 
-    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.".into();
+    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.\nSkills (load the file before a task it covers; paths inside one are relative to its directory):\n- docs/a/SKILL.md: Does a.".into();
 
     let frame = crate::settings::frame(&cfg, &[]);
 
     assert_eq!(frame.tools.len(), 1);
-    assert!(frame.tools[0].to_string().contains("Mounts for `load`"));
+    let agent_text = frame.tools[0].to_string();
+    assert!(agent_text.contains("Mounts for `load`"), "{agent_text}");
+    assert!(
+        !agent_text.contains(crate::prompts::READABLE),
+        "{agent_text}"
+    );
+    assert!(!agent_text.contains("SKILL.md"), "{agent_text}");
 
     // A profile with no tool at all has nothing to say them on.
     let body = format!("profiles:\n  a:\n    model: {INLINE}\n    shells: []\n");
@@ -277,7 +289,7 @@ fn inline_and_named_records_resolve_to_the_same_settings() {
     );
     assert_eq!(a.profile.shells, b.profile.shells);
     assert_eq!(a.profile.max_running_agents.0, 32);
-    assert_eq!(a.profile.retry_budget_s, 300);
+    assert_eq!(a.profile.retry_budget_s.0, 300);
     assert!(!a.profile.hidden);
 }
 
