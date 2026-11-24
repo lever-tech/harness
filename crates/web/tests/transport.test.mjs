@@ -453,6 +453,12 @@ test('returning to the page keeps its stream but cannot prevent idle detection',
   await clock.settle();
   assert.equal(opened, 2, 'returning after a loss reopens the reader');
 
+  // A sleep runs no timer, but the wall clock tells the stream went silent.
+  clock.sleep(SSE_IDLE_MS + 1);
+  transport.resume();
+  await clock.settle();
+  assert.equal(opened, 3, 'a stream silent across a sleep is reopened');
+
   transport.close();
 });
 
@@ -634,7 +640,11 @@ function fakeClock() {
     await settle();
   }
 
-  return { timers, advance, nextDelay, pending: () => armed.size, settle };
+  const sleep = (ms) => {
+    now += ms;
+  };
+
+  return { timers, advance, sleep, nextDelay, pending: () => armed.size, settle };
 }
 
 function response({ status = 200, type = 'text/event-stream', body = null } = {}) {

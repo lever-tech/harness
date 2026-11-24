@@ -57,6 +57,8 @@ pub struct Request<'a> {
     pub body: &'a [u8],
     pub headers: &'a [(String, String)],
     pub timeout_ms: u32,
+    /// How long the response head may take, when longer than `timeout_ms`.
+    pub head_ms: Option<u32>,
     /// Absolute monotonic end from this client's clock. None preserves the
     /// ordinary idle-only timeout, even while a response keeps making progress.
     pub deadline: Option<Instant>,
@@ -69,6 +71,7 @@ impl Default for Request<'_> {
             body: &[],
             headers: &[],
             timeout_ms: 120_000,
+            head_ms: None,
             deadline: None,
             response_limit: 16 * 1024 * 1024,
             content_type: "application/json",
@@ -78,6 +81,8 @@ impl Default for Request<'_> {
 /// A request ready to go on an open connection: nothing of it has left yet.
 pub struct Unsent<'a> {
     stream: Stream<'a>,
+    /// The idle timeout while the response head is awaited.
+    head: Duration,
     bytes: Vec<u8>,
     limit: usize,
     client: &'a Client,
@@ -159,7 +164,7 @@ impl Client {
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(index) = pool.iter().rposition(|(k, _)| k == key) {
             let (_, idle) = pool.remove(index);
-            if idle.open() {
+            if idle.open(&self.clock) {
                 return Some(idle);
             }
         }
@@ -256,8 +261,12 @@ impl Client {
         bytes.extend_from_slice(&head);
         bytes.extend_from_slice(options.body);
         stream.check()?;
+        let head = options
+            .head_ms
+            .map_or(idle, |ms| Duration::from_millis(ms.into()));
         Ok(Unsent {
             stream,
+            head,
             bytes,
             limit: options.response_limit,
             client: self,
@@ -417,9 +426,11 @@ impl<'a> Unsent<'a> {
     pub fn send(mut self) -> Result<Response<'a>> {
         self.stream.write_all(&self.bytes)?;
         self.stream.flush()?;
+        let idle = std::mem::replace(&mut self.stream.idle, self.head);
         let mut reader = BufReader::new(self.stream);
         let head = Head::read(&mut reader)?;
         reader.get_ref().check()?;
+        reader.get_mut().idle = idle;
         let framing = head.framing()?;
         let keep_alive = head.keep_alive();
         Ok(Response {
@@ -489,8 +500,7 @@ fn headers_iter<'a, 'b>(
         .map(|(_, v)| v.as_slice())
 }
 
-/// Protocol-agnostic response header lookup shared by `Response` and test
-/// `Fixture`s.
+/// Response header lookup, ASCII case-insensitive, in wire order.
 pub(crate) trait Headers {
     fn raw_headers(&self) -> &[(String, Vec<u8>)];
 
@@ -513,19 +523,6 @@ impl Headers for Response<'_> {
 }
 
 impl Response<'_> {
-    /// First value of header `name` (ASCII case-insensitive).
-    pub fn header(&self, name: &str) -> Option<&[u8]> {
-        self.headers(name).next()
-    }
-
-    /// All values of header `name` (ASCII case-insensitive), in wire order.
-    pub fn headers<'a, 'b>(
-        &'a self,
-        name: &'b str,
-    ) -> impl Iterator<Item = &'a [u8]> + use<'a, 'b> {
-        headers_iter(&self.headers, name)
-    }
-
     /// The whole body of a 200 reply; any other status is `HttpStatus`.
     pub fn body(mut self) -> Result<Vec<u8>> {
         if self.status != 200 {

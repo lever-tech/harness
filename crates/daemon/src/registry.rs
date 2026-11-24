@@ -27,7 +27,6 @@ use lh_core::{
 };
 use lh_host::{
     file::{self, Directory},
-    network::NetworkEvent,
     session::id,
 };
 use lh_session::{
@@ -184,8 +183,6 @@ pub enum Post {
         id: String,
         reply: Sink<Result<String>>,
     },
-    /// Host network connectivity or route state changed.
-    Network(NetworkEvent),
     /// A wait's time may be up.
     Tick,
     /// A client that would start another lh as the owner came, and nobody
@@ -246,8 +243,6 @@ pub struct Registry<H> {
     /// When the registry stops taking turns and closes what is left: a
     /// shutdown's deadline, and `None` until one begins.
     shutdown_at: Option<Moment>,
-    /// Last observed host connectivity state.
-    online: bool,
     /// Tracked, bounded filesystem worker; cancelled and joined on drop.
     fs: fs::FsWorker,
 }
@@ -297,7 +292,6 @@ impl<H: Host> Registry<H> {
             lives: 0,
             used: 0,
             shutdown_at: None,
-            online: true,
             fs: fs::FsWorker::new(),
         };
         (registry, mailbox)
@@ -407,16 +401,6 @@ impl<H: Host> Registry<H> {
             Post::Delete { id, reply } => self.delete(&id, reply),
 
             Post::Fork { id, reply } => self.fork(&id, reply),
-
-            Post::Network(event) => {
-                let online = event.is_online();
-                self.online = online;
-                for entry in self.live.values() {
-                    let _ = entry
-                        .handle
-                        .mail(Mail::Input(lh_session::machine::Input::Network { online }));
-                }
-            }
 
             Post::Tick => {}
 
@@ -534,12 +518,6 @@ impl<H: Host> Registry<H> {
                 watcher,
                 registry: self.inbox.clone(),
             })?;
-
-            if !self.online {
-                let _ = handle.mail(Mail::Input(lh_session::machine::Input::Network {
-                    online: false,
-                }));
-            }
 
             // A start is when those that would not retire are asked again.
             for entry in self.live.values_mut() {

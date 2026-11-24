@@ -36,41 +36,60 @@ impl RequestMode {
     }
 }
 
-pub(super) struct Requesting {
-    pub(super) id: u64,
+/// One model call across its attempts.
+pub(super) struct Call {
     pub(super) mode: RequestMode,
     attempt: u32,
     retries: Retries,
+}
+
+impl From<RequestMode> for Call {
+    fn from(mode: RequestMode) -> Self {
+        Self {
+            mode,
+            attempt: 1,
+            retries: Retries::default(),
+        }
+    }
+}
+
+pub(super) struct Requesting {
+    pub(super) id: u64,
+    pub(super) call: Call,
     started: Moment,
 }
 
 pub(super) struct Backoff {
-    pub(super) mode: RequestMode,
-    pub(super) attempt: u32,
-    pub(super) retries: Retries,
+    pub(super) call: Call,
     pub(super) until: Moment,
     pub(super) retry_after: bool,
-    pub(super) network_fault: bool,
-    pub(super) offline_since: Option<Moment>,
-    pub(super) error: Option<Error>,
+    /// Since when the network is unreachable: a pause the elapsed budget
+    /// does not count, bounded by `Budget::offline_ms`.
+    offline: Option<Moment>,
+    error: Error,
+}
+
+impl Backoff {
+    /// The call again, its offline pause left out of its budget.
+    pub(super) fn resume(mut self, now: Now) -> Call {
+        if let Some(since) = self.offline {
+            self.call.retries.add_paused(now.at.since(since));
+        }
+        self.call
+    }
 }
 
 impl Machine {
     /// Sends the context as it is now.
-    pub(super) fn request(
-        &mut self,
-        mode: RequestMode,
-        attempt: u32,
-        retries: Retries,
-        now: Now,
-    ) -> Result<()> {
-        let purpose = mode.purpose();
+    pub(super) fn request(&mut self, call: Call, now: Now) -> Result<()> {
+        let purpose = call.mode.purpose();
+        let attempt = call.attempt;
 
         if purpose == Purpose::Reply && !self.fits() {
             return self.finish(Outcome::Failed, Some(paused()), now);
         }
 
-        let (frame, messages) = match &mode {
+        let (frame, messages) = match &call.mode {
             RequestMode::Summary(compacting) => {
                 let frame = compacting.frame.clone();
                 let originals = compacting.messages.iter().cloned();
@@ -116,9 +135,7 @@ impl Machine {
 
         self.stage = Stage::Request(Requesting {
             id,
-            mode,
-            attempt,
-            retries,
+            call,
             started: now.at,
         });
 
@@ -148,7 +165,7 @@ impl Machine {
             return Ok(());
         };
 
-        if requesting.id != request || !matches!(requesting.mode, RequestMode::Reply) {
+        if requesting.id != request || !matches!(requesting.call.mode, RequestMode::Reply) {
             return Ok(());
         }
 
@@ -162,11 +179,10 @@ impl Machine {
         Ok(())
     }
 
-    /// Sends a retry only when the shared backoff deadline has arrived.
-    /// If the deadline is an expired offline wait cap, fails cleanly without
-    /// firing a doomed connect attempt.
+    /// Sends a retry once its backoff is over. Paused offline, it asks
+    /// whether the network is back instead, until the offline cap fails it.
     pub(super) fn tick(&mut self, now: Now) -> Result<()> {
-        let backoff = match std::mem::replace(&mut self.stage, Stage::Idle) {
+        let mut backoff = match std::mem::replace(&mut self.stage, Stage::Idle) {
             Stage::Backoff(backoff) if now.at >= backoff.until => backoff,
             other => {
                 self.stage = other;
@@ -174,78 +190,55 @@ impl Machine {
             }
         };
 
-        if backoff.offline_since.is_some() {
-            let error = backoff.error.unwrap_or_else(|| Error::new("Offline"));
-            return self.backoff_failed(backoff.mode, error, now);
+        let Some(since) = backoff.offline else {
+            return self.request(backoff.call, now);
+        };
+
+        let cap = backoff
+            .call
+            .retries
+            .remaining_offline_ms(&self.config.retry);
+        let left = cap.saturating_sub(now.at.since(since));
+        if left == 0 {
+            return self.backoff_failed(backoff.call.mode, backoff.error, now);
         }
 
-        self.request(backoff.mode, backoff.attempt, backoff.retries, now)
+        backoff.until = now.at.after(left.min(retry::PROBE_MS));
+        self.effects.push(Effect::Probe);
+        self.stage = Stage::Backoff(backoff);
+
+        Ok(())
     }
 
-    /// Updates connectivity state and adjusts any active network-fault backoff.
-    pub(super) fn network(&mut self, online: bool, now: Now) -> Result<()> {
-        self.online = online;
-
-        let Stage::Backoff(mut backoff) = std::mem::replace(&mut self.stage, Stage::Idle) else {
+    /// Whether the network is reachable, asked after a network fault: an
+    /// unreachable one pauses the backoff, a returning one ends the pause.
+    pub(super) fn probed(&mut self, online: bool, now: Now) -> Result<()> {
+        let Stage::Backoff(backoff) = &mut self.stage else {
             return Ok(());
         };
 
-        // Never override provider faults, warm requests, or an explicit Retry-After.
-        if !backoff.network_fault
-            || backoff.retry_after
-            || matches!(backoff.mode, RequestMode::Warm)
-        {
-            self.stage = Stage::Backoff(backoff);
-            return Ok(());
-        }
-
-        if !online {
-            if backoff.offline_since.is_none() {
-                let remaining = backoff.retries.remaining_offline_ms(&self.config.retry);
-                if remaining == 0 {
-                    let error = backoff.error.unwrap_or_else(|| Error::new("Offline"));
-                    return self.backoff_failed(backoff.mode, error, now);
-                }
-
-                backoff.offline_since = Some(now.at);
-                backoff.until = now.at.after(remaining);
+        match (online, backoff.offline) {
+            (false, None) => {
+                let cap = backoff
+                    .call
+                    .retries
+                    .remaining_offline_ms(&self.config.retry);
+                backoff.offline = Some(now.at);
+                backoff.until = now.at.after(cap.min(retry::PROBE_MS));
                 self.phase(now, Phase::Offline, None);
+
+                Ok(())
             }
+            (true, Some(_)) => {
+                let Stage::Backoff(backoff) = std::mem::replace(&mut self.stage, Stage::Idle)
+                else {
+                    unreachable!()
+                };
 
-            self.stage = Stage::Backoff(backoff);
-            return Ok(());
+                self.request(backoff.resume(now), now)
+            }
+            _ => Ok(()),
         }
-
-        let was_offline = if let Some(since) = backoff.offline_since.take() {
-            backoff.retries.add_paused(now.at.since(since));
-            true
-        } else {
-            false
-        };
-
-        let delay = self.config.retry.reconnect_delay_ms(backoff.attempt);
-        let target = now.at.after(delay);
-
-        if !was_offline && target >= backoff.until {
-            self.stage = Stage::Backoff(backoff);
-            return Ok(());
-        }
-
-        if delay == 0 {
-            return self.request(backoff.mode, backoff.attempt, backoff.retries, now);
-        }
-
-        backoff.until = target;
-        if let Some(ledger) = &mut self.ledger {
-            let retry = Retry {
-                in_ms: delay,
-                attempt: backoff.attempt,
-            };
-            ledger.retrying(now.at, retry);
-        }
-
-        self.stage = Stage::Backoff(backoff);
-        Ok(())
     }
 
     fn backoff_failed(&mut self, mode: RequestMode, error: Error, now: Now) -> Result<()> {
@@ -267,8 +260,8 @@ impl Machine {
             }
         };
 
-        let purpose = requesting.mode.purpose();
-        let mut retries = requesting.retries;
+        let purpose = requesting.call.mode.purpose();
+        let mut retries = requesting.call.retries;
 
         let Exchange {
             result,
@@ -309,25 +302,14 @@ impl Machine {
         // A warm asks once: what did not reach the provider is no reason to
         // spend the prompt again.
         let warm = purpose == Purpose::Warm;
-        let is_network = matches!(&result, Err(error) if retry::network_fault(error));
-        let has_retry_after = retry_after_ms.is_some_and(|ms| ms > 0);
-        let mut offline_pause = false;
+        let network = matches!(&result, Err(error) if retry::network_fault(error));
+        let retry_after = retry_after_ms.is_some_and(|ms| ms > 0);
         let wait = match &result {
-            Err(error)
-                if !cancelled && !warm && !overflow(error) && retry::transient(error, status) =>
-            {
-                if !self.online && is_network && !has_retry_after {
-                    let remaining = retries.remaining_offline_ms(&self.config.retry);
-                    if remaining > 0 && retries.budget_remaining(&self.config.retry, now.at) {
-                        retries.mark_started(now.at);
-                        offline_pause = true;
-                        Some(remaining)
-                    } else {
-                        None
-                    }
-                } else {
-                    retries.next(&self.config.retry, now.at, retry_after_ms)
-                }
+            Err(error) if cancelled || warm || overflow(error) => None,
+            // What the machine's sleep cut goes again at once, uncounted.
+            Err(error) if error.name() == "Suspended" => Some(0),
+            Err(error) if retry::transient(error, status) => {
+                retries.next(&self.config.retry, now.at, retry_after_ms)
             }
             _ => None,
         };
@@ -345,7 +327,7 @@ impl Machine {
 
         self.append(Record::Attempt(Attempt {
             purpose,
-            attempt: requesting.attempt,
+            attempt: requesting.call.attempt,
             http_status: status,
             error,
             detail,
@@ -366,7 +348,7 @@ impl Machine {
 
         let error = match result {
             Ok(reply) => {
-                return match requesting.mode {
+                return match requesting.call.mode {
                     RequestMode::Reply => self.reply(reply, sent, now),
                     RequestMode::Summary(compacting) => {
                         self.summarized(compacting, reply.message, now)
@@ -397,32 +379,34 @@ impl Machine {
 
         match wait {
             Some(wait) => {
-                let attempt = requesting.attempt + 1;
+                let attempt = requesting.call.attempt + 1;
 
-                if offline_pause {
-                    self.phase(now, Phase::Offline, None);
-                } else if let Some(ledger) = &mut self.ledger {
+                if let Some(ledger) = &mut self.ledger {
                     let retry = Retry {
                         in_ms: wait,
                         attempt,
                     };
                     ledger.retrying(now.at, retry);
                 }
+                if network && wait > 0 {
+                    self.effects.push(Effect::Probe);
+                }
 
                 self.stage = Stage::Backoff(Backoff {
-                    mode: requesting.mode,
-                    attempt,
-                    retries,
+                    call: Call {
+                        mode: requesting.call.mode,
+                        attempt,
+                        retries,
+                    },
                     until: now.at.after(wait),
-                    retry_after: has_retry_after,
-                    network_fault: is_network,
-                    offline_since: offline_pause.then_some(now.at),
-                    error: Some(error),
+                    retry_after,
+                    offline: None,
+                    error,
                 });
 
                 Ok(())
             }
-            None => match requesting.mode {
+            None => match requesting.call.mode {
                 // A reply the budget cut is what a warm asked for: the
                 // provider kept the prompt either way.
                 RequestMode::Warm if cut_warm => self.warmed(None, now),

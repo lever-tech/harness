@@ -6,7 +6,7 @@ use crate::{
     cancel::{self, Flag},
     clock::Clock,
 };
-use lh_core::error::{Error, Result};
+use lh_core::error::{Error, Fact, Result};
 use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -94,13 +94,32 @@ impl Drop for Counted {
     }
 }
 
+/// Milliseconds of machine sleep after which what was open across it is
+/// taken as cut: the peer, or a router on the way, may have dropped the
+/// connection without a word, and waiting finds out only at a timeout.
+const SLEPT_MS: u64 = 10_000;
+
 #[derive(Clone, Copy)]
 struct Limits<'a> {
     flags: (&'a Flag, Option<&'a Flag>),
     clock: &'a Clock,
     deadline: Option<Instant>,
+    /// The clock's `slept_ms` when the request began.
+    slept: u64,
 }
-impl Limits<'_> {
+impl<'a> Limits<'a> {
+    fn new(
+        flags: (&'a Flag, Option<&'a Flag>),
+        clock: &'a Clock,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            flags,
+            clock,
+            deadline,
+            slept: clock.slept_ms(),
+        }
+    }
     fn check(self) -> Result<()> {
         cancel::check(self.flags.0)?;
         if let Some(flag) = self.flags.1 {
@@ -108,6 +127,10 @@ impl Limits<'_> {
         }
         if self.deadline.is_some_and(|end| self.clock.now() >= end) {
             return Err(Error::new("RequestTimeout"));
+        }
+        if self.clock.slept_ms() > self.slept + SLEPT_MS {
+            let why = Fact::Detail("why", "connection lost during sleep, retrying".into());
+            return Err(Error::new("Suspended").with(why));
         }
         Ok(())
     }
@@ -172,12 +195,18 @@ enum Inner<'a> {
 pub(super) struct Idle {
     socket: TcpStream,
     tls: Option<Box<ClientConnection>>,
+    /// The clock's `slept_ms` when it was parked.
+    slept: u64,
 }
 impl Idle {
     /// Whether the peer may still take a request: nothing to read, not even
-    /// the end. A server that closed it, or said anything unasked, already
-    /// left; checking costs no byte of the next request.
-    pub(super) fn open(&self) -> bool {
+    /// the end, and no sleep since, whose lost end no read can see. A server
+    /// that closed it, or said anything unasked, already left; checking
+    /// costs no byte of the next request.
+    pub(super) fn open(&self, clock: &Clock) -> bool {
+        if clock.slept_ms() > self.slept + SLEPT_MS {
+            return false;
+        }
         let mut byte = [0];
         let peeked = (self.socket.set_nonblocking(true)).and_then(|()| self.socket.peek(&mut byte));
         let blocked = matches!(peeked, Err(ref e) if e.kind() == ErrorKind::WouldBlock);
@@ -199,7 +228,8 @@ impl Idle {
 }
 pub(super) struct Stream<'a> {
     inner: Inner<'a>,
-    idle: Duration,
+    /// The longest one read or write waits.
+    pub(super) idle: Duration,
     limits: Limits<'a>,
 }
 
@@ -251,11 +281,7 @@ pub(super) fn resolve(
     end: Instant,
     deadline: Option<Instant>,
 ) -> Result<Vec<SocketAddr>> {
-    let limits = Limits {
-        flags,
-        clock,
-        deadline,
-    };
+    let limits = Limits::new(flags, clock, deadline);
     let address = (host.to_owned(), port);
     bounded("lookup", limits, end, move || {
         (address.0.as_str(), address.1)
@@ -281,11 +307,7 @@ impl<'a> Stream<'a> {
         end: Instant,
         deadline: Option<Instant>,
     ) -> Result<Self> {
-        let limits = Limits {
-            flags,
-            clock,
-            deadline,
-        };
+        let limits = Limits::new(flags, clock, deadline);
         let timer = clock.clone();
         let socket = bounded("connect", limits, end, move || {
             let left = end.saturating_duration_since(timer.now());
@@ -396,11 +418,7 @@ impl<'a> Stream<'a> {
         clock: &'a Clock,
         deadline: Option<Instant>,
     ) -> Result<Self> {
-        let limits = Limits {
-            flags,
-            clock,
-            deadline,
-        };
+        let limits = Limits::new(flags, clock, deadline);
         limits.check()?;
         let tick = limits.wait(TICK)?;
         let failed = |_| Error::new("TransportFailed");
@@ -423,10 +441,12 @@ impl<'a> Stream<'a> {
     /// The connection without this request's limits, leaving nothing here;
     /// `None` when it cannot carry another request.
     pub(super) fn park(&mut self) -> Option<Idle> {
+        let slept = self.limits.clock.slept_ms();
         match std::mem::replace(&mut self.inner, Inner::Parked) {
             Inner::Plain(socket) => Some(Idle {
                 socket: socket.socket,
                 tls: None,
+                slept,
             }),
             Inner::Tls(tls) => {
                 let StreamOwned { mut conn, sock } = *tls;
@@ -437,6 +457,7 @@ impl<'a> Stream<'a> {
                 quiet.then(|| Idle {
                     socket: sock.socket,
                     tls: Some(Box::new(conn)),
+                    slept,
                 })
             }
             Inner::Parked => None,
@@ -560,11 +581,7 @@ mod tests {
         socket.set_write_timeout(Some(TICK)).unwrap();
         peer.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
         peer.set_write_timeout(Some(lh_testkit::HANG)).unwrap();
-        let limits = Limits {
-            flags,
-            clock,
-            deadline,
-        };
+        let limits = Limits::new(flags, clock, deadline);
         (
             Stream {
                 inner: Inner::Plain(Socket { socket, limits }),
@@ -677,11 +694,8 @@ mod tests {
             stream.read_exact(&mut byte).unwrap();
             stream.flush().unwrap();
         }
-        let limits = Limits {
-            flags: (&flag, None),
-            clock: &clock,
-            deadline: Some(clock.now() + Duration::from_millis(5)),
-        };
+        let deadline = Some(clock.now() + Duration::from_millis(5));
+        let limits = Limits::new((&flag, None), &clock, deadline);
         assert_eq!(limits.wait(TICK).unwrap(), Duration::from_millis(5));
         clock.advance(Duration::from_millis(5));
         assert_eq!(limits.wait(TICK).unwrap_err().name(), "RequestTimeout");

@@ -89,6 +89,7 @@ TRANSIENT = frozenset({
     "TransportFailed",
     "RequestTimeout",
     "IncompleteStream",
+    "Suspended",
     "EmptyResponse",
     "ProviderError",
     "InvalidToolCall",

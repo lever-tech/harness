@@ -4,37 +4,27 @@
 //! once, with the provider's own words.
 use lh_core::{error::Error, time::Moment};
 
-/// Faults that left no reply and may leave one on a repeat: drops, timeouts,
-/// a stream cut before its end, an empty reply, provider errors, retryable
-/// HTTP statuses, and tool calls that cannot be answered. Malformed data,
-/// authorization, and a reply the provider ended itself are final: the same
-/// request gets the same answer.
-/// Maximum deterministic jitter applied when waking a network-fault backoff
-/// on connectivity return or route change, so live sessions do not herd.
-pub const RECONNECT_JITTER_MS: u64 = 250;
-
+/// Faults that left no reply and may leave one on a repeat: network faults,
+/// an empty reply, provider errors, retryable HTTP statuses, and tool calls
+/// that cannot be answered. Malformed data, authorization, and a reply the
+/// provider ended itself are final: the same request gets the same answer.
 pub fn transient(error: &Error, status: u16) -> bool {
-    match error.name() {
-        "LookupFailed"
-        | "ConnectFailed"
-        | "ConnectLimit"
-        | "TransportFailed"
-        | "RequestTimeout"
-        | "IncompleteStream"
-        | Error::EMPTY_RESPONSE
-        | "ProviderError"
-        | "InvalidToolCall"
-        | "DuplicateToolCall"
-        | "ToolLimit" => true,
+    network_fault(error)
+        || match error.name() {
+            Error::EMPTY_RESPONSE
+            | "ProviderError"
+            | "InvalidToolCall"
+            | "DuplicateToolCall"
+            | "ToolLimit" => true,
 
-        "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
+            "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
 
-        _ => false,
-    }
+            _ => false,
+        }
 }
 
-/// Transient faults caused by network/transport reachability rather than the
-/// provider rejecting or failing the request.
+/// Transient faults of the path to the provider rather than the provider.
+/// `Suspended` is a connection the machine's sleep cut.
 pub fn network_fault(error: &Error) -> bool {
     matches!(
         error.name(),
@@ -44,8 +34,12 @@ pub fn network_fault(error: &Error) -> bool {
             | "TransportFailed"
             | "RequestTimeout"
             | "IncompleteStream"
+            | "Suspended"
     )
 }
+
+/// How often a session paused offline asks whether the network is back.
+pub const PROBE_MS: u64 = 3_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
@@ -73,18 +67,6 @@ impl Default for Budget {
     }
 }
 
-impl Budget {
-    /// Small deterministic delay for waking a network-fault backoff when
-    /// connectivity returns. Zero when `seed == 0`, keeping tests exact.
-    pub fn reconnect_delay_ms(&self, attempt: u32) -> u64 {
-        if self.seed == 0 {
-            return 0;
-        }
-
-        jitter(self.seed, attempt) % (RECONNECT_JITTER_MS + 1)
-    }
-}
-
 /// The retries of one model call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Retries {
@@ -101,27 +83,12 @@ impl Retries {
         self.count
     }
 
-    pub fn paused_ms(&self) -> u64 {
-        self.paused_ms
-    }
-
     pub fn remaining_offline_ms(&self, budget: &Budget) -> u64 {
         budget.offline_ms.saturating_sub(self.paused_ms)
     }
 
     pub fn add_paused(&mut self, ms: u64) {
         self.paused_ms = self.paused_ms.saturating_add(ms);
-    }
-
-    pub fn mark_started(&mut self, now: Moment) {
-        self.since.get_or_insert(now);
-    }
-
-    pub fn budget_remaining(&self, budget: &Budget, now: Moment) -> bool {
-        match self.since {
-            None => true,
-            Some(since) => now.since(since).saturating_sub(self.paused_ms) <= budget.elapsed_ms,
-        }
     }
 
     /// How long to wait before the next attempt, or `None` when the budget

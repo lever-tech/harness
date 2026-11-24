@@ -195,8 +195,8 @@ pub enum Input {
     },
     /// The deadline passed.
     Tick,
-    /// Network connectivity or route state changed.
-    Network { online: bool },
+    /// Whether the network is reachable, as `Probe` asked.
+    Probed { online: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -252,6 +252,8 @@ pub enum Effect {
     Sync,
     /// Ask the model.
     Request { id: u64, request: Box<Request> },
+    /// Ask whether the network is reachable; `Probed` answers.
+    Probe,
     /// Stop a request; its `Replied` still comes.
     Abort { id: u64 },
     /// Copy the files a call loads into the object store, so that what the
@@ -383,8 +385,6 @@ pub struct Machine {
     ledger: Option<Ledger>,
     /// The user stopped the turn: it ends at the first point it can.
     stopping: bool,
-    /// Whether the host currently has network connectivity.
-    online: bool,
     requests: u64,
     summary_failed: bool,
     pending_settings: settings::SettingsChange,
@@ -406,7 +406,6 @@ impl Machine {
             stage: Stage::Idle,
             ledger: None,
             stopping: false,
-            online: true,
             requests: 0,
             summary_failed: false,
             pending_settings: settings::SettingsChange::default(),
@@ -444,14 +443,11 @@ impl Machine {
         matches!(self.stage, Stage::Idle)
     }
 
-    /// Whether a warm request is currently in flight (active or in backoff).
+    /// Whether a warm request is in flight. A warm is never retried.
     pub fn is_warming(&self) -> bool {
         matches!(
             &self.stage,
-            Stage::Request(requesting) if matches!(requesting.mode, request::RequestMode::Warm)
-        ) || matches!(
-            &self.stage,
-            Stage::Backoff(backoff) if matches!(backoff.mode, request::RequestMode::Warm)
+            Stage::Request(requesting) if matches!(requesting.call.mode, request::RequestMode::Warm)
         )
     }
 
@@ -601,7 +597,7 @@ impl Machine {
             Input::Ruled { call, ruling } => self.ruled(&call, ruling, now),
             Input::Ran { call, ran } => self.ran(&call, ran, now),
             Input::Tick => self.tick(now),
-            Input::Network { online } => self.network(online, now),
+            Input::Probed { online } => self.probed(online, now),
         }
     }
 
@@ -765,7 +761,7 @@ impl Machine {
             return self.start_compact(None, compact::CompactMode::Auto, now);
         }
 
-        self.request(request::RequestMode::Reply, 1, Default::default(), now)
+        self.request(request::RequestMode::Reply.into(), now)
     }
 
     /// Moves every queued prompt into the context. True if there was one.
@@ -832,26 +828,15 @@ impl Machine {
             Stage::Request(requesting) => {
                 self.effects.push(Effect::Abort { id: requesting.id });
 
-                match requesting.mode {
-                    request::RequestMode::Warm => {
-                        self.warmed(Some(Error::new(Error::CANCELLED)), now)
-                    }
-                    request::RequestMode::Reply | request::RequestMode::Summary(_) => {
-                        self.phase(now, Phase::Stopping, None);
-                        self.stage = Stage::Request(requesting);
-                        Ok(())
-                    }
+                if matches!(requesting.call.mode, request::RequestMode::Warm) {
+                    return self.warmed(Some(Error::new(Error::CANCELLED)), now);
                 }
+                self.phase(now, Phase::Stopping, None);
+                self.stage = Stage::Request(requesting);
+                Ok(())
             }
 
-            Stage::Backoff(backoff) => match backoff.mode {
-                request::RequestMode::Warm => self.warmed(Some(Error::new(Error::CANCELLED)), now),
-                request::RequestMode::Reply | request::RequestMode::Summary(_) => {
-                    self.finish(Outcome::Cancelled, None, now)
-                }
-            },
-
-            Stage::Rest(_) => self.finish(Outcome::Cancelled, None, now),
+            Stage::Backoff(_) | Stage::Rest(_) => self.finish(Outcome::Cancelled, None, now),
 
             // What was asked for still comes; the reply ends there, its
             // call undecided.

@@ -95,10 +95,6 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let host = Host::new(&config, clock.clone());
     let (registry, mailbox) = Registry::new(sessions.clone(), host, LIVE_BUDGET);
     let inbox = registry.inbox();
-    let net_inbox = inbox.clone();
-    let mut network = lh_host::network::Watcher::start(move |event| {
-        let _ = net_inbox.send(Post::Network(event));
-    });
     let scanned = scan::scan(&sessions, &inbox);
     for (id, error) in scanned.unreadable {
         writeln!(std::io::stderr(), "session {id}: {error}")?;
@@ -190,7 +186,6 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     };
     // Keep the directory lock until every old actor has synced and joined;
     // otherwise a new owner could open logs that this one still owns.
-    network.stop();
     server.stop_accepting();
     drop(peers);
     let _ = inbox.send(Post::Shutdown);

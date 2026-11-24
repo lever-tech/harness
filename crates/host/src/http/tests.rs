@@ -573,3 +573,54 @@ fn response_header_lookup_is_case_insensitive_and_preserves_wire_order() {
     assert_eq!(response.body().unwrap(), b"ok");
     peer.finish();
 }
+
+#[test]
+fn the_head_waits_its_own_limit_and_a_sleep_cuts_what_was_open() {
+    let clock = Clock::test(None);
+    let client = Client::new(None, false, clock.clone()).unwrap();
+    let flag = Flag::new(false);
+    let (listener, url) = listen("127.0.0.1");
+    let late = Duration::from_secs(2);
+    let mut kept = None;
+
+    // The head comes two seconds late, past the one-second idle limit.
+    for (head_ms, sleep, expected) in [
+        (None, false, Some("RequestTimeout")),
+        (Some(3_000), true, Some("Suspended")),
+        (Some(3_000), false, None),
+    ] {
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+                read_request(&mut socket);
+                if sleep {
+                    clock.suspend(Duration::from_secs(20));
+                }
+                match expected {
+                    Some(_) => until_closed(&mut socket, || clock.advance(late)),
+                    None => {
+                        clock.advance(late);
+                        socket.write_all(KEPT).unwrap();
+                    }
+                }
+                socket
+            });
+            let request = Request {
+                head_ms,
+                ..timed(1_000)
+            };
+            let result = client.post(&url, request, &flag).and_then(Response::body);
+            let error = result.err().map(|error| error.name().to_owned());
+            assert_eq!(error.as_deref(), expected);
+            kept = Some(peer.join().unwrap());
+        });
+    }
+
+    // What the last one pooled is not reused across a sleep.
+    let pool = client.pool.lock().unwrap();
+    assert!(pool[0].1.open(&clock));
+    clock.suspend(Duration::from_secs(11));
+    assert!(!pool[0].1.open(&clock));
+    drop(kept);
+}
