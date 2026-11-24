@@ -161,7 +161,7 @@ impl Machine {
             return self.compact_failed(compacting, error, now);
         }
 
-        self.request(RequestMode::Summary(compacting), 1, Default::default(), now)
+        self.request(RequestMode::Summary(compacting).into(), now)
     }
 
     /// Adds focus to the instruction and selects stable sources to retain.
@@ -267,7 +267,7 @@ impl Machine {
     ) -> Result<()> {
         if overflow(&error) && !compacting.reduced {
             if self.summary_input(&mut compacting, true).is_ok() {
-                return self.request(RequestMode::Summary(compacting), 1, Default::default(), now);
+                return self.request(RequestMode::Summary(compacting).into(), now);
             }
 
             return self.finish(Outcome::Failed, Some(paused()), now);

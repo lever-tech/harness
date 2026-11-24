@@ -182,6 +182,7 @@ fn connect<'a>(
         headers: &[("originator".into(), ORIGINATOR.into())],
         response_limit: RECORD_LIMIT,
         timeout_ms: EXCHANGE_TIMEOUT.as_millis() as u32,
+        ..Request::default()
     };
     client.connect(url, request, flag)
 }

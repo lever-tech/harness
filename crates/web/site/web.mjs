@@ -2065,6 +2065,7 @@ document.addEventListener('visibilitychange', () => {
   returnToPage();
 });
 
+window.addEventListener('online', returnToPage);
 window.addEventListener('focus', () => schedule());
 window.addEventListener('blur', () => schedule());
 

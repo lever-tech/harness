@@ -316,9 +316,16 @@ export class Transport {
     this.open();
   }
 
-  /** Coming back to the page reopens a lost stream, not a live one. */
+  /**
+   * Coming back to the page, or to the network, reopens a lost stream, not a
+   * live one. A machine that slept ran no timer: a stream silent too long by
+   * the wall clock is lost too.
+   */
   resume() {
-    if (this.active === null || this.active.ended) this.reconnect({ manual: true });
+    const state = this.active;
+    const silent = state !== null && this.timers.now() - state.heard > SSE_IDLE_MS;
+
+    if (state === null || state.ended || silent) this.reconnect({ manual: true });
   }
 
   /** The coordinator is up: only this resets the outage burst. */
@@ -383,6 +390,7 @@ export class Transport {
       decoder: new SseDecoder(this.lineLimit),
       reader: null,
       idle: null,
+      heard: this.timers.now(),
       lead: null,
       post: null,
       live: false,
@@ -511,6 +519,8 @@ export class Transport {
 
   armIdle(state) {
     if (state.idle !== null) this.timers.clearTimeout(state.idle);
+
+    state.heard = this.timers.now();
 
     state.idle = this.timers.setTimeout(() => {
       state.idle = null;

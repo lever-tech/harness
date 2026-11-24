@@ -519,11 +519,8 @@ impl Workers for Host {
         }
     }
 
-    fn clear_http_pool(&mut self) {
-        self.settings.servers.clear_pool();
-        if let Some((remade, _)) = &self.remade {
-            remade.servers.clear_pool();
-        }
+    fn reachable(&mut self) -> bool {
+        lh_host::network::reachable()
     }
 }
 

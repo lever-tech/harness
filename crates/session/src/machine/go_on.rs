@@ -1,5 +1,5 @@
 //! Going on: a turn that did not end well is taken up with no new prompt.
-use super::{Effect, Machine, Now, Stage, request::RequestMode};
+use super::{Effect, Machine, Now, Stage};
 use crate::{
     fold::Slot,
     record::{Record, Seq},
@@ -23,20 +23,14 @@ impl Machine {
     pub(super) fn go_on(&mut self, attended: bool, now: Now) -> Result<()> {
         if matches!(
             &self.stage,
-            Stage::Backoff(backoff)
-                if !backoff.retry_after && !matches!(backoff.mode, RequestMode::Warm)
+            Stage::Backoff(backoff) if !backoff.retry_after
         ) {
             self.attend(attended)?;
-            let Stage::Backoff(mut backoff) = std::mem::replace(&mut self.stage, Stage::Idle)
-            else {
+            let Stage::Backoff(backoff) = std::mem::replace(&mut self.stage, Stage::Idle) else {
                 unreachable!()
             };
 
-            if let Some(since) = backoff.offline_since.take() {
-                backoff.retries.add_paused(now.at.since(since));
-            }
-
-            return self.request(backoff.mode, backoff.attempt, backoff.retries, now);
+            return self.request(backoff.resume(now), now);
         }
 
         let error = match self.resumable() {

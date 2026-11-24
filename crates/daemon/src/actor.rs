@@ -104,8 +104,10 @@ pub trait Workers {
     /// The session goes on as the last `remake` said, or as it was.
     fn adopt(&mut self, _taken: bool) {}
 
-    /// Drops idle keep-alive connections after a network route or interface change.
-    fn clear_http_pool(&mut self) {}
+    /// Whether the network has a route out.
+    fn reachable(&mut self) -> bool {
+        true
+    }
 
     /// Ends `prompt` with the text of each file of `load`, which a person
     /// sends along: `MOUNT/PATH` of any mount of the session's profile.
@@ -642,9 +644,6 @@ impl<W: Workers> Actor<W> {
 
         match mail {
             Mail::Input(input) => {
-                if matches!(input, Input::Network { .. }) {
-                    self.workers.clear_http_pool();
-                }
                 // What nobody keyed has nobody to hear of it.
                 let _ = self.take(input, &[], now);
             }
@@ -1032,6 +1031,10 @@ impl<W: Workers> Actor<W> {
 
                 Effect::Request { id, request } => {
                     self.workers.request(id, *request, self.inbox.clone());
+                }
+                Effect::Probe => {
+                    let online = self.workers.reachable();
+                    self.inbox.send(Input::Probed { online });
                 }
                 Effect::Abort { id } => self.workers.abort(id),
 

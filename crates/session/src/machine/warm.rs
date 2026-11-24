@@ -44,7 +44,7 @@ impl Machine {
         let turn = self.state.turns();
         self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
 
-        self.request(RequestMode::Warm, 1, Default::default(), now)
+        self.request(RequestMode::Warm.into(), now)
     }
 
     /// Ends the warm request: the exchange is in the log, the session is

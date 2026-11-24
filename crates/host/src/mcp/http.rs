@@ -1,6 +1,6 @@
 //! One bounded HTTP exchange per send. No redirects, retries or stream resume.
 use super::*;
-use crate::http::{Client, Request};
+use crate::http::{Client, Headers as _, Request};
 use lh_config::layer::{McpDialect, RemoteMcp, mcp_headers, mcp_url};
 use lh_core::error::Error;
 use lh_wire::sse::Events;

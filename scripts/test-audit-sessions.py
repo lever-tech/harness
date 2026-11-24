@@ -693,6 +693,10 @@ def rust_transient_rules():
 
     error_rs = strip_line_comments(read_source("crates", "core", "src", "error.rs"))
     names = set()
+    if "network_fault(error)" in fn_body:
+        network = re.search(r"fn\s+network_fault\b.*?matches!\(\s*error\.name\(\),(.*?)\)", retry, re.DOTALL)
+        assert network is not None, "matches! not found in retry::network_fault"
+        names.update(re.findall(r'"([^"]+)"', network.group(1)))
     statuses = set()
     has_5xx = False
 

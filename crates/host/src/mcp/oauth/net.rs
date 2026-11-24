@@ -1,6 +1,6 @@
 //! OAuth-only bounded exchanges over the host HTTP implementation.
 use super::*;
-use crate::http::{Client, Request};
+use crate::http::{Client, Headers as _, Request};
 use lh_core::error::{Error, Result};
 use serde_json::Value;
 use std::{io::Read, sync::Arc};
@@ -61,6 +61,7 @@ impl Network {
             response_limit: LIMIT,
             timeout_ms: 30_000,
             deadline: Some(until.0.min(self.clock.now() + Duration::from_secs(30))),
+            ..Request::default()
         };
         let mut response = match method {
             "GET" => self.client.get(url, options, until.1),
@@ -87,7 +88,6 @@ impl Network {
 #[cfg(test)]
 impl Response {
     pub(super) fn fixture(bytes: &[u8]) -> Result<Self> {
-        use crate::http::Headers as _;
         let fixture = crate::http::fixture(std::io::BufReader::new(bytes))?;
         let status = fixture.status;
         let media = crate::mcp::http::media_type(fixture.headers("content-type"));
