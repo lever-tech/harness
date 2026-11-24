@@ -3,16 +3,16 @@
 //! A command that needs something first is answered by an [`Ask`]: what
 //! the person may type or choose, each choice the value it runs with.
 
-use super::{Connection, Coordinator, RECALL_MOST};
+use super::{CHOICES_MOST, Connection, Coordinator};
 use crate::state::Ask;
-use lh_core::{model::Effort, record::Switch};
+use lh_core::{conversation::PROMPT_LIMIT, model::Effort, record::Switch, text::prefix};
 use lh_session::{protocol::Up, record::Seq};
 use lh_view::{
     command::{Action, COMMANDS, Command},
     roster::label,
 };
 
-/// The characters of a choice's label: a row of the palette.
+/// The bytes of a choice's label: a row of the palette.
 const LABEL_MOST: usize = 100;
 
 /// Whether a page offers `command`: what only the terminal does, or only a
@@ -27,6 +27,7 @@ fn offered(command: &Command) -> bool {
                 | Action::Quit
                 | Action::Search
                 | Action::Review
+                | Action::New
         )
 }
 
@@ -53,7 +54,7 @@ impl Coordinator {
         };
         let global = matches!(
             command.action,
-            Action::Sessions | Action::New | Action::Before | Action::Zoom(_)
+            Action::Sessions | Action::Before | Action::Zoom(_)
         );
         let Some(session) = self.selected.clone().or_else(|| global.then(String::new)) else {
             self.notice = Some(format!("{name}: no session is open"));
@@ -80,7 +81,7 @@ impl Coordinator {
             (Action::Withdraw, _) => self.withdraw(session),
 
             // The profiles are read anew: the reply asks.
-            (Action::Profile | Action::New, None) => {
+            (Action::Profile, None) => {
                 self.profiles();
                 self.asking = self.profiles_tag.map(|tag| (tag, command));
             }
@@ -94,7 +95,6 @@ impl Coordinator {
             (Action::Compact, Some(focus)) => self.compact(session, focus),
             (Action::Name, Some(name)) => self.set(session, Some(name), None, None, None),
             (Action::Profile, Some(profile)) => self.set(session, None, None, Some(profile), None),
-            (Action::New, Some(profile)) => self.create(profile, String::new()),
 
             (Action::Effort, None) => {
                 let efforts =
@@ -108,21 +108,32 @@ impl Coordinator {
 
             (Action::Rewind, None) => {
                 let points = lh_view::prompts(self.current_mirror().history().nodes());
-                let points = points.into_iter().take(RECALL_MOST);
-                let points = points.map(|(to, text)| (shortened(text), to.to_string()));
+                let points = points.into_iter();
+                let points = points.map(|(to, text)| (shortened(text), format!("{session}:{to}")));
                 self.ask(command, None, points.collect());
             }
-            // A point is chosen, then confirmed: `!` marks the confirmation.
-            (Action::Rewind, Some(to)) => match (to.strip_suffix('!'), to.parse::<Seq>()) {
-                (Some(sure), _) if let Ok(to) = sure.parse::<Seq>() => {
+            // A point of the session shown is chosen, then confirmed: `!`
+            // marks the confirmation.
+            (Action::Rewind, Some(point)) => {
+                let (to, sure) = match point.strip_suffix('!') {
+                    Some(to) => (to, true),
+                    None => (point.as_str(), false),
+                };
+                let to = to.rsplit_once(':').filter(|(of, _)| *of == session);
+                let Some(to) = to.and_then(|(_, to)| to.parse::<Seq>().ok()) else {
+                    self.notice = Some("not rewound: that is no point of the session shown".into());
+                    return;
+                };
+                if sure {
                     self.tagged("rewound", |tag| Up::Rewind { tag, session, to });
+                    return;
                 }
-                (None, Ok(_)) => {
-                    let sure = ("back to before this prompt".into(), format!("{to}!"));
-                    self.ask(command, None, vec![sure]);
-                }
-                _ => self.notice = Some("not rewound: that is not a record number".into()),
-            },
+                let points = lh_view::prompts(self.current_mirror().history().nodes());
+                let text = points.into_iter().find(|(at, _)| *at == to);
+                let text = text.map_or_else(String::new, |(_, text)| shortened(text));
+                let sure = (format!("back to before: {text}"), format!("{point}!"));
+                self.ask(command, None, vec![sure]);
+            }
 
             (Action::Switch(tool), None) => {
                 let off = glance.off.get(tool);
@@ -190,6 +201,7 @@ impl Coordinator {
             // Not offered: the terminal's own, or only a key's.
             (
                 Action::Send
+                | Action::New
                 | Action::Newline
                 | Action::Clear
                 | Action::Edit
@@ -229,8 +241,9 @@ impl Coordinator {
         &mut self,
         command: &'static Command,
         text: Option<String>,
-        choices: Vec<(String, String)>,
+        mut choices: Vec<(String, String)>,
     ) {
+        choices.truncate(CHOICES_MOST);
         if text.is_none() && choices.is_empty() {
             self.notice = Some(format!("{}: there is nothing to choose", command.name));
             return;
@@ -258,7 +271,7 @@ impl Coordinator {
 
     /// Asks which of the prompts written before goes into the draft.
     pub(super) fn recalled(&mut self, command: &'static Command, mut prompts: Vec<String>) {
-        prompts.truncate(RECALL_MOST);
+        prompts.truncate(CHOICES_MOST);
         let choices = prompts.iter().enumerate();
         let choices = choices.map(|(at, text)| (shortened(text), at.to_string()));
         self.ask(command, None, choices.collect());
@@ -288,10 +301,7 @@ impl Coordinator {
     /// Summarizes the context of `session` now.
     fn compact(&mut self, session: String, focus: String) {
         let focus = Some(focus.trim().to_owned()).filter(|text| !text.is_empty());
-        if focus
-            .as_ref()
-            .is_some_and(|text| text.len() > lh_core::conversation::PROMPT_LIMIT)
-        {
+        if focus.as_ref().is_some_and(|text| text.len() > PROMPT_LIMIT) {
             self.notice = Some("not compacted: the focus is longer than a prompt may be".into());
             return;
         }
@@ -311,7 +321,7 @@ impl Coordinator {
         let Some(hot) = self.mirrors.get_mut(&session) else {
             return;
         };
-        let Some(last) = hot.tracked.glance.queue.last() else {
+        let Some(last) = hot.mirror.glance.queue.last() else {
             self.notice = Some("there is no queued prompt to withdraw".into());
             return;
         };
@@ -327,9 +337,11 @@ impl Coordinator {
 /// What a row shows of `text`: its first line, as much as fits.
 fn shortened(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
+    let shown = prefix(line, LABEL_MOST);
 
-    match line.char_indices().nth(LABEL_MOST) {
-        Some((at, _)) => format!("{}…", &line[..at]),
-        None => line.to_owned(),
+    if shown.len() < line.len() {
+        format!("{shown}…")
+    } else {
+        shown.to_owned()
     }
 }

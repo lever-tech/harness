@@ -353,7 +353,8 @@ pub fn items(captured: &Captured) -> Vec<Value> {
     }
     flat
 }
-/// The text a captured request gives as the result of call `id`.
+/// The text a captured request gives as the result of call `id`: string
+/// content only, as the chat and responses wires send it.
 pub fn tool_result(captured: &Captured, id: &str) -> String {
     let items = items(captured);
     let found = items.iter().find(|item| {

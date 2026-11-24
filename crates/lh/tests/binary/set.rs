@@ -2,7 +2,7 @@
 //! socket: what the next request carries, what the next command runs
 //! through, and that both are still so under another owner.
 use super::daemon::{self, Owner};
-use lh_daemon::{client::Connection, connection::PAGE_RECORDS};
+use lh_daemon::client::Connection;
 use lh_session::{
     client::Mirror,
     protocol::{Down, Event, Launch, Up},
@@ -31,7 +31,7 @@ fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -
 
 /// Follows the session from its head on.
 pub(super) fn follow(client: &mut Connection, session: &str) -> Mirror {
-    let mut mirror = Mirror::new("s", PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     let follow = Up::Subscribe {
         session: session.into(),
         after: None,
@@ -115,7 +115,7 @@ fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell()
         &root.path().join("config.json"),
         json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
     let mut mirror = follow(&mut client, &session);
     let through = |mirror: &Mirror| mirror.glance.shells[0].launcher.words();
@@ -172,7 +172,6 @@ fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell()
     assert_eq!(through(&mirror), ["echo", again]);
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -189,7 +188,7 @@ fn a_command_line_changes_the_session_before_its_prompt_or_sends_nothing() {
         &root.path().join("config.json"),
         json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
     let mut mirror = follow(&mut client, &session);
 
@@ -221,7 +220,6 @@ fn a_command_line_changes_the_session_before_its_prompt_or_sends_nothing() {
     assert_eq!(mirror.glance.effort, Some(lh_core::model::Effort::Low));
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 
     let requests: Vec<Value> = provider.finish().iter().map(body).collect();
     assert_eq!(requests.len(), 1);
@@ -335,7 +333,7 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
         &root.path().join("config.json"),
         json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let mut mirror = follow(&mut client, &session);
     assert_eq!(mirror.glance.profile, "other");
     assert_eq!(
@@ -350,7 +348,6 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     assert_eq!(now[1].1, through);
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 
     let requests = provider.finish();
     let models: Vec<Value> = (requests.iter())

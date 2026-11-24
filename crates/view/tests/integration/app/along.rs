@@ -165,11 +165,13 @@ fn a_prompt_sent_again_goes_with_its_files_again() {
     assert_eq!(enter(&mut app), prompt);
 
     app.handle(Occurrence::Lost(None), 0);
-    let again = app.handle(Occurrence::Found, 10);
-    assert!(again.contains(&sent(5, 1, "@prompts/fix.md", &["prompts/fix.md"])[0]));
+    app.handle(Occurrence::Found, 10);
 
-    // And the files are asked for again: the owner may be another.
-    assert_eq!(app.handle(head(0), 20), [files(6)]);
+    // Followed again, it goes again; and the files are asked for again: the
+    // owner may be another.
+    let mut again = sent(5, 1, "@prompts/fix.md", &["prompts/fix.md"]);
+    again.push(files(6));
+    assert_eq!(app.handle(head(0), 20), again);
 }
 
 #[test]

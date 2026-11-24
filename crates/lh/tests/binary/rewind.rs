@@ -57,7 +57,7 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
     });
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut first) = Owner::start(root.path());
+    let (owner, mut first) = Owner::start(root.path());
     let session = daemon::create(&mut first, false);
     let before_second = turn(&mut first, &session, 1, "first-prompt");
     turn(&mut first, &session, 2, "second-prompt");
@@ -152,7 +152,6 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
     completed(&first, &session);
     drop(first);
     drop(second);
-    owner.stop(libc::SIGTERM);
 
     let requests = provider.finish();
     assert_eq!(requests.len(), 3);

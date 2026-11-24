@@ -3,7 +3,7 @@
 fn next_without_attention_exits_without_terminal_modes() {
     let provider = Peer::start(vec![]);
     let root = fixture(&provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     daemon::create(&mut connection, false);
     let mut tty = Pty::command(root.path(), &owner.state, "next", &[], &[]);
     let mut status = None;
@@ -26,8 +26,6 @@ fn next_without_attention_exits_without_terminal_modes() {
     assert_eq!(after.c_oflag, tty.before.c_oflag);
     assert_eq!(after.c_cflag, tty.before.c_cflag);
     assert_eq!(after.c_cc, tty.before.c_cc);
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
 
@@ -46,7 +44,7 @@ fn next_opens_the_session_that_asks() {
         .unwrap()
         .remove("policy");
     write(&config_path, config);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut connection = lh_daemon::client::open(&owner.state.join("daemon.sock"), true).unwrap();
     daemon::create(&mut connection, false);
@@ -79,7 +77,5 @@ fn next_opens_the_session_that_asks() {
     tty.send(b"\x1b");
     tty.shown("approval deferred");
     tty.quit();
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }

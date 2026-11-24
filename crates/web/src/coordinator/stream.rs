@@ -93,31 +93,21 @@ impl Coordinator {
             return Vec::new();
         };
 
-        if hot.tracked.head().is_none() && !matches!(&event, Event::Head { .. }) {
-            return Vec::new();
-        }
-
         // Recover queued prompts of this client (or explicitly withdrawn by
         // this page) before `apply` removes them from `glance.queue`.
         let mut withdrawn = None;
         let mut withdrawn_notice = None;
         let mut settled_withdrawing: Vec<u64> = Vec::new();
         if let Event::Record { seq, record } = &event
-            && *seq == hot.tracked.history().next()
+            && *seq == hot.mirror.history().next()
         {
             match &**record {
                 Record::Withdrawn { inputs } => {
                     settled_withdrawing.extend(inputs.iter().copied());
                     if let Some(client) = client
-                        && let Some(text) = withdrawn_own(
-                            &hot.tracked.glance.queue,
-                            inputs,
-                            client,
-                            &hot.withdrawing,
-                        )
+                        && let Some((text, manual)) =
+                            withdrawn_own(&hot.mirror, inputs, client, &hot.withdrawing)
                     {
-                        let manual = inputs.iter().any(|id| hot.withdrawing.contains(id))
-                            || hot.tracked.status.is_some();
                         withdrawn = Some(Withdrawn {
                             session: session.clone(),
                             text,
@@ -139,12 +129,13 @@ impl Coordinator {
         }
 
         let recorded = if is_selected {
-            page::recorded(&hot.tracked, &event)
+            page::recorded(&hot.mirror, &event)
         } else {
             Vec::new()
         };
 
-        let outcome = hot.tracked.apply(event, client, 0, wire_bytes);
+        // The page keeps no status clock: `now_ms` is 0.
+        let outcome = hot.mirror.apply(event, client, 0, wire_bytes);
         match outcome {
             EventOutcome::Ignored => return Vec::new(),
             EventOutcome::Gap => {
@@ -207,7 +198,7 @@ impl Coordinator {
             return;
         };
 
-        match hot.tracked.page(tag, from, records, client, wire_bytes) {
+        match hot.mirror.page(tag, from, records, client, wire_bytes) {
             PageOutcome::Unmatched => return,
             PageOutcome::Applied { .. } => {
                 if is_selected {
@@ -247,23 +238,23 @@ impl Coordinator {
         let mut want_loadable: Option<String> = None;
 
         if let Some(hot) = self.mirrors.get_mut(&session) {
-            if hot.tracked.head().is_none() {
-                if let WantStep::Send(up) = hot.tracked.want(&mut tag, false) {
+            if hot.mirror.head().is_none() {
+                if let WantStep::Send(up) = hot.mirror.want(&mut tag, false) {
                     out.push(up);
                 }
             } else {
-                if let Some(up) = hot.tracked.replay_pending(&mut tag, generation) {
+                if let Some(up) = hot.mirror.replay_pending(&mut tag, generation) {
                     out.push(up);
                 }
 
                 let more = std::mem::take(&mut hot.further);
-                match hot.tracked.want(&mut tag, more) {
+                match hot.mirror.want(&mut tag, more) {
                     WantStep::Send(up) => out.push(up),
                     WantStep::Capped if more => capped_notice = true,
                     WantStep::Capped | WantStep::Idle => {}
                 }
 
-                let profile = &hot.tracked.glance.profile;
+                let profile = &hot.mirror.glance.profile;
                 if !profile.is_empty()
                     && self.loadable_profile.as_deref() != Some(profile.as_str())
                     && self.loadable_tag.is_none()

@@ -3,8 +3,9 @@
 //!
 //! Heavy sections (`sessions`, `known`, `blocks`, `profiles`) are emitted
 //! only when dirty and omitted when unchanged, so streaming deltas never
-//! re-encode the roster or unchanged history. The blocks are what give way when an answer is too large, oldest
-//! first, so that what is happening now is what a page is told.
+//! re-encode the roster or unchanged history. The blocks are what give way
+//! when an answer is too large, oldest first, so that what is happening now
+//! is what a page is told.
 
 use super::{Asking, Connection, Coordinator};
 use crate::{
@@ -53,7 +54,7 @@ impl Coordinator {
             let seq = end.as_ref().map(|(seq, _)| *seq);
             let id = end.map(|(_, id)| id);
             if seq != hot.visible_end {
-                hot.tracked.forget_dwell();
+                hot.mirror.forget_dwell();
                 hot.visible_end = seq;
             }
             hot.visible_end_id = id;
@@ -66,10 +67,10 @@ impl Coordinator {
         let session = self.selected.as_ref()?;
         let hot = self.current()?;
 
-        if self.connection != Connection::Online || hot.tracked.head().is_none() {
+        if self.connection != Connection::Online || hot.mirror.head().is_none() {
             return None;
         }
-        let status = hot.tracked.status.as_ref()?;
+        let status = hot.mirror.status.as_ref()?;
         if status.phase == Phase::Stopping {
             return None;
         }
@@ -88,10 +89,10 @@ impl Coordinator {
     pub(super) fn continue_token(&self) -> Option<String> {
         let session = self.selected.as_ref()?;
         let hot = self.current()?;
-        let mirror = &hot.tracked;
+        let mirror = &hot.mirror;
 
         if self.connection != Connection::Online
-            || hot.tracked.head().is_none()
+            || hot.mirror.head().is_none()
             || mirror.status.is_some()
             || self.pending().is_some()
             || !mirror.runtime.can_continue
@@ -113,13 +114,13 @@ impl Coordinator {
     pub(super) fn asking(&self) -> Option<Asking> {
         let session = self.selected.as_ref()?;
         let hot = self.current()?;
-        let head = hot.tracked.head()?;
+        let head = hot.mirror.head()?;
 
         if self.connection != Connection::Online {
             return None;
         }
-        let call_id = hot.tracked.unanswered()?;
-        let mirror = &hot.tracked;
+        let call_id = hot.mirror.unanswered()?;
+        let mirror = &hot.mirror;
         let question = mirror.question.as_ref()?;
         let called = mirror.history().waiting(call_id)?;
         let call = called.call();
@@ -155,8 +156,8 @@ impl Coordinator {
     /// What the session shown runs on, has spent and holds, as the
     /// terminal's border says it.
     fn meta(&self) -> Option<String> {
-        let hot = self.current().filter(|hot| hot.tracked.head().is_some())?;
-        let mirror = &hot.tracked;
+        let hot = self.current().filter(|hot| hot.mirror.head().is_some())?;
+        let mirror = &hot.mirror;
         let glance = &mirror.glance;
         let runtime = &mirror.runtime;
 
@@ -203,7 +204,7 @@ impl Coordinator {
         let mirror = self.current_mirror();
         let whole = mirror.history().whole();
         let status = mirror.status.as_ref();
-        let answered = hot.and_then(|hot| hot.tracked.answered());
+        let answered = hot.and_then(|hot| hot.mirror.answered());
         let approval_waiting = self.phase() == Some(Phase::Approval) && answered.is_none();
 
         let phase = if approval_waiting && question.is_none() {
@@ -230,11 +231,11 @@ impl Coordinator {
             });
         let fault = mirror.fault.as_ref().map(|fault| fault.summary.clone());
 
-        let reading = hot.is_some_and(|hot| hot.tracked.reading());
-        let trimmed = hot.is_some_and(|hot| hot.tracked.trimmed());
-        let capped = hot.is_some_and(|hot| hot.tracked.capped());
+        let reading = hot.is_some_and(|hot| hot.mirror.reading());
+        let trimmed = hot.is_some_and(|hot| hot.mirror.trimmed());
+        let capped = hot.is_some_and(|hot| hot.mirror.capped());
         let visible_end = hot.and_then(|hot| hot.visible_end);
-        let dwell_due = hot.and_then(|hot| hot.tracked.seen_due());
+        let dwell_due = hot.and_then(|hot| hot.mirror.seen_due());
 
         State {
             connection: self.connection.name(),
@@ -381,7 +382,7 @@ impl Coordinator {
 /// What gives way when an answer is too large even without blocks: the
 /// heavy sections, said empty rather than passed off as whole.
 fn shed(answer: &mut Answer) {
-    answer.ask = None;
+    let asked = answer.ask.take().map(|ask| ask.name);
     let state = &mut answer.state;
     state.question = None;
     if let Some(sessions) = state.sessions.as_mut() {
@@ -393,7 +394,10 @@ fn shed(answer: &mut Answer) {
     {
         list.clear();
     }
-    state.notice = Some("session details exceed this page's size limit".into());
+    state.notice = Some(match asked {
+        Some(name) => format!("{name}: the choices exceed this page's size limit"),
+        None => "session details exceed this page's size limit".into(),
+    });
 }
 
 /// What a session's end is to a person, in a word.

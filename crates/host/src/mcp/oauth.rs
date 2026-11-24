@@ -85,17 +85,28 @@ impl OAuth {
             return self.save(&held, next, &pending, until);
         }
         // 404/405: the cached endpoint did not exist, so the refresh token was not consumed.
-        let endpoint = match discovery::discover(&self.remote, oauth, &mut self.net, until) {
-            Ok(meta) if meta.token_endpoint == cached => return Err(Error::new("LoginRequired")),
-            Ok(meta) => meta.token_endpoint,
+        let next = match discovery::discover(&self.remote, oauth, &mut self.net, until) {
+            Ok(meta) if meta.token_endpoint == cached => None,
+            Ok(meta) => token::refresh(
+                &mut self.net,
+                &self.remote,
+                &meta.token_endpoint,
+                &old,
+                until,
+            )?,
             Err(error) => {
                 let _ = held.put(Some(old), Some(&pending));
                 return Err(error);
             }
         };
-        let next = token::refresh(&mut self.net, &self.remote, &endpoint, &old, until)?
-            .ok_or(Error::new("LoginRequired"))?;
-        self.save(&held, next, &pending, until)
+        match next {
+            Some(next) => self.save(&held, next, &pending, until),
+            // No endpoint took it: the refresh token is still good.
+            None => {
+                let _ = held.put(Some(old), Some(&pending));
+                Err(Error::new("LoginRequired"))
+            }
+        }
     }
 
     fn save(

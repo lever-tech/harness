@@ -86,7 +86,7 @@ pub fn working() -> Status {
 
 /// Fold handwritten records into a subscribed mirror.
 pub fn mirror(records: Vec<Value>) -> Mirror {
-    let mut mirror = Mirror::new("s", 64);
+    let mut mirror = Mirror::new("s").paged(64);
 
     mirror.apply(
         Event::Head {

@@ -9,7 +9,7 @@ use crate::{
     dwell::Dwell,
     history::History,
     machine::Live,
-    protocol::{Event, Glance, Question, Runtime, Stream, Up, WireError},
+    protocol::{Event, Glance, PAGE_RECORDS, Question, Runtime, Stream, Up, WireError},
     record::{Record, Seq},
 };
 use lh_core::status::{Phase, Status};
@@ -188,10 +188,10 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    pub fn new(session: impl Into<String>, page: usize) -> Self {
+    pub fn new(session: impl Into<String>) -> Self {
         Self {
             session: session.into(),
-            page,
+            page: PAGE_RECORDS,
             max_records: usize::MAX,
             max_bytes: WINDOW_BYTES,
             records: VecDeque::new(),
@@ -219,6 +219,12 @@ impl Mirror {
     }
 
     /// Keeps at most `records` records and `bytes` encoded bytes.
+    /// Reads at most `page` records at a time.
+    pub fn paged(mut self, page: usize) -> Self {
+        self.page = page;
+        self
+    }
+
     pub fn bounded(mut self, records: usize, bytes: usize) -> Self {
         self.max_records = records;
         self.max_bytes = bytes;
@@ -347,7 +353,8 @@ impl Mirror {
     /// reaches back to where it was sent.
     pub fn replay_pending(&mut self, tag: &mut u64, generation: u64) -> Option<Up> {
         let pending = self.pending.as_ref()?;
-        if pending.sent_in == generation || self.history.first() > pending.at {
+        if self.head.is_none() || pending.sent_in == generation || self.history.first() > pending.at
+        {
             return None;
         }
         self.retry_prompt(tag, generation)
@@ -654,11 +661,7 @@ impl Mirror {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        dwell::DWELL_MS,
-        protocol::{Glance, PAGE_RECORDS},
-        record::Accepted,
-    };
+    use crate::{dwell::DWELL_MS, protocol::Glance, record::Accepted};
     use lh_core::{
         conversation::{Message, Role},
         record::InputOrigin,
@@ -753,7 +756,7 @@ mod tests {
 
     #[test]
     fn subscribes_reads_and_resubscribes_after_a_gap() {
-        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+        let mut mirror = Mirror::new("s1");
         let mut tag = 0;
         mirror.lose();
         assert_eq!(mirror.want(&mut tag, false), subscribe(None));
@@ -783,7 +786,7 @@ mod tests {
 
     #[test]
     fn bounds_trim_oldest_batches_reject_oversize_pages_and_reset_on_a_new_window() {
-        let mut mirror = Mirror::new("s1", 4).bounded(10, 100);
+        let mut mirror = Mirror::new("s1").paged(4).bounded(10, 100);
         mirror.apply(head(2), CLIENT, 0, 0);
         mirror.apply(record(2, message("r2")), CLIENT, 1, 60);
         mirror.apply(record(3, message("r3")), CLIENT, 2, 60);
@@ -807,7 +810,7 @@ mod tests {
         assert_eq!(mirror.window_bytes(), 0);
 
         // Reading back stops at the record bound.
-        let mut mirror = Mirror::new("s1", PAGE_RECORDS).bounded(4, usize::MAX);
+        let mut mirror = Mirror::new("s1").bounded(4, usize::MAX);
         mirror.apply(head(10), CLIENT, 0, 0);
         let (read_tag, before, limit) = read(&mut mirror, &mut tag, true);
         assert_eq!((before, limit), (10, 4));
@@ -820,7 +823,7 @@ mod tests {
     fn a_page_or_a_failure_that_does_not_answer_the_read_in_flight_is_refused() {
         use PageOutcome::{Disjoint, Unmatched};
         let reading = || {
-            let mut mirror = Mirror::new("s1", 2);
+            let mut mirror = Mirror::new("s1").paged(2);
             mirror.apply(head(4), CLIENT, 0, 0);
             mirror.apply(record(4, message("4")), CLIENT, 0, 1);
             let (tag, ..) = read(&mut mirror, &mut 0, false);
@@ -851,7 +854,7 @@ mod tests {
 
     #[test]
     fn after_a_gap_a_pending_prompt_settles_by_tag_or_by_the_catchup_of_a_joining_head() {
-        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+        let mut mirror = Mirror::new("s1");
         mirror.apply(head(0), CLIENT, 0, 0);
         let mut tag = 0;
         mirror.send_prompt(&mut tag, 7, "hello".into(), Vec::new(), 1);
@@ -883,7 +886,7 @@ mod tests {
 
     #[test]
     fn pending_prompt_settles_on_done_or_input_and_replays_once_per_connection() {
-        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+        let mut mirror = Mirror::new("s1");
         mirror.apply(head(1), CLIENT, 0, 0);
 
         let mut tag = 9;
@@ -924,7 +927,7 @@ mod tests {
 
     #[test]
     fn answered_deduplicates_question_and_dwell_emits_seen() {
-        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+        let mut mirror = Mirror::new("s1");
         mirror.apply(head(1), CLIENT, 0, 0);
         let asked = Live::Asked {
             call: "c1".into(),
@@ -947,7 +950,7 @@ mod tests {
     fn a_pending_prompt_reconciles_after_a_new_window_by_page_replay_or_queue() {
         // Each case: a prompt sent at 1, then a Head at 3 after a loss.
         let lost = |key| {
-            let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+            let mut mirror = Mirror::new("s1");
             mirror.apply(head(1), CLIENT, 0, 0);
             mirror.send_prompt(&mut 9, key, "hello".into(), Vec::new(), 1);
             mirror.lose();

@@ -595,13 +595,12 @@ fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again()
                 session: "root".into(),
                 after: Some(0)
             }),
-            prompt(5),
         ]
     );
     assert!(!text(&mut app).contains("connection"));
+    assert_eq!(app.handle(head(0), 10)[0], prompt(5));
 
     // Once the session has the prompt, another loss sends nothing again.
-    app.handle(head(0), 10);
     let input = serde_json::json!({"type":"input","id":1,"client":ME,"key":1,"text":"did it arrive","at_ms":0});
     app.handle(recorded(0, input), 10);
     app.handle(Occurrence::Lost(None), 20);
@@ -723,11 +722,11 @@ fn done_settles_replayed_prompt_so_it_is_not_sent_again() {
             .any(|intent| matches!(intent, Intent::Send(Up::Prompt { key: 1, .. })))
     );
 
-    // Lose the connection before the input record arrives, then reconnect to a
-    // session whose head has no catchup (e.g. turn finished while offline).
+    // Lose the connection before the input record arrives, then follow the
+    // session again.
     app.handle(Occurrence::Lost(None), 1);
-    let replayed = asked(app.handle(Occurrence::Found, 2));
-    app.handle(head(5), 3);
+    app.handle(Occurrence::Found, 2);
+    let replayed = asked(app.handle(head(0), 3));
     let replay_tag = replayed
         .iter()
         .find_map(|intent| match intent {
@@ -741,7 +740,8 @@ fn done_settles_replayed_prompt_so_it_is_not_sent_again() {
 
     // A subsequent disconnect + reconnect must not replay the settled prompt.
     app.handle(Occurrence::Lost(None), 5);
-    let second = asked(app.handle(Occurrence::Found, 6));
+    app.handle(Occurrence::Found, 6);
+    let second = asked(app.handle(head(0), 7));
     assert!(
         !second
             .iter()
