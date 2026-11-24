@@ -173,12 +173,7 @@ fn perform(
     let started = settings.clock.moment();
     let response = client.post(
         &request.frame.endpoint,
-        http::Request {
-            body: &encoded.bytes,
-            headers: &headers,
-            response_limit: 256 * 1024 * 1024,
-            ..http::Request::default()
-        },
+        http_request(&encoded.bytes, &headers),
         flag,
     )?;
     evidence.status = response.status;
@@ -248,6 +243,18 @@ fn perform(
     evidence.cold_usd_estimate = priced
         .and_then(|(usage, rates)| cold_estimate(frame.wire, frame.cache_ttl, &usage, &rates));
     Ok(())
+}
+
+/// HTTP request bounds for one provider call: the inference idle limit and
+/// streaming body limit, with no total deadline while bytes keep arriving.
+fn http_request<'a>(body: &'a [u8], headers: &'a [(String, String)]) -> http::Request<'a> {
+    http::Request {
+        body,
+        headers,
+        timeout_ms: lh_config::settings::IDLE_TIMEOUT_S * 1000,
+        response_limit: 256 * 1024 * 1024,
+        ..http::Request::default()
+    }
 }
 
 /// Builds provider headers including any transient in-memory ChatGPT turn affinity.
@@ -533,5 +540,16 @@ mod tests {
         host.remake("", &state).unwrap();
         host.adopt(true);
         assert_eq!(*host.settings.affinity.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn provider_requests_use_idle_timeout_within_retry_budget() {
+        let idle = lh_config::settings::IDLE_TIMEOUT_S;
+        let request = http_request(b"{}", &[]);
+
+        assert_eq!(request.timeout_ms, idle * 1000);
+        assert!(request.deadline.is_none());
+        assert!(idle <= lh_config::settings::RETRY_BUDGET_S_DEFAULT);
+        assert!(u64::from(request.timeout_ms) <= retry::Budget::default().elapsed_ms);
     }
 }
