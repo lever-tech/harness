@@ -61,7 +61,6 @@ impl Network {
             response_limit: LIMIT,
             timeout_ms: 30_000,
             deadline: Some(until.0.min(self.clock.now() + Duration::from_secs(30))),
-            ..Request::default()
         };
         let mut response = match method {
             "GET" => self.client.get(url, options, until.1),

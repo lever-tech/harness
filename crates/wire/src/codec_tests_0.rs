@@ -53,7 +53,7 @@ fn len(value: &Value) -> usize {
 
 #[test]
 fn the_reserved_fields_are_those_the_harness_writes() {
-    let chat = "messages stream_options max_tokens reasoning_effort";
+    let chat = "messages stream_options max_tokens reasoning_effort extra_body";
     let responses = "instructions input store include parallel_tool_calls max_output_tokens reasoning prompt_cache_key";
     let anthropic = "system messages max_tokens output_config cache_control";
     for (wire, fields) in [

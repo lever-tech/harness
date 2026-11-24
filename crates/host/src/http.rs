@@ -59,8 +59,6 @@ pub struct Request<'a> {
     pub body: &'a [u8],
     pub headers: &'a [(String, String)],
     pub timeout_ms: u32,
-    /// The idle limit until the response head arrives; `timeout_ms` when `None`.
-    pub head_ms: Option<u32>,
     /// Absolute monotonic end from this client's clock. None preserves the
     /// ordinary idle-only timeout, even while a response keeps making progress.
     pub deadline: Option<Instant>,
@@ -72,8 +70,7 @@ impl Default for Request<'_> {
         Self {
             body: &[],
             headers: &[],
-            timeout_ms: 120_000,
-            head_ms: None,
+            timeout_ms: 60_000,
             deadline: None,
             response_limit: 16 * 1024 * 1024,
             content_type: "application/json",
@@ -83,8 +80,6 @@ impl Default for Request<'_> {
 /// A request ready to go on an open connection: nothing of it has left yet.
 pub struct Unsent<'a> {
     stream: Stream<'a>,
-    /// The idle timeout while the response head is awaited.
-    head: Duration,
     bytes: Vec<u8>,
     limit: usize,
     client: &'a Client,
@@ -269,12 +264,8 @@ impl Client {
         bytes.extend_from_slice(&head);
         bytes.extend_from_slice(options.body);
         stream.check()?;
-        let head = options
-            .head_ms
-            .map_or(idle, |ms| Duration::from_millis(ms.into()));
         Ok(Unsent {
             stream,
-            head,
             bytes,
             limit: options.response_limit,
             client: self,
@@ -451,11 +442,9 @@ impl<'a> Unsent<'a> {
     pub fn send(mut self) -> Result<Response<'a>> {
         self.stream.write_all(&self.bytes)?;
         self.stream.flush()?;
-        let idle = std::mem::replace(&mut self.stream.idle, self.head);
         let mut reader = BufReader::new(self.stream);
         let head = Head::read(&mut reader)?;
         reader.get_ref().check()?;
-        reader.get_mut().idle = idle;
         let framing = head.framing()?;
         let keep_alive = head.keep_alive();
         Ok(Response {
