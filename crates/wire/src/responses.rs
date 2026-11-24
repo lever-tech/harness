@@ -418,8 +418,11 @@ pub(crate) fn request(
         tool["strict"] = false.into();
     }
     let mut request = json!({"model":model,"instructions":instructions.unwrap_or_default(),"input":input,"stream":true,"store":false,"include":["reasoning.encrypted_content"],"parallel_tool_calls":true,"tools":tools});
-    if let Some(value) = effort.and_then(Effort::wire) {
-        request["reasoning"] = json!({"effort": value});
+    // Summaries stream while the model thinks: progress to show.
+    match effort.and_then(Effort::wire) {
+        Some("none") => request["reasoning"] = json!({"effort": "none"}),
+        Some(value) => request["reasoning"] = json!({"effort": value, "summary": "auto"}),
+        None => {}
     }
     if let Some(count) = max_tokens {
         request["max_output_tokens"] = count.into();

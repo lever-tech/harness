@@ -86,7 +86,7 @@ fn terminal_reconciliation_rejects_identity_content_reordering_and_duplicate_con
 fn reasoning_effort_is_encoded_and_default_is_omitted() {
     let message = [Message::text(Role::User, "hi".into())];
     for (level, sent) in [
-        (Effort::High, json!({"effort": "high"})),
+        (Effort::High, json!({"effort": "high", "summary": "auto"})),
         (Effort::Disabled, json!({"effort": "none"})),
     ] {
         assert_eq!(effort(&message, Some(level)).unwrap()["reasoning"], sent);
