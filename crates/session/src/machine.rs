@@ -346,7 +346,7 @@ pub struct AgentCall {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Live {
     Delta(Delta),
-    /// Text a broken reply showed is not kept: the retry starts over.
+    /// Output a broken reply showed is not kept: the retry starts over.
     Dropped,
     /// The user is asked about a call: which rule asks, and every input
     /// the call would be given, frozen.

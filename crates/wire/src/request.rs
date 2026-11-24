@@ -8,7 +8,7 @@ use crate::{
     media::Urls,
     model::{Effort, Wire},
     record::Frame,
-    url::Url,
+    url::{GEMINI_HOST, backend_host},
 };
 
 /// A request body, built once for all attempts that send it.
@@ -108,15 +108,7 @@ pub fn cache_key(digest: Digest, session: &[u8]) -> String {
 pub fn reasoning(host: Option<&str>) -> Reasoning {
     match host {
         Some("opencode.ai") => Reasoning::Content,
-        Some("generativelanguage.googleapis.com") => Reasoning::Gemini,
+        Some(GEMINI_HOST) => Reasoning::Gemini,
         _ => Reasoning::Text,
     }
-}
-
-/// One HTTPS host policy for backend headers, reasoning and routing state.
-pub fn backend_host(endpoint: &str) -> Option<String> {
-    Url::parse(endpoint)
-        .ok()
-        .filter(|url| url.scheme == "https")
-        .map(|url| url.host)
 }

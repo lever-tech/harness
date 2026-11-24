@@ -57,6 +57,7 @@ pub(super) struct Requesting {
     pub(super) id: u64,
     pub(super) call: Call,
     started: Moment,
+    streamed: bool,
 }
 
 pub(super) struct Backoff {
@@ -139,6 +140,7 @@ impl Machine {
             id,
             call,
             started: now.at,
+            streamed: false,
         });
 
         let effort = match self.state.settings() {
@@ -163,13 +165,14 @@ impl Machine {
     /// Shows ordinary reply deltas; a summary stays hidden in its compacting
     /// phase, and what a warm reads is never shown.
     pub(super) fn delta(&mut self, request: u64, delta: Delta, now: Now) -> Result<()> {
-        let Stage::Request(requesting) = &self.stage else {
+        let Stage::Request(requesting) = &mut self.stage else {
             return Ok(());
         };
 
         if requesting.id != request || !matches!(requesting.call.mode, RequestMode::Reply) {
             return Ok(());
         }
+        requesting.streamed = true;
 
         let phase = match delta {
             Delta::Reasoning(_) => Phase::Thinking,
@@ -381,7 +384,8 @@ impl Machine {
             Purpose::Reply => {
                 let continues = wait.is_some() || cancelled;
                 let empty = error.name() == Error::EMPTY_RESPONSE;
-                let shown = !content.trim().is_empty();
+                let shown =
+                    requesting.streamed || !content.trim().is_empty() || !reasoning.is_empty();
                 let kept = continues && !empty && self.keep_shown(content, reasoning, cancelled)?;
 
                 if wait.is_some() && shown && !kept {
@@ -482,16 +486,18 @@ impl Machine {
         self.rest(now)
     }
 
-    /// Records a broken reply's text without calls. Anthropic keeps that text
-    /// only on cancellation, when a new prompt will follow it.
+    /// Records a broken reply's text without calls. Backends that refuse a
+    /// request ending in an assistant turn keep shown text only on
+    /// cancellation, when a new prompt will follow it, and keep no reasoning.
     fn keep_shown(&mut self, content: String, reasoning: String, cancelled: bool) -> Result<bool> {
-        let wire = self.state.frame().expect("a turn has a frame").wire;
+        let frame = self.state.frame().expect("a turn has a frame");
+        let continues = frame.continues_broken();
 
-        if wire == Wire::AnthropicMessages && !cancelled {
+        if !continues && !cancelled {
             return Ok(false);
         }
 
-        let chat = wire == Wire::ChatCompletions;
+        let chat = continues && frame.wire == Wire::ChatCompletions;
         let reasoning = (chat && !reasoning.is_empty()).then_some(reasoning);
         if content.trim().is_empty() && reasoning.is_none() {
             return Ok(false);

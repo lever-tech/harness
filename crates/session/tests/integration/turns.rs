@@ -626,3 +626,131 @@ fn input_files_are_delivered_and_bounded_by_files_limit() {
     assert!(session.has(|effect| matches!(effect, Effect::Refused(_))));
     assert!(!session.log.iter().any(|r| matches!(r, Record::Input(_))));
 }
+
+#[test]
+fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop() {
+    use lh_core::conversation::Role;
+    use lh_session::machine::Exchange;
+
+    let gemini = || {
+        let mut log = opening();
+        if let Record::Frame(frame) = &mut log[1] {
+            frame.endpoint =
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into();
+        }
+        Session::resumed(auto(), log)
+    };
+
+    // Reasoning-only timeout (jq68ky) and partial-text truncation (2zfpbcsq)
+    // must both drop what was shown and retry without a trailing model turn.
+    for (error, delta, content, reasoning) in [
+        (
+            "RequestTimeout",
+            Delta::Reasoning("thinking".into()),
+            "",
+            "thinking",
+        ),
+        ("IncompleteStream", Delta::Text("half".into()), "half", ""),
+    ] {
+        let mut session = gemini();
+        session.prompt("go");
+
+        let (request, first) = session.request_body();
+        let first_len = first.messages.len();
+        session.feed(Input::Delta { request, delta });
+        session.effects.clear();
+        session.feed(Input::Replied {
+            request,
+            exchange: Box::new(Exchange {
+                content: content.into(),
+                reasoning: reasoning.into(),
+                ..failed(error, 200)
+            }),
+        });
+
+        assert!(
+            session.has(|effect| matches!(effect, Effect::Live(Live::Dropped))),
+            "{error}: live output must be dropped before retry"
+        );
+        assert!(
+            !session.kinds().contains(&"message:assistant".to_owned()),
+            "{error}: retry must not append a broken assistant message"
+        );
+
+        let wait = session
+            .machine
+            .deadline()
+            .expect("retry scheduled")
+            .since(session.now().at);
+        session.pass(wait);
+        session.effects.clear();
+        session.feed(Input::Tick);
+
+        let (second_id, second) = session.request_body();
+        assert_eq!(second.messages.len(), first_len, "{error}");
+        assert_eq!(
+            second.messages.last().unwrap().role,
+            Role::User,
+            "{error}: retry must not end with an assistant turn"
+        );
+
+        session.feed(Input::Replied {
+            request: second_id,
+            exchange: Box::new(answer("done")),
+        });
+        assert_eq!(outcome(&session), Outcome::Completed);
+        assert!(lh_session::fold::State::replay(&session.log).is_ok());
+    }
+
+    // Cancelling while only reasoning streamed records no empty assistant turn.
+    let mut session = gemini();
+    session.prompt("think");
+    let request = session.request();
+    session.feed(Input::Delta {
+        request,
+        delta: Delta::Reasoning("half thought".into()),
+    });
+    session.feed(Input::Stop);
+    session.feed(Input::Replied {
+        request,
+        exchange: Box::new(Exchange {
+            reasoning: "half thought".into(),
+            ..cancelled("")
+        }),
+    });
+    assert_eq!(outcome(&session), Outcome::Cancelled);
+    assert!(!session.kinds().contains(&"message:assistant".to_owned()));
+
+    // Cancelling after answer text streamed keeps the text without reasoning.
+    let mut session = gemini();
+    session.prompt("write");
+    let request = session.request();
+    session.feed(Input::Delta {
+        request,
+        delta: Delta::Reasoning("thought".into()),
+    });
+    session.feed(Input::Delta {
+        request,
+        delta: Delta::Text("Once".into()),
+    });
+    session.feed(Input::Stop);
+    session.feed(Input::Replied {
+        request,
+        exchange: Box::new(Exchange {
+            reasoning: "thought".into(),
+            ..cancelled("Once")
+        }),
+    });
+    assert_eq!(outcome(&session), Outcome::Cancelled);
+    let kept = session
+        .log
+        .iter()
+        .find_map(|record| match record {
+            Record::Message { message, .. } if message.role == Role::Assistant => Some(message),
+            _ => None,
+        })
+        .expect("shown text kept on cancel");
+    assert_eq!(kept.content.as_deref(), Some("Once"));
+    assert_eq!(kept.reasoning, None);
+    assert!(lh_session::fold::State::replay(&session.log).is_ok());
+}

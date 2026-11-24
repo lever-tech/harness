@@ -552,7 +552,7 @@ mod tests {
                 Reasoning::Text,
             ),
         ] {
-            let host = request::backend_host(endpoint);
+            let host = url::backend_host(endpoint);
             assert_eq!(request::reasoning(host.as_deref()), reasoning);
         }
     }
