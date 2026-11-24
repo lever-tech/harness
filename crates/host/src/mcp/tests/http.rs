@@ -84,21 +84,8 @@ fn wire(
     wire
 }
 fn install(config: &RemoteMcp, scripts: Vec<Vec<Vec<u8>>>) -> (Servers, Sent) {
-    let clock = Clock::test(None);
-    let sent = Arc::default();
-    let mut scripts = VecDeque::from(scripts);
-    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
-    let server = Server::remote_with(config, until, &clock, |dialect| {
-        Ok(Box::new(wire(
-            config,
-            dialect,
-            &clock,
-            scripts.pop_front().unwrap(),
-            &sent,
-        )))
-    })
-    .unwrap();
-    (servers_with(server, clock), sent)
+    let (clock, sent) = (Clock::test(None), Arc::default());
+    (serve(config, &clock, scripts, &sent, None), sent)
 }
 /// `server` installed as "remote".
 fn servers_with(server: Server, clock: Clock) -> Servers {
@@ -111,19 +98,21 @@ fn servers_with(server: Server, clock: Clock) -> Servers {
         .insert("remote".into(), slot);
     servers
 }
-/// One connection answering `responses` with `credentials`, installed as "remote".
+/// Connections answering `scripts` in turn, the first with `credentials`, installed as "remote".
 fn serve(
     config: &RemoteMcp,
     clock: &Clock,
-    mut responses: Vec<Vec<u8>>,
+    scripts: Vec<Vec<Vec<u8>>>,
     sent: &Sent,
-    credentials: Box<dyn Credentials>,
+    mut credentials: Option<Box<dyn Credentials>>,
 ) -> Servers {
     let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
-    let mut credentials = Some(credentials);
+    let mut scripts = VecDeque::from(scripts);
     let server = Server::remote_with(config, until, clock, |dialect| {
-        let mut http = wire(config, dialect, clock, std::mem::take(&mut responses), sent);
-        http.credentials(credentials.take().unwrap());
+        let mut http = wire(config, dialect, clock, scripts.pop_front().unwrap(), sent);
+        if let Some(credentials) = credentials.take() {
+            http.credentials(credentials);
+        }
         Ok(Box::new(http))
     })
     .unwrap();
@@ -863,7 +852,13 @@ fn rpc_error_message_is_sanitized_and_withheld_when_echoing_bearer_secret() {
     let credentials =
         credentials::Static(vec![("authorization".into(), format!("Bearer {secret}"))]);
     let responses = vec![discover(), listed(2), echoed];
-    let servers = serve(&config, &clock, responses, &sent, Box::new(credentials));
+    let servers = serve(
+        &config,
+        &clock,
+        vec![responses],
+        &sent,
+        Some(Box::new(credentials)),
+    );
     let Failure::Failed(reason) = call(&servers, &config, Map::new()).unwrap_err() else {
         panic!("expected Failure::Failed");
     };

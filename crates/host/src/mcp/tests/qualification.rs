@@ -80,9 +80,9 @@ fn non_authorization_credential_change_stops_before_dispatch() {
     let servers = serve(
         &config,
         &clock,
-        vec![discover(), listed(2)],
+        vec![vec![discover(), listed(2)]],
         &sent,
-        credentials,
+        Some(credentials),
     );
     assert_eq!(
         call(&servers, &config, Map::new()).unwrap_err(),
@@ -126,7 +126,7 @@ fn mid_session_oauth_refresh_rotates_bearer_without_dropping_session_and_guards_
             result(4, r#"{"content":[{"type":"text","text":"second"}]}"#),
             result(5, &leaked_body),
         ];
-        let servers = serve(&config, &clock, responses, &sent, credentials);
+        let servers = serve(&config, &clock, vec![responses], &sent, Some(credentials));
 
         // The first call uses the initial token and establishes session-1.
         calls_contain(&servers, &config, "first");
@@ -143,7 +143,7 @@ fn mid_session_oauth_refresh_rotates_bearer_without_dropping_session_and_guards_
         // One direct POST to the cached token_endpoint, no discovery.
         let oauth_sent = oauth_sent.lock().unwrap();
         assert_eq!(oauth_sent.len(), 1);
-        assert_eq!(oauth_sent[0].1, "https://issuer.invalid/token");
+        assert_eq!(oauth_sent[0].1, oauth::tests::ENDPOINT);
 
         // No re-initialize: session-1 stayed intact across the Bearer rotation.
         let sent = sent.lock().unwrap();
@@ -210,7 +210,13 @@ fn identity_change_or_credential_command_rotation_drops_session_and_reinitialize
             result(4, r#"{"content":[{"type":"text","text":"new-ok"}]}"#),
             result(5, &leaked),
         ];
-        let servers = serve(&config, &clock, responses, &sent, swapping(4, identities));
+        let servers = serve(
+            &config,
+            &clock,
+            vec![responses],
+            &sent,
+            Some(swapping(4, identities)),
+        );
 
         calls_contain(&servers, &config, "old-ok");
         calls_contain(&servers, &config, "new-ok");
@@ -273,7 +279,13 @@ fn current_dialect_bearer_rotation_succeeds_without_initialize_and_guards_old_an
             result(4, r#"{"content":[{"type":"text","text":"new-ok"}]}"#),
             result(5, &leaked),
         ];
-        let servers = serve(&config, &clock, responses, &sent, swapping(3, identities));
+        let servers = serve(
+            &config,
+            &clock,
+            vec![responses],
+            &sent,
+            Some(swapping(3, identities)),
+        );
 
         calls_contain(&servers, &config, "old-ok");
         calls_contain(&servers, &config, "new-ok");
@@ -327,9 +339,9 @@ fn malformed_or_non_bearer_authorization_rotation_is_rejected_and_reordering_doe
         let servers = serve(
             &config,
             &clock,
-            vec![discover(), listed(2)],
+            vec![vec![discover(), listed(2)]],
             &sent,
-            credentials,
+            Some(credentials),
         );
         assert_eq!(
             call(&servers, &config, Map::new()).unwrap_err(),
@@ -353,7 +365,7 @@ fn malformed_or_non_bearer_authorization_rotation_is_rejected_and_reordering_doe
         listed(2),
         result(3, "{}"),
     ];
-    let servers = serve(&config, &clock, responses, &sent, credentials);
+    let servers = serve(&config, &clock, vec![responses], &sent, Some(credentials));
     assert_eq!(call(&servers, &config, Map::new()).unwrap().get(), "{}");
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 4);
@@ -370,7 +382,13 @@ fn rotation_between_initialize_and_ack_reinitializes_without_duplicate_ack() {
         initialized(0, "session-new"),
         acked(),
     ];
-    serve(&config, &clock, responses, &sent, swapping(1, (None, None)));
+    serve(
+        &config,
+        &clock,
+        vec![responses],
+        &sent,
+        Some(swapping(1, (None, None))),
+    );
     let sent = sent.lock().unwrap();
     assert_eq!(
         methods(&sent),
@@ -402,7 +420,13 @@ fn reinitialize_failure_before_tool_call_is_not_rewritten_as_after_dispatch() {
         listed(2),
         unauthorized,
     ];
-    let servers = serve(&config, &clock, responses, &sent, swapping(3, (None, None)));
+    let servers = serve(
+        &config,
+        &clock,
+        vec![responses],
+        &sent,
+        Some(swapping(3, (None, None))),
+    );
 
     // Re-initialize returned 401 before tools/call was ever dispatched.
     assert_eq!(

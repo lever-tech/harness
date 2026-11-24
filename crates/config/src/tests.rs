@@ -583,7 +583,7 @@ fn schema_docs_and_limits_agree_with_shared_constants() {
         (
             "Server.timeout_s",
             format!("default {MCP_TIMEOUT_S} seconds"),
-            timeout.clone(),
+            timeout,
         ),
     ] {
         let (record, name) = field.split_once('.').unwrap();
