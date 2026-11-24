@@ -99,20 +99,8 @@ fn a_failed_turn_goes_on_with_the_context_it_had_and_no_new_message() {
 }
 
 #[test]
-fn a_stopped_reply_goes_on_from_what_it_showed() {
-    let mut session = Session::new(auto());
-
-    session.prompt("p");
-    stop_at(&mut session, "Once");
-    go_on(&mut session);
-
-    assert_eq!(sent(&session), ["p", "Once"]);
-    assert!(State::replay(&session.log).is_ok());
-}
-
-#[test]
-fn a_wire_that_would_take_broken_text_for_a_prefill_has_it_taken_out() {
-    for mut session in [anthropic(), gemini()] {
+fn a_stopped_reply_rewinds_partial_text_before_going_on_for_every_wire() {
+    for mut session in [Session::new(auto()), anthropic(), gemini()] {
         session.prompt("p");
         stop_at(&mut session, "Once");
         let records = session.log.len();

@@ -97,13 +97,13 @@ pub fn printed(
 }
 
 /// The key `command` prints, run on this machine in the config's directory,
-/// for at most `MCP_TIMEOUT_S`: never through the environment,
+/// for at most `API_KEY_TIMEOUT_S`: never through the environment,
 /// so the key stays here, and never in the project, so a relative helper
 /// path cannot be one the project put there.
 /// A failure names the profile and the field, never the command, which may
 /// hold a key inline; `lh auth token` exiting 5 asks for a new login.
 pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
-    let timeout = std::time::Duration::from_secs(lh_config::settings::MCP_TIMEOUT_S.into());
+    let timeout = std::time::Duration::from_secs(lh_config::settings::API_KEY_TIMEOUT_S.into());
     let dir = cfg.path.parent().unwrap_or(Path::new("/"));
     command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock).map_err(
         |error| {

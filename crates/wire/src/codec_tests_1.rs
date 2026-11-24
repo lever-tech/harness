@@ -15,7 +15,7 @@ fn a_reply_goes_back_as_it_came_while_its_reasoning_says_the_same() {
             // sends the reasoning back.
             let next = send("m", &history);
             let key = match wire {
-                Wire::OpenaiResponses => "input",
+                Wire::OpenaiResponses | Wire::GeminiInteractions => "input",
                 _ => "messages",
             };
             let (was, now) = (first.body[key].to_string(), next.body[key].to_string());
@@ -29,6 +29,7 @@ fn a_reply_goes_back_as_it_came_while_its_reasoning_says_the_same() {
                     Wire::ChatCompletions => "reasoning.encrypted",
                     Wire::OpenaiResponses => "encrypted_content",
                     Wire::AnthropicMessages => "redacted_thinking",
+                    Wire::GeminiInteractions => "sig-opaque",
                 };
                 assert!(now.contains(marker), "{wire:?}");
             }
@@ -53,7 +54,7 @@ fn a_reply_goes_back_as_it_came_while_its_reasoning_says_the_same() {
                 Wire::ChatCompletions => {
                     history[at].provider_state.is_some() && reasoning.is_empty()
                 }
-                Wire::AnthropicMessages => false,
+                Wire::AnthropicMessages | Wire::GeminiInteractions => false,
             };
             assert_eq!(other.unsent, sealed as usize, "{wire:?}");
         }
@@ -119,6 +120,13 @@ fn tool_history_with_viewed_media_projects_across_all_wires() {
                             ids(&blocks, "type", "tool_result", "tool_use_id"),
                         )
                     }
+                    Wire::GeminiInteractions => {
+                        let input = list("input");
+                        (
+                            ids(&input, "type", "function_call", "id"),
+                            ids(&input, "type", "function_result", "call_id"),
+                        )
+                    }
                 };
                 assert_eq!(uses, results, "{origin:?} -> {target:?}");
                 assert_eq!(uses.len(), reply.calls.len());
@@ -162,6 +170,18 @@ fn tool_history_with_viewed_media_projects_across_all_wires() {
                         assert!(blocks[count]["text"].as_str().unwrap().contains(uses[0]));
                         assert_eq!(blocks[count + 1]["type"], "image");
                     }
+                    Wire::GeminiInteractions => {
+                        let input = list("input");
+                        let output = input
+                            .iter()
+                            .find(|item| item["type"] == "function_result")
+                            .unwrap();
+                        assert_eq!(output["call_id"], uses[0]);
+                        let parts = &output["result"];
+                        assert_eq!(len(parts), 2);
+                        assert_eq!(parts[0], json!({"type":"text","text":"out"}));
+                        assert_eq!(parts[1]["type"], "image");
+                    }
                 }
                 let encoded = body.to_string();
                 let shown = encoded.contains("image/png") && encoded.contains("AAAA");
@@ -203,5 +223,14 @@ fn random_anthropic_replies_decode_whole_from_any_pieces() {
         let reply = reply(rng);
         let stream = anthropic(rng, &reply);
         check::<anthropic::Decoder>(rng, &reply, &stream);
+    });
+}
+
+#[test]
+fn random_gemini_replies_decode_whole_from_any_pieces() {
+    fuzz!(500, |rng| {
+        let reply = reply(rng);
+        let stream = gemini_stream(rng, &reply);
+        check::<gemini::Decoder>(rng, &reply, &stream);
     });
 }

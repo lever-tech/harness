@@ -193,13 +193,24 @@ impl App {
 
             (Argument::Effort, _) => {
                 let now = glance.effort.unwrap_or(Effort::Default);
-                let items = Effort::ALL.map(|effort| {
-                    let aside = if effort == now { "now" } else { "" };
+                let offered = self
+                    .view
+                    .mirror
+                    .runtime
+                    .efforts
+                    .as_deref()
+                    .unwrap_or(&Effort::ALL);
+                let items: Vec<_> = offered
+                    .iter()
+                    .copied()
+                    .map(|effort| {
+                        let aside = if effort == now { "now" } else { "" };
 
-                    item(effort.label(), "", aside.into(), Choice::Effort(effort))
-                });
+                        item(effort.label(), "", aside.into(), Choice::Effort(effort))
+                    })
+                    .collect();
 
-                listed("effort", items.into())
+                listed("effort", items)
             }
 
             // What the grant holds of the tool, each as it is now. With

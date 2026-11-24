@@ -403,18 +403,30 @@ fn summary_usage_does_not_replace_the_context_measurement_and_frame_clears_it() 
 }
 
 #[test]
-fn retry_cannot_send_oversized_partial_output() {
+fn retry_drops_oversized_partial_output_while_cancelled_text_still_respects_window() {
     let mut cfg = auto();
     cfg.context_tokens = Some(1000);
-    let mut session = Session::new(cfg);
+    let mut session = Session::new(cfg.clone());
     session.prompt("task");
     let mut failure = failed("IncompleteStream", 200);
     failure.content = "partial ".repeat(2000);
     session.reply(failure);
     session.pass(500);
     session.feed(Input::Tick);
-    assert_eq!(outcome(&session), Outcome::Failed);
-    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+    // Dropping partial output on retry keeps the next attempt inside the window.
+    assert!(session.has(|effect| matches!(effect, Effect::Request { .. })));
+
+    // An explicit cancel keeps shown answer text, so a follow-up prompt cannot
+    // exceed the context window.
+    let mut cancelled = Session::new(cfg);
+    cancelled.prompt("task");
+    cancelled.feed(Input::Stop);
+    let mut stopped = failed("Cancelled", 200);
+    stopped.content = "partial ".repeat(2000);
+    cancelled.reply(stopped);
+    cancelled.prompt("next");
+    assert_eq!(outcome(&cancelled), Outcome::Failed);
+    assert!(!cancelled.has(|effect| matches!(effect, Effect::Request { .. })));
 }
 
 #[test]

@@ -63,18 +63,17 @@ impl Machine {
     }
 
     /// Whether the context waits for the model, and the record to go back
-    /// to first. A prompt or a call's result waits for it. So does text a
-    /// reply broke off at: backends that continue a broken reply go on from
-    /// it, and those that refuse a trailing assistant turn have it taken out.
+    /// to first. A prompt or a call's result waits for it. A cancelled reply's
+    /// partial assistant text is always rewound before retrying so no backend
+    /// receives a trailing assistant turn.
     pub(super) fn resumable(&self) -> Option<Option<Seq>> {
-        let frame = self.state.frame()?;
+        self.state.frame()?;
         let tail = self.state.context().last()?;
 
         match tail.message.role {
             Role::User | Role::Tool => Some(None),
             Role::Assistant if !self.state.broken(tail.source) => None,
-            Role::Assistant if frame.continues_broken() => Some(None),
-            Role::Assistant => Some(self.before(tail)),
+            Role::Assistant => self.before(tail).map(Some),
             Role::System => None,
         }
     }

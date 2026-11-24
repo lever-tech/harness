@@ -489,5 +489,80 @@ class PrivacyTest(unittest.TestCase):
                 self.assertIn(phrase, out)
 
 
+
+
+class ProviderHealthTest(unittest.TestCase):
+    """Per-(wire, host, model) timeouts, latency percentiles, and 400-after-retry."""
+
+    def test_provider_health_tracks_timeouts_gaps_and_400_after_retry(self):
+        with tempfile.TemporaryDirectory() as place:
+            records = [
+                {"type": "session", "version": audit.VERSION, "directory": "/tmp", "created_ms": 1},
+                {
+                    "type": "frame",
+                    "endpoint": "https://generativelanguage.googleapis.com/v1/interactions?secret=NOPE",
+                    "wire": "gemini_interactions",
+                    "model": "gemini-4-neon",
+                },
+                started(),
+                {
+                    "type": "attempt",
+                    "purpose": "reply",
+                    "http_status": 0,
+                    "error": "RequestTimeout",
+                    "ms": 60000,
+                },
+                {
+                    "type": "attempt",
+                    "purpose": "reply",
+                    "http_status": 200,
+                    "error": "RequestTimeout",
+                    "ms": 120000,
+                    "output_ms": 2000,
+                },
+                {
+                    "type": "attempt",
+                    "purpose": "reply",
+                    "http_status": 400,
+                    "error": "HttpStatus",
+                    "ms": 500,
+                },
+                done(outcome="failed", failure={"error": "HttpStatus"}),
+                started(),
+                {
+                    "type": "attempt",
+                    "purpose": "reply",
+                    "http_status": 200,
+                    "ms": 8000,
+                    "output_ms": 1500,
+                    "answer_ms": 6500,
+                    "usage": usage(prompt=100, completion=20),
+                },
+                done(),
+            ]
+            State(place).write(SESSION, records)
+            status, out, err = run(place, "--json")
+            self.assertEqual(status, 0, err)
+            self.assertNotIn("secret=NOPE", out)
+            report = json.loads(out)
+            key = "gemini_interactions generativelanguage.googleapis.com gemini-4-neon"
+            self.assertIn(key, report["providers"])
+            health = report["providers"][key]
+            self.assertEqual(health["attempts"], 4)
+            self.assertEqual(health["errors"], 3)
+            self.assertEqual(health["timeout_status_0"], 1)
+            self.assertEqual(health["timeout_status_200"], 1)
+            self.assertEqual(health["http_400_after_retry"], 1)
+            self.assertEqual(health["ms_max"], 120000)
+            self.assertEqual(health["gap_ms_p95"], 5000)
+
+            status, text_out, err = run(place)
+            self.assertEqual(status, 0, err)
+            self.assertNotIn("secret=NOPE", text_out)
+            self.assertIn(f"provider {key}:", text_out)
+            self.assertIn("timeouts 0=1/200=1", text_out)
+            self.assertIn("400-after-retry 1", text_out)
+
+
 if __name__ == "__main__":
     unittest.main()

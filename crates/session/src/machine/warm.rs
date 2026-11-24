@@ -87,7 +87,7 @@ pub(super) fn frame(current: &Frame) -> Frame {
 /// reads of it. Responses takes no fewer than sixteen.
 fn least(wire: Wire) -> u32 {
     match wire {
-        Wire::ChatCompletions | Wire::AnthropicMessages => 1,
+        Wire::ChatCompletions | Wire::AnthropicMessages | Wire::GeminiInteractions => 1,
         Wire::OpenaiResponses => 16,
     }
 }

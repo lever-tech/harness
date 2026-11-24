@@ -1,0 +1,10 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","refusal":"","reasoning":"","reasoning_details":[{"type":"reasoning.text","index":0,"text":"Step one. "}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"refusal":"","reasoning":"","reasoning_details":[{"type":"reasoning.text","index":0,"text":"Step two.","signature":"sig_or"}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"refusal":"","content":"Done."},"finish_reason":"stop"}]}
+
+data: {"choices":[{"index":0,"delta":{"refusal":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":20,"total_tokens":220,"cost":0.0012}}
+
+data: [DONE]
+

@@ -307,3 +307,53 @@ fn a_partial_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
         assert_eq!(reply.message.content.as_deref(), Some("answer"));
     }
 }
+
+#[test]
+fn completed_errors_top_level_request_id_unknown_items_and_benign_enrichments() {
+    // 1. response.completed carrying an embedded error propagates ProviderError + details.
+    let completed_err = [
+        json!({"type":"response.created","response":{"id":"r1"}}),
+        json!({"type":"response.completed","request_id":"req_outer","response":{
+            "id":"r1","status":"completed",
+            "error":{"code":"server_error","message":"backend hiccup"}
+        }}),
+    ];
+    let mut dec = Decoder::default();
+    let err = crate::decode(&mut dec, events(&completed_err).as_bytes(), &mut |_, _| Ok(())).unwrap_err();
+    assert_eq!(err.name(), Error::PROVIDER_ERROR);
+    let failure = dec.provider().expect("provider failure");
+    assert_eq!(failure.code.as_deref(), Some("server_error"));
+    assert_eq!(failure.request_id.as_deref(), Some("req_outer"));
+
+    // 2. response.failed preserves top-level request_id as well as nested response.error.
+    let failed = [
+        json!({"type":"response.failed","request_id":"req_fail","response":{
+            "id":"r2","error":{"code":"insufficient_quota","message":"no credit"}
+        }}),
+    ];
+    let mut dec = Decoder::default();
+    let err = crate::decode(&mut dec, events(&failed).as_bytes(), &mut |_, _| Ok(())).unwrap_err();
+    assert_eq!(err.name(), Error::PROVIDER_ERROR);
+    let failure = dec.provider().expect("provider failure");
+    assert_eq!(failure.code.as_deref(), Some("insufficient_quota"));
+    assert_eq!(failure.request_id.as_deref(), Some("req_fail"));
+
+    // 3. Unknown auxiliary items and benign metadata enrichments succeed.
+    let reasoning_done = json!({"id":"rs_1","type":"reasoning","status":"in_progress","summary":[],"encrypted_content":null});
+    let reasoning_final = json!({"id":"rs_1","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"thought"}],"encrypted_content":"enc_blob"});
+    let aux_item = json!({"id":"ws_1","type":"web_search_call","status":"completed"});
+    let msg_done = json!({"id":"m_1","type":"message","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"hi"}],"annotations":[]});
+    let msg_final = json!({"id":"m_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi"}],"annotations":[{"type":"url_citation"}]});
+    let stream_events = [
+        json!({"type":"response.created","response":{"id":"r3"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning_done}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"id":"ws_1","type":"web_search_call"}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":aux_item}),
+        json!({"type":"response.output_item.added","output_index":2,"item":{"id":"m_1","type":"message","role":"assistant","content":[]}}),
+        json!({"type":"response.output_item.done","output_index":2,"item":msg_done}),
+        json!({"type":"response.completed","response":{"id":"r3","status":"completed","output":[reasoning_final, aux_item, msg_final]}}),
+    ];
+    let reply = decoder(&events(&stream_events)).unwrap().result().unwrap();
+    assert_eq!(reply.message.content.as_deref(), Some("hi"));
+}

@@ -12,7 +12,7 @@ use crate::{
 use lh_core::{
     conversation::{Message, Role},
     error::{Error, Fact, Result},
-    model::{ModelResult, Wire},
+    model::ModelResult,
     record::{Attempt, Failure, Purpose},
     status::{Phase, Retry},
     time::Moment,
@@ -378,17 +378,18 @@ impl Machine {
             Err(error) => error,
         };
 
-        // What a broken stream showed stays, so the next attempt continues
-        // from what the user saw. An empty reply showed nothing worth it.
+        // Retries never persist a broken assistant turn: keeping partial output
+        // busts prompt caches and fails with HTTP 400 on backends that refuse
+        // trailing assistant turns (Anthropic, Gemini, gateways). Only an
+        // explicit cancellation keeps shown answer text for a following prompt.
         match purpose {
             Purpose::Reply => {
-                let continues = wait.is_some() || cancelled;
-                let empty = error.name() == Error::EMPTY_RESPONSE;
                 let shown =
                     requesting.streamed || !content.trim().is_empty() || !reasoning.is_empty();
-                let kept = continues && !empty && self.keep_shown(content, reasoning, cancelled)?;
 
-                if wait.is_some() && shown && !kept {
+                if cancelled {
+                    self.keep_shown(content)?;
+                } else if wait.is_some() && shown {
                     self.effects.push(Effect::Live(Live::Dropped));
                 }
             }
@@ -486,27 +487,13 @@ impl Machine {
         self.rest(now)
     }
 
-    /// Records a broken reply's text without calls. Backends that refuse a
-    /// request ending in an assistant turn keep shown text only on
-    /// cancellation, when a new prompt will follow it, and keep no reasoning.
-    fn keep_shown(&mut self, content: String, reasoning: String, cancelled: bool) -> Result<bool> {
-        let frame = self.state.frame().expect("a turn has a frame");
-        let continues = frame.continues_broken();
-
-        if !continues && !cancelled {
-            return Ok(false);
+    /// Records a cancelled reply's shown answer text without calls or reasoning
+    /// so a following user prompt sees what was read before stopping.
+    fn keep_shown(&mut self, content: String) -> Result<()> {
+        if content.trim().is_empty() {
+            return Ok(());
         }
 
-        let chat = continues && frame.wire == Wire::ChatCompletions;
-        let reasoning = (chat && !reasoning.is_empty()).then_some(reasoning);
-        if content.trim().is_empty() && reasoning.is_none() {
-            return Ok(false);
-        }
-
-        let mut message = Message::text(Role::Assistant, content);
-        message.reasoning = reasoning;
-        self.message(message)?;
-
-        Ok(true)
+        self.message(Message::text(Role::Assistant, content))
     }
 }

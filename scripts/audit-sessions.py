@@ -31,10 +31,11 @@ import math
 import os
 import stat
 import sys
+from urllib.parse import urlsplit
 
 # The log format this auditor reads: `VERSION` in
 # `crates/session/src/record.rs`, which a format change bumps.
-VERSION = 30
+VERSION = 31
 
 # Every record a v30 log may hold, as `Record` names them. One of another type
 # is no record this auditor knows, and is counted rather than read.
@@ -174,6 +175,78 @@ class Counter:
 
     def render(self):
         return {key: count for key, count in sorted(self.counts.items())}
+
+
+def host_label(value):
+    """Extract only the sanitized hostname from an HTTP(S) endpoint URL."""
+    if not isinstance(value, str) or not value:
+        return UNKNOWN
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return OTHER
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return OTHER
+    return label(parsed.hostname)
+
+
+def percentile(samples, pct):
+    """Nearest-rank integer percentile of a list of non-negative ints."""
+    if not samples:
+        return 0
+    ordered = sorted(samples)
+    idx = max(0, min(len(ordered) - 1, math.ceil(pct / 100.0 * len(ordered)) - 1))
+    return ordered[idx]
+
+
+class ProviderHealth:
+    """Per-(wire, host, model) latency, stall, and retry-cascade counters."""
+
+    def __init__(self):
+        self.attempts = 0
+        self.errors = 0
+        self.timeout_status_0 = 0
+        self.timeout_status_200 = 0
+        self.http_400_after_retry = 0
+        self.ms = []
+        self.output_ms = []
+        self.gap_ms = []
+
+    def record(self, record, named, status, after_transient):
+        self.attempts += 1
+        if named is not None and named != CANCELLED:
+            self.errors += 1
+            if named == "RequestTimeout":
+                if status == 0:
+                    self.timeout_status_0 += 1
+                elif status == 200:
+                    self.timeout_status_200 += 1
+        if status == 400 and after_transient:
+            self.http_400_after_retry += 1
+        dur = record.get("ms")
+        if isinstance(dur, int) and not isinstance(dur, bool) and dur >= 0:
+            self.ms.append(dur)
+        out_ms = record.get("output_ms")
+        if isinstance(out_ms, int) and not isinstance(out_ms, bool) and out_ms >= 0:
+            self.output_ms.append(out_ms)
+            ans_ms = record.get("answer_ms")
+            if isinstance(ans_ms, int) and not isinstance(ans_ms, bool) and ans_ms >= out_ms:
+                self.gap_ms.append(ans_ms - out_ms)
+
+    def render(self):
+        return {
+            "attempts": self.attempts,
+            "errors": self.errors,
+            "timeout_status_0": self.timeout_status_0,
+            "timeout_status_200": self.timeout_status_200,
+            "http_400_after_retry": self.http_400_after_retry,
+            "ms_p50": percentile(self.ms, 50),
+            "ms_p95": percentile(self.ms, 95),
+            "ms_max": max(self.ms) if self.ms else 0,
+            "output_ms_p95": percentile(self.output_ms, 95),
+            "gap_ms_p95": percentile(self.gap_ms, 95),
+            "gap_ms_max": max(self.gap_ms) if self.gap_ms else 0,
+        }
 
 
 class Totals:
@@ -383,6 +456,7 @@ class Audit:
         self.totals = Totals()
         self.models = {}
         self.profiles = {}
+        self.providers = {}
         self.compaction_edits = 0
         self.summary_attempts = 0
         self.compaction_ms = 0
@@ -451,6 +525,7 @@ class Audit:
             "cost": total["cost"],
             "models": {key: self.models[key].render() for key in sorted(self.models)},
             "profiles": {key: self.profiles[key].render() for key in sorted(self.profiles)},
+            "providers": {key: self.providers[key].render() for key in sorted(self.providers)},
             "compaction": {
                 "edits": self.compaction_edits,
                 "summary_attempts": self.summary_attempts,
@@ -468,6 +543,13 @@ def totals_of(table, key):
     """The totals of one model or profile, made when first seen."""
     if key not in table:
         table[key] = Totals()
+    return table[key]
+
+
+def health_of(table, key):
+    """The provider-health bucket of one `(wire, host, model)`, made when first seen."""
+    if key not in table:
+        table[key] = ProviderHealth()
     return table[key]
 
 
@@ -507,9 +589,12 @@ def folded(audit, session_id, path, cap):
     audit.named.add(session_id)
     log = Log(path, cap)
     model = UNKNOWN
+    wire = UNKNOWN
+    host = UNKNOWN
     profile = UNKNOWN
     version = None
     open_turn = None
+    after_transient = False
     seconds = {}
 
     for index, record in enumerate(log):
@@ -521,13 +606,22 @@ def folded(audit, session_id, path, cap):
             audit.unknown_records += 1
         if kind == "attempt":
             audit.attempts += 1
-            if record.get("purpose") == "warm" or open_turn is None:
+            warm = record.get("purpose") == "warm" or open_turn is None
+            if warm:
                 # `lh warm` writes an attempt outside any turn.
                 audit.warm_attempts += 1
             else:
                 open_turn += 1
             took(audit, record, model, profile)
             status = whole(record.get("http_status"))
+            error = record.get("error")
+            named = name(error) if error is not None else None
+            provider_key = "{} {} {}".format(wire, host, model)
+            health_of(audit.providers, provider_key).record(
+                record, named, status, (not warm) and after_transient
+            )
+            if not warm:
+                after_transient = named is not None and transient(named, status)
             ended = whole(record.get("ended_unix_ms"))
             if status == 429:
                 audit.rate_limited += 1
@@ -538,6 +632,7 @@ def folded(audit, session_id, path, cap):
             if open_turn is not None:
                 audit.counted_turn(open_turn)
             open_turn = 0
+            after_transient = False
             audit.turns_started += 1
         elif kind == "done":
             if open_turn is None:
@@ -546,6 +641,7 @@ def folded(audit, session_id, path, cap):
                 audit.counted_turn(open_turn)
                 open_turn = None
                 audit.turns_done += 1
+            after_transient = False
             audit.outcomes.add(name(record.get("outcome")))
             timing = record.get("timing")
             if isinstance(timing, dict) and isinstance(timing.get("by_phase"), dict):
@@ -555,6 +651,8 @@ def folded(audit, session_id, path, cap):
                 audit.turn_errors.add(name(failure.get("error")))
         elif kind == "frame":
             model = label(record.get("model"))
+            wire = name(record.get("wire")) if record.get("wire") is not None else UNKNOWN
+            host = host_label(record.get("endpoint"))
         elif kind == "settings":
             profile = label(record.get("profile"))
         elif kind == "edit":
@@ -706,7 +804,7 @@ def usage_line(tokens, cost):
 
 def text(report):
     """The concise report, from the same facts `--json` prints."""
-    lines = ["v30 audit of lh session logs ({})".format(", ".join(report["roots"]))]
+    lines = ["v{} audit of lh session logs ({})".format(VERSION, ", ".join(report["roots"]))]
     sessions = report["sessions"]
     versions = ", ".join(
         "{} {}".format("v" + key if key.isdigit() else key, count)
@@ -714,8 +812,8 @@ def text(report):
     )
     # One version only says what the two counts beside it say.
     detail = "; " + versions if len(sessions["versions"]) > 1 else ""
-    lines.append("sessions: {:,} (v30 {:,}, older or unknown {:,}{})".format(
-        sessions["total"], sessions["current"], sessions["other"], detail))
+    lines.append("sessions: {:,} (v{} {:,}, older or unknown {:,}{})".format(
+        sessions["total"], VERSION, sessions["current"], sessions["other"], detail))
     counts = [
         ("torn tails", sessions["torn_tails"]),
         ("malformed lines", sessions["malformed_lines"]),
@@ -771,6 +869,21 @@ def text(report):
         for key, block in blocks.items():
             tokens, cost = usage_line(block["tokens"], block["cost"])
             lines.append("{} {}: {}, cost {}".format(section, key, tokens, cost))
+
+    for key, health in report["providers"].items():
+        lines.append(
+            "provider {}: attempts {:,}, errors {:,}, timeouts 0={:,}/200={:,}, "
+            "400-after-retry {:,}, p95_ms {:,}, p95_gap_ms {:,}".format(
+                key,
+                health["attempts"],
+                health["errors"],
+                health["timeout_status_0"],
+                health["timeout_status_200"],
+                health["http_400_after_retry"],
+                health["ms_p95"],
+                health["gap_ms_p95"],
+            )
+        )
 
     faults = dict(report["errors"]["attempts"])
     for key, count in report["errors"]["turns"].items():

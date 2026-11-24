@@ -940,3 +940,17 @@ fn a_streamed_error_keeps_its_words_nested_or_alone() {
     let result = crate::decode(&mut decoder, b"data: []\n\n".as_slice(), &mut |_, _| Ok(()));
     assert_eq!(result.unwrap_err().name(), "InvalidStream");
 }
+
+#[test]
+fn empty_refusal_and_empty_reasoning_do_not_break_or_shadow_fallback_fields() {
+    let chunks = [
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","refusal":"","reasoning":"","reasoning_content":"step 1"}}]}),
+        json!({"choices":[{"index":0,"delta":{"reasoning":"","reasoning_details":[{"type":"reasoning.text","index":0,"text":" step 2"}]}}]}),
+        json!({"choices":[{"index":0,"delta":{"content":"answer","refusal":""},"finish_reason":"stop"}]}),
+        json!({"choices":[{"index":0,"delta":{"refusal":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}),
+    ];
+    let reply = fed(&stream(&chunks)).result().unwrap();
+    assert_eq!(reply.message.content.as_deref(), Some("answer"));
+    assert_eq!(reply.message.reasoning.as_deref(), Some("step 1 step 2"));
+    assert_eq!(reply.usage.unwrap().completion_tokens, 5);
+}

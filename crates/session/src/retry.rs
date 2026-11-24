@@ -15,21 +15,21 @@ use std::ops::Range;
 /// reply the provider ended itself are final: the same request gets the
 /// same answer.
 pub const NETWORK: [&str; 7] = [
-    "LookupFailed",
-    "ConnectFailed",
-    "ConnectLimit",
-    "TransportFailed",
-    "RequestTimeout",
-    "IncompleteStream",
-    "Suspended",
+    Error::LOOKUP_FAILED,
+    Error::CONNECT_FAILED,
+    Error::CONNECT_LIMIT,
+    Error::TRANSPORT_FAILED,
+    Error::REQUEST_TIMEOUT,
+    Error::INCOMPLETE_STREAM,
+    Error::SUSPENDED,
 ];
 
 pub const PROVIDER: [&str; 5] = [
     Error::EMPTY_RESPONSE,
-    "ProviderError",
-    "InvalidToolCall",
-    "DuplicateToolCall",
-    "ToolLimit",
+    Error::PROVIDER_ERROR,
+    Error::INVALID_TOOL_CALL,
+    Error::DUPLICATE_TOOL_CALL,
+    Error::TOOL_LIMIT,
 ];
 
 /// HTTP statuses worth a repeat: every server fault, and a request the far
@@ -42,7 +42,7 @@ const WAKES: u32 = 32;
 
 pub fn transient(error: &Error, status: u16) -> bool {
     match error.name() {
-        "HttpStatus" => RETRYABLE_STATUS.contains(&status) || SERVER.contains(&status),
+        Error::HTTP_STATUS => RETRYABLE_STATUS.contains(&status) || SERVER.contains(&status),
         name => NETWORK.contains(&name) || PROVIDER.contains(&name),
     }
 }
@@ -72,7 +72,7 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            elapsed_ms: 10 * 60 * 1000,
+            elapsed_ms: 5 * 60 * 1000,
             base_ms: 500,
             ceiling_ms: 30 * 1000,
             offline_ms: 30 * 60 * 1000,

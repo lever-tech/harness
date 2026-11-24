@@ -103,6 +103,8 @@ task("ci", nix("flake", "check", args()))
 -- `mk run` opens the terminal client; `mk run -- auth login` (or `-- --config FILE`) passes
 -- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "-p", "lh", "--bin", "lh", "--", args()))
+-- Opt-in live conformance canary against a configured profile (strictly outside `mk check`).
+task("probe", cargo("run", "--offline", "--locked", "-p", "lh", "--example", "probe", "--", args()))
 
 -- The binary tests can check another build of lh: `mk test-bin` checks this worktree's debug build, and
 -- `LH_BIN=PATH mk test-bin` checks a build of your own.

@@ -88,6 +88,7 @@ fn a_warm_asks_for_the_least_answer_each_wire_takes() {
     for (wire, least) in [
         (Wire::ChatCompletions, 1),
         (Wire::AnthropicMessages, 1),
+        (Wire::GeminiInteractions, 1),
         // Responses takes no fewer than sixteen.
         (Wire::OpenaiResponses, 16),
     ] {
