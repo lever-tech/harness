@@ -43,20 +43,22 @@ impl Coordinator {
                     self.profiles = profiles;
                     self.profiles_dirty = true;
                 }
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
+                    let choices = self.profiles.iter().map(|p| (p.clone(), p.clone()));
+                    self.ask(command, Some(String::new()), choices.collect());
+                }
             }
             Down::Loadable { tag, files } => {
                 if self.loadable_tag == Some(tag) {
                     self.loadable_tag = None;
                     self.loadable = files.into_iter().filter(Loadable::spelled).collect();
-                    self.loadable_dirty = true;
                 }
             }
             Down::Recall { tag, mut prompts } => {
-                if self.recall_tag == Some(tag) {
-                    self.recall_tag = None;
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
                     prompts.truncate(RECALL_MOST);
-                    self.recall = prompts;
-                    self.recall_dirty = true;
+                    let choices = prompts.into_iter().map(|text| (text.clone(), text));
+                    self.ask(command, None, choices.collect());
                 }
             }
             Down::Done { tag } => self.on_replied(tag, None),
@@ -264,8 +266,7 @@ impl Coordinator {
                 }
 
                 let profile = &hot.tracked.mirror().glance.profile;
-                if !self.loadable_explicit
-                    && !profile.is_empty()
+                if !profile.is_empty()
                     && self.loadable_profile.as_deref() != Some(profile.as_str())
                     && self.loadable_tag.is_none()
                 {
@@ -279,7 +280,6 @@ impl Coordinator {
             self.loadable_profile = Some(profile.clone());
             self.loadable_tag = Some(tag);
             self.loadable.clear();
-            self.loadable_dirty = true;
             out.push(Up::Loadable { tag, profile });
         }
 

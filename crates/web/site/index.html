@@ -130,17 +130,8 @@
         <button id="palette-close" type="button" aria-label="Close">Close</button>
       </div>
     </div>
-    <input id="palette-query" type="search" autocomplete="off" spellcheck="false" placeholder="Filter commands…">
-    <ul id="palette-list" role="listbox" aria-label="Commands"></ul>
-    <form id="palette-form" hidden>
-      <p id="palette-prompt" class="palette-prompt"></p>
-      <input id="palette-input" type="text" autocomplete="off" spellcheck="false" hidden>
-      <div id="palette-choices" class="palette-choices" hidden></div>
-      <div class="controls">
-        <button id="palette-back" type="button">Back</button>
-        <button id="palette-confirm" type="submit">Run</button>
-      </div>
-    </form>
+    <input id="palette-query" type="search" autocomplete="off" spellcheck="false" aria-labelledby="palette-heading">
+    <ul id="palette-list" role="listbox" aria-labelledby="palette-heading"></ul>
   </dialog>
 </div>
 </body>
