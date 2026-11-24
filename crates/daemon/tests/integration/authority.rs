@@ -12,18 +12,14 @@ use lh_session::{
     protocol::Event,
     record::{Outcome, Record},
 };
-use lh_testkit::{Peer, chat, default_shell, profile, response, sh, tempdir, write};
-use serde_json::{Value, json};
+use lh_testkit::{
+    Peer, chat, default_shell, profile, response, sh, tempdir, tool_call as call, write,
+};
+use serde_json::json;
 use std::{
     sync::{Arc, mpsc},
     thread,
 };
-
-fn call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {
-    json!({"index": index, "id": id, "type": "function", "function": {
-        "name": tool, "arguments": arguments.to_string()
-    }})
-}
 
 fn grant(records: &[Record]) -> &Grant {
     records

@@ -335,6 +335,36 @@ pub fn events(values: &[Value]) -> String {
 pub fn call(index: usize, id: &str, command: &str) -> Value {
     json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":serde_json::to_string(&json!({"command":command})).unwrap()}})
 }
+/// One chat completions call of `tool` with `arguments`.
+pub fn tool_call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {
+    let arguments = arguments.to_string();
+    json!({"index":index,"id":id,"type":"function","function":{"name":tool,"arguments":arguments}})
+}
+/// The items of a captured request, whatever its wire.
+pub fn items(captured: &Captured) -> Vec<Value> {
+    let body = body(captured);
+    let items = body["messages"].as_array().or(body["input"].as_array());
+    let mut flat = Vec::new();
+    for item in items.unwrap() {
+        match (&body["system"], item["content"].as_array()) {
+            (Value::Array(_), Some(blocks)) => flat.extend(blocks.iter().cloned()),
+            _ => flat.push(item.clone()),
+        }
+    }
+    flat
+}
+/// The text a captured request gives as the result of call `id`.
+pub fn tool_result(captured: &Captured, id: &str) -> String {
+    let items = items(captured);
+    let found = items.iter().find(|item| {
+        item["tool_call_id"] == id
+            || (item["type"] == "function_call_output" && item["call_id"] == id)
+            || (item["type"] == "tool_result" && item["tool_use_id"] == id)
+    });
+    let found = found.unwrap_or_else(|| panic!("no result for {id}"));
+    let text = found.get("content").or(found.get("output")).unwrap();
+    text.as_str().unwrap().to_owned()
+}
 /// An OpenAI responses stream: the text "finished", or `calls`.
 pub fn responses(calls: Option<Value>) -> String {
     let mut values = vec![json!({"type":"response.created","response":{"id":"response-fixture"}})];

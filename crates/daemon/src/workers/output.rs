@@ -64,12 +64,18 @@ pub(super) fn agent(
     Ok(Message::tool(id, result, text))
 }
 
-fn put_answer(objects: &mut Option<Objects>, directory: &Path, answer: &str) -> Result<Ref> {
+/// Stores `bytes` in the session's `objects/`, opened on first use.
+pub(super) fn put(
+    objects: &mut Option<Objects>,
+    directory: &Path,
+    bytes: &[u8],
+    limit: u64,
+) -> Result<Ref> {
     let store = match objects {
         Some(store) => store,
         None => objects.insert(Objects::open(directory)?),
     };
-    store.put(answer.as_bytes(), VALUE_LIMIT, Kind::Bytes)
+    store.put(bytes, limit, Kind::Bytes)
 }
 
 fn render_wait(
@@ -79,18 +85,9 @@ fn render_wait(
     preface: Option<&str>,
     sections: &[Section],
 ) -> Result<(String, Option<Ref>, Vec<Part>)> {
-    let mut objects = None;
-
     if let [section] = sections {
         debug_assert!(preface.is_none(), "single-child wait cannot have a preface");
-        return render_single_wait(
-            &mut objects,
-            directory,
-            number,
-            store,
-            OUTPUT_BYTES,
-            section,
-        );
+        return render_single_wait(directory, number, store, OUTPUT_BYTES, section);
     }
 
     debug_assert!(
@@ -98,6 +95,7 @@ fn render_wait(
         "store is only valid for a single-child wait"
     );
 
+    let mut objects = None;
     let mut text = String::new();
     if let Some(preface) = preface {
         text.push_str(preface);
@@ -127,35 +125,31 @@ fn render_wait(
                 left -= 1;
                 text.push('\n');
 
-                if parts.len() < PARTS_LIMIT {
-                    debug_assert!(!parts.iter().any(|part: &Part| part.name == section.name));
-                    let value = put_answer(&mut objects, directory, answer)?;
+                // Past `PARTS_LIMIT` an answer is not stored: only `wait` gives it.
+                let stored = parts.len() < PARTS_LIMIT;
+                let reference = format!("{number}/{}", section.name);
+                if stored {
+                    let value = put(&mut objects, directory, answer.as_bytes(), VALUE_LIMIT)?;
                     parts.push(Part {
                         name: section.name.clone(),
                         value,
                     });
-                    let reference = format!("{number}/{}", section.name);
-                    if answer.len() <= share {
-                        text.push_str(answer);
-                        remaining -= answer.len();
-                    } else if share < MIN_INLINE_SHARE {
-                        text.push_str(&view(answer, 0, &reference));
-                    } else {
-                        remaining = remaining.saturating_sub(share);
-                        text.push_str(&view(answer, share, &reference));
-                    }
-                } else if answer.len() <= share {
+                }
+
+                if answer.len() <= share {
                     text.push_str(answer);
                     remaining -= answer.len();
-                } else if share < MIN_INLINE_SHARE {
+                } else if !stored {
                     text.push_str(&format!(
                         "[{} bytes omitted; {{\"wait\": [\"{}\"]}} gives the whole answer]",
                         answer.len(),
                         section.name
                     ));
+                } else if share < MIN_INLINE_SHARE {
+                    text.push_str(&view(answer, 0, &reference));
                 } else {
                     remaining = remaining.saturating_sub(share);
-                    text.push_str(&middle_cut_wait(answer, share, &section.name));
+                    text.push_str(&view(answer, share, &reference));
                 }
             }
         }
@@ -166,7 +160,6 @@ fn render_wait(
 }
 
 fn render_single_wait(
-    objects: &mut Option<Objects>,
     directory: &Path,
     number: usize,
     store: Option<&str>,
@@ -176,7 +169,7 @@ fn render_single_wait(
     let mut text = section.header.clone();
     let value = match &section.body {
         Some(Body::Answer(answer)) => {
-            let value = put_answer(objects, directory, answer)?;
+            let value = put(&mut None, directory, answer.as_bytes(), VALUE_LIMIT)?;
             let run = run(answer, keep);
             text.push('\n');
             match store {
@@ -208,46 +201,6 @@ fn run(text: &str, keep: usize) -> executor::Run {
 /// Renders a bounded middle-cut view of `text` referencing `reference`.
 pub(super) fn view(text: &str, keep: usize, reference: &str) -> String {
     run(text, keep).view(reference)
-}
-
-/// Middle-cuts an oversized answer that was not stored as a `Part` (past `PARTS_LIMIT`),
-/// keeping both start and end on valid UTF-8 boundaries with no stray blank line.
-fn middle_cut_wait(answer: &str, keep: usize, name: &str) -> String {
-    let head_budget = keep / 4;
-    let tail_budget = keep - head_budget;
-
-    let mut end = head_budget.min(answer.len());
-    while end > 0 && !answer.is_char_boundary(end) {
-        end -= 1;
-    }
-    if let Some(at) = answer[..end].rfind('\n') {
-        end = at + 1;
-    }
-
-    let mut start = answer.len().saturating_sub(tail_budget);
-    while start < answer.len() && !answer.is_char_boundary(start) {
-        start += 1;
-    }
-    if let Some(at) = answer[start..].find('\n') {
-        start += at + 1;
-    }
-    if start < end {
-        start = end;
-    }
-
-    let head = &answer[..end];
-    let tail = &answer[start..];
-    let omitted = start.saturating_sub(end);
-    let newline = if head.is_empty() || head.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    let tail_newline = if tail.is_empty() { "" } else { "\n" };
-
-    format!(
-        "{head}{newline}[{omitted} bytes omitted; {{\"wait\": [\"{name}\"]}} gives the whole answer]{tail_newline}{tail}"
-    )
 }
 
 /// A non-streaming effect's output, opened before the effect and synced before publication.

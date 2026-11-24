@@ -1020,9 +1020,9 @@ fn two_hundred_records_page_in_two_round_trips() {
 }
 
 #[test]
-fn read_before_enforces_byte_budget_and_line_limit_on_1_5_mib_and_15_mib_records() {
+fn reads_keep_to_their_byte_budget_record_limit_and_line_limit() {
     use lh_core::conversation::{Message, Role};
-    use lh_session::protocol::{Down, PAGE_RECORDS};
+    use lh_session::protocol::{Down, PAGE_BYTES, PAGE_RECORDS};
 
     let dir = Dir::new();
     let mut log = Log::create(&dir.0).unwrap();
@@ -1030,66 +1030,51 @@ fn read_before_enforces_byte_budget_and_line_limit_on_1_5_mib_and_15_mib_records
         log.append(record).unwrap();
     }
 
-    // Append a 15 MiB record followed by a 1.5 MiB record.
-    let fifteen_mib = "a".repeat(15 * 1024 * 1024);
-    let one_half_mib = "b".repeat(1_500 * 1024);
-    log.append(&Record::Message {
+    // One record past `PAGE_BYTES`, then two that pass it together, though
+    // far fewer than `PAGE_RECORDS`.
+    let text = |fill: &str, bytes: usize| Record::Message {
         input: None,
-        message: Box::new(Message::text(Role::User, fifteen_mib)),
-    })
-    .unwrap();
-    log.append(&Record::Message {
-        input: None,
-        message: Box::new(Message::text(Role::User, one_half_mib)),
-    })
-    .unwrap();
-    let total = log.len();
-    assert_eq!(total, 4);
+        message: Box::new(Message::text(Role::User, fill.repeat(bytes))),
+    };
+    log.append(&text("a", PAGE_BYTES + 1024)).unwrap();
+    log.append(&text("b", PAGE_BYTES / 2 + 1024)).unwrap();
+    log.append(&text("c", PAGE_BYTES / 2 + 1024)).unwrap();
+    let len = log.len();
+    assert_eq!(len, 5);
 
-    // Walking backward from the end takes the 1.5 MiB record (fits in 2 MiB)
-    // and stops before the 15 MiB record so the combined page never breaches
-    // PAGE_BYTES or LINE_LIMIT.
-    let (from_1, page_1) = log
-        .read_before(total, PAGE_RECORDS, lh_session::protocol::PAGE_BYTES)
+    // Backward, a page holds at least one record, and fits one line.
+    let mut pages = Vec::new();
+    let mut before = len;
+    while before > 0 {
+        let (from, page) = log.read_before(before, PAGE_RECORDS, PAGE_BYTES).unwrap();
+        pages.push((from, page.len()));
+        let line = serde_json::to_vec(&Down::Page {
+            tag: 1,
+            session: "s1".into(),
+            from,
+            records: page.into_iter().map(Arc::new).collect(),
+        })
         .unwrap();
-    assert_eq!(from_1, 3);
-    assert_eq!(page_1.len(), 1);
-    let line_1 = serde_json::to_vec(&Down::Page {
-        tag: 1,
-        session: "s1".into(),
-        from: from_1,
-        records: page_1.into_iter().map(Arc::new).collect(),
-    })
-    .unwrap();
-    assert!(line_1.len() <= lh_daemon::socket::LINE_LIMIT);
+        assert!(line.len() <= lh_daemon::socket::LINE_LIMIT);
+        before = from;
+    }
+    assert_eq!(pages, [(4, 1), (3, 1), (2, 1), (0, 2)]);
 
-    // Walking backward again takes the 15 MiB record by itself (always >= 1
-    // record even when it exceeds PAGE_BYTES), and stops before earlier records.
-    let (from_2, page_2) = log
-        .read_before(from_1, PAGE_RECORDS, lh_session::protocol::PAGE_BYTES)
-        .unwrap();
-    assert_eq!(from_2, 2);
-    assert_eq!(page_2.len(), 1);
-    let line_2 = serde_json::to_vec(&Down::Page {
-        tag: 2,
-        session: "s1".into(),
-        from: from_2,
-        records: page_2.into_iter().map(Arc::new).collect(),
-    })
-    .unwrap();
-    assert!(
-        line_2.len() <= lh_daemon::socket::LINE_LIMIT,
-        "15 MiB single-record page ({} bytes) must fit LINE_LIMIT ({})",
-        line_2.len(),
-        lh_daemon::socket::LINE_LIMIT,
-    );
+    // A limit of zero gives an empty page where it was asked.
+    let (from, page) = log.read_before(len, 0, PAGE_BYTES).unwrap();
+    assert_eq!(from, len);
+    assert!(page.is_empty());
 
-    // Walking backward a third time fetches the opening records [0, 2).
-    let (from_3, page_3) = log
-        .read_before(from_2, PAGE_RECORDS, lh_session::protocol::PAGE_BYTES)
-        .unwrap();
-    assert_eq!(from_3, 0);
-    assert_eq!(page_3.len(), 2);
+    // Forward: past the end is nothing, the end is empty, and what would
+    // pass the budget is refused whole.
+    let after = |after: u64| {
+        let read = log.read_after(after, PAGE_RECORDS, PAGE_BYTES).unwrap();
+        read.map(|records| records.len())
+    };
+    assert_eq!(after(len + 1), None);
+    assert_eq!(after(len), Some(0));
+    assert_eq!(after(2), None);
+    assert_eq!(after(len - 1), Some(1));
 }
 
 #[test]
@@ -1178,62 +1163,6 @@ fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_whe
     }
     assert!(mirror.history().nodes().is_empty());
     assert!(matches!(mirror.want(false), Some(Want::Read { .. })));
-}
-
-#[test]
-fn log_read_before_limit_zero_and_read_after_bounds() {
-    use lh_daemon::log::Log;
-    use lh_session::protocol::{PAGE_BYTES, PAGE_RECORDS};
-
-    let dir = Dir::new();
-    let mut log = Log::create(&dir.0).unwrap();
-
-    // Write 3 records totaling > PAGE_BYTES while well under PAGE_RECORDS.
-    let big = "a".repeat(PAGE_BYTES / 2 + 1024);
-    for i in 0..3u64 {
-        log.append(&Record::Message {
-            message: Box::new(lh_core::conversation::Message::text(
-                lh_core::conversation::Role::User,
-                format!("{i}:{big}"),
-            )),
-            input: None,
-        })
-        .unwrap();
-    }
-    let len = log.len();
-    assert_eq!(len, 3);
-    assert!((len as usize) < PAGE_RECORDS);
-
-    // read_before with limit == 0 returns an empty page anchored at `before`.
-    let (from, page) = log.read_before(len, 0, PAGE_BYTES).unwrap();
-    assert_eq!(from, len);
-    assert!(page.is_empty());
-
-    // read_after with after > len returns Ok(None).
-    assert!(
-        log.read_after(len + 1, PAGE_RECORDS, PAGE_BYTES)
-            .unwrap()
-            .is_none()
-    );
-
-    // read_after with after == len returns Ok(Some(empty)).
-    assert_eq!(
-        log.read_after(len, PAGE_RECORDS, PAGE_BYTES)
-            .unwrap()
-            .map(|records| records.len()),
-        Some(0),
-    );
-
-    // read_after with 3 records (< PAGE_RECORDS) whose bytes exceed PAGE_BYTES returns Ok(None).
-    assert!(
-        log.read_after(0, PAGE_RECORDS, PAGE_BYTES)
-            .unwrap()
-            .is_none()
-    );
-
-    // A single record fits within PAGE_BYTES and is returned.
-    let tail = log.read_after(len - 1, PAGE_RECORDS, PAGE_BYTES).unwrap();
-    assert_eq!(tail.map(|records| records.len()), Some(1));
 }
 
 #[test]
