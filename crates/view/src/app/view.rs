@@ -16,7 +16,7 @@ use lh_core::argv::Shell;
 use lh_front::Line;
 use lh_session::{
     client::{EventOutcome, Mirror, PageOutcome, WantStep, encoded_bytes},
-    protocol::{Event, PAGE_RECORDS, WireError},
+    protocol::{Event, WireError},
     record::{Record, Seq},
 };
 use std::{
@@ -72,7 +72,7 @@ pub(super) struct View {
 impl View {
     pub(super) fn new(session: String) -> Self {
         Self {
-            mirror: Mirror::new(session.clone(), PAGE_RECORDS),
+            mirror: Mirror::new(session.clone()),
             session,
             outline: Outline::default().with_tail_space(),
             zoom: page::Zoom::default(),
@@ -122,34 +122,18 @@ impl View {
         let told = match &event {
             Event::Record { record, .. } if in_order_record => match &**record {
                 Record::Withdrawn { inputs } => {
-                    let mut asked = BTreeSet::new();
-                    for id in inputs {
-                        if self.withdrawing.remove(id) {
-                            asked.insert(*id);
-                        }
-                    }
+                    let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
 
-                    // A failed or stopped turn appends `Done` (clearing `status`)
-                    // before withdrawing waiting prompts; withdrawal while a turn
-                    // is still running is manual, whether by this client or another.
-                    let manual = !asked.is_empty() || self.mirror.status.is_some();
-
-                    match withdrawn_own(&self.mirror.glance.queue, inputs, client, &asked) {
-                        Some(text) => {
-                            let restored = self.restore(text);
-                            Some(match (manual, restored) {
-                                (true, true) => "withdrawn: back in the draft".into(),
-                                (true, false) => "withdrawn".into(),
-                                (false, true) => {
-                                    "not sent, the turn did not end well: back in the draft".into()
-                                }
-                                (false, false) => {
-                                    "not sent, the turn did not end well: recall has it".into()
-                                }
-                            })
+                    given.map(|(text, manual)| match (manual, self.restore(text)) {
+                        (true, true) => "withdrawn: back in the draft".into(),
+                        (true, false) => "withdrawn".into(),
+                        (false, true) => {
+                            "not sent, the turn did not end well: back in the draft".into()
                         }
-                        None => None,
-                    }
+                        (false, false) => {
+                            "not sent, the turn did not end well: recall has it".into()
+                        }
+                    })
                 }
                 _ => None,
             },
@@ -329,10 +313,15 @@ impl View {
     }
 
     /// Asks the owner for what the mirror lacks, one request at a time,
-    /// under the next of the client's tags.
-    pub(super) fn want(&mut self, tag: &mut u64, intents: &mut Vec<Intent>) {
+    /// under the next of the client's tags. A prompt that may have gone with
+    /// an earlier connection goes again under its key, which the session
+    /// takes once.
+    pub(super) fn want(&mut self, tag: &mut u64, connections: u64, intents: &mut Vec<Intent>) {
         if self.resting {
             return;
+        }
+        if let Some(up) = self.mirror.replay_pending(tag, connections) {
+            intents.push(Intent::Send(up));
         }
 
         match self.mirror.want(tag, self.fetch != Fetch::None) {

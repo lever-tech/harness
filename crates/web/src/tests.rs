@@ -351,15 +351,22 @@ fn sections(answer: &Value) -> Vec<&'static str> {
         .collect()
 }
 
-/// A page that follows [`SESSION`], with the log's first record read back:
-/// the window begins the log, so nothing is asked for unasked.
-fn reach_selected(page: &mut Page) {
-    reach_selected_among(page, &[]);
+/// A page that follows [`SESSION`], with the log's first record read back
+/// (the window begins the log, so nothing is asked for unasked), then
+/// `records` from 1 on.
+fn page(records: impl IntoIterator<Item = Record>) -> Page {
+    let mut page = among(&[]);
+
+    for (seq, said) in (1..).zip(records) {
+        page.down(&record(seq, said));
+    }
+    page
 }
 
 /// The same, with other sessions in the list the page may choose instead.
-fn reach_selected_among(page: &mut Page, others: &[&str]) {
-    reach_online_among(page, others);
+fn among(others: &[&str]) -> Page {
+    let mut page = Page::new();
+    reach_online_among(&mut page, others);
     page.act(json!({"type": "select", "session": SESSION}));
 
     let answer = page.down(&head_of(SESSION, 1));
@@ -372,15 +379,21 @@ fn reach_selected_among(page: &mut Page, others: &[&str]) {
     let answer = page.down(&page_of(SESSION, tag, from, vec![session_header()]));
     assert_eq!(sent(&answer, "read").len(), 0, "the window begins the log");
     assert_eq!(answer["state"]["ready"], json!(true));
+    page
+}
+
+/// A page that has greeted the owner and has the list.
+fn online() -> Page {
+    let mut page = Page::new();
+    reach_online(&mut page);
+    page
 }
 
 #[test]
 fn only_an_accepted_record_names_the_successors_of_live_blocks() {
     use lh_session::machine::Delta;
 
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     let live = |delta| Down::Event {
         session: SESSION.into(),
         event: Event::Live(Live::Delta(delta)),
@@ -467,8 +480,7 @@ fn a_page_that_speaks_another_version_is_not_sent_anything_more() {
 
 #[test]
 fn a_created_draft_opens_before_it_is_saved_in_the_roster() {
-    let mut page = Page::new();
-    reach_online(&mut page);
+    let mut page = online();
 
     let answer = page.act(json!({"type": "create", "profile": "default", "directory": ""}));
     let create = sent(&answer, "create");
@@ -512,8 +524,7 @@ fn a_created_draft_opens_before_it_is_saved_in_the_roster() {
 
 #[test]
 fn a_prompt_is_one_line_under_one_key_and_the_record_that_takes_it_settles_it() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
 
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": "hello"}));
     assert_eq!(answer["submitted"], json!(true), "the send took the draft");
@@ -541,8 +552,7 @@ fn a_prompt_is_one_line_under_one_key_and_the_record_that_takes_it_settles_it() 
 
 #[test]
 fn a_loss_before_the_owner_took_the_prompt_keeps_it_and_sends_it_again_under_its_key() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     page.act(json!({"type": "send", "session": SESSION, "text": "still there?"}));
 
     let answer = page.act(json!({"type": "lost"}));
@@ -576,8 +586,7 @@ fn a_loss_before_the_owner_took_the_prompt_keeps_it_and_sends_it_again_under_its
 
 #[test]
 fn a_prompt_whose_outcome_cannot_be_told_is_kept_and_sent_again_by_hand() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     page.act(json!({"type": "send", "session": SESSION, "text": "did it land?"}));
     page.act(json!({"type": "lost"}));
 
@@ -607,8 +616,7 @@ fn a_prompt_whose_outcome_cannot_be_told_is_kept_and_sent_again_by_hand() {
 
 #[test]
 fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     let sent_answer = page.act(json!({"type": "send", "session": SESSION, "text": "all of it"}));
     let prompt_tag = sent(&sent_answer, "prompt")[0]["tag"].as_u64().unwrap();
 
@@ -638,9 +646,7 @@ fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
 
 #[test]
 fn an_approval_is_answered_once_and_a_control_from_before_is_no_consent() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     page.down(&record(2, called("c1")));
 
     let answer = page.down(&status(Phase::Approval));
@@ -720,9 +726,7 @@ fn an_approval_is_answered_once_and_a_control_from_before_is_no_consent() {
 
 #[test]
 fn a_stop_is_about_the_turn_showing_and_nothing_else() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
 
     let answer = page.down(&status(Phase::Thinking));
     assert_eq!(
@@ -744,8 +748,7 @@ fn a_stop_is_about_the_turn_showing_and_nothing_else() {
 
 #[test]
 fn continue_is_about_the_turn_the_log_ended_last() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
 
     let answer = page.down(&record(1, started(1)));
     assert_eq!(answer["state"]["continue_token"], json!(null));
@@ -780,8 +783,7 @@ fn continue_is_about_the_turn_the_log_ended_last() {
 
 #[test]
 fn continue_waits_for_the_prompt_in_flight() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
 
     page.down(&record(1, started(1)));
     page.down(&record(2, ended(1, "failed")));
@@ -823,8 +825,7 @@ fn a_page_for_a_session_no_longer_shown_changes_nothing() {
 
 #[test]
 fn a_row_that_is_not_in_the_list_is_no_session_to_follow() {
-    let mut page = Page::new();
-    reach_online(&mut page);
+    let mut page = online();
 
     let answer = page.act(json!({"type": "select", "session": "gone"}));
 
@@ -835,8 +836,7 @@ fn a_row_that_is_not_in_the_list_is_no_session_to_follow() {
 
 #[test]
 fn a_session_that_leaves_the_list_is_no_longer_shown() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
 
     let answer = page.down(&Down::Gone {
         sessions: vec![SESSION.into()],
@@ -849,8 +849,7 @@ fn a_session_that_leaves_the_list_is_no_longer_shown() {
 
 #[test]
 fn a_deleted_session_takes_its_prompt_back_and_frees_the_page_to_send() {
-    let mut page = Page::new();
-    reach_selected_among(&mut page, &["other"]);
+    let mut page = among(&["other"]);
     page.act(json!({"type": "send", "session": SESSION, "text": "did it land?"}));
 
     // Another session on screen is not another place for those words.
@@ -902,8 +901,7 @@ fn a_deleted_session_takes_its_prompt_back_and_frees_the_page_to_send() {
 
 #[test]
 fn a_prompt_taken_before_its_session_left_is_nothing_to_keep() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     page.act(json!({"type": "send", "session": SESSION, "text": "taken"}));
     page.down(&record(1, input(CLIENT, 1, "taken")));
 
@@ -927,8 +925,7 @@ fn a_prompt_taken_before_its_session_left_is_nothing_to_keep() {
 
 #[test]
 fn a_watch_snapshot_that_forgets_the_prompt_session_keeps_its_text() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     page.act(json!({"type": "send", "session": SESSION, "text": "did it land?"}));
     page.act(json!({"type": "lost"}));
 
@@ -954,8 +951,7 @@ fn a_watch_snapshot_that_forgets_the_prompt_session_keeps_its_text() {
 
 #[test]
 fn one_kept_prompt_waits_for_its_slot_and_loses_no_words() {
-    let mut page = Page::new();
-    reach_selected_among(&mut page, &["second", "third"]);
+    let mut page = among(&["second", "third"]);
     page.act(json!({"type": "send", "session": SESSION, "text": "first words"}));
     let answer = page.down(&Down::Gone {
         sessions: vec![SESSION.into()],
@@ -994,8 +990,7 @@ fn one_kept_prompt_waits_for_its_slot_and_loses_no_words() {
 
 #[test]
 fn a_create_the_connection_interrupted_is_not_sent_again() {
-    let mut page = Page::new();
-    reach_online(&mut page);
+    let mut page = online();
     page.act(json!({"type": "create", "profile": "default", "directory": "/tmp/x"}));
 
     let answer = page.act(json!({"type": "lost"}));
@@ -1013,8 +1008,7 @@ fn a_create_the_connection_interrupted_is_not_sent_again() {
 
 #[test]
 fn the_profiles_of_the_owner_are_read_when_a_page_asks() {
-    let mut page = Page::new();
-    reach_online(&mut page);
+    let mut page = online();
 
     let answer = page.act(json!({"type": "profiles"}));
     let ask = sent(&answer, "profiles");
@@ -1030,9 +1024,7 @@ fn the_profiles_of_the_owner_are_read_when_a_page_asks() {
 
 #[test]
 fn the_end_of_a_turn_is_seen_only_after_a_second_in_sight() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     page.down(&record(2, said("done")));
     let answer = page.down(&record(3, done(1)));
 
@@ -1079,9 +1071,7 @@ fn the_end_of_a_turn_is_seen_only_after_a_second_in_sight() {
 
 #[test]
 fn an_end_that_is_not_shown_is_no_end_to_count_seen() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     page.down(&record(2, said("late")));
     page.down(&record(3, done(1)));
 
@@ -1098,8 +1088,7 @@ fn an_end_that_is_not_shown_is_no_end_to_count_seen() {
 
 #[test]
 fn an_earlier_page_can_progress_without_adding_a_complete_turn_yet() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     let head = page.down(&head_of(SESSION, 13));
     let read = sent(&head, "read").pop().unwrap();
     let tag = read["tag"].as_u64().unwrap();
@@ -1147,8 +1136,7 @@ fn an_earlier_page_can_progress_without_adding_a_complete_turn_yet() {
 
 #[test]
 fn the_projection_is_bounded_and_says_when_earlier_cannot_help() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     let head = page.down(&head_of(SESSION, 9));
     let read = sent(&head, "read").pop().unwrap();
     let tag = read["tag"].as_u64().unwrap();
@@ -1193,9 +1181,7 @@ fn the_projection_is_bounded_and_says_when_earlier_cannot_help() {
 
 #[test]
 fn a_window_past_its_bound_keeps_its_records_and_stops_reading_back() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
 
     let mut seq = 2;
     for _ in 0..600 {
@@ -1282,8 +1268,7 @@ fn the_room_and_the_take_refuse_what_is_not_one_input() {
 
 #[test]
 fn an_unrecognized_owner_line_leaves_the_page_and_prompt_intact() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     let sent = page.act(json!({"type": "send", "session": SESSION, "text": "held"}));
     assert!(sent["submitted"].as_bool().unwrap());
 
@@ -1322,8 +1307,7 @@ fn a_line_may_arrive_with_the_line_feed_of_its_framing() {
 
 #[test]
 fn a_whole_draft_that_expands_in_json_still_fits_one_answer() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     let text = "\u{1}".repeat(lh_core::conversation::PROMPT_LIMIT);
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": text}));
     assert_eq!(answer["submitted"], true);
@@ -1341,9 +1325,7 @@ fn block(answer: &Value, id: &str) -> Value {
 
 #[test]
 fn a_call_block_states_what_it_ran_and_keeps_the_policy_it_was_asked_under() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     page.down(&record(
         2,
         record_of(json!({"type": "message", "message": {"role": "assistant", "tool_calls": [{
@@ -1384,9 +1366,7 @@ fn a_call_block_states_what_it_ran_and_keeps_the_policy_it_was_asked_under() {
 
 #[test]
 fn a_list_of_work_states_what_it_holds_where_the_page_shows_it_unfolded() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     page.down(&record(
         2,
         record_of(json!({"type": "message", "message": {"role": "assistant", "tool_calls": [
@@ -1419,9 +1399,7 @@ fn a_list_of_work_states_what_it_holds_where_the_page_shows_it_unfolded() {
 
 #[test]
 fn a_turn_end_carries_its_facts_and_its_ledger_apart() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     page.down(&record(2, said("done")));
     let answer = page.down(&record(3, done(1)));
 
@@ -1442,8 +1420,7 @@ fn a_turn_end_carries_its_facts_and_its_ledger_apart() {
 
 #[test]
 fn a_call_waiting_on_its_tool_claims_no_spawn_and_says_what_the_gate_allowed() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     page.down(&status(Phase::Tool));
     page.down(&record(1, started(1)));
     page.down(&record(2, called("a")));
@@ -1513,9 +1490,7 @@ fn connect_utc_offset_shifts_rendered_footer_times() {
 
 #[test]
 fn answer_passes_trimmed_deny_note_ignores_allow_note_and_bounds_length() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     page.down(&record(2, called("c1")));
     page.down(&status(Phase::Approval));
     let answer = page.down(&asked("c1"));
@@ -1571,8 +1546,7 @@ fn answer_passes_trimmed_deny_note_ignores_allow_note_and_bounds_length() {
 
 #[test]
 fn web_blocks_include_attached_media_labels() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
     let media = lh_core::media::Media {
         kind: lh_core::media::Kind::Png,
         bytes: 4096,
@@ -1609,8 +1583,7 @@ fn web_blocks_include_attached_media_labels() {
 
 #[test]
 fn offline_phase_renders_distinct_from_retrying() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
 
     let offline = page.down(&status(Phase::Offline));
     assert_eq!(
@@ -1699,8 +1672,7 @@ fn the_pooled_window_bytes_evict_an_inactive_mirror_or_trim_one_with_a_prompt() 
 }
 #[test]
 fn fault_retry_and_phase_labels_are_surfaced_in_state() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
+    let mut page = page([]);
 
     let req = page.down(&status(Phase::Requested));
     assert_eq!(
@@ -1756,9 +1728,7 @@ fn fault_retry_and_phase_labels_are_surfaced_in_state() {
 
 #[test]
 fn calling_preview_uses_shared_statement_without_web_override() {
-    let mut page = Page::new();
-    reach_selected(&mut page);
-    page.down(&record(1, started(1)));
+    let mut page = page([started(1)]);
     page.down(&status(Phase::Generating));
     let answer = page.down(&Down::Event {
         session: SESSION.into(),
@@ -1775,8 +1745,7 @@ fn calling_preview_uses_shared_statement_without_web_override() {
 
 #[test]
 fn lost_and_reconnect_with_multiple_hot_mirrors_and_background_pending() {
-    let mut page = Page::new();
-    reach_selected_among(&mut page, &["other"]);
+    let mut page = among(&["other"]);
 
     // Send a prompt on SESSION, then switch to "other" while it is still pending.
     page.act(json!({"type": "send", "session": SESSION, "text": "in flight"}));
@@ -1812,8 +1781,7 @@ fn lost_and_reconnect_with_multiple_hot_mirrors_and_background_pending() {
 
 #[test]
 fn gone_and_deleted_on_background_hot_mirror_leaves_and_strands_pending() {
-    let mut page = Page::new();
-    reach_selected_among(&mut page, &["other", "third"]);
+    let mut page = among(&["other", "third"]);
 
     // Populate "other" and send a prompt on SESSION, then switch to "other".
     page.act(json!({"type": "send", "session": SESSION, "text": "stranded bg"}));
@@ -1844,8 +1812,7 @@ fn gone_and_deleted_on_background_hot_mirror_leaves_and_strands_pending() {
 
 #[test]
 fn withdrawn_on_background_hot_mirror_and_on_gap() {
-    let mut page = Page::new();
-    reach_selected_among(&mut page, &["other"]);
+    let mut page = among(&["other"]);
 
     // Queue a prompt on SESSION, then switch to "other".
     page.down(&record(1, input(CLIENT, 1, "bg prompt")));
@@ -1925,8 +1892,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         ..Runtime::default()
     };
 
-    let mut page = Page::new();
-    reach_online(&mut page);
+    let mut page = online();
     page.act(json!({"type": "select", "session": SESSION}));
     let head = Event::Head {
         next: 0,
@@ -1965,8 +1931,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
 
 #[test]
 fn a_palette_command_runs_by_name_on_the_session_shown() {
-    let mut page = Page::new();
-    reach_online(&mut page);
+    let mut page = online();
 
     let none = run(&mut page, "warm", None);
     assert!(lines(&none).is_empty());
@@ -1980,6 +1945,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     reach_head(&mut page, glance, None);
 
     let switch = json!({"tool": "mcp", "name": "slack", "on": true});
+    let rewind = format!("{SESSION}:4!");
     let cases = [
         ("withdraw", None, json!({"type": "withdraw", "inputs": [7]})),
         (
@@ -1987,7 +1953,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             Some("  keep  "),
             json!({"type": "compact", "focus": "keep"}),
         ),
-        ("rewind", Some("4!"), json!({"type": "rewind", "to": 4})),
+        ("rewind", Some(&*rewind), json!({"type": "rewind", "to": 4})),
         (
             "name",
             Some("refactor"),
@@ -2018,11 +1984,6 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             Some(SESSION),
             json!({"type": "delete", "session": SESSION}),
         ),
-        (
-            "new",
-            Some("fast"),
-            json!({"type": "create", "profile": "fast", "directory": ""}),
-        ),
     ];
     for (name, arg, want) in cases {
         let lines = lines(&run(&mut page, name, arg));
@@ -2037,7 +1998,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
         (
             "rewind",
             Some("nope"),
-            "not rewound: that is not a record number",
+            "not rewound: that is no point of the session shown",
         ),
         ("edit", None, "there is no command edit"),
     ];
@@ -2070,7 +2031,9 @@ fn a_command_that_needs_something_asks_for_it() {
         name: Some("old".into()),
         ..Glance::default()
     };
-    glance.held.insert("mcp".into(), vec!["slack".into()]);
+    let held = (0..300).map(|at| format!("s{at}"));
+    let held = ["slack".to_owned()].into_iter().chain(held);
+    glance.held.insert("mcp".into(), held.collect());
     glance.off.insert("mcp".into(), ["slack".to_owned()].into());
     let prompt = record_of(json!({
         "type": "message",
@@ -2087,16 +2050,20 @@ fn a_command_that_needs_something_asks_for_it() {
     assert_eq!(ask("name", None), name);
     assert_eq!(ask("compact", None)["text"], "");
     assert_eq!(ask("effort", None)["choices"][5], json!(["high", "high"]));
+    // As many choices as are kept.
+    let held = ask("mcp", None)["choices"].clone();
+    assert_eq!(held[0], json!(["slack · off", "slack"]));
     assert_eq!(
-        ask("mcp", None)["choices"],
-        json!([["slack · off", "slack"]])
+        held.as_array().unwrap().len(),
+        crate::coordinator::CHOICES_MOST
     );
+    let point = format!("{SESSION}:0");
     assert_eq!(
         ask("rewind", None)["choices"],
-        json!([["first prompt", "0"]])
+        json!([["first prompt", point]])
     );
-    let sure = json!([["back to before this prompt", "0!"]]);
-    assert_eq!(ask("rewind", Some("0"))["choices"], sure);
+    let sure = json!([["back to before: first prompt", format!("{point}!")]]);
+    assert_eq!(ask("rewind", Some(&point))["choices"], sure);
     let delete = json!([[format!("delete {SESSION}"), SESSION]]);
     assert_eq!(ask("delete", None)["choices"], delete);
 
@@ -2143,7 +2110,7 @@ fn a_reply_finishes_what_a_command_began() {
         prompts,
     });
     let choices = recalled["ask"]["choices"].as_array().unwrap();
-    assert_eq!(choices.len(), crate::coordinator::RECALL_MOST);
+    assert_eq!(choices.len(), crate::coordinator::CHOICES_MOST);
     assert_eq!(choices[0], json!([format!("{}…", "y".repeat(100)), "0"]));
     assert_eq!(run(&mut page, "recall", Some("0"))["insert"], long);
 
@@ -2154,10 +2121,16 @@ fn a_reply_finishes_what_a_command_began() {
     });
     assert_eq!(created["state"]["selected"], "fork1");
     assert_eq!(run(&mut page, "before", None)["state"]["selected"], SESSION);
-    assert_eq!(
-        run(&mut page, "sessions", None)["state"]["selected"],
-        Value::Null
-    );
+
+    // A reply that comes once the person went elsewhere asks nothing.
+    let profiles = tag(&run(&mut page, "profile", None), "profiles");
+    let elsewhere = run(&mut page, "sessions", None);
+    assert_eq!(elsewhere["state"]["selected"], Value::Null);
+    let late = page.down(&Down::Profiles {
+        tag: profiles,
+        profiles: vec!["fast".into()],
+    });
+    assert!(late.get("ask").is_none());
 }
 
 #[test]
@@ -2176,7 +2149,7 @@ fn an_answer_too_large_without_blocks_sheds_its_heavy_sections() {
     assert_eq!(overflow["state"]["profiles"], json!([]));
     assert_eq!(
         overflow["state"]["notice"],
-        "session details exceed this page's size limit"
+        "profile: the choices exceed this page's size limit"
     );
 }
 

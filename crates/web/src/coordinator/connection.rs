@@ -51,7 +51,7 @@ impl Coordinator {
         self.profiles_dirty = true;
 
         for hot in self.mirrors.values_mut() {
-            hot.tracked.lose();
+            hot.mirror.lose();
             hot.further = false;
             hot.visible_end = None;
             hot.visible_end_id = None;
@@ -96,10 +96,10 @@ impl Coordinator {
 
         let had_answered = self
             .current()
-            .is_some_and(|hot| hot.tracked.answered().is_some());
+            .is_some_and(|hot| hot.mirror.answered().is_some());
 
         for hot in self.mirrors.values_mut() {
-            hot.tracked.lose();
+            hot.mirror.lose();
             hot.further = false;
             hot.withdrawing.clear();
         }
@@ -228,7 +228,7 @@ impl Coordinator {
             self.notice = Some(format!("the session on screen {how}"));
         }
 
-        if let Some(pending) = removed.and_then(|mut hot| hot.tracked.take_pending()) {
+        if let Some(pending) = removed.and_then(|mut hot| hot.mirror.take_pending()) {
             self.strand_pending(id.to_owned(), pending, how);
         }
     }
@@ -283,7 +283,7 @@ impl Coordinator {
 
     pub(super) fn on_replied(&mut self, tag: u64, error: Option<WireError>) {
         for hot in self.mirrors.values_mut() {
-            hot.tracked.settle_read_failed(tag);
+            hot.mirror.settle_read_failed(tag);
         }
         let making = self.creating == Some(tag);
         if making {
@@ -302,7 +302,7 @@ impl Coordinator {
         }
         let Some(error) = error else {
             for hot in self.mirrors.values_mut() {
-                hot.tracked.settle(tag);
+                hot.mirror.settle(tag);
             }
             self.stranded.take_if(|(_, pending)| pending.tag == tag);
             if warming {

@@ -203,6 +203,9 @@ pub struct App {
     again: Option<u64>,
     /// How many attempts in a row failed.
     tries: u32,
+    /// How many times the connection came back: a prompt goes again once
+    /// on each.
+    connections: u64,
     /// The files a prompt can be sent with.
     along: along::Along,
     /// The prompts written before in any session, the oldest first.
@@ -254,6 +257,7 @@ impl App {
             lost: None,
             again: None,
             tries: 0,
+            connections: 0,
             along: along::Along::default(),
             written: VecDeque::new(),
             sought: String::new(),
@@ -871,9 +875,11 @@ impl App {
         }
         self.rest(intents);
 
-        for view in std::iter::once(&mut self.view).chain(self.hidden.values_mut()) {
-            view.want(&mut self.tag, intents);
+        let (mut tag, connections) = (self.tag, self.connections);
+        for view in self.views() {
+            view.want(&mut tag, connections, intents);
         }
+        self.tag = tag;
         self.files(false, intents);
     }
 

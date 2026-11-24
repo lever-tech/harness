@@ -558,7 +558,7 @@ impl<W: Workers> Actor<W> {
         (actor, mailbox)
     }
 
-    /// Names this session, whose name each event line to a view carries.
+    /// Names this session: a `Head`'s catchup must fit one line that carries the name.
     pub fn session(&mut self, id: impl Into<String>) {
         self.session = Some(id.into());
     }

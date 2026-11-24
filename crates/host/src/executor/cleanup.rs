@@ -76,6 +76,9 @@ enum ExitWatch {
     Unavailable,
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("a child's exit is watched on macOS and Linux only");
+
 impl ExitWatch {
     fn new(pid: libc::pid_t) -> Self {
         #[cfg(target_os = "macos")]

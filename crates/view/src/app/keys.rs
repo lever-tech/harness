@@ -362,10 +362,10 @@ impl App {
         self.wrote(&text);
 
         self.key += 1;
-        let up = self
-            .view
-            .mirror
-            .send_prompt(&mut self.tag, self.key, text, load, 0);
+        let up =
+            self.view
+                .mirror
+                .send_prompt(&mut self.tag, self.key, text, load, self.connections);
         intents.push(Intent::Send(up));
         self.view.outline.follow();
     }

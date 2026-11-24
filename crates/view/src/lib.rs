@@ -27,7 +27,7 @@ use lh_session::{
     client::Mirror,
     history::{Kind, Node},
     protocol::WireError,
-    record::{Accepted, Seq},
+    record::Seq,
 };
 use std::collections::BTreeSet;
 
@@ -64,22 +64,25 @@ pub fn prompts(nodes: &[Node]) -> Vec<(Seq, &str)> {
     points
 }
 
-/// What `client` wrote (or explicitly asked to withdraw) of the queued prompts
-/// that `inputs` withdrew, joined for draft recovery.
+/// What of the queued prompts `inputs` withdrew is `client`'s to send again
+/// (its own, or any it `asked` to withdraw), joined; and whether that was
+/// asked for rather than a turn that did not end well. A failed or stopped
+/// turn appends `Done`, clearing `status`, before it withdraws.
 pub fn withdrawn_own(
-    queue: &[Accepted],
+    mirror: &Mirror,
     inputs: &[u64],
     client: &str,
     asked: &BTreeSet<u64>,
-) -> Option<String> {
-    let own = queue.iter().filter(|input| {
+) -> Option<(String, bool)> {
+    let own = mirror.glance.queue.iter().filter(|input| {
         (input.client == client || asked.contains(&input.id)) && inputs.contains(&input.id)
     });
     let texts: Vec<&str> = own
         .map(|input| Message::written(&input.text, input.own))
         .collect();
+    let manual = inputs.iter().any(|id| asked.contains(id)) || mirror.status.is_some();
 
-    (!texts.is_empty()).then(|| texts.join("\n\n"))
+    (!texts.is_empty()).then(|| (texts.join("\n\n"), manual))
 }
 
 /// For how long the provider still has the context: nothing once it has let
@@ -173,53 +176,34 @@ mod tests {
 
     #[test]
     fn withdrawn_own_joins_client_and_asked_prompts() {
-        let queue = vec![
-            Accepted {
-                id: 1,
-                client: "aaaaaaaaaaaaaaaa".into(),
-                key: 1,
-                text: "mine\n\nattached".into(),
-                own: Some(4),
-                files: Vec::new(),
-                at_ms: 0,
-                origin: InputOrigin::View,
-            },
-            Accepted {
-                id: 2,
-                client: "bbbbbbbbbbbbbbbb".into(),
-                key: 1,
-                text: "other".into(),
-                own: None,
-                files: Vec::new(),
-                at_ms: 0,
-                origin: InputOrigin::View,
-            },
-            Accepted {
-                id: 3,
-                client: "bbbbbbbbbbbbbbbb".into(),
-                key: 2,
-                text: "asked".into(),
-                own: None,
-                files: Vec::new(),
-                at_ms: 0,
-                origin: InputOrigin::View,
-            },
+        let input = |id, client: &str, text: &str, own| Accepted {
+            id,
+            client: client.into(),
+            key: id,
+            text: text.into(),
+            own,
+            files: Vec::new(),
+            at_ms: 0,
+            origin: InputOrigin::View,
+        };
+        let mut mirror = Mirror::new("s");
+        mirror.glance.queue = vec![
+            input(1, "a", "mine\n\nattached", Some(4)),
+            input(2, "b", "other", None),
+            input(3, "b", "asked", None),
         ];
 
         let asked = BTreeSet::from([3]);
-        assert_eq!(
-            withdrawn_own(&queue, &[1, 2, 3], "aaaaaaaaaaaaaaaa", &asked),
-            Some("mine\n\nasked".into())
-        );
-        assert_eq!(
-            withdrawn_own(&queue, &[2], "aaaaaaaaaaaaaaaa", &BTreeSet::new()),
-            None
-        );
+        let both = Some(("mine\n\nasked".into(), true));
+        assert_eq!(withdrawn_own(&mirror, &[1, 2, 3], "a", &asked), both);
+        let failed = Some(("mine".into(), false));
+        assert_eq!(withdrawn_own(&mirror, &[1], "a", &asked), failed);
+        assert_eq!(withdrawn_own(&mirror, &[2], "a", &asked), None);
     }
 
     #[test]
     fn cache_warmth_formats_warm_cold_and_unmeasured() {
-        let mut mirror = Mirror::new("s", 0);
+        let mut mirror = Mirror::new("s").paged(0);
         assert_eq!(cache_warmth(&mirror, 100_000), None);
 
         mirror.glance.measured = Usage::from_anthropic(1, 0, None, None, None);

@@ -41,21 +41,12 @@ impl App {
         self.lost = None;
         self.again = None;
         self.tries = 0;
+        self.connections += 1;
         self.watching = true;
 
         self.tag += 1;
         intents.push(Intent::Send(Up::Watch));
         intents.push(Intent::Send(Up::Recall { tag: self.tag }));
         self.want(intents);
-
-        // A prompt may have gone with the connection. The session takes a
-        // key once, so one that arrived is not taken again.
-        let mut tag = self.tag;
-        for view in self.views() {
-            if let Some(up) = view.mirror.retry_prompt(&mut tag, 0) {
-                intents.push(Intent::Send(up));
-            }
-        }
-        self.tag = tag;
     }
 }
