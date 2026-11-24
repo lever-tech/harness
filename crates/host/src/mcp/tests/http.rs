@@ -98,13 +98,36 @@ fn install(config: &RemoteMcp, scripts: Vec<Vec<Vec<u8>>>) -> (Servers, Sent) {
         )))
     })
     .unwrap();
+    (servers_with(server, clock), sent)
+}
+/// `server` installed as "remote".
+fn servers_with(server: Server, clock: Clock) -> Servers {
     let servers = Servers::new(clock);
+    let slot = Arc::new(Mutex::new(Some(server)));
     servers
         .running
         .lock()
         .unwrap()
-        .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
-    (servers, sent)
+        .insert("remote".into(), slot);
+    servers
+}
+/// One connection answering `responses` with `credentials`, installed as "remote".
+fn serve(
+    config: &RemoteMcp,
+    clock: &Clock,
+    mut responses: Vec<Vec<u8>>,
+    sent: &Sent,
+    credentials: Box<dyn Credentials>,
+) -> Servers {
+    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+    let mut credentials = Some(credentials);
+    let server = Server::remote_with(config, until, clock, |dialect| {
+        let mut http = wire(config, dialect, clock, std::mem::take(&mut responses), sent);
+        http.credentials(credentials.take().unwrap());
+        Ok(Box::new(http))
+    })
+    .unwrap();
+    servers_with(server, clock.clone())
 }
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
@@ -837,28 +860,10 @@ fn rpc_error_message_is_sanitized_and_withheld_when_echoing_bearer_secret() {
             r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":-32000,"message":"denied {secret}"}}}}"#
         ),
     );
-    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
-    let server = Server::remote_with(&config, until, &clock, |dialect| {
-        let mut http = wire(
-            &config,
-            dialect,
-            &clock,
-            vec![discover(), listed(2), echoed.clone()],
-            &sent,
-        );
-        http.credentials(Box::new(credentials::Static(vec![(
-            "authorization".into(),
-            format!("Bearer {secret}"),
-        )])));
-        Ok(Box::new(http))
-    })
-    .unwrap();
-    let servers = Servers::new(clock);
-    servers
-        .running
-        .lock()
-        .unwrap()
-        .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
+    let credentials =
+        credentials::Static(vec![("authorization".into(), format!("Bearer {secret}"))]);
+    let responses = vec![discover(), listed(2), echoed];
+    let servers = serve(&config, &clock, responses, &sent, Box::new(credentials));
     let Failure::Failed(reason) = call(&servers, &config, Map::new()).unwrap_err() else {
         panic!("expected Failure::Failed");
     };
