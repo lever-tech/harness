@@ -126,6 +126,18 @@ fn escaped(text: &str, extra: &[u8]) -> bool {
     })
 }
 
+/// Google's OpenAI-compatible Gemini host.
+pub const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
+
+/// One HTTPS host policy for backend headers, reasoning, routing state, and
+/// continuation rules.
+pub fn backend_host(endpoint: &str) -> Option<String> {
+    Url::parse(endpoint)
+        .ok()
+        .filter(|url| url.scheme == "https")
+        .map(|url| url.host)
+}
+
 /// `application/x-www-form-urlencoded` text for `pairs`.
 pub fn form(pairs: &[(&str, &str)]) -> String {
     let mut out = String::new();
@@ -196,6 +208,26 @@ mod tests {
             );
         }
         assert!(Url::parse(&format!("https://h/{}", "a".repeat(4096))).is_err());
+    }
+
+    #[test]
+    fn backend_host_returns_lowercase_https_host_only() {
+        assert_eq!(
+            backend_host("HTTPS://GenerateLanguage.GoogleAPIs.com:443/v1").as_deref(),
+            Some("generatelanguage.googleapis.com")
+        );
+        assert_eq!(
+            backend_host(
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+            )
+            .as_deref(),
+            Some(GEMINI_HOST)
+        );
+        assert_eq!(
+            backend_host("http://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+            None
+        );
+        assert_eq!(backend_host("not a url"), None);
     }
 
     #[test]

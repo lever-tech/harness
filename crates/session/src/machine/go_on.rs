@@ -7,7 +7,6 @@ use crate::{
 use lh_core::{
     conversation::Role,
     error::{Error, Result},
-    model::Wire,
 };
 
 impl Machine {
@@ -65,8 +64,8 @@ impl Machine {
 
     /// Whether the context waits for the model, and the record to go back
     /// to first. A prompt or a call's result waits for it. So does text a
-    /// reply broke off at: most wires go on from it, and the one that would
-    /// take it for words put in the model's mouth has it taken out.
+    /// reply broke off at: backends that continue a broken reply go on from
+    /// it, and those that refuse a trailing assistant turn have it taken out.
     pub(super) fn resumable(&self) -> Option<Option<Seq>> {
         let frame = self.state.frame()?;
         let tail = self.state.context().last()?;
@@ -74,7 +73,7 @@ impl Machine {
         match tail.message.role {
             Role::User | Role::Tool => Some(None),
             Role::Assistant if !self.state.broken(tail.source) => None,
-            Role::Assistant if frame.wire != Wire::AnthropicMessages => Some(None),
+            Role::Assistant if frame.continues_broken() => Some(None),
             Role::Assistant => Some(self.before(tail)),
             Role::System => None,
         }

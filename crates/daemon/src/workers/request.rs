@@ -21,7 +21,7 @@ use lh_session::{
 use lh_wire::{
     self as wire,
     event::Event,
-    request::{backend_host, body, cache_key, reasoning},
+    request::{body, cache_key, reasoning},
     stream::{self, Head, Reply},
 };
 use std::{
@@ -161,7 +161,7 @@ fn perform(
         .as_deref()
         .map(|command| auth::api_key(config, command, flag, &settings.clock))
         .transpose()?;
-    let backend = backend_host(&request.frame.endpoint);
+    let backend = lh_core::url::backend_host(&request.frame.endpoint);
     let headers = request_headers(
         settings,
         request.frame.wire,

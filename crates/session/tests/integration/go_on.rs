@@ -50,6 +50,19 @@ fn anthropic() -> Session {
     Session::resumed(auto(), log)
 }
 
+/// A Chat Completions session targeting Google Gemini, which refuses requests
+/// ending with a model turn.
+fn gemini() -> Session {
+    let mut log = opening();
+
+    if let Record::Frame(frame) = &mut log[1] {
+        frame.endpoint =
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into();
+    }
+
+    Session::resumed(auto(), log)
+}
+
 /// Stops a reply that has shown `shown`.
 fn stop_at(session: &mut Session, shown: &str) {
     let request = session.request();
@@ -99,20 +112,82 @@ fn a_stopped_reply_goes_on_from_what_it_showed() {
 
 #[test]
 fn a_wire_that_would_take_broken_text_for_a_prefill_has_it_taken_out() {
-    let mut session = anthropic();
+    for mut session in [anthropic(), gemini()] {
+        session.prompt("p");
+        stop_at(&mut session, "Once");
+        let records = session.log.len();
 
+        go_on(&mut session);
+
+        assert!(matches!(session.log[records], Record::Rewind { .. }));
+        assert_eq!(sent(&session), ["p"]);
+
+        session.reply(answer("a"));
+        assert_eq!(outcome(&session), Outcome::Completed);
+        assert!(State::replay(&session.log).is_ok());
+    }
+}
+
+#[test]
+fn gemini_go_on_rewinds_a_preexisting_broken_reasoning_only_assistant_turn() {
+    use lh_core::{
+        conversation::{Message, Role},
+        record::{Attempt, Failure, Purpose},
+        status::Timing,
+    };
+    use lh_session::record::Done;
+
+    let mut session = gemini();
     session.prompt("p");
-    stop_at(&mut session, "Once");
-    let records = session.log.len();
 
-    go_on(&mut session);
+    // Simulate a log written before this fix, where a failed Gemini attempt
+    // recorded an empty-content reasoning-only assistant message before the
+    // turn failed with 400.
+    let mut log = session.log.clone();
+    log.push(Record::Attempt(Attempt {
+        purpose: Purpose::Reply,
+        attempt: 1,
+        http_status: 200,
+        error: Some("RequestTimeout".into()),
+        body_sha256: "0123456789abcdef".into(),
+        ..Attempt::default()
+    }));
+    let mut broken = Message::text(Role::Assistant, String::new());
+    broken.reasoning = Some("half thought".into());
+    log.push(Record::Message {
+        message: Box::new(broken),
+        input: None,
+    });
+    log.push(Record::Attempt(Attempt {
+        purpose: Purpose::Reply,
+        attempt: 2,
+        http_status: 400,
+        error: Some("HttpStatus".into()),
+        body_sha256: "0123456789abcdef".into(),
+        ..Attempt::default()
+    }));
+    log.push(Record::Done(Done {
+        turn: 1,
+        outcome: Outcome::Failed,
+        failure: Some(Failure {
+            error: Some("HttpStatus".into()),
+            detail: None,
+            at: None,
+        }),
+        timing: Timing::default(),
+    }));
 
-    assert!(matches!(session.log[records], Record::Rewind { .. }));
-    assert_eq!(sent(&session), ["p"]);
+    let mut resumed = Session::resumed(auto(), log);
+    let records = resumed.log.len();
 
-    session.reply(answer("a"));
-    assert_eq!(outcome(&session), Outcome::Completed);
-    assert!(State::replay(&session.log).is_ok());
+    go_on(&mut resumed);
+
+    assert!(matches!(resumed.log[records], Record::Rewind { .. }));
+    assert_eq!(sent(&resumed), ["p"]);
+
+    resumed.reply(answer("recovered"));
+    assert_eq!(outcome(&resumed), Outcome::Completed);
+    assert!(State::replay(&resumed.log).is_ok());
 }
 
 #[test]
