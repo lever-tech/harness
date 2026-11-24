@@ -20,6 +20,7 @@ use lh_core::url::Url;
 use proxy::Proxies;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::pem::PemObject};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     io::{self, BufReader, Read, Write},
     net::SocketAddr,
@@ -44,9 +45,11 @@ pub struct Client {
     clock: Clock,
     /// Connections between requests, oldest first.
     pool: Mutex<Vec<(Key, Idle)>>,
+    /// The address each key last connected to.
+    peers: Mutex<HashMap<Key, SocketAddr>>,
 }
 /// What a connection is good for: the scheme, the origin, and any proxy.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     tls: bool,
     host: String,
@@ -57,7 +60,7 @@ pub struct Request<'a> {
     pub body: &'a [u8],
     pub headers: &'a [(String, String)],
     pub timeout_ms: u32,
-    /// How long the response head may take, when longer than `timeout_ms`.
+    /// The idle limit until the response head arrives; `timeout_ms` when `None`.
     pub head_ms: Option<u32>,
     /// Absolute monotonic end from this client's clock. None preserves the
     /// ordinary idle-only timeout, even while a response keeps making progress.
@@ -143,6 +146,7 @@ impl Client {
             proxies,
             clock,
             pool: Mutex::new(Vec::new()),
+            peers: Mutex::default(),
         })
     }
     fn tls(&self) -> Result<Arc<ClientConfig>> {
@@ -183,6 +187,16 @@ impl Client {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+
+    /// The address the last new connection for `url` went to: the
+    /// provider's, or its proxy's.
+    pub fn peer(&self, url: &str) -> Option<SocketAddr> {
+        let url = Url::parse(url).ok()?;
+        let key = Key::of(&url, self.proxies.get(&url));
+        let peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+
+        peers.get(&key).copied()
     }
 
     pub fn clock(&self) -> &Clock {
@@ -240,12 +254,7 @@ impl Client {
         let idle = Duration::from_millis(options.timeout_ms.into());
         let head = request(&url, &options)?;
         let proxy = self.proxies.get(&url);
-        let key = Key {
-            tls: url.scheme == "https",
-            host: url.host.clone(),
-            port: url.port,
-            proxy: proxy.map(|proxy| (proxy.host.clone(), proxy.port)),
-        };
+        let key = Key::of(&url, proxy);
         let stream = match self.reuse(&key) {
             Some(open) => Stream::resume(open, flags, idle, &self.clock, options.deadline)?,
             None => self.open(&url, proxy, flags, idle, options.deadline)?,
@@ -407,10 +416,22 @@ impl Client {
             stream
                 .set_deadline(deadline)
                 .map_err(|error| error.with(host(url)))?;
+            let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+            peers.insert(Key::of(url, proxy), *address);
             return Ok(stream);
         }
 
         Err(last.unwrap_or_else(|| Error::new("ConnectFailed").with(host(peer))))
+    }
+}
+impl Key {
+    fn of(url: &Url, proxy: Option<&Url>) -> Self {
+        Self {
+            tls: url.scheme == "https",
+            host: url.host.clone(),
+            port: url.port,
+            proxy: proxy.map(|proxy| (proxy.host.clone(), proxy.port)),
+        }
     }
 }
 fn config(roots: RootCertStore) -> Result<Arc<ClientConfig>> {

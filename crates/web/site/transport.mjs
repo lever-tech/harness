@@ -323,6 +323,7 @@ export class Transport {
    */
   resume() {
     const state = this.active;
+    // The wall clock, unlike a timer, counts the time the machine slept.
     const silent = state !== null && this.timers.now() - state.heard > SSE_IDLE_MS;
 
     if (state === null || state.ended || silent) this.reconnect({ manual: true });

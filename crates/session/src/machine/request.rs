@@ -63,6 +63,8 @@ pub(super) struct Backoff {
     pub(super) call: Call,
     pub(super) until: Moment,
     pub(super) retry_after: bool,
+    /// The fault was the network's: a probe may pause the wait.
+    network: bool,
     /// Since when the network is unreachable: a pause the elapsed budget
     /// does not count, bounded by `Budget::offline_ms`.
     offline: Option<Moment>,
@@ -194,50 +196,59 @@ impl Machine {
             return self.request(backoff.call, now);
         };
 
-        let cap = backoff
-            .call
-            .retries
-            .remaining_offline_ms(&self.config.retry);
-        let left = cap.saturating_sub(now.at.since(since));
-        if left == 0 {
+        let Some(until) = self.pause_until(&backoff, since, now) else {
             return self.backoff_failed(backoff.call.mode, backoff.error, now);
-        }
+        };
 
-        backoff.until = now.at.after(left.min(retry::PROBE_MS));
+        backoff.until = until;
         self.effects.push(Effect::Probe);
         self.stage = Stage::Backoff(backoff);
 
         Ok(())
     }
 
+    /// When a pause offline since `since` probes next, or `None` once the
+    /// offline cap is spent.
+    fn pause_until(&self, backoff: &Backoff, since: Moment, now: Now) -> Option<Moment> {
+        let cap = backoff
+            .call
+            .retries
+            .remaining_offline_ms(&self.config.retry);
+        let left = cap.saturating_sub(now.at.since(since));
+
+        (left > 0).then(|| now.at.after(left.min(retry::PROBE_MS)))
+    }
+
     /// Whether the network is reachable, asked after a network fault: an
     /// unreachable one pauses the backoff, a returning one ends the pause.
     pub(super) fn probed(&mut self, online: bool, now: Now) -> Result<()> {
-        let Stage::Backoff(backoff) = &mut self.stage else {
-            return Ok(());
+        let mut backoff = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Backoff(backoff) if backoff.network => backoff,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
         };
 
         match (online, backoff.offline) {
             (false, None) => {
-                let cap = backoff
-                    .call
-                    .retries
-                    .remaining_offline_ms(&self.config.retry);
+                let Some(until) = self.pause_until(&backoff, now.at, now) else {
+                    return self.backoff_failed(backoff.call.mode, backoff.error, now);
+                };
+
                 backoff.offline = Some(now.at);
-                backoff.until = now.at.after(cap.min(retry::PROBE_MS));
+                backoff.until = until;
                 self.phase(now, Phase::Offline, None);
+                self.stage = Stage::Backoff(backoff);
 
                 Ok(())
             }
-            (true, Some(_)) => {
-                let Stage::Backoff(backoff) = std::mem::replace(&mut self.stage, Stage::Idle)
-                else {
-                    unreachable!()
-                };
+            (true, Some(_)) => self.request(backoff.resume(now), now),
+            _ => {
+                self.stage = Stage::Backoff(backoff);
 
-                self.request(backoff.resume(now), now)
+                Ok(())
             }
-            _ => Ok(()),
         }
     }
 
@@ -306,8 +317,8 @@ impl Machine {
         let retry_after = retry_after_ms.is_some_and(|ms| ms > 0);
         let wait = match &result {
             Err(error) if cancelled || warm || overflow(error) => None,
-            // What the machine's sleep cut goes again at once, uncounted.
-            Err(error) if error.name() == "Suspended" => Some(0),
+            // What the machine's sleep cut first goes again at once, uncounted.
+            Err(error) if error.name() == "Suspended" && retries.first_sleep() => Some(0),
             Err(error) if retry::transient(error, status) => {
                 retries.next(&self.config.retry, now.at, retry_after_ms)
             }
@@ -380,7 +391,15 @@ impl Machine {
         match wait {
             Some(wait) => {
                 let attempt = requesting.call.attempt + 1;
+                let call = Call {
+                    mode: requesting.call.mode,
+                    attempt,
+                    retries,
+                };
 
+                if wait == 0 {
+                    return self.request(call, now);
+                }
                 if let Some(ledger) = &mut self.ledger {
                     let retry = Retry {
                         in_ms: wait,
@@ -388,18 +407,15 @@ impl Machine {
                     };
                     ledger.retrying(now.at, retry);
                 }
-                if network && wait > 0 {
+                if network {
                     self.effects.push(Effect::Probe);
                 }
 
                 self.stage = Stage::Backoff(Backoff {
-                    call: Call {
-                        mode: requesting.call.mode,
-                        attempt,
-                        retries,
-                    },
+                    call,
                     until: now.at.after(wait),
                     retry_after,
+                    network,
                     offline: None,
                     error,
                 });

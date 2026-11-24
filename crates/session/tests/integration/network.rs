@@ -7,6 +7,10 @@ use lh_session::{
 };
 
 fn session(offline_ms: u64) -> Session {
+    configured(offline_ms, auto())
+}
+
+fn configured(offline_ms: u64, config: Config) -> Session {
     let retry = Budget {
         elapsed_ms: 5_000,
         base_ms: 500,
@@ -14,7 +18,7 @@ fn session(offline_ms: u64) -> Session {
         offline_ms,
         seed: 0,
     };
-    let mut session = Session::new(Config { retry, ..auto() });
+    let mut session = Session::new(Config { retry, ..config });
     session.prompt("hello");
     session
 }
@@ -105,15 +109,39 @@ fn time_offline_is_capped_across_pauses_and_a_stop_ends_one() {
     probe(&mut stopped, false);
     stopped.feed(Input::Stop);
     assert_eq!(outcome(&stopped), Outcome::Cancelled);
+
+    // A summary the cap ends fails its compaction, not the turn's pause.
+    let compacting = Config {
+        compact_threshold: Some(1),
+        ..auto()
+    };
+    let mut summary = configured(5_000, compacting);
+    summary.reply(failed("ConnectFailed", 0));
+    probe(&mut summary, false);
+    summary.pass(5_000);
+    summary.feed(Input::Tick);
+    assert_ne!(summary.phase(), Some(Phase::Offline));
+}
+
+#[test]
+fn going_on_while_offline_resumes_at_once_with_the_pause_uncounted() {
+    let mut session = session(60_000);
+    session.reply(failed("ConnectFailed", 0));
+    probe(&mut session, false);
+    session.pass(20_000);
+
+    session.feed(Input::Continue { attended: true });
+    assert_eq!(pending(&session), Some(2));
+
+    session.reply(failed("ConnectFailed", 0));
+    assert_eq!(retry_in(&session), 1_000);
 }
 
 #[test]
 fn a_connection_sleep_cut_is_retried_at_once_and_uncounted() {
     let mut session = session(60_000);
     session.reply(failed("Suspended", 0));
-    assert_eq!(session.machine.deadline(), Some(session.now().at));
-
-    session.feed(Input::Tick);
+    assert_eq!(session.machine.deadline(), None);
     assert_eq!(pending(&session), Some(2));
     let named = session.log.iter().rev().find_map(|record| match record {
         Record::Attempt(attempt) => attempt.error.clone(),
@@ -121,8 +149,17 @@ fn a_connection_sleep_cut_is_retried_at_once_and_uncounted() {
     });
     assert_eq!(named.as_deref(), Some("Suspended"));
 
-    // The count did not grow, and a provider's fault asks no probe.
-    session.reply(failed("HttpStatus", 503));
+    // The count did not grow; a second cut is counted and waits.
+    session.reply(failed("Suspended", 0));
     assert_eq!(retry_in(&session), 500);
+    probe(&mut session, true);
+
+    // A provider's fault asks no probe, and a stray answer leaves it be.
+    session.pass(500);
+    session.feed(Input::Tick);
+    session.reply(failed("HttpStatus", 503));
+    assert_eq!(retry_in(&session), 1_000);
     assert!(!session.has(|effect| matches!(effect, Effect::Probe)));
+    session.feed(Input::Probed { online: false });
+    assert_eq!(session.phase(), Some(Phase::Retrying));
 }

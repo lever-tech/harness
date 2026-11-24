@@ -129,7 +129,7 @@ impl<'a> Limits<'a> {
             return Err(Error::new("RequestTimeout"));
         }
         if self.clock.slept_ms() > self.slept + SLEPT_MS {
-            let why = Fact::Detail("why", "connection lost during sleep, retrying".into());
+            let why = Fact::Detail("why", "connection lost during sleep".into());
             return Err(Error::new("Suspended").with(why));
         }
         Ok(())
