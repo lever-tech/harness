@@ -83,16 +83,11 @@ const el = {
   sessionMeta: byId('session-meta'),
   paletteOpen: byId('palette-open'),
   palette: byId('palette'),
+  paletteHeading: byId('palette-heading'),
   paletteNotify: byId('palette-notify'),
   paletteClose: byId('palette-close'),
   paletteQuery: byId('palette-query'),
   paletteList: byId('palette-list'),
-  paletteForm: byId('palette-form'),
-  palettePrompt: byId('palette-prompt'),
-  paletteInput: byId('palette-input'),
-  paletteChoices: byId('palette-choices'),
-  paletteBack: byId('palette-back'),
-  paletteConfirm: byId('palette-confirm'),
   stop: byId('stop'),
   continue: byId('continue'),
   empty: byId('empty'),
@@ -191,6 +186,10 @@ class Bridge {
     ) {
       throw new Error('the module has no Markdown projection');
     }
+
+    this.commands = this.read(exports.lh_commands?.() ?? 0);
+
+    if (!Array.isArray(this.commands)) throw new Error('the module named no commands');
   }
 
   static async open(url) {
@@ -244,8 +243,10 @@ class Bridge {
 
     writable.set(input, room);
 
-    const framed = take(input.length);
+    return this.read(take(input.length));
+  }
 
+  read(framed) {
     if (!framed) return null;
 
     const view = new DataView(this.memory.buffer);
@@ -305,37 +306,19 @@ function apply(answer, sent = null) {
   const wasCreating = prev?.creating === true;
   const wasOnline = online(prev);
   const next = answer.state;
-  const profilesUpdated = next.profiles !== undefined;
-  const loadableUpdated = next.loadable !== undefined;
-  const recallUpdated = next.recall !== undefined;
 
   if (prev) {
     if (next.sessions === undefined) next.sessions = prev.sessions;
     if (next.known === undefined) next.known = prev.known;
     if (next.blocks === undefined) next.blocks = prev.blocks;
     if (next.profiles === undefined) next.profiles = prev.profiles;
-    if (next.loadable === undefined) next.loadable = prev.loadable;
-    if (next.recall === undefined) next.recall = prev.recall;
-    if (next.commands === undefined) next.commands = prev.commands;
   }
 
   state = next;
 
   if (typeof answer.notify === 'string' && answer.notify !== '') maybeNotify(answer.notify);
-  if (el.palette.open) {
-    if (
-      palettePending?.kind === 'profile' &&
-      (profilesUpdated || palettePending.text) &&
-      Array.isArray(state.profiles) &&
-      state.profiles.length > 0
-    ) {
-      palettePending.choices = state.profiles;
-      palettePending.text = false;
-      renderPalette();
-    } else if ((paletteMode === 'load' && loadableUpdated) || (paletteMode === 'recall' && recallUpdated)) {
-      renderPalette();
-    }
-  }
+  if (next.ask) openPalette(next.ask);
+  if (next.insert) insertIntoDraft(next.insert);
   scheduleWarmthTick();
 
   if (answer.submitted === true && sent !== null) settleSubmitted(sent);
@@ -967,7 +950,8 @@ function drawConversation(s) {
   const name = session?.name ?? (s?.selected ? 'New session' : 'Conversation');
 
   el.name.textContent = name;
-  drawMeta(s);
+  el.sessionMeta.textContent = s?.meta ?? '';
+  el.sessionMeta.hidden = !s?.meta;
   const waiting = (s?.sessions ?? []).filter((entry) => WAITING_ATTENTION.has(entry.attention)).length;
   const baseTitle = s?.selected ? `${name} · lh` : 'lh';
 
@@ -2105,33 +2089,21 @@ function syncHash(selected) {
 }
 
 function loadDrafts(limit) {
-  let raw;
-
-  try {
-    raw = sessionStorage.getItem(DRAFTS_KEY);
-  } catch {
-    return;
-  }
-
-  if (typeof raw !== 'string' || raw.length === 0 || raw.length > DRAFTS_STORAGE_LIMIT) return;
-
   let parsed;
 
   try {
+    const raw = sessionStorage.getItem(DRAFTS_KEY) ?? '';
+
+    if (raw.length > DRAFTS_STORAGE_LIMIT) return;
     parsed = JSON.parse(raw);
   } catch {
     return;
   }
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  if (!parsed || typeof parsed !== 'object') return;
 
-  let count = 0;
-
-  for (const [id, text] of Object.entries(parsed)) {
-    if (count >= MAX_VISITED) break;
-    if (typeof id !== 'string' || id === '' || id.length > 256) continue;
-    if (typeof text !== 'string' || text === '' || text.length > limit) continue;
-    if (!wellFormed(text) || ENCODER.encode(text).length > limit) continue;
+  for (const [id, text] of Object.entries(parsed).slice(0, MAX_VISITED)) {
+    if (typeof text !== 'string' || text === '' || !wellFormed(text) || ENCODER.encode(text).length > limit) continue;
 
     const visit = touchVisit(id);
 
@@ -2139,36 +2111,27 @@ function loadDrafts(limit) {
 
     visit.draft = text;
     visit.selection = [text.length, text.length];
-    count += 1;
   }
 }
 
 function saveDrafts() {
-  const out = Object.create(null);
-  let total = 2;
+  const out = {};
   let count = 0;
 
   for (const [id, visit] of visits) {
     if (visit.draft === '') continue;
     if (count >= MAX_VISITED) break;
 
-    const encodedKey = JSON.stringify(id);
-    const encodedDraft = JSON.stringify(visit.draft);
-    const entrySize = (count > 0 ? 1 : 0) + encodedKey.length + 1 + encodedDraft.length;
-
-    if (total + entrySize > DRAFTS_STORAGE_LIMIT) continue;
-
     out[id] = visit.draft;
-    total += entrySize;
     count += 1;
   }
 
+  const raw = JSON.stringify(out);
+
   try {
-    if (count === 0) {
-      sessionStorage.removeItem(DRAFTS_KEY);
-    } else {
-      sessionStorage.setItem(DRAFTS_KEY, JSON.stringify(out));
-    }
+    // Over its bound, nothing is kept across a reload: the visits still hold every draft.
+    if (count === 0 || raw.length > DRAFTS_STORAGE_LIMIT) sessionStorage.removeItem(DRAFTS_KEY);
+    else sessionStorage.setItem(DRAFTS_KEY, raw);
   } catch {
     // Storage unavailable or full: in-memory visits still hold the drafts.
   }
@@ -2205,14 +2168,10 @@ window.addEventListener('hashchange', () => {
   if (Array.isArray(state?.known) && state.known.includes(target)) choose(target);
 });
 
-// --- session metadata strip, notifications, and on-demand command palette
+// --- notifications, and the palette: a command by name, then what it asks for
 
-const EFFORT_CHOICES = ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-
-let paletteMode = 'commands';
-let palettePending = null;
+let paletteAsk = null;
 let paletteSelected = 0;
-let paletteReturnFocus = null;
 
 function clearWarmthTick() {
   if (warmthTimer !== 0) {
@@ -2221,50 +2180,14 @@ function clearWarmthTick() {
   }
 }
 
+// The meta line says how long the cache stays warm, to the minute.
 function scheduleWarmthTick() {
   clearWarmthTick();
-  if (!bridge || fatal !== '' || !online(state)) return;
-  if (!state?.meta?.cache_warmth?.startsWith('warm ')) return;
+  if (!bridge || fatal !== '' || !online(state) || !state?.meta?.includes('warm ')) return;
   warmthTimer = setTimeout(() => {
     warmthTimer = 0;
     if (online(state)) syncSight(true);
   }, 60_000);
-}
-
-function formatTokens(n) {
-  if (typeof n !== 'number' || !Number.isFinite(n)) return '';
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
-  return String(n);
-}
-
-function drawMeta(s) {
-  const meta = s?.meta ?? null;
-
-  if (!s?.selected || !meta) {
-    el.sessionMeta.hidden = true;
-    el.sessionMeta.textContent = '';
-    return;
-  }
-
-  const parts = [];
-
-  if (meta.profile) parts.push(meta.profile);
-  if (meta.model) parts.push(meta.model);
-  if (meta.effort) parts.push(meta.effort);
-  if (meta.cost) parts.push(meta.cost);
-  if (typeof meta.context_used === 'number') {
-    const used = formatTokens(meta.context_used);
-    const total = typeof meta.context_tokens === 'number' ? `/${formatTokens(meta.context_tokens)}` : '';
-    parts.push(`${used}${total}`);
-  }
-  if (meta.cache_warmth) parts.push(meta.cache_warmth);
-  if (s.zoom && s.zoom !== 'steps') parts.push(s.zoom);
-  if (meta.pending_settings) parts.push('settings pending');
-
-  const line = parts.join(' · ');
-  el.sessionMeta.textContent = line;
-  el.sessionMeta.hidden = line === '';
 }
 
 function maybeNotify(text) {
@@ -2278,17 +2201,16 @@ function maybeNotify(text) {
 }
 
 function syncNotifyButton() {
-  const canAsk = typeof Notification !== 'undefined' && Notification.permission === 'default';
-  el.paletteNotify.hidden = !canAsk;
+  el.paletteNotify.hidden = typeof Notification === 'undefined' || Notification.permission !== 'default';
 }
 
-function openPalette() {
+/** The commands, or what `ask` asks for: its text in the query, its choices in the list. */
+function openPalette(ask = null) {
   if (!bridge || fatal !== '') return;
-  paletteReturnFocus = document.activeElement;
-  paletteMode = 'commands';
-  palettePending = null;
+  paletteAsk = ask;
   paletteSelected = 0;
-  el.paletteQuery.value = '';
+  el.paletteHeading.textContent = ask ? `${ask.name} · ${ask.about}` : 'Commands';
+  el.paletteQuery.value = ask?.text ?? '';
   syncNotifyButton();
   renderPalette();
   if (!el.palette.open) el.palette.showModal();
@@ -2299,90 +2221,61 @@ function closePalette() {
   if (el.palette.open) el.palette.close();
 }
 
+/** `[name, about]` of each command, or `[label, value]` of each choice, that the query matches. */
 function paletteItems() {
   const query = el.paletteQuery.value.trim().toLowerCase();
+  const items = paletteAsk ? paletteAsk.choices : bridge.commands;
 
-  if (paletteMode === 'load') {
-    const files = Array.isArray(state?.loadable) ? state.loadable : [];
-    return files
-      .filter((file) => !query || file.name.toLowerCase().includes(query) || file.about.toLowerCase().includes(query))
-      .map((file) => ({ name: `@${file.name}`, about: file.about || 'Attach file to prompt', kind: 'load', value: file.name }));
-  }
-
-  if (paletteMode === 'recall') {
-    const prompts = Array.isArray(state?.recall) ? state.recall : [];
-    return prompts
-      .filter((text) => !query || text.toLowerCase().includes(query))
-      .map((text) => ({ name: text.slice(0, 80), about: 'Insert into draft', kind: 'recall', value: text }));
-  }
-
-  const commands = Array.isArray(state?.commands) ? state.commands : [];
-  return commands
-    .filter((cmd) => !query || cmd.name.toLowerCase().includes(query) || cmd.about.toLowerCase().includes(query))
-    .map((cmd) => ({ name: cmd.name, about: cmd.about, argument: cmd.argument, kind: 'command' }));
+  return items.filter((item) => !query || item.join(' ').toLowerCase().includes(query));
 }
 
 function renderPalette() {
-  if (palettePending !== null) {
-    el.paletteQuery.hidden = true;
-    el.paletteList.hidden = true;
-    el.paletteForm.hidden = false;
-    el.palettePrompt.textContent = palettePending.prompt;
-    el.paletteInput.hidden = !palettePending.text;
-    el.paletteInput.placeholder = palettePending.placeholder ?? '';
-    el.paletteChoices.hidden = !palettePending.choices;
-    el.paletteConfirm.textContent = palettePending.confirmLabel ?? 'Run';
-    el.paletteConfirm.hidden = Boolean(palettePending.choices);
+  const items = paletteItems();
 
-    el.paletteChoices.replaceChildren();
-    if (palettePending.choices) {
-      for (const choice of palettePending.choices) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.textContent = choice;
-        button.addEventListener('click', () => {
-          const run = palettePending.run;
-          closePalette();
-          run(choice);
-        });
-        el.paletteChoices.append(button);
-      }
-    }
-    if (palettePending.text) el.paletteInput.focus();
-    else if (palettePending.choices) el.paletteChoices.querySelector('button')?.focus();
-    else if (palettePending.destructive) el.paletteBack.focus();
-    else el.paletteConfirm.focus();
-    return;
-  }
-
-  el.paletteForm.hidden = true;
-  el.paletteQuery.hidden = false;
-  el.paletteList.hidden = false;
+  if (paletteSelected >= items.length) paletteSelected = Math.max(0, items.length - 1);
   el.paletteList.replaceChildren();
 
-  const items = paletteItems();
-  if (paletteSelected >= items.length) paletteSelected = Math.max(0, items.length - 1);
-
-  items.forEach((item, index) => {
+  items.forEach(([name, about], index) => {
     const li = document.createElement('li');
     const button = document.createElement('button');
     const nameSpan = document.createElement('span');
-    const aboutSpan = document.createElement('span');
 
     button.type = 'button';
     button.className = 'palette-item';
     button.setAttribute('role', 'option');
     button.setAttribute('aria-selected', index === paletteSelected ? 'true' : 'false');
     nameSpan.className = 'palette-item-name';
-    nameSpan.textContent = item.name;
-    aboutSpan.className = 'palette-item-about';
-    aboutSpan.textContent = item.about;
-    button.append(nameSpan, aboutSpan);
-    button.addEventListener('click', () => activatePaletteItem(item));
+    nameSpan.textContent = name;
+    button.append(nameSpan);
+    if (!paletteAsk) {
+      const aboutSpan = document.createElement('span');
+
+      aboutSpan.className = 'palette-item-about';
+      aboutSpan.textContent = about;
+      button.append(aboutSpan);
+    }
+    button.addEventListener('click', () => choosePalette([name, about]));
     li.append(button);
     el.paletteList.append(li);
     if (index === paletteSelected) button.scrollIntoView({ block: 'nearest' });
   });
+}
+
+/** Runs the command chosen, or the command asking with the choice or the text typed. */
+function choosePalette(item) {
+  if (!paletteAsk) {
+    if (item) runCommand(item[0]);
+  } else if (item) {
+    runCommand(paletteAsk.name, item[1]);
+  } else if (paletteAsk.text != null) {
+    runCommand(paletteAsk.name, el.paletteQuery.value);
+  }
+}
+
+// What it asks for opens the palette again. Closing gives focus back.
+function runCommand(name, arg = null) {
+  closePalette();
+  dispatch({ type: 'run', name, arg });
 }
 
 function insertIntoDraft(text) {
@@ -2396,187 +2289,8 @@ function insertIntoDraft(text) {
   el.draft.focus();
 }
 
-function activatePaletteItem(item) {
-  if (item.kind === 'load') {
-    closePalette();
-    insertIntoDraft(`@${item.value} `);
-    return;
-  }
-  if (item.kind === 'recall') {
-    closePalette();
-    insertIntoDraft(item.value);
-    return;
-  }
-
-  const session = state?.selected ?? null;
-
-  switch (item.name) {
-    case 'stop':
-      closePalette();
-      stopRun();
-      return;
-    case 'continue':
-      closePalette();
-      continueTurn();
-      return;
-    case 'warm':
-      closePalette();
-      if (session) dispatch({ type: 'warm', session });
-      return;
-    case 'withdraw':
-      closePalette();
-      if (session) dispatch({ type: 'withdraw', session });
-      return;
-    case 'fork':
-      closePalette();
-      if (session) dispatch({ type: 'fork', session });
-      return;
-    case 'before':
-      closePalette();
-      dispatch({ type: 'before' });
-      return;
-    case 'archive':
-      closePalette();
-      if (session) dispatch({ type: 'archive', session });
-      return;
-    case 'zoom':
-      closePalette();
-      dispatch({ type: 'zoom', mode: 'next' });
-      return;
-    case 'sessions':
-      closePalette();
-      dispatch({ type: 'select', session: null });
-      return;
-    case 'new':
-      closePalette();
-      el.createPanel.open = true;
-      readOpenProfiles();
-      el.profile.focus();
-      return;
-    case 'load':
-      if (!session) return closePalette();
-      paletteMode = 'load';
-      paletteSelected = 0;
-      el.paletteQuery.value = '';
-      dispatch({ type: 'loadable' });
-      renderPalette();
-      el.paletteQuery.focus();
-      return;
-    case 'recall':
-      paletteMode = 'recall';
-      paletteSelected = 0;
-      el.paletteQuery.value = '';
-      dispatch({ type: 'recall' });
-      renderPalette();
-      el.paletteQuery.focus();
-      return;
-    case 'review approval':
-      closePalette();
-      if (!el.approval.hidden) el.approval.focus();
-      return;
-    case 'search':
-      closePalette();
-      el.transcript.focus();
-      return;
-    case 'help':
-      el.paletteQuery.value = '';
-      renderPalette();
-      return;
-    case 'name':
-      if (!session) return closePalette();
-      el.paletteInput.value = '';
-      palettePending = {
-        prompt: 'Rename this session (leave empty to clear):',
-        text: true,
-        placeholder: 'Session name',
-        confirmLabel: 'Save',
-        run: (value) => dispatch({ type: 'set', session, name: value }),
-      };
-      renderPalette();
-      return;
-    case 'compact':
-      if (!session) return closePalette();
-      el.paletteInput.value = '';
-      palettePending = {
-        prompt: 'Compact context (optional focus):',
-        text: true,
-        placeholder: 'Focus (optional)',
-        confirmLabel: 'Compact',
-        run: (value) => dispatch({ type: 'compact', session, focus: value || null }),
-      };
-      renderPalette();
-      return;
-    case 'effort':
-      if (!session) return closePalette();
-      palettePending = {
-        prompt: 'Choose reasoning effort:',
-        choices: EFFORT_CHOICES,
-        run: (effort) => dispatch({ type: 'set', session, effort }),
-      };
-      renderPalette();
-      return;
-    case 'profile':
-      if (!session) return closePalette();
-      if (Array.isArray(state?.profiles) && state.profiles.length > 0) {
-        palettePending = {
-          kind: 'profile',
-          prompt: 'Switch session profile:',
-          choices: state.profiles,
-          run: (profile) => dispatch({ type: 'set', session, profile }),
-        };
-      } else {
-        el.paletteInput.value = '';
-        dispatch({ type: 'profiles' });
-        palettePending = {
-          kind: 'profile',
-          prompt: 'Switch session profile:',
-          text: true,
-          placeholder: 'Profile name',
-          confirmLabel: 'Switch',
-          run: (profile) => dispatch({ type: 'set', session, profile }),
-        };
-      }
-      renderPalette();
-      return;
-    case 'rewind':
-      if (!session) return closePalette();
-      el.paletteInput.value = '';
-      palettePending = {
-        prompt: 'Rewind context to record number (confirming discards later turns from context):',
-        text: true,
-        placeholder: 'Record sequence number',
-        confirmLabel: 'Confirm rewind',
-        run: (to) => {
-          if (to.trim() !== '') dispatch({ type: 'rewind', session, to: to.trim() });
-        },
-      };
-      renderPalette();
-      return;
-    case 'delete':
-      if (!session) return closePalette();
-      palettePending = {
-        prompt: `Delete session ${session} and all of its files? This cannot be undone.`,
-        text: false,
-        destructive: true,
-        confirmLabel: 'Delete session',
-        run: () => dispatch({ type: 'delete', session }),
-      };
-      renderPalette();
-      return;
-    default:
-      closePalette();
-  }
-}
-
 el.paletteOpen.addEventListener('click', () => openPalette());
 el.paletteClose.addEventListener('click', () => closePalette());
-el.palette.addEventListener('close', () => {
-  palettePending = null;
-  paletteMode = 'commands';
-  const back = paletteReturnFocus;
-  paletteReturnFocus = null;
-  if (back && typeof back.focus === 'function' && document.contains(back)) back.focus();
-});
 el.paletteNotify.addEventListener('click', async () => {
   if (typeof Notification === 'undefined') return;
   try {
@@ -2593,39 +2307,18 @@ el.paletteQuery.addEventListener('input', () => {
 
 el.paletteQuery.addEventListener('keydown', (event) => {
   const items = paletteItems();
-  if (event.key === 'ArrowDown') {
+  const step = { ArrowDown: 1, ArrowUp: items.length - 1 }[event.key];
+
+  if (step !== undefined) {
     event.preventDefault();
     if (items.length > 0) {
-      paletteSelected = (paletteSelected + 1) % items.length;
-      renderPalette();
-    }
-  } else if (event.key === 'ArrowUp') {
-    event.preventDefault();
-    if (items.length > 0) {
-      paletteSelected = (paletteSelected + items.length - 1) % items.length;
+      paletteSelected = (paletteSelected + step) % items.length;
       renderPalette();
     }
   } else if (event.key === 'Enter') {
     event.preventDefault();
-    const chosen = items[paletteSelected];
-    if (chosen) activatePaletteItem(chosen);
+    choosePalette(items[paletteSelected]);
   }
-});
-
-el.paletteBack.addEventListener('click', () => {
-  palettePending = null;
-  paletteMode = 'commands';
-  renderPalette();
-  el.paletteQuery.focus();
-});
-
-el.paletteForm.addEventListener('submit', (event) => {
-  event.preventDefault();
-  if (!palettePending) return;
-  const run = palettePending.run;
-  const value = el.paletteInput.value;
-  closePalette();
-  run(value);
 });
 
 document.addEventListener('keydown', (event) => {

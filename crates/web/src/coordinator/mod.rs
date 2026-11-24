@@ -16,7 +16,7 @@
 //! with the fact that it may have arrived, and the page's one slot is free.
 use crate::{
     action::Action,
-    state::{QuestionOut, Recovered, Refused, Withdrawn},
+    state::{Ask, QuestionOut, Recovered, Refused, Withdrawn},
 };
 use lh_session::{
     client::{Pending, TrackedMirror, WindowLimits},
@@ -24,10 +24,11 @@ use lh_session::{
     record::Seq,
     roster::Brief,
 };
-use lh_view::page::Zoom;
+use lh_view::{command::Command, page::Zoom};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod actions;
+pub mod commands;
 mod connection;
 mod render;
 mod stream;
@@ -164,20 +165,14 @@ pub struct Coordinator {
     loadable: Vec<Loadable>,
     loadable_profile: Option<String>,
     loadable_tag: Option<u64>,
-    /// Whether `loadable_profile` was requested explicitly via `Action::Loadable`.
-    loadable_explicit: bool,
-    /// Prompts returned by `Down::Recall`.
-    recall: Vec<String>,
-    recall_tag: Option<u64>,
+    /// The command whose choices the reply to this tag brings.
+    asking: Option<(u64, &'static Command)>,
     /// In-flight `Up::Warm` tag.
     warming_tag: Option<u64>,
     /// Dirty flags: only changed heavy sections are serialized into `State`.
     roster_dirty: bool,
     blocks_dirty: bool,
     profiles_dirty: bool,
-    loadable_dirty: bool,
-    recall_dirty: bool,
-    commands_dirty: bool,
     notice: Option<String>,
     /// One-shot attention transition notification for the next answer.
     notify: Option<String>,
@@ -198,6 +193,10 @@ pub struct Coordinator {
     submitted: bool,
     refused: Option<Refused>,
     withdrawn: Option<Withdrawn>,
+    /// What a command asks the person, for the next answer.
+    ask: Option<Ask>,
+    /// Text for the draft at its caret, for the next answer.
+    insert: Option<String>,
 }
 
 impl Default for Coordinator {
@@ -226,16 +225,11 @@ impl Default for Coordinator {
             loadable: Vec::new(),
             loadable_profile: None,
             loadable_tag: None,
-            loadable_explicit: false,
-            recall: Vec::new(),
-            recall_tag: None,
+            asking: None,
             warming_tag: None,
             roster_dirty: true,
             blocks_dirty: true,
             profiles_dirty: true,
-            loadable_dirty: false,
-            recall_dirty: false,
-            commands_dirty: true,
             notice: None,
             notify: None,
             stranded: None,
@@ -247,6 +241,8 @@ impl Default for Coordinator {
             submitted: false,
             refused: None,
             withdrawn: None,
+            ask: None,
+            insert: None,
         }
     }
 }
@@ -333,26 +329,7 @@ impl Coordinator {
                     None => self.notice = Some("the page sent a time that is not one".into()),
                 }
             }
-            Action::Zoom { mode } => self.set_zoom(mode),
-            Action::NextWaiting { back } => self.next_waiting(back),
-            Action::Before => self.before(),
-            Action::Set {
-                session,
-                name,
-                effort,
-                profile,
-                shell,
-                switch,
-            } => self.set_settings(&session, name, effort, profile, shell, switch),
-            Action::Compact { session, focus } => self.compact(&session, focus),
-            Action::Rewind { session, to } => self.rewind(&session, &to),
-            Action::Fork { session } => self.fork(&session),
-            Action::Archive { session } => self.archive(&session),
-            Action::Delete { session } => self.delete(&session),
-            Action::Warm { session } => self.warm(&session),
-            Action::Withdraw { session, inputs } => self.withdraw(&session, inputs),
-            Action::Loadable { profile } => self.request_loadable(profile),
-            Action::Recall => self.request_recall(),
+            Action::Run { name, arg } => self.run(&name, arg),
         }
         self.flow();
         self.encode(Vec::new())

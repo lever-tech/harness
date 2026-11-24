@@ -844,8 +844,7 @@ input, select, textarea {
   gap: 0.4rem;
 }
 
-#palette-query,
-#palette-input {
+#palette-query {
   inline-size: 100%;
   padding: 0.45rem 0.6rem;
   margin-block-end: 0.65rem;
@@ -886,21 +885,12 @@ input, select, textarea {
 .palette-item-name {
   font-family: var(--mono);
   font-size: 0.9rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .palette-item-about {
   color: var(--muted);
   font-size: 0.82rem;
-}
-
-.palette-prompt {
-  margin-block-end: 0.6rem;
-  color: var(--ink);
-}
-
-.palette-choices {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-  margin-block-end: 0.75rem;
 }

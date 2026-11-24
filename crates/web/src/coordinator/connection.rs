@@ -40,9 +40,8 @@ impl Coordinator {
         self.profiles_tag = None;
         self.loadable_tag = None;
         self.loadable_profile = None;
-        self.loadable_explicit = false;
         self.loadable.clear();
-        self.recall_tag = None;
+        self.asking = None;
         self.warming_tag = None;
 
         // Full sync on connect: emit all sections so a freshly loaded page
@@ -50,8 +49,6 @@ impl Coordinator {
         self.roster_dirty = true;
         self.blocks_dirty = true;
         self.profiles_dirty = true;
-        self.loadable_dirty = true;
-        self.commands_dirty = true;
 
         for hot in self.mirrors.values_mut() {
             hot.tracked.lose();
@@ -72,8 +69,6 @@ impl Coordinator {
             self.selected = None;
             self.previous_selected = None;
             self.creating = None;
-            self.recall.clear();
-            self.recall_dirty = true;
         }
 
         self.settle();
@@ -95,8 +90,7 @@ impl Coordinator {
         self.profiles_tag = None;
         self.loadable_tag = None;
         self.loadable_profile = None;
-        self.loadable_explicit = false;
-        self.recall_tag = None;
+        self.asking = None;
         self.warming_tag = None;
         self.blocks_dirty = true;
 
@@ -301,9 +295,7 @@ impl Coordinator {
         if self.loadable_tag == Some(tag) {
             self.loadable_tag = None;
         }
-        if self.recall_tag == Some(tag) {
-            self.recall_tag = None;
-        }
+        self.asking.take_if(|(asked, _)| *asked == tag);
         let warming = self.warming_tag == Some(tag);
         if warming {
             self.warming_tag = None;

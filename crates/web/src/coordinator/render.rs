@@ -1,8 +1,7 @@
 //! What one exchange tells a page: the lines to send, and the state it
 //! paints, within one answer's bound.
 //!
-//! Heavy sections (`sessions`, `known`, `blocks`, `profiles`, `loadable`,
-//! `recall`, `commands`) are emitted only when dirty and omitted when
+//! Heavy sections (`sessions`, `known`, `blocks`, `profiles`) are emitted only when dirty and omitted when
 //! unchanged, so streaming deltas never re-encode the roster or unchanged
 //! history. The blocks are what give way when an answer is too large, oldest
 //! first, so that what is happening now is what a page is told.
@@ -11,20 +10,17 @@ use super::{Asking, Connection, Coordinator};
 use crate::{
     abi::ANSWER_MOST,
     blocks::{name, project},
-    state::{
-        Answer, BlockOut, CommandOut, LoadableOut, PendingOut, PhaseOut, QuestionOut, RetryOut,
-        Row, SessionMeta, State, Withdrawn,
-    },
+    state::{Answer, BlockOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row, State},
 };
 use lh_core::status::Phase;
+use lh_front::line::{token_window, tokens};
 use lh_session::{
     record::Seq,
     roster::{self, Attention, Brief},
 };
 use lh_view::{
-    command::{Action as ViewAction, Argument, COMMANDS},
     page::{
-        Key,
+        Key, Zoom,
         lines::live::{format_load, phase_active, phase_label},
     },
     roster::{label, news},
@@ -156,32 +152,35 @@ impl Coordinator {
         })
     }
 
-    /// Compact `Glance` + `Runtime` metadata for the selected session.
-    fn session_meta(&self) -> Option<SessionMeta> {
-        let hot = self.current()?;
-        if !hot.tracked.has_head() {
-            return None;
-        }
+    /// What the session shown runs on, has spent and holds, as the
+    /// terminal's border says it.
+    fn meta(&self) -> Option<String> {
+        let hot = self.current().filter(|hot| hot.tracked.has_head())?;
         let mirror = hot.tracked.mirror();
         let glance = &mirror.glance;
         let runtime = &mirror.runtime;
+        let context = runtime
+            .context_used
+            .map(|used| match runtime.context_tokens {
+                Some(window) => format!("{}/{}", tokens(used), token_window(window)),
+                None => tokens(used),
+            });
 
-        let cache_warmth = self
-            .wall_ms
-            .and_then(|now| lh_view::cache_warmth(mirror, now));
+        let parts = [
+            Some(glance.profile.clone()).filter(|profile| !profile.is_empty()),
+            Some(glance.model.clone()).filter(|model| !model.is_empty()),
+            glance.effort.map(|effort| effort.label().to_owned()),
+            glance.usage.cost(),
+            context,
+            self.wall_ms
+                .and_then(|now| lh_view::cache_warmth(mirror, now)),
+            (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
+            runtime
+                .pending_settings
+                .then(|| "settings pending".to_owned()),
+        ];
 
-        Some(SessionMeta {
-            profile: glance.profile.clone(),
-            model: glance.model.clone(),
-            effort: glance.effort.map(|effort| effort.label()),
-            cost: glance.usage.cost(),
-            context_used: runtime.context_used,
-            context_tokens: runtime.context_tokens,
-            cache_warmth,
-            can_compact: runtime.can_compact,
-            pending_settings: runtime.pending_settings,
-            queued: glance.queue.len(),
-        })
+        Some(parts.into_iter().flatten().collect::<Vec<_>>().join(" · "))
     }
 
     /// The list, as every client of the owner's orders and words it.
@@ -202,7 +201,6 @@ impl Coordinator {
         &self,
         blocks: Option<Vec<BlockOut>>,
         question: Option<QuestionOut>,
-        withdrawn: Option<Withdrawn>,
         cut: bool,
         end: Option<(Seq, String)>,
     ) -> State {
@@ -266,23 +264,13 @@ impl Coordinator {
             }),
             recovered: self.recovered.clone(),
             blocks,
-            zoom: self.zoom.name(),
-            meta: self.session_meta(),
-            loadable: self.loadable_dirty.then(|| {
-                self.loadable
-                    .iter()
-                    .map(|file| LoadableOut {
-                        name: file.name.clone(),
-                        about: file.about.clone(),
-                    })
-                    .collect()
-            }),
-            recall: self.recall_dirty.then(|| self.recall.clone()),
-            commands: self.commands_dirty.then(palette_commands),
+            meta: self.meta(),
             phase,
             retry,
             fault,
-            withdrawn,
+            withdrawn: self.withdrawn.clone(),
+            ask: self.ask.clone(),
+            insert: self.insert.clone(),
             stop_token: self.stop_token(),
             continue_token: self.continue_token(),
             question,
@@ -295,13 +283,14 @@ impl Coordinator {
         }
     }
 
+    /// What this answer carried once is not carried again.
     fn clear_dirty(&mut self) {
         self.roster_dirty = false;
         self.blocks_dirty = false;
         self.profiles_dirty = false;
-        self.loadable_dirty = false;
-        self.recall_dirty = false;
-        self.commands_dirty = false;
+        self.withdrawn = None;
+        self.ask = None;
+        self.insert = None;
     }
 
     /// This exchange, as JSON, within [`ANSWER_MOST`]: the blocks are what
@@ -311,65 +300,40 @@ impl Coordinator {
         let up = self.drain();
         let submitted = std::mem::take(&mut self.submitted);
         let refused = self.refused.take();
-        let withdrawn = self.withdrawn.take();
         let notify = self.notify.take();
+        let reconnect = self.reconnect();
         let question = self.asking().map(|asking| asking.out);
+        let answer = |state| Answer {
+            up: up.clone(),
+            state,
+            recorded: &recorded,
+            submitted,
+            refused: refused.clone(),
+            reconnect,
+            notify: notify.clone(),
+        };
 
         if !self.blocks_dirty {
             let cut = self.current().is_some_and(|hot| hot.projection_cut);
             let end = self.cached_end();
-            let state = self.state(None, question.clone(), withdrawn.clone(), cut, end);
-            let mut answer = Answer {
-                up: up.clone(),
-                state,
-                recorded: &recorded,
-                submitted,
-                refused: refused.clone(),
-                reconnect: self.reconnect(),
-                notify: notify.clone(),
-            };
-            let Ok(bytes) = serde_json::to_vec(&answer) else {
+            let mut answer = answer(self.state(None, question, cut, end));
+            let Ok(mut bytes) = serde_json::to_vec(&answer) else {
                 return b"{}".to_vec();
             };
-            if bytes.len() <= ANSWER_MOST {
-                self.clear_dirty();
-                return bytes;
+            if bytes.len() > ANSWER_MOST {
+                shed(&mut answer.state);
+                bytes = serde_json::to_vec(&answer).unwrap_or_default();
             }
-            // Heavy non-block section exceeded ANSWER_MOST; fall back cleanly.
-            answer.state.question = None;
-            if answer.state.sessions.is_some() {
-                answer.state.sessions = Some(Vec::new());
-                answer.state.known = Some(Vec::new());
-            }
-            if answer.state.profiles.is_some() {
-                answer.state.profiles = Some(Vec::new());
-            }
-            if answer.state.loadable.is_some() {
-                answer.state.loadable = Some(Vec::new());
-            }
-            if answer.state.recall.is_some() {
-                answer.state.recall = Some(Vec::new());
-            }
-            answer.state.notice = Some("session details exceed this page's size limit".into());
             self.clear_dirty();
-            return serde_json::to_vec(&answer).unwrap_or_default();
+            return bytes;
         }
 
         let asked = match &question {
             Some(question) => serde_json::to_vec(question).map_or(0, |bytes| bytes.len()),
             None => 2,
         };
-        let bare = self.state(Some(Vec::new()), None, withdrawn.clone(), false, None);
-        let base = serde_json::to_vec(&Answer {
-            up: Vec::new(),
-            state: bare,
-            recorded: &recorded,
-            submitted,
-            refused: None,
-            reconnect: false,
-            notify: notify.clone(),
-        })
-        .map_or(ANSWER_MOST, |bytes| bytes.len());
+        let bare = answer(self.state(Some(Vec::new()), None, false, None));
+        let base = serde_json::to_vec(&bare).map_or(ANSWER_MOST, |bytes| bytes.len());
 
         let mut budget = ANSWER_MOST
             .saturating_sub(base)
@@ -384,63 +348,34 @@ impl Coordinator {
                 self.utc_offset_seconds,
             );
             let end = self.shown_end(&blocks);
-            let state = self.state(
-                Some(blocks),
-                question.clone(),
-                withdrawn.clone(),
-                cut,
-                end.clone(),
-            );
-            let mut answer = Answer {
-                up: up.clone(),
-                state,
-                recorded: &recorded,
-                submitted,
-                refused: refused.clone(),
-                reconnect: self.reconnect(),
-                notify: notify.clone(),
-            };
+            let state = self.state(Some(blocks), question.clone(), cut, end.clone());
+            let mut answer = answer(state);
             let Ok(bytes) = serde_json::to_vec(&answer) else {
                 return b"{}".to_vec();
             };
+            let fits = bytes.len() <= ANSWER_MOST;
 
-            if bytes.len() <= ANSWER_MOST {
+            if fits || budget == 0 {
                 if let Some(hot) = self.current_mut() {
-                    hot.projection_cut = cut;
+                    hot.projection_cut = cut || !fits;
                 }
-                self.watch_end(end);
+                self.watch_end(if fits { end } else { None });
                 self.clear_dirty();
+            }
+            if fits {
                 return bytes;
             }
             if budget == 0 {
                 // Keep the exchange itself (including a prompt or refusal),
                 // not a cut approval or a partial roster passed off as whole.
-                answer.state.blocks = Some(Vec::new());
-                answer.state.question = None;
-                if answer.state.sessions.is_some() {
-                    answer.state.sessions = Some(Vec::new());
-                    answer.state.known = Some(Vec::new());
-                }
-                if answer.state.profiles.is_some() {
-                    answer.state.profiles = Some(Vec::new());
-                }
-                if answer.state.loadable.is_some() {
-                    answer.state.loadable = Some(Vec::new());
-                }
-                if answer.state.recall.is_some() {
-                    answer.state.recall = Some(Vec::new());
-                }
-                if let Some(hot) = self.current_mut() {
-                    hot.projection_cut = true;
-                }
-                answer.state.earlier_ready = false;
-                answer.state.partial = true;
-                self.watch_end(None);
-                answer.state.seen_seq = None;
-                answer.state.seen_block = None;
-                answer.state.seen_due = None;
-                answer.state.notice = Some("session details exceed this page's size limit".into());
-                self.clear_dirty();
+                let state = &mut answer.state;
+                shed(state);
+                state.blocks = Some(Vec::new());
+                state.earlier_ready = false;
+                state.partial = true;
+                state.seen_seq = None;
+                state.seen_block = None;
+                state.seen_due = None;
 
                 return serde_json::to_vec(&answer).unwrap_or_default();
             }
@@ -449,30 +384,21 @@ impl Coordinator {
     }
 }
 
-/// Command palette entries derived directly from [`lh_view::command::COMMANDS`],
-/// omitting only terminal-exclusive commands (`edit`, `quit`).
-fn palette_commands() -> Vec<CommandOut> {
-    COMMANDS
-        .iter()
-        .filter(|cmd| {
-            !cmd.name.is_empty()
-                && !matches!(
-                    cmd.action,
-                    ViewAction::Edit | ViewAction::Quit | ViewAction::Shell | ViewAction::Switch(_)
-                )
-        })
-        .map(|cmd| CommandOut {
-            name: cmd.name,
-            about: cmd.about,
-            argument: match cmd.argument {
-                Argument::None => "none",
-                Argument::Text => "text",
-                Argument::Effort => "effort",
-                Argument::Point => "point",
-                Argument::Held => "held",
-            },
-        })
-        .collect()
+/// What gives way when an answer is too large even without blocks: the
+/// heavy sections, said empty rather than passed off as whole.
+fn shed(state: &mut State) {
+    state.question = None;
+    state.ask = None;
+    if let Some(sessions) = state.sessions.as_mut() {
+        sessions.clear();
+    }
+    for list in [&mut state.known, &mut state.profiles]
+        .into_iter()
+        .flatten()
+    {
+        list.clear();
+    }
+    state.notice = Some("session details exceed this page's size limit".into());
 }
 
 /// What a session's end is to a person, in a word.

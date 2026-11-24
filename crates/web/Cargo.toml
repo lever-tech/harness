@@ -17,14 +17,12 @@ doctest = false
 
 [dependencies]
 lh-core = { path = "../core" }
+lh-front = { path = "../front" }
 lh-session = { path = "../session" }
 lh-view = { path = "../view" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 pulldown-cmark = { version = "0.13.4", default-features = false }
-
-[dev-dependencies]
-lh-front = { path = "../front" }
 
 [lints]
 workspace = true
