@@ -155,10 +155,21 @@ fn perform(
     )?;
 
     // No tool lists them, a tool alone describes it, a tool with
-    // arguments is called. A local server whose tools could not be listed
-    // is still called.
+    // arguments is called. A local server whose `tools/list` failed while
+    // already initialized is still called; startup, transport, timeout,
+    // cancellation, and incompatibility failures propagate immediately.
     let given = match (catalog, &args.tool, &arguments) {
-        (Some(Err(error)), _, _) if remote || arguments.is_none() => Err(error),
+        (Some(Err(error)), _, _)
+            if remote
+                || arguments.is_none()
+                || matches!(
+                    error,
+                    Failure::Timeout | Failure::Cancelled | Failure::Incompatible(_)
+                )
+                || !settings.servers.is_healthy(server) =>
+        {
+            Err(error)
+        }
         (_, None, _) => tools(true).map(|catalog| {
             let shown = visible(grant, server, &catalog);
 
@@ -192,9 +203,7 @@ fn absent(call: &McpCall, server: &str, tool: &str) -> Message {
         error: Some("UnknownTool".into()),
         ..ToolResult::new(Status::Failed)
     };
-    let text = format!(
-        "not run: server {server:?} has no tool {tool:?}; list them with {{\"server\":{server:?}}}"
-    );
+    let text = format!("not run: server {server:?} has no tool {tool:?}");
 
     Message::tool(call.tool_call_id.clone(), result, text)
 }

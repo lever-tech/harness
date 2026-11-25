@@ -185,7 +185,7 @@ fn deltas_precede_reply_and_call_delta_means_arguments() {
         vec![
             Delta::Reasoning("think".into()),
             Delta::Text("answer".into()),
-            Delta::Call
+            Delta::Call(Some("shell".into()))
         ]
     );
     assert!(exchange.result.is_ok());
@@ -265,7 +265,8 @@ fn mid_stream_silence_obeys_idle_timeout_and_preserves_reasoning() {
             let exchange = loop {
                 match session.receive() {
                     Mail::Input(Input::Delta {
-                        delta: Delta::Call, ..
+                        delta: Delta::Call(_),
+                        ..
                     }) => {}
                     Mail::Input(Input::Replied { exchange, .. }) => break exchange,
                     _ => panic!("unexpected worker input"),

@@ -649,3 +649,255 @@ fn header_rows_scroll_with_the_tree_and_cannot_be_selected() {
         ["logo 1", "logo 2", "", "list the files <"]
     );
 }
+
+#[test]
+fn painted_selection_marks_only_the_gutter_and_preserves_paper_and_styles() {
+    use lh_front::{Line, line::Style, width::columns};
+    use lh_view::paint::paint;
+
+    struct Styled;
+
+    impl Content<u8> for Styled {
+        type Line = Line;
+
+        fn head(&self, key: &u8, _: usize) -> Vec<Line> {
+            match key {
+                1 => vec![Line::new(Style::Prompt, "asked").on(Some(Style::Paper))],
+                2 => vec![
+                    Line::new(Style::Text, "group"),
+                    Line::new(Style::Code, "more"),
+                ],
+                3 => vec![
+                    Line::new(Style::Text, "child"),
+                    Line::new(Style::Code, "cont"),
+                ],
+                4 => vec![
+                    Line::new(Style::Text, "leaf"),
+                    Line::new(Style::Muted, "tail"),
+                ],
+                _ => vec![Line::new(Style::Text, "plain")],
+            }
+        }
+
+        fn body(&self, _: &u8, _: usize) -> Vec<Line> {
+            vec![Line::new(Style::Muted, "body")]
+        }
+    }
+
+    let blocks = [
+        Block {
+            key: 1,
+            depth: 0,
+            shape: Shape::Plain,
+            stamp: 0,
+        },
+        Block {
+            key: 2,
+            depth: 0,
+            shape: Shape::Group { open: true },
+            stamp: 0,
+        },
+        Block {
+            key: 3,
+            depth: 1,
+            shape: Shape::Leaf { open: true },
+            stamp: 0,
+        },
+        Block {
+            key: 4,
+            depth: 0,
+            shape: Shape::Leaf { open: false },
+            stamp: 0,
+        },
+    ];
+    let mut outline = Outline::default();
+    outline.set_focused(true);
+    outline.lay(&blocks, &Styled, 40, 12);
+
+    // Selecting a top-level papered prompt preserves its paper and foreground style.
+    outline.go(1);
+    let screen = paint(&outline, 12);
+    assert_eq!(screen[0].paper, Some(Style::Paper));
+    assert_eq!(screen[0].text(), "▎asked");
+    assert_eq!(screen[0].spans[0], (Style::Heading, "▎".into()));
+    assert!(screen[0].spans.contains(&(Style::Prompt, "asked".into())));
+    assert!(
+        screen
+            .iter()
+            .all(|line| line.paper != Some(Style::Selection))
+    );
+    assert!(
+        screen
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|(style, _)| *style != Style::Selection)
+    );
+
+    // Selecting a depth-1 open leaf puts "▎" at col 0 + bold chevron/rail,
+    // keeping exact gutter width (4) and content span styles intact.
+    outline.go(3);
+    let screen = paint(&outline, 12);
+    assert_eq!(screen[4].text(), "▎ ▾ child");
+    assert_eq!(screen[5].text(), "▎ │ cont");
+    assert_eq!(screen[6].text(), "▎ │ body");
+    assert_eq!(screen[4].spans[0], (Style::Heading, "▎".into()));
+    assert_eq!(screen[4].spans[2], (Style::Heading, "▾ ".into()));
+    assert_eq!(screen[4].spans[3], (Style::Text, "child".into()));
+    assert_eq!(screen[5].spans[3], (Style::Code, "cont".into()));
+    assert_eq!(screen[6].spans[3], (Style::Muted, "body".into()));
+    // Unselected rows keep Style::Chrome gutters.
+    assert_eq!(screen[2].spans[0], (Style::Chrome, "▾ ".into()));
+
+    // Selecting a depth-0 closed leaf highlights the chevron (indent == 0) and
+    // marks its blank continuation gutter with "▎ ".
+    outline.go(4);
+    let screen = paint(&outline, 12);
+    assert_eq!(screen[8].text(), "▸ leaf");
+    assert_eq!(screen[9].text(), "▎ tail");
+    assert_eq!(screen[8].spans[0], (Style::Heading, "▸ ".into()));
+    assert_eq!(screen[8].spans[1], (Style::Text, "leaf".into()));
+    assert_eq!(screen[9].spans[0], (Style::Heading, "▎".into()));
+    assert_eq!(screen[9].spans[1], (Style::Chrome, " ".into()));
+    assert_eq!(screen[9].spans[2], (Style::Muted, "tail".into()));
+
+    // Unfocused paint clears the subtle gutter highlight.
+    outline.set_focused(false);
+    let unfocused = paint(&outline, 12);
+    assert_eq!(unfocused[8].spans[0], (Style::Chrome, "▸ ".into()));
+    assert_eq!(unfocused[9].text(), "  tail");
+
+    // Narrow screen with gutter == 1 paints "▎" in Style::Heading and preserves width.
+    outline.set_focused(true);
+    outline.lay(&blocks, &Styled, 2, 12);
+    outline.go(4);
+    let narrow = paint(&outline, 12);
+    let selected_rows: Vec<_> = outline
+        .screen()
+        .iter()
+        .zip(&narrow)
+        .filter(|(row, _)| row.key == Some(4) && row.part != Part::Gap)
+        .collect();
+    assert!(!selected_rows.is_empty());
+    for (row, line) in selected_rows {
+        assert_eq!(row.gutter(), 1);
+        assert_eq!(line.spans[0], (Style::Heading, "▎".into()));
+        assert_eq!(columns(&line.spans[0].1), 1);
+    }
+}
+
+#[test]
+fn focusing_exact_width_plain_block_at_bottom_reveals_wrapped_row() {
+    use lh_front::{Line, line::Style};
+    use lh_view::paint::paint;
+
+    struct ExactWidth;
+
+    impl Content<u8> for ExactWidth {
+        type Line = Line;
+
+        fn head(&self, key: &u8, width: usize) -> Vec<Line> {
+            let text = match key {
+                2 => "abcdefghij",
+                1 => "first",
+                _ => "third",
+            };
+            Line::new(Style::Text, text).wrap(width)
+        }
+
+        fn body(&self, _: &u8, _: usize) -> Vec<Line> {
+            Vec::new()
+        }
+    }
+
+    let blocks = [
+        Block {
+            key: 1,
+            depth: 0,
+            shape: Shape::Plain,
+            stamp: 0,
+        },
+        Block {
+            key: 2,
+            depth: 0,
+            shape: Shape::Plain,
+            stamp: 0,
+        },
+        Block {
+            key: 3,
+            depth: 0,
+            shape: Shape::Plain,
+            stamp: 0,
+        },
+    ];
+
+    // Viewport height 3 shows block 1 (row 0), gap (row 1), block 2 (row 2)
+    // while block 3 sits below (so outline is pinned, not following).
+    let mut outline = Outline::default();
+    outline.lay(&blocks, &ExactWidth, 10, 3);
+    outline.go(1);
+    outline.go(2);
+    assert!(!outline.follows());
+    assert_eq!(outline.screen().len(), 3);
+    assert_eq!(outline.screen()[2].key, Some(2));
+
+    // Focusing reserves 1 gutter column for block 2, wrapping "abcdefghij"
+    // onto 2 rows; lay_with must re-reveal block 2 so row 2 ("▎j") stays visible.
+    outline.set_focused(true);
+    outline.lay(&blocks, &ExactWidth, 10, 3);
+    let painted: Vec<_> = paint(&outline, 3)
+        .into_iter()
+        .map(|line| line.text())
+        .collect();
+    assert!(
+        painted.iter().any(|line| line == "▎abcdefghi") && painted.iter().any(|line| line == "▎j"),
+        "wrapped focused block should stay fully visible: {painted:?}"
+    );
+}
+
+#[test]
+fn reveal_with_tail_space_keeps_head_of_viewport_tall_final_block_visible() {
+    use lh_front::line::{Line, Style};
+
+    struct Tall;
+    impl Content<u8> for Tall {
+        type Line = Line;
+
+        fn head(&self, key: &u8, _: usize) -> Vec<Line> {
+            match key {
+                1 => vec![Line::new(Style::Text, "first")],
+                2 => (0..4)
+                    .map(|i| Line::new(Style::Text, &format!("final-{i}")))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+
+        fn body(&self, _: &u8, _: usize) -> Vec<Line> {
+            Vec::new()
+        }
+    }
+
+    let blocks = [
+        Block {
+            key: 1,
+            depth: 0,
+            shape: Shape::Plain,
+            stamp: 0,
+        },
+        Block {
+            key: 2,
+            depth: 0,
+            shape: Shape::Plain,
+            stamp: 0,
+        },
+    ];
+
+    let mut outline = Outline::default().with_tail_space();
+    outline.lay(&blocks, &Tall, 20, 4);
+    outline.go(1);
+    outline.go(2);
+
+    assert!(!outline.follows());
+    assert_eq!(outline.screen()[0].key, Some(2));
+    assert_eq!(outline.screen()[0].part, Part::Head(0));
+}

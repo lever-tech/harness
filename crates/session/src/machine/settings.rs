@@ -1,10 +1,11 @@
 //! Field-wise settings intent. Changes apply immediately when idle, resting, or
 //! waiting to retry a reply, and otherwise at the next step before the next request.
 use super::{Config, Effect, Machine, Stage, request::RequestMode};
-use crate::record::Record;
+use crate::{protocol::PendingGlance, record::Record};
 use lh_core::{
     argv::Shell,
     error::{Error, Fact, Result},
+    grant::Grant,
     model::Effort,
     record::{Frame, Settings, Switch},
     text,
@@ -38,6 +39,14 @@ pub(super) struct PendingSettings {
 }
 
 impl PendingSettings {
+    pub(super) fn config(&self) -> Option<&Config> {
+        self.change.config.as_ref()
+    }
+
+    pub(super) fn frame(&self) -> Option<&Frame> {
+        self.change.frame.as_ref()
+    }
+
     fn empty(&self) -> bool {
         self.change.name.is_none()
             && self.change.profile.is_none()
@@ -99,12 +108,7 @@ impl PendingSettings {
         if let Some(config) = next.config {
             // Drop any previously deferred switches that the new profile's
             // grant no longer holds.
-            let grant = &config.grant;
-            self.switches.retain(|switch| {
-                grant
-                    .held(&switch.tool)
-                    .is_some_and(|held| held.contains(&switch.name.as_str()))
-            });
+            self.prune_switches(&config.grant);
             self.change.config = Some(config);
         }
 
@@ -113,6 +117,35 @@ impl PendingSettings {
         }
         if let Some(switch) = next.switch {
             self.push_switch(switch);
+        }
+    }
+
+    pub(super) fn prune_switches(&mut self, grant: &Grant) {
+        let held = |switch: &Switch| {
+            grant
+                .held(&switch.tool)
+                .is_some_and(|held| held.contains(&switch.name.as_str()))
+        };
+
+        self.switches.retain(held);
+
+        if self
+            .change
+            .switch
+            .as_ref()
+            .is_some_and(|switch| !held(switch))
+        {
+            self.change.switch = None;
+        }
+    }
+
+    pub(super) fn glance(&self, compact: bool) -> PendingGlance {
+        PendingGlance {
+            profile: self.change.profile.clone(),
+            effort: self.change.effort,
+            shells: self.change.shells.clone(),
+            switches: self.all_switches().cloned().collect(),
+            compact,
         }
     }
 
@@ -170,7 +203,7 @@ impl Machine {
 
     /// Settings apply right away whenever no request or tool call is active
     /// and no summary is waiting to retry.
-    fn can_apply_settings_now(&self) -> bool {
+    pub(super) fn can_apply_settings_now(&self) -> bool {
         match &self.stage {
             Stage::Idle | Stage::Rest(_) => true,
             Stage::Backoff(backoff) => matches!(backoff.call.mode, RequestMode::Reply),
@@ -193,7 +226,17 @@ impl Machine {
         }
 
         if !self.can_apply_settings_now() {
+            let immediate_name = merged.change.name.take();
             self.pending_settings = merged;
+
+            if let Some(name) = immediate_name {
+                let name_only = PendingSettings::from(SettingsChange {
+                    name: Some(name),
+                    ..SettingsChange::default()
+                });
+                self.write_settings(name_only)?;
+            }
+
             return Ok(());
         }
 
@@ -258,6 +301,12 @@ impl Machine {
 
         if !settings.valid() {
             return Err(Error::new("InvalidSettings"));
+        }
+
+        if let Some(config) = &change.config
+            && let Some(focus) = &self.pending_compact
+        {
+            Self::check_compact_instruction(config.compact_prompt.as_deref(), focus.as_deref())?;
         }
 
         if change
@@ -371,12 +420,34 @@ impl Machine {
         )
     }
 
+    /// Drops deferred switches no longer held by the effective grant.
+    pub(super) fn prune_pending_switches(&mut self) {
+        if self.pending_settings.change.config.is_some() {
+            return;
+        }
+
+        let grant = self.grant().clone();
+        self.pending_settings.prune_switches(&grant);
+    }
+
     pub(super) fn settle_settings(&mut self) -> Result<()> {
         if self.pending_settings.empty() {
             return Ok(());
         }
 
-        let pending = std::mem::take(&mut self.pending_settings);
+        let mut pending = std::mem::take(&mut self.pending_settings);
+        let grant = pending
+            .change
+            .config
+            .as_ref()
+            .map(|config| config.grant.clone())
+            .unwrap_or_else(|| (**self.grant()).clone());
+        pending.prune_switches(&grant);
+
+        if pending.empty() {
+            return Ok(());
+        }
+
         self.write_settings(pending)
     }
 

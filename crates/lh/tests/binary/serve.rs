@@ -142,9 +142,14 @@ fn serve_confines_routes_and_joins_a_stream_to_the_daemon() {
 
     line.clear();
     events.read_line(&mut line).unwrap();
-    assert_eq!(
-        line,
-        format!("data: {{\"type\":\"hello\",\"version\":{VERSION}}}\n")
+    let payload = line.strip_prefix("data: ").unwrap().trim_end();
+    let hello: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["version"], VERSION);
+    assert!(
+        hello["config"]
+            .as_str()
+            .is_some_and(|c| c.ends_with("config.json"))
     );
 
     line.clear();

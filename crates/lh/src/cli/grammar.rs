@@ -170,41 +170,67 @@ fn written(words: &str, usage: &str) -> String {
     said.join(" ")
 }
 
+/// Every command whose words start with `prefix` followed by a space.
+pub(super) fn family(prefix: &str) -> Vec<&'static Spec> {
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    SPECS
+        .iter()
+        .filter(|(words, ..)| {
+            words
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
+        .collect()
+}
+
 /// No command begins as `args` do. Where their first word begins some, the
 /// usage names what may follow it.
 fn unknown(args: &[String]) -> Error {
     let first = args.first().map_or("", String::as_str);
-    let follows = |(words, ..): &Spec| words.strip_prefix(first)?.strip_prefix(' ');
-    let family: Vec<&str> = SPECS.iter().filter_map(follows).collect();
+    let members = family(first);
 
-    if first.is_empty() || family.is_empty() {
+    if members.is_empty() {
         return invalid(first, None);
     }
 
+    let follow: Vec<&str> = members
+        .iter()
+        .filter_map(|(words, ..)| words.strip_prefix(first)?.strip_prefix(' '))
+        .collect();
     let said: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
 
     Error::new(Error::INVALID_INVOCATION)
         .with(Fact::Detail("argument", said.join(" ")))
         .with(Fact::Detail(
             "usage",
-            format!("lh {first} {}", family.join(" | ")),
+            format!("lh {first} {}", follow.join(" | ")),
         ))
 }
 
 /// A command met after options, where the options alone open the UI: it
 /// is told that it comes first, with what may follow it.
 fn late(arg: &str) -> Option<Error> {
-    let begins = |(words, ..): &&Spec| !arg.is_empty() && words.split(' ').next() == Some(arg);
-    let family: Vec<&Spec> = SPECS.iter().filter(begins).collect();
+    let exact = SPECS
+        .iter()
+        .find(|(words, ..)| !arg.is_empty() && *words == arg);
+    let members = family(arg);
 
-    let usage = match family[..] {
-        [] => return None,
-        [(words, usage, ..)] => written(words, usage),
-        _ => {
-            let follows = |(words, ..): &&Spec| words.strip_prefix(arg)?.strip_prefix(' ');
-            let follow: Vec<&str> = family.iter().filter_map(follows).collect();
+    let usage = if let Some((words, usage, ..)) = exact {
+        written(words, usage)
+    } else {
+        match members.as_slice() {
+            [] => return None,
+            [(words, usage, ..)] => written(words, usage),
+            _ => {
+                let follow: Vec<&str> = members
+                    .iter()
+                    .filter_map(|(words, ..)| words.strip_prefix(arg)?.strip_prefix(' '))
+                    .collect();
 
-            format!("lh {arg} {}", follow.join(" | "))
+                format!("lh {arg} {}", follow.join(" | "))
+            }
         }
     };
     let error = Error::new(Error::INVALID_INVOCATION)
@@ -216,7 +242,7 @@ fn late(arg: &str) -> Option<Error> {
 }
 
 /// The command whose words start `args`. Bare options open the UI.
-fn spec(args: &[String]) -> Option<&'static Spec> {
+pub(super) fn spec(args: &[String]) -> Option<&'static Spec> {
     let given = |words: &str| {
         let count = words.split(' ').count();
         !words.is_empty()
@@ -267,21 +293,39 @@ pub(super) fn parse(args: &[String]) -> Result<Invocation<'_>> {
             rest = tail;
             continue;
         }
-        let &(name, meta) = (arg.strip_prefix("--"))
-            .and_then(|name| options.clone().find(|option| option.0 == name))
+        let body = arg.strip_prefix("--").expect("checked above");
+        let (raw_name, inline) = match body.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (body, None),
+        };
+        let &(name, meta) = options
+            .clone()
+            .find(|option| option.0 == raw_name)
             .ok_or_else(|| invalid(arg, Some(spec)))?;
-        let (value, tail) = match (meta, tail.split_first()) {
-            // An option taking no value takes none.
-            (None, _) => ("", tail),
+        let (value, tail) = match (meta, inline) {
+            // An option taking no value rejects `=`.
+            (None, Some(_)) => return Err(invalid(arg, Some(spec))),
+            (None, None) => ("", tail),
+            // A free-text option keeps its inline text as written, even empty
+            // or starting with `--`: `--prompt=-- continue` is a prompt.
+            (Some("TEXT"), Some(value)) => (value, tail),
+            // Other options with `=` require a non-empty value.
+            (Some(_), Some(value)) if !value.is_empty() => (value, tail),
+            (Some(_), Some(_)) => return Err(invalid(arg, Some(spec))),
             // A free-text option takes the next word as it is, even one that
             // begins with `--`: `--prompt "-- continue"` is a prompt.
-            (Some("TEXT"), Some((value, tail))) => (value.as_str(), tail),
+            (Some("TEXT"), None) => match tail.split_first() {
+                Some((value, tail)) => (value.as_str(), tail),
+                None => return Err(invalid(arg, Some(spec))),
+            },
             // Every other value is a word: not an option written after it,
             // and not nothing.
-            (Some(_), Some((value, tail))) if !value.is_empty() && !value.starts_with("--") => {
-                (value.as_str(), tail)
-            }
-            (Some(_), _) => return Err(invalid(arg, Some(spec))),
+            (Some(_), None) => match tail.split_first() {
+                Some((value, tail)) if !value.is_empty() && !value.starts_with("--") => {
+                    (value.as_str(), tail)
+                }
+                _ => return Err(invalid(arg, Some(spec))),
+            },
         };
         let values = invocation.options.entry(name).or_default();
         if !values.is_empty() && !repeated.contains(&name) {

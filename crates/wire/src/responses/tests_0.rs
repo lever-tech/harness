@@ -283,7 +283,7 @@ fn a_cut_refusal_and_empty_reply_each_carry_their_own_name() {
         (done(call), "InvalidToolCall"),
     ] {
         let reply = decoder(&events(&values)).and_then(|d| d.result());
-        assert_eq!(reply.unwrap_err().name(), name);
+        assert_eq!(reply.err().unwrap().name(), name);
     }
 }
 
@@ -319,7 +319,7 @@ fn completed_errors_top_level_request_id_unknown_items_and_benign_enrichments() 
         }}),
     ];
     let mut dec = Decoder::default();
-    let err = crate::decode(&mut dec, events(&completed_err).as_bytes(), &mut |_, _| Ok(())).unwrap_err();
+    let err = crate::decode(&mut dec, events(&completed_err).as_bytes(), &mut |_, _| Ok(())).err().unwrap();
     assert_eq!(err.name(), Error::PROVIDER_ERROR);
     let failure = dec.provider().expect("provider failure");
     assert_eq!(failure.code.as_deref(), Some("server_error"));
@@ -332,7 +332,7 @@ fn completed_errors_top_level_request_id_unknown_items_and_benign_enrichments() 
         }}),
     ];
     let mut dec = Decoder::default();
-    let err = crate::decode(&mut dec, events(&failed).as_bytes(), &mut |_, _| Ok(())).unwrap_err();
+    let err = crate::decode(&mut dec, events(&failed).as_bytes(), &mut |_, _| Ok(())).err().unwrap();
     assert_eq!(err.name(), Error::PROVIDER_ERROR);
     let failure = dec.provider().expect("provider failure");
     assert_eq!(failure.code.as_deref(), Some("insufficient_quota"));
@@ -356,4 +356,123 @@ fn completed_errors_top_level_request_id_unknown_items_and_benign_enrichments() 
     ];
     let reply = decoder(&events(&stream_events)).unwrap().result().unwrap();
     assert_eq!(reply.message.content.as_deref(), Some("hi"));
+}
+
+#[test]
+fn incomplete_details_reason_maps_content_filter_and_preserves_detail() {
+    let created = json!({"type":"response.created","response":{"id":"r1"}});
+
+    let filter = [
+        created.clone(),
+        json!({"type":"response.incomplete","response":{
+            "id":"r1","status":"incomplete",
+            "incomplete_details":{"reason":"content_filter"},
+            "usage":{"input_tokens":10,"output_tokens":3}
+        }}),
+    ];
+    let dec = decoder(&events(&filter)).unwrap();
+    assert!(dec.terminal());
+    assert_eq!(dec.usage().unwrap().unwrap().prompt_tokens, 10);
+    assert_eq!(dec.result().err().unwrap().name(), "ProviderRefusal");
+
+    let max_out = [
+        created.clone(),
+        json!({"type":"response.incomplete","response":{
+            "id":"r1","status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"}
+        }}),
+    ];
+    let err = decoder(&events(&max_out)).unwrap().result().err().unwrap();
+    assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
+    assert!(
+        err.facts()
+            .contains(&crate::error::Fact::Detail("reason", "max_output_tokens".into()))
+    );
+
+    let completed_filter = [
+        created.clone(),
+        json!({"type":"response.completed","response":{
+            "id":"r1","status":"completed",
+            "incomplete_details":{"reason":"content_filter"}
+        }}),
+    ];
+    assert_eq!(
+        decoder(&events(&completed_filter)).and_then(|d| d.result()).err().unwrap().name(),
+        "ProviderRefusal"
+    );
+
+    let completed_max = [
+        created,
+        json!({"type":"response.completed","response":{
+            "id":"r1","status":"completed",
+            "incomplete_details":{"reason":"max_output_tokens"}
+        }}),
+    ];
+    let err = decoder(&events(&completed_max)).and_then(|d| d.result()).err().unwrap();
+    assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
+    assert!(
+        err.facts()
+            .contains(&crate::error::Fact::Detail("reason", "max_output_tokens".into()))
+    );
+}
+
+#[test]
+fn function_call_names_are_recorded_once_whether_in_added_done_or_completed() {
+    let stream_events = [
+        json!({"type":"response.created","response":{"id":"r1"}}),
+        // Name present on added, repeated on done & completed.
+        json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc0","type":"function_call","name":"shell"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"id":"fc0","type":"function_call","call_id":"c0","name":"shell","arguments":"{}","status":"completed"}}),
+        // Name absent on added, present on done & completed.
+        json!({"type":"response.output_item.added","output_index":1,"item":{"id":"fc1","type":"function_call"}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":{"id":"fc1","type":"function_call","call_id":"c1","name":"mcp","arguments":"{}","status":"completed"}}),
+        // Unstreamed item appearing only in completed.
+        json!({"type":"response.completed","response":{"id":"r1","status":"completed","output":[
+            {"id":"fc0","type":"function_call","call_id":"c0","name":"shell","arguments":"{}","status":"completed"},
+            {"id":"fc1","type":"function_call","call_id":"c1","name":"mcp","arguments":"{}","status":"completed"},
+            {"id":"fc2","type":"function_call","call_id":"c2","name":"agent","arguments":"{}","status":"completed"}
+        ]}}),
+    ];
+
+    let dec = decoder(&events(&stream_events)).unwrap();
+    assert_eq!(dec.out().calls, ["shell", "mcp", "agent"]);
+    dec.result().unwrap();
+}
+
+#[test]
+fn incomplete_reason_trims_whitespace_and_falls_back_to_status() {
+    let whitespace_reason = [
+        json!({"type": "response.created", "response": {"id": "r1"}}),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "r1",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "   \t  " },
+                "output": []
+            }
+        }),
+    ];
+    let err = decoder(&events(&whitespace_reason)).err().unwrap();
+    assert_eq!(err.name(), "IncompleteResponse");
+    assert!(
+        err.report(false).contains("incomplete"),
+        "{}",
+        err.report(false)
+    );
+
+    let padded_filter = [
+        json!({"type": "response.created", "response": {"id": "r1"}}),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "r1",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "  content_filter  " },
+                "output": []
+            }
+        }),
+    ];
+    let err = decoder(&events(&padded_filter)).err().unwrap();
+    assert_eq!(err.name(), "ProviderRefusal");
 }

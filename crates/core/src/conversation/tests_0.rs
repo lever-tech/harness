@@ -308,8 +308,9 @@ fn the_tool_texts_are_the_built_in_bytes() {
             jobs end with it. Calls in a reply run in order; make each step its own \
             call, chaining with && only a step that needs the one before. No \
             terminal, and stdin is empty unless `load` is set: avoid prompts and \
-            pagers. Long output is cut in the middle; the result names what to \
-            `load` for all of it.";
+            pagers. Long output is cut in the middle and stored under the ID in the cut marker; \
+            bare `load` cuts large outputs again, so slice them via stdin with `load` + `command` \
+            (e.g. `sed -n 'A,Bp'`, `grep -n`, `wc -l`).";
     let literal = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg);
     let seen = " The user sees each command and how it ended, not its output. \
             At most 16 calls per reply.";

@@ -223,7 +223,10 @@ fn asking(call: &str) -> [Occurrence; 2] {
     [
         event(Event::Status {
             status: Some(status),
-            runtime: Default::default(),
+            runtime: lh_session::protocol::Runtime {
+                defers_settings: true,
+                ..Default::default()
+            },
         }),
         event(Event::Live(asked)),
     ]

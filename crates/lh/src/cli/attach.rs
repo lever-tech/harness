@@ -113,7 +113,12 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
     // A session that cannot be what was asked for is said while the
     // screen is still the shell's.
-    wanted.settle(&mut connection, &session, made, &mut |_| Ok(()))?;
+    if let Err(error) = wanted.settle(&mut connection, &session, made, &mut |_| Ok(())) {
+        if made {
+            let _ = resolve::delete(&mut connection, &session);
+        }
+        return Err(error);
+    }
 
     open(invocation, connection, session, looks, keymap, prompt)
 }

@@ -90,6 +90,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         }
     }
     let config = config_path(invocation)?;
+    server.set_config(config.display().to_string());
     let sessions = state.join("sessions");
     file::create_dir(&sessions)?;
     let host = Host::new(&config, clock.clone());

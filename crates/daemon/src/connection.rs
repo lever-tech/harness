@@ -115,6 +115,8 @@ pub struct House {
     /// Which lh the owner is, as a client that starts one says it in its
     /// `Hello`. Empty is an owner that leaves for nobody.
     build: String,
+    /// The resolved configuration file path this owner runs with, when known.
+    config: OnceLock<String>,
     /// The clients it has greeted and serves.
     clients: AtomicUsize,
     /// Serializes greeting decisions and queues arrivals while a `Yield` is in
@@ -126,12 +128,30 @@ pub struct House {
 
 impl House {
     pub fn new(build: String, journal: Journal) -> Arc<Self> {
+        Self::with_config(build, None, journal)
+    }
+
+    pub fn with_config(build: String, config: Option<String>, journal: Journal) -> Arc<Self> {
+        let cell = OnceLock::new();
+        if let Some(path) = config {
+            let _ = cell.set(path);
+        }
+
         Arc::new(Self {
             build,
+            config: cell,
             clients: AtomicUsize::new(0),
             yield_state: Mutex::new(YieldState::Open),
             journal,
         })
+    }
+
+    pub fn set_config(&self, config: impl Into<String>) {
+        let _ = self.config.set(config.into());
+    }
+
+    pub fn config(&self) -> Option<&str> {
+        self.config.get().map(String::as_str)
     }
 }
 
@@ -213,7 +233,10 @@ impl Connection {
                 return false;
             }
 
-            let greeted = output.send(Down::Hello { version: VERSION });
+            let greeted = output.send(Down::Hello {
+                version: VERSION,
+                config: output.house.config().map(str::to_owned),
+            });
             if !serve {
                 output.close();
             }
@@ -284,6 +307,7 @@ impl Connection {
             Up::Leave { session } => {
                 if let Some(active) = self.subscriptions.remove(&session) {
                     active.store(false, Ordering::Release);
+                    self.mail(session, Mail::Leave);
                 }
             }
             Up::Seen { session, seq } => self.post(Post::Seen { id: session, seq }),
@@ -463,6 +487,8 @@ impl Connection {
         if let Some(previous) = self.subscriptions.remove(&session) {
             previous.store(false, Ordering::Release);
         }
+        self.subscriptions
+            .retain(|_, active| Arc::strong_count(active) > 1);
         if self.subscriptions.len() == SUBSCRIPTIONS {
             return self.output.close();
         }
@@ -471,15 +497,22 @@ impl Connection {
         self.subscriptions.insert(session.clone(), active.clone());
 
         let output = self.output.clone();
+        let alive_flag = active.clone();
+        let alive_output = self.output.clone();
         let id = session.clone();
-        let view = Sink::new(move |event| {
-            if !active.load(Ordering::Acquire) || !output.alive.load(Ordering::Acquire) {
-                return false;
-            }
-            let session = id.clone();
+        let view = Sink::guarded(
+            move || {
+                alive_flag.load(Ordering::Acquire) && alive_output.alive.load(Ordering::Acquire)
+            },
+            move |event| {
+                if !active.load(Ordering::Acquire) || !output.alive.load(Ordering::Acquire) {
+                    return false;
+                }
+                let session = id.clone();
 
-            output.send(Down::Event { session, event })
-        });
+                output.send(Down::Event { session, event })
+            },
+        );
 
         self.mail(session, Mail::Subscribe { after, view });
     }
@@ -564,7 +597,15 @@ impl Connection {
             })
         });
 
-        self.mail(id, Mail::Submit { input, load, taken });
+        self.mail(
+            id,
+            Mail::Submit {
+                input,
+                load,
+                mark: 0,
+                taken,
+            },
+        );
     }
 
     /// Has the session `id` send the prefix the next turn would send, for
@@ -618,6 +659,16 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.output.close();
+
+        for (session, active) in std::mem::take(&mut self.subscriptions) {
+            active.store(false, Ordering::Release);
+            if Arc::strong_count(&active) > 1 {
+                let _ = self.registry.send(Post::Mail {
+                    id: session,
+                    mail: Mail::Leave,
+                });
+            }
+        }
 
         if self.counted {
             self.house.clients.fetch_sub(1, Ordering::AcqRel);

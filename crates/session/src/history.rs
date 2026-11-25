@@ -8,11 +8,11 @@
 //! backwards. The tree begins at the window's first `started` record: what
 //! lies before it is the rest of a turn the view has not read yet. So every
 //! turn shown is whole, and a node is the same node whatever the window.
-use crate::record::{Done, Edit, EditKind, Entry, Record, Seq};
+use crate::record::{Done, Edit, EditKind, Entry, Outcome, Record, Seq};
 use lh_core::{
     conversation::{Call, Message, Prompt, Role},
     error::Error,
-    record::{Attempt, PolicyRecord, Purpose},
+    record::{Attempt, Failure, PolicyRecord, Purpose},
     usage::UsageTotal,
 };
 use std::{ops::Deref, sync::Arc};
@@ -334,7 +334,13 @@ impl History {
                 self.flush_unreplied();
                 self.last_attempt = None;
 
-                if let Some((turn, _)) = self.turn() {
+                if let Some((turn, children)) = self.turn() {
+                    if done.outcome == Outcome::Failed
+                        && let Some(failure) = &done.failure
+                    {
+                        drop_terminal_failure(children, failure);
+                    }
+
                     turn.end = End::Done(done.clone());
                     self.last_done = self.nodes.last().map(|node| (seq, node.id));
                 }
@@ -613,6 +619,35 @@ impl History {
             }
         }
         None
+    }
+}
+
+/// Removes a trailing non-retried failure row that duplicates the turn's terminal
+/// failure footer, dropping the enclosing work group if it becomes empty.
+fn drop_terminal_failure(children: &mut Vec<Node>, failure: &Failure) {
+    let Some(work) = children.last_mut() else {
+        return;
+    };
+    if !matches!(work.kind, Kind::Work) {
+        return;
+    }
+
+    let redundant = matches!(
+        work.children.last(),
+        Some(Node {
+            kind: Kind::Failure(tried),
+            ..
+        }) if !tried.retried
+            && tried.error.is_some()
+            && tried.error == failure.error
+            && tried.detail == failure.detail
+    );
+
+    if redundant {
+        work.children.pop();
+        if work.children.is_empty() {
+            children.pop();
+        }
     }
 }
 

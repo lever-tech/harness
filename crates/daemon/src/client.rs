@@ -54,6 +54,8 @@ pub struct Connection {
     /// Every complete message, in order. Closure means disconnected or invalid input.
     pub events: Receiver<Down>,
     client: String,
+    /// The configuration file path the owner advertised in `Down::Hello`, when known.
+    config: Option<String>,
     /// The command the connection goes through, when the owner is elsewhere.
     through: Option<Child>,
 }
@@ -147,12 +149,9 @@ fn caught(signal: libc::c_int) -> bool {
     action != libc::SIG_DFL && action != libc::SIG_IGN
 }
 
-/// The owner's socket as it is, before any greeting, for a client elsewhere
-/// that greets for itself: `lh pipe` joins it to its stdin and stdout. An
-/// owner is started if there is none.
-pub fn socket(state_dir: &Path, launch: &Launch) -> Result<UnixStream> {
-    drop(connect_or_start_with(state_dir, launch)?);
-
+/// Connects directly to the owner socket in `state_dir` without a second
+/// greeting handshake, for callers that already verified the running daemon.
+pub fn open_socket(state_dir: &Path) -> Result<UnixStream> {
     let path = state_dir.canonicalize()?.join("daemon.sock");
     let stream = socket::connect(&path, WAIT)?;
     socket::peer(&stream)?;
@@ -251,7 +250,7 @@ fn greet(
         }
         return Err(closed(error.into()));
     }
-    let greeting = read_line_checked(&mut input, 1024, |reader| {
+    let greeting = read_line_checked(&mut input, 8192, |reader| {
         let stream = reader.get_ref().stream();
         stream.set_read_timeout(Some(remaining()?))?;
 
@@ -288,6 +287,10 @@ fn greet(
         Some(_) => return Err(Error::new("ProtocolVersion").with(Fact::Reason(OTHER.into()))),
         None => return Err(Error::new("DaemonProtocol")),
     }
+    let config = match serde_json::from_slice::<Down>(&greeting) {
+        Ok(Down::Hello { config, .. }) => config,
+        _ => return Err(Error::new("DaemonProtocol")),
+    };
     // Only the greeting has a read deadline. Partial frames remain in this
     // single blocking reader until newline or disconnection.
     writer.set_read_timeout(None)?;
@@ -316,6 +319,7 @@ fn greet(
         reader: Some(reader),
         events,
         client: client.into(),
+        config,
         through: None,
     })
 }
@@ -375,6 +379,11 @@ impl Connection {
     /// The prompt identity sent in Hello. Keys must only grow within this identity.
     pub fn identity(&self) -> &str {
         &self.client
+    }
+
+    /// The configuration file path the owner advertised in `Down::Hello`, when known.
+    pub fn config(&self) -> Option<&str> {
+        self.config.as_deref()
     }
 }
 

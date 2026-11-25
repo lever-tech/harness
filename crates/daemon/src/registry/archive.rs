@@ -195,7 +195,9 @@ impl<H: Host> Registry<H> {
         let (root, inbox) = (self.root.clone(), self.inbox.clone());
         let _ = slot.send(Box::new(move |cancel| {
             let done = scan::session_until(&root, &name, &inbox, cancel).readable();
-            let _ = reply.send(done);
+            super::respond(&inbox, move || {
+                let _ = reply.send(done);
+            });
         }));
     }
 }

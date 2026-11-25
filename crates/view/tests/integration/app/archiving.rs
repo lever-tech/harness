@@ -136,15 +136,30 @@ fn what_keeps_a_session_is_said_over_the_border() {
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
     kind(&mut app, "half a thought");
 
-    // A draft is not put away under the person.
+    // A session with an unsent draft asks for confirmation instead of blocking.
     press(&mut app, control('s'));
     kind(&mut app, "root");
     assert!(press(&mut app, control('x')).is_empty());
-
-    assert_eq!(
-        over_border(&mut app),
-        "root holds a draft: send it or clear it first"
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(
+        text(&mut app).contains("archive and discard its unsent draft"),
+        "{}",
+        text(&mut app)
     );
+
+    // Cancelling returns to `/sessions`; confirming sends `Up::Archive` and
+    // keeps `/sessions` open.
+    press(&mut app, Key::new(Code::Esc));
+    assert!(press(&mut app, control('x')).is_empty());
+    let confirmed = enter(&mut app);
+    assert!(
+        matches!(
+            confirmed.as_slice(),
+            [Intent::Send(Up::Archive { session, .. })] if session == "root"
+        ),
+        "{confirmed:?}"
+    );
+    assert_eq!(app.focus(), Focus::Menu);
 
     // The owner keeps one in which something runs, and says so.
     for _ in "root".chars() {
@@ -200,4 +215,33 @@ fn with_no_session_left_a_new_one_is_made_and_shown() {
     // The one that went is not kept behind the new one.
     press(&mut app, control('o'));
     assert!(text(&mut app).contains("no other session was shown yet"));
+}
+
+#[test]
+fn archiving_a_child_session_tells_the_person_without_a_draft_confirmation() {
+    let mut app = following();
+    known(&mut app, vec![brief("root", 1), brief("root/helper", 1)], 0);
+
+    // Switch to the child session and type an unsent draft.
+    press(&mut app, control('s'));
+    kind(&mut app, "helper");
+    let _ = enter(&mut app);
+    app.handle(head(0), 0);
+    kind(&mut app, "child draft");
+
+    // Archiving from the child session tells the user immediately without confirming.
+    press(&mut app, control('s'));
+    kind(&mut app, "helper");
+    assert!(press(&mut app, control('x')).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(
+        text(&mut app).contains("root/helper: an agent goes with the session that began it"),
+        "{}",
+        text(&mut app)
+    );
+    assert!(
+        !text(&mut app).contains("discard its unsent draft"),
+        "{}",
+        text(&mut app)
+    );
 }

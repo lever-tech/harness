@@ -5,6 +5,7 @@ use lh_front::{
     Line,
     line::{Row, RowKind, Style, tokens},
     markdown::Blocks,
+    width::columns,
 };
 use lh_session::{
     history::{Edited, End, Turn},
@@ -107,13 +108,20 @@ impl Markdown {
 
 /// Materialize the structural markers not stored in a markdown row's spans.
 fn markdown_row(row: Row, width: usize) -> Vec<Line> {
+    if let RowKind::List { depth, marker, .. } = row.kind {
+        let prefix = format!("{}{marker} ", "  ".repeat(usize::from(depth)));
+        let indent = usize::from(depth) * 2 + columns(&marker) + 1;
+        let mut line = Line::new(Style::Marker, &prefix);
+        line.spans.extend(row.line.spans);
+
+        return line
+            .wrap_indent(width, indent)
+            .into_iter()
+            .map(|line| line.clip(width))
+            .collect();
+    }
+
     let line = match row.kind {
-        RowKind::List { depth, marker, .. } => {
-            let prefix = format!("{}{marker} ", "  ".repeat(usize::from(depth)));
-            let mut line = Line::new(Style::Marker, &prefix);
-            line.spans.extend(row.line.spans);
-            line
-        }
         RowKind::Quote => {
             let mut line = Line::new(Style::Muted, "  ");
             line.spans.extend(row.line.spans);

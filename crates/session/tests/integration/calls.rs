@@ -843,3 +843,76 @@ fn the_log_refuses_a_load_that_is_not_what_its_name_means() {
     );
     state.apply(&loading("x", value(1))).unwrap();
 }
+
+#[test]
+fn entering_freeze_and_consult_updates_phase_and_call_label_after_approval() {
+    use lh_core::{
+        conversation::{Call, Message, Role},
+        policy::{Action, Approval},
+        status::Phase,
+    };
+    use lh_session::machine::{Effect, Input, Ruling};
+
+    // 1. Approval (call 1) -> declined -> Freeze (call 2 loading a mount):
+    //    phase leaves Approval for Tool and updates the label to call 2.
+    let mut cfg = config(json!({"shell": {"ls": "ask", "cat": "allow"}}));
+    cfg.grant.layers[0].mounts.insert("docs".into());
+    let mut session = Session::new(cfg);
+
+    session.prompt("go");
+    let mut reply = Message::text(Role::Assistant, String::new());
+    reply.tool_calls = vec![
+        Call::shell("c1".into(), json!({"command": "ls"}).to_string()),
+        Call::shell(
+            "c2".into(),
+            json!({"command": "cat", "load": "docs/readme.md"}).to_string(),
+        ),
+    ];
+    session.reply(said(reply));
+
+    let status = session.machine.status(session.now().at).unwrap();
+    assert_eq!(status.phase, Phase::Approval);
+    assert_eq!(status.call.as_deref(), Some("ls"));
+
+    session.effects.clear();
+    session.feed(Input::Answer {
+        call: "c1".into(),
+        approval: Approval::Deny,
+        note: None,
+    });
+    assert!(session.has(|effect| matches!(effect, Effect::Freeze { call, .. } if call == "c2")));
+    let status = session.machine.status(session.now().at).unwrap();
+    assert_eq!(status.phase, Phase::Tool);
+    assert_eq!(status.call.as_deref(), Some("cat"));
+
+    // 2. Approval (call 1) -> declined -> Consult (call 2 with a policy program):
+    //    phase leaves Approval for Tool and updates the label to call 2.
+    let cfg = config(json!({"shell": {"ls": "ask", "id": ["judge"]}}));
+    let mut session = Session::new(cfg);
+
+    session.prompt("go");
+    session.reply(calls(&[("c1", "ls"), ("c2", "id")]));
+
+    let status = session.machine.status(session.now().at).unwrap();
+    assert_eq!(status.phase, Phase::Approval);
+    assert_eq!(status.call.as_deref(), Some("ls"));
+
+    session.effects.clear();
+    session.feed(Input::Answer {
+        call: "c1".into(),
+        approval: Approval::Deny,
+        note: None,
+    });
+    assert!(session.has(|effect| matches!(effect, Effect::Consult { call, .. } if call == "c2")));
+    let status = session.machine.status(session.now().at).unwrap();
+    assert_eq!(status.phase, Phase::Tool);
+    assert_eq!(status.call.as_deref(), Some("id"));
+
+    session.feed(Input::Ruled {
+        call: "c2".into(),
+        ruling: Ok(Ruling {
+            action: Action::Deny,
+            why: Some("no".into()),
+        }),
+    });
+}

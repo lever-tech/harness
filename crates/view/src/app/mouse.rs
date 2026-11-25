@@ -16,8 +16,11 @@ impl App {
         row: u16,
         intents: &mut Vec<Intent>,
     ) {
-        if kind == MouseKind::Press && self.focus() == Focus::Question {
-            return;
+        if kind == MouseKind::Press {
+            if self.focus() == Focus::Question {
+                return;
+            }
+            self.pending.clear();
         }
         let (column, row) = (usize::from(column), usize::from(row));
         let way = match kind {
@@ -27,17 +30,20 @@ impl App {
         };
         if let Some(stage) = self.menus.last_mut() {
             if let Some(way) = way {
-                stage.menu.step(way);
+                if !stage.menu.wheel(row, way == Way::On, 3) {
+                    stage.menu.step(way);
+                }
 
                 return;
             }
-            match stage.menu.hit(row, column, usize::from(self.width)) {
+            match stage.menu.press(row, column, usize::from(self.width)) {
                 // The chevron closes or opens what it stands before: the
                 // list stays, the row chosen with it.
                 Some(MenuHit::Fold) => {
                     stage.menu.fold();
                 }
                 Some(MenuHit::Item) => self.choose(intents),
+                Some(MenuHit::Query { row, column }) => stage.menu.click_query(row, column),
                 None => {}
             }
             return;
@@ -64,6 +70,14 @@ impl App {
             }
             return;
         }
+        if let Some((sticky_row, key)) = self.sticky_prompt
+            && row == sticky_row
+        {
+            self.view.outline.go(key);
+            self.view.base = Focus::History;
+            return;
+        }
+
         let history = row
             .checked_sub(self.top_rows)
             .filter(|row| *row < self.view.rows);

@@ -21,9 +21,9 @@ use crate::{
     command::{Action, COMMANDS, Focus, Way},
     composer_paint,
     keys::{Fault, Keymap, Pending},
-    outline::{Glyph, Shape, Step},
+    outline::{Glyph, Part as OutlinePart, Shape, Step},
     page::{
-        Zoom,
+        self, Zoom,
         lines::{
             Env, Lines,
             live::{self, Fact, Live, Waiting, Weight},
@@ -36,7 +36,7 @@ use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
     approvals::{Approvals, relative_child},
-    history::Called,
+    history::{Called, Kind},
     protocol::{Down, Up},
     roster::{Attention, Brief},
 };
@@ -194,6 +194,8 @@ pub struct App {
     top_rows: usize,
     /// The rows of an open review on the last screen.
     review_rows: usize,
+    /// The screen row and key of the pinned scrolled-over user prompt, if shown.
+    sticky_prompt: Option<(usize, page::Key)>,
     /// The left badge's visible display columns on the last screen.
     badge: usize,
     /// One line the person should read: a refusal, what a key did.
@@ -256,6 +258,7 @@ impl App {
             editor_top: 0,
             top_rows: 0,
             review_rows: 0,
+            sticky_prompt: None,
             badge: 0,
             notice: None,
             notice_until: None,
@@ -318,6 +321,7 @@ impl App {
         self.now_ms = now_ms;
 
         let mut intents = Vec::new();
+        let focus = self.focus();
         let asked = self
             .asking()
             .map(|(session, call)| (session.to_owned(), call.to_owned()));
@@ -408,6 +412,10 @@ impl App {
             _ => true,
         });
 
+        if self.focus() != focus {
+            self.pending.clear();
+        }
+
         // A question that has just taken the keys takes none of those
         // typed before it was shown.
         let asking = self.asking();
@@ -430,10 +438,6 @@ impl App {
             self.review = None;
         }
 
-        if self.view.composer.is_empty() {
-            self.view.withdrawn_draft = false;
-        }
-
         self.regard(now_ms, &mut intents);
         self.want(&mut intents);
         intents
@@ -443,12 +447,17 @@ impl App {
     pub fn screen(&mut self, now_ms: u64) -> Screen {
         self.expire(now_ms);
         self.now_ms = now_ms;
+        self.sticky_prompt = None;
 
         let session = &self.view.session;
         let waiting = self
             .briefs
             .values()
-            .filter(|brief| brief.id != *session && brief.attention() < Attention::Running)
+            .filter(|brief| {
+                brief.id != *session
+                    && brief.attention() < Attention::Running
+                    && !self.surfaced_descendant_asking(brief)
+            })
             .count();
         let label = self.label(session);
         let mut title = match self.briefs.get(session) {
@@ -466,7 +475,7 @@ impl App {
             let notice = self.notice.as_ref().or(self.lost.as_ref());
             let notice =
                 notice.map(|notice| Line::new(Style::Notice, notice).clip(usize::from(self.width)));
-            let waits = self.waits(Focus::Menu);
+            let waits = self.waits();
 
             if let Some(stage) = self.menus.last_mut() {
                 stage.menu.indicate(waits);
@@ -510,8 +519,8 @@ impl App {
             facts.push(Fact::new(Weight::Told, lines));
         }
 
-        // A request read whole stands where the question's rows stood: what
-        // waits says all of itself there, in the rows the question had.
+        // Fit faults and notices before a full-height approval review so long
+        // reviews never starve errors or disconnect banners to zero rows.
         let review_lines = self
             .review
             .is_some()
@@ -521,22 +530,32 @@ impl App {
                     .map(|waiting| Live::review(waiting, width))
             })
             .flatten();
-        let reading = match (self.review.as_mut(), review_lines) {
-            (Some(review), Some(lines)) => Some(review.region(lines, most)),
-            _ => None,
+        let (mut lines, read) = match (self.review.as_mut(), review_lines) {
+            (Some(review), Some(review_lines)) => {
+                let review_min = review_lines.len().min(most.div_ceil(2));
+                let facts_cap = most.saturating_sub(review_min);
+                let mut fitted = live::fit(facts, width, facts_cap, height / 3);
+                let review_room = most.saturating_sub(fitted.len());
+                let reading = review.region(review_lines, review_room);
+                let read = reading.len();
+
+                fitted.splice(0..0, reading);
+                (fitted, read)
+            }
+            _ => (live::fit(facts, width, most, height / 3), 0),
         };
-        let read = reading.as_ref().map_or(0, |lines| lines.len());
         self.review_rows = read;
 
-        let mut lines = live::fit(facts, width, most.saturating_sub(read), height / 3);
-        if let Some(reading) = reading {
-            lines.splice(0..0, reading);
-        }
-
         self.top_rows = lines.len();
-        let history = above.saturating_sub(self.top_rows);
+        let mut history = above.saturating_sub(self.top_rows);
+        // Sample cursor visibility before `lay()` expands height by 1 row for
+        // the sticky-prompt probe, so upward scrolls past a bottom-row block
+        // do not snap back.
+        let reveal_cursor = self.cursor_visibility();
+
         self.view.rows = history;
         self.lay();
+        self.pin_scrolled_user(&mut lines, &mut history, width, reveal_cursor);
 
         self.editor_top = above + usize::from(draft.lines.len() > 1);
         self.badge = draft.badge;
@@ -547,11 +566,7 @@ impl App {
             .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(above), column));
 
-        lines.extend(paint::paint(
-            &self.view.outline,
-            history,
-            self.focus() == Focus::History,
-        ));
+        lines.extend(paint::paint(&self.view.outline, history));
         lines.extend(draft.lines);
         lines.truncate(height);
 
@@ -582,7 +597,137 @@ impl App {
 
         self.view
             .outline
+            .set_focused(self.focus() == Focus::History);
+        self.view
+            .outline
             .lay_with(banner, &blocks, &content, width, self.view.rows);
+    }
+
+    fn head_visible(&self, key: page::Key) -> bool {
+        self.view
+            .outline
+            .screen()
+            .iter()
+            .any(|row| row.key == Some(key) && row.part == OutlinePart::Head(0))
+    }
+
+    fn tail_below(&self, key: page::Key) -> bool {
+        let next = self.view.outline.top() + self.view.outline.screen().len();
+        self.view
+            .outline
+            .rows()
+            .get(next)
+            .is_some_and(|row| row.key == Some(key) && row.part != OutlinePart::Gap)
+    }
+
+    fn cursor_visibility(&self) -> Option<(page::Key, bool)> {
+        (self.focus() == Focus::History && !self.view.outline.follows())
+            .then(|| self.view.outline.cursor())
+            .flatten()
+            .filter(|&cursor| self.head_visible(cursor))
+            .map(|cursor| (cursor, !self.tail_below(cursor)))
+    }
+
+    /// Pins the first line of the last scrolled-over user prompt at the top of
+    /// the transcript when there is room, rolling back if shrinking reveals no
+    /// scrolled prompt.
+    fn pin_scrolled_user(
+        &mut self,
+        lines: &mut Vec<Line>,
+        history: &mut usize,
+        width: usize,
+        reveal_cursor: Option<(page::Key, bool)>,
+    ) {
+        if *history < 2 || width == 0 {
+            return;
+        }
+        let old_top = self.view.outline.top();
+        let Some(initial) = (old_top > 0).then(|| self.scrolled_user_row()).flatten() else {
+            return;
+        };
+
+        let saved_scroll = self.view.outline.scroll_state();
+        self.view.rows = *history - 1;
+        self.view.outline.set_height(self.view.rows);
+
+        if let Some((cursor, was_full)) = reveal_cursor
+            && (!self.head_visible(cursor) || (was_full && self.tail_below(cursor)))
+        {
+            self.view.outline.go(cursor);
+        }
+
+        let resolved = if self.view.outline.top() == old_top {
+            Some(initial)
+        } else {
+            self.scrolled_user_row()
+        };
+
+        if let Some((row_index, key)) = resolved
+            && let Some(line) = self.view.outline.rows()[row_index].line()
+        {
+            let sticky_row = lines.len();
+            let sticky_line = line.clone().clip(width).on(Some(Style::Paper));
+
+            lines.push(sticky_line);
+            self.sticky_prompt = Some((sticky_row, key));
+            self.top_rows = lines.len();
+            *history -= 1;
+        } else {
+            self.view.rows = *history;
+            self.view.outline.set_height(self.view.rows);
+            self.view.outline.restore_scroll(saved_scroll);
+        }
+    }
+
+    /// The row index and key of the first non-blank line of the last live user
+    /// prompt scrolled above the viewport, unless a live user prompt is already
+    /// showing at row 0.
+    fn scrolled_user_row(&self) -> Option<(usize, page::Key)> {
+        let top = self.view.outline.top();
+        if top == 0 {
+            return None;
+        }
+
+        let nodes = self.view.mirror.history().nodes();
+        let rows = self.view.outline.rows();
+        let live_user = |row: &crate::outline::Row<page::Key, Line>| {
+            if row.parent().is_some() {
+                return None;
+            }
+            let key @ page::Key::Node(id) = row.key? else {
+                return None;
+            };
+
+            is_live_user(nodes, id).then_some(key)
+        };
+
+        if rows
+            .get(top)
+            .filter(|row| matches!(row.part, OutlinePart::Head(_) | OutlinePart::Gap))
+            .and_then(live_user)
+            .is_some()
+        {
+            return None;
+        }
+
+        let (head_index, key) = rows[..top]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, row)| {
+                (row.part == OutlinePart::Head(0))
+                    .then(|| live_user(row).map(|key| (index, key)))
+                    .flatten()
+            })?;
+
+        rows[head_index..top]
+            .iter()
+            .enumerate()
+            .take_while(|(_, row)| row.key == Some(key) && matches!(row.part, OutlinePart::Head(_)))
+            .find_map(|(offset, row)| {
+                let text = row.line()?.text();
+                (!text.trim().is_empty()).then_some((head_index + offset, key))
+            })
     }
 
     /// When the screen next changes with nothing happening, if it does.
@@ -788,7 +933,7 @@ impl App {
         });
 
         match set {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => self.view.base = Focus::Composer,
             Ok(Err(_)) => self.tell("too long for a draft: it is as it was".into()),
             Err(why) => self.tell(format!("not edited: {why}")),
         }
@@ -1057,9 +1202,8 @@ impl App {
         self.files(false, intents);
     }
 
-    /// What a surface says of a question that waits on the person, with the
-    /// key that reads it whole where one reaches it from `focus`.
-    fn waits(&self, focus: Focus) -> Option<Line> {
+    /// What a surface says of a question that waits on the person.
+    fn waits(&self) -> Option<Line> {
         let count = self.queued().len();
         if count == 0 {
             return None;
@@ -1069,13 +1213,8 @@ impl App {
             1 => "approval waits".to_owned(),
             n => format!("{n} approvals wait"),
         };
-        let mut line = Line::new(Style::Ask, &label);
 
-        if let Some(key) = self.chord(Action::Review, focus) {
-            line = line.and(Style::Muted, format!(" · {key} review"));
-        }
-
-        Some(line.clip(usize::from(self.width)))
+        Some(Line::new(Style::Ask, &label).clip(usize::from(self.width)))
     }
 
     /// The first key that does `action` from `focus`, as a person reads it.
@@ -1084,6 +1223,23 @@ impl App {
 
         self.keymap.keys(command, focus).into_iter().next()
     }
+}
+
+/// Whether `id` is a live (non-rewound) user prompt node.
+fn is_live_user(nodes: &[lh_session::history::Node], id: lh_session::history::Id) -> bool {
+    if id.part != lh_session::history::Part::User {
+        return false;
+    }
+
+    nodes.iter().rev().any(|node| match &node.kind {
+        Kind::User(_) => node.id == id,
+        Kind::Turn(_) => node
+            .children
+            .iter()
+            .rev()
+            .any(|child| child.id == id && matches!(child.kind, Kind::User(_))),
+        _ => false,
+    })
 }
 
 /// One unanswered approval in the currently shown session's subtree.

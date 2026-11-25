@@ -1,10 +1,9 @@
 //! Whole-configuration diagnostics, kept as ordinary errors until presentation.
 use crate::{
     prompts::Prompts,
-    read,
-    schema::{self, Record},
+    read, schema,
     settings::Profile,
-    tree::{At, Found, Tree},
+    tree::{At, Found, Tree, scalar},
 };
 use lh_core::error::{Error, Result};
 use std::{
@@ -50,6 +49,13 @@ impl Check {
     }
 }
 
+struct CheckedProfile<'a> {
+    name: String,
+    at: At<'a>,
+    shells: Option<Vec<String>>,
+    agents: Vec<String>,
+}
+
 pub fn check(
     path: &Path,
     tree: &Tree,
@@ -78,31 +84,57 @@ pub fn check(
 
     // Each profile, a hidden one too, then every agent they reach, once, in
     // the order written.
-    let mut checked = BTreeSet::new();
+    let mut visited: BTreeMap<String, CheckedProfile<'_>> = BTreeMap::new();
+    let mut order = Vec::new();
     let mut todo = Vec::new();
     for (name, found) in profiles.iter().rev() {
         todo.push((name.clone(), found.at, found.id.clone()));
     }
 
     while let Some((name, at, id)) = todo.pop() {
-        if !checked.insert(id) {
+        if visited.contains_key(&id) {
             continue;
         }
-        if let Err(error) = read::inspect(path, tree, &name, at, &listed, &prompts) {
-            record(error);
-        }
+        let shells = match read::inspect(path, tree, &name, at, &listed, &prompts) {
+            Ok(cfg) => Some(
+                cfg.profile
+                    .shells
+                    .into_iter()
+                    .map(|shell| shell.name)
+                    .collect(),
+            ),
+            Err(error) => {
+                record(error);
+                None
+            }
+        };
 
+        let mut children = Vec::new();
         for agent in agents(tree, at).into_iter().rev() {
             match agent {
                 Ok(found) => {
-                    let name = listed.get(&found.id).unwrap_or(&found.id).clone();
+                    let child_name = listed.get(&found.id).unwrap_or(&found.id).clone();
 
-                    todo.push((name, found.at, found.id));
+                    children.push(found.id.clone());
+                    todo.push((child_name, found.at, found.id));
                 }
                 Err(error) => record(error),
             }
         }
+
+        order.push(id.clone());
+        visited.insert(
+            id,
+            CheckedProfile {
+                name,
+                at,
+                shells,
+                agents: children,
+            },
+        );
     }
+
+    check_policy_tools(tree, &order, &visited, &mut record);
 
     if let Some((_, first)) = profiles.first() {
         if let Err(error) = read::graph(tree, first, &listed, true) {
@@ -138,19 +170,145 @@ pub fn check(
     Ok(Check {
         errors,
         keys,
-        checked: checked.len(),
+        checked: visited.len(),
         listed: shown,
     })
 }
 
-/// The profiles the one at `at` names as its agents, as written. A
-/// profile that does not read as one names none here: inspecting it said
-/// why.
+/// Flags policy tool keys that match neither `"mcp"`, `"agent"`, nor any shell
+/// declared on the profiles sharing that policy (or their reachable agent graphs).
+fn check_policy_tools(
+    tree: &Tree,
+    order: &[String],
+    visited: &BTreeMap<String, CheckedProfile<'_>>,
+    record: &mut impl FnMut(Error),
+) {
+    struct PolicyKeyUse<'a> {
+        at: At<'a>,
+        tool: &'a str,
+        profiles: Vec<&'a str>,
+        shells: BTreeSet<&'a str>,
+        complete: bool,
+    }
+
+    let mut groups: Vec<PolicyKeyUse<'_>> = Vec::new();
+    let mut index_by_id: BTreeMap<(&Path, u32, u32), usize> = BTreeMap::new();
+
+    for id in order {
+        let Some(root) = visited.get(id) else {
+            continue;
+        };
+        let Some(policy_at) = profile_field(tree, root.at, "policy") else {
+            continue;
+        };
+        let Ok(policy_at) = schema::resolve(tree, policy_at) else {
+            continue;
+        };
+        let Ok(members) = tree.members(policy_at) else {
+            continue;
+        };
+
+        let reachable = reachable_shells(id, visited);
+
+        for (key, _) in members {
+            let tool = scalar(key).unwrap_or_default();
+            if !lh_core::conversation::shell_named(tool) {
+                continue;
+            }
+
+            let key_at = policy_at.inside(key);
+            let identity = tree.source_key(key_at);
+            let slot = match index_by_id.get(&identity).copied() {
+                Some(slot) => slot,
+                None => {
+                    let slot = groups.len();
+                    index_by_id.insert(identity, slot);
+                    groups.push(PolicyKeyUse {
+                        at: key_at,
+                        tool,
+                        profiles: Vec::new(),
+                        shells: BTreeSet::new(),
+                        complete: true,
+                    });
+                    slot
+                }
+            };
+
+            let entry = &mut groups[slot];
+            entry.profiles.push(&root.name);
+            match &reachable {
+                Some(shells) => entry.shells.extend(shells.iter().copied()),
+                None => entry.complete = false,
+            }
+        }
+    }
+
+    for group in groups {
+        if !group.complete || group.shells.contains(group.tool) {
+            continue;
+        }
+        let available = ["mcp", "agent"]
+            .into_iter()
+            .chain(group.shells.iter().copied())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tool = group.tool;
+        let reason = match group.profiles.as_slice() {
+            [only] => format!(
+                "policy tool `{tool}` on profile `{only}` matches no declared shell on this profile or its agents; available tools: {available}"
+            ),
+            _ => format!(
+                "policy tool `{tool}` matches no declared shell on any profile using this policy or its agents; available tools: {available}"
+            ),
+        };
+
+        record(tree.fail(group.at, "UnknownTool", &reason).field("policy"));
+    }
+}
+
+/// Every shell name declared on `id` or any agent it reaches. Returns `None`
+/// if any reachable profile failed to resolve so broken children do not cause
+/// spurious dead-key errors on parents.
+fn reachable_shells<'a>(
+    id: &'a str,
+    visited: &'a BTreeMap<String, CheckedProfile<'_>>,
+) -> Option<BTreeSet<&'a str>> {
+    let mut shells = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![id];
+
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        let info = visited.get(current)?;
+        let own = info.shells.as_deref()?;
+        shells.extend(own.iter().map(String::as_str));
+
+        for child in &info.agents {
+            stack.push(child.as_str());
+        }
+    }
+
+    Some(shells)
+}
+
+/// Reads a single field from a profile mapping without rejecting unrelated
+/// unknown sibling keys already reported by `read::inspect`.
+fn profile_field<'a>(tree: &'a Tree, at: At<'a>, name: &str) -> Option<At<'a>> {
+    let profile_at = schema::resolve(tree, at).ok()?;
+    let members = tree.members(profile_at).ok()?;
+
+    members
+        .into_iter()
+        .find(|(key, _)| scalar(key) == Some(name))
+        .map(|(_, value)| value)
+}
+
+/// The profiles the one at `at` names as its agents, as written, even when the
+/// profile has unrelated schema errors.
 fn agents<'a>(tree: &'a Tree, at: At<'a>) -> Vec<Result<Found<'a>>> {
-    let Ok(profile) = Record::read(tree, at, schema::PROFILE) else {
-        return Vec::new();
-    };
-    let Some(agents) = profile.get("agents") else {
+    let Some(agents) = profile_field(tree, at, "agents") else {
         return Vec::new();
     };
 

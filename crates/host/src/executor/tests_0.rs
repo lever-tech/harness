@@ -37,7 +37,7 @@ fn direct_reads_bound_actual_bytes_and_share_the_capture_report() {
             });
             let (_, text) = run.report((None, 60), 0, None);
             if !view {
-                assert!(text.contains("omitted; \"0\" holds"));
+                assert!(text.contains("omitted; ") && text.contains("in \"0\""));
             }
         }
     }
@@ -337,7 +337,7 @@ fn past_the_limit_the_gap_says_only_the_first_bytes_are_stored() {
     };
     for (bytes, limit, saved) in [(3 << 20, 2 << 20, "2 MiB"), (5000, 4000, "4000 bytes")] {
         let text = report(&vec![b'x'; bytes], limit);
-        let gap = format!("omitted; \"4\" holds its first {saved}: read parts as stdin");
+        let gap = format!("omitted; first {saved} in \"4\"");
         assert!(text.contains(&gap), "{text}");
     }
 }
@@ -421,10 +421,7 @@ fn reports_cut_near_line_ends_never_inside_a_character_and_count_the_gap() {
         if bytes.len() <= keep {
             return assert_eq!(shown, String::from_utf8_lossy(&bytes));
         }
-        let gap = concat!(
-            " omitted; \"0\" holds the whole output: read parts as stdin, ",
-            "e.g. {\"command\": \"sed -n 'A,Bp'\", \"load\": \"0\"}, grep -n PATTERN, wc -l]\n"
-        );
+        let gap = " omitted; full output in \"0\"]\n";
 
         let (before, tail) = shown.split_once(gap).unwrap();
         let (head, omitted) = before.split_at(before.rfind('[').unwrap());

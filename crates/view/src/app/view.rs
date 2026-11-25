@@ -58,9 +58,6 @@ pub(super) struct View {
     pub(super) warming: Option<u64>,
     /// The queued prompts this client asked to take back.
     pub(super) withdrawing: BTreeSet<u64>,
-    /// Whether the current draft came from withdrawing a queued prompt, so a
-    /// follow-up Ctrl+C deletes it before reverting the next queued prompt.
-    pub(super) withdrawn_draft: bool,
     /// Turn number for which a primary-only stop was already sent, so a
     /// follow-up Ctrl+C escalates to stopping children too.
     pub(super) stopped_run: Option<u64>,
@@ -89,7 +86,6 @@ impl View {
             rewinding: None,
             warming: None,
             withdrawing: BTreeSet::new(),
-            withdrawn_draft: false,
             stopped_run: None,
             rows: 0,
             fetch: Fetch::None,
@@ -135,9 +131,6 @@ impl View {
 
                     given.map(|(text, manual)| {
                         let restored = self.restore(text);
-                        if manual && restored {
-                            self.withdrawn_draft = true;
-                        }
                         match (manual, restored) {
                             (true, true) => "withdrawn: back in the draft".into(),
                             (true, false) => "withdrawn".into(),

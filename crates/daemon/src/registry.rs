@@ -30,8 +30,9 @@ use lh_host::{
     session::id,
 };
 use lh_session::{
+    machine::Input,
     protocol::{Asked, Down, Event, Loadable},
-    record::Seq,
+    record::{Outcome, Seq},
     roster::Brief,
 };
 use std::{
@@ -155,6 +156,23 @@ pub enum Post {
         parent: String,
         call: String,
     },
+    /// Delivers persisted child wait results to the parent on the registry
+    /// thread and commits `known.told` / `known.given` only if delivery succeeds.
+    Delivered {
+        deliver: Box<dyn FnOnce() -> bool + Send>,
+        told: Vec<(String, Seq)>,
+        given: Vec<(String, Seq)>,
+    },
+    /// Completes a wait whose cold children were read off the registry thread.
+    WaitLoaded {
+        parent: String,
+        names: Vec<String>,
+        loaded: Vec<(String, Result<Report>)>,
+        reply: Reply,
+    },
+    /// Delivers a deferred reply queued behind earlier `Post`s (such as `Report`
+    /// and `Mail`) so clients observe `Down::Briefs` before `Down::Created`/`Done`.
+    Reply(Box<dyn FnOnce() + Send>),
     /// The turn of `parent` rests for the agents it started: it is sent a
     /// prompt under `key` once one has ended a turn it was not told of,
     /// or `Rested` once none runs.
@@ -200,6 +218,14 @@ pub enum Post {
     Close,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stopping {
+    /// Only this session is stopping; its running descendants may still start agents.
+    SelfOnly,
+    /// This session and its subtree are stopping; nothing under it may start agents.
+    Tree,
+}
+
 struct Entry {
     handle: Handle,
     life: u64,
@@ -213,7 +239,9 @@ struct Entry {
     held: Option<Vec<Mail>>,
     /// It would not retire, and is not asked again until a session starts.
     stays: bool,
-    stopping: bool,
+    stopping: Option<(Stopping, u64)>,
+    /// The mark at which this session's parent issued `Ask::Stop`.
+    parent_stop_mark: Option<u64>,
 }
 
 struct Known {
@@ -257,6 +285,28 @@ pub struct Registry<H> {
 
 fn unknown(id: &str) -> Error {
     Error::new(Error::UNKNOWN_SESSION).with(Fact::Detail("session", id.into()))
+}
+
+/// Whether `mail` only applies to an already-live session and must never cold-wake one.
+fn live_only(mail: &Mail) -> bool {
+    matches!(
+        mail,
+        Mail::Leave
+            | Mail::Input(
+                Input::Stop | Input::Steer | Input::Withdraw { .. } | Input::Answer { .. }
+            )
+    )
+}
+
+/// Queues a reply through the registry mailbox so it runs strictly after any
+/// `Post::Report` or `Post::Mail` already enqueued; falls back to running
+/// inline if the registry has already closed.
+pub(super) fn respond(inbox: &Sender<Post>, send: impl FnOnce() + Send + 'static) {
+    if let Err(unsent) = inbox.send(Post::Reply(Box::new(send)))
+        && let Post::Reply(send) = unsent.0
+    {
+        send();
+    }
 }
 
 /// Tells whoever sent `mail` that its session did not take it.
@@ -390,6 +440,25 @@ impl<H: Host> Registry<H> {
 
             Post::Kill { parent, call } => self.kill(&parent, &call),
 
+            Post::Delivered {
+                deliver,
+                told,
+                given,
+            } => {
+                if deliver() {
+                    self.commit_delivered(told, given);
+                }
+            }
+
+            Post::WaitLoaded {
+                parent,
+                names,
+                loaded,
+                reply,
+            } => self.wait_loaded(&parent, &names, loaded, reply),
+
+            Post::Reply(reply) => reply(),
+
             Post::Rest { parent, key } => {
                 self.rests.insert(parent, key);
             }
@@ -454,10 +523,19 @@ impl<H: Host> Registry<H> {
             Post::Shutdown => {
                 self.fs.cancel();
                 self.close_by(now);
-                let ids: Vec<_> = self.live.keys().cloned().collect();
+                let ids: Vec<_> = self
+                    .live
+                    .keys()
+                    .filter(|id| self.busy(id))
+                    .cloned()
+                    .collect();
                 for id in ids {
-                    let _ =
-                        self.forward_one(&id, Mail::Input(lh_session::machine::Input::Stop), None);
+                    if self
+                        .forward_one(&id, Mail::Input(Input::Stop), None)
+                        .is_ok()
+                    {
+                        self.mark_stopping(&id, Stopping::Tree);
+                    }
                 }
             }
 
@@ -570,7 +648,8 @@ impl<H: Host> Registry<H> {
                 used: 0,
                 held: None,
                 stays: false,
-                stopping: false,
+                stopping: None,
+                parent_stop_mark: None,
             };
             self.live.insert(id.to_owned(), entry);
         }
@@ -604,18 +683,36 @@ impl<H: Host> Registry<H> {
         Ok(id)
     }
 
-    /// Mails a session, starting it first if it is not live. When the
-    /// session cannot take the mail, its sender is told why.
+    /// Mails a session, starting it first if it is not live (except for
+    /// live-only control signals, which are dropped when `id` is not live).
+    /// When the session cannot take the mail, its sender is told why.
     fn forward(&mut self, id: &str, mail: Mail, birth: Option<&Birth>) -> Result<()> {
-        if !matches!(mail, Mail::Input(lh_session::machine::Input::Stop)) {
-            return self.forward_one(id, mail, birth);
+        if matches!(mail, Mail::Input(Input::Stop)) {
+            return self.stop_tree(id, true);
         }
 
-        self.stop_tree(id, true)
+        self.forward_one(id, mail, birth)
     }
 
-    /// Stops `id`, and optionally every busy descendant under `id/`.
-    fn stop_tree(&mut self, id: &str, children: bool) -> Result<()> {
+    /// Marks `id` as stopping with `scope` at its current mark, never
+    /// downgrading `Tree` to `SelfOnly`.
+    fn mark_stopping(&mut self, id: &str, scope: Stopping) {
+        if let Some(entry) = self.live.get_mut(id) {
+            let mark = entry.mark;
+            entry.stopping = match (entry.stopping, scope) {
+                (Some((Stopping::Tree, prev)), _) | (Some((_, prev)), Stopping::Tree) => {
+                    Some((Stopping::Tree, prev.max(mark)))
+                }
+                (Some((Stopping::SelfOnly, prev)), Stopping::SelfOnly) => {
+                    Some((Stopping::SelfOnly, prev.max(mark)))
+                }
+                (None, scope) => Some((scope, mark)),
+            };
+        }
+    }
+
+    /// Stops `id` (if busy), and optionally every busy descendant under `id/`.
+    pub(super) fn stop_tree(&mut self, id: &str, children: bool) -> Result<()> {
         let descendants: Vec<_> = if children {
             let prefix = format!("{id}/");
             self.live
@@ -627,24 +724,28 @@ impl<H: Host> Registry<H> {
             Vec::new()
         };
 
-        let busy = self.busy(id);
-        let forwarded = self.forward_one(id, Mail::Input(lh_session::machine::Input::Stop), None);
-        if busy && forwarded.is_ok() {
-            self.live
-                .get_mut(id)
-                .expect("a forwarded session is live")
-                .stopping = true;
-        }
+        let scope = if children {
+            Stopping::Tree
+        } else {
+            Stopping::SelfOnly
+        };
+
+        let forwarded = if self.busy(id) {
+            let sent = self.forward_one(id, Mail::Input(Input::Stop), None);
+            if sent.is_ok() {
+                self.mark_stopping(id, scope);
+            }
+            sent
+        } else {
+            Ok(())
+        };
 
         for child in descendants {
             if self
-                .forward_one(&child, Mail::Input(lh_session::machine::Input::Stop), None)
+                .forward_one(&child, Mail::Input(Input::Stop), None)
                 .is_ok()
             {
-                self.live
-                    .get_mut(&child)
-                    .expect("a forwarded session is live")
-                    .stopping = true;
+                self.mark_stopping(&child, Stopping::Tree);
             }
         }
         forwarded
@@ -652,11 +753,19 @@ impl<H: Host> Registry<H> {
 
     /// Delivers once without recursively expanding a tree stop.
     fn forward_one(&mut self, id: &str, mut mail: Mail, birth: Option<&Birth>) -> Result<()> {
+        let only_live = live_only(&mail);
+        if only_live && !self.live.contains_key(id) {
+            return Ok(());
+        }
+
         self.used += 1;
         let used = self.used;
 
         // An actor that left without a word is started again, once.
         for _ in 0..2 {
+            if only_live && !self.live.contains_key(id) {
+                return Ok(());
+            }
             let entry = match self.wake(id, birth) {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -670,17 +779,21 @@ impl<H: Host> Registry<H> {
                 mail,
                 Mail::Input(_) | Mail::Submit { .. } | Mail::Warm { .. }
             );
+            let next_mark = entry.mark + u64::from(input);
+            if let Mail::Submit { mark, .. } = &mut mail {
+                *mark = next_mark;
+            }
 
             if let Some(held) = &mut entry.held {
                 held.push(mail);
-                entry.mark += u64::from(input);
+                entry.mark = next_mark;
                 return Ok(());
             }
 
             match entry.handle.mail(mail) {
                 Ok(()) => {
                     if input {
-                        entry.mark += 1;
+                        entry.mark = next_mark;
                         let _ = entry.handle.mail(Mail::Mark(entry.mark));
                     }
                     return Ok(());
@@ -699,6 +812,7 @@ impl<H: Host> Registry<H> {
 
     fn report(&mut self, id: &str, life: u64, report: Report) {
         let away = self.is_away(id);
+        let mut parent_stopped = false;
 
         match self.live.get_mut(id) {
             Some(entry) if entry.life == life => {
@@ -706,11 +820,30 @@ impl<H: Host> Registry<H> {
 
                 if report.gone {
                     let entry = self.live.remove(id).expect("it is live");
-                    self.learn(id, report);
+                    let stopped_by_parent = entry
+                        .parent_stop_mark
+                        .is_some_and(|mark| report.mark >= mark);
+                    let pending_parent_stop = entry
+                        .parent_stop_mark
+                        .is_some_and(|mark| report.mark < mark);
+                    let pending_stop = entry
+                        .stopping
+                        .filter(|&(_, mark)| report.mark < mark)
+                        .map(|(scope, _)| scope);
+                    self.learn(id, report, stopped_by_parent);
 
-                    // What came for it while it left starts it again.
+                    // What came for it while it left starts it again without
+                    // expanding a held `SelfOnly` stop into a tree stop.
                     for mail in entry.held.into_iter().flatten() {
-                        let _ = self.forward(id, mail, None);
+                        let is_stop = matches!(mail, Mail::Input(Input::Stop));
+                        if self.forward_one(id, mail, None).is_ok() && is_stop {
+                            if let Some(scope) = pending_stop {
+                                self.mark_stopping(id, scope);
+                            }
+                            if pending_parent_stop && let Some(fresh) = self.live.get_mut(id) {
+                                fresh.parent_stop_mark = Some(fresh.mark);
+                            }
+                        }
                     }
                     return;
                 }
@@ -723,6 +856,19 @@ impl<H: Host> Registry<H> {
                     }
                     let _ = entry.handle.mail(Mail::Mark(entry.mark));
                 }
+
+                if report.phase.is_none() {
+                    if entry.stopping.is_some_and(|(_, mark)| report.mark >= mark) {
+                        entry.stopping = None;
+                    }
+                    if entry
+                        .parent_stop_mark
+                        .is_some_and(|mark| report.mark >= mark)
+                    {
+                        entry.parent_stop_mark = None;
+                        parent_stopped = true;
+                    }
+                }
             }
 
             None if life == 0 && !away => {}
@@ -732,25 +878,28 @@ impl<H: Host> Registry<H> {
             _ => return,
         }
 
-        self.learn(id, report);
-        if !self.busy(id)
-            && let Some(entry) = self.live.get_mut(id)
-        {
-            entry.stopping = false;
-        }
+        self.learn(id, report, parent_stopped);
     }
 
     /// Keeps what a report says, and tells the lists if the brief changed.
-    fn learn(&mut self, id: &str, report: Report) {
+    fn learn(&mut self, id: &str, report: Report, parent_stopped: bool) {
         let seen = match self.known.get(id) {
             Some(known) => known.brief.seen,
             None => self.read_seen(id),
         };
         // How a turn ended before this process knew the session is no news.
-        let told = match self.known.get(id) {
+        let mut told = match self.known.get(id) {
             Some(known) => known.told,
             None => report.ended.as_ref().map(|ended| ended.seq),
         };
+        // A turn the parent itself stopped via `Ask::Stop` is already known to it.
+        if parent_stopped
+            && let Some(ended) = report.ended.as_ref()
+            && ended.outcome == Outcome::Cancelled
+            && told < Some(ended.seq)
+        {
+            told = Some(ended.seq);
+        }
 
         let glance = report.glance;
         let brief = Brief {

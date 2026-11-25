@@ -1,8 +1,9 @@
 //! Claude's Messages API. A reply's content blocks are its state: they go
 //! back verbatim, thinking only while the history before it is unchanged.
 use super::{
-    CacheTtl, Decode, Effort, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request, Streamed,
-    Target, ToolBatch, Wire, append, bounded, ensure_non_empty, media_parts, thinking, typed_event,
+    CacheTtl, Decode, Effort, ModelResult, PROVIDER_REFUSAL, Prefix, REPLAY_LIMIT, Replaced,
+    Request, Streamed, Target, ToolBatch, Wire, append, bounded, ensure_non_empty, incomplete,
+    media_parts, thinking, typed_event,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
@@ -49,9 +50,9 @@ impl Decode for Decoder {
     fn rejection(&self) -> Option<Error> {
         match self.stop.as_deref() {
             None | Some("end_turn" | "tool_use") => None,
-            Some("refusal") => Some(Error::new("ProviderRefusal")),
+            Some("refusal") => Some(Error::new(PROVIDER_REFUSAL)),
             Some("model_context_window_exceeded") => Some(Error::new(Error::CONTEXT_TOO_LARGE)),
-            Some(_) => Some(Error::new("IncompleteResponse")),
+            Some(reason) => Some(incomplete(Some(reason))),
         }
     }
     fn usage(&self) -> Result<Option<Usage>> {
@@ -146,7 +147,7 @@ impl Decoder {
                         return Err(Error::new("InvalidStream"));
                     }
                     if reason.is_empty() {
-                        return Err(Error::new("IncompleteResponse"));
+                        return Err(incomplete(None));
                     }
                     if self.stop.as_deref().is_some_and(|prior| prior != reason) {
                         return Err(Error::new("InvalidStream"));
@@ -180,6 +181,7 @@ impl Decoder {
             "tool_use" => {
                 let (id, name) = (text(start, "id")?, text(start, "name")?);
                 self.input.clear();
+                self.out.push_call(name);
                 (
                     json!({"type":"tool_use","id":id,"name":name,"input":{}}),
                     "",

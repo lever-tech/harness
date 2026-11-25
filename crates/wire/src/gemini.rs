@@ -4,12 +4,12 @@
 //! them is unchanged.
 use super::{
     Decode, Effort, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request, Streamed, Target, Wire,
-    append, bounded, ensure_non_empty, media_parts,
+    append, bounded, ensure_non_empty, incomplete, media_parts,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     digest::Digest,
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     json::{self, field, present, text},
     media::{Media, Urls},
     sse,
@@ -86,8 +86,11 @@ impl Decode for Decoder {
         match self.status.as_deref() {
             None | Some("completed" | "requires_action") => None,
             Some("failed") => Some(Error::new(Error::PROVIDER_ERROR)),
-            Some("cancelled") => Some(Error::new(Error::CANCELLED)),
-            Some(_) => Some(Error::new("IncompleteResponse")),
+            Some("cancelled") => Some(
+                Error::new(Error::PROVIDER_ERROR)
+                    .with(Fact::Reason("provider cancelled interaction".into())),
+            ),
+            Some(reason) => Some(incomplete(Some(reason))),
         }
     }
 
@@ -183,6 +186,7 @@ impl Decoder {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 self.retain(id.len() + name.len())?;
+                self.out.push_call(name);
                 json!({"type": "function_call", "id": id, "name": name, "arguments": arguments})
             }
             _ => json!({"type": kind}),
@@ -314,7 +318,7 @@ impl Decoder {
         }
         let status = text(interaction, "status")?;
         if status.is_empty() {
-            return Err(Error::new("IncompleteResponse"));
+            return Err(incomplete(None));
         }
         self.status = Some(status.into());
         Ok(())
@@ -892,9 +896,39 @@ mod tests {
             json!({"event_type": "interaction.created", "interaction": {"object": "interaction"}}),
             json!({"event_type": "interaction.completed", "interaction": {"status": "incomplete"}}),
         ];
-        assert_eq!(
-            decoded(&incomplete, true).unwrap_err().name(),
-            "IncompleteResponse"
+        let err = decoded(&incomplete, true).unwrap_err();
+        assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
+        assert!(
+            err.facts()
+                .contains(&Fact::Detail("reason", "incomplete".into()))
         );
+
+        let cancelled = [
+            json!({"event_type": "interaction.created", "interaction": {"object": "interaction"}}),
+            json!({"event_type": "interaction.completed", "interaction": {"status": "cancelled"}}),
+        ];
+        let err = decoded(&cancelled, true).unwrap_err();
+        assert_eq!(err.name(), Error::PROVIDER_ERROR);
+        assert_ne!(err.name(), Error::CANCELLED);
+        assert!(
+            err.facts()
+                .contains(&Fact::Reason("provider cancelled interaction".into()))
+        );
+    }
+
+    #[test]
+    fn records_streamed_function_call_names_in_order() {
+        let stream = [
+            json!({"event_type": "interaction.created", "interaction": {"object": "interaction"}}),
+            json!({"event_type": "step.start", "index": 0, "step": {"type": "function_call", "id": "c1", "name": "shell", "arguments": {}}}),
+            json!({"event_type": "step.stop", "index": 0}),
+            json!({"event_type": "step.start", "index": 1, "step": {"type": "function_call", "id": "c2", "name": "mcp", "arguments": {}}}),
+            json!({"event_type": "step.stop", "index": 1}),
+            json!({"event_type": "interaction.completed", "interaction": {"status": "requires_action"}}),
+        ];
+
+        let mut dec = Decoder::default();
+        super::super::feed(&mut dec, events(&stream, true).as_bytes(), 19).unwrap();
+        assert_eq!(dec.out().calls, ["shell", "mcp"]);
     }
 }

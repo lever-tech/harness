@@ -235,15 +235,18 @@ fn csi(bytes: &[u8], end: bool) -> Step {
         );
     }
     let mut parameters = text.split(';');
-    let mut codes = parameters.next().unwrap_or_default().split(':');
+    let first_part = parameters.next().unwrap_or_default();
+    let mut codes = first_part.split(':');
     let first = codes.next().and_then(|code| code.parse::<u32>().ok());
     // Kitty's first alternate is the shifted character, not the base-layout key.
     let shifted = codes.next().and_then(|code| code.parse::<u32>().ok());
-    let modifiers = parameters
-        .next()
+    let mod_part = parameters.next();
+    let modifiers = mod_part
         .and_then(|part| part.split(':').next())
         .and_then(|number| number.parse::<u32>().ok())
         .unwrap_or(1);
+    let third_part = parameters.next();
+    let extra = parameters.next().is_some();
     let decoded = Key::new(Code::Other).with(modifiers);
     let key = |code| Step::Key(Key { code, ..decoded }, used);
     if let Some(code) = arrow(last) {
@@ -259,6 +262,12 @@ fn csi(bytes: &[u8], end: bool) -> Step {
         (b'~', Some(4 | 8)) => key(Code::End),
         (b'~', Some(3)) => key(Code::Delete),
         (b'~', Some(201)) => Step::Skip(used),
+        // xterm modifyOtherKeys: `CSI 27 ; MOD ; CODE ~`.
+        (b'~', Some(27))
+            if let Some(code) = modify_other_keys(first_part, mod_part, third_part, extra) =>
+        {
+            key(keycode(code, decoded, None))
+        }
         (b'Z', _) => Step::Key(
             Key {
                 shift: true,
@@ -267,51 +276,81 @@ fn csi(bytes: &[u8], end: bool) -> Step {
             used,
         ),
         (b'~', _) => key(Code::Other),
-        (b'u', Some(code)) => key(match code {
-            13 => Code::Enter,
-            9 => Code::Tab,
-            8 | 127 => Code::Backspace,
-            27 => Code::Esc,
-            57399..=57408 => Code::Char(char::from_u32(b'0' as u32 + code - 57399).unwrap()),
-            57409 => Code::Char('.'),
-            57410 => Code::Char('/'),
-            57411 => Code::Char('*'),
-            57412 => Code::Char('-'),
-            57413 => Code::Char('+'),
-            57414 => Code::Enter,
-            57415 => Code::Char('='),
-            57416 => Code::Char(','),
-            57417 => Code::Left,
-            57418 => Code::Right,
-            57419 => Code::Up,
-            57420 => Code::Down,
-            57421 => Code::PageUp,
-            57422 => Code::PageDown,
-            57423 => Code::Home,
-            57424 => Code::End,
-            57426 => Code::Delete,
-            code => match char::from_u32(code) {
-                // The protocol's own private-use codes are keys without text.
-                Some(ch) if !ch.is_control() && !(0xe000..=0xf8ff).contains(&code) => {
-                    let ch = if decoded.shift && !decoded.control && !decoded.alt {
-                        shifted
-                            .and_then(char::from_u32)
-                            .filter(|ch| {
-                                !ch.is_control() && !(0xe000..=0xf8ff).contains(&(*ch as u32))
-                            })
-                            // A base ASCII letter can arrive with Shift alone. Do not guess a
-                            // layout for punctuation or expand Unicode case mappings when no
-                            // alternate was sent.
-                            .unwrap_or_else(|| ch.to_ascii_uppercase())
-                    } else {
-                        ch
-                    };
-                    Code::Char(ch)
-                }
-                _ => Code::Other,
-            },
-        }),
+        (b'u', Some(code)) => key(keycode(code, decoded, shifted)),
         _ => Step::Skip(used),
+    }
+}
+
+/// Parses a strictly ASCII-digit unsigned 32-bit integer (no `+` sign or subparameters).
+fn ascii_u32(part: &str) -> Option<u32> {
+    (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| part.parse::<u32>().ok())
+        .flatten()
+}
+
+/// Validates an xterm `modifyOtherKeys` (`CSI 27 ; MOD ; CODE ~`) parameter tuple
+/// and returns its Unicode code point when well-formed.
+fn modify_other_keys(
+    first: &str,
+    mods: Option<&str>,
+    third: Option<&str>,
+    extra: bool,
+) -> Option<u32> {
+    if first != "27" || extra {
+        return None;
+    }
+
+    let mods = mods?;
+    if !mods.is_empty() && ascii_u32(mods).is_none() {
+        return None;
+    }
+
+    ascii_u32(third?)
+}
+
+/// Maps a kitty or xterm `modifyOtherKeys` code point to a key code.
+fn keycode(code: u32, decoded: Key, shifted: Option<u32>) -> Code {
+    match code {
+        13 => Code::Enter,
+        9 => Code::Tab,
+        8 | 127 => Code::Backspace,
+        27 => Code::Esc,
+        57399..=57408 => Code::Char(char::from_u32(b'0' as u32 + code - 57399).unwrap()),
+        57409 => Code::Char('.'),
+        57410 => Code::Char('/'),
+        57411 => Code::Char('*'),
+        57412 => Code::Char('-'),
+        57413 => Code::Char('+'),
+        57414 => Code::Enter,
+        57415 => Code::Char('='),
+        57416 => Code::Char(','),
+        57417 => Code::Left,
+        57418 => Code::Right,
+        57419 => Code::Up,
+        57420 => Code::Down,
+        57421 => Code::PageUp,
+        57422 => Code::PageDown,
+        57423 => Code::Home,
+        57424 => Code::End,
+        57426 => Code::Delete,
+        code => match char::from_u32(code) {
+            // The protocol's own private-use codes are keys without text.
+            Some(ch) if !ch.is_control() && !(0xe000..=0xf8ff).contains(&code) => {
+                let ch = if decoded.shift && !decoded.control && !decoded.alt {
+                    shifted
+                        .and_then(char::from_u32)
+                        .filter(|ch| !ch.is_control() && !(0xe000..=0xf8ff).contains(&(*ch as u32)))
+                        // A base ASCII letter can arrive with Shift alone. Do not guess a
+                        // layout for punctuation or expand Unicode case mappings when no
+                        // alternate was sent.
+                        .unwrap_or_else(|| ch.to_ascii_uppercase())
+                } else {
+                    ch
+                };
+                Code::Char(ch)
+            }
+            _ => Code::Other,
+        },
     }
 }
 fn arrow(last: u8) -> Option<Code> {
@@ -327,4 +366,117 @@ fn arrow(last: u8) -> Option<Code> {
 }
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> Vec<Input> {
+        let mut decoder = Decoder::default();
+        decoder.push(bytes);
+        std::iter::from_fn(|| decoder.next(false)).collect()
+    }
+
+    #[test]
+    fn xterm_modify_other_keys_decodes_modified_keys() {
+        for (bytes, expected) in [
+            (
+                b"\x1b[27;2;13~".as_slice(),
+                Key {
+                    shift: true,
+                    ..Key::new(Code::Enter)
+                },
+            ),
+            (
+                b"\x1b[27;3;13~",
+                Key {
+                    alt: true,
+                    ..Key::new(Code::Enter)
+                },
+            ),
+            (
+                b"\x1b[27;5;13~",
+                Key {
+                    control: true,
+                    ..Key::new(Code::Enter)
+                },
+            ),
+            (
+                b"\x1b[27;2;9~",
+                Key {
+                    shift: true,
+                    ..Key::new(Code::Tab)
+                },
+            ),
+            (b"\x1b[27;5;99~", Key::control('c')),
+            (b"\x1b[27;5;106~", Key::control('j')),
+            (b"\x1b[27;5;95~", Key::control('_')),
+            (
+                b"\x1b[27;3;127~",
+                Key {
+                    alt: true,
+                    ..Key::new(Code::Backspace)
+                },
+            ),
+            (b"\x1b[27;1;27~", Key::new(Code::Esc)),
+            (
+                b"\x1b[27;2;97~",
+                Key {
+                    shift: true,
+                    ..Key::new(Code::Char('A'))
+                },
+            ),
+            (b"\x1b[27;;13~", Key::new(Code::Enter)),
+            (
+                b"\x1b[27;2;233~",
+                Key {
+                    shift: true,
+                    ..Key::new(Code::Char('é'))
+                },
+            ),
+            (
+                b"\x1b[27;3;128640~",
+                Key {
+                    alt: true,
+                    ..Key::new(Code::Char('🚀'))
+                },
+            ),
+        ] {
+            assert_eq!(decode(bytes), vec![Input::Key(expected)], "{bytes:?}");
+        }
+
+        // Malformed, incomplete, out-of-range, subparameter, or `+`-prefixed
+        // 27~ sequences fall back to Code::Other.
+        for bytes in [
+            b"\x1b[27~".as_slice(),
+            b"\x1b[27;2~",
+            b"\x1b[27;2;~",
+            b"\x1b[27;2;13;9~",
+            b"\x1b[27;?;13~",
+            b"\x1b[27;2;1114112~",
+            b"\x1b[27;2;55296~",
+            b"\x1b[27;2;99999999999~",
+            b"\x1b[27;99999999999;13~",
+            b"\x1b[27:;2;13~",
+            b"\x1b[27:2;2;13~",
+            b"\x1b[27:?;2;13~",
+            b"\x1b[27::97;2;13~",
+            b"\x1b[27;2:3;13~",
+            b"\x1b[+27;+2;+13~",
+        ] {
+            let decoded = decode(bytes);
+            assert_eq!(decoded.len(), 1, "{bytes:?}");
+            assert!(
+                matches!(
+                    decoded[0],
+                    Input::Key(Key {
+                        code: Code::Other,
+                        ..
+                    })
+                ),
+                "{bytes:?}: {decoded:?}"
+            );
+        }
+    }
 }

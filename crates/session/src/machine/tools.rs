@@ -257,10 +257,7 @@ impl Machine {
                 if let Some(tool) = &arguments.tool
                     && !grant.shows(server, Some(tool))
                 {
-                    return Err(format!(
-                        "server {server:?} has no tool {tool:?}; list them with \
-                         {{\"server\":{server:?}}}"
-                    ));
+                    return Err(format!("server {server:?} has no tool {tool:?}"));
                 }
 
                 Ok(ToolRequest::Mcp(McpCall {

@@ -191,3 +191,14 @@ fn a_keymap_set_on_the_app_binds_a_key_that_was_not_bound() {
 
     assert!(text(&mut app).contains("every output and thought"));
 }
+
+#[test]
+fn applying_an_edited_draft_from_history_focuses_the_composer() {
+    let mut app = following();
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::History);
+
+    app.handle(Occurrence::Edited(Ok("from editor\n".into())), 0);
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(text(&mut app).contains("from editor"));
+}

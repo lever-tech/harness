@@ -49,6 +49,8 @@ impl Target {
     /// nothing is started for, or to the owner of the state here, started if
     /// there is none. `attended` says a person is at the other end.
     pub(super) fn connect(self, attended: bool, client: Option<String>) -> Result<Connection> {
+        ensure_explicit_config(self.launch.config.as_deref())?;
+
         if let Some(command) = self.host {
             return client::through(&command, attended, client);
         }
@@ -64,18 +66,25 @@ impl Target {
         launch.attended = attended;
         launch.client = client;
 
-        client::connect_or_start_with(&self.state, &launch)
+        let connection = client::connect_or_start_with(&self.state, &launch)?;
+        check_daemon_config(launch.config.as_deref(), connection.config().map(Path::new))?;
+        Ok(connection)
     }
 }
 
 /// Connects to the owner's socket, refusing to start one when the
 /// configuration it would start with is missing.
 pub(super) fn socket(state: &Path, launch: &Launch) -> Result<std::os::unix::net::UnixStream> {
+    ensure_explicit_config(launch.config.as_deref())?;
+
     let socket = state.join(lh_daemon::socket::NAME);
     if !listening(&socket) {
         ensure_config(launch.config.as_deref())?;
     }
-    client::socket(state, launch)
+    let connection = client::connect_or_start_with(state, launch)?;
+    check_daemon_config(launch.config.as_deref(), connection.config().map(Path::new))?;
+    drop(connection);
+    client::open_socket(state)
 }
 
 /// The connection of every client command: to the owner the command of
@@ -97,17 +106,50 @@ pub(super) fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
     }
 }
 
-/// Checks that the configuration a new daemon would start with exists.
-fn ensure_config(explicit: Option<&Path>) -> Result<()> {
-    let path = match explicit {
-        Some(path) => path.to_owned(),
-        None => Paths::discover()?.config,
+/// Validates upfront that an explicit `--config` path exists, even when a
+/// daemon is already listening on the socket.
+fn ensure_explicit_config(explicit: Option<&Path>) -> Result<()> {
+    let Some(path) = explicit else {
+        return Ok(());
     };
-    if path.exists() {
+    if path.try_exists()? {
         return Ok(());
     }
+    Err(Error::new(Error::FILE_NOT_FOUND).with(Fact::Path(lh_host::error::home(path))))
+}
+
+/// Compares an explicit `--config` path against the configuration path a
+/// running daemon reports.
+pub(super) fn check_daemon_config(explicit: Option<&Path>, daemon: Option<&Path>) -> Result<()> {
+    let (Some(requested), Some(running)) = (explicit, daemon) else {
+        return Ok(());
+    };
+    let same = match (
+        std::fs::canonicalize(requested),
+        std::fs::canonicalize(running),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => requested == running,
+    };
+    if same {
+        return Ok(());
+    }
+    Err(Error::new("ConfigMismatch")
+        .with(Fact::Reason(format!(
+            "daemon is running with {}; restart it or pass another --state-dir",
+            lh_host::error::home(running)
+        )))
+        .with(Fact::Path(lh_host::error::home(requested))))
+}
+
+/// Checks that the configuration a new daemon would start with exists.
+fn ensure_config(explicit: Option<&Path>) -> Result<()> {
     if explicit.is_some() {
-        return Err(Error::new(Error::FILE_NOT_FOUND).with(Fact::Path(lh_host::error::home(&path))));
+        return ensure_explicit_config(explicit);
+    }
+    let path = Paths::discover()?.config;
+    if path.exists() {
+        return Ok(());
     }
     Err(missing_config(&path))
 }
@@ -160,4 +202,42 @@ pub(super) fn failure(error: Error) -> u8 {
 }
 pub(super) fn exit_code(name: &str) -> u8 {
     Class::of(name).exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_config_is_validated_upfront() {
+        let dir = lh_testkit::tempdir();
+        let existing = dir.path().join("config.yaml");
+        std::fs::write(&existing, "").unwrap();
+        let missing = dir.path().join("absent.yaml");
+
+        assert!(ensure_explicit_config(None).is_ok());
+        assert!(ensure_explicit_config(Some(&existing)).is_ok());
+
+        let err = ensure_explicit_config(Some(&missing)).unwrap_err();
+        assert_eq!(err.name(), Error::FILE_NOT_FOUND);
+    }
+
+    #[test]
+    fn daemon_config_mismatch_helper_compares_canonical_paths() {
+        let dir = lh_testkit::tempdir();
+        let first = dir.path().join("a.yaml");
+        let second = dir.path().join("b.yaml");
+        let link = dir.path().join("link.yaml");
+        std::fs::write(&first, "").unwrap();
+        std::fs::write(&second, "").unwrap();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+
+        assert!(check_daemon_config(None, Some(&first)).is_ok());
+        assert!(check_daemon_config(Some(&first), None).is_ok());
+        assert!(check_daemon_config(Some(&first), Some(&first)).is_ok());
+        assert!(check_daemon_config(Some(&link), Some(&first)).is_ok());
+
+        let err = check_daemon_config(Some(&second), Some(&first)).unwrap_err();
+        assert_eq!(err.name(), "ConfigMismatch");
+    }
 }

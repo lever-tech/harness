@@ -61,7 +61,6 @@ struct Context {
 pub struct Turn {
     pub number: u64,
     pub started_ms: u64,
-    pub started_seq: Seq,
 }
 
 pub struct State {
@@ -108,6 +107,9 @@ pub struct State {
     ended: Option<Ended>,
     /// The last non-empty assistant answer of the last completed/ended turn.
     last_answer: Option<Arc<str>>,
+    /// The latest non-empty non-checkpoint assistant answer produced in the
+    /// running turn, kept even if a deferred compaction trims it from context.
+    turn_answer: Option<Arc<str>>,
 }
 
 impl Default for State {
@@ -137,6 +139,7 @@ impl Default for State {
             broken: BTreeSet::new(),
             ended: None,
             last_answer: None,
+            turn_answer: None,
         }
     }
 }
@@ -429,10 +432,10 @@ impl State {
                 self.after_failure = false;
                 self.ended = None;
                 self.last_answer = None;
+                self.turn_answer = None;
                 self.turn = Some(Turn {
                     number: *turn,
                     started_ms: *at_ms,
-                    started_seq: seq,
                 });
             }
 
@@ -482,6 +485,12 @@ impl State {
                 if std::mem::take(&mut self.after_failure) {
                     self.broken.insert(Source::record(seq));
                 }
+                if message.role == Role::Assistant
+                    && message.prompt != Some(Prompt::Checkpoint)
+                    && let Some(text) = message.content.as_deref().filter(|text| !text.is_empty())
+                {
+                    self.turn_answer = Some(Arc::from(text));
+                }
                 self.place(Source::record(seq), seq, Arc::new((**message).clone()));
             }
 
@@ -529,6 +538,9 @@ impl State {
 
                 self.names.rewound(seq, *to, &slots);
                 self.begin(seq, slots);
+                self.ended = None;
+                self.last_answer = None;
+                self.turn_answer = None;
             }
 
             Record::Child { name, profile, .. } => {
@@ -653,17 +665,7 @@ impl State {
         require(self.transcript.pending().is_empty())?;
         require((done.outcome == Outcome::Failed) == done.failure.is_some())?;
 
-        let said = |message: &Message| {
-            let text = message.content.as_deref()?;
-            let says = message.role == Role::Assistant && !text.is_empty();
-            says.then(|| Arc::from(text))
-        };
-        let answer = self
-            .context()
-            .iter()
-            .rev()
-            .take_while(|slot| slot.source.seq > turn.started_seq)
-            .find_map(|slot| said(&slot.message));
+        let answer = self.turn_answer.take();
 
         let failure = done.failure.as_ref();
         let begins = |answer: &Arc<str>| text::prefix(answer.trim_start(), SAID).to_owned();

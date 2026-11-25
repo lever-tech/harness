@@ -23,6 +23,7 @@ struct Chunked<'a> {
     pos: usize,
     width: usize,
     head: Head,
+    calls: Vec<Option<String>>,
 }
 
 impl Read for Chunked<'_> {
@@ -50,7 +51,8 @@ impl Reply for Chunked<'_> {
     fn observe(&mut self, _: lh_wire::event::Event) -> Result<()> {
         Ok(())
     }
-    fn calling(&mut self) -> Result<()> {
+    fn calling(&mut self, name: Option<&str>) -> Result<()> {
+        self.calls.push(name.map(str::to_owned));
         Ok(())
     }
     fn provider_error(&self, error: Error, provider: Provider) -> Error {
@@ -58,7 +60,15 @@ impl Reply for Chunked<'_> {
     }
 }
 
-fn decode_all_widths<D: Decode>(mut make: impl FnMut() -> D, fixture: &[u8]) -> ModelResult {
+fn decode_all_widths<D: Decode>(
+    mut make: impl FnMut() -> D,
+    fixture: &[u8],
+    expected_calls: &[Option<&str>],
+) -> ModelResult {
+    let expected: Vec<Option<String>> = expected_calls
+        .iter()
+        .map(|name| name.map(str::to_owned))
+        .collect();
     let mut reference: Option<ModelResult> = None;
     for width in [1usize, 7, 4096] {
         let mut reply = Chunked {
@@ -72,11 +82,13 @@ fn decode_all_widths<D: Decode>(mut make: impl FnMut() -> D, fixture: &[u8]) -> 
                 request_id: Some("req_golden".into()),
                 affinity: None,
             },
+            calls: Vec::new(),
         };
         let outcome = stream::decode(make(), &mut reply, Moment::from_millis(0));
         let result = outcome
             .result
             .unwrap_or_else(|e| panic!("width {width} failed: {e}"));
+        assert_eq!(reply.calls, expected, "width {width}");
         if let Some(first) = &reference {
             assert_eq!(result.message, first.message, "width {width}");
             assert_eq!(result.usage, first.usage, "width {width}");
@@ -157,7 +169,7 @@ fn roundtrip_check(frame: &Frame, mut reply: Message, expect_replay_substring: &
 #[test]
 fn golden_gemini_interactions_tool_call_and_replay() {
     let raw = include_bytes!("fixtures/gemini_interactions_tool_call.sse");
-    let res = decode_all_widths(gemini::Decoder::default, raw);
+    let res = decode_all_widths(gemini::Decoder::default, raw, &[Some("shell")]);
     assert_eq!(
         res.message.reasoning.as_deref(),
         Some("Inspect the directory with shell.")
@@ -182,7 +194,7 @@ fn golden_gemini_interactions_tool_call_and_replay() {
 #[test]
 fn golden_gemini_interactions_text_with_hidden_signature() {
     let raw = include_bytes!("fixtures/gemini_interactions_text.sse");
-    let res = decode_all_widths(gemini::Decoder::default, raw);
+    let res = decode_all_widths(gemini::Decoder::default, raw, &[]);
     assert_eq!(res.message.content.as_deref(), Some("OK"));
     assert_eq!(res.message.reasoning, None);
     let usage = res.usage.unwrap();
@@ -202,7 +214,11 @@ fn golden_gemini_interactions_text_with_hidden_signature() {
 #[test]
 fn golden_gemini_chat_shim_thought_and_call() {
     let raw = include_bytes!("fixtures/gemini_chat_shim_thought_and_call.sse");
-    let res = decode_all_widths(|| chat::Decoder::new(reasoning(Dialect::Gemini)), raw);
+    let res = decode_all_widths(
+        || chat::Decoder::new(reasoning(Dialect::Gemini)),
+        raw,
+        &[Some("shell")],
+    );
     assert_eq!(res.message.reasoning.as_deref(), Some("Need ls."));
     assert_eq!(res.message.content.as_deref(), Some("Checking."));
     assert_eq!(res.message.tool_calls[0].id, "call_shim_1");
@@ -223,7 +239,11 @@ fn golden_gemini_chat_shim_thought_and_call() {
 #[test]
 fn golden_openrouter_chat_accounting_with_empty_refusal_and_reasoning_details() {
     let raw = include_bytes!("fixtures/openrouter_chat_accounting.sse");
-    let res = decode_all_widths(|| chat::Decoder::new(reasoning(Dialect::Standard)), raw);
+    let res = decode_all_widths(
+        || chat::Decoder::new(reasoning(Dialect::Standard)),
+        raw,
+        &[],
+    );
     assert_eq!(
         res.message.reasoning.as_deref(),
         Some("Step one. Step two.")
@@ -243,7 +263,7 @@ fn golden_openrouter_chat_accounting_with_empty_refusal_and_reasoning_details() 
 #[test]
 fn golden_anthropic_thinking_multi_delta() {
     let raw = include_bytes!("fixtures/anthropic_thinking_multi_delta.sse");
-    let res = decode_all_widths(anthropic::Decoder::default, raw);
+    let res = decode_all_widths(anthropic::Decoder::default, raw, &[Some("shell")]);
     assert_eq!(res.message.reasoning.as_deref(), Some("Check files."));
     assert_eq!(res.message.tool_calls[0].id, "toolu_1");
     let usage = res.usage.unwrap();
@@ -265,7 +285,7 @@ fn golden_anthropic_thinking_multi_delta() {
 #[test]
 fn golden_responses_reasoning_and_aux() {
     let raw = include_bytes!("fixtures/responses_reasoning_and_aux.sse");
-    let res = decode_all_widths(responses::Decoder::default, raw);
+    let res = decode_all_widths(responses::Decoder::default, raw, &[None, Some("shell")]);
     assert_eq!(res.message.reasoning.as_deref(), Some("Thinking."));
     assert_eq!(res.message.tool_calls[0].id, "call_r1");
     let usage = res.usage.unwrap();

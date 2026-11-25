@@ -180,7 +180,7 @@ impl fmt::Display for Verdict {
 
 /// The rule that decided, as approvals and `lh policy check` name it:
 /// `shell rule 3 "git push.*": ask`.
-pub(crate) fn describe(tool: &str, decided: Option<(usize, &Rule)>) -> String {
+pub fn describe(tool: &str, decided: Option<(usize, &Rule)>) -> String {
     match decided {
         None => format!("no {tool} rule matches: ask"),
         Some((

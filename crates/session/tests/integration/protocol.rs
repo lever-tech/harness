@@ -340,7 +340,7 @@ fn every_message_down_reads_back_as_it_was() {
         },
         Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
         Event::Live(Live::Delta(Delta::Text("hi".into()))),
-        Event::Live(Live::Delta(Delta::Call)),
+        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
         Event::Live(Live::Dropped),
         Event::Live(Live::Asked {
             call: "call-1".into(),
@@ -382,7 +382,10 @@ fn every_message_down_reads_back_as_it_was() {
     };
 
     let mut downs = vec![
-        Down::Hello { version: VERSION },
+        Down::Hello {
+            version: VERSION,
+            config: None,
+        },
         Down::Briefs {
             briefs: vec![brief],
         },
@@ -457,8 +460,26 @@ fn every_message_down_reads_back_as_it_was() {
     );
     assert_eq!(
         written[9]["event"],
-        json!({"type": "live", "data": {"type": "delta", "data": {"type": "call"}}})
+        json!({"type": "live", "data": {"type": "delta", "data": {"type": "call", "text": "shell"}}})
     );
+
+    // Unnamed call delta (`Delta::Call(None)`) also round-trips cleanly on the wire.
+    let unnamed = Down::Event {
+        session: "abcd1234".into(),
+        event: Event::Live(Live::Delta(Delta::Call(None))),
+    };
+    let encoded = serde_json::to_value(&unnamed).unwrap();
+    assert_eq!(
+        encoded["event"],
+        json!({"type": "live", "data": {"type": "delta", "data": {"type": "call", "text": null}}})
+    );
+    assert!(matches!(
+        serde_json::from_value::<Down>(encoded).unwrap(),
+        Down::Event {
+            session,
+            event: Event::Live(Live::Delta(Delta::Call(None))),
+        } if session == "abcd1234"
+    ));
     assert_eq!(
         written[10]["event"],
         json!({"type": "live", "data": {"type": "dropped"}})
@@ -469,7 +490,7 @@ fn every_message_down_reads_back_as_it_was() {
     );
     assert_eq!(
         written[12]["event"],
-        json!({"type": "status", "data": {"status": null, "runtime": {"can_continue": false, "can_compact": false, "pending_settings": false}}})
+        json!({"type": "status", "data": {"status": null, "runtime": {"can_continue": false, "can_compact": false, "defers_settings": false, "pending_settings": false}}})
     );
     assert_eq!(
         written[14]["event"],
@@ -687,4 +708,123 @@ fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
     assert!(mirror.history().nodes().is_empty());
     let want = mirror.want(&mut tag, false);
     assert_eq!(want, read(log.len() + 50, (log.len() + 50).min(128), 2));
+}
+
+#[test]
+fn pending_glance_and_hello_config_round_trip_cleanly() {
+    use lh_core::argv::{Argv, InputMode, Shell};
+    use lh_session::protocol::PendingGlance;
+    use std::collections::BTreeMap;
+
+    assert_eq!(VERSION, 24);
+
+    // Down::Hello omits config when None and carries it when Some.
+    let hello_none = Down::Hello {
+        version: VERSION,
+        config: None,
+    };
+    assert_eq!(
+        written(&hello_none),
+        json!({"type": "hello", "version": 24})
+    );
+
+    let hello_some = Down::Hello {
+        version: VERSION,
+        config: Some("/etc/lh/config.yaml".into()),
+    };
+    assert_eq!(
+        written(&hello_some),
+        json!({"type": "hello", "version": 24, "config": "/etc/lh/config.yaml"})
+    );
+
+    // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).
+    let none_effort = PendingGlance::default();
+    assert!(none_effort.is_empty());
+    let cleared_effort = PendingGlance {
+        effort: Some(None),
+        ..PendingGlance::default()
+    };
+    assert!(!cleared_effort.is_empty());
+    let cleared_json = written(&cleared_effort);
+    assert_eq!(cleared_json, json!({"effort": null}));
+    let cleared_back: PendingGlance = from_value(cleared_json).unwrap();
+    assert_eq!(cleared_back.effort, Some(None));
+
+    let full = PendingGlance {
+        profile: Some("review".into()),
+        effort: Some(Some(Effort::High)),
+        shells: Some(vec![Shell {
+            name: "shell".into(),
+            launcher: Argv::try_from(vec!["bash".into(), "-c".into()]).unwrap(),
+            cwd: None,
+            input: InputMode::Arg,
+            env: BTreeMap::new(),
+        }]),
+        switches: vec![Switch {
+            tool: "mcp".into(),
+            name: "jira".into(),
+            on: false,
+        }],
+        compact: true,
+    };
+    assert!(!full.is_empty());
+    let back: PendingGlance = from_value(written(&full)).unwrap();
+    assert_eq!(back, full);
+
+    // Runtime omits empty pending and carries non-empty pending.
+    let empty_rt = Runtime::default();
+    assert!(to_value(&empty_rt).unwrap().get("pending").is_none());
+    let active_rt = Runtime {
+        pending: full,
+        ..Runtime::default()
+    };
+    assert!(to_value(&active_rt).unwrap().get("pending").is_some());
+    let rt_back: Runtime = from_value(written(&active_rt)).unwrap();
+    assert_eq!(rt_back, active_rt);
+}
+
+#[test]
+fn stream_tracks_bounded_call_names_replays_and_clears_on_edit() {
+    use lh_session::{
+        protocol::{STREAM_CALL_NAME_LIMIT, STREAM_CALLS_LIMIT, Stream},
+        record::{Edit, EditKind, Entry, Source},
+    };
+
+    let mut stream = Stream::default();
+    assert!(stream.is_empty());
+
+    // Unnamed call sets calling=true and replays as Delta::Call(None).
+    stream.live(&Live::Delta(Delta::Call(None)));
+    assert!(!stream.is_empty());
+    assert!(stream.calling);
+    assert!(stream.calls.is_empty());
+    assert_eq!(stream.events(), [Live::Delta(Delta::Call(None))]);
+
+    // Named calls append in order, truncating names and bounding count.
+    let long_name = "🦀".repeat(STREAM_CALL_NAME_LIMIT);
+    stream.live(&Live::Delta(Delta::Call(Some("shell".into()))));
+    stream.live(&Live::Delta(Delta::Call(Some(long_name))));
+    for i in 0..STREAM_CALLS_LIMIT + 5 {
+        stream.live(&Live::Delta(Delta::Call(Some(format!("tool-{i}")))));
+    }
+    assert_eq!(stream.calls.len(), STREAM_CALLS_LIMIT);
+    assert_eq!(stream.calls[0], "shell");
+    assert!(stream.calls[1].len() <= STREAM_CALL_NAME_LIMIT);
+
+    // Replay into a fresh Stream matches exactly.
+    let mut replayed = Stream::default();
+    for event in stream.events() {
+        replayed.live(&event);
+    }
+    assert_eq!(replayed, stream);
+
+    // Record::Edit clears the stream (e.g. after compaction edit).
+    stream.record(&Record::Edit(Edit {
+        kind: EditKind::Compaction,
+        entries: vec![Entry::Keep(Source::record(1))],
+        frame: None,
+    }));
+    assert!(stream.is_empty());
+    assert!(stream.calls.is_empty());
+    assert!(!stream.calling);
 }

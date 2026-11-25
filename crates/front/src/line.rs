@@ -185,6 +185,12 @@ impl Line {
     pub fn wrap(&self, width: usize) -> Vec<Line> {
         self.wrap_range(width, 0..usize::MAX, |_, _| {}).0
     }
+    /// Wraps to `width` columns, indenting continuation rows by `indent` spaces
+    /// (falling back to `0` when `indent >= width`).
+    pub fn wrap_indent(&self, width: usize, indent: usize) -> Vec<Line> {
+        self.wrap_with(width, Some(indent), 0..usize::MAX, |_, _| {})
+            .0
+    }
     /// The screen rows `wrap` would keep at `width`, from that one geometry and
     /// owning none of them: a caller measuring a layout pays for the count only.
     pub fn rows(&self, width: usize) -> usize {
@@ -206,6 +212,15 @@ impl Line {
         &self,
         width: usize,
         requested: std::ops::Range<usize>,
+        started: impl FnMut(usize, usize),
+    ) -> (Vec<Line>, usize) {
+        self.wrap_with(width, None, requested, started)
+    }
+    fn wrap_with(
+        &self,
+        width: usize,
+        hang: Option<usize>,
+        requested: std::ops::Range<usize>,
         mut started: impl FnMut(usize, usize),
     ) -> (Vec<Line>, usize) {
         let text = self.text();
@@ -225,13 +240,13 @@ impl Line {
                 1,
             );
         }
-        let tree = stem(&text).filter(|stem| columns(stem) < width);
-        let indent = match tree {
-            Some(stem) => columns(stem),
+
+        let indent = match hang {
+            Some(hang) if hang < width => hang,
+            Some(_) => 0,
             None if leading < width => leading,
             None => 0,
         };
-        let style = self.spans.first().map_or(Style::Text, |(style, _)| *style);
         let spans: Vec<usize> = if requested.is_empty() {
             Vec::new()
         } else {
@@ -256,12 +271,19 @@ impl Line {
             }
             index += 1;
             started(index, byte);
-            *current = requested.contains(&index).then(|| match tree {
-                Some(stem) => Line::raw(style, stem.into()).on(self.paper),
+            *current = requested.contains(&index).then(|| match hang {
+                Some(_) if indent > 0 => Line::raw(Style::Text, " ".repeat(indent)).on(self.paper),
+                Some(_) => Line {
+                    paper: self.paper,
+                    ..Line::default()
+                },
                 None => self.slice(0..indent),
             });
         };
+
         let mut used = 0;
+        let mut row_start = 0;
+        let mut row_floor = indent.max(if leading < width { leading } else { 0 });
         let mut at = first;
         let mut overflow_gap = false;
         // Split only at ASCII gaps; each word then splits at display clusters.
@@ -283,23 +305,27 @@ impl Line {
                     // An omitted gap cannot make its following word appear
                     // adjacent to this row's text. Defer the break until that
                     // word so a trailing gap never creates an empty row.
-                    overflow_gap = used > indent;
+                    overflow_gap = used > row_start;
                 }
             } else {
-                if (overflow_gap || used + cells > width) && used > indent {
+                if overflow_gap || (used + cells > width && used > row_floor) {
                     if let Some(line) = &mut current {
                         trim_gap(line);
                     }
                     next(&mut current, at);
                     used = indent;
+                    row_start = indent;
+                    row_floor = indent;
                 }
                 overflow_gap = false;
                 let mut from = at;
                 for cluster in crate::width::clusters(word) {
                     let cells = columns(cluster);
-                    if used + cells > width && used > indent {
+                    if used + cells > width && used > row_floor {
                         next(&mut current, from);
                         used = indent;
+                        row_start = indent;
+                        row_floor = indent;
                     }
                     if let Some(line) = &mut current {
                         self.append_range(line, from..from + cluster.len(), &spans);
@@ -410,18 +436,6 @@ fn clip(text: &str, width: usize) -> String {
 /// Token counts: `850`, `1k`, `1.1k`, `12k`, `1200k`. One decimal below
 /// 10k, none from there, and never a trailing `.0`. Never millions: a context
 /// that big still moves in steps of 1k.
-/// What a tree item's wrapped rows hang from: the stem goes on under a
-/// branch, and the last item's rows hang clear, both under the item's text,
-/// two columns past the glyph.
-pub(crate) fn stem(text: &str) -> Option<&'static str> {
-    if text.starts_with(" ├ ") {
-        Some(" │   ")
-    } else if text.starts_with(" └ ") {
-        Some("     ")
-    } else {
-        None
-    }
-}
 pub fn tokens(tokens: u64) -> String {
     if tokens < 1000 {
         return tokens.to_string();

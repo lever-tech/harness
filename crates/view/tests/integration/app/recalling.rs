@@ -104,3 +104,18 @@ fn with_nothing_written_before_the_command_says_so() {
     assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("no prompt was written before"));
 }
+
+#[test]
+fn recall_from_history_focuses_the_composer() {
+    let mut app = recalling();
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::History);
+
+    press(&mut app, control('p'));
+    kind(&mut app, "recall");
+    enter(&mut app);
+    enter(&mut app);
+
+    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(draft(&mut app, 1), ["go on"]);
+}

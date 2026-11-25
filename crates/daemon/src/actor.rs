@@ -131,15 +131,36 @@ pub trait Workers {
 /// Where things go as they happen: a channel's sender, or whatever a
 /// connection does with them. It answers false when nobody is there any
 /// more, or is too far behind to go on, and is then dropped.
-pub struct Sink<T>(Box<dyn FnMut(T) -> bool + Send>);
+pub struct Sink<T> {
+    send: Box<dyn FnMut(T) -> bool + Send>,
+    alive: Option<Box<dyn Fn() -> bool + Send>>,
+}
 
 impl<T> Sink<T> {
     pub fn new(send: impl FnMut(T) -> bool + Send + 'static) -> Self {
-        Self(Box::new(send))
+        Self {
+            send: Box::new(send),
+            alive: None,
+        }
+    }
+
+    /// A sink that can be checked for closure without sending an event.
+    pub fn guarded(
+        alive: impl Fn() -> bool + Send + 'static,
+        send: impl FnMut(T) -> bool + Send + 'static,
+    ) -> Self {
+        Self {
+            send: Box::new(send),
+            alive: Some(Box::new(alive)),
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.as_ref().is_none_or(|alive| alive())
     }
 
     pub fn send(&mut self, value: T) -> bool {
-        (self.0)(value)
+        (self.send)(value)
     }
 }
 
@@ -167,6 +188,9 @@ pub enum Mail {
     Submit {
         input: Input,
         load: Vec<String>,
+        /// Assigned by `Registry::forward_one` so `Report` carries this mark
+        /// before `taken` replies to the caller.
+        mark: u64,
         taken: Sink<Taken>,
     },
     /// A warm request: the session sends its present prefix for the least
@@ -184,6 +208,8 @@ pub enum Mail {
         after: Option<Seq>,
         view: Sink<Event>,
     },
+    /// A view left this session; prune closed sinks so `Report.views` updates promptly.
+    Leave,
     /// Up to `limit` records ending at `before`, bounded by `PAGE_BYTES`.
     Read {
         before: Seq,
@@ -630,11 +656,18 @@ impl<W: Workers> Actor<W> {
             Mail::Submit {
                 input,
                 load,
+                mark,
                 mut taken,
             } => {
                 let came = self.take(input, &load, now);
-
+                if mark > self.mark {
+                    self.mark = mark;
+                }
+                let at = self.show_status(now);
+                let gone = self.fault.is_some();
+                self.tell(at, gone, false);
                 taken.send(came);
+                return !gone;
             }
 
             Mail::Warm { input, done } => self.warm(input, done, now),
@@ -679,9 +712,15 @@ impl<W: Workers> Actor<W> {
                     events.push(Event::Live(asked));
                 }
 
+                self.subscribers.retain(Sink::is_alive);
+
                 if events.into_iter().all(|event| view.send(event)) {
                     self.subscribers.push(view);
                 }
+            }
+
+            Mail::Leave => {
+                self.subscribers.retain(Sink::is_alive);
             }
 
             Mail::Read {
@@ -699,6 +738,7 @@ impl<W: Workers> Actor<W> {
 
             Mail::Retire => {
                 asked = true;
+                self.subscribers.retain(Sink::is_alive);
 
                 // A view that is gone is found by writing to it.
                 let status = self.machine.status(now.at);

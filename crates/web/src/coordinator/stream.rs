@@ -32,7 +32,7 @@ impl Coordinator {
         }
         let mut recorded = Vec::new();
         match down {
-            Down::Hello { version } => self.on_hello(version),
+            Down::Hello { version, .. } => self.on_hello(version),
             Down::Briefs { briefs } => self.on_briefs(briefs),
             Down::Asked { session, asked } => self.approvals.set(session, asked),
             Down::Gone { sessions } => self.on_gone(sessions, "was put away"),
@@ -40,7 +40,24 @@ impl Coordinator {
             Down::Created { tag, session } => self.on_created(tag, session),
             Down::Profiles { tag, profiles } => {
                 if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
-                    let choices = profiles.iter().map(|p| (p.clone(), p.clone()));
+                    let mirror = self.current_mirror();
+                    let now = mirror.glance.profile.as_str();
+                    let pending = mirror
+                        .runtime
+                        .pending
+                        .profile
+                        .as_deref()
+                        .filter(|&next| !next.is_empty() && next != now);
+                    let choices = profiles.iter().map(|p| {
+                        let label = if !now.is_empty() && p == now {
+                            format!("{p} · now")
+                        } else if pending == Some(p.as_str()) {
+                            format!("{p} · next")
+                        } else {
+                            p.clone()
+                        };
+                        (label, p.clone())
+                    });
                     self.ask(command, Some(String::new()), choices.collect());
                 }
                 if self.profiles_tag == Some(tag) {

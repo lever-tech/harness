@@ -168,12 +168,7 @@ impl<'a> Record<'a> {
         own: &[Field],
         named: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        let at = tree.input(at)?;
-        let at = if scalar(at.node).is_some() {
-            tree.name(at)?.at
-        } else {
-            at
-        };
+        let at = resolve(tree, at)?;
         let mut values = BTreeMap::new();
         let mut unknown = Vec::new();
         for (key, value) in tree.members(at)? {
@@ -263,4 +258,15 @@ fn error_field(error: &Error) -> Option<&'static str> {
         Fact::Field(name) => Some(*name),
         _ => None,
     })
+}
+
+/// Resolves a record target through `inputs`/`with:` and named references into
+/// its defining scope.
+pub(crate) fn resolve<'a>(tree: &'a Tree, at: At<'a>) -> Result<At<'a>> {
+    let at = tree.input(at)?;
+    if scalar(at.node).is_some() {
+        tree.input(tree.name(at)?.at)
+    } else {
+        Ok(at)
+    }
 }

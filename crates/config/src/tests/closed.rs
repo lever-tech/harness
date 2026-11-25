@@ -28,6 +28,19 @@ fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
         })
     })
 }
+fn check(tree: &Tree) -> crate::check::Check {
+    crate::check::check(Path::new("/home/config.yaml"), tree, |_| {
+        Ok(Prompts {
+            instructions: INSTRUCTIONS.to_owned(),
+            compact: "Summarize.".to_owned(),
+            shells: Default::default(),
+            mcp: MCP.to_owned(),
+            agent: AGENT.to_owned(),
+            mounts: String::new(),
+        })
+    })
+    .unwrap()
+}
 const INLINE: &str = "{id: m, provider: {endpoint: https://provider.invalid/x}}";
 
 #[test]
@@ -664,16 +677,7 @@ fn a_parent_rule_of_a_shell_only_the_child_offers_resolves_for_the_child() {
 
     assert_eq!(shells, ["db"]);
 
-    let prompts = Prompts {
-        instructions: INSTRUCTIONS.to_owned(),
-        compact: "Summarize.".to_owned(),
-        shells: Default::default(),
-        mcp: MCP.to_owned(),
-        agent: AGENT.to_owned(),
-        mounts: String::new(),
-    };
-    let prompts_of = |_: &crate::settings::Profile| Ok(prompts.clone());
-    let checked = crate::check::check(Path::new("/home/config.yaml"), &tree, prompts_of).unwrap();
+    let checked = check(&tree);
 
     assert!(checked.errors.is_empty(), "{}", checked.report(false));
 }
@@ -713,4 +717,442 @@ fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
     ] {
         assert!(shown.contains(expected), "{expected}:\n{shown}");
     }
+}
+
+#[test]
+fn check_flags_policy_tool_keys_absent_from_profile_and_reachable_agents() {
+    // Dead tool key on a profile with default shell is flagged.
+    let dead = format!(
+        "profiles:\n  a:\n    model: {INLINE}\n    policy: {{shell: allow, mcp: ask, agent: allow, bogus: deny}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &dead)]).unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    let report = checked.errors[0].report(false);
+    assert_eq!(checked.errors[0].name(), "UnknownTool");
+    assert!(
+        report.contains("policy tool `bogus` on profile `a`"),
+        "{report}"
+    );
+    assert!(report.contains("field `policy`"), "{report}");
+
+    // Profile with `shells: []` flags `shell` in its policy too.
+    let no_shells = format!(
+        "profiles:\n  a:\n    model: {INLINE}\n    shells: []\n    policy: {{shell: allow}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &no_shells)]).unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    assert_eq!(checked.errors[0].name(), "UnknownTool");
+
+    // Shell declared on a grandchild agent satisfies the parent's policy, while
+    // an unrelated sibling's shell does not.
+    let graph = format!(
+        "shells:\n  db: {{command: [psql, -c]}}\n  other: {{command: [sh, -c]}}\nprofiles:\n  parent:\n    model: {INLINE}\n    agents: [child]\n    policy: {{db: allow, mcp: allow, agent: allow}}\n  child:\n    model: {INLINE}\n    agents: [grandchild]\n  grandchild:\n    model: {INLINE}\n    shells: [shells/db]\n  sibling:\n    model: {INLINE}\n    shells: [shells/other]\n    policy: {{db: deny}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &graph)]).unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    let report = checked.errors[0].report(false);
+    assert!(
+        report.contains("policy tool `db` on profile `sibling`"),
+        "{report}"
+    );
+}
+
+#[test]
+fn check_policy_tools_validates_shared_named_policy_against_union_and_deduplicates_errors() {
+    // Shared named policy covering shells across two profiles passes with 0 errors.
+    let shared_ok = format!(
+        "shells:\n  db: {{command: [psql, -c]}}\npolicies:\n  shared: {{shell: allow, db: ask, mcp: allow, agent: allow}}\nprofiles:\n  coder:\n    model: {INLINE}\n    policy: policies/shared\n  dba:\n    model: {INLINE}\n    shells: [shells/db]\n    policy: policies/shared\n"
+    );
+    let tree = files(&[("/home/config.yaml", &shared_ok)]).unwrap();
+    let checked = check(&tree);
+    assert!(checked.errors.is_empty(), "{}", checked.report(false));
+
+    // A genuinely dead key in a shared named policy is reported once, not once per profile.
+    let shared_dead = format!(
+        "shells:\n  db: {{command: [psql, -c]}}\npolicies:\n  shared: {{shell: allow, db: ask, bogus: deny}}\nprofiles:\n  coder:\n    model: {INLINE}\n    policy: policies/shared\n  dba:\n    model: {INLINE}\n    shells: [shells/db]\n    policy: policies/shared\n"
+    );
+    let tree = files(&[("/home/config.yaml", &shared_dead)]).unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    assert_eq!(checked.errors[0].name(), "UnknownTool");
+    assert!(
+        checked.errors[0]
+            .report(false)
+            .contains("policy tool `bogus`")
+    );
+}
+
+#[test]
+fn check_policy_tools_handles_yaml_anchor_shared_policies_and_broken_child_agents() {
+    // Two profiles sharing a policy via YAML anchor (&shared / *shared) share
+    // the same source identity and validate against the union of their shells.
+    let anchored_ok = format!(
+        "shells:\n  db: {{command: [psql, -c]}}\npolicies:\n  base: &shared {{shell: allow, db: ask, mcp: allow, agent: allow}}\nprofiles:\n  coder:\n    model: {INLINE}\n    policy: *shared\n  dba:\n    model: {INLINE}\n    shells: [shells/db]\n    policy: *shared\n"
+    );
+    let tree = files(&[("/home/config.yaml", &anchored_ok)]).unwrap();
+    let checked = check(&tree);
+    assert!(checked.errors.is_empty(), "{}", checked.report(false));
+
+    // A dead tool key in an anchored policy is reported once across all profiles using it.
+    let anchored_dead = format!(
+        "shells:\n  db: {{command: [psql, -c]}}\npolicies:\n  base: &shared {{shell: allow, db: ask, ghost: deny}}\nprofiles:\n  coder:\n    model: {INLINE}\n    policy: *shared\n  dba:\n    model: {INLINE}\n    shells: [shells/db]\n    policy: *shared\n"
+    );
+    let tree = files(&[("/home/config.yaml", &anchored_dead)]).unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    assert_eq!(checked.errors[0].name(), "UnknownTool");
+
+    // A broken child agent suppresses spurious UnknownTool errors on the parent.
+    let broken_child = format!(
+        "profiles:\n  parent:\n    model: {INLINE}\n    agents: [missing_child]\n    policy: {{db: allow}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &broken_child)]).unwrap();
+    let checked = check(&tree);
+    assert!(
+        checked.errors.iter().all(|err| err.name() != "UnknownTool"),
+        "{}",
+        checked.report(false)
+    );
+}
+
+#[test]
+fn check_policy_tools_handles_yaml_merge_keys() {
+    // Inherited keys via `<<: *shared` share the anchor key's source identity,
+    // so `db` is validated against the union of profiles using `&shared`.
+    let merged_ok = format!(
+        "shells:
+  db: {{command: [psql, -c]}}
+policies:
+  base: &shared {{shell: allow, db: ask, mcp: allow, agent: allow}}
+profiles:
+  coder:
+    model: {INLINE}
+    policy: {{<<: *shared, mcp: deny}}
+  dba:
+    model: {INLINE}
+    shells: [shells/db]
+    policy: *shared
+"
+    );
+    let tree = files(&[("/home/config.yaml", &merged_ok)]).unwrap();
+    let checked = check(&tree);
+    assert!(checked.errors.is_empty(), "{}", checked.report(false));
+
+    // A dead key in `&shared` is reported once, and a locally written dead key
+    // in the merging map is scoped to that profile.
+    let merged_dead = format!(
+        "shells:
+  db: {{command: [psql, -c]}}
+policies:
+  base: &shared {{shell: allow, db: ask, ghost: deny}}
+profiles:
+  coder:
+    model: {INLINE}
+    policy: {{<<: *shared, typo: deny}}
+  dba:
+    model: {INLINE}
+    shells: [shells/db]
+    policy: *shared
+"
+    );
+    let tree = files(&[("/home/config.yaml", &merged_dead)]).unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 2, "{}", checked.report(false));
+    let reports: Vec<_> = checked.errors.iter().map(|e| e.report(false)).collect();
+    assert!(reports.iter().any(|r| r.contains("policy tool `ghost`")));
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.contains("policy tool `typo` on profile `coder`")),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn check_policy_tools_resolves_input_aliased_policies_in_defining_scope() {
+    // Included file aliases a policy supplied via `with:`: its keys must keep
+    // root.yaml's scope so shared-policy union groups `main` and `sub/helper`.
+    let root_ok = format!(
+        "shells:
+  db: {{command: [psql, -c]}}
+policies:
+  shared: {{shell: allow, db: ask, mcp: allow, agent: allow}}
+sub:
+  include: sub.yaml
+  with:
+    pol: policies/shared
+profiles:
+  main:
+    model: {INLINE}
+    shells: [shells/db]
+    policy: policies/shared
+"
+    );
+    let sub_ok = format!(
+        "inputs: [pol]
+policies:
+  alias: pol
+profiles:
+  helper:
+    model: {INLINE}
+    policy: policies/alias
+"
+    );
+    let tree = files(&[("/home/config.yaml", &root_ok), ("/home/sub.yaml", &sub_ok)]).unwrap();
+    let checked = check(&tree);
+    assert!(checked.errors.is_empty(), "{}", checked.report(false));
+
+    // A dead tool key in `policies/shared` is reported once at `config.yaml`,
+    // never duplicated or blamed on `sub.yaml`.
+    let root_dead = format!(
+        "shells:
+  db: {{command: [psql, -c]}}
+policies:
+  shared: {{shell: allow, db: ask, ghost: deny}}
+sub:
+  include: sub.yaml
+  with:
+    pol: policies/shared
+profiles:
+  main:
+    model: {INLINE}
+    shells: [shells/db]
+    policy: policies/shared
+"
+    );
+    let tree = files(&[
+        ("/home/config.yaml", &root_dead),
+        ("/home/sub.yaml", &sub_ok),
+    ])
+    .unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    let report = checked.errors[0].report(false);
+    assert!(report.contains("policy tool `ghost`"), "{report}");
+    assert!(report.contains("config.yaml"), "{report}");
+    assert!(!report.contains("sub.yaml"), "{report}");
+}
+
+#[test]
+fn check_policy_tools_handles_broken_descendant_cycles_renamed_shells_and_duplicate_includes() {
+    // Valid parent with a broken descendant suppresses spurious UnknownTool on parent.
+    let broken_descendant = format!(
+        "profiles:
+  parent:
+    model: {INLINE}
+    agents: [child]
+    policy: {{db: allow}}
+  child:
+    model: missing/model
+"
+    );
+    let tree = files(&[("/home/config.yaml", &broken_descendant)]).unwrap();
+    let checked = check(&tree);
+    assert!(
+        checked.errors.iter().all(|err| err.name() != "UnknownTool"),
+        "{}",
+        checked.report(false)
+    );
+    assert!(!checked.errors.is_empty());
+
+    // Renamed shell entry validates against its visible `name`.
+    let renamed_ok = format!(
+        "shells:
+  raw_sql: {{command: [psql, -c]}}
+profiles:
+  a:
+    model: {INLINE}
+    agents: [b]
+    policy: {{db: allow}}
+  b:
+    model: {INLINE}
+    shells:
+      - {{shell: shells/raw_sql, name: db}}
+"
+    );
+    let tree = files(&[("/home/config.yaml", &renamed_ok)]).unwrap();
+    let checked = check(&tree);
+    assert!(checked.errors.is_empty(), "{}", checked.report(false));
+
+    // Cyclic agent graphs terminate cleanly during policy-tool validation
+    // (reporting only `AgentCycle`, not infinite recursion or spurious `UnknownTool`).
+    let cyclic = format!(
+        "shells:
+  raw_sql: {{command: [psql, -c]}}
+profiles:
+  a:
+    model: {INLINE}
+    agents: [b]
+    policy: {{db: allow}}
+  b:
+    model: {INLINE}
+    agents: [a]
+    shells:
+      - {{shell: shells/raw_sql, name: db}}
+"
+    );
+    let tree = files(&[("/home/config.yaml", &cyclic)]).unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    assert_eq!(checked.errors[0].name(), "AgentCycle");
+
+    // Using the underlying entry key (`raw_sql`) instead of the visible `name` (`db`) is flagged.
+    let wrong_key = format!(
+        "shells:
+  raw_sql: {{command: [psql, -c]}}
+profiles:
+  a:
+    model: {INLINE}
+    shells:
+      - {{shell: shells/raw_sql, name: db}}
+    policy: {{raw_sql: allow}}
+"
+    );
+    let tree = files(&[("/home/config.yaml", &wrong_key)]).unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    assert_eq!(checked.errors[0].name(), "UnknownTool");
+
+    // Including the same file twice deduplicates dead policy keys to one error.
+    let crew_dead = format!(
+        "policies:
+  shared: {{shell: allow, ghost: deny}}
+profiles:
+  lead:
+    model: {INLINE}
+    policy: policies/shared
+"
+    );
+    let root_dup_dead = "a:
+  include: crew.yaml
+b:
+  include: crew.yaml
+";
+    let tree = files(&[
+        ("/home/config.yaml", root_dup_dead),
+        ("/home/crew.yaml", &crew_dead),
+    ])
+    .unwrap();
+    let checked = check(&tree);
+    assert_eq!(checked.errors.len(), 1, "{}", checked.report(false));
+    assert_eq!(checked.errors[0].name(), "UnknownTool");
+
+    // Including a parameterized file twice unions shells across instances for
+    // policy keys written once in that file.
+    let crew_param = format!(
+        "inputs: [sh]
+policies:
+  shared: {{db: allow}}
+profiles:
+  lead:
+    model: {INLINE}
+    shells: sh
+    policy: policies/shared
+"
+    );
+    let root_dup_param = "shells:
+  db: {command: [psql, -c]}
+a:
+  include: crew.yaml
+  with:
+    sh: []
+b:
+  include: crew.yaml
+  with:
+    sh: [shells/db]
+";
+    let tree = files(&[
+        ("/home/config.yaml", root_dup_param),
+        ("/home/crew.yaml", &crew_param),
+    ])
+    .unwrap();
+    let checked = check(&tree);
+    assert!(checked.errors.is_empty(), "{}", checked.report(false));
+}
+
+#[test]
+fn check_policy_tools_does_not_false_positive_when_sibling_profile_has_schema_errors() {
+    // Mode A: sibling profile sharing `policies/shared` has an unrelated unknown field.
+    let mode_a = format!(
+        "shells:
+  db: {{command: [psql, -c]}}
+policies:
+  shared: {{shell: allow, db: ask}}
+profiles:
+  coder:
+    model: {INLINE}
+    policy: policies/shared
+  dba:
+    model: {INLINE}
+    typo_field: true
+    shells: [shells/db]
+    policy: policies/shared
+"
+    );
+    let tree = files(&[("/home/config.yaml", &mode_a)]).unwrap();
+    let checked = check(&tree);
+    assert!(
+        checked.errors.iter().all(|err| err.name() != "UnknownTool"),
+        "{}",
+        checked.report(false)
+    );
+    assert!(!checked.errors.is_empty());
+
+    // Mode B: sibling profile merging `*shared` has an invalid policy tool key.
+    let mode_b = format!(
+        "shells:
+  db: {{command: [psql, -c]}}
+policies:
+  base: &shared {{shell: allow, db: ask}}
+profiles:
+  coder:
+    model: {INLINE}
+    policy: *shared
+  dba:
+    model: {INLINE}
+    shells: [shells/db]
+    policy: {{<<: *shared, \"bad!\": deny}}
+"
+    );
+    let tree = files(&[("/home/config.yaml", &mode_b)]).unwrap();
+    let checked = check(&tree);
+    assert!(
+        checked.errors.iter().all(|err| err.name() != "UnknownTool"),
+        "{}",
+        checked.report(false)
+    );
+    assert!(!checked.errors.is_empty());
+
+    // Mode C: a schema-broken parent reaching an unlisted agent that shares a
+    // policy with a healthy profile still traverses the unlisted agent.
+    let mode_c = format!(
+        "shells:
+  db: {{command: [psql, -c]}}
+policies:
+  shared: {{shell: allow, db: ask}}
+unlisted_dba:
+  model: {INLINE}
+  shells: [shells/db]
+  policy: policies/shared
+profiles:
+  coder:
+    model: {INLINE}
+    policy: policies/shared
+  broken_parent:
+    model: {INLINE}
+    typo_field: true
+    agents: [unlisted_dba]
+"
+    );
+    let tree = files(&[("/home/config.yaml", &mode_c)]).unwrap();
+    let checked = check(&tree);
+    assert!(
+        checked.errors.iter().all(|err| err.name() != "UnknownTool"),
+        "{}",
+        checked.report(false)
+    );
+    assert!(!checked.errors.is_empty());
 }

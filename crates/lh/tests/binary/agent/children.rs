@@ -196,12 +196,7 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
     // ended on the child that finished, and named one still running and how to
     // wait for it again.
     let answer = tool_result(&lead[1], "wait");
-    for said in [
-        "a is done; the others still run",
-        "{\"wait\": [\"b\"]}",
-        "a (a): done",
-        "b (b): running",
-    ] {
+    for said in ["a (a): done", "b (b): running"] {
         assert!(answer.contains(said), "{answer}");
     }
     assert!(tool_result(&lead[2], "stop-b").contains("b is stopping"));

@@ -146,3 +146,26 @@ fn a_rewind_that_cannot_be_or_changes_nothing_is_refused_and_writes_nothing() {
     rewind(&mut session, first);
     refused(&mut session, "NothingToRewind", records);
 }
+
+#[test]
+fn rewind_clears_stale_ended_and_last_answer() {
+    let mut session = talked();
+    assert!(session.machine.state().ended().is_some());
+    assert_eq!(
+        session.machine.state().last_answer().map(|s| s.as_ref()),
+        Some("second")
+    );
+    assert!(session.machine.runtime().ended.is_some());
+
+    let first = at(&session, "first");
+    rewind(&mut session, first);
+
+    assert_eq!(session.machine.state().ended(), None);
+    assert_eq!(session.machine.state().last_answer(), None);
+    assert_eq!(session.machine.runtime().ended, None);
+
+    // Replaying the log yields the exact same cleared state.
+    let replayed = lh_session::fold::State::replay(&session.log).unwrap();
+    assert_eq!(replayed.ended(), None);
+    assert_eq!(replayed.last_answer(), None);
+}

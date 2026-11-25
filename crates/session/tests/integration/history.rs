@@ -732,3 +732,110 @@ fn cancelled_attempt_does_not_create_a_duplicate_failure_node() {
     assert_eq!(turn.usage.prompt, 42);
     assert_eq!(turn.usage.completion, 7);
 }
+
+#[test]
+fn terminal_failure_is_not_duplicated_above_footer_while_retried_attempts_stay() {
+    use lh_core::record::Failure;
+
+    let fail_done = |turn, error: &str, detail: Option<&str>| {
+        Record::Done(Done {
+            turn,
+            outcome: Outcome::Failed,
+            failure: Some(Failure {
+                error: Some(error.into()),
+                detail: detail.map(str::to_owned),
+                at: None,
+            }),
+            timing: Timing::default(),
+        })
+    };
+
+    // 1. Single terminal failure: redundant Kind::Failure and empty Kind::Work
+    //    are dropped, while turn.usage and done.failure remain intact.
+    let single = log(vec![
+        started(1),
+        user("go"),
+        Record::Attempt(Attempt {
+            attempt: 1,
+            http_status: 400,
+            error: Some("BadRequest".into()),
+            detail: Some("bad input".into()),
+            usage: Some(Usage {
+                prompt_tokens: 55,
+                completion_tokens: 4,
+                cached_tokens: None,
+                cache_write_tokens: None,
+                cache_write_1h_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
+            }),
+            ..Attempt::default()
+        }),
+        fail_done(1, "BadRequest", Some("bad input")),
+    ]);
+    let history = History::of(0, &single);
+    assert_eq!(outline(history.nodes()), ["0 turn 1 done", "  1 user go"]);
+    assert!(attempts(history.nodes()).is_empty());
+    let Kind::Turn(turn) = &history.nodes()[0].kind else {
+        panic!("expected turn");
+    };
+    assert_eq!(turn.usage.prompt, 55);
+    assert_eq!(turn.usage.completion, 4);
+    let End::Done(done) = &turn.end else {
+        panic!("expected done");
+    };
+    assert_eq!(
+        done.failure.as_ref().and_then(|f| f.error.as_deref()),
+        Some("BadRequest")
+    );
+
+    // 2. Retried attempts followed by matching terminal failure: retried rows
+    //    stay intact; only the final redundant failure row is removed.
+    let retried = log(vec![
+        started(1),
+        user("go"),
+        Record::Attempt(Attempt {
+            attempt: 1,
+            http_status: 503,
+            error: Some("HttpStatus".into()),
+            retry_ms: Some(500),
+            ..Attempt::default()
+        }),
+        Record::Attempt(Attempt {
+            attempt: 2,
+            http_status: 503,
+            error: Some("HttpStatus".into()),
+            retry_ms: Some(1000),
+            ..Attempt::default()
+        }),
+        Record::Attempt(Attempt {
+            attempt: 3,
+            http_status: 503,
+            error: Some("HttpStatus".into()),
+            ..Attempt::default()
+        }),
+        fail_done(1, "HttpStatus", None),
+    ]);
+    let history = History::of(0, &retried);
+    assert_eq!(
+        attempts(history.nodes()),
+        [(1, true, true), (2, true, true)]
+    );
+
+    // 3. Distinct terminal failure (e.g. summary failed with BadRequest while
+    //    turn ended with ContextTooLarge): attempt failure row is preserved.
+    let distinct = log(vec![
+        started(1),
+        user("go"),
+        Record::Attempt(Attempt {
+            attempt: 1,
+            purpose: Purpose::Summary,
+            http_status: 400,
+            error: Some("BadRequest".into()),
+            ..Attempt::default()
+        }),
+        fail_done(1, "ContextTooLarge", Some("context does not fit")),
+    ]);
+    let history = History::of(0, &distinct);
+    assert_eq!(attempts(history.nodes()), [(1, true, false)]);
+}

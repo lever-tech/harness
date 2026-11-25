@@ -17,7 +17,7 @@ use std::{
     sync::mpsc,
 };
 
-const NOTICE: &str = "Agents you started ended a turn you did not wait for";
+const NOTICE: &str = "Agents finished while unwaited";
 const CHILD_WORDS: &str = "private child findings available only through wait";
 const RESTING: &str = "I delegated the work";
 const LAST: &str = "the lead's last answer";
@@ -45,7 +45,7 @@ fn a_run_rests_until_its_child_ends_and_takes_one_owner_notice() {
 }
 
 #[test]
-fn a_user_stopped_child_sends_no_notice_to_the_resting_run() {
+fn a_user_stopped_child_notifies_the_resting_run() {
     resting_run(true);
 }
 
@@ -68,9 +68,7 @@ fn resting_run(stopped: bool) {
             }
             2 => {
                 at_notice.send(()).unwrap();
-                if !stopped {
-                    lead_now.recv_timeout(HANG).unwrap();
-                }
+                lead_now.recv_timeout(HANG).unwrap();
                 chat(Some(agent("wait", json!({"wait":["w"]}))))
             }
             _ => chat(None).replace("finished", LAST),
@@ -170,20 +168,25 @@ fn resting_run(stopped: bool) {
             .unwrap();
     } else {
         finish_child.send(()).unwrap();
-        noticing.recv_timeout(HANG).unwrap();
-        assert!(
-            records(&child)
-                .iter()
-                .any(|r| matches!(r, Record::Done(done) if done.outcome == Outcome::Completed))
-        );
-        assert!(
-            !records(&session)
-                .iter()
-                .any(|r| matches!(r, Record::Done(_)))
-        );
-        assert!(run.0.try_wait().unwrap().is_none());
-        continue_lead.send(()).unwrap();
     }
+    noticing.recv_timeout(HANG).unwrap();
+    let expected = if stopped {
+        Outcome::Cancelled
+    } else {
+        Outcome::Completed
+    };
+    assert!(
+        records(&child)
+            .iter()
+            .any(|r| matches!(r, Record::Done(done) if done.outcome == expected))
+    );
+    assert!(
+        !records(&session)
+            .iter()
+            .any(|r| matches!(r, Record::Done(_)))
+    );
+    assert!(run.0.try_wait().unwrap().is_none());
+    continue_lead.send(()).unwrap();
     assert_eq!(lh_testkit::exited(&mut run.0), Some(0));
     let mut stdout = String::new();
     run.0
@@ -192,10 +195,7 @@ fn resting_run(stopped: bool) {
         .unwrap()
         .read_to_string(&mut stdout)
         .unwrap();
-    assert_eq!(
-        stdout,
-        format!("{}\n", if stopped { RESTING } else { LAST })
-    );
+    assert_eq!(stdout, format!("{LAST}\n"));
     let lead_records = records(&session);
     let done: Vec<_> = lead_records
         .iter()
@@ -217,7 +217,7 @@ fn resting_run(stopped: bool) {
             .iter()
             .filter(|input| input.origin == InputOrigin::Children)
             .count(),
-        usize::from(!stopped)
+        1
     );
     assert_eq!(
         inputs
@@ -231,27 +231,29 @@ fn resting_run(stopped: bool) {
     owner.stop(libc::SIGTERM);
 
     let requests = lead.stop();
-    assert_eq!(requests.len(), if stopped { 2 } else { 4 });
-    if !stopped {
-        let notice_request = body(&requests[2]);
-        let messages = notice_request["messages"].as_array().unwrap();
-        let notice = messages.last().unwrap();
-        // The owner's notice has user role on the wire, but Children origin
-        // in the log. It names the agent, never supplies the agent's words.
-        assert_eq!(notice["role"], "user");
-        assert!(notice["content"].as_str().unwrap().starts_with(NOTICE));
-        assert!(!notice_request.to_string().contains(CHILD_WORDS));
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|m| m["content"].as_str().is_some_and(|s| s.starts_with(NOTICE)))
-                .count(),
-            1
-        );
-        let waited = body(&requests[3]);
-        let result = waited["messages"].as_array().unwrap().last().unwrap();
-        assert_eq!(result["role"], "tool");
-        assert_eq!(result["tool_call_id"], "wait");
+    assert_eq!(requests.len(), 4);
+    let notice_request = body(&requests[2]);
+    let messages = notice_request["messages"].as_array().unwrap();
+    let notice = messages.last().unwrap();
+    // The owner's notice has user role on the wire, but Children origin
+    // in the log. It names the agent, never supplies the agent's words.
+    assert_eq!(notice["role"], "user");
+    assert!(notice["content"].as_str().unwrap().starts_with(NOTICE));
+    assert!(!notice_request.to_string().contains(CHILD_WORDS));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m["content"].as_str().is_some_and(|s| s.starts_with(NOTICE)))
+            .count(),
+        1
+    );
+    let waited = body(&requests[3]);
+    let result = waited["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["role"], "tool");
+    assert_eq!(result["tool_call_id"], "wait");
+    if stopped {
+        assert!(result["content"].as_str().unwrap().contains("stopped"));
+    } else {
         assert!(result["content"].as_str().unwrap().contains(CHILD_WORDS));
     }
     assert_eq!(worker.finish().len(), 1);

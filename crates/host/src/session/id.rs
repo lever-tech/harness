@@ -21,6 +21,28 @@ pub fn valid_id(id: &str) -> bool {
         && !id.chars().any(char::is_control)
 }
 
+/// Folds the root segment of `text` as Crockford base32: lowercase, with `i`
+/// and `l` folded to `1` and `o` to `0`. Child segments after `/` stay exact.
+pub fn fold_root(text: &str) -> String {
+    let (root, rest) = match text.split_once('/') {
+        Some((root, rest)) => (root, Some(rest)),
+        None => (text, None),
+    };
+    let mut folded: String = root
+        .chars()
+        .map(|ch| match ch.to_ascii_lowercase() {
+            'i' | 'l' => '1',
+            'o' => '0',
+            ch => ch,
+        })
+        .collect();
+    if let Some(rest) = rest {
+        folded.push('/');
+        folded.push_str(rest);
+    }
+    folded
+}
+
 /// The session `id` names under `sessions`: each part by its exact name; the
 /// first part may also match lowercased, with i and l read as 1 and o as 0,
 /// as a typed id may. A child `PARENT/NAME` is in `PARENT/agents/NAME`.
@@ -32,15 +54,7 @@ pub fn find(sessions: &Path, id: &str) -> Option<PathBuf> {
         if index > 0 {
             path = real_dir(path.join("agents"))?;
         }
-        let folded = (index == 0).then(|| {
-            (part.chars())
-                .map(|ch| match ch.to_ascii_lowercase() {
-                    'i' | 'l' => '1',
-                    'o' => '0',
-                    ch => ch,
-                })
-                .collect::<String>()
-        });
+        let folded = (index == 0).then(|| fold_root(part));
         // The exact name wins over the folded one.
         let name = (std::fs::read_dir(&path).ok()?)
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())

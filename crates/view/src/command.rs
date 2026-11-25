@@ -244,7 +244,7 @@ pub static COMMANDS: &[Command] = &[
         "stop the turn",
         Action::Stop,
         Argument::None,
-        &[(H, "ctrl+c"), (C, "ctrl+c"), (Q, "ctrl+c"), (M, "ctrl+c")],
+        &[(H, "ctrl+c"), (C, "ctrl+c"), (Q, "ctrl+c")],
     ),
     named(
         "continue",
@@ -550,7 +550,7 @@ pub static COMMANDS: &[Command] = &[
     ),
     key("choose", Action::Choose, &[(M, "enter")]),
     key("complete", Action::Complete, &[(M, "tab")]),
-    key("back", Action::Back, &[(M, "esc")]),
+    key("back", Action::Back, &[(M, "esc"), (M, "ctrl+c")]),
     // A question. Its answers are letters; a chord is what it is anywhere,
     // so the way to another session or up the history stays open.
     key("allow once", Action::Allow, &[(Q, "y")]),

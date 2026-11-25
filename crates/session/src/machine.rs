@@ -126,7 +126,9 @@ pub enum Input {
     Settings {
         change: Box<settings::SettingsChange>,
     },
-    /// Summarize an idle session, optionally emphasizing the user’s focus.
+    /// Summarize the context, optionally emphasizing the user’s focus.
+    /// Runs immediately when idle, resting, or waiting to retry a reply;
+    /// otherwise deferred to the next step boundary.
     Compact { focus: Option<String> },
     /// Send the prefix the next turn would send to the provider, for the
     /// least answer it takes, so that it keeps the prefix. It is no turn:
@@ -207,8 +209,8 @@ pub enum Input {
 pub enum Delta {
     Reasoning(String),
     Text(String),
-    /// A call's arguments grew: output the user does not read.
-    Call,
+    /// A call's arguments grew; carries the tool name when first observed.
+    Call(Option<String>),
 }
 
 /// How one request ended, as its worker saw it.
@@ -402,6 +404,8 @@ pub struct Machine {
     requests: u64,
     summary_failed: bool,
     pending_settings: settings::PendingSettings,
+    /// Deferred manual compaction focus waiting for the next step boundary.
+    pending_compact: Option<Option<String>>,
     effects: Vec<Effect>,
     fault: Option<Error>,
 }
@@ -423,6 +427,7 @@ impl Machine {
             requests: 0,
             summary_failed: false,
             pending_settings: settings::PendingSettings::default(),
+            pending_compact: None,
             effects: Vec::new(),
             fault: None,
         };
@@ -446,7 +451,9 @@ impl Machine {
             return Ok(());
         }
 
-        self.append(Record::Grant(Box::new(grant)))
+        self.append(Record::Grant(Box::new(grant)))?;
+        self.prune_pending_switches();
+        Ok(())
     }
 
     pub fn state(&self) -> &State {
@@ -490,18 +497,21 @@ impl Machine {
     /// Authoritative runtime affordances and context gauge derived from the
     /// current machine state and configuration.
     pub fn runtime(&self) -> Runtime {
-        let efforts = self.config.efforts.clone().or_else(|| {
-            self.state
-                .frame()
-                .map(|frame| frame.wire.efforts().to_vec())
-        });
+        let config = self.pending_settings.config().unwrap_or(&self.config);
+        let frame = self.pending_settings.frame().or_else(|| self.state.frame());
+        let efforts = config
+            .efforts
+            .clone()
+            .or_else(|| frame.map(|frame| frame.wire.efforts().to_vec()));
         Runtime {
             ended: self.state.ended().cloned(),
             can_continue: self.is_idle() && self.resumable().is_some(),
-            can_compact: self.is_idle() && self.state.frame().is_some() && self.has_new_work(),
+            can_compact: self.can_compact(),
             context_used: self.compaction_context(),
             context_tokens: self.compaction_threshold(),
+            defers_settings: !self.can_apply_settings_now(),
             pending_settings: self.settings_pending(),
+            pending: self.pending_settings.glance(self.pending_compact.is_some()),
             efforts,
         }
     }
@@ -718,6 +728,16 @@ impl Machine {
     fn rest(&mut self, now: Now) -> Result<()> {
         self.settle_settings()?;
 
+        if self.has_new_work()
+            && let Some(focus) = self.pending_compact.take()
+        {
+            return self.start_compact(
+                focus,
+                compact::CompactMode::Manual(compact::AfterCompact::Rest),
+                now,
+            );
+        }
+
         let key = self.state.next_input();
 
         self.phase(now, Phase::Agents, None);
@@ -789,6 +809,16 @@ impl Machine {
         self.tell()?;
         self.deliver()?;
 
+        if self.has_new_work()
+            && let Some(focus) = self.pending_compact.take()
+        {
+            return self.start_compact(
+                focus,
+                compact::CompactMode::Manual(compact::AfterCompact::Step),
+                now,
+            );
+        }
+
         if self.should_compact() {
             return self.start_compact(None, compact::CompactMode::Auto, now);
         }
@@ -834,6 +864,7 @@ impl Machine {
         }))?;
         self.stage = Stage::Idle;
         self.interrupt = Interrupt::None;
+        self.pending_compact = None;
         self.settle_settings()?;
 
         // A turn that did not complete takes no follow-up: what waited goes
@@ -852,6 +883,7 @@ impl Machine {
         if self.is_idle() || self.interrupt == Interrupt::Stop {
             return Ok(());
         }
+        self.pending_compact = None;
         // A steer already aborted or killed the current async stage; upgrade
         // it so the turn ends as cancelled once the worker reports back.
         if self.interrupt == Interrupt::Steer {
@@ -865,10 +897,6 @@ impl Machine {
 
             Stage::Request(requesting) => {
                 self.effects.push(Effect::Abort { id: requesting.id });
-
-                if matches!(requesting.call.mode, request::RequestMode::Warm) {
-                    return self.warmed(Some(Error::new(Error::CANCELLED)), now);
-                }
                 self.phase(now, Phase::Stopping, None);
                 self.stage = Stage::Request(requesting);
                 Ok(())
@@ -911,10 +939,6 @@ impl Machine {
             Stage::Request(requesting) => {
                 self.interrupt = Interrupt::Steer;
                 self.effects.push(Effect::Abort { id: requesting.id });
-
-                if matches!(requesting.call.mode, request::RequestMode::Warm) {
-                    return self.warmed(Some(Error::new(Error::CANCELLED)), now);
-                }
                 self.phase(now, Phase::Stopping, None);
                 self.stage = Stage::Request(requesting);
                 Ok(())

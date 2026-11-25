@@ -513,6 +513,15 @@ impl Tree {
         (&self.instances[at.scope].label, at.node.mark)
     }
 
+    /// Canonical source identity of `at` across repeated includes of the same file.
+    pub(crate) fn source_key(&self, at: At<'_>) -> (&Path, u32, u32) {
+        (
+            &self.instances[at.scope].path,
+            at.node.mark.line,
+            at.node.mark.column,
+        )
+    }
+
     /// An error at `at`.
     pub fn fail(&self, at: At<'_>, name: &'static str, reason: &str) -> Error {
         let (label, mark) = self.origin(at);

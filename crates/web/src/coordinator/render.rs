@@ -231,18 +231,20 @@ impl Coordinator {
         let glance = &mirror.glance;
         let runtime = &mirror.runtime;
 
+        let pending = &runtime.pending;
+        let pending_settings = lh_view::has_unshown_pending_settings(mirror, true, true);
+
         let parts = [
-            Some(glance.profile.clone()).filter(|profile| !profile.is_empty()),
+            lh_view::profile_status(mirror),
             Some(glance.model.clone()).filter(|model| !model.is_empty()),
-            glance.effort.map(|effort| effort.label().to_owned()),
+            lh_view::effort_status(mirror),
             glance.usage.cost(),
             lh_view::context(mirror),
             self.wall_ms
                 .and_then(|now| lh_view::cache_warmth(mirror, now)),
             (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
-            runtime
-                .pending_settings
-                .then(|| "settings pending".to_owned()),
+            pending_settings.then(|| "settings pending".to_owned()),
+            pending.compact.then(|| "compacting next".to_owned()),
         ];
 
         Some(parts.into_iter().flatten().collect::<Vec<_>>().join(" · "))

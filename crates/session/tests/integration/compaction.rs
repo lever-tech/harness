@@ -307,22 +307,27 @@ fn manual_compaction_is_a_standalone_turn_and_focus_augments_the_prompt() {
 }
 
 #[test]
-fn manual_busy_is_unkeyed_and_stop_cancels_without_mutation() {
-    let mut session = Session::new(compact_config());
+fn manual_busy_stages_compact_and_stop_clears_without_mutation() {
+    let mut session = Session::new(auto());
     session.prompt("task");
-    session.feed(Input::Compact { focus: None });
-    assert!(
-        session.has(
-            |effect| matches!(effect, Effect::Refused(error) if error.name() == "SessionBusy")
-        )
-    );
+    let req = session.request();
+    session.effects.clear();
+    session.feed(Input::Compact {
+        focus: Some("keep errors".into()),
+    });
+    assert!(!session.has(|effect| matches!(effect, Effect::Refused(_))));
+    assert!(session.machine.runtime().pending.compact);
+    assert!(session.machine.runtime().can_compact);
+
     session.feed(Input::Stop);
     assert_eq!(session.phase(), Some(Phase::Stopping));
+    assert!(!session.machine.runtime().pending.compact);
     assert!(session.has(|effect| matches!(effect, Effect::Abort { .. })));
-    session.reply(cancelled("summary fragment"));
+    send(&mut session, req, cancelled("reply fragment"));
     assert_eq!(outcome(&session), Outcome::Cancelled);
+    assert!(!session.machine.runtime().pending.compact);
     assert_eq!(edits(&session), 0);
-    assert_eq!(session.machine.state().context().len(), 2);
+    assert_eq!(session.machine.state().context().len(), 3);
 }
 
 #[test]
@@ -355,7 +360,9 @@ fn manual_failure_and_prompt_limits_are_bounded() {
     session.feed(Input::Compact {
         focus: Some("x".repeat(PROMPT_LIMIT)),
     });
-    assert_eq!(outcome(&session), Outcome::Failed);
+    assert!(session.has(|effect| {
+        matches!(effect, Effect::Refused(error) if error.name() == "SummaryPromptLimit")
+    }));
     assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
     session.feed(Input::Compact { focus: None });
     session.reply(failed(Error::EMPTY_RESPONSE, 200));
@@ -804,4 +811,673 @@ fn reply_overflow_summary_overflow_reduces_once_then_recovers_or_stops() {
     assert_eq!(failure_error(&session), Some("ContextTooLarge"));
     assert_eq!(edits(&session), 0);
     assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+}
+
+#[test]
+fn deferred_compact_mid_turn_runs_at_next_step_and_latest_focus_wins() {
+    let mut session = Session::new(auto());
+    session.prompt("run a tool");
+    let (first_req, _) = session.request_body();
+
+    // Stage compact twice while the reply is in flight: latest focus wins.
+    session.feed(Input::Compact {
+        focus: Some("stale focus".into()),
+    });
+    session.feed(Input::Compact {
+        focus: Some("keep tool outputs".into()),
+    });
+    assert!(session.machine.runtime().pending.compact);
+    assert!(session.machine.runtime().can_compact);
+
+    // Reply asks for a tool call; compaction waits until the call finishes.
+    send(&mut session, first_req, calls(&[("c1", "ls")]));
+    assert!(session.runs("c1"));
+    assert!(session.machine.runtime().pending.compact);
+
+    session.effects.clear();
+    session.ran("c1", Status::Exited);
+
+    // At the step boundary after the tool finishes, compaction runs with the
+    // latest focus, then continues the turn with the compacted context.
+    assert!(!session.machine.runtime().pending.compact);
+    let (summary_id, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    let prompt = summary_req
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .as_deref()
+        .unwrap();
+    assert!(prompt.contains("keep tool outputs"), "{prompt}");
+    assert!(!prompt.contains("stale focus"), "{prompt}");
+
+    send(&mut session, summary_id, answer("compacted mid-turn"));
+    assert_eq!(edits(&session), 1);
+
+    let (reply_id, reply_req) = session.request_body();
+    assert_eq!(reply_req.purpose, Purpose::Reply);
+    send(&mut session, reply_id, answer("final answer"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+}
+
+#[test]
+fn deferred_compact_on_final_reply_runs_before_completing_and_does_not_leak_checkpoint() {
+    let mut session = Session::new(auto());
+    session.prompt("answer directly");
+    let (req_id, _) = session.request_body();
+
+    session.feed(Input::Compact {
+        focus: Some("wrap up".into()),
+    });
+    assert!(session.machine.runtime().pending.compact);
+
+    // Model answers with no tool calls and no queued prompts: deferred compact
+    // runs before closing the turn.
+    send(&mut session, req_id, answer("the real answer"));
+    assert!(!session.machine.runtime().pending.compact);
+
+    let (summary_id, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    send(
+        &mut session,
+        summary_id,
+        answer("internal checkpoint summary"),
+    );
+    assert_eq!(outcome(&session), Outcome::Completed);
+    assert_eq!(edits(&session), 1);
+    assert_eq!(
+        session.machine.state().last_answer().map(|s| s.as_ref()),
+        Some("the real answer")
+    );
+    assert_eq!(
+        session
+            .machine
+            .state()
+            .ended()
+            .and_then(|ended| ended.said.as_deref()),
+        Some("the real answer")
+    );
+
+    // Even with `tail_tokens == 0` (where compaction trims the final reply out
+    // of context), `ended.said` and `last_answer` preserve the real answer.
+    let mut zero_tail_cfg = auto();
+    zero_tail_cfg.compaction.tail_tokens = 0;
+    let mut zero_tail = Session::new(zero_tail_cfg);
+    zero_tail.prompt("tell me");
+    let (reply_id, _) = zero_tail.request_body();
+    zero_tail.feed(Input::Compact { focus: None });
+    send(&mut zero_tail, reply_id, answer("real final answer"));
+    let (summary_id, _) = zero_tail.request_body();
+    send(&mut zero_tail, summary_id, answer("trimmed checkpoint"));
+    assert_eq!(outcome(&zero_tail), Outcome::Completed);
+    assert_eq!(
+        zero_tail.machine.state().last_answer().map(|s| s.as_ref()),
+        Some("real final answer")
+    );
+    assert_eq!(
+        zero_tail
+            .machine
+            .state()
+            .ended()
+            .and_then(|ended| ended.said.as_deref()),
+        Some("real final answer")
+    );
+
+    // Standalone manual compaction also never leaks the checkpoint into ended.said or last_answer.
+    let mut standalone = Session::resumed(auto(), history());
+    standalone.feed(Input::Compact { focus: None });
+    standalone.reply(answer("checkpoint only"));
+    assert_eq!(outcome(&standalone), Outcome::Completed);
+    assert_eq!(standalone.machine.state().last_answer(), None);
+    assert_eq!(
+        standalone
+            .machine
+            .state()
+            .ended()
+            .and_then(|ended| ended.said.as_deref()),
+        None
+    );
+}
+
+#[test]
+fn compact_runs_immediately_in_reply_backoff_and_rest() {
+    use lh_core::record::InputOrigin;
+
+    // 1. In reply backoff, compact runs immediately and continues the turn.
+    let mut session = Session::new(auto());
+    session.prompt("retry me");
+    session.reply(failed("HttpStatus", 503));
+    assert_eq!(session.phase(), Some(Phase::Retrying));
+    assert!(session.machine.runtime().can_compact);
+
+    session.effects.clear();
+    session.feed(Input::Compact {
+        focus: Some("from backoff".into()),
+    });
+    assert!(!session.machine.runtime().pending.compact);
+    let (summary_id, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    send(&mut session, summary_id, answer("summary"));
+
+    let (reply_id, reply_req) = session.request_body();
+    assert_eq!(reply_req.purpose, Purpose::Reply);
+    send(&mut session, reply_id, answer("done"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+
+    // 2. In Stage::Rest, compact runs immediately and returns to Stage::Rest
+    //    if no prompt arrived, or continues if a child reported meanwhile.
+    let mut log = opening();
+    log.push(Record::Child {
+        name: "worker".into(),
+        profile: "coder".into(),
+        dispatch: None,
+    });
+    let mut resting = Session::resumed(auto(), log);
+    resting.prompt("delegate");
+    resting.reply(answer("waiting on worker"));
+    let _first_rest = resting.rest();
+    assert!(resting.machine.runtime().can_compact);
+
+    resting.effects.clear();
+    resting.feed(Input::Compact { focus: None });
+    let (summary_id, summary_req) = resting.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    send(&mut resting, summary_id, answer("rest summary"));
+
+    // Still waiting for children -> enters a fresh Rest.
+    let second_rest = resting.rest();
+    assert_eq!(resting.phase(), Some(Phase::Agents));
+
+    // A second compact right after compaction has no new work -> NothingToCompact.
+    assert!(!resting.machine.runtime().can_compact);
+    resting.effects.clear();
+    resting.feed(Input::Compact { focus: None });
+    assert!(resting.has(
+        |effect| matches!(effect, Effect::Refused(error) if error.name() == "NothingToCompact")
+    ));
+
+    // Child reports -> turn continues, then completes on Rested.
+    resting.feed(Input::Prompt {
+        own: None,
+        attended: false,
+        client: "0000000000000001".into(),
+        key: second_rest,
+        text: "worker: finished".into(),
+        files: Vec::new(),
+        origin: InputOrigin::Children,
+        grant: None,
+    });
+    let (reply_id, reply_req) = resting.request_body();
+    assert_eq!(reply_req.purpose, Purpose::Reply);
+    send(&mut resting, reply_id, answer("all done"));
+    let final_rest = resting.rest();
+    resting.feed(Input::Rested { key: final_rest });
+    assert_eq!(outcome(&resting), Outcome::Completed);
+}
+
+#[test]
+fn overflow_forced_compaction_drops_stale_live_stream() {
+    use lh_session::machine::{Exchange, Live};
+
+    let mut cfg = compact_config();
+    cfg.compact_threshold = Some(100_000);
+    cfg.context_tokens = Some(200_000);
+
+    let mut session = Session::resumed(cfg, history());
+    session.prompt("continue");
+
+    let (first, _) = session.request_body();
+    session.feed(Input::Delta {
+        request: first,
+        delta: Delta::Reasoning("partial reasoning".into()),
+    });
+    session.feed(Input::Delta {
+        request: first,
+        delta: Delta::Text("partial text".into()),
+    });
+
+    session.effects.clear();
+    send(
+        &mut session,
+        first,
+        Exchange {
+            content: "partial text".into(),
+            reasoning: "partial reasoning".into(),
+            ..failed("ContextLengthExceeded", 400)
+        },
+    );
+
+    assert!(
+        session.has(|effect| matches!(effect, Effect::Live(Live::Dropped))),
+        "forced overflow compaction must drop partial live output"
+    );
+    let (_, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+}
+
+#[test]
+fn manual_compact_refuses_during_summary_stop_warm_without_work_and_oversized_focus() {
+    // Oversized focus mid-turn is refused up front without failing the active turn.
+    let mut session = Session::new(auto());
+    session.prompt("work");
+    let (reply_id, _) = session.request_body();
+    session.effects.clear();
+    session.feed(Input::Compact {
+        focus: Some("x".repeat(lh_core::conversation::PROMPT_LIMIT + 1)),
+    });
+    assert!(session.has(|effect| {
+        matches!(effect, Effect::Refused(error) if error.name() == "SummaryPromptLimit")
+    }));
+    assert!(!session.machine.runtime().pending.compact);
+    send(&mut session, reply_id, answer("still ok"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+
+    // During an active Summary request, another /compact is refused and not staged.
+    let mut summarizing = Session::resumed(auto(), history());
+    summarizing.feed(Input::Compact { focus: None });
+    let (summary_id, summary_req) = summarizing.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    assert!(!summarizing.machine.runtime().can_compact);
+    summarizing.effects.clear();
+    summarizing.feed(Input::Compact {
+        focus: Some("again".into()),
+    });
+    assert!(summarizing.has(|effect| {
+        matches!(effect, Effect::Refused(error) if error.name() == "NothingToCompact")
+    }));
+    assert!(!summarizing.machine.runtime().pending.compact);
+    send(&mut summarizing, summary_id, answer("checkpoint"));
+    assert_eq!(outcome(&summarizing), Outcome::Completed);
+
+    // While stopping a turn, /compact is refused and cannot stage.
+    let mut stopping = Session::new(auto());
+    stopping.prompt("work");
+    let (reply_id, _) = stopping.request_body();
+    stopping.feed(Input::Stop);
+    assert!(!stopping.machine.runtime().can_compact);
+    stopping.effects.clear();
+    stopping.feed(Input::Compact { focus: None });
+    assert!(stopping.has(|effect| {
+        matches!(effect, Effect::Refused(error) if error.name() == "NothingToCompact")
+    }));
+    assert!(!stopping.machine.runtime().pending.compact);
+    send(&mut stopping, reply_id, answer("cancelled"));
+
+    // During Warm with no new work (right after compaction), /compact is refused.
+    let mut warmed = Session::resumed(auto(), history());
+    warmed.feed(Input::Compact { focus: None });
+    let (summary_id, _) = warmed.request_body();
+    send(&mut warmed, summary_id, answer("checkpoint"));
+    assert_eq!(outcome(&warmed), Outcome::Completed);
+    warmed.feed(Input::Warm);
+    let (_, warm_req) = warmed.request_body();
+    assert_eq!(warm_req.purpose, Purpose::Warm);
+    assert!(!warmed.machine.runtime().can_compact);
+    warmed.effects.clear();
+    warmed.feed(Input::Compact { focus: None });
+    assert!(warmed.has(|effect| {
+        matches!(effect, Effect::Refused(error) if error.name() == "NothingToCompact")
+    }));
+    assert!(!warmed.machine.runtime().pending.compact);
+}
+
+#[test]
+fn start_compact_clears_pending_compact_on_backoff_and_overflow() {
+    // 1. Staged compact during Reply is cleared when another compact runs in Backoff.
+    let mut session = Session::resumed(auto(), history());
+    session.prompt("work");
+    let (reply_id, _) = session.request_body();
+    session.feed(Input::Compact {
+        focus: Some("focus-1".into()),
+    });
+    assert!(session.machine.runtime().pending.compact);
+
+    send(&mut session, reply_id, failed("HttpStatus", 503));
+    assert_eq!(session.phase(), Some(Phase::Retrying));
+
+    session.effects.clear();
+    session.feed(Input::Compact {
+        focus: Some("focus-2".into()),
+    });
+    assert!(!session.machine.runtime().pending.compact);
+    let (summary_id, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    // Even if a prompt queues while summary runs, no second spurious compaction fires.
+    session.prompt("follow up");
+    session.effects.clear();
+    send(&mut session, summary_id, answer("summary-2"));
+    let (next_reply, next_req) = session.request_body();
+    assert_eq!(next_req.purpose, Purpose::Reply);
+    send(&mut session, next_reply, answer("done"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+
+    // 2. Staged compact during Reply is cleared when forced overflow compaction starts.
+    let mut cfg = compact_config();
+    cfg.compact_threshold = Some(100_000);
+    cfg.context_tokens = Some(200_000);
+    let mut overflow = Session::resumed(cfg, history());
+    overflow.prompt("continue");
+    let (first, _) = overflow.request_body();
+    overflow.feed(Input::Compact {
+        focus: Some("stale".into()),
+    });
+    assert!(overflow.machine.runtime().pending.compact);
+
+    overflow.effects.clear();
+    send(&mut overflow, first, failed("ContextLengthExceeded", 400));
+    assert!(!overflow.machine.runtime().pending.compact);
+    let (summary_id, summary_req) = overflow.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    overflow.prompt("queued during overflow");
+    overflow.effects.clear();
+    send(&mut overflow, summary_id, answer("forced summary"));
+    let (next_reply, next_req) = overflow.request_body();
+    assert_eq!(next_req.purpose, Purpose::Reply);
+    send(&mut overflow, next_reply, answer("ok"));
+    assert_eq!(outcome(&overflow), Outcome::Completed);
+}
+
+#[test]
+fn compact_and_deferred_profile_switch_validate_summary_prompt_limit_in_both_orders() {
+    use lh_session::machine::settings::SettingsChange;
+
+    let long_prompt = "p".repeat(lh_core::conversation::PROMPT_LIMIT - 10);
+    let switch_to_long = |frame| {
+        let mut cfg = auto();
+        cfg.compact_prompt = Some(long_prompt.clone());
+        let profile = cfg.grant.own().profile.clone();
+        Input::Settings {
+            change: Box::new(SettingsChange {
+                profile: Some(profile),
+                frame: Some(frame),
+                config: Some(cfg),
+                ..SettingsChange::default()
+            }),
+        }
+    };
+
+    // Order A: stage profile switch first, then /compact with focus pushing past limit.
+    let mut a = Session::new(auto());
+    a.prompt("work");
+    let (reply_id, _) = a.request_body();
+    let frame = a.machine.state().frame().unwrap().clone();
+    a.feed(switch_to_long(frame));
+    a.effects.clear();
+    a.feed(Input::Compact {
+        focus: Some("too much focus".into()),
+    });
+    assert!(a.has(|effect| {
+        matches!(effect, Effect::Refused(error) if error.name() == "SummaryPromptLimit")
+    }));
+    assert!(!a.machine.runtime().pending.compact);
+    send(&mut a, reply_id, answer("still ok"));
+    assert_eq!(outcome(&a), Outcome::Completed);
+
+    // Order B: stage /compact first, then profile switch whose compact_prompt overflows limit.
+    let mut b = Session::new(auto());
+    b.prompt("work");
+    let (reply_id, _) = b.request_body();
+    b.feed(Input::Compact {
+        focus: Some("some focus".into()),
+    });
+    assert!(b.machine.runtime().pending.compact);
+    b.effects.clear();
+    let frame = b.machine.state().frame().unwrap().clone();
+    b.feed(switch_to_long(frame));
+    assert!(b.has(|effect| {
+        matches!(effect, Effect::Refused(error) if error.name() == "SummaryPromptLimit")
+    }));
+    send(&mut b, reply_id, answer("still ok"));
+    let (summary_id, summary_req) = b.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    send(&mut b, summary_id, answer("checkpoint"));
+    assert_eq!(outcome(&b), Outcome::Completed);
+}
+
+#[test]
+fn deferred_compact_fires_on_backoff_retry_in_rest_and_continues_on_mid_rest_report() {
+    use lh_core::record::InputOrigin;
+
+    // 1. Deferred compact staged during Reply fires when Reply backoff expires in retry().
+    let mut retrying = Session::resumed(auto(), history());
+    retrying.prompt("work");
+    let (reply_id, _) = retrying.request_body();
+    retrying.feed(Input::Compact {
+        focus: Some("on retry".into()),
+    });
+    send(&mut retrying, reply_id, failed("HttpStatus", 503));
+    assert_eq!(retrying.phase(), Some(Phase::Retrying));
+    assert!(retrying.machine.deadline().is_some());
+    retrying.pass(500);
+    retrying.effects.clear();
+    retrying.feed(Input::Tick);
+    let (summary_id, summary_req) = retrying.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    send(&mut retrying, summary_id, answer("checkpoint"));
+    let (next_reply, next_req) = retrying.request_body();
+    assert_eq!(next_req.purpose, Purpose::Reply);
+    send(&mut retrying, next_reply, answer("done"));
+    assert_eq!(outcome(&retrying), Outcome::Completed);
+
+    // 2. Post-compaction Backoff(Reply) starts with !has_new_work(), refuses
+    //    manual compact until a prompt is queued, then delivers and compacts.
+    let mut post = Session::resumed(compact_config(), history());
+    post.prompt("trigger auto compact");
+    let (auto_summary, auto_req) = post.request_body();
+    assert_eq!(auto_req.purpose, Purpose::Summary);
+    send(&mut post, auto_summary, answer("auto checkpoint"));
+    // Post-compaction reply now has !has_new_work().
+    let (post_reply, post_req) = post.request_body();
+    assert_eq!(post_req.purpose, Purpose::Reply);
+    send(&mut post, post_reply, failed("HttpStatus", 503));
+    assert!(!post.machine.runtime().can_compact);
+
+    // Queueing a prompt makes Backoff(Reply) compactable and executes Summary immediately.
+    post.prompt("queued while retrying");
+    assert!(post.machine.runtime().can_compact);
+    post.effects.clear();
+    post.feed(Input::Compact {
+        focus: Some("include queued".into()),
+    });
+    let (queued_summary, queued_req) = post.request_body();
+    assert_eq!(queued_req.purpose, Purpose::Summary);
+    send(&mut post, queued_summary, answer("post-queue checkpoint"));
+    let (final_reply, final_req) = post.request_body();
+    assert_eq!(final_req.purpose, Purpose::Reply);
+    send(&mut post, final_reply, answer("done after queue compact"));
+    assert_eq!(outcome(&post), Outcome::Completed);
+
+    // 2b. Staged compact during a post-compaction Request(Reply) (where
+    //     has_new_work() is false) must survive a transient 503 retry and run
+    //     once the retried reply produces new work.
+    let mut staged = Session::resumed(compact_config(), history());
+    staged.prompt("trigger auto compact");
+    let (auto_summary, auto_req) = staged.request_body();
+    assert_eq!(auto_req.purpose, Purpose::Summary);
+    send(&mut staged, auto_summary, answer("auto checkpoint"));
+    let (post_reply, post_req) = staged.request_body();
+    assert_eq!(post_req.purpose, Purpose::Reply);
+    staged.feed(Input::Compact {
+        focus: Some("keep after retry".into()),
+    });
+    assert!(staged.machine.runtime().pending.compact);
+
+    send(&mut staged, post_reply, failed("HttpStatus", 503));
+    staged.pass(500);
+    staged.effects.clear();
+    staged.feed(Input::Tick);
+    let (retried_reply, retried_req) = staged.request_body();
+    assert_eq!(retried_req.purpose, Purpose::Reply);
+    assert!(
+        staged.machine.runtime().pending.compact,
+        "retry() with !has_new_work() must preserve pending_compact"
+    );
+    // Retried reply produces a tool call (new work); after tool finishes,
+    // step() fires the staged Summary.
+    send(&mut staged, retried_reply, calls(&[("c1", "ls")]));
+    assert!(staged.runs("c1"));
+    staged.effects.clear();
+    staged.ran("c1", Status::Exited);
+    let (staged_summary, staged_req) = staged.request_body();
+    assert_eq!(staged_req.purpose, Purpose::Summary);
+    send(&mut staged, staged_summary, answer("kept checkpoint"));
+    let (done_reply, _) = staged.request_body();
+    send(&mut staged, done_reply, answer("all done"));
+    assert_eq!(outcome(&staged), Outcome::Completed);
+
+    // 3. Deferred compact staged mid-turn fires when entering Rest, and a child
+    //    report arriving while the AfterCompact::Rest summary is in flight
+    //    continues directly into step().
+    let mut log = opening();
+    log.push(Record::Child {
+        name: "worker".into(),
+        profile: "coder".into(),
+        dispatch: None,
+    });
+    let mut resting = Session::resumed(auto(), log);
+    resting.prompt("delegate");
+    let (reply_id, _) = resting.request_body();
+    resting.feed(Input::Compact { focus: None });
+    resting.effects.clear();
+    send(&mut resting, reply_id, answer("waiting on worker"));
+    let (summary_id, summary_req) = resting.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+
+    // Child report arrives while AfterCompact::Rest summary is still in flight.
+    resting.feed(Input::Prompt {
+        own: None,
+        attended: false,
+        client: "0000000000000001".into(),
+        key: 99,
+        text: "worker: ready".into(),
+        files: Vec::new(),
+        origin: InputOrigin::Children,
+        grant: None,
+    });
+    resting.effects.clear();
+    send(&mut resting, summary_id, answer("rest summary"));
+    let (final_reply, final_req) = resting.request_body();
+    assert_eq!(final_req.purpose, Purpose::Reply);
+    send(&mut resting, final_reply, answer("finished"));
+    let final_rest = resting.rest();
+    resting.feed(Input::Rested { key: final_rest });
+    assert_eq!(outcome(&resting), Outcome::Completed);
+}
+
+#[test]
+fn continue_waking_backoff_settles_settings_delivers_queue_and_runs_staged_compact() {
+    use lh_session::machine::settings::SettingsChange;
+
+    let mut session = Session::resumed(auto(), history());
+    session.prompt("first");
+    let (reply_id, _) = session.request_body();
+
+    // Stage settings (effort), a queued prompt, and manual compact while Reply is in flight.
+    session.feed(Input::Settings {
+        change: Box::new(SettingsChange {
+            effort: Some(Some(lh_core::model::Effort::High)),
+            ..SettingsChange::default()
+        }),
+    });
+    session.prompt("queued before retry");
+    session.feed(Input::Compact {
+        focus: Some("keep continue focus".into()),
+    });
+    assert!(session.machine.runtime().pending.compact);
+
+    // Non-Retry-After transient 503 enters Stage::Backoff(Reply).
+    send(&mut session, reply_id, failed("HttpStatus", 503));
+    assert!(session.machine.deadline().is_some());
+
+    // Input::Continue wakes Backoff(Reply) through retry(): settles effort,
+    // delivers queued prompt, and starts Purpose::Summary before the retried Reply.
+    session.effects.clear();
+    session.feed(Input::Continue { attended: true });
+    assert_eq!(
+        session.machine.state().glance().effort,
+        Some(lh_core::model::Effort::High)
+    );
+    assert!(!session.machine.runtime().pending.compact);
+    let (summary_id, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    let summary_text = summary_req
+        .messages
+        .last()
+        .and_then(|msg| msg.content.as_deref())
+        .unwrap_or_default();
+    assert!(
+        summary_text.contains("keep continue focus"),
+        "{summary_text}"
+    );
+    assert!(
+        summary_req
+            .messages
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("queued before retry")),
+        "queued prompt must be delivered before summary"
+    );
+
+    send(&mut session, summary_id, answer("continued checkpoint"));
+    let (next_reply, next_req) = session.request_body();
+    assert_eq!(next_req.purpose, Purpose::Reply);
+    send(&mut session, next_reply, answer("done"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+}
+
+#[test]
+fn forced_overflow_compaction_uses_active_config_not_unsettled_profile_prompt() {
+    use lh_session::machine::settings::SettingsChange;
+
+    let mut active = compact_config();
+    active.compact_threshold = Some(1_000_000);
+    active.compact_prompt = Some("ACTIVE_PROMPT_MARKER".into());
+
+    let mut staged_profile = active.clone();
+    staged_profile.compact_prompt = Some("STAGED_PROMPT_MARKER".into());
+
+    let mut session = Session::resumed(active, history());
+    session.prompt("continue");
+    let (reply_id, _) = session.request_body();
+    let frame = session.machine.state().frame().unwrap().clone();
+
+    // Stage a profile switch with a distinct compact_prompt while Reply is in flight.
+    let profile_name = staged_profile.grant.own().profile.clone();
+    session.feed(Input::Settings {
+        change: Box::new(SettingsChange {
+            profile: Some(profile_name.clone()),
+            frame: Some(frame),
+            config: Some(staged_profile),
+            ..SettingsChange::default()
+        }),
+    });
+    assert_eq!(
+        session.machine.runtime().pending.profile.as_deref(),
+        Some(profile_name.as_str())
+    );
+
+    // ContextTooLarge triggers forced overflow compaction without settling the profile switch;
+    // prepare_compact must use the active profile's compact_prompt, not the unsettled one.
+    session.effects.clear();
+    send(&mut session, reply_id, failed("ContextTooLarge", 400));
+    let (summary_id, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    let instruction = summary_req
+        .messages
+        .last()
+        .and_then(|msg| msg.content.as_deref())
+        .unwrap_or_default();
+    assert!(
+        instruction.contains("ACTIVE_PROMPT_MARKER"),
+        "{instruction}"
+    );
+    assert!(
+        !instruction.contains("STAGED_PROMPT_MARKER"),
+        "{instruction}"
+    );
+
+    send(&mut session, summary_id, answer("overflow summary"));
+    let (next_reply, _) = session.request_body();
+    send(&mut session, next_reply, answer("recovered"));
+    assert_eq!(outcome(&session), Outcome::Completed);
 }

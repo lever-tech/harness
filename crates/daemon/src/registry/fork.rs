@@ -39,7 +39,9 @@ impl<H: Host> Registry<H> {
         let (root, inbox) = (self.root.clone(), self.inbox.clone());
         let _ = slot.send(Box::new(move |cancel| {
             let made = copied(&root, &from, &new, &inbox, cancel);
-            let _ = reply.send(made.map(|()| new));
+            super::respond(&inbox, move || {
+                let _ = reply.send(made.map(|()| new));
+            });
         }));
     }
 }

@@ -185,17 +185,21 @@ impl Fault {
             ])),
             Garbage => response(&(shown(json!({})).replace("data: {}", "data: {nope"))),
             Capped if chat => response(
-                &(shown(
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":rng.pick(&["length","content_filter"])}]}),
-                ) + "data: [DONE]\n\n"),
+                &(shown(json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}))
+                    + "data: [DONE]\n\n"),
             ),
             Capped if claude => response(&shown(stop(rng.pick(&["max_tokens", "pause_turn"])))),
             Capped => response(&shown(
                 json!({"type":"response.incomplete","response":{"id":"r"}}),
             )),
             Refused if chat => response(
-                &(events(&[json!({"choices":[{"index":0,"delta":{"refusal":LOST}}]})])
-                    + "data: [DONE]\n\n"),
+                &(if rng.chance(50) {
+                    events(&[json!({"choices":[{"index":0,"delta":{"refusal":LOST}}]})])
+                } else {
+                    shown(
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}),
+                    )
+                } + "data: [DONE]\n\n"),
             ),
             Refused if claude => response(&shown(stop("refusal"))),
             Refused => response(&item(json!({"id":"m","type":"message","role":"assistant",

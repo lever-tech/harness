@@ -192,7 +192,7 @@ impl Host for Played {
 }
 
 /// Workers whose model says what it was told.
-struct Echo;
+pub struct Echo;
 
 impl Workers for Echo {
     fn request(&mut self, id: u64, request: Request, back: Handle) {

@@ -124,6 +124,11 @@ impl<K, L> Row<K, L> {
     pub fn gutter(&self) -> usize {
         self.gutter
     }
+
+    /// The enclosing group block, if any.
+    pub fn parent(&self) -> Option<&K> {
+        self.parent.as_ref()
+    }
 }
 
 fn gutter(depth: usize, marked: bool) -> usize {
@@ -144,6 +149,10 @@ enum Scroll<K> {
     Top(usize),
 }
 
+/// Snapshot of an outline's scroll position for temporary viewport probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollState<K>(Scroll<K>);
+
 struct Lines<L> {
     stamp: u64,
     width: usize,
@@ -158,7 +167,9 @@ pub struct Outline<K, L> {
     scroll: Scroll<K>,
     lines: BTreeMap<K, Lines<L>>,
     rows: Vec<Row<K, L>>,
+    width: usize,
     height: usize,
+    focused: bool,
     tail_space: bool,
 }
 
@@ -170,7 +181,9 @@ impl<K: Copy + Ord, L> Default for Outline<K, L> {
             scroll: Scroll::Follow,
             lines: BTreeMap::new(),
             rows: Vec::new(),
+            width: 0,
             height: 0,
+            focused: false,
             tail_space: false,
         }
     }
@@ -192,6 +205,37 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// Discard content caches; the next lay refreshes lines, retaining folds, cursor and scroll.
     pub fn invalidate_lines(&mut self) {
         self.lines.clear();
+    }
+
+    /// Width of the last layout in terminal columns.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Whether the outline currently owns focus.
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Record whether the outline currently owns focus so a selected plain
+    /// depth-0 block reserves one gutter column for its bar without clipping.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    /// Update the viewport height without re-laying the cached rows.
+    pub fn set_height(&mut self, height: usize) {
+        self.height = height;
+    }
+
+    /// Capture the current scroll anchor so a tentative viewport change can roll back.
+    pub fn scroll_state(&self) -> ScrollState<K> {
+        ScrollState(self.scroll)
+    }
+
+    /// Restore a scroll anchor captured by [`Self::scroll_state`].
+    pub fn restore_scroll(&mut self, state: ScrollState<K>) {
+        self.scroll = state.0;
     }
 
     /// Retire a provisional block. Its successor, if any, takes its place
@@ -246,7 +290,18 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         // Where the pin holds now: the part it sits on may be about to go.
         let top = self.top();
         let held = self.held(top);
+        let old_bottom = top + self.height.saturating_sub(1);
+        let cursor_fit = (!self.follows())
+            .then_some(self.cursor)
+            .flatten()
+            .and_then(|key| {
+                let first = self.index(key, Part::Head(0))?;
+                let last = self.block_end(key)?;
+                let visible = self.height > 0 && first >= top && last <= old_bottom;
+                visible.then_some((key, last - first))
+            });
 
+        self.width = width;
         self.height = height;
 
         let mut kept = BTreeMap::new();
@@ -293,8 +348,15 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             let last = is_last(blocks, index);
 
             let marked = block.depth > 0 || block.shape != Shape::Plain;
+            let selected_plain =
+                self.focused && !marked && self.cursor == Some(block.key) && width >= 2;
+            let base = if selected_plain {
+                1
+            } else {
+                gutter(block.depth, marked)
+            };
             // A narrow screen still keeps a column for the text.
-            let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
+            let gutter = base.min(width.saturating_sub(1));
             let room = width.saturating_sub(gutter);
 
             let fresh = |lines: &Lines<L>| lines.stamp == block.stamp && lines.width == room;
@@ -369,6 +431,22 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         self.lines = kept;
         self.rows = rows;
         self.settle(held);
+
+        // If a previously fully-visible selected block grew taller (for example
+        // when reserving its focus gutter caused an extra wrapped row), keep
+        // its bottom visible.
+        if let Some((key, old_span)) = cursor_fit
+            && self.height > 0
+            && self.cursor == Some(key)
+            && !self.follows()
+            && let (Some(first), Some(last)) = (self.index(key, Part::Head(0)), self.block_end(key))
+            && last - first > old_span
+        {
+            let bottom = self.top() + self.height.saturating_sub(1);
+            if last > bottom {
+                self.reveal(key);
+            }
+        }
     }
 
     /// Reports the block's own fold state, regardless of its parent's glyph.
@@ -670,7 +748,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             let at = (self.height.saturating_sub(1)).saturating_sub(last - first);
             self.pin(first, at);
 
-            if last + 1 == self.rows.len() && last - first < self.height {
+            if last + 1 == self.rows.len() && first >= self.last_top() {
                 self.scroll = Scroll::Follow;
             }
         }

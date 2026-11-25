@@ -1,5 +1,5 @@
 //! A summary is a request stage; only its successful edit changes context.
-use super::{Effect, Machine, Now, request::RequestMode};
+use super::{Effect, Machine, Now, Stage, request::RequestMode};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
     compaction::{Policy, estimate},
@@ -16,10 +16,17 @@ const INSTRUCTION: &str = concat!(
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterCompact {
+    Finish,
+    Step,
+    Rest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompactMode {
     Auto,
     Forced,
-    Manual,
+    Manual(AfterCompact),
 }
 
 pub(super) struct Compacting {
@@ -107,24 +114,95 @@ impl Machine {
         threshold.is_some_and(|threshold| self.context_tokens() >= threshold)
     }
 
-    /// Starts an idle, compaction-only turn. A busy or empty session echoes
-    /// the sender's identity without taking a prompt or writing a record.
-    pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
-        let error = if !self.is_idle() {
-            Some(Error::new("SessionBusy"))
-        } else if self.state.frame().is_none() || !self.has_new_work() {
-            Some(Error::new("NothingToCompact"))
-        } else {
-            None
-        };
+    /// Whether `Input::Compact` can be accepted right now (immediately or deferred).
+    pub(super) fn can_compact(&self) -> bool {
+        if self.state.frame().is_none() || self.interrupt == super::Interrupt::Stop {
+            return false;
+        }
 
-        if let Some(error) = error {
+        match &self.stage {
+            Stage::Idle | Stage::Rest(_) => self.has_new_work(),
+            Stage::Request(request) => match request.call.mode {
+                RequestMode::Summary(_) => false,
+                RequestMode::Warm => self.has_new_work(),
+                RequestMode::Reply => true,
+            },
+            Stage::Backoff(backoff) => match backoff.call.mode {
+                RequestMode::Summary(_) => false,
+                RequestMode::Warm => self.has_new_work(),
+                RequestMode::Reply => self.has_new_work() || !self.state.queue().is_empty(),
+            },
+            Stage::Freeze(_) | Stage::Consult(_) | Stage::Approval(_) | Stage::Run(_) => true,
+        }
+    }
+
+    /// Validates `configured` + `focus` and builds the summary instruction within `PROMPT_LIMIT`.
+    pub(super) fn check_compact_instruction(
+        configured: Option<&str>,
+        focus: Option<&str>,
+    ) -> Result<String> {
+        let mut instruction = configured.unwrap_or(INSTRUCTION).to_owned();
+        let focus = focus.filter(|focus| !focus.trim().is_empty());
+
+        if let Some(focus) = focus {
+            instruction.push_str("\n\nAdditional focus from the user:\n");
+            instruction.push_str(focus);
+        }
+
+        if instruction.len() > PROMPT_LIMIT || instruction.trim().is_empty() {
+            return Err(Error::new("SummaryPromptLimit"));
+        }
+
+        Ok(instruction)
+    }
+
+    /// Validates `focus` against the effective `compact_prompt` (including any
+    /// staged profile switch) and builds the summary instruction.
+    fn compact_instruction(&self, focus: Option<&str>) -> Result<String> {
+        let config = self.pending_settings.config().unwrap_or(&self.config);
+
+        Self::check_compact_instruction(config.compact_prompt.as_deref(), focus)
+    }
+
+    /// Starts compaction immediately when idle, resting, or waiting to retry a
+    /// reply, and otherwise stages it for the next step boundary.
+    pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
+        if !self.can_compact() {
+            self.effects
+                .push(Effect::Refused(Error::new("NothingToCompact")));
+            return Ok(());
+        }
+
+        let focus = focus.filter(|focus| !focus.trim().is_empty());
+        if let Err(error) = self.compact_instruction(focus.as_deref()) {
             self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
-        self.start_turn(now)?;
-        self.start_compact(focus, CompactMode::Manual, now)
+        match &self.stage {
+            Stage::Idle => {
+                self.settle_settings()?;
+                self.start_turn(now)?;
+                self.start_compact(focus, CompactMode::Manual(AfterCompact::Finish), now)
+            }
+
+            Stage::Rest(_) => {
+                self.settle_settings()?;
+                self.start_compact(focus, CompactMode::Manual(AfterCompact::Rest), now)
+            }
+
+            Stage::Backoff(backoff) if matches!(backoff.call.mode, RequestMode::Reply) => {
+                self.settle_settings()?;
+                self.tell()?;
+                self.deliver()?;
+                self.start_compact(focus, CompactMode::Manual(AfterCompact::Step), now)
+            }
+
+            _ => {
+                self.pending_compact = Some(focus);
+                Ok(())
+            }
+        }
     }
 
     /// Freezes the policy and source selection, then asks for a summary.
@@ -135,9 +213,11 @@ impl Machine {
         mode: CompactMode,
         now: Now,
     ) -> Result<()> {
+        self.pending_compact = None;
+
         let mut compacting = match self.prepare_compact(focus, mode) {
             Ok(compacting) => Box::new(compacting),
-            Err(error) if mode == CompactMode::Manual => {
+            Err(error) if matches!(mode, CompactMode::Manual(_)) => {
                 return self.finish(Outcome::Failed, Some(error), now);
             }
             Err(_) => {
@@ -170,18 +250,10 @@ impl Machine {
         let policy = self.config.compaction.clone();
         policy.check()?;
 
-        let configured = self.config.compact_prompt.clone();
-        let mut instruction = configured.unwrap_or_else(|| INSTRUCTION.into());
-        let focus = focus.filter(|focus| !focus.trim().is_empty());
-
-        if let Some(focus) = focus {
-            instruction.push_str("\n\nAdditional focus from the user:\n");
-            instruction.push_str(&focus);
-        }
-
-        if instruction.len() > PROMPT_LIMIT || instruction.trim().is_empty() {
-            return Err(Error::new("SummaryPromptLimit"));
-        }
+        let instruction = Self::check_compact_instruction(
+            self.config.compact_prompt.as_deref(),
+            focus.as_deref(),
+        )?;
 
         let current = self.state.frame().expect("a turn has a frame");
         let mut frame = current.clone();
@@ -329,10 +401,18 @@ impl Machine {
         };
         self.append(Record::Edit(edit))?;
 
-        if compacting.mode == CompactMode::Manual {
-            self.finish(Outcome::Completed, None, now)
-        } else {
-            self.step(now)
+        match compacting.mode {
+            CompactMode::Manual(AfterCompact::Finish) => self.finish(Outcome::Completed, None, now),
+            CompactMode::Manual(AfterCompact::Rest) => {
+                if !self.state.queue().is_empty() {
+                    self.step(now)
+                } else {
+                    self.rest(now)
+                }
+            }
+            CompactMode::Auto | CompactMode::Forced | CompactMode::Manual(AfterCompact::Step) => {
+                self.step(now)
+            }
         }
     }
 }

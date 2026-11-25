@@ -176,7 +176,7 @@ fn live_reasoning_keeps_its_fold_and_selection_when_recorded() {
         assert_eq!(before.contains("live detail"), open);
         let at = before
             .lines()
-            .position(|line| line.contains("thinking · preview"));
+            .position(|line| line.contains("thought · preview"));
         assert!(at.is_some());
 
         let reply = message(serde_json::json!({
@@ -208,6 +208,22 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
     app.handle(recorded(2, calls(&["a", "b"])), 0);
     app.handle(recorded(3, result("a")), 0);
     app.handle(recorded(4, result("b")), 0);
+    app.handle(
+        event(Event::Status {
+            status: Some(lh_core::status::Status {
+                run: 1,
+                phase: lh_core::status::Phase::Thinking,
+                phase_elapsed_ms: 0,
+                turn_started_unix_ms: 0,
+                turn_elapsed_ms: 0,
+                attempt: 1,
+                retry: None,
+                call: None,
+            }),
+            runtime: lh_session::protocol::Runtime::default(),
+        }),
+        0,
+    );
     app.handle(
         event(Event::Live(Live::Delta(Delta::Reasoning(
             "preview\nlive detail".into(),

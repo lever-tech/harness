@@ -82,6 +82,22 @@ impl Counts {
     }
 }
 
+/// Arriving steps that join the open turn's trailing non-told run.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Arriving {
+    pub thoughts: usize,
+    pub calls: usize,
+    pub going: bool,
+}
+
+impl Counts {
+    fn add_arriving(&mut self, incoming: Arriving, live: bool) {
+        self.thoughts += incoming.thoughts;
+        self.calls += incoming.calls;
+        self.going |= live && incoming.going;
+    }
+}
+
 /// Every node by its id, and what each stretch between two things a turn
 /// told holds, by its first node.
 #[derive(Default)]
@@ -96,13 +112,13 @@ pub(super) struct Entry<'a> {
     pub retried: bool,
 }
 
-/// Build keyed references and summaries in one postorder walk. `trailing` is
-/// the work the reply arriving now goes on doing: it is owed the steps its
-/// record will add, so whatever holds it shows that it is still going.
-pub(super) fn nodes(trailing: Option<Id>, nodes: &[Node]) -> Index<'_> {
+/// Build keyed references and summaries in one postorder walk. `arriving` is
+/// what the reply arriving now adds to the open turn's trailing work or
+/// between-messages stretch, so counts and active marks stay in sync.
+pub(super) fn nodes(arriving: Option<Arriving>, nodes: &[Node]) -> Index<'_> {
     let mut index = Index::default();
 
-    collect(nodes, true, trailing, &mut index);
+    collect(nodes, true, arriving, &mut index);
     index
 }
 
@@ -110,21 +126,31 @@ pub(super) fn nodes(trailing: Option<Id>, nodes: &[Node]) -> Index<'_> {
 fn collect<'a>(
     nodes: &'a [Node],
     live: bool,
-    trailing: Option<Id>,
+    arriving: Option<Arriving>,
     found: &mut Index<'a>,
 ) -> Counts {
     let mut total = Counts::default();
 
     for (index, node) in nodes.iter().enumerate() {
+        let is_last = index + 1 == nodes.len();
+        let tail = if is_last { arriving } else { None };
         // A turn that ended owes nothing, and neither does what a rewind
         // left behind.
-        let live = live
+        let node_live = live
             && match &node.kind {
                 Kind::Rewind { .. } => false,
                 Kind::Turn(turn) => matches!(turn.end, End::Open),
-                _ => live,
+                _ => true,
             };
-        let mut counts = collect(&node.children, live, trailing, found);
+        let (child_tail, between_tail) = match &node.kind {
+            Kind::Turn(turn) if matches!(turn.end, End::Open) => match node.children.last() {
+                Some(last) if matches!(last.kind, Kind::Work) => (tail, None),
+                Some(last) if !page::told(&last.kind) => (None, tail),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        let mut counts = collect(&node.children, node_live, child_tail, found);
         let entries = &mut found.nodes;
 
         match &node.kind {
@@ -137,7 +163,7 @@ fn collect<'a>(
                     Some(_) => counts.unrun += 1,
                     None => counts.failed += usize::from(calls::failed(called)),
                 }
-                counts.going |= live && calls::going(called);
+                counts.going |= node_live && calls::going(called);
             }
             Kind::Edit(edited) => {
                 counts.compacted += usize::from(edited.kind() == EditKind::Compaction);
@@ -148,7 +174,10 @@ fn collect<'a>(
             Kind::Turn(_) => {
                 counts.turns += 1;
 
-                for (told, run) in page::story(&node.children) {
+                let story = page::story(&node.children);
+                let last_run = story.len().saturating_sub(1);
+
+                for (run_index, (told, run)) in story.into_iter().enumerate() {
                     if told {
                         continue;
                     }
@@ -157,13 +186,24 @@ fn collect<'a>(
                     for step in run {
                         within.add(&entries[&step.id].counts);
                     }
+                    if run_index == last_run
+                        && let Some(incoming) = between_tail
+                    {
+                        within.add_arriving(incoming, node_live);
+                    }
                     found.between.insert(run[0].id, within);
+                }
+
+                if let Some(incoming) = between_tail {
+                    counts.add_arriving(incoming, node_live);
                 }
             }
             Kind::Work => {
                 // The reply arriving now goes on with this work: the steps
                 // its record will add are owed, and it holds them.
-                counts.going |= live && Some(node.id) == trailing;
+                if let Some(incoming) = tail {
+                    counts.add_arriving(incoming, node_live);
+                }
 
                 let following = nodes
                     .get(index + 1)

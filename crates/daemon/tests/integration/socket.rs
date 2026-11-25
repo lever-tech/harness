@@ -37,7 +37,10 @@ fn hello(client: &mut Client) {
         .unwrap();
     assert!(matches!(
         client.receive().unwrap().unwrap(),
-        Down::Hello { version: VERSION }
+        Down::Hello {
+            version: VERSION,
+            ..
+        }
     ));
 }
 
@@ -271,7 +274,10 @@ fn wrong_hello_is_answered_before_the_server_closes_and_malformed_json_closes() 
         .unwrap();
     assert!(matches!(
         client.receive().unwrap().unwrap(),
-        Down::Hello { version: VERSION }
+        Down::Hello {
+            version: VERSION,
+            ..
+        }
     ));
     assert!(client.receive().unwrap().is_none());
     drop(peer);
@@ -444,7 +450,10 @@ fn a_client_line_that_breaks_the_protocol_is_kept_as_a_fault() {
     }
     assert!(matches!(
         serde_json::from_slice(&greeting),
-        Ok(Down::Hello { version: VERSION })
+        Ok(Down::Hello {
+            version: VERSION,
+            ..
+        })
     ));
     cut.write_all(b"{\"type\":").unwrap();
     drop(cut);
@@ -467,4 +476,37 @@ fn a_client_line_that_breaks_the_protocol_is_kept_as_a_fault() {
     assert_eq!(kept[0]["fault"], "InvalidMessage");
     assert_eq!(kept[1]["client"], CLIENT);
     assert_eq!(kept[1]["fault"], "IncompleteLine");
+}
+
+#[test]
+fn client_reads_daemon_config_path_from_hello() {
+    let dir = Dir::new();
+    let registry = daemon(&dir, 8);
+    let server = Server::bind(
+        &dir.0.path().join("socket"),
+        String::new(),
+        Journal::default(),
+    )
+    .unwrap();
+    server.set_config("/tmp/lh-test-config.yaml");
+
+    let sock = server.path().to_owned();
+    let (conn, peer) = thread::scope(|scope| {
+        let opening = scope.spawn(|| client::open(&sock, false).unwrap());
+        let mut listener = libc::pollfd {
+            fd: server.fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd over a listener this test owns.
+        let ready = unsafe { libc::poll(&mut listener, 1, lh_testkit::HANG.as_millis() as _) };
+        assert_eq!(ready, 1);
+
+        let peer = server.accept(registry).unwrap();
+        let conn = opening.join().unwrap();
+        (conn, peer)
+    });
+    assert_eq!(conn.config(), Some("/tmp/lh-test-config.yaml"));
+    drop(conn);
+    drop(peer);
 }

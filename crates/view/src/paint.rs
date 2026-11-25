@@ -2,38 +2,37 @@
 use crate::outline::{Outline, Part};
 use lh_front::{Line, line::Style};
 
-/// Add the gutters, mark the block under the cursor as the selection, and pad to exactly height.
-pub fn paint<K: Copy + Ord>(outline: &Outline<K, Line>, height: usize, focused: bool) -> Vec<Line> {
-    let cursor = focused.then(|| outline.cursor()).flatten();
+/// Add the gutters, mark the block under the cursor subtly in its gutter, and pad to exactly height.
+pub fn paint<K: Copy + Ord>(outline: &Outline<K, Line>, height: usize) -> Vec<Line> {
+    let width = outline.width();
+    let cursor = outline.focused().then(|| outline.cursor()).flatten();
     let mut lines = Vec::with_capacity(height);
 
     for row in outline.screen().iter().take(height) {
+        let gutter = row.gutter();
         // A gutter too narrow for the mark keeps its column for the text.
-        let glyph = match row.gutter() < 2 {
+        let glyph = match gutter < 2 {
             true => "",
             false => row.glyph.mark(),
         };
         let glyph_width = if glyph.is_empty() { 0 } else { 2 };
-        let indent = row.gutter().saturating_sub(glyph_width);
-        let gutter = format!("{}{glyph}", " ".repeat(indent));
+        let indent = gutter.saturating_sub(glyph_width);
         let selected = row.key.is_some() && cursor == row.key && row.part != Part::Gap;
-        let ink = if selected {
-            Style::Selection
+
+        let mut line = if selected {
+            selected_gutter(gutter, glyph, indent, width)
         } else {
-            Style::Chrome
+            let prefix = format!("{}{glyph}", " ".repeat(indent));
+            Line::new(Style::Chrome, &prefix)
         };
-        let mut line = Line::new(ink, &gutter);
 
         if let Some(content) = row.line() {
-            line.paper = if selected {
-                Some(Style::Selection)
-            } else {
-                content.paper
-            };
-            line.spans.extend(content.spans.iter().map(|(style, text)| {
-                let style = if selected { Style::Selection } else { *style };
-                (style, text.clone())
-            }));
+            line.paper = content.paper;
+            line.spans.extend(content.spans.iter().cloned());
+        }
+
+        if selected && gutter == 0 {
+            line = line.clip(width);
         }
 
         lines.push(line);
@@ -41,4 +40,34 @@ pub fn paint<K: Copy + Ord>(outline: &Outline<K, Line>, height: usize, focused: 
 
     lines.resize_with(height, Line::default);
     lines
+}
+
+/// Paint the left gutter of a selected row without exceeding the screen width.
+fn selected_gutter(gutter: usize, glyph: &str, indent: usize, width: usize) -> Line {
+    if gutter == 0 {
+        return if width >= 2 {
+            Line::new(Style::Heading, "▎")
+        } else {
+            Line::default()
+        };
+    }
+
+    if gutter == 1 {
+        return Line::new(Style::Heading, "▎");
+    }
+
+    if glyph.trim().is_empty() {
+        return Line::new(Style::Heading, "▎").and(Style::Chrome, " ".repeat(gutter - 1));
+    }
+
+    if indent == 0 {
+        return Line::new(Style::Heading, glyph);
+    }
+
+    let mut line = Line::new(Style::Heading, "▎");
+
+    if indent > 1 {
+        line = line.and(Style::Chrome, " ".repeat(indent - 1));
+    }
+    line.and(Style::Heading, glyph.to_owned())
 }

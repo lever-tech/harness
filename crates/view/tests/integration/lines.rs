@@ -415,7 +415,7 @@ fn live_and_queued() {
 
     assert_eq!(
         words(lines.head(&Key::Thinking, 40)),
-        ["thinking · consider"]
+        ["thought · consider"]
     );
     assert_eq!(words(lines.body(&Key::Thinking, 40)), ["consider"]);
     assert_eq!(words(lines.head(&Key::Saying, 40)), ["answer"]);
@@ -521,7 +521,7 @@ fn narrow_call_facts() {
     let lines = Lines::new(&mirror, &env);
     let rows = words(lines.head(&node(1, Part::Call(0)), 12));
 
-    assert_eq!(rows, ["ls", "interrupted,", "may have run"]);
+    assert_eq!(rows, ["ls interrupt"]);
 }
 
 /// The whole session screen uses the one outline's folds, gaps, gutters and cursor.
@@ -551,10 +551,11 @@ fn session_screen() {
         part: Part::Turn,
     });
 
+    outline.set_focused(true);
     outline.toggle(footer);
     outline.lay(&blocks, &lines, 40, 12);
     outline.step(Step::Last);
-    let screen = paint(&outline, 12, true);
+    let screen = paint(&outline, 12);
 
     assert_eq!(
         words(screen.clone()),
@@ -574,17 +575,18 @@ fn session_screen() {
         ]
     );
     assert_eq!(screen[6].spans.last().unwrap().0, Style::Strong);
-    assert_eq!(screen[8].spans[0], (Style::Selection, "▾ ".into()));
-    assert!(screen[8..11].iter().all(|line| {
-        line.spans
+    assert_eq!(screen[8].spans[0], (Style::Heading, "▾ ".into()));
+    assert_eq!(screen[9].spans[0], (Style::Heading, "│ ".into()));
+    assert_eq!(screen[10].spans[0], (Style::Heading, "│ ".into()));
+    assert!(
+        screen[8..11]
             .iter()
-            .skip(1)
-            .all(|(style, _)| *style == Style::Selection)
-    }));
+            .all(|line| line.paper != Some(Style::Selection))
+    );
 
     outline.lay(&blocks, &lines, 40, 3);
     assert_eq!(
-        words(paint(&outline, 3, true)),
+        words(paint(&outline, 3)),
         [
             "▾ 0s · 00:00",
             "│ ended · 1970-01-01 00:00",
@@ -728,7 +730,7 @@ mod calls {
         );
 
         // What the log says of the child stands under what it was told to do.
-        assert_eq!(head, ["review: check this < \"notes.md\"", "not run"]);
+        assert_eq!(head, ["review: check this < \"notes.md\"  not run"]);
         assert_eq!(source, "review: check this < \"notes.md\"\nmodel saw this");
     }
 
@@ -832,10 +834,10 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
     );
     let env = Env::default();
 
-    // No phase is reported: nothing is coming, so nothing turns.
+    // No phase is reported: thinking is not active, so label settles to thought.
     assert_eq!(
         words(Lines::new(&mirror, &env).head(&Key::Thinking, 40)),
-        ["thinking · hm"]
+        ["thought · hm"]
     );
 
     mirror.apply(
@@ -880,7 +882,7 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
     );
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
-        ["thinking · hm"]
+        ["thought · hm"]
     );
 
     // A message is a message: its own text carries no mark, and a prompt of
@@ -910,7 +912,7 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
     );
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
-        ["thinking · hm"]
+        ["thought · hm"]
     );
 }
 
@@ -1073,7 +1075,7 @@ fn an_agent_call_says_it_failed_in_words_of_its_own() {
     // The child's own row says what became of it, and never an exit code.
     assert_eq!(
         words(lines.head(&key, 40)),
-        ["review: check this", "failed"]
+        ["review: check this         failed · 0.2s"]
     );
     assert_eq!(lines.statement(&key), "review: check this · failed · 0.2s");
 }
@@ -1192,4 +1194,139 @@ fn attached_media_files_render_labels_on_user_and_tool_blocks() {
         "{}",
         lines.detail(&called)
     );
+}
+
+#[test]
+fn blank_shell_command_falls_back_to_tool_name_without_leading_separator() {
+    let mirror = mirror(vec![
+        started(1),
+        message(json!({
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "a",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": "{\"command\":\"   \n  \"}"}
+                },
+                {
+                    "id": "b",
+                    "type": "function",
+                    "function": {"name": "box", "arguments": "{\"command\":\"   \"}"}
+                }
+            ]
+        })),
+        message(json!({
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "err",
+            "result": {"status": "exited", "exit_code": 1}
+        })),
+        message(json!({
+            "role": "tool",
+            "tool_call_id": "b",
+            "content": "",
+            "result": {"status": "exited", "exit_code": 0}
+        })),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    let default_shell = node(1, Part::Call(0));
+    assert_eq!(lines.statement(&default_shell), "shell · exit 1");
+    assert_eq!(lines.head(&default_shell, 40).len(), 1);
+    assert!(
+        lines.head(&default_shell, 40)[0]
+            .text()
+            .starts_with("shell")
+    );
+
+    let named_shell = node(1, Part::Call(1));
+    assert_eq!(lines.statement(&named_shell), "box");
+    assert_eq!(lines.head(&named_shell, 40)[0].text(), "box");
+}
+
+#[test]
+fn call_header_clipping_is_monotonic_and_preserves_wide_leading_graphemes() {
+    let mirror = mirror(vec![
+        started(1),
+        message(json!({
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "a",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": "{\"command\":\"cargo test --workspace\"}"}
+                },
+                {
+                    "id": "b",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": "{\"command\":\"日本語コマンド\"}"}
+                }
+            ]
+        })),
+        message(json!({
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "",
+            "result": {"status": "interrupted", "elapsed_ms": 1200}
+        })),
+        message(json!({
+            "role": "tool",
+            "tool_call_id": "b",
+            "content": "",
+            "result": {"status": "interrupted", "elapsed_ms": 1200}
+        })),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    // Facts are "interrupted, may have run · 1.2s" (32 cols).
+    // At width = 34 (fact_width + 2), the ASCII command must not collapse to 1 col,
+    // and the wide-character command must still render its leading grapheme.
+    let ascii = lines.head(&node(1, Part::Call(0)), 34);
+    assert_eq!(ascii.len(), 1);
+    assert!(
+        ascii[0].text().starts_with("cargo test"),
+        "command collapsed at width 34: {:?}",
+        ascii[0].text()
+    );
+
+    let wide = lines.head(&node(1, Part::Call(1)), 34);
+    assert_eq!(wide.len(), 1);
+    assert!(
+        wide[0].text().starts_with("日本語"),
+        "wide command dropped at width 34: {:?}",
+        wide[0].text()
+    );
+}
+
+#[test]
+fn open_multiline_agent_send_keeps_load_and_store_on_the_header_line() {
+    let mirror = mirror(vec![
+        started(1),
+        call(
+            "agent",
+            json!({
+                "name": "review",
+                "profile": "fast",
+                "prompt": "first line\nsecond line",
+                "load": "diff"
+            }),
+        ),
+        tool_result(json!({"status": "exited", "exit_code": 0})),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let body: Vec<_> = lines
+        .body(&node(1, Part::Call(0)), 80)
+        .into_iter()
+        .map(|line| line.text())
+        .collect();
+
+    assert_eq!(body[0], "request · review (fast) < \"diff\"");
+    assert_eq!(body[1], "first line");
+    assert_eq!(body[2], "second line");
 }

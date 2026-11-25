@@ -30,8 +30,18 @@ pub(super) fn edit(terminal: &mut Terminal, draft: &str) -> Result<String> {
 }
 
 /// Open the source file directly, under the same editor preference as a draft.
+/// Creates missing parent directories so a fresh config file can be saved.
 pub(super) fn edit_file(path: &Path) -> Result<()> {
-    run(&command_line(), path)
+    edit_file_with(&command_line(), path)
+}
+
+pub(super) fn edit_file_with(editor: &str, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        file::create_dir(parent)?;
+    }
+    run(editor, path)
 }
 
 fn command_line() -> String {

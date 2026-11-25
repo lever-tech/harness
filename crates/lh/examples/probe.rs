@@ -53,7 +53,7 @@ impl Reply for ProbeReply<'_, '_> {
     fn observe(&mut self, _: Event) -> Result<()> {
         Ok(())
     }
-    fn calling(&mut self) -> Result<()> {
+    fn calling(&mut self, _name: Option<&str>) -> Result<()> {
         Ok(())
     }
     fn provider_error(&self, error: Error, provider: Provider) -> Error {

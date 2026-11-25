@@ -353,12 +353,12 @@ impl Reply for Response<'_, '_> {
         let secrets: Vec<_> = self.secret.into_iter().collect();
         error.with(Fact::Provider(provider.sanitized(&secrets)))
     }
-    /// Tool arguments, not the first text byte, mark a streamed call.
-    fn calling(&mut self) -> Result<()> {
+    /// Reports a streamed tool call name, or `None` when arguments arrive first.
+    fn calling(&mut self, name: Option<&str>) -> Result<()> {
         self.timing(true);
         if self.back.send(Input::Delta {
             request: self.id,
-            delta: Delta::Call,
+            delta: Delta::Call(name.map(str::to_owned)),
         }) {
             Ok(())
         } else {

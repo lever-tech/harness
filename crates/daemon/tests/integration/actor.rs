@@ -716,6 +716,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             input,
             load: Vec::new(),
             taken: taken.clone().into(),
+            mark: 0,
         }
     };
     let shell = |name: &str, words: &[&str]| {
@@ -732,6 +733,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             input,
             load: Vec::new(),
             taken: taken.clone().into(),
+            mark: 0,
         }
     };
     let asked = |actor: &mut Actor<Notes>| std::mem::take(&mut actor.workers().asked);
@@ -871,6 +873,7 @@ fn a_parent_hears_that_its_message_was_not_taken() {
         input,
         load: Vec::new(),
         taken: sender.into(),
+        mark: 0,
     };
 
     let end = lines(&dir.log());
@@ -895,6 +898,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
             input,
             load: load.iter().map(|name| (*name).to_owned()).collect(),
             taken: sender.clone().into(),
+            mark: 0,
         };
 
         actor.deliver(mail, now(1_000 * key));
@@ -959,6 +963,7 @@ fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
             }),
         },
         load: Vec::new(),
+        mark: 0,
         taken: taken.clone().into(),
     };
     actor.deliver(profile, now(2_100));
@@ -976,6 +981,7 @@ fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
             }),
         },
         load: Vec::new(),
+        mark: 0,
         taken: taken.into(),
     };
     actor.deliver(shell, now(2_200));
