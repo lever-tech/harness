@@ -120,11 +120,14 @@ fn what_names_no_file_stays_the_text_it_was_typed_as() {
     kind(&mut app, "a@b ");
     assert_eq!(app.focus(), Focus::Composer);
 
-    // What leaves no file to choose was never a name, nor is a lone sign.
+    // Inline `@` stays open on zero-match letters so Backspace can fix typos,
+    // and falls back to literal draft text on Space (or Enter with no match).
     press(&mut app, char('@'));
     kind(&mut app, "max");
-    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(app.focus(), Focus::Menu);
     kind(&mut app, " ");
+    assert_eq!(app.focus(), Focus::Composer);
+
     press(&mut app, char('@'));
     kind(&mut app, " ");
     assert_eq!(app.focus(), Focus::Composer);
@@ -226,5 +229,101 @@ fn what_went_along_is_the_detail_of_a_prompt_and_only_the_person_s_part_comes_ba
     assert_eq!(
         enter(&mut app),
         sent(4, 1, "as @prompts/fix.md says", &["prompts/fix.md"])
+    );
+}
+
+#[test]
+fn inline_at_keeps_typos_editable_and_explicit_load_never_auto_ejects() {
+    let mut app = offered();
+
+    // Typo during inline `@`: stays open, Backspace fixes it, Enter picks the file.
+    press(&mut app, char('@'));
+    kind(&mut app, "fxz");
+    assert_eq!(app.focus(), Focus::Menu);
+    press(&mut app, Key::new(Code::Backspace));
+    press(&mut app, Key::new(Code::Backspace));
+    kind(&mut app, "ix");
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(text(&mut app).contains("@prompts/fix.md "));
+
+    // Enter with zero matches on inline `@` falls back to literal draft text.
+    press(&mut app, char('@'));
+    kind(&mut app, "someone");
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(text(&mut app).contains("@prompts/fix.md @someone"));
+
+    // Explicit `/load` from History never auto-ejects on typo or Space, and
+    // focuses Composer once a file is chosen.
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::History);
+    press(&mut app, control('p'));
+    kind(&mut app, "load");
+    enter(&mut app);
+    assert_eq!(app.focus(), Focus::Menu);
+
+    kind(&mut app, "nope ");
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+
+    press(&mut app, control('u'));
+    kind(&mut app, "review");
+    enter(&mut app);
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(text(&mut app).contains("@skill/review/SKILL.md"));
+}
+
+#[test]
+fn sends_files_along_badge_is_muted_and_keeps_runs_visible() {
+    use lh_front::line::Style;
+    use lh_session::protocol::Glance;
+
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 100, 18).unwrap();
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                profile: "main".into(),
+                model: "m1".into(),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    app.handle(
+        Occurrence::Down(Down::Loadable {
+            tag: 2,
+            files: vec![file("prompts/fix.md", "")],
+        }),
+        0,
+    );
+    app.handle(Occurrence::Paste("@prompts/fix.md".into()), 0);
+
+    let screen = app.screen(0);
+    let border_line = screen
+        .lines
+        .iter()
+        .find(|line| line.text().contains("sends 1 file along"))
+        .expect("border line");
+    assert!(
+        border_line.text().contains("main"),
+        "{}",
+        border_line.text()
+    );
+    assert!(
+        border_line
+            .spans
+            .iter()
+            .filter(|(_, text)| text.contains("sends 1 file along"))
+            .all(|(style, _)| *style == Style::Muted),
+        "{:?}",
+        border_line.spans
     );
 }

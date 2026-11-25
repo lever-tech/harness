@@ -119,11 +119,11 @@ fn retain(
                 .unwrap_or_default();
             let note = match was_attached {
                 true => format!(
-                    "[{index}: {kind}{media}, {} bytes; attached; load \"{number}/{index}\"]",
+                    "[\"{number}/{index}\": {kind}{media}, {} bytes; attached]",
                     value.bytes
                 ),
                 false => format!(
-                    "[{index}: {kind}{media}, {} bytes; load \"{number}/{index}\"]",
+                    "[\"{number}/{index}\": {kind}{media}, {} bytes]",
                     value.bytes
                 ),
             };
@@ -181,7 +181,7 @@ fn render(
                     notes.insert(
                         0,
                         format!(
-                            "[structured content: {} bytes; load \"{number}\"]",
+                            "[structured content: {} bytes; in \"{number}\"]",
                             result.output_bytes
                         ),
                     );

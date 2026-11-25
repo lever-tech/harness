@@ -22,7 +22,7 @@ impl App {
 
         let focus = self.focus();
 
-        if key == Key::control('c') && matches!(focus, Focus::Composer | Focus::History) {
+        if key.for_binding() == Key::control('c') {
             self.pending.clear();
         }
 
@@ -31,24 +31,28 @@ impl App {
 
             Press::More => {}
 
-            Press::Miss => match self.focus() {
-                // A command is typed as `/name`: on an empty draft the
-                // slash opens the palette.
-                Focus::Composer
-                    if key == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
-                {
-                    self.menus.push(self.palette());
+            Press::Miss => {
+                let bound = key.for_binding();
+                match self.focus() {
+                    // A command is typed as `/name`: on an empty draft the
+                    // slash opens the palette.
+                    Focus::Composer
+                        if bound == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
+                    {
+                        self.menus.push(self.slash_palette());
+                    }
+                    // And a file to send along as `@name`, where a word begins.
+                    Focus::Composer
+                        if bound == Key::new(Code::Char(along::SIGIL)) && self.mention(intents) => {
+                    }
+                    Focus::Composer => {
+                        self.view.composer.key(key);
+                        self.full();
+                    }
+                    Focus::Menu => self.typed(key, intents),
+                    Focus::History | Focus::Question => {}
                 }
-                // And a file to send along as `@name`, where a word begins.
-                Focus::Composer
-                    if key == Key::new(Code::Char(along::SIGIL)) && self.mention(intents) => {}
-                Focus::Composer => {
-                    self.view.composer.key(key);
-                    self.full();
-                }
-                Focus::Menu => self.typed(key, intents),
-                Focus::History | Focus::Question => {}
-            },
+            }
         }
     }
 
@@ -166,8 +170,22 @@ impl App {
             }
 
             Action::Move(way) => {
-                if let Some(stage) = self.menus.last_mut() {
-                    stage.menu.step(way);
+                let has_items = self
+                    .menus
+                    .last()
+                    .is_some_and(|stage| stage.menu.has_items());
+
+                if has_items {
+                    if let Some(stage) = self.menus.last_mut() {
+                        stage.menu.step(way);
+                    }
+                } else {
+                    let key = match way {
+                        Way::Back => Key::new(Code::Up),
+                        Way::On => Key::new(Code::Down),
+                    };
+
+                    self.typed(key, intents);
                 }
             }
             Action::Tree(way) => {
@@ -310,6 +328,9 @@ impl App {
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),
             Action::Deny => self.answer(Approval::Deny, None, intents),
             Action::Later => {
+                if self.review.take().is_some() {
+                    return;
+                }
                 if let Some((session, call)) = self
                     .waiting_target()
                     .map(|(session, call)| (session.to_owned(), call.to_owned()))
@@ -377,7 +398,6 @@ impl App {
         }
 
         let text = self.view.composer.take();
-        self.view.withdrawn_draft = false;
         let load = self.mentioned(&text);
 
         self.wrote(&text);
@@ -393,26 +413,26 @@ impl App {
 
     /// Whether any descendant session under the shown session is currently running.
     fn has_running_children(&self) -> bool {
-        let prefix = format!("{}/", self.view.session);
-        self.briefs
-            .iter()
-            .any(|(id, brief)| id.starts_with(&prefix) && brief.phase.is_some())
+        self.briefs.iter().any(|(id, brief)| {
+            lh_session::approvals::relative_child(&self.view.session, id).is_some()
+                && brief.phase.is_some()
+        })
     }
 
     /// Staged Ctrl+C:
-    /// 1. Delete a withdrawn queued prompt sitting in the draft.
-    /// 2. Withdraw the latest queued prompt into the draft so the user can edit it.
+    /// 1. Clear any non-empty draft in the composer (undoable via Ctrl+Z) when focused on Composer or History.
+    /// 2. Withdraw the latest queued prompt into the draft when focused on Composer or History.
     /// 3. Stop only the primary session.
     /// 4. On a subsequent press (or once primary is idle), stop running children too.
     fn stop(&mut self, intents: &mut Vec<Intent>) {
-        if self.view.withdrawn_draft && !self.view.composer.is_empty() {
+        let on_transcript = matches!(self.focus(), Focus::Composer | Focus::History);
+
+        if on_transcript && !self.view.composer.is_empty() {
             self.view.composer.clear();
-            self.view.withdrawn_draft = false;
             return;
         }
-        self.view.withdrawn_draft = false;
 
-        if !self.view.mirror.glance.queue.is_empty() {
+        if on_transcript && !self.view.mirror.glance.queue.is_empty() {
             if self.lost.is_some() {
                 self.tell("not withdrawn: there is no connection to lh yet".into());
                 return;

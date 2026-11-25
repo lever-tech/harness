@@ -154,14 +154,38 @@ fn deferred_fields_merge_last_touched_value_and_apply_after_every_outcome() {
             },
         );
         session.prompt("busy");
-        let end = session.log.len();
+
+        // Name applies immediately while busy and never sets pending_settings.
         change(&mut session, named("first"));
+        assert_eq!(settings(&session).name.as_deref(), Some("first"));
+        assert!(!session.machine.settings_pending());
+        assert!(session.machine.runtime().pending.is_empty());
+
+        // Execution-affecting fields defer and merge last-touched values.
+        let after_first_name = session.log.len();
         change(&mut session, effort(Some(Effort::High)));
-        change(&mut session, named("last"));
-        change(&mut session, effort(Some(Effort::Low)));
-        assert_eq!(session.log.len(), end);
-        assert_eq!(settings(&session).name.as_deref(), Some("before"));
+        assert_eq!(session.log.len(), after_first_name);
         assert!(session.machine.settings_pending());
+        assert_eq!(
+            session.machine.runtime().pending.effort,
+            Some(Some(Effort::High))
+        );
+
+        change(&mut session, named("last"));
+        assert_eq!(settings(&session).name.as_deref(), Some("last"));
+        assert_eq!(
+            session.machine.runtime().pending.effort,
+            Some(Some(Effort::High))
+        );
+
+        let after_last_name = session.log.len();
+        change(&mut session, effort(Some(Effort::Low)));
+        assert_eq!(session.log.len(), after_last_name);
+        assert!(session.machine.settings_pending());
+        assert_eq!(
+            session.machine.runtime().pending.effort,
+            Some(Some(Effort::Low))
+        );
 
         match ending {
             "completed" => session.reply(answer("done")),
@@ -185,6 +209,7 @@ fn deferred_fields_merge_last_touched_value_and_apply_after_every_outcome() {
             Some(&named_shell("shell", "bash"))
         );
         assert!(!session.machine.settings_pending());
+        assert!(session.machine.runtime().pending.is_empty());
     }
 }
 
@@ -379,11 +404,12 @@ fn recovery_uses_each_durable_prefix_not_unrecorded_intent() {
     }
 
     session.prompt("busy");
-    change(&mut session, named("not-durable"));
+    change(&mut session, effort(Some(Effort::Low)));
     let mut recovered = Session::resumed(auto(), session.log.clone());
     let effects = recovered.machine.recover(recovered.now());
     recovered.take(effects);
     assert_eq!(settings(&recovered).name.as_deref(), Some("saved"));
+    assert_eq!(settings(&recovered).effort, Some(Effort::High));
     assert!(!recovered.machine.settings_pending());
     assert!(matches!(recovered.log.last(), Some(Record::Done(_))));
 }
@@ -426,9 +452,16 @@ fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
                 ..named("after")
             },
         );
-        assert_eq!(session.log.len(), end, "{stage}");
+        // Name applies immediately even mid-turn; effort stays deferred.
+        assert_eq!(session.log.len(), end + 1, "{stage}");
         assert!(session.machine.settings_pending(), "{stage}");
-        assert!(session.machine.state().settings().is_none(), "{stage}");
+        assert_eq!(settings(&session).name.as_deref(), Some("after"), "{stage}");
+        assert_eq!(settings(&session).effort, None, "{stage}");
+        assert_eq!(
+            session.machine.runtime().pending.effort,
+            Some(Some(Effort::High)),
+            "{stage}"
+        );
 
         session.effects.clear();
         session.feed(Input::Stop);
@@ -1379,4 +1412,145 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
         "{note}"
     );
     assert!(!note.contains("Secret"), "{note}");
+}
+
+#[test]
+fn narrowing_a_childs_grant_mid_turn_prunes_deferred_switches_without_faulting() {
+    use lh_core::{
+        grant::Grant,
+        record::{Dispatch, InputOrigin},
+    };
+
+    let mut cfg = auto();
+    let own = &mut cfg.grant.layers[0];
+    own.servers.insert("jira".into(), vec!["*".into()]);
+    own.servers.insert("slack".into(), vec!["*".into()]);
+
+    let mut session = Session::new(cfg);
+    session.prompt("busy");
+
+    // Stage two switches while busy: one stays held, one will be dropped.
+    change(&mut session, switched("mcp", "jira", false));
+    change(&mut session, switched("mcp", "slack", false));
+    assert_eq!(session.machine.runtime().pending.switches.len(), 2);
+
+    // Parent sends a prompt carrying a narrowed grant that only holds `jira`.
+    let mut parent_grant = Grant::default();
+    parent_grant.layers[0].profile = "parent".into();
+    parent_grant.layers[0].agents.insert("default".into());
+    parent_grant.layers[0]
+        .servers
+        .insert("jira".into(), vec!["*".into()]);
+
+    session.feed(Input::Prompt {
+        attended: false,
+        client: "0000000000000000".into(),
+        key: 1,
+        text: "narrowed follow-up".into(),
+        own: None,
+        files: Vec::new(),
+        origin: InputOrigin::Parent {
+            dispatch: Dispatch {
+                turn: 1,
+                tool_call_id: "c0".into(),
+                parent_bytes: 1,
+            },
+        },
+        grant: Some(Box::new(parent_grant)),
+    });
+
+    // `slack` is pruned immediately from pending switches while `jira` stays.
+    let pending_switches = &session.machine.runtime().pending.switches;
+    assert_eq!(pending_switches.len(), 1);
+    assert_eq!(pending_switches[0].name, "jira");
+    assert!(session.machine.fault().is_none());
+
+    // Completing the active reply settles pending settings without faulting.
+    session.reply(answer("first"));
+    assert!(session.machine.fault().is_none());
+    assert!(!session.machine.settings_pending());
+    assert!(session.machine.state().has("mcp").unwrap().is_empty());
+
+    // Finish the follow-up reply cleanly.
+    session.reply(answer("second"));
+    assert!(session.machine.is_idle());
+    assert!(session.machine.fault().is_none());
+}
+
+#[test]
+fn runtime_efforts_reflect_staged_profile_switch_mid_turn() {
+    let mut cfg = auto();
+    cfg.efforts = Some(vec![Effort::Low, Effort::Medium, Effort::High]);
+    let mut session = Session::new(cfg);
+    session.prompt("start");
+
+    assert_eq!(
+        session.machine.runtime().efforts,
+        Some(vec![Effort::Low, Effort::Medium, Effort::High])
+    );
+
+    // Narrowing staged profile exposes only the staged profile's efforts.
+    let mut narrow_cfg = auto();
+    narrow_cfg.grant.layers[0].profile = "narrow".into();
+    narrow_cfg.efforts = Some(vec![Effort::Low, Effort::High]);
+    let mut narrow_frame = session.machine.state().frame().unwrap().clone();
+    narrow_frame.wire = Wire::AnthropicMessages;
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("narrow".into()),
+            frame: Some(narrow_frame),
+            config: Some(narrow_cfg),
+            ..SettingsChange::default()
+        },
+    );
+    assert_eq!(
+        session.machine.runtime().efforts,
+        Some(vec![Effort::Low, Effort::High])
+    );
+
+    // Staged profile without explicit efforts falls back to the staged frame's wire efforts.
+    let mut wire_cfg = auto();
+    wire_cfg.grant.layers[0].profile = "wire-default".into();
+    wire_cfg.efforts = None;
+    let mut wire_frame = session.machine.state().frame().unwrap().clone();
+    wire_frame.wire = Wire::OpenaiResponses;
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("wire-default".into()),
+            frame: Some(wire_frame),
+            config: Some(wire_cfg),
+            ..SettingsChange::default()
+        },
+    );
+    assert_eq!(
+        session.machine.runtime().efforts,
+        Some(Wire::OpenaiResponses.efforts().to_vec())
+    );
+}
+
+#[test]
+fn runtime_defers_settings_matches_machine_deferral_across_stages() {
+    let mut cfg = auto();
+    cfg.compact_prompt = Some("Summarize.".into());
+    let mut session = Session::new(cfg);
+    assert!(!session.machine.runtime().defers_settings);
+
+    // Active reply request defers settings and compaction.
+    session.prompt("work");
+    assert!(session.machine.runtime().defers_settings);
+
+    // Reply backoff applies settings/compaction immediately.
+    session.reply(failed("HttpStatus", 503));
+    assert!(session.machine.deadline().is_some());
+    assert!(!session.machine.runtime().defers_settings);
+
+    // Triggering manual compaction during reply backoff starts a summary request,
+    // which defers settings both while active and during summary backoff.
+    session.feed(Input::Compact { focus: None });
+    assert!(session.machine.runtime().defers_settings);
+    session.reply(failed("HttpStatus", 503));
+    assert!(session.machine.deadline().is_some());
+    assert!(session.machine.runtime().defers_settings);
 }

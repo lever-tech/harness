@@ -21,7 +21,7 @@ pub mod page;
 pub mod paint;
 pub mod roster;
 
-use lh_core::{conversation::Message, usage::dollars};
+use lh_core::{conversation::Message, model::Effort, usage::dollars};
 use lh_front::line::{token_window, tokens};
 use lh_session::{
     client::Mirror,
@@ -133,6 +133,108 @@ pub fn context(mirror: &Mirror) -> Option<String> {
     let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
 
     Some(tokens(counted))
+}
+
+/// The session's profile as shown in a status line, including any staged
+/// mid-turn switch (`now → next` or `→ next`).
+pub fn profile_status(mirror: &Mirror) -> Option<String> {
+    match (
+        mirror.glance.profile.as_str(),
+        mirror.runtime.pending.profile.as_deref(),
+    ) {
+        ("", Some(next)) if !next.is_empty() => Some(format!("→ {next}")),
+        ("", _) => None,
+        (now, Some(next)) if !next.is_empty() && next != now => Some(format!("{now} → {next}")),
+        (now, _) => Some(now.to_owned()),
+    }
+}
+
+/// The session's effort as shown in a status line, including any staged
+/// mid-turn change (`now → next` or `→ next`).
+pub fn effort_status(mirror: &Mirror) -> Option<String> {
+    let staged = mirror
+        .runtime
+        .pending
+        .effort
+        .map(|effort| effort.unwrap_or(Effort::Default));
+    match (mirror.glance.effort, staged) {
+        (Some(now), Some(next)) if next != now => {
+            Some(format!("{} → {}", now.label(), next.label()))
+        }
+        (None, Some(next)) if next != Effort::Default => Some(format!("→ {}", next.label())),
+        (Some(now), _) => Some(now.label().to_owned()),
+        (None, _) => None,
+    }
+}
+
+/// Effective on/off state and display label (`"on"`, `"off"`, `"on (next)"`,
+/// `"off (next)"`) for a switch, accounting for staged mid-turn changes.
+pub fn switch_state(mirror: &Mirror, tool: &str, name: &str) -> (bool, &'static str) {
+    let committed_on = !mirror
+        .glance
+        .off
+        .get(tool)
+        .is_some_and(|off| off.contains(name));
+    let staged = mirror
+        .runtime
+        .pending
+        .switches
+        .iter()
+        .rev()
+        .find(|sw| sw.tool == tool && sw.name == name)
+        .map(|sw| sw.on);
+    let effective_on = staged.unwrap_or(committed_on);
+    let label = match (committed_on, staged) {
+        (false, Some(true)) => "on (next)",
+        (true, Some(false)) => "off (next)",
+        (true, _) => "on",
+        (false, _) => "off",
+    };
+
+    (effective_on, label)
+}
+
+/// Whether the session has staged mid-turn settings not already shown inline
+/// by the caller's profile and effort status indicators.
+pub fn has_unshown_pending_settings(
+    mirror: &Mirror,
+    shows_profile: bool,
+    shows_effort: bool,
+) -> bool {
+    if !mirror.runtime.pending_settings {
+        return false;
+    }
+
+    let glance = &mirror.glance;
+    let pending = &mirror.runtime.pending;
+    let profile_unshown = !shows_profile
+        && pending
+            .profile
+            .as_deref()
+            .is_some_and(|next| !next.is_empty() && next != glance.profile.as_str());
+    let effort_unshown = !shows_effort
+        && pending
+            .effort
+            .map(|effort| effort.unwrap_or(Effort::Default))
+            .is_some_and(|next| next != glance.effort.unwrap_or(Effort::Default));
+    let switches_staged = pending.switches.iter().any(|sw| {
+        let committed_on = !glance
+            .off
+            .get(&sw.tool)
+            .is_some_and(|off| off.contains(&sw.name));
+        let (effective_on, _) = switch_state(mirror, &sw.tool, &sw.name);
+        effective_on != committed_on
+    });
+    let shells_staged = pending
+        .shells
+        .as_ref()
+        .is_some_and(|shells| shells != &glance.shells);
+    let opaque_pending = pending.profile.is_none()
+        && pending.effort.is_none()
+        && pending.switches.is_empty()
+        && pending.shells.is_none();
+
+    profile_unshown || effort_unshown || switches_staged || shells_staged || opaque_pending
 }
 
 // A paint-only clock; it never changes the owner's phase or history.

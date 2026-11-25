@@ -67,6 +67,7 @@ impl App {
 
         self.view.rest(false);
         self.pending.clear();
+        self.sticky_prompt = None;
         self.view.mirror.forget_dwell();
     }
 
@@ -116,33 +117,9 @@ impl App {
     }
 
     /// Asks for a session to be put away: the one on screen, or the one
-    /// the cursor is on in the list, which stays open for the next. A
-    /// draft is the person's: a session that holds one is not put away
-    /// under it.
+    /// the cursor is on in the list, which stays open for the next. When the
+    /// session or one of its agents holds an unsent draft, confirms first.
     pub(super) fn archive(&mut self, listed: bool, intents: &mut Vec<Intent>) {
-        let Some(session) = self.target(listed) else {
-            return;
-        };
-
-        if self.holds_draft(&session) {
-            let label = self.label(&session);
-
-            self.tell(format!("{label} holds a draft: send it or clear it first"));
-            return;
-        }
-
-        self.tag += 1;
-        intents.push(Intent::Send(Up::Archive {
-            tag: self.tag,
-            session,
-        }));
-    }
-
-    /// Asks for a session, and its agents, to be deleted. A child has no
-    /// files of its own here: it goes with the session that began it. A
-    /// draft is the person's, as with putting one away. A confirmation
-    /// stands between the key and the request.
-    pub(super) fn delete(&mut self, listed: bool) {
         let Some(session) = self.target(listed) else {
             return;
         };
@@ -156,22 +133,62 @@ impl App {
 
         if self.holds_draft(&session) {
             let label = self.label(&session);
+            let aside = if label == session {
+                String::new()
+            } else {
+                session.clone()
+            };
 
-            self.tell(format!("{label} holds a draft: send it or clear it first"));
+            self.menus.push(confirm(
+                "archive",
+                &label,
+                "archive and discard its unsent draft",
+                aside,
+                Choice::Archive { session, listed },
+            ));
             return;
         }
 
+        self.tag += 1;
+        intents.push(Intent::Send(Up::Archive {
+            tag: self.tag,
+            session,
+        }));
+    }
+
+    /// Asks for a session, and its agents, to be deleted. A child has no
+    /// files of its own here: it goes with the session that began it. A
+    /// confirmation stands between the key and the request, mentioning any
+    /// unsent draft held under it.
+    pub(super) fn delete(&mut self, listed: bool) {
+        let Some(session) = self.target(listed) else {
+            return;
+        };
+
+        if session.contains('/') {
+            self.tell(format!(
+                "{session}: an agent goes with the session that began it"
+            ));
+            return;
+        }
+
+        let has_draft = self.holds_draft(&session);
         let label = self.label(&session);
         let aside = if label == session {
             String::new()
         } else {
             session.clone()
         };
+        let about = if has_draft {
+            "delete its files, its agents', and its unsent draft"
+        } else {
+            "delete its files and its agents'"
+        };
 
         self.menus.push(confirm(
             "delete",
             &label,
-            "delete its files and its agents'",
+            about,
             aside,
             Choice::Delete { session, listed },
         ));
@@ -251,12 +268,22 @@ impl App {
             .map(|view| view.session.clone())
     }
 
+    /// Whether `brief` is a descendant of the shown session whose waiting
+    /// approval is already surfaced in the shown session's own approval queue.
+    pub(super) fn surfaced_descendant_asking(&self, brief: &Brief) -> bool {
+        lh_session::approvals::relative_child(&self.view.session, &brief.id).is_some()
+            && brief.attention() == Attention::Asking
+            && self.approvals.get(&brief.id).is_some()
+    }
+
     /// On to the next session that needs the person, or back to the one
     /// before it, in the order of the list and around its ends. A question
     /// put off in the session arrived at is asked again: they came for it.
     pub(super) fn waiting(&mut self, way: Way) {
         let mut needing: Vec<&Brief> = (self.briefs.values())
-            .filter(|brief| brief.attention() < Attention::Running)
+            .filter(|brief| {
+                brief.attention() < Attention::Running && !self.surfaced_descendant_asking(brief)
+            })
             .collect();
         needing.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.id.cmp(&b.id)));
 

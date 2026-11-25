@@ -133,7 +133,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "policy check",
-        "[--config FILE] [--profile NAME] TOOL TEXT",
+        "[--config FILE] [--profile NAME] [--json] TOOL TEXT",
         "say which rule decides one call: TOOL is mcp, agent, or a shell's name",
         check,
     ),
@@ -216,29 +216,63 @@ pub fn main() -> u8 {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut out = output::Stdout::new()?;
-        match args.as_slice() {
-            [arg] if matches!(arg.as_str(), "--help" | "-h" | "help") => help(&mut out).map(|()| 0),
-            [first, rest @ ..] if first == "help" => {
-                let spec = help_spec(rest).ok_or_else(|| invalid(&rest.join(" "), None))?;
-                command_help(spec, &mut out).map(|()| 0)
-            }
-            [rest @ .., last] if matches!(last.as_str(), "--help" | "-h") => {
-                let spec = help_spec(rest).ok_or_else(|| invalid(&rest.join(" "), None))?;
-                command_help(spec, &mut out).map(|()| 0)
-            }
-            [arg] if arg == "--man" => man_page(&mut out).map(|()| 0),
-            [arg] if arg == "--version" => {
-                writeln!(out, "{}", lh_host::NAME)?;
-                Ok(0)
-            }
-            _ => {
-                let invocation = parse(&args)?;
-                (invocation.spec.3)(&invocation, &mut out)
-            }
-        }
+        dispatch(&args, &mut out)
     })();
     result.unwrap_or_else(failure)
 }
+/// Returns the leading arguments before a trailing `--help` or `-h` flag,
+/// ignoring `--` and help flags consumed as the free-text value of `--prompt`
+/// or positioned after an option-terminating `--`.
+fn trailing_help(args: &[String]) -> Option<&[String]> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            return None;
+        }
+        if arg == "--prompt" {
+            index += 2;
+            continue;
+        }
+        if index + 1 == args.len() {
+            return matches!(arg, "--help" | "-h").then_some(&args[..index]);
+        }
+        if arg.is_empty() || matches!(arg, "--help" | "-h") {
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+fn dispatch(args: &[String], out: &mut dyn Write) -> Result<u8> {
+    match args {
+        [arg] if matches!(arg.as_str(), "--help" | "-h" | "help") => help(out).map(|()| 0),
+        [first, rest @ ..] if first == "help" => {
+            let specs = help_exact(rest);
+            if specs.is_empty() {
+                return Err(invalid(&rest.join(" "), None));
+            }
+            specs_help(&specs, out).map(|()| 0)
+        }
+        [arg] if arg == "--man" => man_page(out).map(|()| 0),
+        [arg] if arg == "--version" => {
+            writeln!(out, "{}", lh_host::NAME)?;
+            Ok(0)
+        }
+        _ => {
+            if let Some(rest) = trailing_help(args) {
+                let specs = help_flag(rest);
+                if specs.is_empty() {
+                    return Err(invalid(&rest.join(" "), None));
+                }
+                return specs_help(&specs, out).map(|()| 0);
+            }
+            let invocation = parse(args)?;
+            (invocation.spec.3)(&invocation, out)
+        }
+    }
+}
+
 /// The effort `--effort` names, if it is given: one of `Effort::ALL`, by
 /// the word a config calls it.
 fn effort(invocation: &Invocation<'_>) -> Result<Option<Effort>> {
@@ -383,18 +417,30 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         return Err(Error::new("UnknownTool").with(tools));
     }
     let decided = policy.rules(tool).decide(text);
+    let code = match Rules::verdict(decided) {
+        Verdict::Action(Action::Allow) => 0,
+        Verdict::Action(Action::Deny) => 3,
+        Verdict::Action(Action::Ask) | Verdict::Program(_) => 4,
+    };
+
+    if !invocation.has("json") {
+        writeln!(out, "{}", lh_core::policy::describe(tool, decided))?;
+        out.flush()?;
+        return Ok(code);
+    }
+
     let source = invocation
         .get("config")
         .map_or(path.to_string_lossy(), Into::into);
     let mut report =
         json!({"version":1,"type":"policy","source":source,"profile":cfg.name,"tool":tool});
-    let (decision, code) = match Rules::verdict(decided) {
-        Verdict::Action(Action::Allow) => (json!("allow"), 0),
-        Verdict::Action(Action::Deny) => (json!("deny"), 3),
-        Verdict::Action(Action::Ask) => (json!("ask"), 4),
+    let decision = match Rules::verdict(decided) {
+        Verdict::Action(Action::Allow) => json!("allow"),
+        Verdict::Action(Action::Deny) => json!("deny"),
+        Verdict::Action(Action::Ask) => json!("ask"),
         Verdict::Program(argv) => {
             report["program"] = json!(argv.words());
-            (json!("program"), 4)
+            json!("program")
         }
     };
     report["decision"] = decision;
@@ -407,15 +453,16 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     output::json(out, &report)?;
     Ok(code)
 }
+
+fn check_config(path: &Path) -> Result<lh_config::check::Check> {
+    Config::check_with(path, |keys| {
+        lh_view::keys::Keymap::with_overrides(keys).map(|_| ())
+    })
+}
+
 fn config_check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
-    let checked = missing(
-        Config::check_with(&path, |keys| {
-            lh_view::keys::Keymap::with_overrides(keys).map(|_| ())
-        }),
-        &path,
-        invocation,
-    )?;
+    let checked = missing(check_config(&path), &path, invocation)?;
     output::text(out, &checked.report(std::env::var_os("LH_DEBUG").is_some()))?;
     out.flush()?;
     Ok(u8::from(!checked.errors.is_empty()))
@@ -439,11 +486,25 @@ fn config_location(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
     Ok(0)
 }
 
-/// Let a person repair the source, even when it is not valid YAML yet.
-fn config_edit(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+/// Let a person repair the source, even when it is not valid YAML yet, then
+/// validate the edited file once the editor exits cleanly.
+fn config_edit(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
     editor::edit_file(&path)?;
-    Ok(0)
+    validate_edited(&path, out)
+}
+
+fn validate_edited(path: &Path, out: &mut dyn Write) -> Result<u8> {
+    if !path.try_exists()? {
+        return Ok(0);
+    }
+    let checked = check_config(path)?;
+    if checked.errors.is_empty() {
+        return Ok(0);
+    }
+    output::text(out, &checked.report(std::env::var_os("LH_DEBUG").is_some()))?;
+    out.flush()?;
+    Ok(1)
 }
 
 /// `config help`: the manual for the file, from the binary itself, so a

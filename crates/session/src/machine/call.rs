@@ -185,6 +185,10 @@ impl Machine {
             reply.taken = Some(taken);
 
             if !outside.is_empty() {
+                let phase = reply.phase();
+                let label = reply.planned().request.label();
+
+                self.phase(now, phase, Some(&label));
                 self.effects.push(Effect::Freeze {
                     call: id,
                     sources: outside,
@@ -357,6 +361,7 @@ impl Machine {
     /// said what they say together.
     fn consult(&mut self, mut reply: Calls, now: Now) -> Result<Option<Calls>> {
         let id = reply.current().to_owned();
+        let phase = reply.phase();
         let taken = reply.planned();
 
         let Some(asked) = &taken.asked else {
@@ -367,11 +372,14 @@ impl Machine {
         if let Some(program) = asked.gate.program() {
             let profile = &self.grant().own().profile;
             let request = &taken.request;
+            let label = request.label();
             let input = request.policy_input(&asked.tool, &asked.text, profile, &taken.loads);
+            let program = program.clone();
 
+            self.phase(now, phase, Some(&label));
             self.effects.push(Effect::Consult {
                 call: id,
-                program: program.clone(),
+                program,
                 input,
             });
             self.stage = Stage::Consult(reply);

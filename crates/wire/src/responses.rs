@@ -1,7 +1,7 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
 use super::{
-    Decode, Effort, ModelResult, REPLAY_LIMIT, Replaced, Streamed, Wire, append, bounded,
-    ensure_non_empty, media_parts, state_bytes, typed_event,
+    Decode, Effort, ModelResult, PROVIDER_REFUSAL, REPLAY_LIMIT, Replaced, Streamed, Wire, append,
+    bounded, ensure_non_empty, incomplete, media_parts, state_bytes, typed_event,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
@@ -22,6 +22,8 @@ struct Slot {
     id: String,
     kind: String,
     item: Option<Value>,
+    /// Whether this `function_call` slot's name has been recorded in `out.calls`.
+    named: bool,
 }
 #[derive(Default)]
 pub struct Decoder {
@@ -34,8 +36,9 @@ pub struct Decoder {
     usage: Option<Usage>,
     /// The reply, set by `response.completed`.
     reply: Option<(Message, Replaced)>,
-    /// A valid response.incomplete is terminal without a usable reply.
-    incomplete: bool,
+    /// A valid `response.incomplete` is terminal without a usable reply; holds
+    /// `incomplete_details.reason` when provided.
+    incomplete: Option<Option<String>>,
 }
 impl Decode for Decoder {
     const LIMIT: usize = REPLAY_LIMIT;
@@ -46,10 +49,14 @@ impl Decode for Decoder {
         })
     }
     fn terminal(&self) -> bool {
-        self.reply.is_some() || self.incomplete
+        self.reply.is_some() || self.incomplete.is_some()
     }
     fn rejection(&self) -> Option<Error> {
-        self.incomplete.then(|| Error::new("IncompleteResponse"))
+        let reason = self.incomplete.as_ref()?;
+        match reason.as_deref() {
+            Some("content_filter") => Some(Error::new(PROVIDER_REFUSAL)),
+            reason => Some(incomplete(reason)),
+        }
     }
     fn usage(&self) -> Result<Option<Usage>> {
         Ok(self.usage)
@@ -88,17 +95,15 @@ impl Decoder {
                 Err(Error::new(Error::PROVIDER_ERROR))
             }
             // Streamed before the item that holds it.
-            "response.refusal.delta" | "response.refusal.done" => {
-                Err(Error::new("ProviderRefusal"))
-            }
+            "response.refusal.delta" | "response.refusal.done" => Err(Error::new(PROVIDER_REFUSAL)),
             "response.created" if !started => {
                 self.id = Some(id(field(value, "response")?, "id")?.into());
                 Ok(())
             }
             _ if !started || name == "response.created" => Err(Error::new("InvalidStream")),
             "response.incomplete" => {
-                self.incomplete(value, field(value, "response")?)?;
-                self.incomplete = true;
+                let reason = self.incomplete(value, field(value, "response")?)?;
+                self.incomplete = Some(reason);
                 Ok(())
             }
             "response.output_item.added" => self.added(value),
@@ -127,7 +132,7 @@ impl Decoder {
     }
     /// Terminal identity/status validation for `response.incomplete`.
     /// Usage that does not parse is dropped, not a failed reply.
-    fn incomplete(&mut self, envelope: &Value, response: &Value) -> Result<()> {
+    fn incomplete(&mut self, envelope: &Value, response: &Value) -> Result<Option<String>> {
         if self.id.as_deref() != Some(text(response, "id")?) {
             return Err(Error::new("ConflictingResponse"));
         }
@@ -139,7 +144,7 @@ impl Decoder {
         if json::optional(response, "status")?.is_some_and(|value| value != "incomplete") {
             return Err(Error::new("InvalidStream"));
         }
-        Ok(())
+        Ok(incomplete_reason(response).map(str::to_owned))
     }
     fn added(&mut self, value: &Value) -> Result<()> {
         let item = field(value, "item")?;
@@ -149,10 +154,19 @@ impl Decoder {
         {
             return Err(Error::new("InvalidResponseItem"));
         }
+
+        let kind = item_kind(item)?;
+        let named = kind == "function_call"
+            && call_name(item).is_some_and(|name| {
+                self.out.push_call(name);
+                true
+            });
+
         self.slots.push(Slot {
             id: item_id.into(),
-            kind: item_kind(item)?.into(),
+            kind: kind.into(),
             item: None,
+            named,
         });
         Ok(())
     }
@@ -164,12 +178,23 @@ impl Decoder {
         if bytes > REPLAY_LIMIT - self.retained {
             return Err(Error::new("ResponseLimit"));
         }
+        let mut new_name = None;
         let slot = self.streaming(value, id(item, "id")?)?;
         if slot.kind != item_kind(item)? {
             return Err(Error::new("ConflictingResponse"));
         }
+        if slot.kind == "function_call"
+            && !slot.named
+            && let Some(name) = call_name(item)
+        {
+            slot.named = true;
+            new_name = Some(name);
+        }
         slot.item = Some(item.clone());
         self.retained += bytes;
+        if let Some(name) = new_name {
+            self.out.push_call(name);
+        }
         Ok(())
     }
     fn delta(&mut self, value: &Value, kind: &str) -> Result<()> {
@@ -191,10 +216,14 @@ impl Decoder {
             self.out.failure = Some(provider_failure(envelope, response));
             return Err(Error::new(Error::PROVIDER_ERROR));
         }
-        if json::optional(response, "status")?.is_some_and(|s| s != "completed")
-            || present(response, "incomplete_details").is_some()
-        {
-            return Err(Error::new("IncompleteResponse"));
+        let status = json::optional(response, "status")?.filter(|s| *s != "completed");
+        let details = present(response, "incomplete_details");
+        if status.is_some() || details.is_some() {
+            let reason = incomplete_reason(response).or(status);
+            if reason == Some("content_filter") {
+                return Err(Error::new(PROVIDER_REFUSAL));
+            }
+            return Err(incomplete(reason));
         }
         self.reconcile(response)?;
         let (items, replaced) = self.items()?;
@@ -248,12 +277,25 @@ impl Decoder {
                         }
                     }
                 }
+                if slot.kind == "function_call"
+                    && !slot.named
+                    && let Some(name) = call_name(item)
+                {
+                    slot.named = true;
+                    self.out.push_call(name);
+                }
                 slot.item = Some(item.clone());
             } else {
+                let named = kind == "function_call"
+                    && call_name(item).is_some_and(|name| {
+                        self.out.push_call(name);
+                        true
+                    });
                 self.slots.push(Slot {
                     id: id.into(),
                     kind: kind.into(),
                     item: Some(item.clone()),
+                    named,
                 });
             }
         }
@@ -329,6 +371,20 @@ fn item_kind(item: &Value) -> Result<&str> {
     Ok(kind)
 }
 
+fn call_name(item: &Value) -> Option<&str> {
+    item.get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+}
+
+fn incomplete_reason(response: &Value) -> Option<&str> {
+    present(response, "incomplete_details")
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+}
+
 /// Append an assistant message item's text. Anything but text, such as a
 /// refusal, fails.
 fn output_text(item: &Value, content: &mut String) -> Result<()> {
@@ -338,7 +394,7 @@ fn output_text(item: &Value, content: &mut String) -> Result<()> {
     let parts = field(item, "content")?.as_array();
     for part in parts.ok_or(Error::new("InvalidResponse"))? {
         if text(part, "type")? != "output_text" {
-            return Err(Error::new("ProviderRefusal"));
+            return Err(Error::new(PROVIDER_REFUSAL));
         }
         append(content, text(part, "text")?, conversation::TEXT_LIMIT)?;
     }
@@ -354,8 +410,8 @@ fn assemble(items: &[Value]) -> Result<Message> {
         if !ids.insert(id(item, "id")?) {
             return Err(Error::new("DuplicateResponseItem"));
         }
-        if json::optional(item, "status")?.is_some_and(|s| s != "completed") {
-            return Err(Error::new("IncompleteResponse"));
+        if let Some(status) = json::optional(item, "status")?.filter(|s| *s != "completed") {
+            return Err(incomplete(Some(status)));
         }
         match item_kind(item)? {
             "message" => output_text(item, message.content.as_mut().unwrap())?,

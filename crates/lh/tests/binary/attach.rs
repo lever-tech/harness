@@ -266,10 +266,13 @@ impl Pty {
         );
         let before = modes(&master);
         let mut command = crate::lh(root);
+        command.args([kind, "--state-dir"]).arg(state);
+        if root.join("config.json").exists() {
+            command.args(["--config", "config.json"]);
+        } else if root.join("config").is_file() {
+            command.args(["--config", "config"]);
+        }
         command
-            .args([kind, "--state-dir"])
-            .arg(state)
-            .args(["--config", "config.json"])
             .args(more)
             .env("TERM", "xterm-256color")
             .envs(env.iter().copied())

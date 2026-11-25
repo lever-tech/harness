@@ -8,7 +8,11 @@ use lh_core::{
     error::Result,
     policy::{self, Action},
 };
-use lh_front::{Line, line::Style, width::columns};
+use lh_front::{
+    Line,
+    line::{Style, safe},
+    width::columns,
+};
 use lh_session::history::Called;
 
 /// The word a call goes by when it runs no command: it reads one value.
@@ -96,21 +100,28 @@ fn mcp(args: &McpArguments) -> (String, String) {
     (what, output(args.store.as_deref(), false, args.timeout))
 }
 
-/// A child is told what to do in the core's own words; a send also reads one
-/// value into its prompt.
-fn agent(args: &AgentArguments) -> (String, String) {
-    let what = conversation::agent_text(&args.action);
+/// The input, output, and timeout suffix of an agent call.
+fn agent_extra(args: &AgentArguments) -> String {
     let mut asks = String::new();
+    let timeout = match &args.action {
+        AgentAction::Send { load, .. } => {
+            if let Some(load) = load {
+                asks = format!(" < {load:?}");
+            }
+            None
+        }
+        AgentAction::Wait { timeout, .. } => *timeout,
+        AgentAction::Stop { .. } => None,
+    };
 
-    if let AgentAction::Send {
-        load: Some(load), ..
-    } = &args.action
-    {
-        asks = format!(" < {load:?}");
-    }
-    asks += &output(args.store.as_deref(), false, None);
+    asks += &output(args.store.as_deref(), false, timeout);
+    asks
+}
 
-    (what, asks)
+/// A child is told what to do in the core's own words; a send also reads one
+/// value into its prompt, and a wait carries its timeout.
+fn agent(args: &AgentArguments) -> (String, String) {
+    (conversation::agent_text(&args.action), agent_extra(args))
 }
 
 /// Where a call puts its whole output instead of reading it, whether its
@@ -143,27 +154,18 @@ fn label(tool: &Tool) -> String {
 
 /// A shell a profile named: its name says where a command runs. The one
 /// of every default says nothing.
-fn named_call(call: &Call) -> Option<&str> {
-    let name = call.function.name.as_str();
-    let shell = matches!(call.tool(true), Ok(Tool::Shell(_)));
-
-    (shell && name != SHELL_NAME).then_some(name)
-}
-
-fn named(called: &Called) -> Option<&str> {
-    named_call(called.call())
+fn named_shell<'a>(name: &'a str, tool: &Tool) -> Option<&'a str> {
+    (matches!(tool, Tool::Shell(_)) && name != SHELL_NAME).then_some(name)
 }
 
 /// What a person is asked leave for: the call whole, and where it would run.
 pub(super) fn asked_call(call: &Call) -> String {
-    let text = call
-        .tool(true)
-        .as_ref()
-        .map(label)
-        .unwrap_or_else(|_| call.function.name.clone());
+    let name = call.function.name.as_str();
+    let tool = call.tool(true);
+    let text = tool.as_ref().map(label).unwrap_or_else(|_| name.to_owned());
 
-    match named_call(call) {
-        Some(name) => format!("{name} {text}"),
+    match tool.as_ref().ok().and_then(|tool| named_shell(name, tool)) {
+        Some(shell) => format!("{shell} {text}"),
         None => text,
     }
 }
@@ -184,80 +186,107 @@ pub(super) fn source(called: &Called) -> String {
     text
 }
 
+/// Collapses line breaks into single spaces for a single-line preview.
+fn collapse_lines(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// What a call asks for in one row: a shell named where the command runs
-/// somewhere else, the first line of what it acts on, then what it asks
+/// somewhere else, a single-line preview of what it acts on, then what it asks
 /// beside that. The rest of a long request is its detail's to show.
 fn asked_line(called: &Called) -> Line {
     let name = &called.call().function.name;
+    let tool = called.call().tool(true);
     // A call no tool could read still says what it is, and its arguments are
     // its body's to show.
-    let (what, asks) = match called.call().tool(true) {
-        Ok(tool) => request(&tool),
+    let (what, asks) = match &tool {
+        Ok(tool) => request(tool),
         Err(_) => (name.clone(), String::new()),
     };
-    let first = what.lines().next().unwrap_or_default();
-    let said = match named(called) {
-        Some(name) => Line::new(Style::Muted, &format!("{name} ")).and(Style::Text, first.into()),
-        None => Line::new(Style::Text, first),
+    let preview = match &tool {
+        Ok(Tool::Agent(_)) => collapse_lines(&what),
+        _ => what
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    let shell = tool.as_ref().ok().and_then(|tool| named_shell(name, tool));
+    let said = match (shell, preview.is_empty()) {
+        (Some(shell), true) => Line::new(Style::Muted, shell),
+        (Some(shell), false) => {
+            Line::new(Style::Muted, &format!("{shell} ")).and(Style::Text, safe(&preview))
+        }
+        (None, true) => Line::new(Style::Text, name),
+        (None, false) => Line::new(Style::Text, &preview),
     };
 
     match asks.is_empty() {
         true => said,
-        false => said.and(Style::Muted, asks),
+        false => said.and(Style::Muted, safe(&asks)),
     }
 }
 
 /// The call in one line, with no width: what it ran, and how it ended.
 pub(super) fn statement(called: &Called) -> String {
-    let tool = called.call().tool(true);
-    let said = match &tool {
-        // A child is told what to do in the core's own words, which may be long.
-        Ok(Tool::Agent(_)) => tool.as_ref().map(label).unwrap_or_default(),
-        _ => asked_line(called).text(),
-    };
+    let said = asked_line(called).text();
     let facts = facts(called);
 
-    match facts.is_empty() {
-        true => said,
-        false => format!("{said} · {facts}"),
+    match (said.is_empty(), facts.is_empty()) {
+        (_, true) => said,
+        (true, false) => facts,
+        (false, false) => format!("{said} · {facts}"),
     }
 }
 
-/// Clip the command, keeping recorded facts on the right or wrapped below it.
+/// Clip the call and its recorded facts into a single row.
 pub(super) fn head(called: &Called, width: usize) -> Vec<Line> {
-    let name = &called.call().function.name;
-    let tool = called.call().tool(true);
-
-    if matches!(&tool, Ok(Tool::Agent(_))) {
-        let text = tool.as_ref().map(label).unwrap_or_else(|_| name.clone());
-        let mut lines = format::text(&text, Style::Text, width);
-
-        // A child's action fills the row: how it ended stands below it.
-        lines.extend(format::text(&state(called), Style::Muted, width));
-
-        return lines;
-    }
-
     let said = asked_line(called);
     let facts = facts(called);
     let fact_line = Line::new(Style::Muted, &facts);
     let fact_width = columns(&fact_line.text());
-    if fact_width > width {
-        let mut lines = vec![said.clip(width)];
-        lines.extend(format::text(&facts, Style::Muted, width));
-        return lines;
+
+    if fact_width == 0 {
+        return vec![said.clip(width)];
     }
 
-    let facts = fact_line;
-    let room = width.saturating_sub(fact_width + usize::from(fact_width > 0));
-    let mut line = said.clip(if fact_width == 0 { width } else { room });
+    let said_room = if width >= 6 {
+        let fact_room = (width / 2).min(fact_width);
+        width.saturating_sub(fact_room + 1)
+    } else {
+        width
+    };
+    let line = said.clip(said_room);
+    let used = columns(&line.text());
 
-    if fact_width > 0 {
-        let gap = width.saturating_sub(columns(&line.text()) + fact_width);
-        line = line
-            .and(Style::Muted, " ".repeat(gap))
-            .and(Style::Muted, facts.text());
+    if used == 0 {
+        return vec![fact_line.clip(width)];
     }
+
+    let remaining = width.saturating_sub(used);
+
+    if fact_width < remaining {
+        return vec![
+            line.and(Style::Muted, " ".repeat(remaining - fact_width))
+                .and(Style::Muted, fact_line.text()),
+        ];
+    }
+
+    if remaining >= 2 {
+        let fact = fact_line.clip(remaining - 1);
+
+        if !fact.spans.is_empty() {
+            return vec![
+                line.and(Style::Muted, " ".into())
+                    .and(Style::Muted, fact.text()),
+            ];
+        }
+    }
+
     vec![line]
 }
 
@@ -289,9 +318,12 @@ fn state(called: &Called) -> String {
         (Status::Cancelled, _) => "cancelled".into(),
         (Status::Interrupted, _) => "interrupted, may have run".into(),
         (Status::Skipped, reason) => unrun(reason).into(),
-        (Status::Failed | Status::Limit, _) => {
-            result.error.clone().unwrap_or_else(|| "failed".into())
-        }
+        (Status::Failed | Status::Limit, _) => result
+            .error
+            .as_deref()
+            .map(collapse_lines)
+            .filter(|error| !error.is_empty())
+            .unwrap_or_else(|| "failed".into()),
         (Status::Edited, _) => "edited".into(),
     }
 }
@@ -341,6 +373,30 @@ fn pieces(called: &Called) -> Vec<String> {
     // the open call, before the result, when it carries extra detail.
     let call = called.call();
     let details = match call.tool(true) {
+        Ok(Tool::Agent(args)) => match &args.action {
+            AgentAction::Send {
+                name,
+                profile,
+                prompt,
+                ..
+            } => {
+                let extra = agent_extra(&args);
+                let profile = profile
+                    .as_ref()
+                    .map_or(String::new(), |p| format!(" ({p})"));
+
+                if prompt.contains('\n') {
+                    Some(format!("{name}{profile}{extra}\n{prompt}"))
+                } else {
+                    Some(format!("{name}{profile}{extra}: {prompt}"))
+                }
+            }
+            _ => {
+                let (what, extra) = agent(&args);
+
+                (!extra.is_empty() || what.contains('\n')).then(|| what + &extra)
+            }
+        },
         Ok(tool) => {
             let (what, extra) = request(&tool);
             let arguments =
@@ -444,13 +500,7 @@ pub(super) fn review_call(call: &Call) -> String {
 
                 format!("{head}\n{prompt}")
             }
-            AgentAction::Wait { names, timeout } => {
-                let what = conversation::agent_text(&AgentAction::Wait { names, timeout });
-                let asks = output(args.store.as_deref(), false, timeout);
-
-                what + &asks
-            }
-            action @ AgentAction::Stop { .. } => {
+            action @ (AgentAction::Wait { .. } | AgentAction::Stop { .. }) => {
                 let (what, asks) = agent(&AgentArguments {
                     action,
                     store: args.store,

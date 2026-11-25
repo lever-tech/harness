@@ -1,6 +1,7 @@
 use super::{
-    Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Reasoning, Request, Streamed,
-    Target, ToolBatch, Wire, append, bounded, ensure_non_empty, media_parts,
+    Decode, Effort, ITEM_LIMIT, ModelResult, PROVIDER_REFUSAL, Prefix, REPLAY_LIMIT, Reasoning,
+    Request, Streamed, Target, ToolBatch, Wire, append, bounded, ensure_non_empty, incomplete,
+    media_parts,
 };
 use crate::{
     conversation::{self, Call, Function, Message, Replay, Role},
@@ -48,7 +49,7 @@ pub struct Decoder {
     speed: Speed,
 }
 impl Decode for Decoder {
-    const LIMIT: usize = 256 * 1024;
+    const LIMIT: usize = REPLAY_LIMIT;
     fn event(&mut self, event: sse::Event) -> Result<bool> {
         if !matches!(event.name.as_str(), "" | "message") {
             return Err(Error::new("InvalidStream"));
@@ -60,10 +61,11 @@ impl Decode for Decoder {
         self.done
     }
     fn rejection(&self) -> Option<Error> {
-        self.finish
-            .as_deref()
-            .is_some_and(|reason| !matches!(reason, "stop" | "tool_calls"))
-            .then(|| Error::new("IncompleteResponse"))
+        match self.finish.as_deref() {
+            None | Some("stop" | "tool_calls") => None,
+            Some("content_filter") => Some(Error::new(PROVIDER_REFUSAL)),
+            Some(reason) => Some(incomplete(Some(reason))),
+        }
     }
     fn usage(&self) -> Result<Option<Usage>> {
         Ok(self.usage)
@@ -217,7 +219,7 @@ impl Decoder {
             return Err(Error::new("InvalidStream"));
         }
         if present(delta, "refusal").is_some_and(|v| v.as_str() != Some("")) {
-            return Err(Error::new("ProviderRefusal"));
+            return Err(Error::new(PROVIDER_REFUSAL));
         }
         // The legacy `function_call` delta is a shape this wire does not carry.
         if present(delta, "function_call").is_some() {
@@ -240,7 +242,7 @@ impl Decoder {
             if reason.is_empty() {
                 // Preserve rejection of a malformed finish without treating
                 // it as a billable semantic end.
-                return Err(Error::new("IncompleteResponse"));
+                return Err(incomplete(None));
             }
             // Defer semantic rejection until [DONE] and trailing framing have
             // been read; the following accounting chunk may contain its bill.
@@ -397,8 +399,12 @@ impl Decoder {
             return Err(Error::new("InvalidToolCall"));
         }
         let Function { name, arguments } = &mut slot.call.function;
-        if let Some(text) = optional(function, "name")?.filter(|name| !name.is_empty()) {
+        if let Some(text) = optional(function, "name")?.filter(|name| !name.trim().is_empty()) {
+            let first = name.is_empty();
             *name = text.into();
+            if first {
+                self.out.push_call(text);
+            }
         }
         // Arguments past the limit are dropped; `repair` replaces them.
         if let Some(text) = optional(function, "arguments")? {

@@ -89,11 +89,33 @@ impl Settings {
     }
 }
 
+pub(super) enum Finish {
+    Pending,
+    Spawned(JoinHandle<()>),
+    Closed,
+}
+
 struct Job<K> {
     key: K,
     cancel: Arc<Flag>,
     completed: Arc<AtomicBool>,
     thread: JoinHandle<()>,
+    finish: Option<Arc<Mutex<Finish>>>,
+}
+
+impl<K> Job<K> {
+    fn join(self) {
+        let _ = self.thread.join();
+        if let Some(slot) = self.finish {
+            let handle = match std::mem::replace(&mut *lh_core::lock(&slot), Finish::Closed) {
+                Finish::Spawned(handle) => Some(handle),
+                Finish::Pending | Finish::Closed => None,
+            };
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 /// Spawns one worker thread with a cancellation flag, completion marker, and
@@ -129,6 +151,7 @@ fn spawn_job<K: Clone + Send + 'static>(
             cancel,
             completed,
             thread,
+            finish: None,
         }),
         Err(error) => {
             back.send(failed(key, Error::from(error)));
@@ -251,7 +274,7 @@ fn available<K>(slot: &mut Option<Job<K>>) -> bool {
         .is_some_and(|job| job.completed.load(Ordering::Acquire))
     {
         let job = slot.take().expect("completed worker");
-        let _ = job.thread.join();
+        job.join();
     }
     slot.is_none()
 }
@@ -559,13 +582,13 @@ impl Drop for Host {
             flag.store(true, Ordering::Release);
         }
         if let Some(job) = self.request.take() {
-            let _ = job.thread.join();
+            job.join();
         }
         if let Some(job) = self.effect.take() {
-            let _ = job.thread.join();
+            job.join();
         }
         if let Some(job) = self.agent.take() {
-            let _ = job.thread.join();
+            job.join();
         }
     }
 }

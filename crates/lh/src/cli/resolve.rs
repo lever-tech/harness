@@ -23,6 +23,9 @@ const CREATE: u64 = 0;
 /// own: every later key of its client is greater.
 const SETTLE: u64 = 0;
 
+/// The tag of a cleanup delete for a newly created session whose setup failed.
+const DELETE: u64 = 1;
+
 /// Where the person stands: a new session works from there.
 pub(super) fn here() -> Result<String> {
     std::env::current_dir()?
@@ -216,32 +219,59 @@ pub(super) fn session(connection: &mut Connection, text: &str) -> Result<String>
     brief(connection, text).map(|brief| brief.id)
 }
 
+/// Deletes `session` on `connection`, waiting for the owner's reply. Used to
+/// remove a newly created session if settling its requested options fails.
+pub(super) fn delete(connection: &mut Connection, session: &str) -> Result<()> {
+    let up = Up::Delete {
+        tag: DELETE,
+        session: session.to_owned(),
+    };
+
+    ask(
+        connection,
+        &up,
+        Some(client::WAIT),
+        |_| Ok(()),
+        |down| match down {
+            Down::Done { tag: DELETE } => Some(Ok(())),
+
+            Down::Failed { tag: DELETE, error } => {
+                Some(Err(Error::new("SessionNotDeleted")
+                    .with(Fact::Told(error.display_detail().to_owned()))))
+            }
+
+            _ => None,
+        },
+    )
+}
+
 /// The resolved session's brief, so callers know its current profile too.
 pub(super) fn brief(connection: &mut Connection, text: &str) -> Result<Brief> {
     let briefs = watch(connection)?;
 
-    if let Some(found) = briefs.iter().find(|brief| brief.id == text) {
-        return Ok(found.clone());
-    }
+    match_brief(&briefs, text)
+}
 
-    let depth = text.matches('/').count();
+fn exact(briefs: &[Brief], query: &str) -> Option<Brief> {
+    briefs.iter().find(|brief| brief.id == query).cloned()
+}
+
+fn prefix(briefs: &[Brief], query: &str) -> Result<Option<Brief>> {
+    let depth = query.matches('/').count();
     let matches: Vec<_> = briefs
         .iter()
-        .filter(|brief| brief.id.starts_with(text) && brief.id.matches('/').count() == depth)
+        .filter(|brief| brief.id.starts_with(query) && brief.id.matches('/').count() == depth)
         .collect();
 
     match matches.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => {
-            Err(Error::new("SessionNotOpened")
-                .with(Fact::Reason(format!("UnknownSession: {text}"))))
-        }
+        [one] => Ok(Some((*one).clone())),
+        [] => Ok(None),
         _ => {
             // Include quiet children of the named tree as well as its visible rows.
-            let ids = roster::list(&briefs, Some(text))
+            let ids = roster::list(briefs, Some(query))
                 .into_iter()
                 .filter(|(_, brief)| {
-                    brief.id.starts_with(text) && brief.id.matches('/').count() == depth
+                    brief.id.starts_with(query) && brief.id.matches('/').count() == depth
                 })
                 .take(8)
                 .map(|(_, brief)| brief.id.as_str())
@@ -250,6 +280,31 @@ pub(super) fn brief(connection: &mut Connection, text: &str) -> Result<Brief> {
             Err(Error::new("SessionAmbiguous").with(Fact::Detail("sessions", ids.join(", "))))
         }
     }
+}
+
+fn match_brief(briefs: &[Brief], text: &str) -> Result<Brief> {
+    if let Some(found) = exact(briefs, text) {
+        return Ok(found);
+    }
+
+    let folded = lh_host::session::id::fold_root(text);
+    if folded != text
+        && let Some(found) = exact(briefs, &folded)
+    {
+        return Ok(found);
+    }
+
+    if let Some(found) = prefix(briefs, text)? {
+        return Ok(found);
+    }
+
+    if folded != text
+        && let Some(found) = prefix(briefs, &folded)?
+    {
+        return Ok(found);
+    }
+
+    Err(Error::new("SessionNotOpened").with(Fact::Reason(format!("UnknownSession: {text}"))))
 }
 
 #[cfg(test)]
@@ -284,5 +339,85 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.name(), "Timeout");
+    }
+
+    fn sample_brief(id: &str) -> Brief {
+        Brief {
+            id: id.to_owned(),
+            saved: true,
+            name: None,
+            profile: "p".to_owned(),
+            model: "m".to_owned(),
+            turns: 0,
+            usage: Default::default(),
+            context_tokens: None,
+            context_used: None,
+            active_ms: 0,
+            phase: None,
+            call: None,
+            ended: None,
+            seen: None,
+            fault: None,
+        }
+    }
+
+    #[test]
+    fn brief_resolves_exact_prefix_and_crockford_folded_ids() {
+        let briefs = vec![
+            sample_brief("10a0b1cd"),
+            sample_brief("10a0b1cd/Review"),
+            sample_brief("1o"),
+            sample_brief("k7m2x9qd"),
+            sample_brief("10z9x8wv"),
+        ];
+
+        // Exact match wins over Crockford folding (`1o` stays `1o`, not `10...`).
+        assert_eq!(match_brief(&briefs, "1o").unwrap().id, "1o");
+
+        // Case and i/l -> 1, o -> 0 folding match exact and prefix root ids.
+        assert_eq!(match_brief(&briefs, "K7M2X9QD").unwrap().id, "k7m2x9qd");
+        assert_eq!(match_brief(&briefs, "K7M2").unwrap().id, "k7m2x9qd");
+        assert_eq!(match_brief(&briefs, "lOAoBICD").unwrap().id, "10a0b1cd");
+        assert_eq!(match_brief(&briefs, "iOaObL").unwrap().id, "10a0b1cd");
+
+        // Child segments remain case-sensitive while the root folds.
+        assert_eq!(
+            match_brief(&briefs, "lOAoBICD/Review").unwrap().id,
+            "10a0b1cd/Review"
+        );
+        assert_eq!(
+            match_brief(&briefs, "lOAoBICD/Rev").unwrap().id,
+            "10a0b1cd/Review"
+        );
+        assert_eq!(
+            match_brief(&briefs, "10a0b1cd/review").unwrap_err().name(),
+            "SessionNotOpened"
+        );
+
+        // Ambiguous folded prefix reports SessionAmbiguous.
+        let ambiguous = match_brief(&briefs, "IO").unwrap_err();
+        assert_eq!(ambiguous.name(), "SessionAmbiguous");
+        assert!(ambiguous.report(false).contains("10a0b1cd"));
+        assert!(ambiguous.report(false).contains("10z9x8wv"));
+
+        // Exact folded match beats both single and ambiguous raw prefix matches.
+        let shadowed = vec![
+            sample_brief("10"),
+            sample_brief("1Oabcdef"),
+            sample_brief("10a0b1cd/Review"),
+            sample_brief("1Oa0b1cd/Review2"),
+        ];
+        assert_eq!(match_brief(&shadowed, "1O").unwrap().id, "10");
+        assert_eq!(
+            match_brief(&shadowed, "1Oa0b1cd/Review").unwrap().id,
+            "10a0b1cd/Review"
+        );
+
+        let ambiguous_raw = vec![
+            sample_brief("10"),
+            sample_brief("1Oabcdef"),
+            sample_brief("1O123456"),
+        ];
+        assert_eq!(match_brief(&ambiguous_raw, "1O").unwrap().id, "10");
     }
 }

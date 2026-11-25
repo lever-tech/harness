@@ -954,3 +954,58 @@ fn empty_refusal_and_empty_reasoning_do_not_break_or_shadow_fallback_fields() {
     assert_eq!(reply.message.reasoning.as_deref(), Some("step 1 step 2"));
     assert_eq!(reply.usage.unwrap().completion_tokens, 5);
 }
+
+#[test]
+fn content_filter_maps_to_refusal_and_incomplete_preserves_bounded_reason() {
+    let filter = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"nope\"},\"finish_reason\":\"content_filter\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let cut_filter = filter.strip_suffix("data: [DONE]\n\n").unwrap();
+    for (raw, terminal) in [(cut_filter, false), (filter, true)] {
+        let d = fed(raw);
+        assert_eq!(d.terminal(), terminal);
+        assert_eq!(d.result().unwrap_err().name(), "ProviderRefusal");
+    }
+
+    let length = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let err = fed(length).result().unwrap_err();
+    assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
+    assert!(
+        err.facts()
+            .contains(&crate::error::Fact::Detail("reason", "length".into()))
+    );
+
+    let long_reason = "r".repeat(256);
+    let long_chunk = json!({"choices":[{"index":0,"delta":{"content":"cut"},"finish_reason":long_reason}]});
+    let err = fed(&stream(&[long_chunk])).result().unwrap_err();
+    assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
+    assert!(err.facts().contains(&crate::error::Fact::Detail(
+        "reason",
+        "r".repeat(crate::REASON_LIMIT)
+    )));
+}
+
+#[test]
+fn chat_decoder_limit_matches_replay_limit_and_streams_deduplicated_call_names() {
+    assert_eq!(Decoder::LIMIT, REPLAY_LIMIT);
+
+    // A single SSE frame larger than the old 256 KiB cap now succeeds.
+    let big = "a".repeat(300 * 1024);
+    let frame = json!({"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"data":big}],"content":"ok"},"finish_reason":"stop"}]});
+    let reply = decode(&stream(&[frame])).unwrap();
+    assert_eq!(reply.message.content.as_deref(), Some("ok"));
+
+    // Repeated call names across fragments are recorded once per call, in order.
+    let chunks = [
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"shell","arguments":"{\"command\":"}}]}}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"shell","arguments":"\"ls\"}"}}]}}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"mcp","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+    ];
+    let dec = fed(&stream(&chunks));
+    assert_eq!(dec.out().calls, ["shell", "mcp"]);
+    dec.result().unwrap();
+}

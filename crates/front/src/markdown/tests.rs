@@ -220,10 +220,94 @@ fn link_ranges_count_literal_utf8_through_nesting_escapes_code_and_autolinks() {
 }
 
 #[test]
+fn identical_label_links_style_the_label_and_omit_the_duplicate_url() {
+    let (line, links) = spans_with("[https://example.com](https://example.com)", Style::Text);
+    assert_eq!(line.spans, owned(&[(S::Link, "https://example.com")]));
+    assert_eq!(line.text(), "https://example.com");
+    assert_eq!(links, [link(0, 19, "https://example.com")]);
+
+    let (line, links) = spans_with(
+        "see [https://example.com](https://example.com) now",
+        Style::Text,
+    );
+    assert_eq!(
+        line.spans,
+        owned(&[
+            (S::Text, "see "),
+            (S::Link, "https://example.com"),
+            (S::Text, " now"),
+        ])
+    );
+    assert_eq!(links, [link(4, 23, "https://example.com")]);
+
+    // Trimmed, escaped, and formatted labels whose rendered text equals the URL.
+    let (line, links) = spans_with("[ https://example.com ](https://example.com)", Style::Text);
+    assert_eq!(line.spans, owned(&[(S::Link, " https://example.com ")]));
+    assert_eq!(links, [link(0, 21, "https://example.com")]);
+
+    let (line, links) = spans_with(
+        r"[https://example.com/a\_b](https://example.com/a_b)",
+        Style::Text,
+    );
+    assert_eq!(line.spans, owned(&[(S::Link, "https://example.com/a_b")]));
+    assert_eq!(links, [link(0, 23, "https://example.com/a_b")]);
+
+    let (line, links) = spans_with(
+        "**[https://example.com](https://example.com)** and [`https://a.test`](https://a.test)",
+        Style::Text,
+    );
+    assert_eq!(
+        line.spans,
+        owned(&[
+            (S::Link, "https://example.com"),
+            (S::Text, " and "),
+            (S::Link, "https://a.test"),
+        ])
+    );
+    assert_eq!(
+        links,
+        [
+            link(0, 19, "https://example.com"),
+            link(24, 38, "https://a.test"),
+        ]
+    );
+
+    // Distinct labels still render the URL suffix and record label-only ranges.
+    for (source, expected_spans, expected_link) in [
+        (
+            "[docs](https://example.com)",
+            &[(S::Text, "docs"), (S::Link, " (https://example.com)")][..],
+            link(0, 4, "https://example.com"),
+        ),
+        (
+            "[https://example.com/](https://example.com)",
+            &[
+                (S::Text, "https://example.com/"),
+                (S::Link, " (https://example.com)"),
+            ][..],
+            link(0, 20, "https://example.com"),
+        ),
+        (
+            "[https://good.test](https://evil.test)",
+            &[
+                (S::Text, "https://good.test"),
+                (S::Link, " (https://evil.test)"),
+            ][..],
+            link(0, 17, "https://evil.test"),
+        ),
+    ] {
+        let (line, links) = spans_with(source, Style::Text);
+        assert_eq!(line.spans, owned(expected_spans), "{source}");
+        assert_eq!(links, [expected_link], "{source}");
+    }
+}
+
+#[test]
 fn lawful_many_links_use_constant_time_length_accounting_and_literal_offsets() {
     const LINKS: usize = 10_000;
     for (raw, rendered, href, stride, label_bytes, operations) in [
         ("[a](u)", "a (u)", "u", 5, 1, 4),
+        ("[u](u)", "u", "u", 1, 1, 3),
         ("<ab:u>", "ab:u", "ab:u", 4, 4, 3),
     ] {
         let source = raw.repeat(LINKS);
@@ -246,7 +330,7 @@ fn lawful_many_links_use_constant_time_length_accounting_and_literal_offsets() {
                 assert_eq!(pair[..], owned(&[(S::Text, "a"), (S::Link, " (u)")]));
             }
         } else {
-            assert_eq!(output.line.spans, [(Style::Link, "ab:u".repeat(LINKS))]);
+            assert_eq!(output.line.spans, [(Style::Link, rendered.repeat(LINKS))]);
         }
     }
 }
@@ -385,6 +469,86 @@ fn a_table_consumes_the_delimiter_and_preserves_cells_and_header_styles() {
 }
 
 #[test]
+fn table_cells_respect_escaped_pipes_and_inline_code_spans() {
+    let table_cells = |row: &Row| -> Vec<String> {
+        let RowKind::Table { cells, .. } = &row.kind else {
+            panic!("expected table row, got {:?}", row.kind);
+        };
+        cells.iter().map(|c| c.line.text()).collect()
+    };
+
+    // Full table with escaped pipes, code-span pipes, escaped code-span pipes,
+    // multi-backtick spans, unmatched backticks, escaped backticks, and escaped
+    // backslashes before pipes.
+    let source = [
+        r"| `a | b` | c \| d |",
+        r"| --- | --- |",
+        r"| `x \| y` | ``p | q`` |",
+        r"| ``m ` | ` n`` | `unclosed | real` |",
+        r"| `unclosed | second |",
+        r"| ``unclosed | `ok | still` |",
+        r"| \`a | b` |",
+        r"| \\`a | b` | next |",
+        r"| a \\| b |",
+        r"| a \\\| b | end \| |",
+        r"| a | b \||",
+        r"| a | b \\|",
+    ]
+    .join("\n");
+    let rows = blocks_of(&source);
+    assert_eq!(rows.len(), 11);
+    assert!(matches!(rows[0].kind, RowKind::Table { header: true, .. }));
+    assert!(
+        rows[1..]
+            .iter()
+            .all(|row| matches!(row.kind, RowKind::Table { header: false, .. }))
+    );
+
+    assert_eq!(table_cells(&rows[0]), ["a | b", "c | d"]);
+    assert_eq!(table_cells(&rows[1]), ["x | y", "p | q"]);
+    assert_eq!(table_cells(&rows[2]), ["m ` | ` n", "unclosed | real"]);
+    assert_eq!(table_cells(&rows[3]), ["`unclosed", "second"]);
+    assert_eq!(table_cells(&rows[4]), ["``unclosed", "ok | still"]);
+    assert_eq!(table_cells(&rows[5]), ["`a", "b`"]);
+    assert_eq!(table_cells(&rows[6]), [r"\a | b", "next"]);
+    assert_eq!(table_cells(&rows[7]), [r"a \", "b"]);
+    assert_eq!(table_cells(&rows[8]), [r"a \| b", "end |"]);
+    assert_eq!(table_cells(&rows[9]), ["a", "b |"]);
+    assert_eq!(table_cells(&rows[10]), ["a", r"b \"]);
+
+    // Verify code span style is preserved and `\|` inside code spans becomes `|`.
+    let RowKind::Table { cells: row1, .. } = &rows[1].kind else {
+        panic!("table row");
+    };
+    assert_eq!(row1[0].line.spans, owned(&[(S::Code, "x | y")]));
+    assert_eq!(row1[1].line.spans, owned(&[(S::Code, "p | q")]));
+
+    // Outside tables, `\|` inside an inline code span stays literal.
+    assert_eq!(spans(r"`x \| y`"), owned(&[(S::Code, r"x \| y")]));
+
+    // Trailing escaped `\|` is not a closing table border and is not stripped.
+    assert!(!pipe(r"| a | b \|"));
+    assert!(!pipe(r"| a | b \\\|"));
+    assert!(pipe(r"| a | b \\|"));
+    assert_eq!(cells(r"| a | b \|").collect::<Vec<_>>(), ["a", r"b \|"]);
+    assert_eq!(cells(r"| a | b \\|").collect::<Vec<_>>(), ["a", r"b \\"]);
+
+    let non_table = blocks_of(r"| a | b \|");
+    assert_eq!(non_table.len(), 1);
+    assert_eq!(non_table[0].kind, RowKind::Paragraph);
+    assert_eq!(non_table[0].text(), "| a | b |");
+
+    // A delimiter row with an escaped pipe is not treated as a valid delimiter.
+    let not_delim = blocks_of("| a | b |\n| --- \\| --- |");
+    assert_eq!(not_delim.len(), 2);
+    assert!(matches!(
+        not_delim[0].kind,
+        RowKind::Table { header: false, .. }
+    ));
+    assert_eq!(table_cells(&not_delim[1]), ["--- | ---"]);
+}
+
+#[test]
 fn an_indented_row_is_code_only_after_a_blank_row() {
     assert_eq!(
         all("text\n\n    **raw**"),
@@ -431,4 +595,26 @@ fn parser_refuses_invalid_oversize_before_changing_accepted_raw_lookahead() {
     assert_eq!(refused.unwrap_err().name(), "ProjectionLimit");
     assert_eq!(blocks.retained_bytes(), retained);
     assert_eq!(blocks.flush()[0].text(), "accepted");
+}
+
+#[test]
+fn table_code_spans_distinguish_even_and_odd_backslashes_before_pipe() {
+    let table_cells = |row: &Row| -> Vec<String> {
+        let RowKind::Table { cells, .. } = &row.kind else {
+            panic!("expected table row, got {:?}", row.kind);
+        };
+        cells.iter().map(|c| c.line.text()).collect()
+    };
+
+    let source = [
+        r"| A | B |",
+        r"| --- | --- |",
+        r"| `a \\| b` | `a \\\| b` |",
+        r"| `a \\\\| b` | `c \| d` |",
+    ]
+    .join("\n");
+    let rows = blocks_of(&source);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(table_cells(&rows[1]), [r"a \\| b", r"a \\| b"]);
+    assert_eq!(table_cells(&rows[2]), [r"a \\\\| b", r"c | d"]);
 }

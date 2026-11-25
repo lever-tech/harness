@@ -88,27 +88,32 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         false => Ok(()),
     };
 
-    let (session, profile) = match named {
+    let (session, made, profile) = match named {
         "new" => {
             let session = resolve::create(&mut connection, invocation, &mut seen)?;
-
-            if !json {
-                writeln!(std::io::stderr(), "session {session}")?;
-            }
             let profile = invocation.get("profile").unwrap_or_default().to_owned();
-            (session, profile)
+            (session, true, profile)
         }
         id => {
             let brief = resolve::brief(&mut connection, id)?;
             let profile = invocation
                 .get("profile")
                 .map_or(brief.profile, str::to_owned);
-            (brief.id, profile)
+            (brief.id, false, profile)
         }
     };
 
     // The prompt goes to the session that was asked for, or not at all.
-    wanted.settle(&mut connection, &session, named == "new", &mut seen)?;
+    if let Err(error) = wanted.settle(&mut connection, &session, made, &mut seen) {
+        if made {
+            let _ = resolve::delete(&mut connection, &session);
+        }
+        return Err(error);
+    }
+
+    if made && !json {
+        writeln!(std::io::stderr(), "session {session}")?;
+    }
 
     let load = match text.as_deref() {
         Some(text) if text.contains(Loadable::SIGIL) => {

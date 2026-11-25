@@ -123,7 +123,11 @@ fn the_border_gives_way_in_the_order_it_says_things() {
     );
     assert_eq!(
         border(&mut app, 80),
-        "─ root · $1.50 · 42k/1M · 1 agent at work ─────── y allow · n deny · esc later ─"
+        "─ root · $1.50 · 42k/1M ──────────── y allow · n deny · esc later · fake · max ─"
+    );
+    assert_eq!(
+        border(&mut app, 96),
+        "─ root · $1.50 · 42k/1M · 1 agent at work ────────── y allow · n deny · esc later · fake · max ─"
     );
     assert_eq!(border(&mut app, 30), "─ root ──── y allow · n deny ─");
     assert_eq!(border(&mut app, 12), "── y allow ─");

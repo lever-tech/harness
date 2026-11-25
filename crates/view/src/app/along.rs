@@ -12,7 +12,10 @@ use super::{
     App, Intent,
     menus::{self, Choice, Stage, StageKind},
 };
-use crate::{command::Action, menu::Menu};
+use crate::{
+    command::{Action, Focus},
+    menu::Menu,
+};
 use lh_session::protocol::{Loadable, Up};
 
 /// What a mention begins with.
@@ -83,7 +86,7 @@ impl App {
         // be mentioned.
         self.along.files = files.into_iter().filter(Loadable::spelled).collect();
 
-        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Load);
+        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Load { .. });
 
         if let Some(stage) = self.menus.iter_mut().find(asks) {
             stage.menu.relist(
@@ -107,19 +110,23 @@ impl App {
             return false;
         }
 
-        self.load(intents);
+        self.open_load(true, intents);
         true
     }
 
     /// Lists the files, to put the one chosen in the draft.
     pub(super) fn load(&mut self, intents: &mut Vec<Intent>) {
+        self.open_load(false, intents);
+    }
+
+    fn open_load(&mut self, inline: bool, intents: &mut Vec<Intent>) {
         if self.along.files.is_empty() {
             return self.tell("no mount of the profile holds a file to send along".into());
         }
 
         self.menus.push(Stage {
             menu: Menu::new("send along · a file of a mount", items(&self.along.files)),
-            kind: StageKind::Load,
+            kind: StageKind::Load { inline },
         });
 
         // What is listed is what there was: the next look is at what
@@ -127,8 +134,10 @@ impl App {
         self.files(true, intents);
     }
 
-    /// Puts `text` in the draft where the caret is.
+    /// Puts `text` in the draft where the caret is and focuses the composer.
     pub(super) fn write(&mut self, text: &str) {
+        self.view.base = Focus::Composer;
+
         if self.view.composer.paste(text).is_err() {
             self.tell("the draft is at its size limit".into());
         }

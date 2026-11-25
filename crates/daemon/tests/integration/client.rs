@@ -34,7 +34,11 @@ fn greeting_version_is_checked_and_drop_interrupts_a_partial_frame() {
         writeln!(
             stream,
             "{}",
-            serde_json::to_string(&Down::Hello { version: VERSION }).unwrap()
+            serde_json::to_string(&Down::Hello {
+                version: VERSION,
+                config: None
+            })
+            .unwrap()
         )
         .unwrap();
         stream.write_all(b"{\"type\":").unwrap();
@@ -86,7 +90,11 @@ fn each_complete_message_wakes_and_eof_closes_the_channel() {
         writeln!(
             stream,
             "{}",
-            serde_json::to_string(&Down::Hello { version: VERSION }).unwrap()
+            serde_json::to_string(&Down::Hello {
+                version: VERSION,
+                config: None
+            })
+            .unwrap()
         )
         .unwrap();
         wait.recv_timeout(lh_testkit::HANG).unwrap();
@@ -135,7 +143,11 @@ fn burst(path: &std::path::Path) -> (std::sync::mpsc::Receiver<()>, thread::Join
         writeln!(
             stream,
             "{}",
-            serde_json::to_string(&Down::Hello { version: VERSION }).unwrap()
+            serde_json::to_string(&Down::Hello {
+                version: VERSION,
+                config: None
+            })
+            .unwrap()
         )
         .unwrap();
         let mut bytes = Vec::new();

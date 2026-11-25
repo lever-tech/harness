@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 24;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -57,6 +57,10 @@ pub const ERROR_CODE_LIMIT: usize = 64;
 pub const ERROR_SUMMARY_LIMIT: usize = 512;
 /// Maximum UTF-8 bytes of a [`WireError`] optional multi-line detail.
 pub const ERROR_DETAIL_LIMIT: usize = 8 * 1024;
+/// Maximum number of streamed tool call names retained in [`Stream::calls`].
+pub const STREAM_CALLS_LIMIT: usize = lh_core::conversation::CALL_LIMIT;
+/// Maximum UTF-8 bytes of one streamed tool call name in [`Stream::calls`].
+pub const STREAM_CALL_NAME_LIMIT: usize = 64;
 
 /// A structured, bounded error sent over the protocol wire.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -120,6 +124,44 @@ fn single_line(text: &str) -> String {
     lines.join(" · ")
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Staged mid-turn settings and compaction waiting for the next step boundary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingGlance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub effort: Option<Option<Effort>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shells: Option<Vec<Shell>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<Switch>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
+}
+
+impl PendingGlance {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.effort.is_none()
+            && self.shells.is_none()
+            && self.switches.is_empty()
+            && !self.compact
+    }
+}
+
 /// Authoritative runtime affordances and gauges derived from the owner's
 /// `State` and configuration, rather than re-derived by clients.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -135,7 +177,11 @@ pub struct Runtime {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     #[serde(default)]
+    pub defers_settings: bool,
+    #[serde(default)]
     pub pending_settings: bool,
+    #[serde(default, skip_serializing_if = "PendingGlance::is_empty")]
+    pub pending: PendingGlance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<Vec<Effort>>,
 }
@@ -282,8 +328,8 @@ pub enum Up {
     Continue { tag: u64, session: String },
     /// Change the session's settings; what is absent stays. An empty name
     /// clears it, and the effort `default` leaves the choice to the
-    /// provider. While a request or call is in flight, changes apply at the
-    /// next step before the next request.
+    /// provider. Name changes commit immediately; while a request or call is
+    /// in flight, other changes apply at the next step before the next request.
     ///
     /// A `profile` is one of `Profiles`, or empty for the default: the
     /// session goes on as the owner's configuration says of that profile
@@ -307,7 +353,9 @@ pub enum Up {
         shell: Option<Launch>,
         switch: Option<Switch>,
     },
-    /// Summarize the context now. `Done` or `Failed` answers by `tag`.
+    /// Summarize the context now when idle, resting, or in reply backoff, and
+    /// otherwise stage compaction for the next step boundary. `Done` or
+    /// `Failed` answers by `tag`.
     Compact {
         tag: u64,
         session: String,
@@ -353,10 +401,14 @@ pub enum Up {
 /// What comes down to a client.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum Down {
     /// The answer to `Hello`. A client of another version leaves.
     Hello {
         version: u32,
+        /// The configuration file path the owner is running with, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
     },
     /// Sessions that are new to the list, or changed.
     Briefs {
@@ -637,33 +689,50 @@ pub struct Stream {
     pub text: String,
     /// The arguments of a call are arriving.
     pub calling: bool,
+    /// Tool names observed in arriving calls, in order, bounded by [`STREAM_CALLS_LIMIT`].
+    pub calls: Vec<String>,
 }
 
 impl Stream {
     pub fn is_empty(&self) -> bool {
-        self.reasoning.is_empty() && self.text.is_empty() && !self.calling
+        self.reasoning.is_empty() && self.text.is_empty() && !self.calling && self.calls.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 
     pub fn live(&mut self, live: &Live) {
         match live {
             Live::Delta(Delta::Reasoning(more)) => self.reasoning.push_str(more),
             Live::Delta(Delta::Text(more)) => self.text.push_str(more),
-            Live::Delta(Delta::Call) => self.calling = true,
-            Live::Dropped => *self = Self::default(),
+            Live::Delta(Delta::Call(name)) => {
+                self.calling = true;
+
+                if let Some(name) = name {
+                    let trimmed = name.trim();
+
+                    if !trimmed.is_empty() && self.calls.len() < STREAM_CALLS_LIMIT {
+                        let bounded = text::prefix(trimmed, STREAM_CALL_NAME_LIMIT).to_owned();
+                        self.calls.push(bounded);
+                    }
+                }
+            }
+            Live::Dropped => self.clear(),
             Live::Asked { .. } => {}
         }
     }
 
-    /// The reply became a record, or the turn ended without one.
+    /// The reply became a record, the context was edited, or the turn ended without one.
     pub fn record(&mut self, record: &Record) {
         let over = match record {
             Record::Message { message, .. } => message.role == Role::Assistant,
-            Record::Done(_) => true,
+            Record::Done(_) | Record::Edit(_) => true,
             _ => false,
         };
 
         if over {
-            *self = Self::default();
+            self.clear();
         }
     }
 
@@ -677,8 +746,12 @@ impl Stream {
         if !self.text.is_empty() {
             events.push(Live::Delta(Delta::Text(self.text.clone())));
         }
-        if self.calling {
-            events.push(Live::Delta(Delta::Call));
+        if !self.calls.is_empty() {
+            for name in &self.calls {
+                events.push(Live::Delta(Delta::Call(Some(name.clone()))));
+            }
+        } else if self.calling {
+            events.push(Live::Delta(Delta::Call(None)));
         }
         events
     }

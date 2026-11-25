@@ -7,7 +7,12 @@ use crate::{
     composer_paint::left_room,
     page::{self, Zoom, lines::live::Live},
 };
-use lh_front::{Line, border::Part, line::Style, width::columns};
+use lh_front::{
+    Line,
+    border::Part,
+    line::{Style, safe},
+    width::columns,
+};
 
 impl App {
     /// What stands on the border, in the order the columns go: what the
@@ -27,93 +32,140 @@ impl App {
         )
     }
 
-    /// What the border says at its right: the answers where there are any,
-    /// else the parts the file lists that fit after the identity.
+    /// What the border says at its right: the answers or draft state where
+    /// there are any, followed by phase and profile details in muted style
+    /// when width allows.
     fn right(&self, identity: &Line, width: usize) -> Line {
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
         let phase = live.phase(self.now_ms);
+        let room = width.saturating_sub(columns(&identity.text()) + 1);
 
-        // The answers take the whole width: they are what the person is to
-        // do next, and the left keeps what their room holds whole.
-        if let Some(mut does) = self.does() {
-            does.extend(phase);
-            // The first part is said even where it has to be cut.
-            let parts = fitting(&does, width).max(1);
+        let mut muted: Vec<(Style, String)> = phase
+            .iter()
+            .cloned()
+            .map(|text| (Style::Muted, text))
+            .collect();
+        muted.extend(self.runs().into_iter().map(|text| (Style::Muted, text)));
 
-            return badge(Style::Ask, &does[..parts]);
+        // The answers take priority over identity: they are what the person is
+        // to do next, and muted phase/runs follow when space allows.
+        if let Some((style, does)) = self.does() {
+            let mut parts: Vec<(Style, String)> =
+                does.into_iter().map(|text| (style, text)).collect();
+            let does_len = parts.len();
+            let does_fit = fitting(&parts, width).max(1);
+
+            if does_fit < does_len {
+                return badge(&parts[..does_fit]);
+            }
+
+            // Phase may use remaining full width; profile details only use room
+            // left beside identity so the session name is not pushed out.
+            let mut rest = muted.into_iter();
+            if phase.is_some()
+                && let Some(phase_part) = rest.next()
+            {
+                parts.push(phase_part);
+                if columns(&badge(&parts).text()) > width {
+                    parts.pop();
+                    return badge(&parts);
+                }
+            }
+
+            for part in rest {
+                parts.push(part);
+                if columns(&badge(&parts).text()) > room {
+                    parts.pop();
+                    break;
+                }
+            }
+
+            return badge(&parts);
         }
 
         // Work already appears in history. Its phase takes precedence over
         // profile details, which keep their usual space when they fit.
-        let room = width.saturating_sub(columns(&identity.text()) + 1);
         let has_phase = usize::from(phase.is_some());
-        let mut runs: Vec<String> = phase.into_iter().collect();
-        runs.extend(self.runs());
 
-        badge(Style::Muted, &runs[..fitting(&runs, room).max(has_phase)])
+        badge(&muted[..fitting(&muted, room).max(has_phase)])
     }
 
     /// What the next key or sending the draft does, where that is not
-    /// plain: the most telling part first.
-    fn does(&self) -> Option<Vec<String>> {
+    /// plain: the most telling part first, with its emphasis style.
+    fn does(&self) -> Option<(Style, Vec<String>)> {
         let chord = |action, focus| self.chord(action, focus);
         let draft = self.view.composer.text();
 
         if self.focus() == Focus::Question {
+            let later = if self.review.is_some() {
+                "close"
+            } else {
+                "later"
+            };
             let answers = [
                 (Action::Allow, "allow"),
                 (Action::Deny, "deny"),
-                (Action::Later, "later"),
+                (Action::Later, later),
             ];
-            let keys = answers.iter().filter_map(|(action, word)| {
-                let key = chord(*action, Focus::Question)?;
+            let keys: Vec<_> = answers
+                .iter()
+                .filter_map(|(action, word)| {
+                    let key = chord(*action, Focus::Question)?;
 
-                Some(format!("{key} {word}"))
-            });
+                    Some(format!("{key} {word}"))
+                })
+                .collect();
 
-            return Some(keys.collect());
+            return (!keys.is_empty()).then_some((Style::Ask, keys));
         }
 
-        // A question can still be waiting without having the keys: the
-        // key that reads it whole is said with it, where it fits.
+        // A question can still be waiting without having the keys.
         let deferred = self.queued().len();
         if deferred > 0 {
             let label = match deferred {
                 1 => "approval deferred".into(),
                 n => format!("approval deferred ({n})"),
             };
-            let mut waiting = vec![label];
 
-            if let Some(key) = chord(Action::Review, self.focus()) {
-                waiting.push(format!("{key} review"));
-            }
-
-            return Some(waiting);
+            return Some((Style::Ask, vec![label]));
         }
 
         // A draft that names files: they go with it.
         let files = self.mentioned(draft).len();
 
-        (files > 0).then(|| vec![format!("sends {} along", page::count(files, "file"))])
+        (files > 0).then(|| {
+            (
+                Style::Muted,
+                vec![format!("sends {} along", page::count(files, "file"))],
+            )
+        })
     }
 
     /// What the border says of the session at its right, each part the file
-    /// lists that has something to say. As a file that says nothing has it:
-    /// what the session runs on, which is its profile, naming the model.
+    /// lists that has something to say, plus staged mid-turn changes.
     fn runs(&self) -> Vec<String> {
         let glance = &self.view.mirror.glance;
+        let pending = &self.view.mirror.runtime.pending;
 
         let says = |part: &Part| match part {
             Part::Zoom => (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
-            Part::Profile => (!glance.profile.is_empty()).then(|| glance.profile.clone()),
+            Part::Profile => crate::profile_status(&self.view.mirror),
             Part::Model => (!glance.model.is_empty()).then(|| glance.model.clone()),
-
-            Part::Effort => glance.effort.map(|effort| effort.label().to_owned()),
-
+            Part::Effort => crate::effort_status(&self.view.mirror),
             Part::Cache => self.cache(),
         };
 
-        self.origin.border.iter().filter_map(says).collect()
+        let mut parts = Vec::new();
+        if pending.compact {
+            parts.push("compacting next".into());
+        }
+        parts.extend(self.origin.border.iter().filter_map(says));
+        let shows_profile = self.origin.border.contains(&Part::Profile);
+        let shows_effort = self.origin.border.contains(&Part::Effort);
+        if crate::has_unshown_pending_settings(&self.view.mirror, shows_profile, shows_effort) {
+            parts.push("settings pending".into());
+        }
+        parts
     }
 
     /// For how long the provider still has the context, to the minute, or
@@ -138,17 +190,35 @@ impl App {
 }
 
 /// How many of `parts`, from the first, `width` columns hold as a badge.
-fn fitting(parts: &[String], width: usize) -> usize {
+fn fitting(parts: &[(Style, String)], width: usize) -> usize {
     (1..=parts.len())
-        .take_while(|count| columns(&badge(Style::Muted, &parts[..*count]).text()) <= width)
+        .take_while(|count| columns(&badge(&parts[..*count]).text()) <= width)
         .count()
 }
 
 /// The parts as they stand on the border, and nothing for none.
-fn badge(style: Style, parts: &[String]) -> Line {
+fn badge(parts: &[(Style, String)]) -> Line {
     if parts.is_empty() {
         return Line::default();
     }
 
-    Line::new(style, &format!(" {} ", parts.join(" · "))).and(Style::Chrome, "─".into())
+    let mut line = Line::default();
+    let mut style = parts[0].0;
+    let mut text = format!(" {}", safe(&parts[0].1));
+
+    for (next_style, part) in &parts[1..] {
+        let part = safe(part);
+
+        if *next_style == style {
+            text.push_str(" · ");
+            text.push_str(&part);
+        } else {
+            line = line.and(style, text);
+            style = *next_style;
+            text = format!(" · {part}");
+        }
+    }
+
+    text.push(' ');
+    line.and(style, text).and(Style::Chrome, "─".into())
 }

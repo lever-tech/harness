@@ -1,6 +1,6 @@
 //! Resolved input files and the executor's common non-streaming result envelope.
 use super::Settings;
-use crate::registry::agents::{Answer, Body, Section};
+use crate::registry::agents::{self, Answer, Body, Section};
 use lh_core::{
     conversation::{Message, Status},
     error::Result,
@@ -30,19 +30,19 @@ pub(super) fn agent(
     store: Option<&str>,
     started: Moment,
     given: std::result::Result<Answer, String>,
-) -> Result<Message> {
-    let (code, text, value, parts) = match given {
-        Err(error) => (1, error, None, Vec::new()),
-        Ok(Answer::Plain(text)) => (0, text, None, Vec::new()),
-        Ok(Answer::Wait { preface, sections }) => {
-            let (text, value, parts) = render_wait(
-                &settings.directory,
-                number,
-                store,
-                preface.as_deref(),
-                &sections,
-            )?;
-            (0, text, value, parts)
+) -> Result<(Message, Vec<String>)> {
+    let (code, text, value, parts, undelivered) = match given {
+        Err(error) => (1, error, None, Vec::new(), Vec::new()),
+        Ok(Answer::Plain(text)) => (0, text, None, Vec::new(), Vec::new()),
+        Ok(Answer::Wait { sections }) => {
+            let rendered = render_wait(&settings.directory, number, store, &sections)?;
+            (
+                0,
+                rendered.text,
+                rendered.value,
+                rendered.parts,
+                rendered.undelivered,
+            )
         }
     };
     let output_bytes = match &value {
@@ -61,7 +61,7 @@ pub(super) fn agent(
         started_ms: Some(settings.clock.wall_ms().saturating_sub(elapsed)),
         ..lh_core::conversation::ToolResult::new(Status::Exited)
     };
-    Ok(Message::tool(id, result, text))
+    Ok((Message::tool(id, result, text), undelivered))
 }
 
 /// Stores `bytes` in the session's `objects/`, opened on first use.
@@ -78,16 +78,28 @@ pub(super) fn put(
     store.put(bytes, limit, Kind::Bytes)
 }
 
+struct RenderedWait {
+    text: String,
+    value: Option<Ref>,
+    parts: Vec<Part>,
+    undelivered: Vec<String>,
+}
+
 fn render_wait(
     directory: &Path,
     number: usize,
     store: Option<&str>,
-    preface: Option<&str>,
     sections: &[Section],
-) -> Result<(String, Option<Ref>, Vec<Part>)> {
+) -> Result<RenderedWait> {
     if let [section] = sections {
-        debug_assert!(preface.is_none(), "single-child wait cannot have a preface");
-        return render_single_wait(directory, number, store, OUTPUT_BYTES, section);
+        let (text, value, parts) =
+            render_single_wait(directory, number, store, OUTPUT_BYTES, section)?;
+        return Ok(RenderedWait {
+            text,
+            value,
+            parts,
+            undelivered: Vec::new(),
+        });
     }
 
     debug_assert!(
@@ -96,66 +108,51 @@ fn render_wait(
     );
 
     let mut objects = None;
-    let mut text = String::new();
-    if let Some(preface) = preface {
-        text.push_str(preface);
-    }
-
     let mut parts = Vec::new();
+    let mut undelivered = Vec::new();
     let mut remaining = OUTPUT_BYTES;
     let mut left = sections
         .iter()
         .filter(|section| matches!(section.body, Some(Body::Answer(_))))
         .count();
 
-    for (index, section) in sections.iter().enumerate() {
-        if index > 0 || preface.is_some() {
-            text.push_str("\n\n");
+    let text = agents::format_wait(sections, |section, answer| -> Result<String> {
+        let share = remaining / left;
+        left -= 1;
+
+        // Past `PARTS_LIMIT` an answer is not stored: only a single-child `wait` gives it.
+        let stored = parts.len() < PARTS_LIMIT;
+        if stored {
+            let value = put(&mut objects, directory, answer.as_bytes(), VALUE_LIMIT)?;
+            parts.push(Part {
+                name: section.name.clone(),
+                value,
+            });
         }
-        text.push_str(&section.header);
 
-        match &section.body {
-            None => {}
-            Some(Body::Note(note)) => {
-                text.push('\n');
-                text.push_str(note);
-            }
-            Some(Body::Answer(answer)) => {
-                let share = remaining / left;
-                left -= 1;
-                text.push('\n');
-
-                // Past `PARTS_LIMIT` an answer is not stored: only `wait` gives it.
-                let stored = parts.len() < PARTS_LIMIT;
-                if stored {
-                    let value = put(&mut objects, directory, answer.as_bytes(), VALUE_LIMIT)?;
-                    parts.push(Part {
-                        name: section.name.clone(),
-                        value,
-                    });
-                }
-
-                if answer.len() <= share {
-                    text.push_str(answer);
-                    remaining -= answer.len();
-                } else if !stored {
-                    text.push_str(&format!(
-                        "[{} bytes omitted; {{\"wait\": [\"{}\"]}} gives the whole answer]",
-                        answer.len(),
-                        section.name
-                    ));
-                } else {
-                    let reference = format!("{number}/{}", section.name);
-                    let keep = if share < MIN_INLINE_SHARE { 0 } else { share };
-                    remaining -= keep;
-                    text.push_str(&view(answer, keep, &reference));
-                }
-            }
+        if answer.len() <= share {
+            remaining -= answer.len();
+            Ok(answer.to_owned())
+        } else if !stored {
+            undelivered.push(section.name.clone());
+            Ok(format!(
+                "[{} bytes omitted; wait alone for full answer]",
+                answer.len()
+            ))
+        } else {
+            let reference = format!("{number}/{}", section.name);
+            let keep = if share < MIN_INLINE_SHARE { 0 } else { share };
+            remaining -= keep;
+            Ok(view(answer, keep, &reference))
         }
-    }
+    })?;
 
-    text.push('\n');
-    Ok((text, None, parts))
+    Ok(RenderedWait {
+        text,
+        value: None,
+        parts,
+        undelivered,
+    })
 }
 
 fn render_single_wait(
@@ -165,6 +162,10 @@ fn render_single_wait(
     keep: usize,
     section: &Section,
 ) -> Result<(String, Option<Ref>, Vec<Part>)> {
+    debug_assert!(
+        !matches!(section.body, Some(Body::AlreadyGiven)),
+        "single-child wait never suppresses its answer as already given"
+    );
     let mut text = section.header.clone();
     let value = match &section.body {
         Some(Body::Answer(answer)) => {
@@ -177,12 +178,7 @@ fn render_single_wait(
             }
             Some(value)
         }
-        Some(Body::Note(note)) => {
-            text.push('\n');
-            text.push_str(note);
-            None
-        }
-        None => None,
+        Some(Body::AlreadyGiven) | None => None,
     };
 
     text.push('\n');
@@ -306,11 +302,10 @@ mod tests {
     fn store_on_running_single_child_does_not_claim_stored_or_touch_objects() {
         let dir = lh_testkit::tempdir();
 
-        let (text, value, parts) = render_wait(
+        let rendered = render_wait(
             dir.path(),
             1,
             Some("saved"),
-            None,
             &[Section {
                 name: "a".into(),
                 header: "a (reviewer): running".into(),
@@ -318,9 +313,10 @@ mod tests {
             }],
         )
         .unwrap();
-        assert!(value.is_none());
-        assert!(parts.is_empty());
-        assert_eq!(text, "a (reviewer): running\n");
+        assert!(rendered.value.is_none());
+        assert!(rendered.parts.is_empty());
+        assert!(rendered.undelivered.is_empty());
+        assert_eq!(rendered.text, "a (reviewer): running\n");
         assert!(!dir.path().join("objects").exists());
     }
 
@@ -347,9 +343,21 @@ mod tests {
             })
             .collect();
 
-        let (text, value, parts) = render_wait(dir.path(), 7, None, None, &sections).unwrap();
+        let RenderedWait {
+            text,
+            value,
+            parts,
+            undelivered,
+        } = render_wait(dir.path(), 7, None, &sections).unwrap();
         assert!(value.is_none());
         assert_eq!(parts.len(), PARTS_LIMIT);
+        assert_eq!(
+            undelivered,
+            vec![
+                format!("child_{PARTS_LIMIT}"),
+                format!("child_{}", PARTS_LIMIT + 1),
+            ]
+        );
         assert_eq!(parts[0].name, "child_0");
         assert_eq!(
             parts[PARTS_LIMIT - 1].name,
@@ -368,7 +376,7 @@ mod tests {
         // Beyond PARTS_LIMIT an answer is only a pointer to `wait`.
         let child_16 = format!(
             "\n\nchild_16 (reviewer): done · 1 turn\n\
-             [{} bytes omitted; {{\"wait\": [\"child_16\"]}} gives the whole answer]\n\n",
+             [{} bytes omitted; wait alone for full answer]\n\n",
             big.len()
         );
         assert!(text.contains(&child_16), "{text}");
@@ -409,5 +417,57 @@ mod tests {
         };
         let err = input(&settings, &[oversized], "stdin").unwrap_err();
         assert_eq!(err.name(), "ValueLimit");
+    }
+
+    #[test]
+    fn multi_child_wait_groups_already_given_and_keeps_header_only_lines_compact() {
+        let dir = lh_testkit::tempdir();
+        let sections = vec![
+            Section {
+                name: "old1".into(),
+                header: "old1 (reviewer): done · 1 turn".into(),
+                body: Some(Body::AlreadyGiven),
+            },
+            Section {
+                name: "run1".into(),
+                header: "run1 (reviewer): running · thinking · 0 turns".into(),
+                body: None,
+            },
+            Section {
+                name: "run2".into(),
+                header: "run2 (reviewer): running · thinking · 0 turns".into(),
+                body: None,
+            },
+            Section {
+                name: "fresh".into(),
+                header: "fresh (reviewer): done · 1 turn".into(),
+                body: Some(Body::Answer(Arc::from("done now"))),
+            },
+            Section {
+                name: "old2".into(),
+                header: "old2 (reviewer): done · 1 turn".into(),
+                body: Some(Body::AlreadyGiven),
+            },
+        ];
+
+        let RenderedWait {
+            text,
+            value,
+            parts,
+            undelivered,
+        } = render_wait(dir.path(), 3, None, &sections).unwrap();
+        assert!(undelivered.is_empty());
+        assert!(value.is_none());
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "fresh");
+        assert_eq!(
+            text,
+            concat!(
+                "run1 (reviewer): running · thinking · 0 turns\n",
+                "run2 (reviewer): running · thinking · 0 turns\n\n",
+                "fresh (reviewer): done · 1 turn\ndone now\n\n",
+                "already given: old1, old2\n",
+            )
+        );
     }
 }

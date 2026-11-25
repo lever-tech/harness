@@ -119,6 +119,11 @@ impl Server {
         &self.path
     }
 
+    /// Sets the resolved configuration file path advertised in `Down::Hello`.
+    pub fn set_config(&self, config: impl Into<String>) {
+        self.house.set_config(config);
+    }
+
     /// Readiness for accepting, without changing either socket half's framing.
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.bound
@@ -517,9 +522,15 @@ mod tests {
         assert!(down.send(sized_down(BACKLOG / 2)));
         assert!(down.send(sized_down(BACKLOG / 2)));
         assert_eq!(control.queued.load(Ordering::Acquire), BACKLOG);
-        assert!(!down.send(Down::Hello { version: 1 }));
+        assert!(!down.send(Down::Hello {
+            version: 1,
+            config: None
+        }));
         assert!(!control.alive.load(Ordering::Acquire));
-        assert!(!down.send(Down::Hello { version: 1 }));
+        assert!(!down.send(Down::Hello {
+            version: 1,
+            config: None
+        }));
         // Even at the bound, closing is always accepted and ordered last.
         queue.send(None).unwrap();
         assert!(replies.recv().unwrap().is_some());
@@ -555,7 +566,10 @@ mod tests {
         let mut down = queue_sink(&control, queue.clone());
         // Offer the entire burst before either transport half can run.
         for version in 0..10_000 {
-            assert!(down.send(Down::Hello { version }));
+            assert!(down.send(Down::Hello {
+                version,
+                config: None
+            }));
         }
         assert!(control.queued.load(Ordering::Acquire) < BACKLOG);
         queue.send(None).unwrap();
@@ -568,7 +582,14 @@ mod tests {
         });
         // One byte per read forces slow, fragmented consumption without sleeps.
         for version in 0..10_000 {
-            let expected = encode(&Down::Hello { version }, LINE_LIMIT).unwrap();
+            let expected = encode(
+                &Down::Hello {
+                    version,
+                    config: None,
+                },
+                LINE_LIMIT,
+            )
+            .unwrap();
             for byte in expected {
                 let mut received = [0];
                 remote.read_exact(&mut received).unwrap();

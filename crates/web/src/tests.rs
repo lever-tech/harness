@@ -125,7 +125,10 @@ fn brief(id: &str) -> Brief {
 }
 
 fn hello() -> Down {
-    Down::Hello { version: VERSION }
+    Down::Hello {
+        version: VERSION,
+        config: None,
+    }
 }
 
 fn briefs(list: Vec<Brief>) -> Down {
@@ -406,7 +409,7 @@ fn only_an_accepted_record_names_the_successors_of_live_blocks() {
     };
     page.down(&live(Delta::Reasoning("Thought".into())));
     page.down(&live(Delta::Text("Answer".into())));
-    page.down(&live(Delta::Call));
+    page.down(&live(Delta::Call(None)));
     let answer = page.down(&record(2, reply()));
     assert_eq!(
         answer["recorded"],
@@ -467,6 +470,7 @@ fn a_page_that_speaks_another_version_is_not_sent_anything_more() {
 
     let answer = page.down(&Down::Hello {
         version: VERSION + 1,
+        config: None,
     });
 
     assert_eq!(answer["state"]["connection"], "incompatible");
@@ -1733,7 +1737,7 @@ fn calling_preview_uses_shared_statement_without_web_override() {
     let answer = page.down(&Down::Event {
         session: SESSION.into(),
         event: Event::Live(lh_session::machine::Live::Delta(
-            lh_session::machine::Delta::Call,
+            lh_session::machine::Delta::Call(None),
         )),
     });
     let calling = blocks(&answer)
@@ -1741,6 +1745,18 @@ fn calling_preview_uses_shared_statement_without_web_override() {
         .find(|b| b["id"] == "calling")
         .expect("calling block");
     assert_eq!(calling["head"], "call");
+
+    let named = page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Live(lh_session::machine::Live::Delta(
+            lh_session::machine::Delta::Call(Some("shell".into())),
+        )),
+    });
+    let calling = blocks(&named)
+        .into_iter()
+        .find(|b| b["id"] == "calling")
+        .expect("named calling block");
+    assert_eq!(calling["head"], "call · shell");
 }
 
 #[test]
@@ -1927,6 +1943,34 @@ fn the_meta_line_says_what_the_terminal_border_does() {
             format!("{line} · cold $0.12{zoom} · settings pending")
         );
     }
+
+    // Staged mid-turn compaction surfaces in meta alongside pending settings.
+    let compact_runtime = Runtime {
+        context_used: Some(12_000),
+        context_tokens: Some(200_000),
+        pending: lh_session::protocol::PendingGlance {
+            compact: true,
+            ..Default::default()
+        },
+        ..Runtime::default()
+    };
+    let compact_head = Event::Head {
+        next: 0,
+        glance: Box::new(Glance {
+            profile: "dev".into(),
+            model: "claude-opus".into(),
+            effort: Some(Effort::High),
+            ..Glance::default()
+        }),
+        status: None,
+        runtime: compact_runtime,
+        catchup: Vec::new(),
+    };
+    let compacted = page.down(&event(SESSION, compact_head));
+    assert_eq!(
+        meta(compacted),
+        "dev · claude-opus · high · 12k/200k · compacting next"
+    );
 }
 
 #[test]
@@ -2386,4 +2430,265 @@ fn ancestor_sessions_queue_descendant_approvals_and_route_answers_to_each_child(
         lost["state"]["notice"]
     );
     assert_eq!(lost["state"]["question"], Value::Null);
+}
+
+#[test]
+fn web_switch_commands_reflect_and_revert_staged_mid_turn_switches() {
+    use lh_core::record::Switch;
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+
+    let mut glance = Glance::default();
+    glance
+        .held
+        .insert("mcp".into(), vec!["jira".into(), "slack".into()]);
+    glance.off.insert("mcp".into(), ["slack".to_owned()].into());
+
+    // Stage mid-turn switches: `jira` off, `slack` on.
+    let runtime = Runtime {
+        defers_settings: true,
+        pending_settings: true,
+        pending: PendingGlance {
+            switches: vec![
+                Switch {
+                    tool: "mcp".into(),
+                    name: "jira".into(),
+                    on: false,
+                },
+                Switch {
+                    tool: "mcp".into(),
+                    name: "slack".into(),
+                    on: true,
+                },
+            ],
+            ..PendingGlance::default()
+        },
+        ..Runtime::default()
+    };
+    page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime,
+            catchup: Vec::new(),
+        },
+    ));
+
+    // Listing `/mcp` shows "(next)" labels reflecting staged effective states.
+    let listed = run(&mut page, "mcp", None);
+    assert_eq!(
+        listed["ask"]["choices"],
+        json!([
+            ["jira · off (next)", "jira"],
+            ["slack · on (next)", "slack"],
+        ])
+    );
+
+    // Toggling `jira` again reverts it back to `on: true` (opposite of staged `false`).
+    let reverted = run(&mut page, "mcp", Some("jira"));
+    let set_ups = sent(&reverted, "set");
+    assert_eq!(set_ups.len(), 1);
+    assert_eq!(
+        set_ups[0]["switch"],
+        json!({"tool": "mcp", "name": "jira", "on": true})
+    );
+
+    // Toggling `slack` again reverts it back to `on: false` (opposite of staged `true`).
+    let reverted = run(&mut page, "mcp", Some("slack"));
+    let set_ups = sent(&reverted, "set");
+    assert_eq!(set_ups.len(), 1);
+    assert_eq!(
+        set_ups[0]["switch"],
+        json!({"tool": "mcp", "name": "slack", "on": false})
+    );
+}
+
+#[test]
+fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
+    use lh_core::{model::Effort, record::Switch};
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+
+    let mut glance = Glance {
+        profile: "dev".into(),
+        model: "claude-opus".into(),
+        effort: Some(Effort::High),
+        ..Glance::default()
+    };
+    glance.held.insert("mcp".into(), vec!["slack".into()]);
+
+    // Stage profile + effort mid-turn without other pending settings.
+    let headed = page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Runtime {
+                can_compact: true,
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    profile: Some("fast".into()),
+                    effort: Some(Some(Effort::Max)),
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+    assert_eq!(
+        headed["state"]["meta"],
+        "dev → fast · claude-opus · high → max"
+    );
+
+    // Effort choices annotate `now` and `next`.
+    let effort_ask = run(&mut page, "effort", None);
+    let choices = effort_ask["ask"]["choices"].as_array().unwrap();
+    assert!(choices.contains(&json!(["high · now", "high"])));
+    assert!(choices.contains(&json!(["max · next", "max"])));
+    assert!(choices.contains(&json!(["low", "low"])));
+
+    // Profile choices annotate `now` and `next`.
+    let asked = run(&mut page, "profile", None);
+    let tag = sent(&asked, "profiles")[0]["tag"].as_u64().unwrap();
+    let listed = page.down(&Down::Profiles {
+        tag,
+        profiles: vec!["dev".into(), "fast".into(), "other".into()],
+    });
+    assert_eq!(
+        listed["ask"]["choices"],
+        json!([
+            ["dev · now", "dev"],
+            ["fast · next", "fast"],
+            ["other", "other"],
+        ])
+    );
+
+    // Deferred notices for mid-turn settings and compact, but not rename.
+    assert_eq!(
+        run(&mut page, "effort", Some("low"))["state"]["notice"],
+        "taken on the next request"
+    );
+    assert_eq!(
+        run(&mut page, "profile", Some("other"))["state"]["notice"],
+        "taken on the next request"
+    );
+    assert_eq!(
+        run(&mut page, "mcp", Some("slack"))["state"]["notice"],
+        "taken on the next request"
+    );
+    assert_eq!(
+        run(&mut page, "name", Some("renamed"))["state"]["notice"],
+        Value::Null
+    );
+    assert_eq!(
+        run(&mut page, "compact", Some(""))["state"]["notice"],
+        "compacts on the next request"
+    );
+
+    // Additional non-inline pending settings (switches) keep "settings pending" in meta.
+    let with_switch = page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Runtime {
+                can_compact: false,
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    profile: Some("fast".into()),
+                    switches: vec![Switch {
+                        tool: "mcp".into(),
+                        name: "slack".into(),
+                        on: false,
+                    }],
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+    assert_eq!(
+        with_switch["state"]["meta"],
+        "dev → fast · claude-opus · high · settings pending"
+    );
+    // Compact does not promise deferral when `can_compact` is false.
+    assert_eq!(
+        run(&mut page, "compact", Some(""))["state"]["notice"],
+        Value::Null
+    );
+
+    // Reverted mid-turn switch alongside staged profile/effort does not show "settings pending".
+    let reverted_switch = page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    profile: Some("fast".into()),
+                    switches: vec![Switch {
+                        tool: "mcp".into(),
+                        name: "slack".into(),
+                        on: true,
+                    }],
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+    assert_eq!(
+        reverted_switch["state"]["meta"],
+        "dev → fast · claude-opus · high"
+    );
+
+    // Reverted profile/effort back to committed values while pending_settings stays true
+    // does not spuriously show "settings pending".
+    let reverted_all = page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    profile: Some("dev".into()),
+                    effort: Some(Some(Effort::High)),
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+    assert_eq!(reverted_all["state"]["meta"], "dev · claude-opus · high");
+
+    // Offline preserves the connection-lost notice instead of deferred notices.
+    page.act(json!({"type": "lost"}));
+    assert_eq!(
+        run(&mut page, "effort", Some("low"))["state"]["notice"],
+        "not updated: there is no connection"
+    );
+    assert_eq!(
+        run(&mut page, "compact", Some(""))["state"]["notice"],
+        "not compacted: there is no connection"
+    );
 }

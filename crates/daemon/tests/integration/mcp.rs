@@ -283,7 +283,7 @@ fn frozen_load_store_and_capture_limits() {
     let message = fixture.run(json!({"tool":"echo","arguments":{"text":long}}));
     let content = message.content.as_deref().unwrap();
     assert!(
-        content.contains("omitted; \"2\" holds the whole output: read parts as stdin"),
+        content.contains("omitted; full output in \"2\""),
         "{content}"
     );
     assert!(content.len() < long.len(), "{}", content.len());
@@ -447,3 +447,150 @@ fn oversized_answer_keeps_prefix_and_server() {
 
 #[path = "mcp/values.rs"]
 mod values;
+
+/// A failing local stdio MCP server (e.g. exiting on startup or rejecting initialize)
+/// must propagate immediately from `tools(false)` without re-spawning for `call_raw`.
+#[test]
+fn failing_stdio_server_is_not_spawned_twice_on_tool_call() {
+    let root = tempdir();
+    let counter = root.path().join("spawns");
+    let script = root.path().join("fail-mcp.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\necho x >> \"{}\"\nexit 1\n", counter.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let path = root.path().join("config.json");
+    let mut p = profile("m", "http://127.0.0.1:1");
+    p["mcp"] = json!(["servers/broken"]);
+    write(
+        &path,
+        json!({
+            "default": "fixture",
+            "servers": {"broken": {"command": [script]}},
+            "profiles": {"fixture": p},
+        }),
+    );
+
+    let config = Config::load(&path, None).unwrap();
+    let clock = Clock::test(None);
+    let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
+    let workers = Host::new(config, root.path(), &opening[0], clock);
+    let dir = Directory::open(root.path()).unwrap();
+    let (mut actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
+
+    let call = Job {
+        grant: actor.machine().state().grant().unwrap().clone(),
+        request: ToolRequest::Mcp(McpCall {
+            tool_call_id: "call-broken".into(),
+            arguments: Arc::new(McpArguments {
+                server: "broken".into(),
+                tool: Some("echo".into()),
+                arguments: Some(serde_json::Map::new()),
+                load: None,
+                store: None,
+                timeout: None,
+            }),
+        }),
+        ordinal: 0,
+        loads: Vec::new(),
+    };
+    let back = actor.handle();
+    actor.workers().run(call, back);
+
+    let Mail::Input(Input::Ran { call, ran }) = mailbox.recv_timeout(lh_testkit::HANG).unwrap()
+    else {
+        panic!("expected terminal MCP input");
+    };
+    assert_eq!(call, "call-broken");
+    let message = ran.unwrap();
+    assert_eq!(
+        message.result.as_ref().unwrap().error.as_deref(),
+        Some("ServerFailed")
+    );
+    let spawns = fs::read_to_string(&counter).unwrap();
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "failing stdio MCP server should only be spawned once, got: {spawns:?}"
+    );
+}
+
+#[test]
+fn stdio_server_rejecting_initialize_with_jsonrpc_error_is_not_spawned_twice() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir();
+    let counter = root.path().join("init-err-spawns");
+    let script = root.path().join("reject-init.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho x >> '{}'\nread -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32603,\"message\":\"bad init\"}}}}'\n",
+            counter.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = root.path().join("config.json");
+    let mut p = profile("m", "http://127.0.0.1:1");
+    p["mcp"] = json!(["servers/broken"]);
+    write(
+        &path,
+        json!({
+            "default": "fixture",
+            "servers": {"broken": {"command": [script]}},
+            "profiles": {"fixture": p},
+        }),
+    );
+
+    let config = Config::load(&path, None).unwrap();
+    let clock = Clock::test(None);
+    let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
+    let workers = Host::new(config, root.path(), &opening[0], clock);
+    let dir = Directory::open(root.path()).unwrap();
+    let (mut actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
+
+    let call = Job {
+        grant: actor.machine().state().grant().unwrap().clone(),
+        request: ToolRequest::Mcp(McpCall {
+            tool_call_id: "call-init-err".into(),
+            arguments: Arc::new(McpArguments {
+                server: "broken".into(),
+                tool: Some("echo".into()),
+                arguments: Some(serde_json::Map::new()),
+                load: None,
+                store: None,
+                timeout: None,
+            }),
+        }),
+        ordinal: 0,
+        loads: Vec::new(),
+    };
+    let back = actor.handle();
+    actor.workers().run(call, back);
+
+    let Mail::Input(Input::Ran { call, ran }) = mailbox.recv_timeout(lh_testkit::HANG).unwrap()
+    else {
+        panic!("expected terminal MCP input");
+    };
+    assert_eq!(call, "call-init-err");
+    let message = ran.unwrap();
+    assert_eq!(
+        message.result.as_ref().unwrap().error.as_deref(),
+        Some("ServerFailed")
+    );
+    let spawns = fs::read_to_string(&counter).unwrap();
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "stdio server rejecting initialize should only be spawned once, got: {spawns:?}"
+    );
+}

@@ -632,3 +632,38 @@ fn multiple_message_deltas_nullable_stop_reason_and_context_window_exceeded() {
     overflow.extend(end("model_context_window_exceeded"));
     assert_eq!(decoded(&overflow).unwrap_err().name(), Error::CONTEXT_TOO_LARGE);
 }
+
+#[test]
+fn incomplete_stop_reasons_preserve_detail_and_tool_use_records_call_names() {
+    for reason in ["max_tokens", "pause_turn"] {
+        let mut values = vec![start(json!([]))];
+        values.extend(block(0, json!({"type":"text","text":"cut"}), &[]));
+        values.extend(end(reason));
+
+        let err = decoded(&values).unwrap_err();
+        assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
+        assert!(
+            err.facts()
+                .contains(&crate::error::Fact::Detail("reason", reason.into())),
+            "{reason}"
+        );
+    }
+
+    let mut values = vec![start(json!([]))];
+    values.extend(block(
+        0,
+        json!({"type":"tool_use","id":"t1","name":"shell","input":{}}),
+        &[json!({"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"})],
+    ));
+    values.extend(block(
+        1,
+        json!({"type":"tool_use","id":"t2","name":"mcp","input":{}}),
+        &[json!({"type":"input_json_delta","partial_json":"{}"})],
+    ));
+    values.extend(end("tool_use"));
+
+    let (dec, res) = decode(&values);
+    res.unwrap();
+    assert_eq!(dec.out().calls, ["shell", "mcp"]);
+    dec.result().unwrap();
+}

@@ -2,7 +2,7 @@
 //! of a transient failure inside the budget.
 use super::{
     Delta, Effect, Exchange, Interrupt, Live, Machine, Now, Request, Sent, Stage,
-    compact::{CompactMode, Compacting, overflow, paused},
+    compact::{AfterCompact, CompactMode, Compacting, overflow, paused},
     warm::{self, cut},
 };
 use crate::{
@@ -176,7 +176,7 @@ impl Machine {
 
         let phase = match delta {
             Delta::Reasoning(_) => Phase::Thinking,
-            Delta::Text(_) | Delta::Call => Phase::Generating,
+            Delta::Text(_) | Delta::Call(_) => Phase::Generating,
         };
         self.phase(now, phase, None);
         self.effects.push(Effect::Live(Live::Delta(delta)));
@@ -257,11 +257,17 @@ impl Machine {
 
     /// Sends a retry, settling any pending settings and queued prompts first
     /// for reply retries so they enter the next request non-intrusively.
-    fn retry(&mut self, call: Call, now: Now) -> Result<()> {
+    pub(super) fn retry(&mut self, call: Call, now: Now) -> Result<()> {
         if matches!(call.mode, RequestMode::Reply) {
             self.settle_settings()?;
             self.tell()?;
             self.deliver()?;
+
+            if self.has_new_work()
+                && let Some(focus) = self.pending_compact.take()
+            {
+                return self.start_compact(focus, CompactMode::Manual(AfterCompact::Step), now);
+            }
         }
 
         self.request(call, now)
@@ -390,10 +396,19 @@ impl Machine {
             Err(error) => error,
         };
 
-        // Retries never persist a broken assistant turn: keeping partial output
-        // busts prompt caches and fails with HTTP 400 on backends that refuse
-        // trailing assistant turns (Anthropic, Gemini, gateways). Only an
-        // explicit cancellation keeps shown answer text for a following prompt.
+        let forced_compact = matches!(requesting.call.mode, RequestMode::Reply)
+            && !cancelled
+            && wait.is_none()
+            && overflow(&error)
+            && !self.summary_failed
+            && self.has_new_work()
+            && self.config.compact_threshold.is_some();
+
+        // Retries and forced overflow compaction never persist a broken
+        // assistant turn: keeping partial output busts prompt caches and fails
+        // with HTTP 400 on backends that refuse trailing assistant turns
+        // (Anthropic, Gemini, gateways). Only an explicit cancellation keeps
+        // shown answer text for a following prompt.
         match purpose {
             Purpose::Reply => {
                 let shown =
@@ -404,7 +419,7 @@ impl Machine {
                     if !kept && shown && self.interrupt == Interrupt::Steer {
                         self.effects.push(Effect::Live(Live::Dropped));
                     }
-                } else if wait.is_some() && shown {
+                } else if (wait.is_some() || forced_compact) && shown {
                     self.effects.push(Effect::Live(Live::Dropped));
                 }
             }
@@ -458,12 +473,7 @@ impl Machine {
                         self.finish(Outcome::Cancelled, None, now)
                     }
                 }
-                RequestMode::Reply
-                    if overflow(&error)
-                        && !self.summary_failed
-                        && self.has_new_work()
-                        && self.config.compact_threshold.is_some() =>
-                {
+                RequestMode::Reply if forced_compact => {
                     self.start_compact(None, CompactMode::Forced, now)
                 }
                 RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
@@ -503,6 +513,18 @@ impl Machine {
             return self.step(now);
         }
         if self.state.children().is_empty() {
+            if let Some(focus) = self.pending_compact.take() {
+                self.settle_settings()?;
+
+                if self.has_new_work() {
+                    return self.start_compact(
+                        focus,
+                        CompactMode::Manual(AfterCompact::Finish),
+                        now,
+                    );
+                }
+            }
+
             return self.finish(Outcome::Completed, None, now);
         }
 

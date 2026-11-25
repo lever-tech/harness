@@ -97,15 +97,28 @@ impl Coordinator {
             (Action::Profile, Some(profile)) => self.set(session, None, None, Some(profile), None),
 
             (Action::Effort, None) => {
-                let offered = self
-                    .current_mirror()
+                let mirror = self.current_mirror();
+                let now = mirror.glance.effort.unwrap_or(Effort::Default);
+                let pending = mirror
                     .runtime
-                    .efforts
-                    .as_deref()
-                    .unwrap_or(&Effort::ALL);
+                    .pending
+                    .effort
+                    .map(|effort| effort.unwrap_or(Effort::Default))
+                    .filter(|&next| next != now);
+                let offered = mirror.runtime.efforts.as_deref().unwrap_or(&Effort::ALL);
                 let efforts: Vec<_> = offered
                     .iter()
-                    .map(|effort| (effort.label().into(), effort.label().into()))
+                    .copied()
+                    .map(|effort| {
+                        let label = if effort == now {
+                            format!("{} · now", effort.label())
+                        } else if pending == Some(effort) {
+                            format!("{} · next", effort.label())
+                        } else {
+                            effort.label().into()
+                        };
+                        (label, effort.label().into())
+                    })
                     .collect();
                 self.ask(command, None, efforts);
             }
@@ -144,24 +157,25 @@ impl Coordinator {
             }
 
             (Action::Switch(tool), None) => {
-                let off = glance.off.get(tool);
-                let held = glance.held.get(tool).into_iter().flatten().map(|name| {
-                    let now = if off.is_some_and(|off| off.contains(name)) {
-                        "off"
-                    } else {
-                        "on"
-                    };
-                    (format!("{name} · {now}"), name.clone())
-                });
-                let held = held.collect();
+                let mirror = self.current_mirror();
+                let held = glance
+                    .held
+                    .get(tool)
+                    .into_iter()
+                    .flatten()
+                    .map(|name| {
+                        let (_, now) = lh_view::switch_state(mirror, tool, name);
+                        (format!("{name} · {now}"), name.clone())
+                    })
+                    .collect();
                 self.ask(command, None, held);
             }
             (Action::Switch(tool), Some(name)) => {
-                let on = glance.off.get(tool).is_some_and(|off| off.contains(&name));
+                let (effective_on, _) = lh_view::switch_state(self.current_mirror(), tool, &name);
                 let switch = Switch {
                     tool: tool.into(),
                     name,
-                    on,
+                    on: !effective_on,
                 };
                 self.set(session, None, None, None, Some(switch));
             }
@@ -295,15 +309,24 @@ impl Coordinator {
         profile: Option<String>,
         switch: Option<Switch>,
     ) {
-        self.tagged("updated", |tag| Up::Set {
-            tag,
-            session,
-            name,
-            effort,
-            profile,
-            shell: None,
-            switch,
-        });
+        let deferred = effort.is_some() || profile.is_some() || switch.is_some();
+        let defers = self.current_mirror().runtime.defers_settings;
+        if self
+            .tagged("updated", |tag| Up::Set {
+                tag,
+                session,
+                name,
+                effort,
+                profile,
+                shell: None,
+                switch,
+            })
+            .is_some()
+            && deferred
+            && defers
+        {
+            self.notice = Some("taken on the next request".into());
+        }
     }
 
     /// Summarizes the context of `session` now.
@@ -313,11 +336,19 @@ impl Coordinator {
             self.notice = Some("not compacted: the focus is longer than a prompt may be".into());
             return;
         }
-        self.tagged("compacted", |tag| Up::Compact {
-            tag,
-            session,
-            focus,
-        });
+        let runtime = &self.current_mirror().runtime;
+        let defers = runtime.can_compact && runtime.defers_settings;
+        if self
+            .tagged("compacted", |tag| Up::Compact {
+                tag,
+                session,
+                focus,
+            })
+            .is_some()
+            && defers
+        {
+            self.notice = Some("compacts on the next request".into());
+        }
     }
 
     /// Takes the latest queued prompt back into the draft.

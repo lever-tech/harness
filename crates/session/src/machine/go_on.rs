@@ -29,7 +29,7 @@ impl Machine {
                 unreachable!()
             };
 
-            return self.request(backoff.resume(now), now);
+            return self.retry(backoff.resume(now), now);
         }
 
         let error = match self.resumable() {

@@ -8,13 +8,15 @@ pub(super) fn selected(app: &mut App) -> Vec<String> {
         .lines
         .into_iter()
         .filter_map(|line| {
-            let text: String = line
-                .spans
-                .into_iter()
-                .filter(|(style, _)| *style == Style::Selection)
-                .map(|(_, text)| text)
-                .collect();
-            (!text.is_empty()).then_some(text)
+            let is_gutter = line.spans.first().is_some_and(|(style, text)| {
+                *style == Style::Heading && matches!(text.as_str(), "▎" | "▸ " | "▾ ")
+            });
+            if !is_gutter {
+                return None;
+            }
+            let text = line.text();
+            let stripped = text.strip_prefix("▎").map(str::trim_start).unwrap_or(&text);
+            (!stripped.is_empty()).then(|| stripped.to_owned())
         })
         .collect()
 }
@@ -311,4 +313,596 @@ fn fetch_edge_cases_stop_cleanly_without_looping() {
     let (tag, from) = twice(&mut app, 'g').expect("page 4..8");
     assert_eq!(from, 8);
     assert_eq!(read_intent(&page(&mut app, tag, 4, Vec::new())), None);
+}
+
+#[test]
+fn sticky_user_prompt_pins_last_scrolled_over_prompt_and_clicks_back_to_it() {
+    use lh_front::keys::MouseKind;
+
+    let mut app = following();
+    let long_reply_1 = (1..=20)
+        .map(|i| format!("first reply line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let long_reply_2 = (1..=20)
+        .map(|i| format!("second reply line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let records = [
+        started(1),
+        user("first question\nsecond line of first"),
+        answer(&long_reply_1),
+        done(1),
+    ];
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    // Scrolled at the bottom: `first question` is above the viewport, so its
+    // first line sticks to row 0 with `Style::Paper`.
+    let screen = app.screen(0);
+    assert_eq!(screen.lines[0].text(), "first question");
+    assert_eq!(screen.lines[0].paper, Some(Style::Paper));
+
+    // Clicking the sticky row jumps directly back to `first question` in History,
+    // and because `first question` is now at row 0 of history, it is not duplicated.
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column: 2,
+            row: 0,
+        },
+        0,
+    );
+    assert_eq!(app.focus(), Focus::History);
+    let jumped = app.screen(0);
+    assert_eq!(jumped.lines[0].text(), "▎first question");
+    assert_eq!(jumped.lines[1].text(), "▎second line of first");
+
+    // Adding a second long turn and following the bottom updates the sticky row
+    // to the second user message.
+    let more = [
+        started(2),
+        user("second question"),
+        answer(&long_reply_2),
+        done(2),
+    ];
+    for (offset, record) in more.into_iter().enumerate() {
+        app.handle(recorded(4 + offset as u64, record), 0);
+    }
+    kind(&mut app, "G");
+    let screen = app.screen(0);
+    assert_eq!(screen.lines[0].text(), "second question");
+    assert_eq!(screen.lines[0].paper, Some(Style::Paper));
+
+    // A short conversation where the prompt is already visible has no sticky row.
+    let mut short = following();
+    for (seq, record) in [
+        started(1),
+        user("short prompt"),
+        answer("short reply"),
+        done(1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        short.handle(recorded(seq as u64, record), 0);
+    }
+    let lines: Vec<String> = short.screen(0).lines.iter().map(Line::text).collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("short prompt"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
+    use lh_front::line::Style;
+    use lh_session::protocol::Down;
+
+    // 1. Partially scrolled multiline prompt suppresses sticky until scrolled
+    // past all of its rows; 1-row Ctrl+E / Ctrl+Y never stalls.
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    let long_reply = (1..=16)
+        .map(|i| format!("reply row {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (seq, record) in [
+        started(1),
+        user("prompt line one\nprompt line two\nprompt line three"),
+        answer(&long_reply),
+        done(1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    // Lay out once, then jump to top so all three lines of the prompt are visible at rows 0..3.
+    let _ = app.screen(0);
+    press(&mut app, Key::new(Code::Esc));
+    kind(&mut app, "gg");
+    let at_top = app.screen(0);
+    assert_eq!(at_top.lines[0].text(), "▎prompt line one");
+
+    // Scroll down 1 row: row 0 is now `prompt line two` (same user prompt), so
+    // `prompt line one` must NOT stick above it.
+    press(&mut app, control('e'));
+    let scrolled_one = app.screen(0);
+    assert_eq!(scrolled_one.lines[0].text(), "▎prompt line two");
+    assert_ne!(scrolled_one.lines[0].text(), "prompt line one");
+
+    // Scroll down past line two and line three (and gap): now sticky appears.
+    for _ in 0..4 {
+        press(&mut app, control('e'));
+    }
+    let past_prompt = app.screen(0);
+    assert_eq!(past_prompt.lines[0].text(), "prompt line one");
+    assert_eq!(past_prompt.lines[0].paper, Some(Style::Paper));
+
+    // 2. Active notice banner sits above the sticky row without losing it.
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 99,
+            error: lh_session::protocol::WireError {
+                code: "Error".into(),
+                summary: "temporary warning".into(),
+                detail: None,
+            },
+        }),
+        10,
+    );
+    let with_notice = app.screen(10);
+    assert!(with_notice.lines[0].text().contains("temporary warning"));
+    assert_eq!(with_notice.lines[1].text(), "prompt line one");
+
+    // 3. Resizing down so history < 2 drops the sticky row cleanly without panic.
+    app.handle(
+        Occurrence::Resize {
+            width: 60,
+            height: 4,
+        },
+        10,
+    );
+    let tiny = app.screen(10);
+    assert_eq!(tiny.lines.len(), 4);
+
+    // 4. Scroll::Follow with a pre-existing cursor at row 0 must stay in Follow
+    // mode when new turns arrive while Composer has focus.
+    let mut follow_app =
+        App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
+    follow_app.open();
+    follow_app.handle(head(0), 0);
+    for (seq, record) in [
+        started(1),
+        user("turn one prompt"),
+        answer("line a\nline b\nline c\nline d\nline e\nline f\nline g"),
+        done(1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        follow_app.handle(recorded(seq as u64, record), 0);
+    }
+    // Select the answer block in History, then return to Composer and follow bottom.
+    press(&mut follow_app, Key::new(Code::Esc));
+    kind(&mut follow_app, "G");
+    press(&mut follow_app, Key::new(Code::Char('i')));
+    assert_eq!(follow_app.focus(), Focus::Composer);
+    let _ = follow_app.screen(0);
+
+    // Appending a second turn while following must auto-scroll to show its answer.
+    for (offset, record) in [
+        started(2),
+        user("turn two prompt"),
+        answer("latest line at bottom"),
+        done(2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        follow_app.handle(recorded(4 + offset as u64, record), 0);
+    }
+    let bottom = text(&mut follow_app);
+    assert!(
+        bottom.contains("latest line at bottom"),
+        "Scroll::Follow was broken by sticky probe: {bottom}"
+    );
+
+    // 5. Unfolded Kind::Rewind in Zoom::All never pins a rewound user prompt.
+    let mut rewound = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+    rewound.open();
+    rewound.handle(head(0), 0);
+    let many_lines = (1..=14)
+        .map(|i| format!("rewound reply {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (seq, record) in [
+        started(1),
+        user("abandoned prompt"),
+        answer(&many_lines),
+        done(1),
+        serde_json::json!({ "type": "rewind", "to": 0 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rewound.handle(recorded(seq as u64, record), 0);
+    }
+    // Cycle zoom to Zoom::All so the rewind group unfolds.
+    press(&mut rewound, Key::new(Code::Esc));
+    kind(&mut rewound, "zz");
+    let screen = rewound.screen(0);
+    assert_ne!(
+        screen.lines[0].text(),
+        "abandoned prompt",
+        "rewound prompt must not become sticky: {:?}",
+        screen.lines.iter().map(Line::text).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn sticky_prompt_sent_along_attached_click_below_notice_and_question_guard() {
+    use lh_front::keys::MouseKind;
+    use lh_front::line::Style;
+    use lh_session::protocol::Down;
+
+    // 1. User prompt with sent-along content (`own`) and attached file (`files`):
+    // sticky stays suppressed while any row of that prompt is at top, then pins
+    // its first line once scrolled past, and clicking at sticky_row > 0 (below a
+    // notice banner) jumps back to the prompt.
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    let prompt_text = "inspect attached file\n---\nsent along payload\nsecond payload line";
+    let user_with_files = serde_json::json!({
+        "type": "message",
+        "message": {
+            "role": "user",
+            "content": prompt_text,
+            "own": "inspect attached file".len(),
+            "files": [{"type": "image/png", "bytes": 4096, "width": 800, "height": 600, "sha256": "a".repeat(64), "name": "shot.png"}]
+        }
+    });
+    let long_reply = (1..=16)
+        .map(|i| format!("analysis row {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (seq, record) in [started(1), user_with_files, answer(&long_reply), done(1)]
+        .into_iter()
+        .enumerate()
+    {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    let scrolled = app.screen(0);
+    assert_eq!(scrolled.lines[0].text(), "inspect attached file");
+    assert_eq!(scrolled.lines[0].paper, Some(Style::Paper));
+
+    // Surface a notice banner so sticky moves to row 1 (`sticky_row > 0`).
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 1,
+            error: lh_session::protocol::WireError {
+                code: "Error".into(),
+                summary: "banner above sticky".into(),
+                detail: None,
+            },
+        }),
+        10,
+    );
+    let with_notice = app.screen(10);
+    assert!(with_notice.lines[0].text().contains("banner above sticky"));
+    assert_eq!(with_notice.lines[1].text(), "inspect attached file");
+
+    // Clicking the sticky row at y=1 jumps history back to the prompt.
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column: 2,
+            row: 1,
+        },
+        10,
+    );
+    assert_eq!(app.focus(), Focus::History);
+    let jumped = app.screen(10);
+    assert!(
+        jumped
+            .lines
+            .iter()
+            .any(|line| line.text().contains("sent along")),
+        "expected prompt with sent-along row on screen: {:?}",
+        jumped.lines.iter().map(Line::text).collect::<Vec<_>>()
+    );
+    assert!(
+        jumped
+            .lines
+            .iter()
+            .any(|line| line.text().contains("attached")),
+        "expected prompt with attached row on screen: {:?}",
+        jumped.lines.iter().map(Line::text).collect::<Vec<_>>()
+    );
+
+    // Scroll back down to bottom, then surface an approval question: clicking
+    // the sticky row during Focus::Question must be ignored.
+    kind(&mut app, "G");
+    press(&mut app, Key::new(Code::Char('i')));
+    let before_q = app.screen(10);
+    assert_eq!(before_q.lines[0].text(), "inspect attached file");
+
+    ask(&mut app, "c1");
+    assert_eq!(app.focus(), Focus::Question);
+    let q_screen = app.screen(10);
+    let sticky_y = q_screen
+        .lines
+        .iter()
+        .position(|line| line.text() == "inspect attached file" && line.paper == Some(Style::Paper))
+        .expect("sticky prompt should still be rendered above transcript during question");
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column: 2,
+            row: sticky_y as u16,
+        },
+        10,
+    );
+    assert_eq!(app.focus(), Focus::Question);
+}
+
+#[test]
+fn sticky_prompt_keeps_bottom_of_multiline_selected_block_visible() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    let filler = (1..=8)
+        .map(|i| format!("filler row {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (seq, record) in [
+        started(1),
+        user("pinned prompt"),
+        answer(&filler),
+        done(1),
+        started(2),
+        answer("selected top line\nselected bottom line"),
+        done(2),
+        started(3),
+        answer("below line 1\nbelow line 2\nbelow line 3"),
+        done(3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    let _ = app.screen(0);
+    press(&mut app, Key::new(Code::Esc));
+    kind(&mut app, "gg");
+    for _ in 0..8 {
+        kind(&mut app, "j");
+        let screen = app.screen(0);
+        let texts: Vec<_> = screen.lines.iter().map(Line::text).collect();
+        if texts.iter().any(|line| line.contains("selected top line")) {
+            assert_eq!(texts[0], "pinned prompt");
+            assert!(
+                texts
+                    .iter()
+                    .any(|line| line.contains("selected bottom line")),
+                "sticky prompt clipped bottom row of selected block: {texts:?}"
+            );
+            return;
+        }
+    }
+    panic!("never landed on selected two-line answer");
+}
+
+#[test]
+fn sticky_prompt_skips_leading_blank_lines() {
+    use lh_front::line::Style;
+
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    let long_reply = (1..=14)
+        .map(|i| format!("reply row {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (seq, record) in [
+        started(1),
+        user("\n   \nactual first line\nsecond line"),
+        answer(&long_reply),
+        done(1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    let screen = app.screen(0);
+    assert_eq!(screen.lines[0].text(), "actual first line");
+    assert_eq!(screen.lines[0].paper, Some(Style::Paper));
+}
+
+#[test]
+fn ctrl_y_scrolls_up_past_bottom_selected_block_under_sticky_prompt() {
+    for bottom_text in ["single-line tail", "two-line tail 1\ntwo-line tail 2"] {
+        let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
+        app.open();
+        app.handle(head(0), 0);
+        let mut records = vec![started(1), user("top prompt")];
+        for i in 1..=12 {
+            records.push(answer(&format!("reply block {i}")));
+        }
+        records.push(answer(bottom_text));
+        records.push(done(1));
+        for (seq, record) in records.into_iter().enumerate() {
+            app.handle(recorded(seq as u64, record), 0);
+        }
+
+        let _ = app.screen(0);
+        press(&mut app, Key::new(Code::Esc));
+        let before = app.screen(0);
+        assert_eq!(before.lines[0].text(), "top prompt");
+        assert!(before.lines.iter().any(|line| line.text().contains("tail")));
+
+        let mut previous: Vec<_> = before.lines.iter().map(Line::text).collect();
+        for step in 0..3 {
+            press(&mut app, control('y'));
+            let after: Vec<_> = app.screen(0).lines.iter().map(Line::text).collect();
+            assert_ne!(
+                after, previous,
+                "Ctrl+Y stalled at step {step} for `{bottom_text}`: {after:?}"
+            );
+            previous = after;
+        }
+    }
+}
+
+#[test]
+fn sticky_prompt_appears_while_scrolling_unfolded_sent_along_user_body() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    let head_text = "inspect attachment";
+    let payload = (1..=14)
+        .map(|i| format!("file line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let whole = format!("{head_text}\n\n{payload}");
+    let attached = serde_json::json!({
+        "type": "message",
+        "input": 1,
+        "message": {"role": "user", "content": whole, "own": head_text.len()},
+    });
+    for (seq, record) in [started(1), attached, done(1)].into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    // Unfold the sent-along user message and scroll down into its body rows.
+    let _ = app.screen(0);
+    press(&mut app, Key::new(Code::Esc));
+    kind(&mut app, "gg");
+    enter(&mut app);
+    let _ = app.screen(0);
+    for _ in 0..5 {
+        press(&mut app, control('e'));
+        let _ = app.screen(0);
+    }
+
+    let screen = app.screen(0);
+    let texts: Vec<_> = screen.lines.iter().map(Line::text).collect();
+    assert_eq!(
+        texts[0], "inspect attachment",
+        "prompt head should stick while scrolling sent-along body: {texts:?}"
+    );
+    assert!(
+        texts[1..].iter().any(|line| line.contains("file line")),
+        "expected attachment body rows below sticky header: {texts:?}"
+    );
+}
+
+#[test]
+fn sticky_prompt_does_not_pin_previous_prompt_on_next_prompts_leading_gap() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    // History height is 8 (10 - 2 for border+draft).
+    // Rows:
+    // 0: first prompt
+    // 1: gap
+    // 2..=6: 5-line answer 1
+    // 7: gap before second prompt
+    // 8: second prompt
+    // 9: gap
+    // 10..=15: 6-line answer 2
+    let reply1 = (1..=5)
+        .map(|i| format!("first reply {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reply2 = (1..=6)
+        .map(|i| format!("second reply {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (seq, record) in [
+        started(1),
+        user("first prompt"),
+        answer(&reply1),
+        done(1),
+        started(2),
+        user("second prompt"),
+        answer(&reply2),
+        done(2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    // Manual scroll landing on the gap row right before `second prompt` (row 9,
+    // immediately after Turn 1's `▸ 0s · 00:00` summary row at row 8):
+    // `first prompt` must not stick above `second prompt`.
+    let _ = app.screen(0);
+    press(&mut app, Key::new(Code::Esc));
+    kind(&mut app, "gg");
+    let _ = app.screen(0);
+    for _ in 0..9 {
+        press(&mut app, control('e'));
+        let _ = app.screen(0);
+    }
+    let screen = app.screen(0);
+    let texts: Vec<_> = screen.lines.iter().map(Line::text).collect();
+    assert_eq!(
+        texts[0], "",
+        "top row should be Turn 2's leading gap: {texts:?}"
+    );
+    assert_eq!(
+        texts[1], "second prompt",
+        "Turn 2 prompt should follow gap: {texts:?}"
+    );
+
+    // Follow-mode boundary where `old_top` sits on Turn 1's last row (row 8)
+    // and Turn 2's leading gap sits on row 9: probe shrinking by 1 must roll
+    // back instead of pinning Turn 1 above Turn 2.
+    let mut follow = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+    follow.open();
+    follow.handle(head(0), 0);
+    // Rows 0..=8 (Turn 1 incl. summary), 9 (gap), 10 (second prompt), 11 (gap),
+    // 12..=14 (3 reply lines) -> 15 rows + 1 tail = 16 -> top = 8.
+    let short_reply2 = "s1\ns2\ns3";
+    for (seq, record) in [
+        started(1),
+        user("first prompt"),
+        answer(&reply1),
+        done(1),
+        started(2),
+        user("second prompt"),
+        answer(short_reply2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        follow.handle(recorded(seq as u64, record), 0);
+    }
+    let follow_texts: Vec<_> = follow.screen(0).lines.iter().map(Line::text).collect();
+    assert_ne!(
+        follow_texts[0], "first prompt",
+        "follow-mode transition into Turn 2 must not pin Turn 1 above Turn 2: {follow_texts:?}"
+    );
+    assert!(
+        follow_texts
+            .iter()
+            .any(|line| line.contains("second prompt")),
+        "{follow_texts:?}"
+    );
 }

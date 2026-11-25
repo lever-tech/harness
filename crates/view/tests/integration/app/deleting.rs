@@ -200,22 +200,31 @@ fn a_child_is_told_that_it_goes_with_its_session_without_a_confirmation() {
 }
 
 #[test]
-fn a_draft_under_the_session_or_an_agent_stops_both_kinds_of_leaving() {
+fn a_draft_under_the_session_or_an_agent_confirms_before_leaving() {
     let mut app = following();
     known(&mut app, vec![brief("root", 2), brief("root/helper", 1)], 0);
 
-    // The session on screen holds one.
+    // The session on screen holds a draft: delete confirms and mentions it.
     kind(&mut app, "kept");
     press(&mut app, control('p'));
     kind(&mut app, "delete");
     assert!(enter(&mut app).is_empty());
     assert!(
-        text(&mut app).contains("root holds a draft: send it or clear it first"),
+        text(&mut app).contains("unsent draft"),
         "{}",
         text(&mut app)
     );
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Intent::Send(Up::Delete { session, .. })] if session == "root"
+        ),
+        "{sent:?}"
+    );
+    assert_eq!(app.focus(), Focus::Composer);
 
-    // An agent beneath it holds one, though it is not on screen.
+    // An agent beneath it holds a draft: both archive and delete confirm and mention it.
     let mut app = following();
     known(&mut app, vec![brief("root", 2), brief("root/helper", 1)], 0);
     choose(&mut app, "helper");
@@ -225,18 +234,36 @@ fn a_draft_under_the_session_or_an_agent_stops_both_kinds_of_leaving() {
     kind(&mut app, "/archive");
     assert!(enter(&mut app).is_empty());
     assert!(
-        text(&mut app).contains("root holds a draft: send it or clear it first"),
+        text(&mut app).contains("archive and discard its unsent draft"),
         "{}",
         text(&mut app)
     );
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Intent::Send(Up::Archive { session, .. })] if session == "root"
+        ),
+        "{sent:?}"
+    );
+    assert_eq!(app.focus(), Focus::Composer);
 
     kind(&mut app, "/delete");
     assert!(enter(&mut app).is_empty());
     assert!(
-        text(&mut app).contains("root holds a draft: send it or clear it first"),
+        text(&mut app).contains("unsent draft"),
         "{}",
         text(&mut app)
     );
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Intent::Send(Up::Delete { session, .. })] if session == "root"
+        ),
+        "{sent:?}"
+    );
+    assert_eq!(app.focus(), Focus::Composer);
 }
 
 #[test]

@@ -55,8 +55,9 @@ pub trait Reply: std::io::Read {
     fn now(&self) -> Moment;
     /// Publishes newly visible output.
     fn observe(&mut self, event: Event) -> Result<()>;
-    /// Reports the first growth of tool arguments, independently of visible text.
-    fn calling(&mut self) -> Result<()> {
+    /// Reports a streamed tool call by name as soon as it is decoded, or `None`
+    /// if tool arguments arrive before any call name.
+    fn calling(&mut self, _name: Option<&str>) -> Result<()> {
         Ok(())
     }
 }
@@ -72,6 +73,7 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
     let mut timed = Timed::default();
     let mut accounted = false;
     let mut calling = false;
+    let mut seen_calls = 0;
     let result = match (head.status, head.event_stream) {
         (200, true) => {
             // Reading and observing borrow one response, never the engine or owner.
@@ -85,10 +87,18 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
                 if first && timed.any.is_some() {
                     reply.observe(Event::Generating)?;
                 }
-                if !calling && decoder.out().arguments > 0 {
-                    reply.calling()?;
+
+                let calls = &decoder.out().calls;
+                while seen_calls < calls.len() {
+                    reply.calling(Some(&calls[seen_calls]))?;
+                    seen_calls += 1;
                     calling = true;
                 }
+                if !calling && decoder.out().arguments > 0 {
+                    reply.calling(None)?;
+                    calling = true;
+                }
+
                 show(decoder, &mut shown, now.since(started), &mut |event| {
                     reply.observe(event)
                 })
@@ -102,12 +112,17 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         (status, _) => {
             let mut bytes = Vec::new();
             let read = reply.take(8 * 1024).read_to_end(&mut bytes);
-            let mut provider = read
-                .ok()
-                .and_then(|_| json::value(&bytes).ok())
-                .as_ref()
-                .map(diagnostic::Provider::parse)
-                .unwrap_or_default();
+            let mut provider = match read {
+                Ok(_) => match json::value(&bytes) {
+                    Ok(value) => diagnostic::Provider::parse(&value),
+                    Err(_) => diagnostic::Provider {
+                        message: plain_body(&bytes),
+                        ..Default::default()
+                    },
+                },
+                Err(_) => diagnostic::Provider::default(),
+            };
+
             let error = if status == 200 {
                 Error::new("NotEventStream")
             } else {
@@ -120,6 +135,10 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
                         retry_after = None;
                         Error::new(Error::QUOTA_EXCEEDED).with(Fact::Status(status))
                     }
+                    Some(ProviderKind::Rejected) => {
+                        retry_after = None;
+                        Error::new(Error::PROVIDER_REJECTED).with(Fact::Status(status))
+                    }
                     _ => {
                         let error = Error::new(Error::HTTP_STATUS).with(Fact::Status(status));
                         match retry_after {
@@ -130,6 +149,7 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
                     }
                 }
             };
+
             provider.status = status;
             provider.request_id = head.request_id.clone().or(provider.request_id);
             Err(reply.provider_error(error, provider))
@@ -225,4 +245,240 @@ fn show(
         *content = text.len();
     }
     Ok(())
+}
+
+/// Keeps a non-blank raw UTF-8 body so `Provider::sanitized` can redact secrets
+/// before collapsing whitespace and clipping to `MESSAGE_LIMIT`.
+fn plain_body(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    if text
+        .chars()
+        .all(|ch| ch.is_whitespace() || crate::text::moves(ch))
+    {
+        return None;
+    }
+    Some(text.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{anthropic, chat, diagnostic::Provider, responses};
+    use serde_json::json;
+
+    struct FakeReply<'a> {
+        body: &'a [u8],
+        pos: usize,
+        head: Head,
+        secret: Option<&'a str>,
+        calls: Vec<Option<String>>,
+    }
+
+    impl<'a> FakeReply<'a> {
+        fn new(head: Head, body: &'a [u8]) -> Self {
+            Self {
+                body,
+                pos: 0,
+                head,
+                secret: None,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for FakeReply<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.body.len() - self.pos);
+            buf[..n].copy_from_slice(&self.body[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Reply for FakeReply<'_> {
+        fn provider_error(&self, error: Error, provider: Provider) -> Error {
+            let secrets: Vec<_> = self.secret.into_iter().collect();
+            error.with(Fact::Provider(provider.sanitized(&secrets)))
+        }
+
+        fn head(&self) -> Head {
+            self.head.clone()
+        }
+
+        fn bytes(&self) -> usize {
+            self.pos
+        }
+
+        fn now(&self) -> Moment {
+            Moment::from_millis(10)
+        }
+
+        fn observe(&mut self, _event: Event) -> Result<()> {
+            Ok(())
+        }
+
+        fn calling(&mut self, name: Option<&str>) -> Result<()> {
+            self.calls.push(name.map(str::to_owned));
+            Ok(())
+        }
+    }
+
+    fn provider_fact(error: &Error) -> &Provider {
+        error
+            .facts()
+            .iter()
+            .find_map(|fact| match fact {
+                Fact::Provider(provider) => Some(provider),
+                _ => None,
+            })
+            .expect("provider fact")
+    }
+
+    #[test]
+    fn non_200_rejected_maps_to_provider_rejected_and_clears_retry_after() {
+        let body = br#"{"error":{"type":"invalid_request_error","message":"bad field"}}"#;
+        let head = Head {
+            status: 500,
+            event_stream: false,
+            retry_after: Some(30),
+            request_id: Some("req-rej".into()),
+            affinity: None,
+        };
+        let mut reply = FakeReply::new(head, body);
+
+        let exchange = decode(chat::Decoder::default(), &mut reply, Moment::from_millis(0));
+        let err = exchange.result.unwrap_err();
+
+        assert_eq!(err.name(), Error::PROVIDER_REJECTED);
+        assert!(err.facts().contains(&Fact::Status(500)));
+        assert_eq!(exchange.retry_after, None);
+        assert_eq!(provider_fact(&err).message.as_deref(), Some("bad field"));
+    }
+
+    #[test]
+    fn non_json_http_error_populates_bounded_sanitized_plain_snippet() {
+        let secret = "sk-super-secret-token";
+        let html = format!(
+            "<html>\n  <head><title>502 Bad Gateway</title></head>\r\n\t<body>\x1b[31mproxy failed for {secret}</body></html>"
+        );
+        let head = Head {
+            status: 502,
+            event_stream: false,
+            retry_after: Some(5),
+            request_id: None,
+            affinity: None,
+        };
+        let mut reply = FakeReply::new(head, html.as_bytes());
+        reply.secret = Some(secret);
+
+        let exchange = decode(chat::Decoder::default(), &mut reply, Moment::from_millis(0));
+        let err = exchange.result.unwrap_err();
+        let message = provider_fact(&err).message.as_deref().unwrap();
+
+        assert_eq!(err.name(), Error::HTTP_STATUS);
+        assert_eq!(exchange.retry_after, Some(Duration::from_secs(5)));
+        assert!(message.contains("502 Bad Gateway"));
+        assert!(message.contains("[redacted]"));
+        assert!(!message.contains(secret));
+        assert!(!message.contains('\n'));
+        assert!(!message.contains('\x1b'));
+
+        // A secret straddling both 512 and 1024 bytes is redacted before clipping.
+        let boundary_secret = "sk-straddle-boundary-secret-token";
+        let long_body = format!(
+            "{} {boundary_secret} {} {boundary_secret}",
+            "x".repeat(500),
+            "y".repeat(520)
+        );
+        let mut long_reply = FakeReply::new(
+            Head {
+                status: 504,
+                ..Head::default()
+            },
+            long_body.as_bytes(),
+        );
+        long_reply.secret = Some(boundary_secret);
+        let long_err = decode(
+            chat::Decoder::default(),
+            &mut long_reply,
+            Moment::from_millis(0),
+        )
+        .result
+        .unwrap_err();
+        let long_message = provider_fact(&long_err).message.as_deref().unwrap();
+        assert_eq!(long_message.len(), 1024);
+        assert!(long_message.contains("[redacted]"));
+        assert!(!long_message.contains("sk-straddle"));
+
+        let mut blank_reply = FakeReply::new(
+            Head {
+                status: 503,
+                ..Head::default()
+            },
+            b"   \r\n\t  ",
+        );
+        let blank_err = decode(
+            chat::Decoder::default(),
+            &mut blank_reply,
+            Moment::from_millis(0),
+        )
+        .result
+        .unwrap_err();
+        assert_eq!(provider_fact(&blank_err).message, None);
+    }
+
+    #[test]
+    fn decode_reports_tool_call_names_and_anonymous_fallback() {
+        let sse_head = Head {
+            status: 200,
+            event_stream: true,
+            ..Head::default()
+        };
+
+        // Named tool calls emit Some(name) in order without a spurious None.
+        let anthropic_body = [
+            json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"shell","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t2","name":"mcp","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"server\":\"s\"}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+            json!({"type":"message_stop"}),
+        ]
+        .iter()
+        .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+        .collect::<String>();
+
+        let mut reply = FakeReply::new(sse_head.clone(), anthropic_body.as_bytes());
+        let exchange = decode(
+            anthropic::Decoder::default(),
+            &mut reply,
+            Moment::from_millis(0),
+        );
+        exchange.result.unwrap();
+        assert_eq!(reply.calls, [Some("shell".into()), Some("mcp".into())]);
+
+        // Arguments before any name emit None first, then Some(name) when decoded.
+        let responses_body = [
+            json!({"type":"response.created","response":{"id":"r1"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc1","type":"function_call"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc1","delta":"{\"command\":\"id\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"id":"fc1","type":"function_call","call_id":"c1","name":"shell","arguments":"{\"command\":\"id\"}","status":"completed"}}),
+            json!({"type":"response.completed","response":{"id":"r1","status":"completed"}}),
+        ]
+        .iter()
+        .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+        .collect::<String>();
+
+        let mut reply = FakeReply::new(sse_head, responses_body.as_bytes());
+        let exchange = decode(
+            responses::Decoder::default(),
+            &mut reply,
+            Moment::from_millis(0),
+        );
+        exchange.result.unwrap();
+        assert_eq!(reply.calls, [None, Some("shell".into())]);
+    }
 }

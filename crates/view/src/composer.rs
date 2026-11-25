@@ -32,7 +32,7 @@ pub struct Composer {
     text: String,
     cursor: usize,
     history: Texts<Arc<str>, 128, RECALL_BYTES>,
-    draft: String,
+    draft: Option<(String, usize)>,
     undo: Undo,
     killed: String,
     killing: bool,
@@ -98,7 +98,7 @@ impl Composer {
         self.text = text;
         self.cursor = self.text.len();
         self.history.end();
-        self.draft.clear();
+        self.draft = None;
         self.reset();
         Ok(())
     }
@@ -107,6 +107,7 @@ impl Composer {
     /// and ending recall. An unchanged text leaves undo and the caret alone.
     pub fn replace(&mut self, text: String) -> Result<(), Refused> {
         self.check(text.len())?;
+        self.commit_recall();
         if text == self.text {
             return Ok(());
         }
@@ -115,13 +116,12 @@ impl Composer {
         self.undo.record(&self.text, self.cursor, false);
         self.text = text;
         self.cursor = self.text.len();
-        self.history.end();
-        self.draft.clear();
         Ok(())
     }
 
     /// What was sent before, the oldest first, in place of what was held.
     pub fn recalls(&mut self, texts: impl IntoIterator<Item = Arc<str>>) {
+        self.commit_recall();
         self.history = Texts::default();
 
         for text in texts {
@@ -136,7 +136,7 @@ impl Composer {
     }
 
     pub(crate) fn remember_shared(&mut self, text: Arc<str>) {
-        self.history.end();
+        self.commit_recall();
 
         if !text.is_empty() && self.history.last() != Some(&text) {
             self.history.push(text);
@@ -147,8 +147,8 @@ impl Composer {
     pub fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
 
+        self.draft = None;
         self.remember_shared(Arc::from(text.as_str()));
-        self.draft.clear();
         self.cursor = 0;
         self.reset();
         text
@@ -250,6 +250,10 @@ impl Composer {
                     self.cursor,
                     true,
                 ),
+                Code::Enter if !self.single_line => {
+                    self.stop();
+                    let _ = self.insert("\n", false);
+                }
                 _ => return false,
             }
             return true;
@@ -345,6 +349,7 @@ impl Composer {
             return Ok(());
         }
         self.free = false;
+        self.commit_recall();
         self.undo.record(&self.text, self.cursor, typing);
         self.text.insert_str(self.cursor, text);
         self.cursor = motion::ceil(&self.text, self.cursor + text.len());
@@ -358,6 +363,7 @@ impl Composer {
             return;
         }
         self.free = false;
+        self.commit_recall();
         self.undo.record(&self.text, self.cursor, false);
         self.text.replace_range(start..end, "");
         self.cursor = motion::ceil(&self.text, start);
@@ -429,11 +435,41 @@ impl Composer {
         true
     }
 
+    /// End recall browsing, committing any displaced draft onto the undo stack.
+    fn commit_recall(&mut self) {
+        self.history.end();
+        if let Some((draft, cursor)) = self.draft.take()
+            && draft != self.text
+        {
+            self.undo.record(&draft, cursor, false);
+        }
+    }
+
     /// Undo or redo a whole edit while restoring its exact cluster caret.
     fn restore(&mut self, redo: bool) {
         self.stop();
         self.free = false;
-        if let Some(state) = self.undo.restore(&self.text, self.cursor, redo) {
+
+        let mut restore_cursor = self.cursor;
+        if let Some((draft, cursor)) = self.draft.as_ref() {
+            if draft != &self.text {
+                if redo {
+                    return;
+                }
+                if let Some((draft, cursor)) = self.draft.take() {
+                    self.history.end();
+                    self.undo.replace_future(&self.text, self.cursor);
+                    self.text = draft;
+                    self.cursor = cursor;
+                }
+                return;
+            }
+            restore_cursor = *cursor;
+        }
+
+        if let Some(state) = self.undo.restore(&self.text, restore_cursor, redo) {
+            self.history.end();
+            self.draft = None;
             self.text = state.text;
             self.cursor = state.cursor;
         }
@@ -533,15 +569,331 @@ impl Composer {
             return;
         };
         if at == len {
-            self.draft = self.text.clone();
+            self.draft = Some((self.text.clone(), self.cursor));
         }
-        self.text = self
-            .history
-            .get(next)
-            .map(|text| text.to_string())
-            .unwrap_or_else(|| self.draft.clone());
+
+        self.stop();
+        if let Some(entry) = self.history.get(next) {
+            self.text = entry.to_string();
+        } else if let Some((draft, _)) = self.draft.take() {
+            self.text = draft;
+        }
+        // Stepping via Up/Down lands at the end so wrapped drafts keep visual
+        // Arrow-Up navigation; Ctrl+Z restores the saved draft caret.
         self.cursor = self.text.len();
+        self.scroll = 0;
+        self.free = false;
+        self.refused = None;
         self.history.seek(next);
-        self.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn type_text(composer: &mut Composer, text: &str) {
+        for ch in text.chars() {
+            assert!(composer.key(Key::new(Code::Char(ch))));
+        }
+    }
+
+    #[test]
+    fn editing_a_recalled_prompt_ends_recall_so_down_preserves_edits() {
+        let mut composer = Composer::new();
+        composer.remember("first".into());
+        composer.remember("second".into());
+        type_text(&mut composer, "draft");
+
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "second");
+
+        type_text(&mut composer, " edited");
+        assert_eq!(composer.text(), "second edited");
+
+        // Down must not overwrite the edited live draft with the old saved draft.
+        composer.key(Key::new(Code::Down));
+        assert_eq!(composer.text(), "second edited");
+
+        // Backspace on a recalled prompt also detaches from recall history.
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "second");
+        composer.key(Key::new(Code::Backspace));
+        assert_eq!(composer.text(), "secon");
+        composer.key(Key::new(Code::Down));
+        assert_eq!(composer.text(), "secon");
+    }
+
+    #[test]
+    fn recall_preserves_draft_undo_stack_across_up_and_down() {
+        let mut composer = Composer::new();
+        composer.remember("oldest".into());
+        composer.remember("older".into());
+
+        type_text(&mut composer, "hello");
+        composer.key(Key::new(Code::Left));
+        composer.key(Key::new(Code::Right));
+        type_text(&mut composer, " world");
+        assert_eq!(composer.text(), "hello world");
+
+        // Browsing Up -> Up -> Down -> Down returns to the draft without
+        // polluting the undo stack with intermediate recalled prompts.
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "older");
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "oldest");
+        composer.key(Key::new(Code::Down));
+        assert_eq!(composer.text(), "older");
+        composer.key(Key::new(Code::Down));
+        assert_eq!(composer.text(), "hello world");
+
+        // First undo reverts the draft's actual last edit (" world"), not "older".
+        composer.key(Key::control('z'));
+        assert_eq!(composer.text(), "hello");
+        composer.key(Key {
+            shift: true,
+            ..Key::control('z')
+        });
+        assert_eq!(composer.text(), "hello world");
+
+        // Accidental Up × 2 followed by Ctrl+Z jumps straight back to the draft
+        // in one step, and a second Ctrl+Z undoes the draft's last edit.
+        composer.key(Key::new(Code::Up));
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "oldest");
+
+        composer.key(Key::control('z'));
+        assert_eq!(composer.text(), "hello world");
+
+        composer.key(Key::control('z'));
+        assert_eq!(composer.text(), "hello");
+
+        // Redo steps back forward through the draft and recalled prompt.
+        composer.key(Key {
+            shift: true,
+            ..Key::control('z')
+        });
+        assert_eq!(composer.text(), "hello world");
+        composer.key(Key {
+            shift: true,
+            ..Key::control('z')
+        });
+        assert_eq!(composer.text(), "oldest");
+    }
+
+    #[test]
+    fn alt_enter_inserts_newline_only_in_multiline_mode() {
+        let mut multi = Composer::new();
+        type_text(&mut multi, "a");
+        assert!(multi.key(Key {
+            alt: true,
+            ..Key::new(Code::Enter)
+        }));
+        type_text(&mut multi, "b");
+        assert_eq!(multi.text(), "a\nb");
+
+        let mut single = Composer::single_line();
+        type_text(&mut single, "a");
+        assert!(!single.key(Key {
+            alt: true,
+            ..Key::new(Code::Enter)
+        }));
+        assert_eq!(single.text(), "a");
+    }
+
+    #[test]
+    fn click_positions_caret_across_multiline_wrapped_utf8_and_scrolled_rows() {
+        // Multiline + wide UTF-8 characters.
+        let mut composer = Composer::new();
+        composer.set("hello 世界\nsecond line".into()).unwrap();
+        let laid = composer.lay(20, 4);
+        assert_eq!(laid.total_rows, 2);
+
+        // Click on the second wide character `界` (col 8..10) on row 0.
+        composer.click(0, 8);
+        assert_eq!(composer.cursor, "hello 世".len());
+
+        // Clicking the right half of `世` (col 7) stays at `世`'s cluster seam.
+        composer.click(0, 7);
+        assert_eq!(composer.cursor, "hello ".len());
+
+        // Click past the end of row 0 lands at the end of row 0 (before `\n`).
+        composer.click(0, 18);
+        assert_eq!(composer.cursor, "hello 世界".len());
+
+        // Click inside row 1.
+        composer.click(1, 3);
+        assert_eq!(composer.cursor, "hello 世界\nsec".len());
+
+        // Wrapped rows at narrow width.
+        let mut wrapped = Composer::new();
+        wrapped.set("alpha beta gamma".into()).unwrap();
+        let laid = wrapped.lay(10, 4);
+        assert_eq!(laid.total_rows, 2);
+        wrapped.click(1, 2);
+        assert_eq!(wrapped.cursor, "alpha beta ga".len());
+
+        // Scrolled viewport maps viewport row through `scroll`.
+        let mut scrolled = Composer::new();
+        scrolled.set("r0\nr1\nr2\nr3\nr4".into()).unwrap();
+        let laid = scrolled.lay(10, 2);
+        assert_eq!(laid.scroll, 3);
+        scrolled.click(0, 1);
+        assert_eq!(scrolled.cursor, "r0\nr1\nr2\nr".len());
+
+        // Empty composer click stays at byte 0 without panicking.
+        let mut empty = Composer::new();
+        let _ = empty.lay(20, 4);
+        empty.click(0, 5);
+        assert_eq!(empty.cursor, 0);
+
+        // Tabs expand to 4-column stops; clicking after a tab lands past `\t`.
+        let mut tabbed = Composer::new();
+        tabbed.set("\tabc".into()).unwrap();
+        let _ = tabbed.lay(20, 4);
+        tabbed.click(0, 5);
+        assert_eq!(tabbed.cursor, "\ta".len());
+
+        // Free-scrolled composer (`scroll()` sets `free == true`) maps clicks through its scroll offset.
+        let mut free_scrolled = Composer::new();
+        free_scrolled.set("r0\nr1\nr2\nr3\nr4".into()).unwrap();
+        let _ = free_scrolled.lay(10, 2);
+        assert!(free_scrolled.scroll(false));
+        assert!(free_scrolled.scroll(false));
+        assert!(free_scrolled.free);
+        let laid = free_scrolled.lay(10, 2);
+        assert_eq!(laid.scroll, 1);
+        free_scrolled.click(0, 1);
+        assert!(!free_scrolled.free);
+        assert_eq!(free_scrolled.cursor, "r0\nr".len());
+    }
+
+    #[test]
+    fn recall_up_down_preserves_redo_capacity_and_caret() {
+        let mut composer = Composer::new();
+        composer.remember("older".into());
+
+        // Fill undo past to capacity, then undo once so redo stack is non-empty.
+        for i in 0..130 {
+            type_text(&mut composer, "a");
+            if i % 2 == 0 {
+                composer.key(Key::new(Code::Left));
+                composer.key(Key::new(Code::Right));
+            }
+        }
+        let full = composer.text().to_owned();
+        composer.key(Key::control('z'));
+        let undone = composer.text().to_owned();
+        assert_ne!(undone, full);
+
+        // Pure Up -> Down keeps the redo stack intact without evicting undo history.
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "older");
+        // Redo while showing a different recalled prompt is a no-op and keeps recall alive.
+        composer.key(Key {
+            shift: true,
+            ..Key::control('z')
+        });
+        assert_eq!(composer.text(), "older");
+
+        composer.key(Key::new(Code::Down));
+        assert_eq!(composer.text(), undone);
+        composer.key(Key {
+            shift: true,
+            ..Key::control('z')
+        });
+        assert_eq!(composer.text(), full);
+
+        // Up -> Ctrl+Z restores both the draft text and its saved caret position.
+        composer.key(Key::new(Code::Left));
+        composer.key(Key::new(Code::Left));
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "older");
+        composer.key(Key::control('z'));
+        assert_eq!(composer.text(), full);
+        composer.key(Key::new(Code::Char('X')));
+        assert_eq!(
+            composer.text(),
+            format!("{}X{}", &full[..full.len() - 2], &full[full.len() - 2..])
+        );
+    }
+
+    #[test]
+    fn recall_ctrl_z_skips_no_op_when_intermediate_entry_equals_draft() {
+        let mut composer = Composer::new();
+        composer.remember("oldest".into());
+        composer.remember("same".into());
+
+        type_text(&mut composer, "before");
+        composer.clear();
+        type_text(&mut composer, "same");
+
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "same");
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "oldest");
+        composer.key(Key::new(Code::Down));
+        assert_eq!(composer.text(), "same");
+
+        // Ctrl+Z must undo to "" (from clear) rather than no-oping "same" -> "same".
+        composer.key(Key::control('z'));
+        assert_eq!(composer.text(), "");
+        composer.key(Key::control('z'));
+        assert_eq!(composer.text(), "before");
+    }
+
+    #[test]
+    fn replace_with_unchanged_recalled_text_ends_recall() {
+        let mut composer = Composer::new();
+        composer.remember("older".into());
+        type_text(&mut composer, "wip");
+
+        composer.key(Key::new(Code::Up));
+        assert_eq!(composer.text(), "older");
+
+        composer.replace("older".into()).unwrap();
+        composer.key(Key::new(Code::Down));
+        assert_eq!(composer.text(), "older");
+
+        // The displaced draft remains recoverable via Ctrl+Z.
+        composer.key(Key::control('z'));
+        assert_eq!(composer.text(), "wip");
+    }
+
+    #[test]
+    fn recall_undo_on_equal_entry_keeps_recall_when_empty_and_saves_original_caret() {
+        // Empty undo stack: Ctrl+Z on an equal recalled entry is a no-op and must not break recall.
+        let mut empty_undo = Composer::new();
+        empty_undo.remember("oldest".into());
+        empty_undo.remember("same".into());
+        empty_undo.set("same".into()).unwrap();
+
+        empty_undo.key(Key::new(Code::Up));
+        assert_eq!(empty_undo.text(), "same");
+        empty_undo.key(Key::control('z'));
+        assert_eq!(empty_undo.text(), "same");
+        empty_undo.key(Key::new(Code::Up));
+        assert_eq!(empty_undo.text(), "oldest");
+
+        // Non-empty undo stack with mid-draft caret: Ctrl+Z then Ctrl+Shift+Z restores original caret.
+        let mut mid = Composer::new();
+        mid.remember("same".into());
+        type_text(&mut mid, "before");
+        mid.clear();
+        type_text(&mut mid, "same");
+        mid.key(Key::new(Code::Left));
+        mid.key(Key::new(Code::Left));
+        // Caret is at "sa|me".
+        mid.key(Key::new(Code::Up));
+        assert_eq!(mid.text(), "same");
+        mid.key(Key::control('z'));
+        assert_eq!(mid.text(), "");
+        mid.key(Key {
+            shift: true,
+            ..Key::control('z')
+        });
+        assert_eq!(mid.text(), "same");
+        mid.key(Key::new(Code::Char('X')));
+        assert_eq!(mid.text(), "saXme");
     }
 }

@@ -92,7 +92,10 @@ impl Stage {
         });
         assert!(matches!(
             self.down.try_recv().unwrap(),
-            Down::Hello { version: VERSION }
+            Down::Hello {
+                version: VERSION,
+                ..
+            }
         ));
     }
 
@@ -143,7 +146,10 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
         });
         assert!(matches!(
             stage.down.try_recv().unwrap(),
-            Down::Hello { version: VERSION }
+            Down::Hello {
+                version: VERSION,
+                ..
+            }
         ));
         assert!(stage.connection.is_closed());
         stage.take(Up::Create {
@@ -164,7 +170,10 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
     });
     assert!(matches!(
         stage.down.try_recv().unwrap(),
-        Down::Hello { version: VERSION }
+        Down::Hello {
+            version: VERSION,
+            ..
+        }
     ));
     assert!(stage.connection.is_closed());
 
@@ -186,8 +195,15 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
 
 #[test]
 fn an_owner_nobody_uses_leaves_for_a_client_that_starts_another_lh() {
-    let greeted =
-        |down: &Receiver<Down>| matches!(down.try_recv(), Ok(Down::Hello { version: VERSION }));
+    let greeted = |down: &Receiver<Down>| {
+        matches!(
+            down.try_recv(),
+            Ok(Down::Hello {
+                version: VERSION,
+                ..
+            })
+        )
+    };
 
     // Nobody else is here and no turn runs: it leaves, and answers nothing.
     let mut stage = Stage::new();
@@ -245,7 +261,10 @@ fn a_hello_of_another_version_is_read_for_what_every_version_says() {
     assert!(stage.deliver());
     assert!(matches!(
         stage.down.try_recv().unwrap(),
-        Down::Hello { version: VERSION }
+        Down::Hello {
+            version: VERSION,
+            ..
+        }
     ));
     assert!(stage.connection.is_closed());
 
@@ -262,7 +281,10 @@ fn a_hello_of_another_version_is_read_for_what_every_version_says() {
     second.read(other("another").as_bytes());
     assert!(matches!(
         down.try_recv().unwrap(),
-        Down::Hello { version: VERSION }
+        Down::Hello {
+            version: VERSION,
+            ..
+        }
     ));
     assert!(second.is_closed());
 
@@ -279,8 +301,15 @@ fn a_hello_of_another_version_is_read_for_what_every_version_says() {
 
 #[test]
 fn concurrent_arrivals_during_yield_follow_its_decision() {
-    let greeted =
-        |down: &Receiver<Down>| matches!(down.try_recv(), Ok(Down::Hello { version: VERSION }));
+    let greeted = |down: &Receiver<Down>| {
+        matches!(
+            down.try_recv(),
+            Ok(Down::Hello {
+                version: VERSION,
+                ..
+            })
+        )
+    };
 
     // A same-build client arriving while an upgrade Yield is in flight is not
     // greeted on a dying daemon, and neither is one arriving after it left.
@@ -376,6 +405,10 @@ fn subscriptions_are_tagged_replaced_and_left() {
     stage.take(Up::Leave {
         session: session.clone(),
     });
+    assert!(matches!(
+        stage.registry.host().mail[&session].try_recv(),
+        Ok(Mail::Leave)
+    ));
     assert!(!second.send(Event::Status {
         status: None,
         runtime: Default::default()
@@ -688,19 +721,20 @@ fn watch_replaces_its_sink_and_subscription_capacity_is_bounded() {
     assert!(!first.send(Down::Briefs { briefs: vec![] }));
     assert!(second.send(Down::Briefs { briefs: vec![] }));
     assert!(matches!(down.try_recv().unwrap(), Down::Briefs { briefs } if briefs.is_empty()));
+    let mut held = Vec::new();
     for index in 0..SUBSCRIPTIONS {
         connection.take(Up::Subscribe {
             session: index.to_string(),
             after: None,
         });
-        posts.try_recv().unwrap();
+        held.push(posts.try_recv().unwrap());
         assert!(!connection.is_closed());
     }
     connection.take(Up::Subscribe {
         session: "0".into(),
         after: None,
     });
-    posts.try_recv().unwrap();
+    held[0] = posts.try_recv().unwrap();
     assert!(!connection.is_closed(), "replacement needs no extra slot");
     connection.take(Up::Subscribe {
         session: "overflow".into(),
@@ -968,4 +1002,263 @@ fn prompt_refusal_is_delivered_via_down_failed_with_structured_wire_error() {
     assert!(
         error.summary.contains("InvalidPrompt") || error.summary.contains("empty or too large")
     );
+}
+
+#[test]
+fn hello_advertises_configured_path_when_known() {
+    let (registry, _posts) = channel();
+    let (send, down) = channel();
+    let house = House::with_config(
+        String::new(),
+        Some("/etc/lh/custom.yaml".into()),
+        Journal::default(),
+    );
+    let mut connection = Connection::new(registry, house, send.into());
+    connection.take(Up::Hello {
+        attended: false,
+        version: VERSION,
+        client: CLIENT.into(),
+        build: String::new(),
+    });
+    assert!(matches!(
+        down.try_recv().unwrap(),
+        Down::Hello {
+            version: VERSION,
+            config: Some(config),
+        } if config == "/etc/lh/custom.yaml"
+    ));
+}
+
+#[test]
+fn dropped_subscriptions_are_pruned_before_enforcing_subscription_limit() {
+    let (registry, posts) = channel();
+    let (send, _down) = channel();
+    let mut connection = Connection::new(
+        registry,
+        House::new(String::new(), Journal::default()),
+        send.into(),
+    );
+    connection.take(Up::Hello {
+        attended: false,
+        version: VERSION,
+        client: CLIENT.into(),
+        build: String::new(),
+    });
+
+    // Subscribe to more than SUBSCRIPTIONS sessions whose actors drop the view
+    // sink (e.g. unknown, retired, or deleted sessions). Dead entries must be
+    // pruned rather than accumulating and closing the connection.
+    for index in 0..(SUBSCRIPTIONS + 16) {
+        connection.take(Up::Subscribe {
+            session: format!("dead-{index}"),
+            after: None,
+        });
+        drop(posts.try_recv().unwrap());
+        assert!(!connection.is_closed(), "closed at dead-{index}");
+    }
+
+    // Holding SUBSCRIPTIONS live sinks still enforces the bound.
+    let mut live = Vec::new();
+    for index in 0..SUBSCRIPTIONS {
+        connection.take(Up::Subscribe {
+            session: format!("live-{index}"),
+            after: None,
+        });
+        live.push(posts.try_recv().unwrap());
+        assert!(!connection.is_closed());
+    }
+    connection.take(Up::Subscribe {
+        session: "one-too-many".into(),
+        after: None,
+    });
+    assert!(connection.is_closed());
+}
+
+#[test]
+fn leave_prunes_actor_view_promptly_without_spurious_events_to_other_clients() {
+    use lh_daemon::actor::{Actor, Report};
+    use lh_host::file::Directory;
+    use std::sync::mpsc::sync_channel;
+
+    let dir = Dir::new();
+    let (reports_tx, reports_rx) = channel::<Report>();
+    let (mut actor, mailbox) = Actor::create(
+        &Directory::open(dir.0.path()).unwrap(),
+        &opening(),
+        config(),
+        Echo,
+    )
+    .unwrap();
+    actor.watch(
+        Box::new(move |report| {
+            let _ = reports_tx.send(report);
+        }),
+        now(0),
+    );
+    assert_eq!(reports_rx.try_recv().unwrap().views, 0);
+
+    let (registry_tx, registry_rx) = channel();
+    let house = House::new(String::new(), Journal::default());
+    let (down1_tx, down1_rx) = sync_channel(16);
+    let (down2_tx, down2_rx) = sync_channel(16);
+    let mut c1 = Connection::new(registry_tx.clone(), house.clone(), down1_tx.into());
+    let mut c2 = Connection::new(registry_tx, house, down2_tx.into());
+
+    for (conn, rx) in [(&mut c1, &down1_rx), (&mut c2, &down2_rx)] {
+        conn.take(Up::Hello {
+            attended: false,
+            version: VERSION,
+            client: CLIENT.into(),
+            build: String::new(),
+        });
+        assert!(matches!(rx.try_recv().unwrap(), Down::Hello { .. }));
+        conn.take(Up::Subscribe {
+            session: "s".into(),
+            after: None,
+        });
+        let Post::Mail { mail, .. } = registry_rx.try_recv().unwrap() else {
+            panic!("expected Mail::Subscribe");
+        };
+        assert!(actor.deliver(mail, now(1)));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Down::Event {
+                event: Event::Head { .. },
+                ..
+            }
+        ));
+    }
+    assert_eq!(reports_rx.try_recv().unwrap().views, 1);
+    assert_eq!(reports_rx.try_recv().unwrap().views, 2);
+
+    // Client 1 leaves: Report.views drops to 1 immediately and Client 2 gets no spurious event.
+    c1.take(Up::Leave {
+        session: "s".into(),
+    });
+    let Post::Mail { mail, .. } = registry_rx.try_recv().unwrap() else {
+        panic!("expected Mail::Leave");
+    };
+    assert!(actor.deliver(mail, now(2)));
+    assert_eq!(reports_rx.try_recv().unwrap().views, 1);
+    assert!(down2_rx.try_recv().is_err());
+
+    // Client 2 drops without sending Up::Leave: Drop sends Mail::Leave and views drops to 0.
+    drop(c2);
+    let Post::Mail { mail, .. } = registry_rx.try_recv().unwrap() else {
+        panic!("expected Mail::Leave on drop");
+    };
+    assert!(actor.deliver(mail, now(3)));
+    assert_eq!(reports_rx.try_recv().unwrap().views, 0);
+    drop(mailbox);
+}
+
+#[test]
+fn fork_and_restore_deliver_briefs_strictly_before_reply() {
+    let dir = Dir::new();
+    let sessions = dir.0.path().join("sessions");
+    lh_host::file::create_dir(&sessions).unwrap();
+
+    let (registry, posts) = Registry::new(sessions, Threads, 8);
+    let inbox = registry.inbox();
+    let thread = std::thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
+
+    let house = House::new(String::new(), Journal::default());
+    let (send, down) = channel();
+    let mut conn = Connection::new(inbox.clone(), house, send.into());
+    conn.take(Up::Hello {
+        attended: false,
+        version: VERSION,
+        client: CLIENT.into(),
+        build: String::new(),
+    });
+    assert!(matches!(heard(&down), Down::Hello { .. }));
+
+    conn.take(Up::Watch);
+    assert!(matches!(heard(&down), Down::Briefs { .. }));
+
+    conn.take(Up::Create {
+        tag: 1,
+        profile: "default".into(),
+        directory: String::new(),
+        shells: Vec::new(),
+        auto: false,
+    });
+    let root = loop {
+        if let Down::Created { tag: 1, session } = heard(&down) {
+            break session;
+        }
+    };
+
+    // Write one turn so the session is saved on disk before forking/archiving.
+    conn.take(Up::Prompt {
+        tag: 2,
+        session: root.clone(),
+        key: 1,
+        text: "hi".into(),
+        load: Vec::new(),
+    });
+    loop {
+        if let Down::Briefs { briefs } = heard(&down)
+            && briefs
+                .iter()
+                .any(|b| b.id == root && b.turns == 1 && b.phase.is_none())
+        {
+            break;
+        }
+    }
+
+    // Fork: Down::Briefs for the copy MUST arrive before Down::Created.
+    conn.take(Up::Fork {
+        tag: 3,
+        session: root.clone(),
+    });
+    let mut saw_briefs_for = Vec::new();
+    let copy = loop {
+        match heard(&down) {
+            Down::Briefs { briefs } => {
+                saw_briefs_for.extend(briefs.into_iter().map(|b| b.id));
+            }
+            Down::Created { tag: 3, session } => break session,
+            _ => {}
+        }
+    };
+    assert!(
+        saw_briefs_for.contains(&copy),
+        "Down::Created arrived before Down::Briefs for forked session {copy}: saw {saw_briefs_for:?}"
+    );
+
+    // Archive and restore: Down::Briefs for the restored session MUST arrive before Down::Done.
+    conn.take(Up::Archive {
+        tag: 4,
+        session: root.clone(),
+    });
+    loop {
+        if matches!(heard(&down), Down::Done { tag: 4 }) {
+            break;
+        }
+    }
+
+    conn.take(Up::Restore {
+        tag: 5,
+        session: root.clone(),
+    });
+    let mut saw_restored_brief = false;
+    loop {
+        match heard(&down) {
+            Down::Briefs { briefs } => {
+                if briefs.iter().any(|b| b.id == root) {
+                    saw_restored_brief = true;
+                }
+            }
+            Down::Done { tag: 5 } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_restored_brief,
+        "Down::Done arrived before Down::Briefs for restored session {root}"
+    );
+
+    inbox.send(Post::Close).unwrap();
+    lh_testkit::joined(thread);
 }

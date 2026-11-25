@@ -47,7 +47,12 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     let before: Vec<_> = app.screen(0).lines.iter().map(Line::text).collect();
     point(&mut app, MouseKind::WheelUp, 10, 17);
     let after: Vec<_> = app.screen(0).lines.iter().map(Line::text).collect();
-    assert_eq!(&after[3..16], &before[..13]);
+    // `before[0]` is the sticky scrolled-over `prompt 3`; scrolling up 3 lines
+    // brings the real `prompt 3` onto row 0 and shifts history rows `before[1..14]`
+    // down to `after[3..16]`.
+    assert_eq!(before[0], "prompt 3");
+    assert_eq!(after[0], "prompt 3");
+    assert_eq!(&after[3..16], &before[1..14]);
     assert_eq!(app.focus(), Focus::History);
     point(&mut app, MouseKind::WheelDown, 10, 0);
     assert_eq!(text(&mut app), before.join("\n"));
@@ -269,4 +274,83 @@ fn a_press_on_a_chevron_folds_a_row_and_a_press_on_the_row_shows_the_session() {
         })]
     );
     assert_eq!(app.focus(), Focus::Composer);
+}
+
+#[test]
+fn clicking_in_single_line_and_multiline_menu_queries_positions_the_caret() {
+    // Single-line menu query (`/name`).
+    let mut app = following();
+    kind(&mut app, "/name ");
+    kind(&mut app, "alpha");
+    let query_row = row(&mut app, "alpha");
+    point(&mut app, MouseKind::Press, 2, query_row);
+    kind(&mut app, "X");
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Set { name: Some(name), .. })] if name == "alXpha"),
+        "{sent:?}"
+    );
+
+    // Multiline menu query (`/compact`).
+    let mut app = following();
+    kind(&mut app, "/compact ");
+    kind(&mut app, "one");
+    press(&mut app, control('j'));
+    kind(&mut app, "two");
+    let first_row = row(&mut app, "one");
+    point(&mut app, MouseKind::Press, 1, first_row);
+    kind(&mut app, "Z");
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "oZne\ntwo"),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn clicking_history_or_sticky_prompt_clears_pending_chord() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    let mut records = vec![started(1), user("first prompt")];
+    for i in 1..=10 {
+        records.push(answer(&format!("reply block {i}")));
+    }
+    records.push(done(1));
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    let _ = app.screen(0);
+    press(&mut app, Key::new(Code::Esc));
+    // Start a pending `g` chord in History, then click a history row near the bottom.
+    kind(&mut app, "g");
+    let reply_row = row(&mut app, "reply block 10");
+    point(&mut app, MouseKind::Press, 4, reply_row);
+    // A second `g` must start a fresh chord instead of firing `gg` to the top.
+    kind(&mut app, "g");
+    let after_history_click = text(&mut app);
+    assert!(
+        after_history_click.contains("▎reply block 10"),
+        "stale `g` should not fire `gg` after clicking a history row: {after_history_click}"
+    );
+
+    // Click the sticky prompt at row 0 while `g` is pending: it jumps to the
+    // prompt and clears the pending chord so a following `5`+`j` or `g` starts clean.
+    let sticky_row = row(&mut app, "first prompt");
+    assert_eq!(sticky_row, 0);
+    point(&mut app, MouseKind::Press, 4, sticky_row);
+    let after_sticky = text(&mut app);
+    assert!(after_sticky.contains("▎first prompt"), "{after_sticky}");
+    // Start a count `5`, click the sticky row's neighbor block `reply block 1`,
+    // then press `j`: count must be cleared so it moves only 1 step to `reply block 2`.
+    kind(&mut app, "5");
+    let block1_row = row(&mut app, "reply block 1");
+    point(&mut app, MouseKind::Press, 4, block1_row);
+    kind(&mut app, "j");
+    let after_j = text(&mut app);
+    assert!(
+        after_j.contains("▎reply block 2"),
+        "stale count should be cleared by click: {after_j}"
+    );
 }

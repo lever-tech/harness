@@ -197,8 +197,8 @@ fn mask(message: &mut Message) {
         .map(|name| one_line(name, MASK_BOUND_LIMIT))
         .filter(|name| !name.is_empty());
     let location = match bound {
-        Some(name) => format!("output stored as \"{name}\"; load \"{name}\" to read"),
-        None => "output stored; load \"/\" to list".into(),
+        Some(name) => format!("stored as \"{name}\""),
+        None => "stored".into(),
     };
     let content = format!("[{location}] ({status}, {bytes} bytes)");
 
@@ -333,7 +333,7 @@ mod tests {
         };
         assert_eq!(policy.kept(&messages).unwrap(), [3, 7]);
         let input = policy.input(&messages, false).unwrap();
-        assert!(input[5].content.as_ref().unwrap().contains("load"));
+        assert!(input[5].content.as_ref().unwrap().contains("[stored]"));
         assert_eq!(input[5].result, messages[5].result);
         assert!(messages[5].content.as_ref().unwrap().len() > 1000);
         let reduced = policy.input(&messages, true).unwrap();
@@ -458,13 +458,7 @@ mod tests {
             masked[5].content.as_deref(),
             Some("[media omitted] (exit 0)")
         );
-        assert!(
-            !masked[5]
-                .content
-                .as_deref()
-                .unwrap()
-                .contains("output stored")
-        );
+        assert!(!masked[5].content.as_deref().unwrap().contains("[stored"));
 
         // 2. Unbound value with `output_bytes = 0` and `exit_code = None`.
         let mut unbound = conversation();
@@ -473,7 +467,7 @@ mod tests {
         let masked = policy.input(&unbound, false).unwrap();
         assert_eq!(
             masked[5].content.as_deref(),
-            Some("[output stored; load \"/\" to list] (exited, 4321 bytes)")
+            Some("[stored] (exited, 4321 bytes)")
         );
 
         // 3. Short content without files is never bloated.

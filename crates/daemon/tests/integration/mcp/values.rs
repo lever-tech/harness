@@ -32,7 +32,7 @@ fn structured_bytes_are_exact_even_with_large_numbers_and_text() {
     assert_eq!(bytes(&fixture, &result.parts[0].value), b"for the model");
     let text = message.content.as_deref().unwrap();
     assert!(
-        text.contains("for the model\n[structured content: 46 bytes; load \"0\"]"),
+        text.contains("for the model\n[structured content: 46 bytes; in \"0\"]"),
         "{text}"
     );
 }
@@ -101,7 +101,7 @@ fn image_audio_and_resources_keep_decoded_bytes_and_media() {
             .content
             .as_deref()
             .unwrap()
-            .contains("[0: image, image/png, 2 bytes; load \"0/0\"]")
+            .contains("[\"0/0\": image, image/png, 2 bytes]")
     );
 }
 
@@ -235,7 +235,7 @@ fn stored_structured_text_and_image_shows_only_the_summary_and_image() {
     assert_eq!(
         message.content.as_deref(),
         Some(
-            "exit 0\nstored as \"saved\": 7 bytes, 0 lines\n\n[1: image, image/png, 2 bytes; load \"0/1\"]"
+            "exit 0\nstored as \"saved\": 7 bytes, 0 lines\n\n[\"0/1\": image, image/png, 2 bytes]"
         )
     );
 }
@@ -289,8 +289,14 @@ fn mcp_image_and_resource_blocks_attach_directly_when_store_is_unset() {
         pdf
     );
     let content = message.content.as_deref().unwrap();
-    assert!(content.contains("attached; load \"0/0\""), "{content}");
-    assert!(content.contains("attached; load \"0/1\""), "{content}");
+    assert!(
+        content.contains("[\"0/0\": image, image/png,") && content.contains("; attached]"),
+        "{content}"
+    );
+    assert!(
+        content.contains("[\"0/1\": resource, application/pdf,") && content.contains("; attached]"),
+        "{content}"
+    );
 
     // When `store` is set, blocks stay as parts and do not attach to `message.files`.
     let stored = fixture.run(json!({"tool": "echo", "arguments": {}, "store": "saved"}));
@@ -365,8 +371,8 @@ fn mcp_attachment_respects_media_allowlist_files_limit_and_fills_missing_mime() 
     let msg = fixture.run(json!({"tool": "echo", "arguments": {}}));
     assert_eq!(msg.files.len(), 1);
     let content = msg.content.as_deref().unwrap();
-    assert!(content.contains("[2: image, image/png,"), "{content}");
-    assert!(content.contains("attached; load \"0/2\""), "{content}");
+    assert!(content.contains("[\"0/2\": image, image/png,"), "{content}");
+    assert!(content.contains("; attached]"), "{content}");
 
     // 3. 17 valid PNG blocks are capped at 16 (PARTS_LIMIT / FILES_LIMIT).
     let seventeen: Vec<_> = (0..17)

@@ -26,6 +26,8 @@ pub(super) struct Stage {
 
 pub(super) enum StageKind {
     List,
+    /// The command palette opened by typing `/` on an empty draft.
+    SlashPalette,
     /// The command that what is typed is for, when the text is the choice.
     Text(Action),
     /// A denial note bound to the specific waiting approval that opened it.
@@ -34,7 +36,9 @@ pub(super) enum StageKind {
         call: String,
     },
     /// It lists files of a mount to send along with the prompt.
-    Load,
+    Load {
+        inline: bool,
+    },
     /// It lists the sessions, and is kept up to what is known of them.
     Sessions,
     /// It lists the session's lines, from `listed` on: see `search`.
@@ -69,6 +73,11 @@ pub(super) enum Choice {
     File(String),
     /// This text, into the draft.
     Text(std::sync::Arc<str>),
+    /// Put this session away, from the list or the screen.
+    Archive {
+        session: String,
+        listed: bool,
+    },
     /// Delete this session, and its agents, from the list or the screen.
     Delete {
         session: String,
@@ -115,6 +124,14 @@ impl App {
         });
 
         listed("commands", items.collect())
+    }
+
+    /// The command palette opened by typing `/` on an empty draft.
+    pub(super) fn slash_palette(&self) -> Stage {
+        Stage {
+            menu: self.palette().menu,
+            kind: StageKind::SlashPalette,
+        }
     }
 
     /// Every key, by where it is one. The keys come first: they are what
@@ -177,14 +194,40 @@ impl App {
             }
 
             // The words typed say where the shell runs: the session's
-            // shells are listed, each with what it runs commands through now.
+            // shells are listed, each with what it runs commands through now
+            // and any staged target waiting for the next request.
             (Argument::Text, Action::Shell) => {
+                let effective = self
+                    .view
+                    .mirror
+                    .runtime
+                    .pending
+                    .shells
+                    .as_deref()
+                    .unwrap_or(&glance.shells);
                 let shell = |shell: &Shell| {
                     let choice = Choice::Shell(shell.name.clone());
+                    let next = shell.display();
+                    let committed = glance.shells.iter().find(|s| s.name == shell.name);
 
-                    item(&shell.name, &shell.display(), String::new(), choice)
+                    match committed {
+                        Some(committed) => {
+                            let current = committed.display();
+                            if next != current {
+                                item(
+                                    &shell.name,
+                                    &format!("{current} → {next}"),
+                                    "next".into(),
+                                    choice,
+                                )
+                            } else {
+                                item(&shell.name, &current, String::new(), choice)
+                            }
+                        }
+                        None => item(&shell.name, &next, "next".into(), choice),
+                    }
                 };
-                let items = glance.shells.iter().map(shell).collect();
+                let items = effective.iter().map(shell).collect();
                 let asks = "shell · a shell, then where it runs, such as a directory";
 
                 stage(Menu::new(asks, items))
@@ -193,6 +236,13 @@ impl App {
 
             (Argument::Effort, _) => {
                 let now = glance.effort.unwrap_or(Effort::Default);
+                let pending = self
+                    .view
+                    .mirror
+                    .runtime
+                    .pending
+                    .effort
+                    .map(|effort| effort.unwrap_or(Effort::Default));
                 let offered = self
                     .view
                     .mirror
@@ -200,11 +250,18 @@ impl App {
                     .efforts
                     .as_deref()
                     .unwrap_or(&Effort::ALL);
+                let pending = pending.filter(|&next| next != now);
                 let items: Vec<_> = offered
                     .iter()
                     .copied()
                     .map(|effort| {
-                        let aside = if effort == now { "now" } else { "" };
+                        let aside = if effort == now {
+                            "now"
+                        } else if pending == Some(effort) {
+                            "next"
+                        } else {
+                            ""
+                        };
 
                         item(effort.label(), "", aside.into(), Choice::Effort(effort))
                     })
@@ -252,19 +309,24 @@ impl App {
         })
     }
 
-    /// What the grant holds of `tool`, each as it is now and with the
-    /// switch that turns it the other way. Nothing held is nothing to list.
+    /// What the grant holds of `tool`, each as it is now (or staged for the
+    /// next request) and with the switch that turns its effective state the
+    /// other way. Nothing held is nothing to list.
     fn held(&self, tool: &str) -> Option<Vec<Item<Choice>>> {
-        let glance = &self.view.mirror.glance;
-        let held = glance.held.get(tool).filter(|held| !held.is_empty())?;
-        let off = |name: &String| glance.off.get(tool).is_some_and(|off| off.contains(name));
+        let held = self
+            .view
+            .mirror
+            .glance
+            .held
+            .get(tool)
+            .filter(|held| !held.is_empty())?;
 
         let items = held.iter().map(|name| {
-            let aside = if off(name) { "off" } else { "on" };
+            let (effective_on, aside) = crate::switch_state(&self.view.mirror, tool, name);
             let switch = Switch {
                 tool: tool.to_owned(),
                 name: name.clone(),
-                on: off(name),
+                on: !effective_on,
             };
 
             item(name, "", aside.into(), Choice::Switch(switch))
@@ -322,6 +384,26 @@ impl App {
         let Some(stage) = self.menus.last_mut() else {
             return;
         };
+        let bound = key.for_binding();
+
+        // A leading `/` on an empty draft opened the palette: pressing `/` or
+        // Space before typing a command name lets paths like `/Users/...` or
+        // literal `/ ` be typed naturally.
+        if matches!(stage.kind, StageKind::SlashPalette) && stage.menu.query().is_empty() {
+            let literal = if bound == Key::new(Code::Char('/')) {
+                Some("/")
+            } else if bound == Key::new(Code::Char(' ')) {
+                Some("/ ")
+            } else {
+                None
+            };
+
+            if let Some(literal) = literal {
+                self.menus.clear();
+                self.write(literal);
+                return;
+            }
+        }
 
         // A command's name and a space, as one types a command: what
         // follows is its argument.
@@ -330,17 +412,18 @@ impl App {
             Some(Choice::Run(command))
                 if command.argument != Argument::None && command.name == stage.menu.query()
         );
-        if named && key == Key::new(Code::Char(' ')) {
+        if named && bound == Key::new(Code::Char(' ')) {
             return self.choose(intents);
         }
 
         stage.menu.key(key);
 
-        // What names no file was never a mention, and a space ends a
-        // name: it is the draft's, as it was typed.
-        let ended = key == Key::new(Code::Char(' ')) || stage.menu.chosen().is_none();
-
-        if matches!(stage.kind, StageKind::Load) && ended {
+        // In an inline `@` mention, Space ends the token and inserts literal
+        // text into the draft; zero-match letters stay open so Backspace can
+        // fix typos in place. Explicit `/load` never auto-ejects.
+        if matches!(stage.kind, StageKind::Load { inline: true })
+            && bound == Key::new(Code::Char(' '))
+        {
             let typed = format!("{}{}", along::SIGIL, stage.menu.query());
 
             self.menus.clear();
@@ -393,9 +476,11 @@ impl App {
 
         let text_action = match stage.kind {
             StageKind::Text(action) => Some(action),
-            StageKind::Load => Some(Action::Load),
-            StageKind::Explain { .. }
+            StageKind::Load { inline: true } => Some(Action::Load),
+            StageKind::Load { inline: false }
+            | StageKind::Explain { .. }
             | StageKind::List
+            | StageKind::SlashPalette
             | StageKind::Sessions
             | StageKind::Search { .. }
             | StageKind::Held(_) => None,
@@ -505,6 +590,20 @@ impl App {
                 self.view.rewinding = draft.map(|draft| (tag, draft));
             }
 
+            Some(Choice::Archive { session, listed }) => {
+                if listed {
+                    self.menus.pop();
+                } else {
+                    self.menus.clear();
+                }
+
+                self.tag += 1;
+                intents.push(Intent::Send(Up::Archive {
+                    tag: self.tag,
+                    session,
+                }));
+            }
+
             Some(Choice::Delete { session, listed }) => {
                 // The name it had when it was asked for, while it is still
                 // known: only this request's own `Done` speaks of its files.
@@ -539,17 +638,27 @@ impl App {
             return;
         };
 
-        // Where the session's own profile is asked for, the one it has
-        // is said.
-        let now = match stage.kind {
-            StageKind::Text(Action::Profile) => self.view.mirror.glance.profile.as_str(),
-            _ => "",
+        // Where the session's own profile is asked for, the one it has and any
+        // staged change waiting for the next request are said.
+        let (now, pending) = match stage.kind {
+            StageKind::Text(Action::Profile) => (
+                self.view.mirror.glance.profile.as_str(),
+                self.view.mirror.runtime.pending.profile.as_deref(),
+            ),
+            _ => ("", None),
         };
 
+        let pending = pending.filter(|&next| next != now);
         let items = profiles
             .into_iter()
             .map(|name| {
-                let aside = if name == now { "now" } else { "" };
+                let aside = if name == now {
+                    "now"
+                } else if pending == Some(name.as_str()) {
+                    "next"
+                } else {
+                    ""
+                };
 
                 item(&name, "", aside.into(), Choice::Profile(name.clone()))
             })
@@ -567,6 +676,13 @@ impl App {
 
         match action {
             Action::Compact => {
+                if self.lost.is_none()
+                    && self.view.mirror.runtime.can_compact
+                    && self.view.mirror.runtime.defers_settings
+                {
+                    self.tell("compacts on the next request".into());
+                }
+
                 let compact = |session, tag| Up::Compact {
                     tag,
                     session,
@@ -625,7 +741,14 @@ impl App {
     /// the shell `text` begins with the name of, else the first. With nothing
     /// to read, the shell runs where it did when the session began.
     fn launch(&mut self, text: &str, intents: &mut Vec<Intent>) {
-        let shells = &self.view.mirror.glance.shells;
+        let shells = self
+            .view
+            .mirror
+            .runtime
+            .pending
+            .shells
+            .as_deref()
+            .unwrap_or(&self.view.mirror.glance.shells);
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
 
         let (shell, word) = match shells.iter().find(|shell| shell.name == first) {
@@ -652,8 +775,12 @@ impl App {
 
     /// Asks for the session's settings to change.
     pub(super) fn set(&mut self, change: Change, intents: &mut Vec<Intent>) {
-        // Changes asked for while a turn runs apply at the next request.
-        if self.view.mirror.status.is_some() {
+        // Deferred changes asked for while a request or call runs apply at the next request.
+        let deferred = change.effort.is_some()
+            || change.profile.is_some()
+            || change.shell.is_some()
+            || change.switch.is_some();
+        if self.lost.is_none() && deferred && self.view.mirror.runtime.defers_settings {
             self.tell("taken on the next request".into());
         }
 

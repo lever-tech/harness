@@ -43,12 +43,28 @@ fn the_printed_default_is_a_configuration_once_it_is_a_file() {
     fs::write(&config, &printed.stdout).unwrap();
 
     // An `agent` call is checked as the child's profile, which the default allows.
-    for (call, code, decision) in [("shell pwd", 4, "ask"), ("agent cheap", 0, "allow")] {
+    for (call, code, described, decision) in [
+        ("shell pwd", 4, "no shell rule matches: ask\n", "ask"),
+        (
+            "agent cheap",
+            0,
+            "agent rule for every call: allow\n",
+            "allow",
+        ),
+    ] {
         let mut check = lh(tmp.path());
         check
             .args("policy check --config config/lh/config.yaml".split(' '))
             .args(call.split(' '));
         let policy = output(&mut check);
+        assert_eq!(policy.status.code(), Some(code));
+        assert_eq!(String::from_utf8_lossy(&policy.stdout), described);
+
+        let mut check_json = lh(tmp.path());
+        check_json
+            .args("policy check --config config/lh/config.yaml --json".split(' '))
+            .args(call.split(' '));
+        let policy = output(&mut check_json);
         assert_eq!(policy.status.code(), Some(code));
         let stdout = String::from_utf8_lossy(&policy.stdout);
         assert!(
@@ -238,4 +254,79 @@ fn profile_selection_is_explicit_and_unknown_profiles_fail() {
     assert_eq!(missing.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("UnknownProfile"), "{stderr}");
+}
+
+#[test]
+fn explicit_mismatched_config_fails_with_config_mismatch_across_commands() {
+    let tmp = lh_testkit::tempdir();
+    let peer = Peer::start(finished());
+    let mut p = lh_testkit::profile("model-a", &peer.url);
+    p["model"]["provider"]["allow_http"] = json!(true);
+    configure(tmp.path(), lh_testkit::single(p.clone()));
+    let other = tmp.path().join("other.yaml");
+    std::fs::write(
+        &other,
+        serde_json::to_string(&lh_testkit::single(p)).unwrap(),
+    )
+    .unwrap();
+
+    // Start the daemon with config.yaml via a normal run.
+    let first = output(run(tmp.path()).args(["--prompt", "Hello."]));
+    lh_testkit::succeeded(&first);
+    let _ = peer.stop();
+
+    let state = tmp.path().join("daemon");
+    for args in [
+        vec!["run", "--session", "new", "--prompt", "Hi"],
+        vec!["sessions"],
+        vec!["serve"],
+        vec!["pipe"],
+    ] {
+        let mut cmd = crate::lh(tmp.path());
+        cmd.args(&args)
+            .arg("--config")
+            .arg(&other)
+            .arg("--state-dir")
+            .arg(&state);
+        let out = output(&mut cmd);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("ConfigMismatch"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn run_session_new_deletes_created_session_and_hides_id_when_settle_fails() {
+    let tmp = lh_testkit::tempdir();
+    let peer = Peer::start(finished());
+    let mut p = lh_testkit::profile("model-a", &peer.url);
+    p["model"]["provider"]["allow_http"] = json!(true);
+    p["model"]["efforts"] = json!(["low"]);
+    configure(tmp.path(), lh_testkit::single(p));
+
+    let state = tmp.path().join("daemon");
+    let out = output(
+        crate::lh(tmp.path())
+            .args(["run", "--config", "config.yaml", "--state-dir"])
+            .arg(&state)
+            .args(["--session", "new", "--effort", "max", "--prompt", "Hello."]),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("session "),
+        "leaked session id on stderr: {stderr}"
+    );
+
+    let sessions_dir = state.join("sessions");
+    let remaining: Vec<_> = std::fs::read_dir(&sessions_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "settle failure leaked created session on disk: {remaining:?}"
+    );
+    let _ = peer.stop();
 }

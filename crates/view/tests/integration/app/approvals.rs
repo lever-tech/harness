@@ -155,15 +155,13 @@ fn deferring_advances_through_queue_and_counts_deferred_in_border() {
     assert_eq!(app.focus(), Focus::Composer);
     let line = border(&mut app);
     assert!(line.contains("approval deferred (2)"), "{line}");
-    assert!(line.contains("alt+a review"), "{line}");
+    assert!(!line.contains("review"), "{line}");
 
-    // Opening a menu reports the plural count.
+    // Opening a menu reports the plural count without key teaching.
     press(&mut app, control('p'));
-    assert!(
-        text(&mut app).contains("2 approvals wait · alt+a review"),
-        "{}",
-        text(&mut app)
-    );
+    let menu_screen = text(&mut app);
+    assert!(menu_screen.contains("2 approvals wait"), "{menu_screen}");
+    assert!(!menu_screen.contains("alt+a review"), "{menu_screen}");
 
     // alt+a un-defers and opens review on the first waiting child.
     let intents = press(&mut app, Key::parse("alt+a").unwrap());
@@ -239,4 +237,80 @@ fn departed_and_disconnected_sessions_clear_child_approvals() {
 
     app.handle(Occurrence::Lost(None), 0);
     assert_eq!(app.focus(), Focus::Composer);
+}
+
+#[test]
+fn descendant_approvals_are_not_double_counted_in_title_border_or_next_waiting_jump() {
+    let mut app = wide();
+
+    // Before `Down::Asked` arrives, a descendant brief marked Asking is not yet
+    // surfaced inline, so it still counts as waiting until `Down::Asked` arrives.
+    sessions::known(
+        &mut app,
+        vec![
+            sessions::brief("root", 1),
+            sessions::at(sessions::brief("root/a", 1), Phase::Approval),
+        ],
+        0,
+    );
+    assert!(
+        app.screen(0).title.starts_with("(1) "),
+        "{}",
+        app.screen(0).title
+    );
+
+    // Once `Down::Asked` surfaces `root/a` inline, title/border stop double-counting it.
+    app.handle(child_ask("root/a", "c1", "echo child", "rule"), 0);
+
+    // Title and border must not count `root/a` as another waiting session.
+    let screen = app.screen(0);
+    assert!(!screen.title.starts_with("(1)"), "{}", screen.title);
+    assert!(
+        !border(&mut app).contains("waiting"),
+        "{}",
+        border(&mut app)
+    );
+
+    // Deferring `root/a` and jumping to next waiting restores `root/a` in place
+    // rather than switching sessions when no other session needs attention.
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+    press(
+        &mut app,
+        Key {
+            alt: true,
+            ..char(']')
+        },
+    );
+    assert_eq!(app.session(), "root");
+    assert_eq!(app.focus(), Focus::Question);
+
+    // Adding an unrelated waiting session counts as (1), and `alt+]` jumps to it.
+    sessions::known(
+        &mut app,
+        vec![
+            sessions::brief("root", 1),
+            sessions::at(sessions::brief("root/a", 1), Phase::Approval),
+            sessions::at(sessions::brief("other", 1), Phase::Approval),
+        ],
+        0,
+    );
+    let screen = app.screen(0);
+    assert!(screen.title.starts_with("(1) "), "{}", screen.title);
+    assert!(
+        border(&mut app).contains("1 waiting"),
+        "{}",
+        border(&mut app)
+    );
+
+    // Defer `root/a` again so Composer bindings work, then jump to `other`.
+    press(&mut app, Key::new(Code::Esc));
+    press(
+        &mut app,
+        Key {
+            alt: true,
+            ..char(']')
+        },
+    );
+    assert_eq!(app.session(), "other");
 }

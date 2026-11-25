@@ -118,7 +118,7 @@ fn diagnostic_flood_is_clipped_but_does_not_stop_stdout_or_the_command() {
         vec![0; DIAGNOSTIC_LIMIT as usize]
     );
     let text = message.content.unwrap();
-    assert!(text.contains("\"7/stderr\" holds"), "{text}");
+    assert!(text.contains("in \"7/stderr\""), "{text}");
     assert!(text.ends_with("[stderr past 64 KiB was dropped]"));
 }
 

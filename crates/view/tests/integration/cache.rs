@@ -50,7 +50,7 @@ fn policy_content_invalidates_lines() {
         previous = Some(stamp);
         let lines = Lines::new(&mirror, &env);
         outline.lay(&blocks, &lines, 40, 4);
-        let screen = paint(&outline, 4, true);
+        let screen = paint(&outline, 4);
 
         assert!(screen[0].text().ends_with(expected));
         if decision == "allow" {
@@ -156,14 +156,14 @@ fn timezone_invalidates_footer() {
     outline.toggle(key);
     let env = Env::default();
     outline.lay(&blocks, &Lines::new(&mirror, &env), 40, 4);
-    assert_eq!(paint(&outline, 4, true)[0].text(), "▾ 0s · 00:00");
+    assert_eq!(paint(&outline, 4)[0].text(), "▾ 0s · 00:00");
 
     let local = Env {
         utc_offset_seconds: -3600,
     };
     outline.invalidate_lines();
     outline.lay(&blocks, &Lines::new(&mirror, &local), 40, 4);
-    let screen = paint(&outline, 4, true);
+    let screen = paint(&outline, 4);
     assert_eq!(screen[0].text(), "▾ 0s · 23:00");
     assert_eq!(screen[1].text(), "│ ended · 1969-12-31 23:00");
 }

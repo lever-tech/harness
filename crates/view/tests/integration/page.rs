@@ -1,5 +1,7 @@
 //! Which blocks a session is, from a log written by hand.
 use super::common::*;
+use lh_core::status::{Phase, Status};
+use lh_front::{Line, width::columns};
 use lh_session::{
     client::Mirror,
     history::Part,
@@ -8,8 +10,11 @@ use lh_session::{
     record::Record,
 };
 use lh_view::{
-    outline::Shape,
-    page::{self, Key, Zoom},
+    outline::{Content, Shape},
+    page::{
+        self, Key, Zoom,
+        lines::{Env, Lines},
+    },
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -407,7 +412,7 @@ fn the_arguments_of_a_call_that_is_no_record_yet_stand_for_themselves() {
     for delta in [
         Delta::Reasoning("hm".into()),
         Delta::Text("so".into()),
-        Delta::Call,
+        Delta::Call(None),
     ] {
         mirror.apply(Event::Live(Live::Delta(delta)), None, 0, 0);
     }
@@ -507,4 +512,566 @@ fn a_zoom_steps_to_its_ends_and_goes_around() {
         })
         .collect();
     assert_eq!(around, [Zoom::All, Zoom::Story, Zoom::Steps]);
+}
+
+fn words(lines: Vec<Line>) -> Vec<String> {
+    lines.into_iter().map(|line| line.text()).collect()
+}
+
+fn phase_status(phase: Phase) -> Event {
+    Event::Status {
+        status: Some(Status { phase, ..working() }),
+        runtime: Default::default(),
+    }
+}
+
+#[test]
+fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
+    let long_prompt = format!("first line\nsecond line {}", "x".repeat(260));
+    let cases = [
+        (
+            call("shell", json!({"command": "printf first\nprintf second"})),
+            Some(tool_result(
+                json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200}),
+            )),
+        ),
+        (
+            call("shell", json!({"command": "\nprintf trimmed\npwd"})),
+            Some(tool_result(json!({"status": "interrupted"}))),
+        ),
+        (
+            call(
+                "mcp",
+                json!({"server": "docs", "tool": "find", "arguments": {"q": "a\nb"}}),
+            ),
+            Some(tool_result(
+                json!({"status": "failed", "error": "boom\nsecond line", "elapsed_ms": 300}),
+            )),
+        ),
+        (
+            call(
+                "agent",
+                json!({"name": "review", "profile": "fast", "prompt": long_prompt, "load": "notes.md"}),
+            ),
+            Some(tool_result(
+                json!({"status": "exited", "exit_code": 1, "elapsed_ms": 200}),
+            )),
+        ),
+        (
+            call("agent", json!({"wait": ["review"], "timeout": 30})),
+            Some(tool_result(
+                json!({"status": "exited", "exit_code": 0, "elapsed_ms": 400}),
+            )),
+        ),
+        (
+            call("agent", json!({"stop": "review"})),
+            Some(tool_result(
+                json!({"status": "skipped", "reason": "denied"}),
+            )),
+        ),
+        (
+            message(json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "a",
+                    "type": "function",
+                    "function": {"name": "broken\ncall", "arguments": "{not json"}
+                }]
+            })),
+            None,
+        ),
+    ];
+
+    let env = Env::default();
+    let key = node(1, Part::Call(0));
+
+    for (called, outcome) in cases {
+        let mut records = vec![started(1), called];
+        if let Some(outcome) = outcome {
+            records.push(outcome);
+        }
+        let mirror = mirror(records);
+        let lines = Lines::new(&mirror, &env);
+
+        for width in [0, 1, 2, 5, 12, 24, 40, 80] {
+            let head = lines.head(&key, width);
+            assert_eq!(head.len(), 1, "width {width} produced {} rows", head.len());
+            assert!(
+                columns(&head[0].text()) <= width,
+                "width {width} overflowed: {:?}",
+                head[0].text()
+            );
+        }
+    }
+
+    // Agent calls use the same single-row right-aligned facts (including elapsed_ms)
+    // and unfold the full untruncated prompt.
+    let agent_mirror = mirror(vec![
+        started(1),
+        call("agent", json!({"name": "review", "prompt": long_prompt})),
+        tool_result(json!({"status": "exited", "exit_code": 1, "elapsed_ms": 200})),
+    ]);
+    let agent_lines = Lines::new(&agent_mirror, &env);
+    let head = words(agent_lines.head(&key, 48));
+    assert_eq!(head.len(), 1);
+    assert!(head[0].starts_with("review: first line second line "));
+    assert!(head[0].ends_with("failed · 0.2s"));
+    assert_eq!(columns(&head[0]), 48);
+
+    let detail = agent_lines.detail(&key);
+    assert!(detail.contains(&long_prompt));
+    assert!(
+        words(agent_lines.body(&key, 80))
+            .join("")
+            .contains(&"x".repeat(260))
+    );
+
+    // AgentAction::Wait includes its timeout in the single-row head.
+    let wait_mirror = mirror(vec![
+        started(1),
+        call("agent", json!({"wait": ["review"], "timeout": 30})),
+        tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
+    ]);
+    let wait_head = words(Lines::new(&wait_mirror, &env).head(&key, 40));
+    assert_eq!(wait_head, ["wait for review · timeout 30s       0.2s"]);
+
+    // Narrow terminals clip facts onto the same row instead of spilling onto a second row.
+    let narrow_mirror = mirror(vec![
+        started(1),
+        call("shell", json!({"command": "ls"})),
+        tool_result(json!({"status": "interrupted"})),
+    ]);
+    let narrow_head = words(Lines::new(&narrow_mirror, &env).head(&key, 12));
+    assert_eq!(narrow_head, ["ls interrupt"]);
+}
+
+#[test]
+fn streaming_tool_names_render_repaint_and_obey_zoom() {
+    let mut mirror = mirror(vec![started(1), user("go"), calls(&["a"]), result("a")]);
+    mirror.apply(phase_status(Phase::Generating), None, 0, 0);
+    mirror.apply(Event::Live(Live::Delta(Delta::Call(None))), None, 0, 0);
+
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    assert_eq!(lines.statement(&Key::Calling), "call");
+    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call ⠋"]);
+
+    let unnamed_stamp = stamp_at(&mirror, Key::Calling, 0).unwrap();
+
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
+        None,
+        0,
+        0,
+    );
+    let one_stamp = stamp_at(&mirror, Key::Calling, 0).unwrap();
+    assert_ne!(one_stamp, unnamed_stamp);
+
+    let lines = Lines::new(&mirror, &env);
+    assert_eq!(lines.statement(&Key::Calling), "call · shell");
+    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell ⠋"]);
+
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("mcp".into())))),
+        None,
+        0,
+        0,
+    );
+    let two_stamp = stamp_at(&mirror, Key::Calling, 0).unwrap();
+    assert_ne!(two_stamp, one_stamp);
+
+    let lines = Lines::new(&mirror, &env);
+    assert_eq!(lines.statement(&Key::Calling), "call · shell, mcp");
+    assert_eq!(
+        words(lines.head(&Key::Calling, 40)),
+        ["call · shell, mcp ⠋"]
+    );
+
+    // Zoom::Story folds Key::Calling into the closed Work group; Steps/All keep it open.
+    assert_eq!(
+        zoomed(&mirror, Zoom::Story),
+        [
+            "plain: prompt",
+            "group closed: work",
+            "  leaf: call 0 of 2",
+            "  plain: calling",
+        ]
+    );
+    assert_eq!(
+        zoomed(&mirror, Zoom::Steps),
+        [
+            "plain: prompt",
+            "group: work",
+            "  leaf: call 0 of 2",
+            "  plain: calling",
+        ]
+    );
+    assert_eq!(
+        zoomed(&mirror, Zoom::All),
+        [
+            "plain: prompt",
+            "group: work",
+            "  leaf open: call 0 of 2",
+            "  plain: calling",
+        ]
+    );
+}
+
+#[test]
+fn non_active_phases_stop_history_spinners() {
+    let mut mirror = mirror(vec![
+        started(1),
+        user("go"),
+        calls(&["a"]),
+        ruled("a", "allow", None),
+    ]);
+    let call_key = node(2, Part::Call(0));
+    let env = Env::default();
+
+    mirror.apply(phase_status(Phase::Tool), None, 0, 0);
+    assert!(Lines::new(&mirror, &env).active(&call_key));
+    assert_ne!(
+        stamp_at(&mirror, call_key, 0),
+        stamp_at(&mirror, call_key, 125)
+    );
+
+    for phase in [
+        Phase::Retrying,
+        Phase::Offline,
+        Phase::Queued,
+        Phase::Approval,
+    ] {
+        mirror.apply(phase_status(phase), None, 0, 0);
+        assert!(
+            !Lines::new(&mirror, &env).active(&call_key),
+            "phase {phase:?} should not animate history spinners"
+        );
+        assert_eq!(
+            stamp_at(&mirror, call_key, 0),
+            stamp_at(&mirror, call_key, 125)
+        );
+    }
+}
+
+#[test]
+fn arriving_steps_fold_counts_and_spinners_after_work_edit_and_note() {
+    let env = Env::default();
+
+    // After a recorded Work call, arriving calls fold into Work's count and spinner.
+    let mut after_work = mirror(vec![
+        started(1),
+        user("go"),
+        calls(&["a"]),
+        tool_result(json!({"status": "exited", "exit_code": 0})),
+    ]);
+    after_work.apply(phase_status(Phase::Generating), None, 0, 0);
+    after_work.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
+        None,
+        0,
+        0,
+    );
+    after_work.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("mcp".into())))),
+        None,
+        0,
+        0,
+    );
+
+    let work = node(2, Part::Work(1));
+    let lines = Lines::new(&after_work, &env);
+    assert_eq!(words(lines.head(&work, 40)), ["3 calls ⠋"]);
+
+    // After an Edit (compaction), Zoom::Story groups [Edit, Calling] into Key::Between(edit)
+    // with the arriving count and spinner, while Edit itself stays still in Zoom::Steps.
+    let compaction = json!({
+        "type": "edit",
+        "kind": "compaction",
+        "entries": [{"role": "assistant", "prompt": "checkpoint", "content": "summary"}]
+    });
+    let mut after_edit = mirror(vec![started(1), user("go"), compaction]);
+    after_edit.apply(phase_status(Phase::Generating), None, 0, 0);
+    after_edit.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
+        None,
+        0,
+        0,
+    );
+
+    assert_eq!(
+        zoomed(&after_edit, Zoom::Story),
+        [
+            "plain: prompt",
+            "group closed: between, from 2",
+            "  leaf: edit",
+            "  plain: calling",
+        ]
+    );
+    let edit_id = lh_session::history::Id {
+        seq: 2,
+        part: Part::Edit,
+    };
+    let between = Key::Between(edit_id);
+    let lines = Lines::new(&after_edit, &env);
+    assert!(!lines.active(&Key::Node(edit_id)));
+    assert!(lines.active(&between));
+    assert_eq!(words(lines.head(&between, 40)), ["1 call · 1 compaction ⠋"]);
+
+    let story_stamp = |now_ms| {
+        page::blocks_at(&after_edit, Zoom::Story, now_ms)
+            .into_iter()
+            .find(|block| block.key == between)
+            .map(|block| block.stamp)
+    };
+    assert_ne!(story_stamp(0), story_stamp(125));
+
+    // After a Note, Zoom::Story groups [Note, Thinking] into Key::Between(note)
+    // with the arriving thought count and spinner.
+    let mut after_note = mirror(vec![started(1), user("go"), note("heads up")]);
+    after_note.apply(phase_status(Phase::Thinking), None, 0, 0);
+    after_note.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        None,
+        0,
+        0,
+    );
+
+    let note_id = lh_session::history::Id {
+        seq: 2,
+        part: Part::User,
+    };
+    let between_note = Key::Between(note_id);
+    let lines = Lines::new(&after_note, &env);
+    assert!(!lines.active(&Key::Node(note_id)));
+    assert!(lines.active(&between_note));
+    assert_eq!(
+        words(lines.head(&between_note, 40)),
+        ["1 note · 1 thought ⠋"]
+    );
+}
+
+#[test]
+fn live_thinking_switches_label_to_thought_when_thinking_stops() {
+    let mut mirror = mirror(vec![started(1), user("go")]);
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        None,
+        0,
+        0,
+    );
+    let env = Env::default();
+
+    // Without active Thinking phase, label is "thought" with no spinner.
+    let lines = Lines::new(&mirror, &env);
+    assert_eq!(lines.statement(&Key::Thinking), "thought · hm");
+    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thought · hm"]);
+
+    // During Phase::Thinking, label is "thinking" with spinner.
+    mirror.apply(phase_status(Phase::Thinking), None, 0, 0);
+    let active_stamp = stamp_at(&mirror, Key::Thinking, 0).unwrap();
+    let lines = Lines::new(&mirror, &env);
+    assert_eq!(lines.statement(&Key::Thinking), "thinking · hm");
+    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thinking · hm ⠋"]);
+
+    // Once phase moves to Generating, label flips back to "thought" and stamp updates.
+    mirror.apply(phase_status(Phase::Generating), None, 0, 0);
+    let settled_stamp = stamp_at(&mirror, Key::Thinking, 0).unwrap();
+    assert_ne!(settled_stamp, active_stamp);
+    let lines = Lines::new(&mirror, &env);
+    assert_eq!(lines.statement(&Key::Thinking), "thought · hm");
+    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thought · hm"]);
+}
+
+#[test]
+fn wrapped_markdown_lists_use_hanging_indent() {
+    let mirror = mirror(vec![
+        started(1),
+        answer("- alpha beta gamma\n10. one two three\n  - nested wrap item"),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let rendered = words(lines.head(&node(1, Part::Text), 14));
+
+    assert_eq!(
+        rendered,
+        [
+            "- alpha beta",
+            "  gamma",
+            "10. one two",
+            "    three",
+            "  - nested",
+            "    wrap item",
+        ]
+    );
+}
+
+#[test]
+fn streaming_calling_row_stays_single_line_at_narrow_width_and_collapses_newlines() {
+    let mut mirror = mirror(vec![started(1), user("go")]);
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("first\ntool".into())))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Call(Some(
+            "second_very_long_tool_name".into(),
+        )))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(phase_status(Phase::Generating), None, 0, 0);
+
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let narrow = lines.head(&Key::Calling, 12);
+    assert_eq!(narrow.len(), 1, "{narrow:?}");
+    assert!(
+        !narrow[0].text().contains('\n'),
+        "calling head should not contain newlines: {:?}",
+        narrow[0].text()
+    );
+
+    let wide = words(lines.head(&Key::Calling, 80));
+    assert_eq!(wide.len(), 1);
+    assert!(
+        wide[0].starts_with("call · first tool, second_very_long_tool_name"),
+        "{wide:?}"
+    );
+}
+
+#[test]
+fn rewound_trailing_group_does_not_receive_live_arriving_counts_or_blocks() {
+    let mut mirror = mirror(vec![
+        started(1),
+        user("old prompt"),
+        answer("old answer"),
+        done(1),
+        json!({ "type": "rewind", "to": 0 }),
+    ]);
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("thinking".into()))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(phase_status(Phase::Thinking), None, 0, 0);
+
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let rewind_key = node(4, Part::Rewind);
+    let summary = lines.statement(&rewind_key);
+    assert!(
+        !summary.contains("thought") && !summary.contains("call"),
+        "arriving stream leaked into rewind summary: {summary}"
+    );
+
+    // With no open turn after the rewind, live deltas must not attach to the rewind group.
+    let blocks = lh_view::page::blocks(&mirror, Zoom::All);
+    assert!(
+        blocks
+            .iter()
+            .all(|block| !matches!(block.key, Key::Thinking | Key::Calling | Key::Saying)),
+        "arriving block leaked without an open turn: {blocks:?}"
+    );
+
+    // Once a new turn opens after the rewind, arriving blocks stand at depth 0
+    // after the rewind group and never nest inside it.
+    let mut active = crate::common::mirror(vec![
+        started(1),
+        user("old prompt"),
+        answer("old answer"),
+        done(1),
+        json!({ "type": "rewind", "to": 0 }),
+        started(2),
+    ]);
+    active.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("thinking".into()))),
+        None,
+        0,
+        0,
+    );
+    active.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
+        None,
+        0,
+        0,
+    );
+    active.apply(phase_status(Phase::Thinking), None, 0, 0);
+
+    let active_blocks = lh_view::page::blocks(&active, Zoom::All);
+    let rewind_idx = active_blocks
+        .iter()
+        .position(|block| block.key == rewind_key)
+        .expect("rewind block");
+    let nested_arriving = active_blocks[rewind_idx + 1..]
+        .iter()
+        .take_while(|block| block.depth > 0)
+        .any(|block| matches!(block.key, Key::Thinking | Key::Calling | Key::Saying));
+    assert!(
+        !nested_arriving,
+        "arriving block nested inside rewind: {active_blocks:?}"
+    );
+    assert!(
+        active_blocks[rewind_idx + 1..]
+            .iter()
+            .any(|block| block.depth == 0 && block.key == Key::Thinking),
+        "expected depth-0 arriving block after rewind: {active_blocks:?}"
+    );
+}
+
+#[test]
+fn folded_tool_call_with_long_command_and_long_error_preserves_error_on_single_row() {
+    use lh_front::width::columns;
+    use lh_view::{outline::Content, page::lines::Lines};
+    use serde_json::json;
+
+    let long_cmd = format!("cargo test {}", "very_long_module_name_".repeat(5));
+    let long_err = format!("failed: {}", "permission denied on path ".repeat(4));
+    let mirror = mirror(vec![
+        started(1),
+        call("shell", json!({ "command": long_cmd })),
+        json!({
+            "type": "message",
+            "message": {
+                "role": "tool",
+                "tool_call_id": "a",
+                "content": "",
+                "result": {"status": "failed", "error": long_err},
+            }
+        }),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let key = node(1, Part::Call(0));
+
+    for width in [80usize, 40, 12, 6, 4, 1] {
+        let head = lines.head(&key, width);
+        assert_eq!(head.len(), 1, "width {width}: folded call took >1 row");
+        let text = head[0].text();
+        assert!(
+            columns(&text) <= width,
+            "width {width}: exceeded width ({text:?})"
+        );
+        if width >= 20 {
+            assert!(
+                text.contains("failed"),
+                "width {width}: long error was completely dropped: {text:?}"
+            );
+        } else if width >= 12 {
+            assert!(
+                text.contains("fail"),
+                "width {width}: long error prefix was completely dropped: {text:?}"
+            );
+        }
+    }
 }

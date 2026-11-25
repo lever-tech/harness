@@ -391,3 +391,250 @@ fn positionals_handles_repeated_flags_and_union_metavars() {
     );
     assert_eq!(positionals("--session ID|new POS"), vec![("POS", true)]);
 }
+
+#[test]
+fn equals_syntax_splits_first_equals_and_rejects_booleans() {
+    let words: Vec<String> = [
+        "run",
+        "--config=c.yaml",
+        "--session=new",
+        "--profile=p",
+        "--shell=box=/srv",
+        "--prompt=-- keep=this",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let invocation = parse(&words).unwrap();
+    assert_eq!(invocation.get("config"), Some("c.yaml"));
+    assert_eq!(invocation.get("session"), Some("new"));
+    assert_eq!(invocation.get("profile"), Some("p"));
+    assert_eq!(invocation.all("shell"), ["box=/srv"]);
+    assert_eq!(invocation.get("prompt"), Some("-- keep=this"));
+    assert_eq!(
+        shells(&invocation).unwrap(),
+        [(Some("box".to_owned()), "/srv".to_owned())]
+    );
+
+    // Free-text inline empty value is accepted by grammar (blank check is in prompt()).
+    let empty_args = args("run --session=new --prompt=");
+    let empty_prompt = parse(&empty_args).unwrap();
+    assert_eq!(empty_prompt.get("prompt"), Some(""));
+
+    // Boolean flags reject `=`, and non-TEXT options reject empty `=`.
+    for line in [
+        "run --session=new --prompt=hi --json=true",
+        "run --session=new --prompt=hi --auto=",
+        "run --session=new --continue=1",
+        "run --session=new --prompt=hi --archive=yes",
+        "--auto=true",
+        "--profile=",
+        "--session=",
+        "--shell=",
+        "run --session=../bad --prompt=hi",
+        "run --profile=a --profile=b --session=new --prompt=hi",
+    ] {
+        assert!(parse(&args(line)).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn family_help_and_mid_command_help_resolve_matching_commands() {
+    // Command families list every matching subcommand.
+    for (family_name, expected) in [
+        (
+            "config",
+            &[
+                "config check",
+                "config show",
+                "config path",
+                "config edit",
+                "config help",
+                "config default",
+            ][..],
+        ),
+        ("mcp", &["mcp tools", "mcp login", "mcp logout"][..]),
+        ("auth", &["auth login", "auth token"][..]),
+        ("policy", &["policy check"][..]),
+    ] {
+        let specs = help_exact(&args(family_name));
+        let names: Vec<&str> = specs.iter().map(|spec| spec.0).collect();
+        assert_eq!(names, expected, "{family_name}");
+
+        for line in [
+            format!("help {family_name}"),
+            format!("{family_name} --help"),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(dispatch(&args(&line), &mut out).unwrap(), 0, "{line}");
+            let text = String::from_utf8(out).unwrap();
+            for cmd in expected {
+                assert!(
+                    text.contains(&format!("lh {cmd}")),
+                    "{line}: missing {cmd}\n{text}"
+                );
+            }
+        }
+    }
+
+    // Trailing `--help`/`-h` after intermediate options resolves the leading command.
+    for (line, expected) in [
+        ("run --session new --help", "lh run "),
+        ("run --session=new --profile=p -h", "lh run "),
+        ("config show --profile p --help", "lh config show "),
+        ("config --config c.yaml --help", "lh config edit"),
+        (
+            "policy check --profile p shell ls --help",
+            "lh policy check ",
+        ),
+        ("--session new --help", "lh [--config FILE]"),
+    ] {
+        let mut out = Vec::new();
+        assert_eq!(dispatch(&args(line), &mut out).unwrap(), 0, "{line}");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(expected), "{line}: {text}");
+    }
+
+    // Unknown commands, invalid family subcommands, and `help --opt` still fail.
+    for line in [
+        "help bogus",
+        "help config bogus",
+        "help --json",
+        "bogus --help",
+        "config bogus --help",
+        "--help --json",
+    ] {
+        let mut out = Vec::new();
+        assert!(dispatch(&args(line), &mut out).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn config_edit_creates_parent_dirs_and_validates_on_exit() {
+    let dir = lh_testkit::tempdir();
+    let nested = dir.path().join("nested/sub/config.yaml");
+
+    // Editor creates no file: parent directories exist and validation stays quiet.
+    editor::edit_file_with("true", &nested).unwrap();
+    assert!(nested.parent().unwrap().is_dir());
+    let mut out = Vec::new();
+    assert_eq!(validate_edited(&nested, &mut out).unwrap(), 0);
+    assert!(out.is_empty());
+
+    // Valid config written by editor: stays quiet and exits 0.
+    let valid =
+        "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid/x}}\n";
+    std::fs::write(&nested, valid).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(validate_edited(&nested, &mut out).unwrap(), 0);
+    assert!(out.is_empty());
+
+    // Invalid config written by editor: prints errors and returns non-zero.
+    std::fs::write(&nested, "profiles:\n  a:\n    model: {}\n").unwrap();
+    let mut out = Vec::new();
+    assert_eq!(validate_edited(&nested, &mut out).unwrap(), 1);
+    let report = String::from_utf8(out).unwrap();
+    assert!(report.contains("InvalidConfig"), "{report}");
+    assert!(report.contains("1 error"), "{report}");
+}
+
+#[test]
+fn policy_check_prints_human_readable_by_default_and_json_with_flag() {
+    let dir = lh_testkit::tempdir();
+    let config = dir.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid/x}}\n    policy:\n      shell:\n        'ls.*': allow\n        'rm .*': deny\n",
+    )
+    .unwrap();
+    let path = config.to_string_lossy().into_owned();
+
+    // Default output is policy::describe, with matching exit codes.
+    for (cmd, expected_code, expected_text) in [
+        ("ls -la", 0, "shell rule 1 \"ls.*\": allow\n"),
+        ("rm -rf x", 3, "shell rule 2 \"rm .*\": deny\n"),
+        ("pwd", 4, "no shell rule matches: ask\n"),
+    ] {
+        let argv = vec![
+            "policy".into(),
+            "check".into(),
+            "--config".into(),
+            path.clone(),
+            "shell".into(),
+            cmd.into(),
+        ];
+        let mut out = Vec::new();
+        assert_eq!(dispatch(&argv, &mut out).unwrap(), expected_code, "{cmd}");
+        assert_eq!(String::from_utf8(out).unwrap(), expected_text, "{cmd}");
+    }
+
+    // `--json` prints structured JSON output.
+    let argv = vec![
+        "policy".into(),
+        "check".into(),
+        "--config".into(),
+        path,
+        "--json".into(),
+        "shell".into(),
+        "ls -la".into(),
+    ];
+    let mut out = Vec::new();
+    assert_eq!(dispatch(&argv, &mut out).unwrap(), 0);
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(value["type"], "policy");
+    assert_eq!(value["tool"], "shell");
+    assert_eq!(value["decision"], "allow");
+    assert_eq!(value["rule"], 1);
+    assert_eq!(value["regex"], "ls.*");
+}
+
+#[test]
+fn help_exact_rejects_bogus_args_and_prompt_keeps_help_flags_as_text() {
+    for bad in [
+        vec!["help", "run", "bogus"],
+        vec!["help", "config", "--bogus"],
+        vec!["help", "config", "bogus"],
+        vec!["help", ""],
+        vec!["", "--help"],
+        vec!["--help", "--help"],
+        vec!["-h", "--help"],
+    ] {
+        let argv: Vec<String> = bad.into_iter().map(str::to_owned).collect();
+        let mut out = Vec::new();
+        let err = dispatch(&argv, &mut out).unwrap_err();
+        assert_eq!(err.name(), "InvalidInvocation", "{argv:?}");
+    }
+
+    // `--prompt --help` and `--prompt -h` route through dispatch as prompt text,
+    // not trailing help (missing `--session` triggers validation instead of help).
+    for flag in ["--help", "-h"] {
+        let argv: Vec<String> = ["run", "--prompt", flag]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut out = Vec::new();
+        let err = dispatch(&argv, &mut out).unwrap_err();
+        assert_eq!(err.name(), "InvalidInvocation", "{argv:?}");
+        assert!(out.is_empty(), "help must not print for {argv:?}");
+
+        let full: Vec<String> = ["run", "--session", "new", "--prompt", flag]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let parsed = parse(&full).unwrap();
+        assert_eq!(parsed.get("prompt"), Some(flag));
+    }
+
+    // Free-text `--prompt` values (`--`, `--help`, `-h`, `""`) do not block a
+    // following trailing `--help`.
+    for value in ["--", "--help", "-h", ""] {
+        let argv: Vec<String> = ["run", "--prompt", value, "--help"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut out = Vec::new();
+        assert_eq!(dispatch(&argv, &mut out).unwrap(), 0, "{argv:?}");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("lh run"), "{argv:?}: {text}");
+    }
+}

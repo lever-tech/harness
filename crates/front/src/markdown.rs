@@ -289,10 +289,11 @@ fn fence(text: &str) -> Option<Range<usize>> {
     })
 }
 
-/// Answers whether a row is a table row: it opens and closes with a pipe.
+/// Answers whether a row is a table row: it opens and closes with an unescaped
+/// pipe.
 fn pipe(text: &str) -> bool {
     let text = text.trim();
-    text.len() > 1 && text.starts_with('|') && text.ends_with('|')
+    text.len() > 1 && text.starts_with('|') && ends_with_unescaped_pipe(text)
 }
 
 /// Answers whether a row underlines the row above it: `=` or `-`, alone on the
@@ -353,7 +354,7 @@ fn table_row(raw: &str, header: bool) -> Row {
     let style = if header { Style::Strong } else { Style::Text };
     let parsed = cells(&shown)
         .map(|cell| {
-            let (line, links) = spans(cell, style);
+            let (line, links) = table_cell_spans(cell, style);
             Cell { line, links }
         })
         .collect();
@@ -371,8 +372,103 @@ fn table_row(raw: &str, header: bool) -> Row {
 fn cells(row: &str) -> impl Iterator<Item = &str> {
     let row = row.trim();
     let row = row.strip_prefix('|').unwrap_or(row);
-    let row = row.strip_suffix('|').unwrap_or(row);
-    row.split('|').map(str::trim)
+    let row = if ends_with_unescaped_pipe(row) {
+        &row[..row.len() - 1]
+    } else {
+        row
+    };
+    Cells {
+        rest: row,
+        done: false,
+    }
+}
+
+struct Cells<'a> {
+    rest: &'a str,
+    done: bool,
+}
+
+impl<'a> Iterator for Cells<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match next_cell_pipe(self.rest) {
+            Some(at) => {
+                let cell = self.rest[..at].trim();
+                self.rest = &self.rest[at + 1..];
+                Some(cell)
+            }
+            None => {
+                self.done = true;
+                Some(self.rest.trim())
+            }
+        }
+    }
+}
+
+fn ends_with_unescaped_pipe(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.last() == Some(&b'|') && !escaped_byte(bytes, bytes.len() - 1)
+}
+
+fn escaped_byte(bytes: &[u8], at: usize) -> bool {
+    let mut back = 0;
+    while at > back && bytes[at - back - 1] == b'\\' {
+        back += 1;
+    }
+    back % 2 == 1
+}
+
+/// Byte offset of the next unescaped `|` outside any matched backtick code span.
+fn next_cell_pipe(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => {
+                at += if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'`' => {
+                let size = byte_run(bytes, at, b'`');
+                at = close_backticks(bytes, at + size, size).unwrap_or(at + size);
+            }
+            b'|' => return Some(at),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+fn byte_run(bytes: &[u8], at: usize, needle: u8) -> usize {
+    bytes[at..]
+        .iter()
+        .take_while(|byte| **byte == needle)
+        .count()
+}
+
+/// Byte offset immediately after a closing backtick run of exact length `size`,
+/// or `None` if no matching closer exists on the remainder of the row.
+fn close_backticks(bytes: &[u8], start: usize, size: usize) -> Option<usize> {
+    let mut at = start;
+    while at < bytes.len() {
+        if bytes[at] == b'`' {
+            let found = byte_run(bytes, at, b'`');
+            if found == size {
+                return Some(at + found);
+            }
+            at += found;
+            continue;
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Answers whether a cell belongs to a table's delimiter row: dashes with
@@ -390,8 +486,9 @@ fn heading(text: &str) -> Option<&str> {
     ((1..=6).contains(&hashes) && rest.starts_with(' ')).then_some(rest)
 }
 
-fn spans(text: &str, style: Style) -> (Line, Vec<Link>) {
-    spans_with(text, style)
+fn table_cell_spans(text: &str, style: Style) -> (Line, Vec<Link>) {
+    let output = InlineOutput::parse_with(text, style, true);
+    (output.line, output.links)
 }
 
 /// `text` as spans, with its markers removed, its escapes resolved, and the
@@ -429,12 +526,19 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
             match code(chars, at, size, to) {
                 Some((content, next)) => {
                     output.take(style, &mut plain);
-                    output.push(Style::Code, copied(chars, content));
+                    let text = if output.unescape_code_pipes {
+                        copied_unescaping_pipes(chars, content)
+                    } else {
+                        copied(chars, content)
+                    };
+                    output.push(Style::Code, text);
                     at = next;
                 }
                 None => {
-                    plain.push(ch);
-                    at += 1;
+                    for _ in 0..size {
+                        plain.push('`');
+                    }
+                    at += size;
                 }
             }
             continue;
@@ -464,17 +568,38 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
             && let Some((label, url, next)) = link(chars, at, to)
         {
             output.take(style, &mut plain);
+            let href = copied(chars, url);
+            let mut rendered = InlineOutput {
+                unescape_code_pipes: output.unescape_code_pipes,
+                ..InlineOutput::default()
+            };
+            inline(chars, label.start, label.end, style, &mut rendered);
+            let label_text = rendered.line.text();
+
             let start = output.offset();
-            inline(chars, label.start, label.end, style, output);
-            let end = output.offset();
-            output.links.push(Link {
-                start,
-                end,
-                href: copied(chars, url.clone()),
-            });
-            // The URL after its text is one run: a terminal shows it, and a
-            // page drops the run a `Link` does not cover.
-            output.push(Style::Link, format!(" ({})", copied(chars, url)));
+            if label_text.trim() == href {
+                output.push(Style::Link, label_text);
+                let end = output.offset();
+                output.links.push(Link { start, end, href });
+            } else {
+                for (span_style, span_text) in rendered.line.spans {
+                    output.push(span_style, span_text);
+                }
+                for mut inner in rendered.links {
+                    inner.start += start;
+                    inner.end += start;
+                    output.links.push(inner);
+                }
+                let end = output.offset();
+                output.links.push(Link {
+                    start,
+                    end,
+                    href: href.clone(),
+                });
+                // The URL after its text is one run: a terminal shows it, and a
+                // page drops the run a `Link` does not cover.
+                output.push(Style::Link, format!(" ({href})"));
+            }
             at = next;
             continue;
         }
@@ -628,24 +753,55 @@ fn copied(chars: &[char], range: Range<usize>) -> String {
     chars[range].iter().collect()
 }
 
+/// Copies a code span inside a table cell, unescaping `\|` (an odd run of
+/// backslashes before `|`) per GFM while leaving all other escapes literal.
+fn copied_unescaping_pipes(chars: &[char], range: Range<usize>) -> String {
+    let slice = &chars[range];
+    let mut out = String::with_capacity(slice.len());
+    let mut at = 0;
+    while at < slice.len() {
+        if slice[at] == '\\' {
+            let slashes = slice[at..].iter().take_while(|ch| **ch == '\\').count();
+            if slice.get(at + slashes) == Some(&'|') && slashes % 2 == 1 {
+                for _ in 0..slashes - 1 {
+                    out.push('\\');
+                }
+                out.push('|');
+                at += slashes + 1;
+                continue;
+            }
+            for _ in 0..slashes {
+                out.push('\\');
+            }
+            at += slashes;
+            continue;
+        }
+        out.push(slice[at]);
+        at += 1;
+    }
+    out
+}
+
 /// One output across recursive inline spans. Offsets count rendered UTF-8
 /// bytes, never raw markers or a reconstruction/rescan of the rendered prefix.
+#[derive(Default)]
 struct InlineOutput {
     line: Line,
     links: Vec<Link>,
     bytes: usize,
+    unescape_code_pipes: bool,
     /// Constant-time length updates/reads only, not delimiter-search work.
     #[cfg(test)]
     length_ops: usize,
 }
 impl InlineOutput {
     fn parse(text: &str, style: Style) -> Self {
+        Self::parse_with(text, style, false)
+    }
+    fn parse_with(text: &str, style: Style, unescape_code_pipes: bool) -> Self {
         let mut output = Self {
-            line: Line::default(),
-            links: Vec::new(),
-            bytes: 0,
-            #[cfg(test)]
-            length_ops: 0,
+            unescape_code_pipes,
+            ..Self::default()
         };
         // A line without a marker is one plain run, as `inline` would make it.
         if text.contains(['\\', '`', '*', '_', '[', '<']) {

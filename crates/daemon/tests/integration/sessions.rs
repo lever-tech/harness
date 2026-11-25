@@ -130,6 +130,7 @@ impl Running {
             input,
             load: Vec::new(),
             taken: sender.into(),
+            mark: 0,
         });
 
         taken.recv_timeout(lh_testkit::HANG).unwrap()
@@ -486,9 +487,9 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                         .unwrap(),
                 )),
             },
-            reply: Box::new(move |text| {
+            reply: Box::new(move |text, ack| {
                 let _ = reply.send(text);
-                true
+                ack.confirm();
             }),
         })
         .unwrap();
@@ -612,7 +613,7 @@ fn oversized_unstored_child_answer_is_cut_and_loadable_by_number() {
     assert!(wait_content.contains("MARK_START"));
     assert!(wait_content.contains("MARK_END"));
     assert!(!wait_content.contains("MARK_MIDDLE"));
-    assert!(wait_content.contains("omitted; \"1\" holds the whole output"));
+    assert!(wait_content.contains("omitted; full output in \"1\""));
     assert!(!wait_content.contains('\u{FFFD}'));
     assert!(tool_result(&last, "loaded").contains("\n1\n"));
     assert_eq!(
@@ -633,7 +634,7 @@ fn wait_store_on_oversized_child_answer_shows_cut_guidance_and_stores_exact_byte
     let wait_content = tool_result(&last, "wait");
     assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
     assert!(wait_content.contains("stored as \"big\":"));
-    assert!(wait_content.contains("a load without a command shows it cut:"));
+    assert!(wait_content.contains("(large; bare load cuts)"));
     assert!(!wait_content.contains("MARK_START"));
     assert!(!wait_content.contains("MARK_END"));
     assert!(tool_result(&last, "loaded").contains("\n1\n"));
@@ -722,13 +723,12 @@ fn multi_child_wait_exposes_parts_and_respects_known_given() {
     let wait_both = tool_result(last, "wait_both");
     assert!(wait_both.contains("alpha (a_prof): done · 1 turn\nalpha exact answer"));
     assert!(wait_both.contains("beta (b_prof): done · 1 turn\nBETA_START"));
-    assert!(wait_both.contains("omitted; \"2/beta\" holds the whole output"));
+    assert!(wait_both.contains("omitted; full output in \"2/beta\""));
     assert!(tool_result(last, "load_a").contains("alpha exact answer"));
     assert!(tool_result(last, "load_b").contains("\n1\n"));
 
     let wait_again = tool_result(last, "wait_again");
-    assert!(wait_again.contains("answer given before; {\"wait\": [\"alpha\"]} repeats it"));
-    assert!(wait_again.contains("answer given before; {\"wait\": [\"beta\"]} repeats it"));
+    assert_eq!(wait_again, "already given: alpha, beta\n");
     assert!(tool_result(last, "stop_idle").contains("alpha is idle: nothing to stop"));
 
     let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
@@ -884,9 +884,7 @@ fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
     let last = requests.last().unwrap();
 
     let wait_one = tool_result(last, "wait_one");
-    assert!(wait_one.starts_with(
-        "alpha is done; the others still run: {\"wait\": [\"beta\"]} waits for them\n\n"
-    ));
+    assert!(wait_one.starts_with("alpha (a_prof): done · 1 turn\nalpha done first"));
     assert!(wait_one.contains("alpha (a_prof): done · 1 turn\nalpha done first"));
     assert!(wait_one.contains("beta (b_prof): running"));
     assert!(tool_result(last, "load_a").contains("alpha done first"));
@@ -920,6 +918,7 @@ impl Running {
             input,
             load: Vec::new(),
             taken: sender.into(),
+            mark: 0,
         });
 
         taken.recv_timeout(lh_testkit::HANG).unwrap()

@@ -7,9 +7,10 @@ fn running(app: &mut App) {
     app.handle(status, 0);
 }
 
-/// The draft is the person's: a stop leaves it where it was.
+/// Ctrl+C clears a non-empty typed draft first (undoable via Ctrl+Z), and a
+/// subsequent Ctrl+C stops the running turn.
 #[test]
-fn ctrl_c_stops_the_turn_and_keeps_the_draft() {
+fn ctrl_c_clears_typed_draft_before_stopping_and_undo_restores_it() {
     for active in [false, true] {
         let mut app = following();
         if active {
@@ -22,13 +23,20 @@ fn ctrl_c_stops_the_turn_and_keeps_the_draft() {
             children: false,
         })];
 
+        // Step 0: first Ctrl+C clears the draft without stopping the turn.
+        assert!(press(&mut app, control('c')).is_empty());
+        assert!(!text(&mut app).contains("keep this draft"));
+
+        // Step 1: second Ctrl+C with an empty draft stops an active turn.
         if active {
             assert_eq!(press(&mut app, control('c')), stop);
         } else {
             assert!(press(&mut app, control('c')).is_empty());
         }
-        assert!(text(&mut app).contains("keep this draft"));
 
+        // Undo brings back the cleared draft whole.
+        press(&mut app, control('z'));
+        assert!(text(&mut app).contains("keep this draft"));
         assert_eq!(
             enter(&mut app),
             [Intent::Send(Up::Prompt {
@@ -72,13 +80,17 @@ fn ctrl_c_before_the_session_is_followed_stops_whatever_runs() {
     );
 }
 
-/// History never clears the draft left below it.
+/// Ctrl+C in History also clears a non-empty draft before stopping work.
 #[test]
-fn ctrl_c_in_history_stops_work_without_touching_the_draft() {
+fn ctrl_c_in_history_clears_draft_first_then_stops_work() {
     let mut app = following();
     running(&mut app);
     kind(&mut app, "still here");
     press(&mut app, Key::new(Code::Esc));
+
+    assert!(press(&mut app, control('c')).is_empty());
+    assert!(!text(&mut app).contains("still here"));
+    assert_eq!(app.focus(), Focus::History);
 
     assert_eq!(
         press(&mut app, control('c')),
@@ -87,7 +99,6 @@ fn ctrl_c_in_history_stops_work_without_touching_the_draft() {
             children: false,
         })]
     );
-    assert!(text(&mut app).contains("still here"));
     assert_eq!(app.focus(), Focus::History);
 }
 
@@ -124,8 +135,8 @@ fn an_idle_ctrl_c_neither_leaves_nor_warns() {
         assert!(press(&mut app, control('c')).is_empty());
         assert!(!text(&mut app).contains("leaves"));
 
-        // The draft is still there; leaving is a key of its own.
-        assert!(text(&mut app).contains("not cleared"));
+        // First Ctrl+C cleared the draft; leaving is still a key of its own.
+        assert!(!text(&mut app).contains("not cleared"));
         if history {
             assert_eq!(press(&mut app, char('q')), [Intent::Quit]);
         }
@@ -320,4 +331,232 @@ fn staged_ctrl_c_unwinds_queue_then_primary_then_children() {
     // Once child finishes too, Ctrl+C does nothing.
     child_running(&mut app, None);
     assert!(press(&mut app, control('c')).is_empty());
+}
+
+/// Ctrl+C in an open menu closes the menu instead of stopping the running turn.
+#[test]
+fn ctrl_c_closes_open_menu_before_stopping() {
+    let mut app = following();
+    running(&mut app);
+
+    press(&mut app, control('p'));
+    assert_eq!(app.focus(), Focus::Menu);
+
+    // First Ctrl+C closes the menu without sending Up::Stop.
+    assert!(press(&mut app, control('c')).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
+
+    // Next Ctrl+C (with no menu and empty draft) stops the running turn.
+    assert_eq!(
+        press(&mut app, control('c')),
+        [Intent::Send(Up::Stop {
+            session: "root".into(),
+            children: false,
+        })]
+    );
+}
+
+/// With a typed draft and a queued prompt, Ctrl+C clears the typed draft first
+/// so withdrawing the queued prompt is never lost against a non-empty composer.
+#[test]
+fn ctrl_c_clears_typed_draft_before_withdrawing_queued_prompt() {
+    let mut app = following();
+    running(&mut app);
+    queue_prompt(&mut app, 0, 1, "queued prompt");
+    kind(&mut app, "typed draft");
+
+    // 1. Clears the typed draft first.
+    assert!(press(&mut app, control('c')).is_empty());
+    assert!(!text(&mut app).contains("typed draft"));
+
+    // 2. Withdraws the queued prompt into the now-empty composer.
+    assert_eq!(
+        press(&mut app, control('c')),
+        [Intent::Send(Up::Withdraw {
+            session: "root".into(),
+            inputs: vec![1],
+        })]
+    );
+    withdrawn_record(&mut app, 1, vec![1]);
+    assert!(text(&mut app).contains("queued prompt"));
+}
+
+/// Ctrl+C while answering an approval question must not silently wipe an
+/// unfocused composer draft.
+#[test]
+fn ctrl_c_during_question_preserves_composer_draft() {
+    let mut app = following();
+    running(&mut app);
+    kind(&mut app, "keep this draft");
+
+    // Surface an approval so focus switches to Question.
+    ask(&mut app, "c1");
+    assert_eq!(app.focus(), Focus::Question);
+
+    // Ctrl+C stops the running session directly instead of clearing the draft.
+    assert_eq!(
+        press(&mut app, control('c')),
+        [Intent::Send(Up::Stop {
+            session: "root".into(),
+            children: false,
+        })]
+    );
+    assert!(text(&mut app).contains("keep this draft"));
+}
+
+/// Invoking `stop` from the command palette must stop the running session
+/// directly instead of silently clearing a typed draft.
+#[test]
+fn stop_command_from_palette_preserves_composer_draft() {
+    let mut app = following();
+    running(&mut app);
+    kind(&mut app, "keep this draft");
+
+    // Open command palette (Ctrl+P), run `stop`.
+    press(&mut app, control('p'));
+    assert_eq!(app.focus(), Focus::Menu);
+    kind(&mut app, "stop");
+    let intents = press(&mut app, Key::new(Code::Enter));
+
+    assert!(
+        intents.contains(&Intent::Send(Up::Stop {
+            session: "root".into(),
+            children: false,
+        })),
+        "expected Up::Stop from palette: {intents:?}"
+    );
+    assert!(text(&mut app).contains("keep this draft"));
+}
+
+/// Starting a partial History chord (`g`) then opening the Sessions menu via
+/// mouse click must not prevent `Ctrl+C` from closing the menu.
+#[test]
+fn ctrl_c_closes_menu_even_after_partial_history_chord_and_mouse_click() {
+    use lh_front::keys::MouseKind;
+
+    let mut app = following();
+    running(&mut app);
+    let _ = app.screen(0);
+
+    // Focus History and type a partial chord (`g` awaits second `g`).
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::History);
+    press(&mut app, Key::new(Code::Char('g')));
+
+    // Click the border badge to open the Sessions menu.
+    let screen = app.screen(0);
+    let border_y = screen
+        .lines
+        .iter()
+        .position(|line| line.text().contains("root"))
+        .expect("border row") as u16;
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column: 2,
+            row: border_y,
+        },
+        0,
+    );
+    assert_eq!(app.focus(), Focus::Menu);
+
+    // Ctrl+C must close the menu immediately instead of missing on stale pending chord.
+    assert!(press(&mut app, control('c')).is_empty());
+    assert_ne!(app.focus(), Focus::Menu);
+}
+
+/// `/stop` from the command palette and `Ctrl+C` during an approval stop the
+/// turn directly even when prompts are queued, instead of withdrawing them.
+#[test]
+fn stop_from_palette_and_ctrl_c_in_question_stop_instead_of_withdrawing_queue() {
+    let queue_record = || {
+        recorded(
+            0,
+            serde_json::json!({
+                "type": "input",
+                "id": 7,
+                "client": ME,
+                "key": 1,
+                "text": "queued prompt",
+                "at_ms": 1,
+            }),
+        )
+    };
+
+    // Palette `/stop` with a queued prompt sends Up::Stop, not Up::Withdraw.
+    let mut app = following();
+    running(&mut app);
+    app.handle(queue_record(), 0);
+    press(&mut app, control('p'));
+    assert_eq!(app.focus(), Focus::Menu);
+    kind(&mut app, "stop");
+    let intents = press(&mut app, Key::new(Code::Enter));
+    assert!(
+        intents.contains(&Intent::Send(Up::Stop {
+            session: "root".into(),
+            children: false,
+        })),
+        "expected Up::Stop from palette: {intents:?}"
+    );
+    assert!(
+        !intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Send(Up::Withdraw { .. }))),
+        "palette stop must not withdraw queued prompt: {intents:?}"
+    );
+
+    // Ctrl+C in Focus::Question with a queued prompt sends Up::Stop, not Up::Withdraw.
+    let mut app = following();
+    let [working, asked] = asking("c1");
+    app.handle(working, 0);
+    app.handle(asked, 0);
+    app.handle(queue_record(), 0);
+    assert_eq!(app.focus(), Focus::Question);
+    let intents = press(&mut app, control('c'));
+    assert!(
+        intents.contains(&Intent::Send(Up::Stop {
+            session: "root".into(),
+            children: false,
+        })),
+        "expected Up::Stop from question: {intents:?}"
+    );
+    assert!(
+        !intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Send(Up::Withdraw { .. }))),
+        "question Ctrl+C must not withdraw queued prompt: {intents:?}"
+    );
+}
+
+/// Focus transitions from History to Composer via Paste, Edited, or Withdrawn
+/// clear any pending History chord so the next Enter/key binds cleanly.
+#[test]
+fn non_click_focus_transitions_clear_pending_history_chord() {
+    // Paste in History switches to Composer and clears a pending `g` chord.
+    let mut app = following();
+    let _ = app.screen(0);
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::History);
+    press(&mut app, Key::new(Code::Char('g')));
+
+    app.handle(Occurrence::Paste("hello".into()), 0);
+    assert_eq!(app.focus(), Focus::Composer);
+    let sent = press(&mut app, Key::new(Code::Enter));
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Prompt { text, .. })] if text == "hello"),
+        "stale History chord swallowed Enter after paste: {sent:?}"
+    );
+
+    // Editor return (`Occurrence::Edited`) also clears a pending `g` chord.
+    let mut app = following();
+    let _ = app.screen(0);
+    press(&mut app, Key::new(Code::Esc));
+    press(&mut app, Key::new(Code::Char('g')));
+    app.handle(Occurrence::Edited(Ok("from editor\n".into())), 0);
+    assert_eq!(app.focus(), Focus::Composer);
+    let sent = press(&mut app, Key::new(Code::Enter));
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Prompt { text, .. })] if text == "from editor"),
+        "stale History chord swallowed Enter after editor return: {sent:?}"
+    );
 }

@@ -486,10 +486,7 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let flag = Flag::new(false);
     let run = |steps: &[&str], keep| run_in(steps, 5, (1 << 20, keep), &flag);
     let (_, text) = run(&[r"stdout=a\xffb"], 1024);
-    let full = concat!(
-        "\"7\" holds the whole output: read parts as stdin, ",
-        "e.g. {\"command\": \"sed -n 'A,Bp'\", \"load\": \"7\"}, grep -n PATTERN, wc -l"
-    );
+    let full = "full output in \"7\"";
     let note = "not UTF-8: shown with U+FFFD; load \"7\" for the exact bytes";
     assert_eq!(text, format!("exit 0\n{note}\n\na\u{fffd}b"));
     // 3000 three-byte characters in one line: both cuts fall inside one.
@@ -587,11 +584,7 @@ fn saved_output_tells_its_size_not_its_content() {
     let (_, text) = run_call((&call, None), (1 << 20, 1024), &Flag::new(false));
     assert_eq!(
         text,
-        concat!(
-            "exit 0\nstored as \"listing\": 48894 bytes, 10000 lines; ",
-            "a load without a command shows it cut: read parts as stdin, ",
-            "e.g. {\"command\": \"sed -n 'A,Bp'\", \"load\": \"listing\"}, grep -n PATTERN, wc -l"
-        )
+        "exit 0\nstored as \"listing\": 48894 bytes, 10000 lines (large; bare load cuts)"
     );
 }
 

@@ -53,13 +53,15 @@ impl<T> Item<T> {
     }
 }
 
-/// What a click on the list lands on.
+/// What a click on the menu lands on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     /// The chevron of an item that has children: it closes or opens.
     Fold,
     /// The item's own row: it is the choice.
     Item,
+    /// Inside the query editor, at viewport-relative `(row, column)`.
+    Query { row: usize, column: usize },
 }
 
 pub struct Menu<T> {
@@ -75,6 +77,9 @@ pub struct Menu<T> {
     top: usize,
     /// The number of item rows on the last screen, from row 0.
     shown: usize,
+    /// The first query row on the last screen, and how many rows it took.
+    query_top: usize,
+    query_rows: usize,
     /// Those closed by the person, by their place in `items`.
     folded: BTreeSet<usize>,
     /// What stands under the list of a surface that has something to say
@@ -93,6 +98,8 @@ impl<T> Menu<T> {
             at: 0,
             top: 0,
             shown: 0,
+            query_top: 0,
+            query_rows: 0,
             folded: BTreeSet::new(),
             indicator: None,
         };
@@ -152,6 +159,11 @@ impl<T> Menu<T> {
     /// What was typed.
     pub fn query(&self) -> &str {
         self.query.text()
+    }
+
+    /// Whether this menu has any items to select from.
+    pub fn has_items(&self) -> bool {
+        !self.items.is_empty()
     }
 
     /// The item the cursor is on, if the query leaves any.
@@ -298,6 +310,35 @@ impl<T> Menu<T> {
             gutter >= 2 && self.has_children(index) && (gutter - 2..gutter).contains(&column);
 
         Some(if on_chevron { Hit::Fold } else { Hit::Item })
+    }
+
+    /// Classifies a pointer press across the whole menu surface, including
+    /// the query editor rows below the border.
+    pub fn press(&mut self, row: usize, column: usize, width: usize) -> Option<Hit> {
+        if row >= self.query_top && row < self.query_top + self.query_rows {
+            return Some(Hit::Query {
+                row: row - self.query_top,
+                column,
+            });
+        }
+
+        self.hit(row, column, width)
+    }
+
+    /// Moves the query caret to viewport-relative `(row, column)` of the last
+    /// screen.
+    pub fn click_query(&mut self, row: usize, column: usize) {
+        self.query.click(row, column);
+    }
+
+    /// Scrolls a multiline query with the wheel when the pointer is over it
+    /// and it overflows its viewport.
+    pub fn wheel(&mut self, row: usize, down: bool, rows: usize) -> bool {
+        if row >= self.query_top && row < self.query_top + self.query_rows {
+            return self.query.wheel(down, rows);
+        }
+
+        false
     }
 
     /// Makes the query the chosen item's name.
@@ -487,6 +528,9 @@ impl<T> Menu<T> {
         let (width, height) = (usize::from(width), usize::from(height));
 
         let start = height - typed.lines.len();
+        let has_border = usize::from(typed.lines.len() > 1);
+        self.query_top = start + has_border;
+        self.query_rows = typed.lines.len().saturating_sub(has_border);
 
         // What the person should read comes first, then what the surface
         // says besides the list: each takes a row where there is one, and
@@ -546,7 +590,7 @@ impl<T> Menu<T> {
 
 /// The name, what it is, and at the right edge its aside. The aside
 /// gives way if too little of the description would remain. The chosen
-/// item's selection spans the whole width, just like a history row.
+/// item's selection spans the whole width.
 fn row<T>(item: &Item<T>, mark: &str, chosen: bool, names: usize, width: usize) -> Line {
     let style = |style| if chosen { Style::Selection } else { style };
 
@@ -596,4 +640,69 @@ fn cut(line: Line, width: usize, style: Style) -> Line {
     }
 
     line.clip(width.saturating_sub(1)).and(style, "…".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lh_front::keys::Code;
+
+    #[test]
+    fn clicking_single_line_and_multiline_menu_queries_moves_the_caret() {
+        let mut single = Menu::new("name", Vec::<Item<()>>::new()).typed("hello");
+        let (_, caret) = single.screen(40, 10, None);
+        assert_eq!(caret, Some((9, 5)));
+
+        assert_eq!(
+            single.press(9, 2, 40),
+            Some(Hit::Query { row: 0, column: 2 })
+        );
+        single.click_query(0, 2);
+        single.key(Key::new(Code::Char('X')));
+        assert_eq!(single.query(), "heXllo");
+
+        let mut multi = Menu::new("explain", Vec::<Item<()>>::new())
+            .multiline()
+            .typed("first\nsecond");
+        let (_, caret) = multi.screen(40, 10, None);
+        assert_eq!(caret, Some((9, 6)));
+
+        // Row 8 is the first line of the two-line query; row 9 is the second.
+        assert_eq!(
+            multi.press(8, 3, 40),
+            Some(Hit::Query { row: 0, column: 3 })
+        );
+        multi.click_query(0, 3);
+        multi.key(Key::new(Code::Char('!')));
+        assert_eq!(multi.query(), "fir!st\nsecond");
+    }
+
+    #[test]
+    fn wheel_over_multiline_query_scrolls_only_when_query_overflows() {
+        let item = |name: &str, value| Item {
+            name: name.into(),
+            about: String::new(),
+            aside: String::new(),
+            depth: 0,
+            value,
+        };
+        let items = || vec![item("alpha", 1), item("beta", 2)];
+
+        // Short query fits without scrolling -> wheel returns false so caller steps list.
+        let mut short = Menu::new("explain", items()).multiline().typed("one\ntwo");
+        let _ = short.screen(40, 12, None);
+        assert!(!short.wheel(11, false, 1));
+
+        // Long overflowing multiline query -> wheel over the query region returns true.
+        let long_text = (1..=12)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut long = Menu::new("explain", items()).multiline().typed(&long_text);
+        let (lines, _) = long.screen(40, 12, None);
+        let bottom_row = lines.len() - 1;
+        assert!(long.wheel(bottom_row, false, 2));
+        // Wheel above the query region returns false so the list scrolls instead.
+        assert!(!long.wheel(0, false, 2));
+    }
 }

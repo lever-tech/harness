@@ -39,6 +39,20 @@ impl Undo {
         self.typing = false;
     }
 
+    /// Replace the redo stack with one snapshot, leaving past history intact.
+    pub(super) fn replace_future(&mut self, text: &str, cursor: usize) {
+        self.typing = false;
+        for state in self.future.drain(..) {
+            self.bytes -= state.text.len();
+        }
+        self.future.push_back(State {
+            text: text.into(),
+            cursor,
+        });
+        self.bytes += text.len();
+        self.trim();
+    }
+
     /// Transfer the current state to the opposite stack and return the nearest saved state.
     pub(super) fn restore(&mut self, text: &str, cursor: usize, redo: bool) -> Option<State> {
         self.typing = false;

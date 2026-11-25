@@ -8,7 +8,7 @@ mod table;
 
 pub(super) use calls::going as call_going;
 
-use super::{Key, actions_active, thought_active, trailing_work};
+use super::{Arriving, Key, actions_active, arriving, thought_active};
 use crate::outline::Content;
 use crate::spinner;
 use lh_core::conversation::Message;
@@ -44,13 +44,27 @@ impl<'a> Lines<'a> {
     /// Index nodes and queued prompts once, before the outline asks for lines.
     pub fn new(mirror: &'a Mirror, env: &'a Env) -> Self {
         // The steps the reply arriving now will add: they are no records
-        // yet, so the index is told where they will land.
-        let stream = &mirror.stream;
-        let coming = thought_active(mirror) || stream.calling;
-        let trailing = coming
-            .then(|| trailing_work(mirror.history().nodes()))
-            .flatten();
-        let index = index::nodes(trailing, mirror.history().nodes());
+        // yet, so the index is told what joins the trailing non-told run.
+        let mut incoming = index::Arriving::default();
+        let running = actions_active(mirror);
+        let thinking = thought_active(mirror);
+
+        for item in arriving(mirror).into_iter().take_while(|item| item.work()) {
+            match item {
+                Arriving::Thought => {
+                    incoming.thoughts += 1;
+                    incoming.going |= thinking;
+                }
+                Arriving::Call => {
+                    incoming.calls += mirror.stream.calls.len().max(1);
+                    incoming.going |= running;
+                }
+                Arriving::Text => {}
+            }
+        }
+
+        let incoming = (incoming.thoughts > 0 || incoming.calls > 0).then_some(incoming);
+        let index = index::nodes(incoming, mirror.history().nodes());
 
         Self {
             mirror,
@@ -147,9 +161,8 @@ impl<'a> Lines<'a> {
     /// (a prompt, an answer, a note) says nothing here.
     pub fn statement(&self, key: &Key) -> String {
         let text = match key {
-            Key::Thinking => title("thinking", &self.mirror.stream.reasoning),
-            // A call whose arguments are arriving has no record to name yet.
-            Key::Calling => "call".into(),
+            Key::Thinking => title(self.thinking_label(), &self.mirror.stream.reasoning),
+            Key::Calling => calling(&self.mirror.stream.calls),
             Key::Saying => String::new(),
             Key::Queued(id) => self
                 .queued
@@ -224,6 +237,15 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// Whether streamed reasoning is still actively arriving or already settled.
+    fn thinking_label(&self) -> &'static str {
+        if thought_active(self.mirror) {
+            "thinking"
+        } else {
+            "thought"
+        }
+    }
+
     /// The turn a footer ends, where `id` names one.
     fn turn(&self, id: &Id) -> Option<&Turn> {
         match &self.nodes.get(id)?.node.kind {
@@ -251,9 +273,10 @@ impl<'a> Lines<'a> {
                 Some(turn) => format::footer(turn, self.env, width),
                 None => Vec::new(),
             },
-            Key::Thinking => thought("thinking", &self.mirror.stream.reasoning, width),
-            // A call whose arguments are arriving has no words yet.
-            Key::Calling => format::text("call", Style::Muted, width),
+            Key::Thinking => thought(self.thinking_label(), &self.mirror.stream.reasoning, width),
+            Key::Calling => {
+                vec![Line::new(Style::Muted, &calling(&self.mirror.stream.calls)).clip(width)]
+            }
             Key::Saying => format::markdown(&self.mirror.stream.text, width),
             Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
                 format::text(&format!("queued · {text}"), Style::Muted, width)
@@ -274,7 +297,7 @@ impl<'a> Lines<'a> {
 
         match key {
             Key::Thinking => thought_active(self.mirror),
-            Key::Calling => self.mirror.stream.calling,
+            Key::Calling => self.mirror.stream.calling || !self.mirror.stream.calls.is_empty(),
             Key::Saying | Key::Queued(_) | Key::Footer(_) => false,
             Key::Between(id) => self.between.get(id).is_some_and(|counts| counts.going),
             Key::Node(id) => match self.nodes.get(id) {
@@ -359,6 +382,21 @@ fn bounded(text: &str) -> String {
 /// A disclosure says what it is and shows one line of the work itself.
 fn thought(label: &str, text: &str, width: usize) -> Vec<Line> {
     vec![Line::new(Style::Muted, &title(label, text)).clip(width)]
+}
+
+/// Streamed tool call names, or `call` alone before any name arrives.
+fn calling(calls: &[String]) -> String {
+    let names: Vec<String> = calls
+        .iter()
+        .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    if names.is_empty() {
+        "call".into()
+    } else {
+        format!("call · {}", names.join(", "))
+    }
 }
 
 /// `label · the first thing it says`, or the label alone.

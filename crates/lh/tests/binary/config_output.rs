@@ -280,7 +280,11 @@ fn edit_opens_the_selected_source_even_when_it_is_invalid() {
     let file = root.path().join("work config.yaml");
     let editor = root.path().join("editor.sh");
     fs::write(&file, "not: [valid\n").unwrap();
-    fs::write(&editor, "printf '%s\\n' '# repaired' > \"$1\"\n").unwrap();
+    fs::write(
+        &editor,
+        "printf '%s\\n' 'default: a' 'profiles:' '  a:' '    model:' '      id: m' '      provider:' '        wire: chat_completions' '        endpoint: http://127.0.0.1:1' > \"$1\"\n",
+    )
+    .unwrap();
 
     let command = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root.path());
     let mut command = command;
@@ -290,7 +294,7 @@ fn edit_opens_the_selected_source_even_when_it_is_invalid() {
         .args(["config", "edit", "--config", "work config.yaml"]);
     let edited = output(&mut command);
     assert!(edited.status.success(), "{edited:?}");
-    assert_eq!(fs::read_to_string(file).unwrap(), "# repaired\n");
+    assert!(fs::read_to_string(file).unwrap().contains("default: a"));
 }
 
 #[test]

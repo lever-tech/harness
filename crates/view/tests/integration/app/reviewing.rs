@@ -219,7 +219,8 @@ fn a_menu_says_what_waits_without_taking_the_query_or_hiding_a_notice() {
 
     press(&mut app, control('p'));
     let screen = text(&mut app);
-    assert!(screen.contains("approval waits · alt+a review"), "{screen}");
+    assert!(screen.contains("approval waits"), "{screen}");
+    assert!(!screen.contains("alt+a review"), "{screen}");
 
     // What is typed is the query's: it narrows the list, and the question
     // is still said under it.
@@ -295,12 +296,14 @@ fn a_request_being_read_outlasts_a_menu_over_it() {
     assert_eq!(app.focus(), Focus::Question);
     assert_eq!(text(&mut app), paged);
 
-    // And put off, the reading ends with the keys it gives back.
+    // First Esc closes the review while keeping the approval prompt active;
+    // second Esc defers the approval.
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Question);
+    assert!(!text(&mut app).contains("tool · shell"));
+
     press(&mut app, Key::new(Code::Esc));
     assert_eq!(app.focus(), Focus::Composer);
-
-    let screen = text(&mut app);
-    assert!(!screen.contains("tool · shell"), "{screen}");
     assert!(border(&mut app).contains("approval deferred"));
 }
 
@@ -460,7 +463,7 @@ fn a_question_put_off_is_come_back_to_by_reading_it() {
 
     let line = border(&mut app);
     assert!(line.contains("approval deferred"), "{line}");
-    assert!(line.contains("alt+a review"), "{line}");
+    assert!(!line.contains("alt+a review"), "{line}");
 
     // The person writes, which no key of this draft answers.
     kind(&mut app, "yy");
@@ -473,7 +476,11 @@ fn a_question_put_off_is_come_back_to_by_reading_it() {
     assert!(screen.contains("tool · shell"), "{screen}");
     assert!(screen.contains("yy"), "the draft is as it was: {screen}");
 
-    // Put off again, the reading is over with the keys it gave back.
+    // First Esc closes review without deferring; second Esc defers again.
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Question);
+    assert!(!text(&mut app).contains("tool · shell"));
+
     press(&mut app, Key::new(Code::Esc));
     assert_eq!(app.focus(), Focus::Composer);
 
@@ -844,17 +851,29 @@ fn question_scroll_keys_and_mouse_wheel_respect_review_state() {
     );
 }
 
-/// Deferred-approval border looks up the review chord for the current focus.
+/// Deferred-approval border states the condition without repeating key teaching,
+/// and keeps muted profile/model runs visible when width allows.
 #[test]
-fn deferred_approval_border_uses_current_focus_binding() {
-    use lh_view::keys::Keymap;
+fn deferred_approval_border_omits_key_teaching_and_keeps_muted_runs() {
+    use lh_front::line::Style;
+    use lh_session::protocol::Glance;
 
-    let mut app = following();
-    let overrides = BTreeMap::from([
-        ("alt+a".to_owned(), "zoom".to_owned()),
-        ("alt+r".to_owned(), "review approval".to_owned()),
-    ]);
-    app.set_keymap(Keymap::with_overrides(&overrides).unwrap());
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 100, 18).unwrap();
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                profile: "main".into(),
+                model: "m1".into(),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
 
     ask_call(
         &mut app,
@@ -865,18 +884,162 @@ fn deferred_approval_border_uses_current_focus_binding() {
     );
     press(&mut app, Key::new(Code::Esc));
     assert_eq!(app.focus(), Focus::Composer);
+
+    let screen = app.screen(0);
+    let border_line = screen
+        .lines
+        .iter()
+        .find(|line| line.text().contains("approval deferred"))
+        .expect("border line");
+    let text = border_line.text();
+    assert!(text.contains("approval deferred"), "{text}");
+    assert!(!text.contains("review"), "{text}");
+    assert!(text.contains("main") && text.contains("m1"), "{text}");
+
+    // Approval badge stays Ask while profile/model runs remain Muted.
     assert!(
-        border(&mut app).contains("alt+r review"),
-        "{}",
-        border(&mut app)
+        border_line
+            .spans
+            .iter()
+            .any(|(style, s)| *style == Style::Ask && s.contains("approval deferred")),
+        "{:?}",
+        border_line.spans
+    );
+    assert!(
+        border_line
+            .spans
+            .iter()
+            .any(|(style, s)| *style == Style::Muted && s.contains("main")),
+        "{:?}",
+        border_line.spans
+    );
+}
+
+/// Faults, disconnect banners, and notices stay visible during a full-height
+/// approval review instead of being starved to zero rows.
+#[test]
+fn full_height_review_keeps_faults_and_notices_visible() {
+    let mut app = reviewed(40);
+
+    app.handle(
+        event(Event::Fault(lh_session::protocol::WireError {
+            code: "Error".into(),
+            summary: "provider unreachable".into(),
+            detail: None,
+        })),
+        0,
+    );
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 99,
+            error: lh_session::protocol::WireError {
+                code: "Error".into(),
+                summary: "not done: something went wrong".into(),
+                detail: None,
+            },
+        }),
+        10,
     );
 
-    // Switch to History focus: border still reflects the History focus binding.
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
+    let screen = text(&mut app);
+    assert!(screen.contains("tool · shell"), "{screen}");
+    assert!(screen.contains("fault · provider unreachable"), "{screen}");
     assert!(
-        border(&mut app).contains("alt+r review"),
-        "{}",
-        border(&mut app)
+        screen.contains("not done: something went wrong"),
+        "{screen}"
     );
+}
+
+/// Border badges sanitize control characters and tabs so border width matches
+/// the terminal width.
+#[test]
+fn border_badges_sanitize_control_chars_and_tabs() {
+    use lh_front::width::columns;
+    use lh_session::protocol::Glance;
+
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                profile: "main\t\x1b[31m".into(),
+                model: "m1\nbad".into(),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    let screen = app.screen(0);
+    for line in &screen.lines {
+        let s = line.text();
+        assert!(
+            !s.contains('\t') && !s.contains('\n') && !s.contains('\x1b'),
+            "{s:?}"
+        );
+        assert!(columns(&s) <= 60, "line exceeded width 60: {s:?}");
+    }
+}
+
+/// A short approval review yields unused header budget to faults and notices
+/// instead of truncating them at `most / 2`.
+#[test]
+fn short_review_yields_unused_header_budget_to_faults_and_notices() {
+    use lh_session::protocol::Down;
+
+    // Height 14 -> most = 7 (`most / 2 = 3`, `most.div_ceil(2) = 4`).
+    // A 3-line review yields its unused 4th row to facts so a 4-row notice
+    // renders completely alongside the full 3-line review with no truncation.
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 30, 14).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    ask_call(&mut app, "c1", r#"{"command":"ls"}"#, "ask", Vec::new());
+    press(&mut app, reading());
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 1,
+            error: lh_session::protocol::WireError {
+                code: "Error".into(),
+                summary: "alpha beta gamma delta epsilon zeta eta theta iota kappa tailmarker"
+                    .into(),
+                detail: None,
+            },
+        }),
+        10,
+    );
+
+    let full = shown(&mut app, 10);
+    assert!(
+        full.contains("tool · shell"),
+        "review header missing:\n{full}"
+    );
+    assert!(
+        full.contains("tailmarker"),
+        "4-row notice truncated:\n{full}"
+    );
+    assert!(!full.contains("… +"), "unexpected truncation:\n{full}");
+}
+
+/// While review is open on an approval question, the border labels Esc as
+/// `close` and returns it to `later` once the review closes.
+#[test]
+fn review_border_labels_esc_as_close_while_open() {
+    let mut app = wide();
+    ask_call(&mut app, "c1", r#"{"command":"ls"}"#, "ask", Vec::new());
+
+    let before = shown(&mut app, 0);
+    assert!(before.contains("esc later"), "{before}");
+
+    press(&mut app, reading());
+    let reviewing = shown(&mut app, 0);
+    assert!(reviewing.contains("esc close"), "{reviewing}");
+    assert!(!reviewing.contains("esc later"), "{reviewing}");
+
+    press(&mut app, Key::new(Code::Esc));
+    let closed = shown(&mut app, 0);
+    assert!(closed.contains("esc later"), "{closed}");
 }

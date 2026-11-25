@@ -4,7 +4,11 @@
 //! It is no turn. The conversation is not touched: no prompt enters it and
 //! no reply does, and no `started` or `done` record is written. What the
 //! provider metered is one `attempt` record, cost and usage as everywhere.
-use super::{Effect, Interrupt, Machine, Now, Stage, request::RequestMode};
+use super::{
+    Effect, Interrupt, Machine, Now, Stage,
+    compact::{AfterCompact, CompactMode},
+    request::RequestMode,
+};
 use crate::record::Record;
 use lh_core::{
     error::{Error, Result},
@@ -56,6 +60,8 @@ impl Machine {
             .as_ref()
             .is_some_and(|error| error.name() == Error::CANCELLED);
 
+        let pending_compact = self.pending_compact.take();
+
         self.ledger = None;
         self.stage = Stage::Idle;
         self.interrupt = Interrupt::None;
@@ -65,15 +71,25 @@ impl Machine {
         }
 
         let waiting: Vec<u64> = self.state.queue().iter().map(|input| input.id).collect();
-        if waiting.is_empty() {
-            return Ok(());
+        if !waiting.is_empty() {
+            if cancelled && !steering {
+                return self.append(Record::Withdrawn { inputs: waiting });
+            }
+
+            self.pending_compact = pending_compact;
+            return self.begin(now);
         }
 
-        if cancelled && !steering {
-            self.append(Record::Withdrawn { inputs: waiting })
-        } else {
-            self.begin(now)
+        if (!cancelled || steering)
+            && let Some(focus) = pending_compact
+            && self.state.frame().is_some()
+            && self.has_new_work()
+        {
+            self.start_turn(now)?;
+            return self.start_compact(focus, CompactMode::Manual(AfterCompact::Finish), now);
         }
+
+        Ok(())
     }
 }
 

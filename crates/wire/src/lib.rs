@@ -69,6 +69,25 @@ impl Reasoning {
 const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
 /// Items of one reply's provider state.
 const ITEM_LIMIT: usize = 64;
+/// Error name for a provider content refusal across wires.
+pub(crate) const PROVIDER_REFUSAL: &str = "ProviderRefusal";
+/// Bytes kept from a provider's stop or incomplete reason in an error detail.
+const REASON_LIMIT: usize = 128;
+/// Bytes kept for one streamed tool call name, matching `Call::validate`.
+const CALL_NAME_LIMIT: usize = 128;
+
+/// Builds an `IncompleteResponse` error carrying a bounded semantic `reason`
+/// detail when the provider supplied one.
+pub(crate) fn incomplete(reason: Option<&str>) -> Error {
+    let error = Error::new(Error::INCOMPLETE_RESPONSE);
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) => error.with(error::Fact::Detail(
+            "reason",
+            text::prefix(reason, REASON_LIMIT).into(),
+        )),
+        None => error,
+    }
+}
 /// The bytes the items of a reply's state take, each encoded alone: the one
 /// measure a streamed item adds to and the provider's final array is held to,
 /// so what a decoder accepts a frame at a time it also accepts whole. `None`
@@ -517,7 +536,22 @@ pub struct Streamed {
     content: String,
     reasoning: String,
     arguments: usize,
+    /// Tool call names decoded so far, in stream order, bounded by
+    /// `conversation::CALL_LIMIT`.
+    pub calls: Vec<String>,
     failure: Option<crate::diagnostic::Provider>,
+}
+
+impl Streamed {
+    /// Records a decoded tool call name in stream order, bounded in count and
+    /// length.
+    pub(crate) fn push_call(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || self.calls.len() >= conversation::CALL_LIMIT {
+            return;
+        }
+        self.calls.push(text::prefix(name, CALL_NAME_LIMIT).into());
+    }
 }
 /// Feeds `input`'s events to `decoder` up to its end marker, calling `each`
 /// after every event.
@@ -610,6 +644,33 @@ mod tests {
             assert!(!reserved(wire, "temperature"));
             assert!(!reserved(wire, "unknown_extra_field"));
         }
+    }
+
+    #[test]
+    fn streamed_calls_ignore_empty_names_and_bound_count_and_length() {
+        let mut streamed = Streamed::default();
+        streamed.push_call("");
+        assert!(streamed.calls.is_empty());
+
+        let long = "a".repeat(CALL_NAME_LIMIT + 32);
+        streamed.push_call(&long);
+        assert_eq!(streamed.calls.len(), 1);
+        assert_eq!(streamed.calls[0].len(), CALL_NAME_LIMIT);
+
+        for i in 1..=conversation::CALL_LIMIT + 4 {
+            streamed.push_call(&format!("tool_{i}"));
+        }
+        assert_eq!(streamed.calls.len(), conversation::CALL_LIMIT);
+    }
+
+    #[test]
+    fn streamed_push_call_ignores_whitespace_only_names() {
+        let mut streamed = Streamed::default();
+        for _ in 0..conversation::CALL_LIMIT + 4 {
+            streamed.push_call("   \t\n ");
+        }
+        streamed.push_call("  shell  ");
+        assert_eq!(streamed.calls, vec!["shell"]);
     }
 }
 

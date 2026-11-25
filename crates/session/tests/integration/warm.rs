@@ -335,7 +335,13 @@ fn name_and_effort_during_a_warm_settle_when_it_ends() {
 
     assert_eq!(refused(&session, 8), None);
     assert!(session.machine.settings_pending());
-    assert_eq!(session.log.len(), before);
+    // Name commits immediately during warm; effort stays deferred until warm ends.
+    assert_eq!(session.log.len(), before + 1);
+    assert_eq!(
+        session.machine.state().settings().unwrap().name.as_deref(),
+        Some("renamed")
+    );
+    assert_eq!(session.machine.state().settings().unwrap().effort, None);
 
     session.prompt("next");
     session.effects.clear();
@@ -367,7 +373,7 @@ fn name_and_effort_during_a_warm_settle_when_it_ends() {
 }
 
 #[test]
-fn stopping_a_warm_cancels_it_cleanly_and_does_not_strand_stopping() {
+fn stopping_a_warm_waits_for_replied_records_usage_and_does_not_strand_stopping() {
     let mut session = answered();
     let done_before = session
         .log
@@ -380,7 +386,7 @@ fn stopping_a_warm_cancels_it_cleanly_and_does_not_strand_stopping() {
 
     session.feed(Input::Settings {
         change: Box::new(SettingsChange {
-            name: Some(Some("after-stop".into())),
+            effort: Some(Some(Effort::High)),
             ..SettingsChange::default()
         }),
     });
@@ -390,15 +396,39 @@ fn stopping_a_warm_cancels_it_cleanly_and_does_not_strand_stopping() {
     session.feed(Input::Stop);
 
     assert!(session.has(|effect| matches!(effect, Effect::Abort { id } if *id == warm_id)));
+    assert_eq!(session.phase(), Some(Phase::Stopping));
+    assert!(session.machine.is_warming());
+
+    // The aborted warm reports back with metered usage, which is recorded
+    // before settling pending settings and returning to idle.
+    session.effects.clear();
+    session.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(measured(Err(Error::new(Error::CANCELLED)), usage(95, 1))),
+    });
+
     assert_eq!(warmed(&session), Some(Some(Error::CANCELLED.into())));
     assert!(session.machine.is_idle());
     assert_eq!(session.phase(), None);
     assert!(session.machine.state().turn().is_none());
     assert!(!session.machine.settings_pending());
     assert_eq!(
-        session.machine.state().settings().unwrap().name.as_deref(),
-        Some("after-stop"),
+        session.machine.state().settings().unwrap().effort,
+        Some(Effort::High),
     );
+    let attempt = session
+        .log
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Attempt(attempt) => Some(attempt),
+            _ => None,
+        })
+        .expect("cancelled warm attempt recorded");
+    assert_eq!(attempt.purpose, Purpose::Warm);
+    assert_eq!(attempt.error.as_deref(), Some(Error::CANCELLED));
+    assert_eq!(attempt.usage.unwrap().prompt_tokens, 95);
+    assert_eq!(session.machine.state().usage().prompt, 95);
 
     let done_after = session
         .log
@@ -406,16 +436,6 @@ fn stopping_a_warm_cancels_it_cleanly_and_does_not_strand_stopping() {
         .filter(|record| matches!(record, Record::Done(_)))
         .count();
     assert_eq!(done_after, done_before);
-
-    // Late reply from the aborted warm request is ignored.
-    let log_len = session.log.len();
-    session.effects.clear();
-    session.feed(Input::Replied {
-        request: warm_id,
-        exchange: Box::new(measured(Err(Error::new(Error::CANCELLED)), usage(0, 0))),
-    });
-    assert!(session.effects.is_empty());
-    assert_eq!(session.log.len(), log_len);
 
     // A subsequent turn runs to completion: `stopping` was not stranded.
     session.prompt("after");
@@ -448,8 +468,15 @@ fn stopping_a_warm_withdraws_queued_prompts() {
 
     session.effects.clear();
     session.feed(Input::Stop);
-
     assert!(session.has(|effect| matches!(effect, Effect::Abort { id } if *id == warm_id)));
+    assert_eq!(session.phase(), Some(Phase::Stopping));
+
+    session.effects.clear();
+    session.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(measured(Err(Error::new(Error::CANCELLED)), usage(80, 0))),
+    });
+
     assert_eq!(warmed(&session), Some(Some(Error::CANCELLED.into())));
     assert!(session.machine.is_idle());
     assert!(session.machine.state().turn().is_none());
@@ -460,6 +487,37 @@ fn stopping_a_warm_withdraws_queued_prompts() {
         session.log.last(),
         Some(Record::Withdrawn { inputs }) if inputs == &[queued_id]
     ));
+}
+
+#[test]
+fn steering_a_warm_records_metered_usage_and_delivers_queued_prompt() {
+    let mut session = answered();
+
+    warm(&mut session, 7);
+    let warm_id = session.request();
+    session.prompt("urgent");
+    assert_eq!(session.machine.state().queue().len(), 1);
+
+    session.effects.clear();
+    session.feed(Input::Steer);
+    assert!(session.has(|effect| matches!(effect, Effect::Abort { id } if *id == warm_id)));
+    assert_eq!(session.phase(), Some(Phase::Stopping));
+
+    session.effects.clear();
+    session.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(measured(Err(Error::new(Error::CANCELLED)), usage(70, 0))),
+    });
+
+    assert_eq!(session.machine.state().usage().prompt, 70);
+    assert!(session.machine.state().queue().is_empty());
+
+    let (_, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    assert_eq!(
+        request.messages.last().unwrap().content.as_deref(),
+        Some("urgent")
+    );
 }
 
 #[test]
@@ -638,4 +696,92 @@ fn a_non_cut_warm_after_rewind_updates_measured_len() {
         session.machine.state().measured_len(),
         session.machine.state().context().len()
     );
+}
+
+#[test]
+fn compact_staged_during_warm_runs_on_success_drops_on_stop_and_carries_on_steer() {
+    // 1. Warm with existing new work succeeds -> starts standalone compact turn.
+    let mut session = Session::new(auto());
+    session.prompt("hello");
+    let id = session.request();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("world"), usage(50, 10))),
+    });
+    session.ms += 5_000;
+    warm(&mut session, 1);
+    let warm_id = session.request();
+    assert!(session.machine.runtime().can_compact);
+    session.feed(Input::Compact {
+        focus: Some("keep facts".into()),
+    });
+    assert!(session.machine.runtime().pending.compact);
+    session.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(measured(spoke("ok"), usage(50, 1))),
+    });
+    let (summary_id, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    session.feed(Input::Replied {
+        request: summary_id,
+        exchange: Box::new(measured(spoke("summary"), usage(20, 5))),
+    });
+    assert_eq!(session.phase(), None);
+    assert!(!session.machine.runtime().pending.compact);
+
+    // 2. Warm stopped via Input::Stop drops the staged compact.
+    let mut stopped = Session::new(auto());
+    stopped.prompt("hello");
+    let id = stopped.request();
+    stopped.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("world"), usage(50, 10))),
+    });
+    stopped.ms += 5_000;
+    warm(&mut stopped, 2);
+    let warm_id = stopped.request();
+    stopped.feed(Input::Compact { focus: None });
+    assert!(stopped.machine.runtime().pending.compact);
+    stopped.feed(Input::Stop);
+    assert!(!stopped.machine.runtime().pending.compact);
+    stopped.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(cancelled("")),
+    });
+    assert_eq!(stopped.phase(), None);
+    assert!(!stopped.machine.runtime().pending.compact);
+
+    // 3. Steered prompt during warm carries pending_compact into the new turn.
+    let mut steered = Session::new(auto());
+    steered.prompt("hello");
+    let id = steered.request();
+    steered.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("world"), usage(50, 10))),
+    });
+    steered.ms += 5_000;
+    warm(&mut steered, 3);
+    let warm_id = steered.request();
+    steered.feed(Input::Compact {
+        focus: Some("carry over".into()),
+    });
+    steered.prompt("new work");
+    steered.feed(Input::Steer);
+    steered.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(cancelled("")),
+    });
+    // The new turn starts by running the staged compact before answering "new work".
+    let (summary_id, summary_req) = steered.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    steered.feed(Input::Replied {
+        request: summary_id,
+        exchange: Box::new(measured(spoke("checkpoint"), usage(20, 5))),
+    });
+    let reply_id = steered.request();
+    steered.feed(Input::Replied {
+        request: reply_id,
+        exchange: Box::new(measured(spoke("answered"), usage(30, 5))),
+    });
+    assert_eq!(steered.phase(), None);
 }

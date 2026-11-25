@@ -46,6 +46,19 @@ impl Servers {
         }
     }
 
+    /// Whether `name` currently holds an initialized, healthy server connection.
+    pub fn is_healthy(&self, name: &str) -> bool {
+        let slot = {
+            let map = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            map.get(name).cloned()
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        held.as_ref().is_some_and(|server| server.healthy)
+    }
+
     pub fn tools<'a>(
         &self,
         name: &str,

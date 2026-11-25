@@ -20,22 +20,67 @@ fn texts(lines: &[Line]) -> Vec<String> {
 }
 
 #[test]
-fn a_tree_items_wrapped_rows_keep_the_stem_under_its_text() {
-    let item = |glyph: &str| {
-        Line::raw(Style::Muted, glyph.into()).and(Style::Text, "$ aaa bbb ccc".into())
-    };
-    let rows = |line: Line| line.wrap(10).iter().map(Line::text).collect::<Vec<_>>();
-    assert_eq!(rows(item(" ├ ")), [" ├ $ aaa", " │   bbb", " │   ccc"]);
-    assert_eq!(rows(item(" └ ")), [" └ $ aaa", "     bbb", "     ccc"]);
+fn wrap_indent_applies_hanging_spaces_to_continuation_rows_and_clamps_to_width() {
+    let bullet =
+        Line::raw(Style::Marker, "- ".into()).and(Style::Text, "first second third".into());
+    let rows = bullet.wrap_indent(10, 2);
+    assert_eq!(texts(&rows), ["- first", "  second", "  third"]);
     assert_eq!(
-        item(" ├ ").wrap(10)[1].spans[0],
-        (Style::Muted, " │   ".into())
+        rows[0].spans,
+        [(Style::Marker, "- ".into()), (Style::Text, "first".into())]
     );
-    let narrow: Vec<_> = item(" ├ ").wrap(5).iter().map(Line::text).collect();
-    assert!(
-        narrow.iter().all(|row| !row.starts_with(" │   ")),
-        "{narrow:?}"
+    assert_eq!(rows[1].spans, [(Style::Text, "  second".into())]);
+    assert_eq!(rows[2].spans, [(Style::Text, "  third".into())]);
+
+    let nested = Line::raw(Style::Marker, "  10. ".into())
+        .and(Style::Strong, "alpha".into())
+        .and(Style::Text, " beta gamma".into());
+    let nested_rows = nested.wrap_indent(12, 6);
+    assert_eq!(
+        texts(&nested_rows),
+        ["  10. alpha", "      beta", "      gamma"]
     );
+    assert_eq!(nested_rows[1].spans, [(Style::Text, "      beta".into())]);
+
+    let styled_cont = Line::raw(Style::Marker, "- ".into())
+        .and(Style::Text, "one ".into())
+        .and(Style::Strong, "bold".into());
+    let styled_rows = styled_cont.wrap_indent(6, 2);
+    assert_eq!(texts(&styled_rows), ["- one", "  bold"]);
+    assert_eq!(
+        styled_rows[1].spans,
+        [(Style::Text, "  ".into()), (Style::Strong, "bold".into())]
+    );
+
+    // A single long word after the marker starts on row 0 instead of orphaning the marker.
+    let long = Line::raw(Style::Marker, "- ".into()).and(Style::Text, "abcdefghijkl".into());
+    assert_eq!(texts(&long.wrap_indent(10, 2)), ["- abcdefgh", "  ijkl"]);
+
+    // Clamps indent to 0 when indent >= width (including width == 0).
+    let short = Line::raw(Style::Marker, "- ".into()).and(Style::Text, "a b c".into());
+    assert_eq!(texts(&short.wrap_indent(4, 4)), ["- a", "b c"]);
+    assert_eq!(texts(&short.wrap_indent(4, 20)), ["- a", "b c"]);
+    assert_eq!(texts(&short.wrap_indent(0, 2)), ["-", "a", "b", "c"]);
+
+    // Explicit indent 0 overrides leading-space continuation indent.
+    let indented = Line::new(Style::Text, "  a b c");
+    assert_eq!(texts(&indented.wrap(5)), ["  a b", "  c"]);
+    assert_eq!(texts(&indented.wrap_indent(5, 0)), ["  a b", "c"]);
+
+    // An overflowing gap on row 0 still breaks instead of gluing words together.
+    let gapped = Line::new(Style::Text, "a    b");
+    assert_eq!(texts(&gapped.wrap_indent(4, 2)), ["a", "  b"]);
+
+    // Empty line and paper ground are preserved.
+    assert_eq!(Line::default().wrap_indent(10, 4), [Line::default()]);
+    let on_paper = Line::new(Style::Prompt, "- a b c").on(Some(Style::Paper));
+    let paper_rows = on_paper.wrap_indent(4, 2);
+    assert_eq!(texts(&paper_rows), ["- a", "  b", "  c"]);
+    assert!(paper_rows.iter().all(|row| row.paper == Some(Style::Paper)));
+
+    // Tree glyph prefixes have no special stem rule; wrap uses standard leading spaces.
+    let tree = Line::raw(Style::Muted, " ├ ".into()).and(Style::Text, "$ aaa bbb".into());
+    assert_eq!(texts(&tree.wrap(10)), [" ├ $ aaa", " bbb"]);
 }
 
 #[test]
@@ -375,4 +420,19 @@ fn a_row_keeps_its_paper_through_wrap_and_clip() {
     assert!(rows.iter().all(|row| row.paper == Some(Style::Paper)));
     assert_eq!(line.clip(2).paper, Some(Style::Paper));
     assert_eq!(Line::new(Style::Text, "a").paper, None);
+}
+
+#[test]
+fn wrap_indent_does_not_emit_empty_first_row_when_leading_exceeds_indent() {
+    let wrapped = Line::new(Style::Text, "  abcd").wrap_indent(5, 0);
+    assert_eq!(
+        wrapped.iter().map(Line::text).collect::<Vec<_>>(),
+        ["  abc", "d"]
+    );
+
+    let wrapped = Line::new(Style::Text, "    abcdefgh").wrap_indent(10, 2);
+    assert_eq!(
+        wrapped.iter().map(Line::text).collect::<Vec<_>>(),
+        ["    abcdef", "  gh"]
+    );
 }

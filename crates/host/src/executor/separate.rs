@@ -23,16 +23,6 @@ pub fn execute(
     )
 }
 
-/// How a part of the output `reference` names is read. Loading it bare
-/// would cut it the same way: what helps is a command that reads a part
-/// (measured, experiment E2).
-fn parts(reference: &str) -> String {
-    format!(
-        "read parts as stdin, e.g. {{\"command\": \"sed -n 'A,Bp'\", \"load\": \"{reference}\"}}, \
-         grep -n PATTERN, wc -l"
-    )
-}
-
 impl Run {
     /// The bounded output view without a result headline, referring to this value or part.
     pub fn view(mut self, reference: &str) -> String {
@@ -46,10 +36,9 @@ impl Run {
         }
     }
 
-    /// The store summary for these exact captured bytes. Of an output
-    /// that a load alone would show cut, it says how a part is read:
-    /// without that, 5 of 10 runs loaded it bare next; with it, 0 of 10
-    /// (measured, X112).
+    /// The store summary for these exact captured bytes. When bare `load`
+    /// would cut the output again, marks it large (how to slice via stdin is
+    /// stated once in the tool description).
     pub fn stored(&self, name: &str) -> String {
         let count = |count: usize, word: &str| match count {
             1 => format!("1 {word}"),
@@ -59,8 +48,7 @@ impl Run {
         let mut said = format!("stored as {name:?}: {bytes}, {lines}");
 
         if self.head.len() + self.tail.len() < self.total {
-            said += "; a load without a command shows it cut: ";
-            said += &parts(name);
+            said += " (large; bare load cuts)";
         }
 
         said
@@ -110,14 +98,12 @@ impl Run {
             };
             // Past the limit, only its first bytes were stored.
             let stored = match (self.status, self.total % (1 << 20)) {
-                (Status::Limit, 0) => format!("its first {} MiB", self.total >> 20),
-                (Status::Limit, _) => format!("its first {} bytes", self.total),
-                _ => "the whole output".into(),
+                (Status::Limit, 0) => format!("first {} MiB", self.total >> 20),
+                (Status::Limit, _) => format!("first {} bytes", self.total),
+                _ => "full output".into(),
             };
 
-            let parts = parts(reference);
-            gap =
-                format!("{newline}[{omitted} omitted; \"{reference}\" holds {stored}: {parts}]\n");
+            gap = format!("{newline}[{omitted} omitted; {stored} in \"{reference}\"]\n");
         }
         // Output that fits is decoded whole: the split between head and tail
         // may fall inside a character.

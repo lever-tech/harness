@@ -139,11 +139,16 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
     // The border says the effort that is in force.
     assert!(text(&mut app).contains(" p · m · low ─"));
 
-    // During a turn either waits for its end, and that is said.
+    // During an active turn, `/name` applies immediately without claiming deferral,
+    // while deferred settings like `/effort` announce that they wait for the next request.
     let [working, _] = asking("c1");
     app.handle(working, 0);
     kind(&mut app, "/name ");
     kind(&mut app, "later");
+    enter(&mut app);
+    assert!(!text(&mut app).contains("taken on the next request"));
+
+    kind(&mut app, "/effort high");
     enter(&mut app);
     assert!(text(&mut app).contains("taken on the next request"));
 }
@@ -712,4 +717,642 @@ fn name_menu_is_single_line_while_compact_and_explain_allow_newlines() {
         ),
         "{sent:?}"
     );
+}
+
+#[test]
+fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
+    use lh_core::record::Switch;
+    use lh_session::protocol::{Glance, PendingGlance, Runtime};
+
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 110, 18).unwrap();
+    app.open();
+
+    let mut glance = Glance {
+        profile: "main".into(),
+        model: "m1".into(),
+        effort: Some(Effort::High),
+        ..Glance::default()
+    };
+    glance
+        .held
+        .insert("mcp".into(), vec!["docs".into(), "db".into()]);
+    glance
+        .off
+        .insert("mcp".into(), ["db".into()].into_iter().collect());
+    let mut old_shell = shell("shell", &["sh", "-c"]);
+    old_shell.cwd = Some("/old".into());
+    let mut new_shell = shell("shell", &["sh", "-c"]);
+    new_shell.cwd = Some("/new".into());
+    let mut same_shell = shell("box", &["ssh", "same"]);
+    same_shell.cwd = Some("/work".into());
+
+    glance.shells = vec![old_shell, same_shell.clone()];
+
+    let pending = PendingGlance {
+        profile: Some("fast".into()),
+        effort: Some(Some(Effort::Max)),
+        shells: Some(vec![new_shell, same_shell]),
+        switches: vec![
+            Switch {
+                tool: "mcp".into(),
+                name: "docs".into(),
+                on: false,
+            },
+            Switch {
+                tool: "mcp".into(),
+                name: "db".into(),
+                on: true,
+            },
+        ],
+        compact: true,
+    };
+
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: Some(lh_core::status::Status {
+                run: 1,
+                phase: Phase::Generating,
+                phase_elapsed_ms: 0,
+                turn_started_unix_ms: 0,
+                turn_elapsed_ms: 0,
+                attempt: 1,
+                retry: None,
+                call: None,
+            }),
+            runtime: Runtime {
+                can_compact: true,
+                defers_settings: true,
+                pending_settings: true,
+                pending,
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    // Border reflects staged profile, effort, and compaction.
+    let line = border(&mut app);
+    assert!(line.contains("compacting next"), "{line}");
+    assert!(line.contains("main → fast"), "{line}");
+    assert!(line.contains("high → max"), "{line}");
+
+    // /effort marks committed as "now" and staged as "next".
+    kind(&mut app, "/effort ");
+    let items = listed(&mut app);
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("high") && row.ends_with("now")),
+        "{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("max") && row.ends_with("next")),
+        "{items:?}"
+    );
+    press(&mut app, Key::new(Code::Esc));
+    press(&mut app, Key::new(Code::Esc));
+
+    // /profile marks committed as "now" and staged as "next".
+    kind(&mut app, "/profile");
+    let sent = press(&mut app, char(' '));
+    let [Intent::Send(Up::Profiles { tag })] = sent.as_slice() else {
+        panic!("expected Up::Profiles, got {sent:?}");
+    };
+    app.handle(
+        Occurrence::Down(Down::Profiles {
+            tag: *tag,
+            profiles: vec!["main".into(), "fast".into()],
+        }),
+        0,
+    );
+    let items = listed(&mut app);
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("main") && row.ends_with("now")),
+        "{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("fast") && row.ends_with("next")),
+        "{items:?}"
+    );
+    press(&mut app, Key::new(Code::Esc));
+    press(&mut app, Key::new(Code::Esc));
+
+    // /mcp shows "off (next)" / "on (next)" and toggles against effective staged state.
+    kind(&mut app, "/mcp ");
+    let items = listed(&mut app);
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("docs") && row.ends_with("off (next)")),
+        "{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("db") && row.ends_with("on (next)")),
+        "{items:?}"
+    );
+
+    // Selecting `docs` (committed on, staged off) toggles against effective off -> sends on: true!
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Intent::Send(Up::Set {
+                switch: Some(Switch { tool, name, on: true }),
+                ..
+            })] if tool == "mcp" && name == "docs"
+        ),
+        "{sent:?}"
+    );
+    press(&mut app, Key::new(Code::Esc));
+
+    // /shell shows `{current} → {next}` + `"next"` only for shells whose target changed.
+    kind(&mut app, "/shell ");
+    let items = listed(&mut app);
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("sh -c (cwd: /old) → sh -c (cwd: /new)")
+                && row.ends_with("next")),
+        "{items:?}"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|row| row.contains("→") && row.contains("box")),
+        "unchanged shell must not display staged arrow: {items:?}"
+    );
+    press(&mut app, Key::new(Code::Esc));
+    press(&mut app, Key::new(Code::Esc));
+
+    // /compact while busy tells the user it compacts on the next request.
+    kind(&mut app, "/compact ");
+    let _ = enter(&mut app);
+    assert!(
+        text(&mut app).contains("compacts on the next request"),
+        "{}",
+        text(&mut app)
+    );
+}
+
+#[test]
+fn leading_slash_palette_allows_typing_paths_with_double_slash_or_space() {
+    let mut app = following();
+
+    // `//Users/alex` closes the slash palette on the second `/` and writes `/Users/alex`.
+    kind(&mut app, "//Users/alex");
+    assert_eq!(app.focus(), Focus::Composer);
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Prompt { text, .. })] if text == "/Users/alex"),
+        "{sent:?}"
+    );
+
+    // `/ foo` closes the slash palette on Space and writes `/ foo`.
+    kind(&mut app, "/ foo");
+    assert_eq!(app.focus(), Focus::Composer);
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Prompt { text, .. })] if text == "/ foo"),
+        "{sent:?}"
+    );
+
+    // Opening palette via Ctrl+P does not auto-close on `/` or Space.
+    press(&mut app, control('p'));
+    press(&mut app, char('/'));
+    assert_eq!(app.focus(), Focus::Menu);
+}
+
+#[test]
+fn multiline_empty_list_menus_support_alt_enter_and_vertical_cursor_motion() {
+    let mut app = following();
+    let alt_enter = Key {
+        alt: true,
+        ..Key::new(Code::Enter)
+    };
+
+    kind(&mut app, "/compact ");
+    kind(&mut app, "first");
+    press(&mut app, alt_enter);
+    kind(&mut app, "second");
+
+    // Move up from line 2 to line 1 and insert text there.
+    press(&mut app, Key::new(Code::Up));
+    kind(&mut app, "!");
+
+    // Move back down with Ctrl+N and append text.
+    press(&mut app, control('n'));
+    kind(&mut app, "?");
+
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            &sent[..],
+            [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "first!\nsecond?"
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn compact_and_settings_notices_follow_authoritative_runtime_deferral_and_connection() {
+    use lh_session::protocol::Runtime;
+
+    for (can_compact, defers_settings, expect_compact, expect_settings) in [
+        (true, false, false, false),
+        (false, true, false, true),
+        (true, true, true, true),
+    ] {
+        let mut app = following();
+        app.handle(
+            event(Event::Head {
+                next: 0,
+                glance: Box::new(Glance::default()),
+                status: None,
+                runtime: Runtime {
+                    can_compact,
+                    defers_settings,
+                    ..Runtime::default()
+                },
+                catchup: Vec::new(),
+            }),
+            0,
+        );
+        kind(&mut app, "/compact ");
+        let _ = enter(&mut app);
+        assert_eq!(
+            text(&mut app).contains("compacts on the next request"),
+            expect_compact,
+            "compact notice mismatch for can_compact={can_compact}, defers_settings={defers_settings}"
+        );
+
+        kind(&mut app, "/effort high");
+        let _ = enter(&mut app);
+        assert_eq!(
+            text(&mut app).contains("taken on the next request"),
+            expect_settings,
+            "settings notice mismatch for defers_settings={defers_settings}"
+        );
+    }
+
+    // Disconnected sessions never mask the disconnect banner with a defer notice.
+    let mut disconnected = following();
+    disconnected.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Runtime {
+                can_compact: true,
+                defers_settings: true,
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    disconnected.handle(Occurrence::Lost(Some("disconnected".into())), 0);
+    kind(&mut disconnected, "/compact ");
+    let _ = enter(&mut disconnected);
+    assert!(!text(&mut disconnected).contains("compacts on the next request"));
+    kind(&mut disconnected, "/effort high");
+    let _ = enter(&mut disconnected);
+    assert!(!text(&mut disconnected).contains("taken on the next request"));
+}
+
+#[test]
+fn reverted_staged_effort_and_profile_do_not_show_next_marker() {
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let mut app = following();
+    let glance = Glance {
+        profile: "main".into(),
+        model: "m".into(),
+        effort: Some(Effort::High),
+        ..Glance::default()
+    };
+    let pending = PendingGlance {
+        profile: Some("main".into()),
+        effort: Some(Some(Effort::High)),
+        ..PendingGlance::default()
+    };
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime: Runtime {
+                pending_settings: true,
+                pending,
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    kind(&mut app, "/effort ");
+    let items = listed(&mut app);
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("high") && row.ends_with("now") && !row.contains("next")),
+        "{items:?}"
+    );
+    press(&mut app, Key::new(Code::Esc));
+    press(&mut app, Key::new(Code::Esc));
+
+    kind(&mut app, "/profile");
+    let sent = press(&mut app, char(' '));
+    let tag = match &sent[..] {
+        [Intent::Send(Up::Profiles { tag })] => *tag,
+        other => panic!("expected Up::Profiles, got {other:?}"),
+    };
+    app.handle(
+        Occurrence::Down(Down::Profiles {
+            tag,
+            profiles: vec!["main".into(), "fast".into()],
+        }),
+        0,
+    );
+    let items = listed(&mut app);
+    assert!(
+        items
+            .iter()
+            .any(|row| row.contains("main") && row.ends_with("now") && !row.contains("next")),
+        "{items:?}"
+    );
+}
+
+#[test]
+fn shell_menu_and_launch_follow_staged_profile_shells() {
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let mut app = following();
+
+    // 1. Committed profile has no shells, staged profile introduces `box`.
+    let mut staged_box = shell("box", &["ssh", "dev"]);
+    staged_box.cwd = Some("/srv".into());
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    shells: Some(vec![staged_box.clone()]),
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    kind(&mut app, "/shell ");
+    let items = listed(&mut app);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].contains("box") && items[0].contains("/srv") && items[0].ends_with("next"),
+        "{items:?}"
+    );
+    kind(&mut app, "/tmp");
+    let intents = press(&mut app, Key::new(Code::Enter));
+    assert!(
+        intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Send(Up::Set {
+                shell: Some(launch),
+                ..
+            }) if launch.name == "box" && launch.words == vec!["/tmp"]
+        )),
+        "{intents:?}"
+    );
+
+    // 2. Staged profile replaces `alpha` with `beta` (removing `alpha`).
+    let mut alpha = shell("alpha", &["sh", "-c"]);
+    alpha.cwd = Some("/old".into());
+    let mut beta = shell("beta", &["sh", "-c"]);
+    beta.cwd = Some("/new".into());
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                shells: vec![alpha],
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    shells: Some(vec![beta]),
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    kind(&mut app, "/shell ");
+    let items = listed(&mut app);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].contains("beta") && items[0].contains("/new") && items[0].ends_with("next"),
+        "{items:?}"
+    );
+    kind(&mut app, "beta /work");
+    let intents = press(&mut app, Key::new(Code::Enter));
+    assert!(
+        intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Send(Up::Set {
+                shell: Some(launch),
+                ..
+            }) if launch.name == "beta" && launch.words == vec!["/work"]
+        )),
+        "{intents:?}"
+    );
+
+    // 3. Staged profile removes all shells: menu is empty and launch refuses locally.
+    let mut kept = shell("alpha", &["sh", "-c"]);
+    kept.cwd = Some("/old".into());
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                shells: vec![kept],
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    shells: Some(Vec::new()),
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    kind(&mut app, "/shell ");
+    assert!(listed(&mut app).is_empty());
+    kind(&mut app, "/tmp");
+    let intents = press(&mut app, Key::new(Code::Enter));
+    assert!(
+        !intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Send(Up::Set { .. }))),
+        "{intents:?}"
+    );
+    assert!(text(&mut app).contains("no shell"));
+}
+
+#[test]
+fn border_shows_settings_pending_for_unshown_staged_changes() {
+    use lh_core::record::Switch;
+    use lh_front::border::Part;
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let mut app = following();
+    let mut old_shell = shell("shell", &["sh", "-c"]);
+    old_shell.cwd = Some("/old".into());
+    let mut new_shell = shell("shell", &["sh", "-c"]);
+    new_shell.cwd = Some("/new".into());
+
+    let mut glance = Glance {
+        profile: "main".into(),
+        model: "m1".into(),
+        effort: Some(Effort::High),
+        shells: vec![old_shell],
+        ..Glance::default()
+    };
+    glance.held.insert("mcp".into(), vec!["docs".into()]);
+
+    // 1. Staged switch surfaces "settings pending" on the border.
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    switches: vec![Switch {
+                        tool: "mcp".into(),
+                        name: "docs".into(),
+                        on: false,
+                    }],
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    let line = border(&mut app);
+    assert!(line.contains("settings pending"), "{line}");
+
+    // 2. Reverted switch back to committed state clears "settings pending".
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    switches: vec![Switch {
+                        tool: "mcp".into(),
+                        name: "docs".into(),
+                        on: true,
+                    }],
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    let line = border(&mut app);
+    assert!(!line.contains("settings pending"), "{line}");
+
+    // 3. Staged shell move surfaces "settings pending".
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    shells: Some(vec![new_shell]),
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    let line = border(&mut app);
+    assert!(line.contains("settings pending"), "{line}");
+
+    // 4. Custom border omitting Profile/Effort surfaces "settings pending" for staged profile/effort.
+    let mut custom_origin = origin();
+    custom_origin.border = vec![Part::Model];
+    let mut custom = App::new(
+        "root".into(),
+        ME.into(),
+        custom_origin,
+        Env::default(),
+        60,
+        18,
+    )
+    .unwrap();
+    custom.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    profile: Some("fast".into()),
+                    effort: Some(Some(Effort::Max)),
+                    ..PendingGlance::default()
+                },
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    let line = border(&mut custom);
+    assert!(line.contains("settings pending"), "{line}");
 }

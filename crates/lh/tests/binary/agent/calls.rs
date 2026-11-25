@@ -548,7 +548,7 @@ fn policy_check_names_the_rule_that_decides() {
     fs::write(tmp.path().join("config"), config).unwrap();
     let check = |args: &[&str]| {
         let mut command = lh(tmp.path());
-        command.args(["policy", "check", "--config", "config"]);
+        command.args(["policy", "check", "--json", "--config", "config"]);
         let output = crate::command::output(command.args(args));
         let report = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
         (output.status.code().unwrap(), report)
