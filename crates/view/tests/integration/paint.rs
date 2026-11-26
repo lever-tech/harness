@@ -62,10 +62,9 @@ fn gutters_and_cursor() {
         block(7, 0, Shape::Leaf { open: false }),
     ];
     let mut outline = Outline::default();
-    outline.set_focused(true);
     outline.lay(&blocks, &Words, 40, 30);
     outline.step(Step::Last);
-    let screen = paint(&outline, 30);
+    let screen = paint(&outline, 30, true);
     let words: Vec<_> = screen.iter().map(Line::text).collect();
 
     assert_eq!(
@@ -88,14 +87,20 @@ fn gutters_and_cursor() {
             "      continued",
             "",
             "▸ item 7",
-            "▎ continued",
+            "  continued",
         ]
     );
     assert!(words[18..].iter().all(String::is_empty));
-    assert_eq!(screen[16].spans[0], (Style::Heading, "▸ ".into()));
+    assert_eq!(screen[16].spans[0], (Style::Chrome, "▸ ".into()));
     assert_eq!(screen[16].spans[1].0, Style::Text);
-    assert_eq!(screen[17].spans[0], (Style::Heading, "▎".into()));
-    assert_eq!(screen[17].spans[2].0, Style::Code);
+    assert_eq!(screen[17].spans[0], (Style::Chrome, "  ".into()));
+    assert_eq!(screen[17].spans[1].0, Style::Code);
+    assert!(!screen[16].dim);
+    assert!(!screen[17].dim);
+    assert!(screen[0].dim);
+    assert!(screen[1].dim);
+    assert!(!screen[2].dim);
+    assert!(screen[3].dim);
     assert_eq!(screen[1].spans[1].0, Style::Code);
     assert!(
         screen
@@ -109,36 +114,40 @@ fn gutters_and_cursor() {
 #[test]
 fn exact_height() {
     let mut outline = Outline::<u8, Line>::default();
-    assert_eq!(paint(&outline, 0).len(), 0);
-    let empty = paint(&outline, 4);
+    assert_eq!(paint(&outline, 0, false).len(), 0);
+    let empty = paint(&outline, 4, false);
     assert_eq!(empty.len(), 4);
     assert!(empty.iter().all(|line| line.text().is_empty()));
 
     outline.lay(&[block(1, 0, Shape::Plain)], &Words, 40, 4);
-    assert_eq!(paint(&outline, 0).len(), 0);
-    assert_eq!(paint(&outline, 1)[0].text(), "item 1");
+    assert_eq!(paint(&outline, 0, false).len(), 0);
+    assert_eq!(paint(&outline, 1, false)[0].text(), "item 1");
     assert_eq!(outline.screen().len(), 2);
 }
 
 #[test]
-fn a_focused_row_keeps_its_paper_and_marks_the_gutter() {
-    let blocks = [block(1, 0, Shape::Plain)];
+fn a_focused_plain_row_keeps_its_paper_and_position_while_dimming_unfocused_rows() {
+    let blocks = [block(1, 0, Shape::Plain), block(2, 0, Shape::Plain)];
     let mut outline = Outline::default();
     outline.lay(&blocks, &Papered, 40, 4);
 
-    // Without a cursor the content keeps its own ground.
-    outline.set_focused(true);
-    let screen = paint(&outline, 4);
+    // Without a cursor nothing is dimmed.
+    let screen = paint(&outline, 4, true);
     assert_eq!(screen[0].paper, Some(Style::Paper));
+    assert!(screen.iter().all(|line| !line.dim));
 
-    outline.step(Step::Last);
-    outline.set_focused(false);
-    assert_eq!(paint(&outline, 4)[0].paper, Some(Style::Paper));
-    outline.set_focused(true);
-    let screen = paint(&outline, 4);
-    assert_eq!(screen[0].paper, Some(Style::Paper));
-    assert_eq!(screen[0].spans[0], (Style::Heading, "▎".into()));
-    assert_eq!(screen[0].spans[1], (Style::Prompt, "asked".into()));
+    outline.step(Step::First);
+    let unfocused = paint(&outline, 4, false);
+    assert_eq!(unfocused[0].paper, Some(Style::Paper));
+    assert!(unfocused.iter().all(|line| !line.dim));
+
+    let focused = paint(&outline, 4, true);
+    assert_eq!(focused[0].paper, Some(Style::Paper));
+    assert_eq!(focused[0].text(), "asked");
+    assert!(!focused[0].dim);
+    assert!(!focused[1].dim);
+    assert!(focused[2].dim);
+    assert_eq!(focused[2].text(), "asked");
 }
 
 struct Wrapped;
@@ -147,7 +156,11 @@ impl Content<u8> for Wrapped {
     type Line = Line;
 
     fn head(&self, _: &u8, width: usize) -> Vec<Line> {
-        Line::new(Style::Text, "abcdefghij").wrap(width)
+        Line::new(Style::Text, "abcdefghij")
+            .wrap(width)
+            .into_iter()
+            .map(|line| line.clip(width))
+            .collect()
     }
 
     fn body(&self, _: &u8, _: usize) -> Vec<Line> {
@@ -156,53 +169,35 @@ impl Content<u8> for Wrapped {
 }
 
 #[test]
-fn selected_plain_rows_and_narrow_widths_never_exceed_layout_width() {
+fn focusing_plain_rows_never_shifts_or_rewraps_at_any_width() {
     let blocks = [block(1, 0, Shape::Plain), block(2, 0, Shape::Plain)];
 
-    // Focused lay reserves 1 gutter column for a selected depth-0 plain block
-    // so full-width text wraps cleanly without clipping or overflowing width.
     let mut outline = Outline::default();
-    outline.set_focused(true);
     outline.lay(&blocks, &Wrapped, 10, 8);
+    let before: Vec<_> = paint(&outline, 8, false)
+        .into_iter()
+        .map(|line| line.text())
+        .collect();
+
     outline.step(Step::First);
     outline.lay(&blocks, &Wrapped, 10, 8);
+    let screen = paint(&outline, 8, true);
+    let after: Vec<_> = screen.iter().map(Line::text).collect();
 
-    let screen = paint(&outline, 8);
-    assert_eq!(screen[0].text(), "▎abcdefghi");
-    assert_eq!(screen[1].text(), "▎j");
-    assert_eq!(screen[2].text(), "");
-    assert_eq!(screen[3].text(), "abcdefghij");
-    for line in &screen {
-        assert!(
-            columns(&line.text()) <= 10,
-            "row exceeded width 10: {:?}",
-            line.text()
-        );
-    }
+    assert_eq!(before, after);
+    assert_eq!(screen[0].text(), "abcdefghij");
+    assert!(!screen[0].dim);
+    assert!(!screen[1].dim);
+    assert_eq!(screen[2].text(), "abcdefghij");
+    assert!(screen[2].dim);
 
-    // Even if paint is called focused without a preceding focused re-lay,
-    // painted lines still stay within the layout width.
-    let mut raw = Outline::default();
-    raw.lay(&[block(1, 0, Shape::Plain)], &Wrapped, 10, 4);
-    raw.step(Step::First);
-    raw.set_focused(true);
-    for line in paint(&raw, 4) {
-        assert!(
-            columns(&line.text()) <= 10,
-            "raw painted row exceeded width 10: {:?}",
-            line.text()
-        );
-    }
-
-    // Narrow widths (0, 1, 2): never exceed width; width 1 keeps its column for text.
+    // Narrow widths (0, 1, 2): never exceed width or shift plain text.
     for width in [0usize, 1, 2] {
         let mut narrow = Outline::default();
-        narrow.set_focused(true);
         narrow.lay(&[block(1, 0, Shape::Plain)], &Wrapped, width, 12);
         narrow.step(Step::First);
-        narrow.lay(&[block(1, 0, Shape::Plain)], &Wrapped, width, 12);
 
-        let lines = paint(&narrow, 12);
+        let lines = paint(&narrow, 12, true);
         for line in &lines {
             assert!(
                 columns(&line.text()) <= width,
@@ -215,7 +210,7 @@ fn selected_plain_rows_and_narrow_widths_never_exceed_layout_width() {
         } else if width == 1 {
             assert_eq!(lines[0].text(), "a");
         } else if width == 2 {
-            assert_eq!(lines[0].text(), "▎a");
+            assert_eq!(lines[0].text(), "ab");
         }
     }
 }

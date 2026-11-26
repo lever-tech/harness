@@ -58,8 +58,11 @@ impl Frame {
             .map(|index| {
                 let line = lines.get(index);
                 let paper = line.and_then(|line| line.paper);
+                let dimmed = line.is_some_and(|line| line.dim);
+                let mut ground: Ink = theme.look(paper.unwrap_or(Style::Text)).into();
+                ground.dim |= dimmed;
                 let mut row = Row {
-                    ground: theme.look(paper.unwrap_or(Style::Text)).into(),
+                    ground,
                     ..Row::default()
                 };
                 let mut left = (usize::from(size.0) * 16).min(16_384);
@@ -73,8 +76,9 @@ impl Frame {
                         if prefix.is_empty() {
                             continue;
                         }
-                        row.inks
-                            .push((row.text.len(), theme.ink(*style, paper).into()));
+                        let mut ink: Ink = theme.ink(*style, paper).into();
+                        ink.dim |= dimmed;
+                        row.inks.push((row.text.len(), ink));
                         row.text.push_str(&safe(&prefix));
                     }
                 }

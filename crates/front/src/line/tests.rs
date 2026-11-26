@@ -412,14 +412,28 @@ fn a_window_in_millions_keeps_one_decimal() {
 }
 
 #[test]
-fn a_row_keeps_its_paper_through_wrap_and_clip() {
-    let line = Line::new(Style::Prompt, "a b c").on(Some(Style::Paper));
+fn a_row_keeps_its_paper_and_dim_through_wrap_and_clip() {
+    let line = Line::new(Style::Prompt, "a b c")
+        .on(Some(Style::Paper))
+        .dimmed(true);
     let rows = line.wrap(3);
+    let indented = line.wrap_indent(4, 1);
 
     assert!(rows.len() > 1);
-    assert!(rows.iter().all(|row| row.paper == Some(Style::Paper)));
-    assert_eq!(line.clip(2).paper, Some(Style::Paper));
+    assert!(
+        rows.iter()
+            .all(|row| row.paper == Some(Style::Paper) && row.dim)
+    );
+    assert!(indented.len() > 1);
+    assert!(
+        indented
+            .iter()
+            .all(|row| row.paper == Some(Style::Paper) && row.dim)
+    );
+    assert_eq!(line.clone().clip(2).paper, Some(Style::Paper));
+    assert!(line.clip(2).dim);
     assert_eq!(Line::new(Style::Text, "a").paper, None);
+    assert!(!Line::new(Style::Text, "a").dim);
 }
 
 #[test]

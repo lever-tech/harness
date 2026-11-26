@@ -264,6 +264,7 @@ fn painter_styles_use_palette_and_caret_is_row_column() {
             (Style::StrongEmphasis, "b".into()),
         ],
         paper: None,
+        dim: false,
     }];
     let frame = Frame::new((8, 2), &lines, Some((1, 3)), &colors).unwrap();
     let text = String::from_utf8(frame.diff(None)).unwrap();
@@ -277,6 +278,30 @@ fn painter_styles_use_palette_and_caret_is_row_column() {
     assert!(text.contains("\x1b[?25l"));
 }
 
+#[test]
+fn painter_applies_sgr_dim_to_dimmed_rows_and_preserves_undimmed_rows() {
+    let colors = Theme::default();
+    let lines = [
+        Line::new(Style::Text, "quiet").dimmed(true),
+        Line::new(Style::Prompt, "loud").on(Some(Style::Paper)),
+        Line::new(Style::Prompt, "faint")
+            .on(Some(Style::Paper))
+            .dimmed(true),
+    ];
+    let frame = Frame::new((10, 3), &lines, None, &colors).unwrap();
+    let text = String::from_utf8(frame.diff(None)).unwrap();
+
+    assert!(text.contains("\x1b[1;1H\x1b[0;2mquiet"), "{text:?}");
+    assert!(
+        text.contains("\x1b[2;1H\x1b[0;38;5;15;48;5;236mloud"),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("\x1b[3;1H\x1b[0;38;5;15;48;5;236;2mfaint"),
+        "{text:?}"
+    );
+}
+
 struct Pty {
     master: File,
     slave: File,
@@ -286,7 +311,7 @@ impl Pty {
     fn new() -> Self {
         let mut master = -1;
         let mut slave = -1;
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
@@ -301,7 +326,7 @@ impl Pty {
                     &mut slave,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &size,
+                    &mut size,
                 )
             },
             0

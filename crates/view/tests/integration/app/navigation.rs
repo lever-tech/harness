@@ -4,19 +4,31 @@ use lh_front::line::Style;
 
 /// Read the content the screen paints as selected, without inspecting the outline.
 pub(super) fn selected(app: &mut App) -> Vec<String> {
-    app.screen(0)
-        .lines
-        .into_iter()
+    if app.focus() != Focus::History {
+        return Vec::new();
+    }
+    let lines = app.screen(0).lines;
+    let border = lines
+        .iter()
+        .rposition(|line| {
+            line.spans
+                .first()
+                .is_some_and(|(style, text)| *style == Style::Chrome && text.starts_with('─'))
+        })
+        .unwrap_or(lines.len());
+
+    lines[..border]
+        .iter()
+        .filter(|line| {
+            !line.dim
+                && !line
+                    .spans
+                    .first()
+                    .is_some_and(|(style, _)| *style == Style::Notice)
+        })
         .filter_map(|line| {
-            let is_gutter = line.spans.first().is_some_and(|(style, text)| {
-                *style == Style::Heading && matches!(text.as_str(), "▎" | "▸ " | "▾ ")
-            });
-            if !is_gutter {
-                return None;
-            }
             let text = line.text();
-            let stripped = text.strip_prefix("▎").map(str::trim_start).unwrap_or(&text);
-            (!stripped.is_empty()).then(|| stripped.to_owned())
+            (!text.is_empty()).then_some(text)
         })
         .collect()
 }
@@ -344,6 +356,7 @@ fn sticky_user_prompt_pins_last_scrolled_over_prompt_and_clicks_back_to_it() {
     let screen = app.screen(0);
     assert_eq!(screen.lines[0].text(), "first question");
     assert_eq!(screen.lines[0].paper, Some(Style::Paper));
+    assert!(!screen.lines[0].dim);
 
     // Clicking the sticky row jumps directly back to `first question` in History,
     // and because `first question` is now at row 0 of history, it is not duplicated.
@@ -357,8 +370,10 @@ fn sticky_user_prompt_pins_last_scrolled_over_prompt_and_clicks_back_to_it() {
     );
     assert_eq!(app.focus(), Focus::History);
     let jumped = app.screen(0);
-    assert_eq!(jumped.lines[0].text(), "▎first question");
-    assert_eq!(jumped.lines[1].text(), "▎second line of first");
+    assert_eq!(jumped.lines[0].text(), "first question");
+    assert_eq!(jumped.lines[1].text(), "second line of first");
+    assert!(!jumped.lines[0].dim);
+    assert!(!jumped.lines[1].dim);
 
     // Adding a second long turn and following the bottom updates the sticky row
     // to the second user message.
@@ -375,6 +390,7 @@ fn sticky_user_prompt_pins_last_scrolled_over_prompt_and_clicks_back_to_it() {
     let screen = app.screen(0);
     assert_eq!(screen.lines[0].text(), "second question");
     assert_eq!(screen.lines[0].paper, Some(Style::Paper));
+    assert!(screen.lines[0].dim);
 
     // A short conversation where the prompt is already visible has no sticky row.
     let mut short = following();
@@ -431,13 +447,15 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
     press(&mut app, Key::new(Code::Esc));
     kind(&mut app, "gg");
     let at_top = app.screen(0);
-    assert_eq!(at_top.lines[0].text(), "▎prompt line one");
+    assert_eq!(at_top.lines[0].text(), "prompt line one");
+    assert!(!at_top.lines[0].dim);
 
     // Scroll down 1 row: row 0 is now `prompt line two` (same user prompt), so
     // `prompt line one` must NOT stick above it.
     press(&mut app, control('e'));
     let scrolled_one = app.screen(0);
-    assert_eq!(scrolled_one.lines[0].text(), "▎prompt line two");
+    assert_eq!(scrolled_one.lines[0].text(), "prompt line two");
+    assert!(!scrolled_one.lines[0].dim);
     assert_ne!(scrolled_one.lines[0].text(), "prompt line one");
 
     // Scroll down past line two and line three (and gap): now sticky appears.

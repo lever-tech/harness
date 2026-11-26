@@ -551,11 +551,10 @@ fn session_screen() {
         part: Part::Turn,
     });
 
-    outline.set_focused(true);
     outline.toggle(footer);
     outline.lay(&blocks, &lines, 40, 12);
     outline.step(Step::Last);
-    let screen = paint(&outline, 12);
+    let screen = paint(&outline, 12, true);
 
     assert_eq!(
         words(screen.clone()),
@@ -575,9 +574,11 @@ fn session_screen() {
         ]
     );
     assert_eq!(screen[6].spans.last().unwrap().0, Style::Strong);
-    assert_eq!(screen[8].spans[0], (Style::Heading, "▾ ".into()));
-    assert_eq!(screen[9].spans[0], (Style::Heading, "│ ".into()));
-    assert_eq!(screen[10].spans[0], (Style::Heading, "│ ".into()));
+    assert!(screen[6].dim);
+    assert_eq!(screen[8].spans[0], (Style::Chrome, "▾ ".into()));
+    assert_eq!(screen[9].spans[0], (Style::Chrome, "│ ".into()));
+    assert_eq!(screen[10].spans[0], (Style::Chrome, "│ ".into()));
+    assert!(screen[8..11].iter().all(|line| !line.dim));
     assert!(
         screen[8..11]
             .iter()
@@ -586,7 +587,7 @@ fn session_screen() {
 
     outline.lay(&blocks, &lines, 40, 3);
     assert_eq!(
-        words(paint(&outline, 3)),
+        words(paint(&outline, 3, true)),
         [
             "▾ 0s · 00:00",
             "│ ended · 1970-01-01 00:00",
