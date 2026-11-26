@@ -711,16 +711,18 @@ fn painted_selection_marks_only_the_gutter_and_preserves_paper_and_styles() {
         },
     ];
     let mut outline = Outline::default();
-    outline.set_focused(true);
     outline.lay(&blocks, &Styled, 40, 12);
 
-    // Selecting a top-level papered prompt preserves its paper and foreground style.
+    // Selecting a top-level papered prompt preserves its paper, foreground style,
+    // and exact column without shifting, while dimming unfocused rows.
     outline.go(1);
-    let screen = paint(&outline, 12);
+    let screen = paint(&outline, 12, true);
     assert_eq!(screen[0].paper, Some(Style::Paper));
-    assert_eq!(screen[0].text(), "▎asked");
-    assert_eq!(screen[0].spans[0], (Style::Heading, "▎".into()));
+    assert_eq!(screen[0].text(), "asked");
+    assert!(!screen[0].dim);
     assert!(screen[0].spans.contains(&(Style::Prompt, "asked".into())));
+    assert!(screen[2].dim);
+    assert!(screen[4].dim);
     assert!(
         screen
             .iter()
@@ -733,44 +735,48 @@ fn painted_selection_marks_only_the_gutter_and_preserves_paper_and_styles() {
             .all(|(style, _)| *style != Style::Selection)
     );
 
-    // Selecting a depth-1 open leaf puts "▎" at col 0 + bold chevron/rail,
-    // keeping exact gutter width (4) and content span styles intact.
+    // Selecting a depth-1 open leaf keeps its chrome gutter and content spans
+    // intact while dimming every other row.
     outline.go(3);
-    let screen = paint(&outline, 12);
-    assert_eq!(screen[4].text(), "▎ ▾ child");
-    assert_eq!(screen[5].text(), "▎ │ cont");
-    assert_eq!(screen[6].text(), "▎ │ body");
-    assert_eq!(screen[4].spans[0], (Style::Heading, "▎".into()));
-    assert_eq!(screen[4].spans[2], (Style::Heading, "▾ ".into()));
-    assert_eq!(screen[4].spans[3], (Style::Text, "child".into()));
-    assert_eq!(screen[5].spans[3], (Style::Code, "cont".into()));
-    assert_eq!(screen[6].spans[3], (Style::Muted, "body".into()));
-    // Unselected rows keep Style::Chrome gutters.
+    let screen = paint(&outline, 12, true);
+    assert_eq!(screen[4].text(), "  ▾ child");
+    assert_eq!(screen[5].text(), "  │ cont");
+    assert_eq!(screen[6].text(), "  │ body");
+    assert_eq!(screen[4].spans[0], (Style::Chrome, "  ▾ ".into()));
+    assert_eq!(screen[4].spans[1], (Style::Text, "child".into()));
+    assert_eq!(screen[5].spans[1], (Style::Code, "cont".into()));
+    assert_eq!(screen[6].spans[1], (Style::Muted, "body".into()));
+    assert!(!screen[4].dim);
+    assert!(!screen[5].dim);
+    assert!(!screen[6].dim);
     assert_eq!(screen[2].spans[0], (Style::Chrome, "▾ ".into()));
+    assert!(screen[0].dim);
+    assert!(screen[2].dim);
 
-    // Selecting a depth-0 closed leaf highlights the chevron (indent == 0) and
-    // marks its blank continuation gutter with "▎ ".
+    // Selecting a depth-0 closed leaf keeps its chrome gutter and continuation
+    // indent untouched while dimming other blocks.
     outline.go(4);
-    let screen = paint(&outline, 12);
+    let screen = paint(&outline, 12, true);
     assert_eq!(screen[8].text(), "▸ leaf");
-    assert_eq!(screen[9].text(), "▎ tail");
-    assert_eq!(screen[8].spans[0], (Style::Heading, "▸ ".into()));
+    assert_eq!(screen[9].text(), "  tail");
+    assert_eq!(screen[8].spans[0], (Style::Chrome, "▸ ".into()));
     assert_eq!(screen[8].spans[1], (Style::Text, "leaf".into()));
-    assert_eq!(screen[9].spans[0], (Style::Heading, "▎".into()));
-    assert_eq!(screen[9].spans[1], (Style::Chrome, " ".into()));
-    assert_eq!(screen[9].spans[2], (Style::Muted, "tail".into()));
+    assert_eq!(screen[9].spans[0], (Style::Chrome, "  ".into()));
+    assert_eq!(screen[9].spans[1], (Style::Muted, "tail".into()));
+    assert!(!screen[8].dim);
+    assert!(!screen[9].dim);
+    assert!(screen[0].dim);
 
-    // Unfocused paint clears the subtle gutter highlight.
-    outline.set_focused(false);
-    let unfocused = paint(&outline, 12);
+    // Unfocused paint clears dimming across all rows.
+    let unfocused = paint(&outline, 12, false);
     assert_eq!(unfocused[8].spans[0], (Style::Chrome, "▸ ".into()));
     assert_eq!(unfocused[9].text(), "  tail");
+    assert!(unfocused.iter().all(|line| !line.dim));
 
-    // Narrow screen with gutter == 1 paints "▎" in Style::Heading and preserves width.
-    outline.set_focused(true);
+    // Narrow screen with gutter == 1 keeps its space indent and preserves width.
     outline.lay(&blocks, &Styled, 2, 12);
     outline.go(4);
-    let narrow = paint(&outline, 12);
+    let narrow = paint(&outline, 12, true);
     let selected_rows: Vec<_> = outline
         .screen()
         .iter()
@@ -780,13 +786,14 @@ fn painted_selection_marks_only_the_gutter_and_preserves_paper_and_styles() {
     assert!(!selected_rows.is_empty());
     for (row, line) in selected_rows {
         assert_eq!(row.gutter(), 1);
-        assert_eq!(line.spans[0], (Style::Heading, "▎".into()));
+        assert_eq!(line.spans[0], (Style::Chrome, " ".into()));
         assert_eq!(columns(&line.spans[0].1), 1);
+        assert!(!line.dim);
     }
 }
 
 #[test]
-fn focusing_exact_width_plain_block_at_bottom_reveals_wrapped_row() {
+fn focusing_exact_width_plain_block_at_bottom_does_not_rewrap() {
     use lh_front::{Line, line::Style};
     use lh_view::paint::paint;
 
@@ -840,18 +847,13 @@ fn focusing_exact_width_plain_block_at_bottom_reveals_wrapped_row() {
     assert_eq!(outline.screen().len(), 3);
     assert_eq!(outline.screen()[2].key, Some(2));
 
-    // Focusing reserves 1 gutter column for block 2, wrapping "abcdefghij"
-    // onto 2 rows; lay_with must re-reveal block 2 so row 2 ("▎j") stays visible.
-    outline.set_focused(true);
+    // Focusing block 2 keeps exact-width text on a single row and dims block 1.
     outline.lay(&blocks, &ExactWidth, 10, 3);
-    let painted: Vec<_> = paint(&outline, 3)
-        .into_iter()
-        .map(|line| line.text())
-        .collect();
-    assert!(
-        painted.iter().any(|line| line == "▎abcdefghi") && painted.iter().any(|line| line == "▎j"),
-        "wrapped focused block should stay fully visible: {painted:?}"
-    );
+    let painted = paint(&outline, 3, true);
+    assert_eq!(painted[0].text(), "first");
+    assert!(painted[0].dim);
+    assert_eq!(painted[2].text(), "abcdefghij");
+    assert!(!painted[2].dim);
 }
 
 #[test]

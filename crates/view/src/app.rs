@@ -566,7 +566,11 @@ impl App {
             .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(above), column));
 
-        lines.extend(paint::paint(&self.view.outline, history));
+        lines.extend(paint::paint(
+            &self.view.outline,
+            history,
+            self.focus() == Focus::History,
+        ));
         lines.extend(draft.lines);
         lines.truncate(height);
 
@@ -595,9 +599,6 @@ impl App {
         let width = usize::from(self.width);
         let banner = self.banner(width);
 
-        self.view
-            .outline
-            .set_focused(self.focus() == Focus::History);
         self.view
             .outline
             .lay_with(banner, &blocks, &content, width, self.view.rows);
@@ -666,7 +667,17 @@ impl App {
             && let Some(line) = self.view.outline.rows()[row_index].line()
         {
             let sticky_row = lines.len();
-            let sticky_line = line.clone().clip(width).on(Some(Style::Paper));
+            let sticky_dim = self.focus() == Focus::History
+                && self
+                    .view
+                    .outline
+                    .cursor()
+                    .is_some_and(|cursor| cursor != key);
+            let sticky_line = line
+                .clone()
+                .clip(width)
+                .on(Some(Style::Paper))
+                .dimmed(sticky_dim);
 
             lines.push(sticky_line);
             self.sticky_prompt = Some((sticky_row, key));

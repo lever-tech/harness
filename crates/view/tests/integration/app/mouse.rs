@@ -329,10 +329,10 @@ fn clicking_history_or_sticky_prompt_clears_pending_chord() {
     point(&mut app, MouseKind::Press, 4, reply_row);
     // A second `g` must start a fresh chord instead of firing `gg` to the top.
     kind(&mut app, "g");
-    let after_history_click = text(&mut app);
-    assert!(
-        after_history_click.contains("▎reply block 10"),
-        "stale `g` should not fire `gg` after clicking a history row: {after_history_click}"
+    assert_eq!(
+        selected(&mut app),
+        ["reply block 10"],
+        "stale `g` should not fire `gg` after clicking a history row"
     );
 
     // Click the sticky prompt at row 0 while `g` is pending: it jumps to the
@@ -340,17 +340,16 @@ fn clicking_history_or_sticky_prompt_clears_pending_chord() {
     let sticky_row = row(&mut app, "first prompt");
     assert_eq!(sticky_row, 0);
     point(&mut app, MouseKind::Press, 4, sticky_row);
-    let after_sticky = text(&mut app);
-    assert!(after_sticky.contains("▎first prompt"), "{after_sticky}");
+    assert_eq!(selected(&mut app), ["first prompt"]);
     // Start a count `5`, click the sticky row's neighbor block `reply block 1`,
     // then press `j`: count must be cleared so it moves only 1 step to `reply block 2`.
     kind(&mut app, "5");
     let block1_row = row(&mut app, "reply block 1");
     point(&mut app, MouseKind::Press, 4, block1_row);
     kind(&mut app, "j");
-    let after_j = text(&mut app);
-    assert!(
-        after_j.contains("▎reply block 2"),
-        "stale count should be cleared by click: {after_j}"
+    assert_eq!(
+        selected(&mut app),
+        ["reply block 2"],
+        "stale count should be cleared by click"
     );
 }

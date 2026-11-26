@@ -133,6 +133,8 @@ pub struct Line {
     /// The role whose ground the row stands on: its background runs the
     /// row's whole width, and a span that names no color takes its own.
     pub paper: Option<Style>,
+    /// Drawn fainter so another block keeps the eye.
+    pub dim: bool,
 }
 impl Line {
     pub fn new(style: Style, text: &str) -> Self {
@@ -143,6 +145,7 @@ impl Line {
         Self {
             spans: vec![(style, text)],
             paper: None,
+            dim: false,
         }
     }
     /// Escaped parts, with ` · ` in the secondary style between them.
@@ -164,6 +167,11 @@ impl Line {
     /// The row on this role's ground, its background across the whole width.
     pub fn on(mut self, paper: Option<Style>) -> Self {
         self.paper = paper;
+        self
+    }
+    /// The row drawn fainter, preserving its own span styles and ground.
+    pub fn dimmed(mut self, dim: bool) -> Self {
+        self.dim = dim;
         self
     }
     pub fn text(&self) -> String {
@@ -263,6 +271,7 @@ impl Line {
         let mut index = 0;
         let mut current = requested.contains(&0).then(|| Line {
             paper: self.paper,
+            dim: self.dim,
             ..Line::default()
         });
         let mut next = |current: &mut Option<Line>, byte| {
@@ -272,9 +281,12 @@ impl Line {
             index += 1;
             started(index, byte);
             *current = requested.contains(&index).then(|| match hang {
-                Some(_) if indent > 0 => Line::raw(Style::Text, " ".repeat(indent)).on(self.paper),
+                Some(_) if indent > 0 => Line::raw(Style::Text, " ".repeat(indent))
+                    .on(self.paper)
+                    .dimmed(self.dim),
                 Some(_) => Line {
                     paper: self.paper,
+                    dim: self.dim,
                     ..Line::default()
                 },
                 None => self.slice(0..indent),
@@ -378,6 +390,7 @@ impl Line {
         Line {
             spans: out,
             paper: self.paper,
+            dim: self.dim,
         }
     }
 }
