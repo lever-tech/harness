@@ -658,6 +658,27 @@ fn an_owner_left_alone_leaves_after_a_rest_and_not_while_somebody_is_here() {
     assert!(!owner.state.join("daemon.sock").exists());
 }
 
+/// A signal leaves its own name in the log, which is all a client has
+/// afterwards: the owner that took it is gone by then.
+#[test]
+fn an_owner_ended_by_a_signal_says_which_one_in_its_log() {
+    for (signal, name) in [
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
+        let root = tempdir();
+        let provider = Peer::start(vec![]);
+        let (mut owner, connection) = begun(root.path(), &provider);
+
+        drop(connection);
+        owner.stop(signal);
+        let log = fs::read_to_string(owner.state.join("daemon.log")).unwrap();
+        let said = format!("owner leaving: signal {name}");
+        assert!(log.contains(&said), "{name}: {log}");
+    }
+}
+
 /// An owner that leaves says why in its log, which is all a client has
 /// afterwards: the owner itself is gone by then.
 #[test]

@@ -102,6 +102,9 @@ impl Drop for Publication<'_> {
 pub static CANCELLED: Flag = Flag::new(false);
 /// HUP sets the low bit; each INT/TERM adds 2.
 static RECEIVED: AtomicU32 = AtomicU32::new(0);
+/// The last signal to arrive, as its number, or 0 before any: kept so a
+/// process can say in its log which one ended it.
+static LAST: AtomicI32 = AtomicI32::new(0);
 
 pub fn check(flag: &Flag) -> Result<()> {
     if flag.load(Ordering::Relaxed) {
@@ -154,6 +157,8 @@ pub struct Signals {
     _hangup: Swap,
 }
 extern "C" fn on_signal(signal: libc::c_int) {
+    // Before the flag, so whoever reads the flag true also reads the signal.
+    LAST.store(signal, Ordering::Release);
     if signal == libc::SIGHUP {
         RECEIVED.fetch_or(1, Ordering::Release);
     } else {
@@ -171,9 +176,19 @@ pub fn requested() -> bool {
 pub fn requests() -> u32 {
     RECEIVED.load(Ordering::Acquire) >> 1
 }
+/// The last signal that asked to cancel, by number, once [`CANCELLED`] says
+/// one did. None before any arrives, and None where cancellation came from
+/// elsewhere. A plain atomic store, so a handler may make it.
+pub fn last() -> Option<libc::c_int> {
+    match LAST.load(Ordering::Acquire) {
+        0 => None,
+        signal => Some(signal),
+    }
+}
 impl Signals {
     pub fn install() -> Result<Self> {
         RECEIVED.store(0, Ordering::Relaxed);
+        LAST.store(0, Ordering::Relaxed);
         CANCELLED.store(false, Ordering::Relaxed);
         Ok(Self {
             _interrupt: Swap::install(libc::SIGINT, on_signal, 0)?,

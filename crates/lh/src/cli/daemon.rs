@@ -37,16 +37,25 @@ fn rests(inbox: &Sender<Post>) -> bool {
 
 /// Why the owner stopped serving, as the one line its log keeps.
 ///
-/// A signal is named as far as `cancel` tells it: a hangup, or how many
-/// interrupts and terminates came, as it keeps no signal's number. One killed
-/// outright writes nothing: no line of this process runs then.
+/// A signal names itself, as the handler keeps the last one it took. One
+/// killed outright writes nothing: no line of this process runs then.
 fn leaving(made_way: bool) -> String {
     if made_way {
         return "another lh takes over".into();
     }
-    match cancel::requests() {
-        0 => "signal: hangup".into(),
-        asked => format!("signal: interrupted or terminated {asked} time(s)"),
+    match cancel::last() {
+        Some(signal) => format!("signal {}", signal_name(signal)),
+        None => "a signal it could not name".into(),
+    }
+}
+
+/// The name a signal goes by, as [`leaving`]'s line says it.
+fn signal_name(signal: libc::c_int) -> String {
+    match signal {
+        libc::SIGHUP => "SIGHUP".into(),
+        libc::SIGINT => "SIGINT".into(),
+        libc::SIGTERM => "SIGTERM".into(),
+        other => other.to_string(),
     }
 }
 
