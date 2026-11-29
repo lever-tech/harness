@@ -199,12 +199,23 @@ impl<H: Host> Registry<H> {
             };
 
             // A client that went away mid-list is told nothing more.
-            if listed
+            let sent = listed
+                .briefs
                 .into_iter()
-                .all(|brief| sink.send(Down::Archived { tag, brief }))
-            {
-                let _ = sink.send(Down::Done { tag });
+                .all(|brief| sink.send(Down::Archived { tag, brief }));
+            if !sent {
+                return;
             }
+            // Each one it could not read is named, so that a listing never
+            // says less than the shelf holds.
+            for (id, why) in listed.unreadable {
+                let error = WireError::new("SessionUnreadable", &why, None);
+                if !sink.send(Down::Unreadable { tag, id, error }) {
+                    return;
+                }
+            }
+
+            let _ = sink.send(Down::Done { tag });
         }));
     }
 

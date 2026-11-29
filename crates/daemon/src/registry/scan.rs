@@ -22,7 +22,10 @@ use std::{
 pub const UNREADABLE_LIMIT: usize = 64;
 const ERROR_LIMIT: usize = 512;
 
-#[derive(Default, Debug)]
+/// Why a session on the shelf that holds no record is named, not printed.
+const EMPTY_LOG: &str = "its log holds no record lh can read";
+
+#[derive(Debug)]
 pub struct Scan {
     /// Readable logs successfully posted to the registry.
     pub found: usize,
@@ -34,9 +37,34 @@ pub struct Scan {
     pub disconnected: bool,
     /// Discovery stopped early because its cancellation flag was raised.
     pub cancelled: bool,
+    /// How many failures to keep: discovery keeps a bounded diagnostic
+    /// budget, and a listing keeps every one so that it names each.
+    keep: usize,
+}
+
+impl Default for Scan {
+    fn default() -> Self {
+        Self {
+            found: 0,
+            unreadable: Vec::new(),
+            unreadable_count: 0,
+            disconnected: false,
+            cancelled: false,
+            keep: UNREADABLE_LIMIT,
+        }
+    }
 }
 
 impl Scan {
+    /// A scan that keeps every failure: a listing names each session it could
+    /// not show, so it has no diagnostic budget to spend.
+    fn every() -> Self {
+        Self {
+            keep: usize::MAX,
+            ..Self::default()
+        }
+    }
+
     /// `Ok` when a log was read; else why the first one could not be.
     pub fn readable(self) -> Result<()> {
         if self.cancelled {
@@ -52,10 +80,10 @@ impl Scan {
         Err(Error::new("SessionUnreadable").with(Fact::Reason(why)))
     }
 
-    /// Counts every failure while retaining only bounded diagnostics.
+    /// Counts every failure while retaining the diagnostics budget's worth.
     fn failed(&mut self, id: &str, error: impl std::fmt::Display) {
         self.unreadable_count += 1;
-        if self.unreadable.len() < UNREADABLE_LIMIT {
+        if self.unreadable.len() < self.keep {
             let error = error.to_string();
             self.unreadable.push((
                 text::prefix(id, 128).into(),
@@ -73,20 +101,44 @@ pub fn scan(root: &Path, inbox: &Sender<Post>) -> Scan {
     scan
 }
 
+/// What a listing of the shelf found: the sessions it can show, and the ones
+/// it cannot, each named with the reason, so that nothing put away is dropped
+/// without a word.
+pub struct Shelf {
+    /// The sessions that could be read, sorted by id.
+    pub briefs: Vec<Brief>,
+    /// The ids that could not, and why. A session whose log went away as the
+    /// walk reached it is in neither: a restore racing the listing is not a
+    /// failure.
+    pub unreadable: Vec<(String, String)>,
+}
+
 /// Every session put away on the `shelf`, each as the list would show it: no
 /// actor is started and nothing is written, so a listing says only what the
 /// logs say. Sorted by id, so two listings say the same thing.
-pub fn shelf(shelf: &Path, cancel: &Flag) -> Result<Vec<Brief>> {
+pub fn shelf(shelf: &Path, cancel: &Flag) -> Result<Shelf> {
     match fs::symlink_metadata(shelf) {
         // Nothing was ever put away, or what is there is no shelf of ours.
         Ok(meta) if meta.is_dir() => {}
-        _ => return Ok(Vec::new()),
+        _ => {
+            return Ok(Shelf {
+                briefs: Vec::new(),
+                unreadable: Vec::new(),
+            });
+        }
     }
 
-    let mut scan = Scan::default();
+    let mut scan = Scan::every();
     let mut briefs = Vec::new();
+    let mut empty = Vec::new();
     let mut take = |id: &str, path: &Path, report: Report| {
-        briefs.push(report.brief(id, seen(path)));
+        if report.saved {
+            briefs.push(report.brief(id, seen(path)));
+        } else {
+            // A log with no record lh can read says nothing of its session,
+            // and the list would print nothing true of it.
+            empty.push((id.to_owned(), EMPTY_LOG.to_owned()));
+        }
         true
     };
     walk(shelf, "", Some(cancel), &mut scan, &mut take);
@@ -94,8 +146,18 @@ pub fn shelf(shelf: &Path, cancel: &Flag) -> Result<Vec<Brief>> {
     if scan.cancelled {
         return Err(Error::new("Cancelled"));
     }
+    scan.unreadable.extend(empty);
+    // A shelf that cannot be read at all is no listing, and no id names it.
+    if let Some((_, why)) = scan.unreadable.iter().find(|(id, _)| id.is_empty()) {
+        return Err(Error::new("SessionsNotListed").with(Fact::Reason(why.clone())));
+    }
     briefs.sort_by(|one, other| one.id.cmp(&other.id));
-    Ok(briefs)
+    scan.unreadable.sort();
+
+    Ok(Shelf {
+        briefs,
+        unreadable: scan.unreadable,
+    })
 }
 
 /// The last `done` somebody saw, from the file beside the log in `directory`.

@@ -689,3 +689,90 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
     let bad = lh(&["fork", "../bad"]);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+/// A session put on the shelf by hand: a directory of `mode` holding `log` as
+/// its log when given.
+fn shelf_entry(shelf: &Path, id: &str, log: Option<&str>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = shelf.join(id);
+    fs::create_dir_all(&path).unwrap();
+    if let Some(log) = log {
+        let file = path.join("log.jsonl");
+        fs::write(&file, log).unwrap();
+        fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn a_shelf_entry_the_listing_cannot_read_is_named_and_fails_the_command() {
+    let provider = Peer::start(vec![]);
+    let (root, mut owner, connection) = inventory(&provider, &["alpha001", "alpha002"]);
+    let lh = |words: &[&str]| {
+        let mut command = crate::lh(root.path());
+        command.args(words).args(["--state-dir", "daemon"]);
+
+        super::command::output(&mut command)
+    };
+    let said = |output: &Output| String::from_utf8(output.stderr.clone()).unwrap();
+
+    lh_testkit::succeeded(&lh(&["archive", "alpha001"]));
+
+    // Entries of the shelf whose logs lh cannot read, as a restore that
+    // half-finished or a person's own copy leaves them.
+    let shelf = owner.state.join("archive");
+    for (id, log, mode) in [
+        ("bad00001", Some("not a log at all\n"), 0o700),
+        ("blank001", Some(""), 0o700),
+        ("unsafe01", Some("not a log at all\n"), 0o755),
+    ] {
+        shelf_entry(&shelf, id, log, mode);
+    }
+
+    // What it can show is printed, what it cannot is named, and the command
+    // says it did not print the whole shelf.
+    let listed = lh(&["sessions", "--archived"]);
+    assert_eq!(listed.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(listed.stdout.clone()).unwrap(),
+        "alpha0  idle  now\n"
+    );
+    let named = said(&listed);
+    for id in ["bad00001", "blank001", "unsafe01"] {
+        assert!(named.contains(id), "{named}");
+    }
+    assert!(named.contains("SessionUnreadable"), "{named}");
+
+    let json = lh(&["sessions", "--archived", "--json"]);
+    assert_eq!(json.status.code(), Some(1));
+    assert_eq!(said(&json), "");
+    let lines: Vec<String> = String::from_utf8(json.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for line in &lines {
+        let line: serde_json::Value = serde_json::from_str(line).unwrap();
+        let unreadable = line["type"] == "unreadable";
+        let brief = line["type"].is_null() && line["id"] == "alpha001";
+
+        assert!(unreadable || brief, "{line}");
+        if unreadable {
+            assert_eq!(line["error"]["code"], "SessionUnreadable");
+        }
+    }
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("\"type\":\"unreadable\""))
+            .count(),
+        3,
+        "{lines:?}"
+    );
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}
