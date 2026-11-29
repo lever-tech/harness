@@ -611,6 +611,13 @@ fn an_owner_nobody_uses_makes_way_for_a_client_of_another_lh() {
         }
     };
     owner.left();
+    // The owner that made way for it said why it went: the line a client
+    // has the next morning for an owner it finds gone.
+    let left = fs::read_to_string(state.join("daemon.log")).unwrap();
+    assert!(
+        left.contains("owner leaving: another lh takes over"),
+        "{left}"
+    );
     other.send(&Up::Watch).unwrap();
     assert!(matches!(next(&other), Down::Briefs { .. }));
 
@@ -649,6 +656,31 @@ fn an_owner_left_alone_leaves_after_a_rest_and_not_while_somebody_is_here() {
     drop(connection);
     owner.left();
     assert!(!owner.state.join("daemon.sock").exists());
+}
+
+/// An owner that leaves says why in its log, which is all a client has
+/// afterwards: the owner itself is gone by then.
+#[test]
+fn an_owner_that_rests_says_in_its_log_that_it_did() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+
+    let mut command = crate::lh(root.path());
+    command
+        .args(["daemon", "--state-dir"])
+        .arg(root.path().join("daemon"))
+        .args(["--config", "config.json", "--rest", "0.05"]);
+    let (mut owner, connection) = Owner::launch(root.path(), command);
+
+    // Nobody comes while it rests, so it goes, and the one line says why.
+    drop(connection);
+    owner.left();
+    let log = fs::read_to_string(owner.state.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("owner leaving: a rest went by with nobody here"),
+        "{log}"
+    );
 }
 
 #[test]

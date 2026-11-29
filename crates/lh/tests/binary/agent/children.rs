@@ -343,3 +343,57 @@ fn a_child_never_sees_its_own_key_or_the_parents() {
         assert!(!env.contains(key), "{key} reached the child's command");
     }
 }
+
+/// `--auto` is the session tree's, kept in its log rather than held by a
+/// process: a child runs under the same tree, so what its own profile would
+/// ask about runs while what it denies stays denied, and a copy of the
+/// session keeps auto, as the copy's log holds the tree the first did.
+#[test]
+fn auto_belongs_to_the_session_so_a_child_keeps_the_deny_and_runs_its_ask() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let lead = Peer::start(vec![delegate(), finished()]);
+    let calls = json!([
+        call(0, "blocked", "touch blocked"),
+        call(1, "asked", "touch asked"),
+    ]);
+    let worker = Peer::start(vec![response(&chat(Some(calls))), finished()]);
+    // The child's own layer: one command denied, another asked about.
+    let own = json!({"policy": {"shell": {"touch blocked": "deny", "touch asked": "ask"}}});
+    team(dir, (&lead, &worker), (json!({}), own));
+    lh_testkit::succeeded(&run_with(dir, "go", &["--auto"]));
+
+    let worker = worker.finish();
+    let denied = tool_result(&worker[1], "blocked");
+    assert!(
+        denied.starts_with("not run: denied by policy"),
+        "deny rule must stay enforced for a child of --auto: {denied}"
+    );
+    assert!(!dir.join("blocked").exists());
+    assert_eq!(tool_result(&worker[1], "asked"), "exit 0");
+    assert!(dir.join("asked").exists());
+
+    // A child's log holds the tree it runs under, which is the root's.
+    let grant = child_log(dir, "w")
+        .into_iter()
+        .find(|record| record["type"] == "grant")
+        .unwrap();
+    assert_eq!(grant["tree"]["auto"], json!(true), "{grant}");
+
+    // A copy of the session keeps that tree in its own log: auto is not
+    // something the copying process was told, but what the session holds.
+    let session = crate::command::session(dir);
+    let id = session.file_name().unwrap().to_str().unwrap();
+    let mut command = crate::lh(dir);
+    command.args(["fork", id, "--state-dir", "daemon", "--config", "config"]);
+    let forked = crate::command::output(&mut command);
+    lh_testkit::succeeded(&forked);
+    let copy = String::from_utf8(forked.stdout).unwrap();
+    let copy = copy.trim_end();
+    let copied = records(&dir.join("daemon/sessions").join(copy).join("log.jsonl"));
+    let grant = copied
+        .iter()
+        .find(|record| record["type"] == "grant")
+        .unwrap();
+    assert_eq!(grant["tree"]["auto"], json!(true), "{grant}");
+}
