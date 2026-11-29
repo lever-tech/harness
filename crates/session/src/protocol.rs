@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 24;
+pub const VERSION: u32 = 25;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -50,6 +50,9 @@ pub const PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const LINE_LIMIT: usize = RECORD_LIMIT + 64 * 1024;
 /// The most files a single `Up::Prompt` may name in `load`.
 pub const LOAD_LIMIT: usize = 64;
+/// The most raw bytes of one file a person uploads: what a prompt is sent
+/// with, and what `objects/` keeps of it.
+pub const UPLOAD_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Maximum UTF-8 bytes of a [`WireError`] code.
 pub const ERROR_CODE_LIMIT: usize = 64;
@@ -61,6 +64,42 @@ pub const ERROR_DETAIL_LIMIT: usize = 8 * 1024;
 pub const STREAM_CALLS_LIMIT: usize = lh_core::conversation::CALL_LIMIT;
 /// Maximum UTF-8 bytes of one streamed tool call name in [`Stream::calls`].
 pub const STREAM_CALL_NAME_LIMIT: usize = 64;
+
+/// A file a person uploaded before a prompt, named by the digest it is
+/// stored under rather than sent again: what `Up::Prompt.files` carries.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attached {
+    /// 64 lowercase hex digits: the SHA-256 of its bytes, its name in the
+    /// session's `objects/`.
+    pub id: String,
+    /// The name it was uploaded as, as `lh_core::media::name` has it.
+    pub name: String,
+}
+
+/// What an uploaded file is for: media the session's profile takes and a
+/// prompt carries, or text that follows a prompt's words.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum UploadedKind {
+    #[serde(rename = "media")]
+    Media,
+    #[serde(rename = "text")]
+    Text,
+}
+
+/// A file the owner stored, as the client that uploaded it hears of it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Uploaded {
+    /// 64 lowercase hex digits: the SHA-256 of its bytes, its name in the
+    /// session's `objects/`.
+    pub id: String,
+    /// The name it was uploaded as.
+    pub name: String,
+    pub kind: UploadedKind,
+    /// How many bytes its object holds.
+    pub bytes: usize,
+}
 
 /// A structured, bounded error sent over the protocol wire.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -290,6 +329,23 @@ pub enum Up {
         /// long with them: nothing is taken then.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         load: Vec<String>,
+        /// Files uploaded before this prompt, each by its digest: the text
+        /// of each follows the prompt's words, before the text of `load`,
+        /// and media is attached to the prompt. The owner reads them where
+        /// it keeps them, so a client sends no byte twice. `Failed` answers
+        /// one that is not there, and a prompt that is too long with them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Attached>,
+    },
+    /// A file sent before a prompt, stored in the session's `objects/` by
+    /// the digest `Attached` names it by. `data` is its bytes, standard
+    /// base64; `name` is the base name a person gave it. `Uploaded` or
+    /// `Failed` answers by `tag`.
+    Upload {
+        tag: u64,
+        session: String,
+        name: String,
+        data: String,
     },
     /// The files a person can send along with a prompt in a session of
     /// `profile`. `Loadable` or `Failed` answers by `tag`.
@@ -465,6 +521,12 @@ pub enum Down {
     Event {
         session: String,
         event: Event,
+    },
+    /// The file `Up::Upload` sent is stored, as `Uploaded` says.
+    Uploaded {
+        tag: u64,
+        session: String,
+        file: Uploaded,
     },
     /// Records of a session, from `from` on.
     Page {

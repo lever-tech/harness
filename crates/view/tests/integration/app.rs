@@ -8,7 +8,7 @@ use lh_core::{
     status::{Phase, Status},
 };
 use lh_front::Line;
-use lh_front::keys::{Code, Key};
+use lh_front::keys::{Code, Key, MouseKind};
 use lh_session::{
     machine::Live,
     protocol::{Down, Event, Glance, Launch, Up},
@@ -18,6 +18,7 @@ use lh_session::{
 use lh_view::{
     app::{App, Intent, Occurrence, Origin},
     command::Focus,
+    keys::Keymap,
     page::lines::Env,
 };
 use std::collections::BTreeMap;
@@ -90,10 +91,56 @@ fn following() -> App {
     app
 }
 
-/// What a key asks of the surface. That the person pressed it is told
-/// too, and is its own test's matter.
+/// A key as a binding names it.
+fn key(binding: &str) -> Key {
+    Key::read(binding).unwrap()
+}
+
+/// A map that binds a key sequence no default table spends.
+fn overridden(binding: &str, command: &str) -> Keymap {
+    let overrides = BTreeMap::from([(binding.to_owned(), command.to_owned())]);
+
+    Keymap::with_overrides(&overrides).unwrap()
+}
+
+/// What a key asks of the surface at `now_ms`. That the person pressed it
+/// is told too, and is its own test's matter.
+fn press_at(app: &mut App, key: Key, now_ms: u64) -> Vec<Intent> {
+    asked(app.handle(Occurrence::Key(key), now_ms))
+}
+
+/// What a key asks of the surface, at the start of the clock. A gesture
+/// whose meaning is its timing is given its own moment with `press_at`.
 fn press(app: &mut App, key: Key) -> Vec<Intent> {
-    asked(app.handle(Occurrence::Key(key), 0))
+    press_at(app, key, 0)
+}
+
+/// A pointer click on a surface cell: the button down and up in the same
+/// place, as a terminal reports one.
+fn click_at(app: &mut App, column: u16, row: u16, now: u64) -> Vec<Intent> {
+    let down = app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column,
+            row,
+        },
+        now,
+    );
+    let up = app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Release,
+            column,
+            row,
+        },
+        now,
+    );
+
+    asked(down.into_iter().chain(up).collect())
+}
+
+/// A pointer click on the clock the tests share.
+fn click(app: &mut App, column: u16, row: u16) -> Vec<Intent> {
+    click_at(app, column, row, 0)
 }
 
 /// Intents without what only tells the owner's journal.
@@ -130,13 +177,15 @@ fn what_the_person_does_here_is_told_and_how_they_read_and_type_is_not() {
     // A command is, by its name or by what the help calls it, from a key
     // and from the palette alike.
     assert_eq!(did(&key(&mut app, control('t'))), [("root", "zoom")]);
+
+    // A lone `esc` is how a person reads; twice it is the rewind, and told.
+    assert!(did(&key(&mut app, Key::new(Code::Esc))).is_empty());
     assert_eq!(
         did(&key(&mut app, Key::new(Code::Esc))),
-        [("root", "to the history")]
+        [("root", "rewind")]
     );
-    assert!(did(&key(&mut app, char('j'))).is_empty());
 
-    assert_eq!(did(&key(&mut app, char(':'))), [("root", "every command")]);
+    assert_eq!(did(&key(&mut app, char('/'))), [("root", "every command")]);
     for typed in "zoom".chars() {
         assert!(did(&key(&mut app, char(typed))).is_empty());
     }
@@ -158,6 +207,45 @@ fn what_the_person_does_here_is_told_and_how_they_read_and_type_is_not() {
     assert_eq!(
         did(&key(&mut app, Key::new(Code::Enter))),
         [("other", "shown")]
+    );
+}
+
+/// A second `esc` is the rewind only when it follows the first closely: the
+/// gesture is timing, and nothing else begins it.
+#[test]
+fn a_second_esc_goes_back_only_when_it_follows_the_first() {
+    let esc = |app: &mut App, at: u64| app.handle(Occurrence::Key(Key::new(Code::Esc)), at);
+    let other = |app: &mut App, key: Key, at: u64| app.handle(Occurrence::Key(key), at);
+
+    // 400ms apart is still the gesture.
+    let mut app = following();
+    esc(&mut app, 1_000);
+    assert_eq!(did(&esc(&mut app, 1_400)), [("root", "rewind")]);
+
+    // One millisecond more, and the first is over: this one begins afresh.
+    let mut app = following();
+    esc(&mut app, 1_000);
+    assert!(did(&esc(&mut app, 1_401)).is_empty());
+
+    // Any key between them ends it, and so does a clock that went back.
+    let mut app = following();
+    esc(&mut app, 1_000);
+    other(&mut app, Key::new(Code::PageUp), 1_050);
+    assert!(did(&esc(&mut app, 1_100)).is_empty());
+
+    let mut app = following();
+    esc(&mut app, 1_000);
+    assert!(did(&esc(&mut app, 900)).is_empty());
+
+    // An `esc` that closes a menu is no first `esc` either.
+    let mut app = following();
+    other(&mut app, control('p'), 1_000);
+    assert_eq!(app.focus(), Focus::Menu);
+    esc(&mut app, 1_100);
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(
+        did(&esc(&mut app, 1_200)).is_empty(),
+        "the menu's own esc began nothing"
     );
 }
 
@@ -308,6 +396,7 @@ fn a_prompt_of_the_way_in_is_sent_as_if_from_here() {
             key: 1,
             text,
             load: Vec::new(),
+            files: Vec::new(),
         })]
     );
 }
@@ -326,6 +415,7 @@ fn enter_sends_the_draft_under_a_key_that_only_grows() {
             key,
             text: text.into(),
             load: Vec::new(),
+            files: Vec::new(),
         })]
     };
     assert_eq!(press(&mut app, Key::new(Code::Enter)), prompt(3, 1, "one"));
@@ -471,7 +561,7 @@ fn later_answers_nothing_and_a_paste_cannot_answer() {
 }
 
 #[test]
-fn a_question_put_off_is_come_back_to_from_the_draft_and_the_history() {
+fn a_question_put_off_is_come_back_to_from_the_draft() {
     let mut app = following();
     let waiting = Key::parse("alt+]").unwrap();
 
@@ -486,25 +576,25 @@ fn a_question_put_off_is_come_back_to_from_the_draft_and_the_history() {
     press(&mut app, waiting);
     assert_eq!(app.focus(), Focus::Question);
 
-    // Put off again, it gives the keys back to where they were.
+    // Put off again, it gives the keys back to the draft, where a lone
+    // `esc` only begins a gesture.
     press(&mut app, Key::new(Code::Esc));
     press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("approval deferred"));
 
-    press(&mut app, char(']'));
-    press(&mut app, char('a'));
+    // And the key that waits brings it back once more.
+    press(&mut app, waiting);
     assert_eq!(app.focus(), Focus::Question);
 
     press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
 }
 
 #[test]
 fn a_question_that_goes_away_gives_the_keys_back() {
     let mut app = following();
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
 
     ask(&mut app, "c1");
     assert_eq!(app.focus(), Focus::Question);
@@ -516,11 +606,11 @@ fn a_question_that_goes_away_gives_the_keys_back() {
         }),
         0,
     );
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
 }
 
 #[test]
-fn stop_and_quit_are_reachable_from_the_draft_and_the_history() {
+fn stop_and_quit_are_reachable_from_the_draft() {
     let mut app = following();
     let [status, _] = asking("pending");
     app.handle(status, 0);
@@ -534,7 +624,7 @@ fn stop_and_quit_are_reachable_from_the_draft_and_the_history() {
 
     press(&mut app, Key::new(Code::Esc));
     assert_eq!(press(&mut app, control('c')), stop);
-    assert_eq!(press(&mut app, char('q')), [Intent::Quit]);
+    assert!(press(&mut app, char('q')).is_empty(), "a letter is text");
 }
 
 #[test]
@@ -584,6 +674,7 @@ fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again()
             key: 1,
             text: "did it arrive".into(),
             load: Vec::new(),
+            files: Vec::new(),
         })
     };
     assert_eq!(enter(&mut app), [prompt(3)]);
@@ -672,8 +763,15 @@ fn the_screen_is_as_tall_as_asked_with_the_caret_in_the_draft() {
     assert_eq!(screen.lines.len(), 18);
     assert_eq!(screen.caret, Some((17, 2)));
 
-    // In the history there is no caret.
+    // The caret is where the keys are typed: in a menu, in its query.
+    press(&mut app, control('p'));
+    assert_eq!(app.focus(), Focus::Menu);
+    assert_eq!(app.screen(0).caret, Some((17, 0)));
+
+    // At a question nothing is typed, and no caret shows.
     press(&mut app, Key::new(Code::Esc));
+    ask(&mut app, "c1");
+    assert_eq!(app.focus(), Focus::Question);
     assert_eq!(app.screen(0).caret, None);
 
     app.handle(
@@ -785,6 +883,22 @@ fn enter(app: &mut App) -> Vec<Intent> {
     press(app, Key::new(Code::Enter))
 }
 
+/// What the surface reads as the block at the top of the screen: the
+/// palette's `read`, which names it in what it hands the editor.
+fn read_here(app: &mut App) -> Option<String> {
+    // A key is given the rows of the last screen: it is read once before
+    // the menu covers them.
+    let _ = app.screen(0);
+    press(app, control('p'));
+    kind(app, "read");
+    let intents = enter(app);
+
+    intents.into_iter().find_map(|intent| match intent {
+        Intent::Read(text) => Some(text),
+        _ => None,
+    })
+}
+
 /// The palette and what a command asks for run through the one menu.
 mod menus;
 
@@ -794,10 +908,11 @@ mod reviewing;
 /// Stop cancels the turn the owner runs, and leaves the draft alone.
 mod stopping;
 
-/// History commands select prompts, not wrapped lines or call details.
+/// The history scrolls by lines, screens, ends and prompts, and every
+/// jump leaves the block it landed on as the one being read.
 mod navigation;
 
-/// All-fold commands keep a usable selection while details change.
+/// A fold belongs to its block: zoom and new details do not lose it.
 mod folding;
 
 /// Feedback expires on the same clock the surface uses to paint.
@@ -821,8 +936,11 @@ mod titles;
 /// Mouse reports act on the last screen without stealing approval keys.
 mod mouse;
 
-/// Copying opens only a temporary layout and bounds the resulting clipboard text.
+/// The last answer is copied as recorded, and read whole in the editor.
 mod copying;
+
+/// A drag over the history copies what it crossed, as it was written.
+mod select;
 
 /// The draft leaves for the person's editor and comes back whole or not at all.
 mod editing;

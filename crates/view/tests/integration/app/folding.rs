@@ -1,6 +1,24 @@
-//! The zoom changes how every block is folded, not just the selected call.
-use super::navigation::selected;
+//! The zoom changes how every block is folded, and a press on a block's own
+//! head folds that block alone.
 use super::*;
+
+/// The first rows of the history: the block a person is reading. A zoom
+/// says where it is in a notice above it, which is not history.
+fn begins(app: &mut App) -> Vec<String> {
+    let rows = super::navigation::begins(app);
+
+    let labels = ["everything: ", "story: ", "steps: "];
+
+    (rows.into_iter())
+        .filter(|row| labels.iter().all(|label| !row.starts_with(label)))
+        .collect()
+}
+
+/// A click on the row of a block's head, as the person would give it, well
+/// after any click before it: two that close together are a double click.
+fn press_head(app: &mut App, row: u16, now: u64) {
+    click_at(app, 0, row, now);
+}
 
 /// Follow a turn containing a foldable list, results and a turn ledger.
 pub(super) fn worked() -> App {
@@ -19,37 +37,37 @@ pub(super) fn worked() -> App {
         app.handle(recorded(seq as u64, record), 0);
     }
     text(&mut app);
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "gg");
+    press(&mut app, key("ctrl+home"));
     app
 }
 
-/// Opening all includes result bodies and ledger details; closing all removes both.
+/// Everything shows result bodies and ledger details; the story hides both.
 #[test]
-fn global_fold_keys_open_and_close_every_detail_without_losing_the_prompt() {
+fn the_zoom_opens_and_closes_every_detail_without_losing_the_block_in_sight() {
     let mut app = worked();
 
-    kind(&mut app, "zR");
+    press(&mut app, key("ctrl+t"));
     let shown = text(&mut app);
     assert_eq!(shown.matches("ok").count(), 2);
     assert!(shown.contains("ended ·"));
-    assert_eq!(selected(&mut app), ["begin"]);
+    assert_eq!(begins(&mut app), ["begin"]);
 
-    kind(&mut app, "zM");
+    press(&mut app, key("ctrl+t"));
     let shown = text(&mut app);
     assert!(shown.contains("2 calls"));
     assert!(!shown.contains("ok"));
     assert!(!shown.contains("ended ·"));
-    assert_eq!(selected(&mut app), ["begin"]);
+    assert_eq!(begins(&mut app), ["begin"]);
 
-    kind(&mut app, "zR");
-    assert_eq!(text(&mut app).matches("ok").count(), 2);
-    assert_eq!(selected(&mut app), ["begin"]);
+    press(&mut app, key("ctrl+t"));
+    assert!(text(&mut app).contains("shell"));
+    assert_eq!(begins(&mut app), ["begin"]);
 }
 
-/// A child hidden by its closed group is represented by that group's header.
+/// A small screen keeps the block a person is reading at its top through the
+/// zoom, and the keys stay in the draft.
 #[test]
-fn global_folding_keeps_the_selected_call_or_its_group_in_a_small_screen() {
+fn a_small_screen_keeps_the_block_in_sight_through_the_zoom() {
     let mut app = worked();
     app.handle(
         Occurrence::Resize {
@@ -58,38 +76,58 @@ fn global_folding_keeps_the_selected_call_or_its_group_in_a_small_screen() {
         },
         0,
     );
-    text(&mut app);
-    kind(&mut app, "jj");
-    assert!(selected(&mut app)[0].contains("shell"));
 
-    kind(&mut app, "zM");
-    assert!(selected(&mut app)[0].contains("2 calls"));
-    kind(&mut app, "zR");
-    assert!(selected(&mut app)[0].contains("2 calls"));
-    assert_eq!(app.focus(), Focus::History);
+    press(&mut app, key("ctrl+home"));
+    assert_eq!(begins(&mut app), ["begin"]);
+
+    press(&mut app, key("ctrl+t"));
+    assert_eq!(begins(&mut app), ["begin"]);
+    assert!(text(&mut app).contains("shell"));
+
+    press(&mut app, key("ctrl+t"));
+    assert_eq!(begins(&mut app), ["begin"]);
+    assert!(text(&mut app).contains("2 calls"));
+    assert_eq!(app.focus(), Focus::Composer);
 }
 
-/// Enter toggles the item under the cursor, and its label remains available.
+/// A press on a call's head folds that call; a press on the group's own head
+/// folds the group; and each keeps its own fold.
 #[test]
-fn enter_toggles_a_call_and_its_group_independently() {
+fn a_press_on_a_head_folds_a_call_and_its_group_independently() {
     let mut app = worked();
-    kind(&mut app, "jj");
+    let head = |app: &mut App, needle: &str| -> u16 {
+        let rows: Vec<String> = app.screen(0).lines.iter().map(Line::text).collect();
+        let at = rows
+            .iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} not on screen: {rows:?}"));
+
+        at as u16
+    };
+
     assert!(!text(&mut app).contains("ok"));
 
-    let enter = Key::new(Code::Enter);
-    press(&mut app, enter);
-    assert!(selected(&mut app).last().unwrap().ends_with(" ok"));
-    assert!(text(&mut app).contains("▾ 2 calls"));
-    press(&mut app, enter);
+    // The first call opens under its group.
+    let call = head(&mut app, "shell");
+    press_head(&mut app, call, 0);
+    assert_eq!(text(&mut app).matches("ok").count(), 1);
+    assert!(text(&mut app).contains("▾ shell"));
+    assert!(text(&mut app).contains("▾ 2 calls") || text(&mut app).contains("├"));
+
+    press_head(&mut app, call, 1_000);
     assert!(!text(&mut app).contains("ok"));
 
-    kind(&mut app, "k");
-    press(&mut app, enter);
+    // The group closes onto its summary, and the call it hides keeps the
+    // fold it was given.
+    let group = head(&mut app, "2 calls");
+    press_head(&mut app, group, 2_000);
     assert!(text(&mut app).contains("▸ 2 calls"));
     assert!(!text(&mut app).contains("shell"));
-    press(&mut app, enter);
+
+    press_head(&mut app, group, 3_000);
     assert!(text(&mut app).contains("▾ 2 calls"));
     assert!(text(&mut app).contains("shell"));
+    assert!(!text(&mut app).contains("ok"), "the call kept its own fold");
 }
 
 /// One chord goes around the three levels from the draft, says which it
@@ -98,21 +136,20 @@ fn enter_toggles_a_call_and_its_group_independently() {
 #[test]
 fn the_zoom_goes_around_from_the_draft_and_says_where_it_is() {
     let mut app = worked();
-    press(&mut app, char('i'));
     assert_eq!(app.focus(), Focus::Composer);
 
-    press(&mut app, Key::control('t'));
+    press(&mut app, key("ctrl+t"));
     let shown = text(&mut app);
     assert!(shown.contains("everything: every output and thought"));
     assert_eq!(shown.matches("ok").count(), 2);
 
-    press(&mut app, Key::control('t'));
+    press(&mut app, key("ctrl+t"));
     let shown = text(&mut app);
     assert!(shown.contains("story: prompts and answers"));
     assert!(shown.contains("▸ 2 calls"));
     assert!(!shown.contains("shell"));
 
-    press(&mut app, Key::control('t'));
+    press(&mut app, key("ctrl+t"));
     let shown = text(&mut app);
     assert!(shown.contains("steps: a line for each call"));
     assert!(shown.contains("shell"));
@@ -120,34 +157,39 @@ fn the_zoom_goes_around_from_the_draft_and_says_where_it_is() {
     assert_eq!(app.focus(), Focus::Composer);
 }
 
-/// `z m` and `z r` step and stop at the ends; a fold made by hand is
-/// forgotten when the level changes.
+/// The zoom goes around its three views without stopping, and a fold made by
+/// hand is forgotten when the view changes.
 #[test]
-fn stepping_the_zoom_stops_at_its_ends_and_forgets_folds_made_by_hand() {
+fn the_zoom_goes_around_and_forgets_folds_made_by_hand() {
     let mut app = worked();
 
-    kind(&mut app, "jjl");
+    // Open the first call by hand.
+    let call = (app.screen(0).lines.iter())
+        .position(|line| line.text().contains("shell"))
+        .expect("the first call on screen") as u16;
+    press_head(&mut app, call, 0);
     assert!(text(&mut app).contains("ok"));
 
-    kind(&mut app, "zm");
-    assert!(text(&mut app).contains("▸ 2 calls"));
-    kind(&mut app, "zm");
-    assert!(text(&mut app).contains("story:"));
-
-    // Back at the steps, the call opened by hand is closed as any other.
-    kind(&mut app, "zr");
-    let shown = text(&mut app);
-    assert!(shown.contains("shell"));
-    assert!(!shown.contains("ok"));
-
-    kind(&mut app, "zrzr");
+    // Another view has every block as it shows it: the call is folded again.
+    press(&mut app, key("ctrl+t"));
     let shown = text(&mut app);
     assert!(shown.contains("everything:"));
     assert_eq!(shown.matches("ok").count(), 2);
+
+    press(&mut app, key("ctrl+t"));
+    let shown = text(&mut app);
+    assert!(shown.contains("story:"));
+    assert!(!shown.contains("ok"));
+
+    press(&mut app, key("ctrl+t"));
+    let shown = text(&mut app);
+    assert!(shown.contains("steps:"));
+    assert!(shown.contains("shell"));
+    assert!(!shown.contains("ok"));
 }
 
 #[test]
-fn live_reasoning_keeps_its_fold_and_selection_when_recorded() {
+fn live_reasoning_keeps_its_fold_when_recorded() {
     use lh_session::machine::Delta;
 
     for open in [true, false] {
@@ -165,12 +207,15 @@ fn live_reasoning_keeps_its_fold_and_selection_when_recorded() {
             event(Event::Live(Live::Delta(Delta::Text("reply".into())))),
             0,
         );
-        // At the default zoom (steps), live reasoning starts folded like any action item.
+        // At the default zoom (steps), live reasoning starts folded like any
+        // action item; a press on its head opens it, and the screen stays
+        // where it is.
         assert!(!text(&mut app).contains("live detail"));
-        press(&mut app, Key::new(Code::Esc));
-        kind(&mut app, "Gk");
         if open {
-            enter(&mut app);
+            let thought = (app.screen(0).lines.iter())
+                .position(|line| line.text().contains("thought · preview"))
+                .expect("the thought on screen") as u16;
+            press_head(&mut app, thought, 0);
         }
         let before = text(&mut app);
         assert_eq!(before.contains("live detail"), open);
@@ -191,9 +236,12 @@ fn live_reasoning_keeps_its_fold_and_selection_when_recorded() {
                 .position(|line| line.contains("thought · preview")),
             at
         );
-        assert!(selected(&mut app)[0].contains("thought"));
+        assert!(text(&mut app).contains("thought · preview"));
 
-        enter(&mut app);
+        let thought = (app.screen(0).lines.iter())
+            .position(|line| line.text().contains("thought · preview"))
+            .expect("the thought on screen") as u16;
+        press_head(&mut app, thought, 0);
         assert_eq!(text(&mut app).contains("final detail"), !open);
     }
 }
@@ -237,22 +285,24 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
     assert!(!steps.contains("live detail"), "{steps}");
     assert!(!steps.contains("ok"), "{steps}");
 
-    // Everything: calls and live thinking unfold together, and stay unfolded when recorded.
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "zR");
+    // Everything: calls and live thinking unfold together, and stay unfolded
+    // when recorded.
+    press(&mut app, key("ctrl+t"));
     let all = text(&mut app);
     assert!(all.contains("▾ thinking · preview"), "{all}");
     assert!(all.contains("live detail"), "{all}");
     assert!(all.contains("ok"), "{all}");
 
-    // Story: the whole work list folds to one summary line, hiding live thinking too.
-    kind(&mut app, "zM");
+    // Story: the whole work list folds to one summary line, hiding live
+    // thinking too.
+    press(&mut app, key("ctrl+t"));
     let story = text(&mut app);
     assert!(!story.contains("thinking · preview"), "{story}");
     assert!(!story.contains("live detail"), "{story}");
 
-    // Back to steps, then record the thought: it stays folded rather than popping open.
-    kind(&mut app, "zr");
+    // Back to steps, then record the thought: it stays folded rather than
+    // popping open.
+    press(&mut app, key("ctrl+t"));
     assert!(text(&mut app).contains("▸ thinking · preview"));
     let reply = message(serde_json::json!({
         "role": "assistant", "reasoning": "preview\nfinal detail",

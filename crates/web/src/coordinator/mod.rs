@@ -20,7 +20,7 @@ use crate::{
 };
 use lh_session::{
     client::{Mirror, Pending},
-    protocol::{Loadable, Up},
+    protocol::{Loadable, Up, Uploaded},
     record::Seq,
     roster::Brief,
 };
@@ -110,6 +110,13 @@ impl HotMirror {
     }
 }
 
+/// A file a page is sending: what the owner answers under the tag the page
+/// was given for it.
+struct PendingUpload {
+    session: String,
+    name: String,
+}
+
 /// The question a person is asked, with the session and call the answer
 /// must carry.
 struct Asking {
@@ -140,6 +147,9 @@ pub struct Coordinator {
     briefs: BTreeMap<String, Brief>,
     /// Active approvals across the session tree, in arrival order.
     approvals: lh_session::approvals::Approvals,
+    /// The approval the person stepped to, as the session that asks and the
+    /// call it asks about, so that the queue stays where they put it.
+    review_focus: Option<(String, String)>,
     selected: Option<String>,
     /// Session shown before the current one, for `Action::Before`.
     previous_selected: Option<String>,
@@ -153,11 +163,16 @@ pub struct Coordinator {
     zoom: Zoom,
     profiles: Vec<String>,
     profiles_tag: Option<u64>,
+    /// The connection generation the profiles were last read for: one
+    /// background read is made for each, and none asks the person anything.
+    profiles_for: Option<u64>,
     creating: Option<u64>,
     /// Files loadable as `@MOUNT/PATH` for `loadable_profile`.
     loadable: Vec<Loadable>,
     loadable_profile: Option<String>,
     loadable_tag: Option<u64>,
+    /// The files of the profile on screen changed: they are told again.
+    loadable_dirty: bool,
     /// The command whose choices the reply to this tag brings.
     asking: Option<(u64, &'static Command)>,
     /// The prompts written before that the last recall offered.
@@ -188,6 +203,13 @@ pub struct Coordinator {
     submitted: bool,
     refused: Option<Refused>,
     withdrawn: Option<Withdrawn>,
+    /// Files a page is uploading, by the tag it sends them under.
+    uploads: BTreeMap<u64, PendingUpload>,
+    /// Files the owner stored, by session, in the order they arrived: what a
+    /// prompt of this page's may name and send along.
+    attachments: BTreeMap<String, Vec<Uploaded>>,
+    /// The tag the next answer carries for the file a page is to upload.
+    upload_tag: Option<u64>,
     /// What a command asks the person, for the next answer.
     ask: Option<Ask>,
     /// Text for the draft at its caret, for the next answer.
@@ -208,6 +230,7 @@ impl Default for Coordinator {
             snapshot: false,
             briefs: BTreeMap::new(),
             approvals: lh_session::approvals::Approvals::default(),
+            review_focus: None,
             selected: None,
             previous_selected: None,
             mirrors: BTreeMap::new(),
@@ -217,10 +240,12 @@ impl Default for Coordinator {
             zoom: Zoom::default(),
             profiles: Vec::new(),
             profiles_tag: None,
+            profiles_for: None,
             creating: None,
             loadable: Vec::new(),
             loadable_profile: None,
             loadable_tag: None,
+            loadable_dirty: true,
             asking: None,
             recall: Vec::new(),
             warming_tag: None,
@@ -238,6 +263,9 @@ impl Default for Coordinator {
             submitted: false,
             refused: None,
             withdrawn: None,
+            uploads: BTreeMap::new(),
+            attachments: BTreeMap::new(),
+            upload_tag: None,
             ask: None,
             insert: None,
         }
@@ -301,6 +329,9 @@ impl Coordinator {
             Action::Profiles => self.profiles(),
             Action::Create { profile, directory } => self.create(profile, directory),
             Action::Send { session, text } => self.send_prompt(&session, text),
+            Action::StartUpload { session, name } => self.start_upload(&session, &name),
+            Action::CancelUpload { tag } => self.cancel_upload(tag),
+            Action::Detach { session, id } => self.detach(&session, &id),
             Action::Stop { session, token } => self.stop(&session, &token),
             Action::Continue { session, token } => self.continue_turn(&session, &token),
             Action::Answer {
@@ -309,6 +340,13 @@ impl Coordinator {
                 allow,
                 note,
             } => self.answer(&session, &token, allow, note),
+            Action::Review {
+                session,
+                token,
+                way,
+            } => self.review(&session, &token, way),
+            Action::Steer { session } => self.steer(&session),
+            Action::Rewind { session, block } => self.rewind_block(&session, &block),
             Action::Earlier { session } => self.earlier(&session),
             Action::RetryPrompt => self.retry(),
             Action::DismissRecovered => self.dismiss_recovered(),

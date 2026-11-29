@@ -466,6 +466,7 @@ fn one_count_of_keys_serves_every_session() {
             key,
             text: "go".into(),
             load: Vec::new(),
+            files: Vec::new(),
         })
     };
 

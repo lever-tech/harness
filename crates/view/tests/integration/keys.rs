@@ -3,28 +3,36 @@ use lh_front::keys::{Code, Key};
 use lh_view::{
     command::{Action, COMMANDS, Focus, Scroll, Way},
     keys::{Keymap, Pending, Press, parse},
-    outline::Step,
 };
+use std::collections::BTreeMap;
 
 fn ch(ch: char) -> Key {
     Key::new(Code::Char(ch))
 }
 
-/// What a run of keys does: the action and count of each command it runs,
-/// `None` where a key is no binding.
-fn run(focus: Focus, keys: &[Key]) -> Vec<Option<(Action, Option<u32>)>> {
-    let map = Keymap::new().unwrap();
+/// A key as a binding names it.
+fn key(binding: &str) -> Key {
+    Key::read(binding).unwrap()
+}
+
+/// What a run of keys does: the action of each command it runs, `None`
+/// where a key is no binding.
+fn run(map: &Keymap, focus: Focus, keys: &[Key]) -> Vec<Option<Action>> {
     let mut pending = Pending::default();
     let mut ran = Vec::new();
 
     for key in keys {
         match map.press(&mut pending, focus, *key) {
-            Press::Run { command, count } => ran.push(Some((command.action, count))),
+            Press::Run { command } => ran.push(Some(command.action)),
             Press::Miss => ran.push(None),
             Press::More => {}
         }
     }
     ran
+}
+
+fn table() -> Keymap {
+    Keymap::new().unwrap()
 }
 
 #[test]
@@ -43,89 +51,126 @@ fn the_table_is_a_keymap() {
 }
 
 #[test]
-fn letters_are_commands_in_the_history_and_text_in_the_draft() {
-    let down = Some((Action::Step(Step::Down), None));
-
-    assert_eq!(run(Focus::History, &[ch('j')]), [down]);
-    assert!(matches!(run(Focus::Composer, &[ch('j')])[..], [None]));
+fn a_letter_is_text_in_the_draft_and_a_the_command_of_its_focus() {
+    // Nothing in the draft is a bare character: typing is typing.
+    assert!(matches!(
+        run(&table(), Focus::Composer, &[ch('j')])[..],
+        [None]
+    ));
 
     // A chord is a command in the draft too.
-    let palette = Some((Action::Palette, None));
-    assert_eq!(run(Focus::Composer, &[Key::control('p')]), [palette]);
-    assert_eq!(run(Focus::History, &[ch(':')]), [palette]);
+    let palette = Some(Action::Palette);
+    assert_eq!(
+        run(&table(), Focus::Composer, &[Key::control('p')]),
+        [palette]
+    );
 
-    // The same key means what its focus says.
-    let up = Some((Action::Move(Way::Back), None));
-    assert_eq!(run(Focus::Menu, &[Key::control('p')]), [up]);
+    // The same key means what its focus says: in a menu it walks the list.
+    let up = Some(Action::Move(Way::Back));
+    assert_eq!(run(&table(), Focus::Menu, &[Key::control('p')]), [up]);
 }
 
-/// One command empties the editor the keys are in, and the history keeps
-/// the chord it always had.
 #[test]
-fn ctrl_u_clears_the_editor_and_scrolls_the_history() {
-    let clear = Some((Action::Clear, None));
+fn ctrl_u_empties_the_editor_from_any_focus_that_types() {
+    let clear = Some(Action::Clear);
 
-    assert_eq!(run(Focus::Composer, &[Key::control('u')]), [clear]);
-    assert_eq!(run(Focus::Menu, &[Key::control('u')]), [clear]);
+    assert_eq!(
+        run(&table(), Focus::Composer, &[Key::control('u')]),
+        [clear]
+    );
+    assert_eq!(run(&table(), Focus::Menu, &[Key::control('u')]), [clear]);
+}
 
-    let back = Some((Action::Scroll(Scroll::Half(Way::Back)), None));
-    assert_eq!(run(Focus::History, &[Key::control('u')]), [back]);
+#[test]
+fn the_history_moves_in_lines_screens_and_prompts() {
+    let map = table();
+
+    let line = Some(Action::Scroll(Scroll::Line(Way::On)));
+    assert_eq!(run(&map, Focus::Composer, &[key("ctrl+down")]), [line]);
+
+    let back = Some(Action::Scroll(Scroll::Line(Way::Back)));
+    assert_eq!(run(&map, Focus::Composer, &[key("ctrl+up")]), [back]);
+
+    let page = Some(Action::Scroll(Scroll::Page(Way::On)));
+    assert_eq!(run(&map, Focus::Composer, &[key("pagedown")]), [page]);
+
+    let screen_back = Some(Action::Scroll(Scroll::Page(Way::Back)));
+    assert_eq!(run(&map, Focus::Composer, &[key("pageup")]), [screen_back]);
+
+    let end = Some(Action::Scroll(Scroll::End(Way::On)));
+    assert_eq!(run(&map, Focus::Composer, &[key("ctrl+end")]), [end]);
+
+    let first = Some(Action::Scroll(Scroll::End(Way::Back)));
+    assert_eq!(run(&map, Focus::Composer, &[key("ctrl+home")]), [first]);
+
+    let prompt = Some(Action::Prompt(Way::On));
+    assert_eq!(
+        run(&map, Focus::Composer, &[key("ctrl+pagedown")]),
+        [prompt]
+    );
+
+    let prompt_back = Some(Action::Prompt(Way::Back));
+    assert_eq!(
+        run(&map, Focus::Composer, &[key("ctrl+pageup")]),
+        [prompt_back]
+    );
+
+    // In the draft a bare `j` stays text, and the history moves by chord.
+    assert!(matches!(run(&map, Focus::Composer, &[ch('j')])[..], [None]));
 }
 
 #[test]
 fn a_sequence_runs_when_it_is_whole() {
-    let first = Some((Action::Step(Step::First), None));
-    assert_eq!(run(Focus::History, &[ch('g'), ch('g')]), [first]);
+    let overrides: BTreeMap<String, String> = [("ctrl+b s".to_owned(), "stop".to_owned())]
+        .into_iter()
+        .collect();
+    let map = Keymap::with_overrides(&overrides).unwrap();
 
-    // A capital is itself, however the terminal reports the shift.
-    let shifted = Key {
-        shift: true,
-        ..ch('G')
-    };
-    let last = Some((Action::Step(Step::Last), None));
-    assert_eq!(run(Focus::History, &[shifted]), [last]);
+    // The first key only begins it.
+    assert_eq!(
+        run(&map, Focus::Composer, &[Key::control('b'), ch('s')]),
+        [Some(Action::Stop)]
+    );
 
     // A sequence that goes nowhere is dropped whole, and the next key
     // starts afresh.
-    let down = Some((Action::Step(Step::Down), None));
+    let palette = Some(Action::Palette);
     assert_eq!(
-        run(Focus::History, &[ch('g'), ch('x'), ch('j')]),
-        [None, down]
+        run(
+            &map,
+            Focus::Composer,
+            &[Key::control('b'), ch('x'), Key::control('p')]
+        ),
+        [None, palette]
     );
-}
-
-#[test]
-fn a_count_comes_first() {
-    let keys = [ch('1'), ch('0'), ch('j')];
-    assert_eq!(
-        run(Focus::History, &keys),
-        [Some((Action::Step(Step::Down), Some(10)))]
-    );
-
-    let half = Scroll::Half(Way::On);
-    assert_eq!(
-        run(Focus::History, &[ch('3'), Key::control('d')]),
-        [Some((Action::Scroll(half), Some(3)))]
-    );
-
-    // In a menu a digit is text.
-    assert!(matches!(run(Focus::Menu, &[ch('3')])[..], [None]));
 }
 
 #[test]
 fn the_palette_can_say_which_keys_reach_a_command() {
-    let map = Keymap::new().unwrap();
-    let rewind = (COMMANDS.iter())
-        .find(|command| command.name == "rewind")
-        .unwrap();
+    let map = table();
+    let named = |name: &str| {
+        (COMMANDS.iter())
+            .find(|command| command.name == name)
+            .unwrap()
+    };
+    let acting = |action: Action| {
+        (COMMANDS.iter())
+            .find(|command| command.action == action)
+            .unwrap()
+    };
 
-    assert_eq!(map.keys(rewind, Focus::History), ["r"]);
-    assert!(map.keys(rewind, Focus::Composer).is_empty());
+    // What has no chord is a name in the palette: `rewind` and `copy` wait
+    // there, so no chord of the draft is spent on them.
+    assert!(map.keys(named("rewind"), Focus::Composer).is_empty());
+    assert!(map.keys(named("copy"), Focus::Composer).is_empty());
 
-    let palette = (COMMANDS.iter())
-        .find(|command| command.action == Action::Palette)
-        .unwrap();
-    assert_eq!(map.keys(palette, Focus::History), [":", "ctrl+p"]);
+    let palette = acting(Action::Palette);
+    assert_eq!(map.keys(palette, Focus::Composer), ["ctrl+p"]);
+
+    // Esc is the first of two: the palette does not offer it as a way.
+    let escape = acting(Action::Escape);
+    assert_eq!(map.keys(escape, Focus::Composer), ["esc"]);
+    assert!(map.keys(escape, Focus::Menu).is_empty());
 
     assert!(parse("ctrl+").is_none());
     assert!(parse("hyper+x").is_none());

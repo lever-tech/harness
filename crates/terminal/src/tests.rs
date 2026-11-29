@@ -1,6 +1,6 @@
 use super::*;
 use lh_front::keys::Code;
-use lh_front::line::Style;
+use lh_front::line::{Span, Style};
 use lh_front::theme::{Color, Look};
 use std::{
     io::{Read, Write},
@@ -87,6 +87,65 @@ fn legacy_and_kitty_bound_keys() {
     for ch in 'a'..='z' {
         let kitty = format!("\x1b[{};5u", ch as u32);
         assert_eq!(decode(kitty.as_bytes()), vec![Input::Key(Key::control(ch))]);
+    }
+}
+
+/// Ctrl+Up, Down, PageUp, PageDown, Home and End reach the history bindings from an xterm
+/// terminal and from a kitty one, which sends the same keys as private-use numbers.
+#[test]
+fn ctrl_navigation_keys_decode_from_legacy_and_kitty_forms() {
+    for (bytes, code) in [
+        (b"\x1b[1;5A".as_slice(), Code::Up),
+        (b"\x1b[1;5B", Code::Down),
+        (b"\x1b[5;5~", Code::PageUp),
+        (b"\x1b[6;5~", Code::PageDown),
+        (b"\x1b[1;5H", Code::Home),
+        (b"\x1b[1;5F", Code::End),
+        (b"\x1b[57352;5u", Code::Up),
+        (b"\x1b[57353;5u", Code::Down),
+        (b"\x1b[57354;5u", Code::PageUp),
+        (b"\x1b[57355;5u", Code::PageDown),
+        (b"\x1b[57356;5u", Code::Home),
+        (b"\x1b[57357;5u", Code::End),
+    ] {
+        let expected = Key {
+            code,
+            shift: false,
+            alt: false,
+            control: true,
+        };
+
+        assert_eq!(decode(bytes), vec![Input::Key(expected)], "{bytes:?}");
+    }
+}
+
+/// The kitty functional block carries the keys an xterm sends as arrow and tilde sequences.
+#[test]
+fn kitty_functional_keys_decode_as_the_keys_an_xterm_sends() {
+    for (code, expected) in [
+        (57344, Code::Esc),
+        (57345, Code::Enter),
+        (57346, Code::Tab),
+        (57347, Code::Backspace),
+        // Insert has no `Code`, so it stays a key the UI has no use for.
+        (57348, Code::Other),
+        (57349, Code::Delete),
+        (57350, Code::Left),
+        (57351, Code::Right),
+        (57352, Code::Up),
+        (57353, Code::Down),
+        (57354, Code::PageUp),
+        (57355, Code::PageDown),
+        (57356, Code::Home),
+        (57357, Code::End),
+    ] {
+        let kitty = format!("\x1b[{code}u");
+
+        assert_eq!(
+            decode(kitty.as_bytes()),
+            vec![Input::Key(Key::new(expected))],
+            "{code}"
+        );
     }
 }
 
@@ -247,6 +306,29 @@ fn a_papered_row_states_its_ground_across_the_width() {
     assert!(!text.contains("\x1b[K"), "{text:?}");
 }
 
+/// Without colors a paper row is reversed, so a selection on it is underlined
+/// instead: the two attributes never cancel.
+#[test]
+fn a_selection_on_a_paper_row_stays_visible_without_colors() {
+    let theme = Env::new(Some(std::ffi::OsStr::new("1")), None).theme(&Theme::default());
+    let lines = [Line {
+        spans: vec![
+            Span::of(Style::Text, "ab"),
+            Span::of(Style::Selection, "cd"),
+            Span::of(Style::Text, "ef"),
+        ],
+        paper: Some(Style::Paper),
+        dim: false,
+    }];
+    let frame = Frame::new((6, 1), &lines, None, &theme).unwrap();
+    let text = String::from_utf8(frame.diff(None)).unwrap();
+
+    // The paper ground is painted on the row's remainder, and the selection
+    // carries an attribute of its own over the text.
+    assert!(text.contains("\x1b[0mab\x1b[0;4mcd\x1b[0mef"), "{text:?}");
+    assert!(text.contains("\x1b[0;7m"), "{text:?}");
+}
+
 #[test]
 fn painter_styles_use_palette_and_caret_is_row_column() {
     let mut colors = Theme::default();
@@ -259,9 +341,9 @@ fn painter_styles_use_palette_and_caret_is_row_column() {
     );
     let lines = [Line {
         spans: vec![
-            (Style::Muted, "s".into()),
-            (Style::Heading, "a".into()),
-            (Style::StrongEmphasis, "b".into()),
+            Span::of(Style::Muted, "s"),
+            Span::of(Style::Heading, "a"),
+            Span::of(Style::StrongEmphasis, "b"),
         ],
         paper: None,
         dim: false,
@@ -311,7 +393,7 @@ impl Pty {
     fn new() -> Self {
         let mut master = -1;
         let mut slave = -1;
-        let mut size = libc::winsize {
+        let size = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
@@ -326,7 +408,7 @@ impl Pty {
                     &mut slave,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &mut size,
+                    &size,
                 )
             },
             0
@@ -389,13 +471,14 @@ fn same_modes(a: libc::termios, b: libc::termios) {
 /// Each entered mode is left once, in order, including after failed entry or a signal.
 fn modes_balanced(pty: &Pty, cycles: usize) {
     let output = pty.output();
-    assert!(!output.contains("\x1b[?1002h") && !output.contains("\x1b[?1003h"));
+    assert!(!output.contains("\x1b[?1003h"));
 
     for (enter, leave) in [
         ("\x1b[?1049h", "\x1b[?1049l"),
         ("\x1b[?2004h", "\x1b[?2004l"),
         ("\x1b[?1004h", "\x1b[?1004l"),
         ("\x1b[?1000h", "\x1b[?1000l"),
+        ("\x1b[?1002h", "\x1b[?1002l"),
         ("\x1b[?1006h", "\x1b[?1006l"),
         ("\x1b[>1u", "\x1b[<1u"),
         ("\x1b[22;0t", "\x1b[23;0t"),
@@ -674,21 +757,27 @@ fn resume_rewrites_the_title_after_restoring_the_terminals_own_title() {
     assert!(pty.output().ends_with("\x1b[23;0t\x1b[?1049l"));
 }
 
-/// Presses and wheel steps survive split reads and use zero-based cell coordinates.
+/// Press, drag, release and wheel survive split reads and use zero-based cell
+/// coordinates.
 #[test]
 fn sgr_mouse_reports_decode_at_every_read_boundary() {
     use lh_front::keys::MouseKind;
 
-    for (report, kind) in [
-        ("\x1b[<0;12;3M", MouseKind::Press),
-        ("\x1b[<64;1;1M", MouseKind::WheelUp),
-        ("\x1b[<65;65535;65535M", MouseKind::WheelDown),
+    for (report, kind, column, row) in [
+        ("\x1b[<0;12;3M", MouseKind::Press, 11, 2),
+        ("\x1b[<32;12;3M", MouseKind::Drag, 11, 2),
+        ("\x1b[<0;12;3m", MouseKind::Release, 11, 2),
+        ("\x1b[<64;1;1M", MouseKind::WheelUp, 0, 0),
+        ("\x1b[<65;65535;65535M", MouseKind::WheelDown, 65534, 65534),
+        // Shift, Alt and Ctrl say what the person held, not what happened.
+        ("\x1b[<4;7;8M", MouseKind::Press, 6, 7),
+        ("\x1b[<8;7;8M", MouseKind::Press, 6, 7),
+        ("\x1b[<16;7;8M", MouseKind::Press, 6, 7),
+        ("\x1b[<4;7;8m", MouseKind::Release, 6, 7),
+        ("\x1b[<52;7;8M", MouseKind::Drag, 6, 7),
+        ("\x1b[<68;7;8M", MouseKind::WheelUp, 6, 7),
+        ("\x1b[<73;7;8M", MouseKind::WheelDown, 6, 7),
     ] {
-        let (column, row) = match kind {
-            MouseKind::Press => (11, 2),
-            MouseKind::WheelUp => (0, 0),
-            MouseKind::WheelDown => (65534, 65534),
-        };
         for split in 0..=report.len() {
             let mut decoder = Decoder::default();
             decoder.push(&report.as_bytes()[..split]);
@@ -701,19 +790,25 @@ fn sgr_mouse_reports_decode_at_every_read_boundary() {
     }
 }
 
-/// Releases, modified presses, motion, other buttons and malformed coordinates never become input.
+/// Middle, right and extra buttons, a wheel turned sideways, a release of
+/// nothing and malformed coordinates never become input.
 #[test]
 fn unsupported_mouse_reports_are_dropped_without_losing_the_next_key() {
     for report in [
-        "<0;1;1m",
+        // A middle button, a right one, and the release of neither.
         "<1;1;1M",
         "<2;1;1M",
         "<3;1;1M",
-        "<4;1;1M",
-        "<8;1;1M",
-        "<16;1;1M",
-        "<32;1;1M",
-        "<68;1;1M",
+        "<33;1;1M",
+        "<1;1;1m",
+        // Buttons past the third, and a wheel turned sideways.
+        "<128;1;1M",
+        "<66;1;1M",
+        "<67;1;1M",
+        "<96;1;1M",
+        // The wheel does not release, and a motion report is not a release.
+        "<64;1;1m",
+        "<32;1;1m",
         "<0;0;1M",
         "<0;1;0M",
         "<0;65536;1M",

@@ -245,6 +245,7 @@ pub(super) fn prompt(connection: &mut Connection, session: &str, key: u64) {
             key,
             text: "go".into(),
             load: Vec::new(),
+            files: Vec::new(),
         })
         .unwrap();
 }
@@ -380,6 +381,7 @@ fn second_daemon_fails_plainly_and_missing_session_prompt_is_refused() {
             key: 42,
             text: "must not vanish".into(),
             load: Vec::new(),
+            files: Vec::new(),
         })
         .unwrap();
     assert!(matches!(next(&connection), Down::Failed { tag: 42, .. }));
@@ -759,6 +761,7 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
             key: 1,
             text: "x".repeat(PROMPT_LIMIT),
             load: Vec::new(),
+            files: Vec::new(),
         })
         .unwrap();
     assert_eq!(
@@ -993,6 +996,7 @@ fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
             key: 1,
             text: "first prompt".into(),
             load: Vec::new(),
+            files: Vec::new(),
         })
         .unwrap();
     assert_eq!(
@@ -1020,6 +1024,7 @@ fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
         key: 2,
         text: "kept across cap".into(),
         load: Vec::new(),
+        files: Vec::new(),
     };
     let tail_line = format!(
         r#"{{"at":2,"client":"0123456789abcdef","up":{}}}"#,

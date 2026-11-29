@@ -6,6 +6,15 @@
 //! `connect`, and everything else follows from the list the owner sends.
 use serde::{Deserialize, Serialize};
 
+/// Which way the approval queue is stepped: to the one after the one shown,
+/// or to the one before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewWay {
+    Next,
+    Prev,
+}
+
 /// One thing a page asks for.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -31,6 +40,16 @@ pub enum Action {
     Create { profile: String, directory: String },
     /// Send `text` to `session`.
     Send { session: String, text: String },
+    /// Ask for the number the file `name` of `session` is to be uploaded
+    /// under: the page sends its bytes under it, and the owner answers
+    /// `uploaded` by it.
+    StartUpload { session: String, name: String },
+    /// Release the in-flight upload slot `tag` when the HTTP upload failed
+    /// before reaching the owner, so sending is not blocked until reconnect.
+    CancelUpload { tag: u64 },
+    /// Take the uploaded file `id` out of what a prompt of `session` would
+    /// carry. Nothing is sent: the owner still holds the file.
+    Detach { session: String, id: String },
     /// Stop the turn of `session`, if `token` is the one shown for it.
     Stop { session: String, token: String },
     /// Go on with the turn that failed or was stopped, if `token` is the one
@@ -44,6 +63,17 @@ pub enum Action {
         #[serde(default)]
         note: Option<String>,
     },
+    /// Look at the approval `token` names, or at the one after it or before
+    /// it in the queue beneath `session`.
+    Review {
+        session: String,
+        token: String,
+        way: ReviewWay,
+    },
+    /// Send the queued prompts of `session` into the turn running now.
+    Steer { session: String },
+    /// Go back to before the prompt `block` names, in `session`.
+    Rewind { session: String, block: String },
     /// Read records before the window shown.
     Earlier { session: String },
     /// Send the unresolved prompt again, under the key it already has.

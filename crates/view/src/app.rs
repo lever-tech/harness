@@ -13,6 +13,7 @@ mod mouse;
 mod recall;
 mod review;
 mod search;
+mod select;
 mod sessions;
 mod start;
 mod view;
@@ -21,7 +22,7 @@ use crate::{
     command::{Action, COMMANDS, Focus, Way},
     composer_paint,
     keys::{Fault, Keymap, Pending},
-    outline::{Glyph, Part as OutlinePart, Shape, Step},
+    outline::{Part as OutlinePart, Shape},
     page::{
         self, Zoom,
         lines::{
@@ -46,11 +47,14 @@ use std::{
 };
 use view::View;
 
-/// The most a count repeats a motion.
-const REPEAT: u32 = 10_000;
-
 /// How long transient feedback stays on the screen.
 const NOTICE_MS: u64 = 6_000;
+
+/// The window in which a second `esc` makes the rewind gesture. It is the
+/// window of the keys the surface decoded: a terminal holds a lone `esc`
+/// back for a moment of its own first, so the person's real budget is this
+/// much minus that wait, and the gesture is deliberately generous.
+const ESC_MS: u64 = 400;
 
 /// What happened, as a surface saw it.
 #[allow(clippy::large_enum_variant)]
@@ -58,7 +62,7 @@ pub enum Occurrence {
     Key(Key),
     /// Text put in at once: never a command, never a send.
     Paste(String),
-    /// A primary press or wheel step on a surface cell.
+    /// A primary press, drag or release, or a wheel step, on a surface cell.
     Mouse {
         kind: MouseKind,
         column: u16,
@@ -94,7 +98,8 @@ pub enum Intent {
     DiscardInput,
     /// Tell the person that a session began to need them while they looked away.
     Notify(String),
-    /// Put the fully opened text of the selected block on the clipboard.
+    /// Put text the person selected on the clipboard: a block's fully opened
+    /// text, or what a drag across the history crossed.
     Copy(String),
     /// Give the draft to the person's own editor. `Edited` answers.
     Edit(String),
@@ -164,6 +169,10 @@ pub struct App {
     client: String,
     keymap: Keymap,
     pending: Pending,
+    /// The clock reading of the last lone `esc` in the draft, while a second
+    /// one within `ESC_MS` is the rewind. Any other key, a paste, a press,
+    /// or a change of where the keys go ends it.
+    last_esc: Option<u64>,
     /// The menu surface, a stage on top of the one it was opened from. The
     /// last is the one shown, and it has the keys.
     menus: Vec<menus::Stage>,
@@ -218,6 +227,9 @@ pub struct App {
     written: VecDeque<Arc<str>>,
     /// What a line was last searched for and gone to by.
     sought: String,
+    /// The pointer's gesture over the history: what a press armed, what a
+    /// drag selects, and when the edge it is held past takes its next row.
+    pointer: select::Pointer,
 }
 
 impl App {
@@ -243,6 +255,7 @@ impl App {
             client,
             keymap: Keymap::new()?,
             pending: Pending::default(),
+            last_esc: None,
             menus: Vec::new(),
             review: None,
             env,
@@ -269,6 +282,7 @@ impl App {
             along: along::Along::default(),
             written: VecDeque::new(),
             sought: String::new(),
+            pointer: select::Pointer::default(),
         })
     }
 
@@ -281,6 +295,7 @@ impl App {
     pub fn set_keymap(&mut self, keymap: Keymap) {
         self.keymap = keymap;
         self.pending.clear();
+        self.last_esc = None;
     }
 
     /// Say whether a session that begins to need the person may ring.
@@ -336,17 +351,25 @@ impl App {
         }
 
         match occurrence {
-            Occurrence::Key(key) => self.key(key, &mut intents),
+            Occurrence::Key(key) => {
+                // A key is not part of a gesture: what the pointer held is
+                // no longer what the person means.
+                self.clear_pointer();
+                self.key(key, &mut intents);
+            }
 
             Occurrence::Paste(text) => {
                 self.notice = None;
+                // A text that arrives whole is no part of a sequence, of the
+                // esc gesture or of a drag: each ends here.
+                self.pending.clear();
+                self.last_esc = None;
+                self.clear_pointer();
 
                 match (self.focus(), self.menus.last_mut()) {
                     (Focus::Question, _) => {}
                     (_, Some(stage)) => stage.menu.paste(&text),
                     _ => {
-                        self.view.base = Focus::Composer;
-
                         if self.view.composer.paste(&text).is_err() {
                             self.tell("that would put the draft over its size limit".into());
                         }
@@ -355,15 +378,25 @@ impl App {
             }
 
             Occurrence::Mouse { kind, column, row } => {
-                self.mouse(kind, column, row, &mut intents);
+                self.mouse(kind, column, row, now_ms, &mut intents);
             }
 
             Occurrence::Resize { width, height } => {
                 self.width = width;
                 self.height = height;
+                // A gesture is a shape on the screen the press was made on:
+                // the same point of the text is somewhere else now.
+                self.clear_pointer();
             }
 
-            Occurrence::Focused(focused) => self.focused = focused,
+            Occurrence::Focused(focused) => {
+                self.focused = focused;
+                // A window that lost focus sends no press, drag or release:
+                // the gesture under the button ended with it.
+                if !focused {
+                    self.clear_pointer();
+                }
+            }
 
             Occurrence::Due => {}
 
@@ -373,7 +406,19 @@ impl App {
 
             Occurrence::Found => self.find(&mut intents),
 
-            Occurrence::Edited(edited) => self.edited(edited),
+            Occurrence::Edited(edited) => {
+                self.pending.clear();
+                self.last_esc = None;
+                // The editor had the screen: what the pointer held went with it.
+                self.clear_pointer();
+                self.edited(edited);
+            }
+        }
+
+        // A drag held past an edge of the history takes one more row each
+        // time it is due: the same clock that brought this occurrence.
+        if self.pointer.due.is_some_and(|at| now_ms >= at) {
+            self.step_edge(now_ms);
         }
 
         // New feedback gets this occurrence's clock, even if its words repeat.
@@ -392,6 +437,9 @@ impl App {
         // Another session is on screen: where the person looks is part
         // of how they work.
         if self.view.session != shown {
+            // The rows a gesture was anchored to belong to the session it
+            // began in.
+            self.clear_pointer();
             intents.push(Intent::Send(Up::Did {
                 session: self.view.session.clone(),
                 what: "shown".into(),
@@ -414,6 +462,7 @@ impl App {
 
         if self.focus() != focus {
             self.pending.clear();
+            self.last_esc = None;
         }
 
         // A question that has just taken the keys takes none of those
@@ -548,14 +597,10 @@ impl App {
 
         self.top_rows = lines.len();
         let mut history = above.saturating_sub(self.top_rows);
-        // Sample cursor visibility before `lay()` expands height by 1 row for
-        // the sticky-prompt probe, so upward scrolls past a bottom-row block
-        // do not snap back.
-        let reveal_cursor = self.cursor_visibility();
 
         self.view.rows = history;
         self.lay();
-        self.pin_scrolled_user(&mut lines, &mut history, width, reveal_cursor);
+        self.pin_scrolled_user(&mut lines, &mut history, width);
 
         self.editor_top = above + usize::from(draft.lines.len() > 1);
         self.badge = draft.badge;
@@ -566,11 +611,13 @@ impl App {
             .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(above), column));
 
-        lines.extend(paint::paint(
-            &self.view.outline,
-            history,
-            self.focus() == Focus::History,
-        ));
+        let marks = match self.pointer.drag {
+            Some(drag) => {
+                crate::selection::marks(&self.view.outline, drag.anchor, drag.head, history)
+            }
+            None => Vec::new(),
+        };
+        lines.extend(paint::paint(&self.view.outline, history, &marks));
         lines.extend(draft.lines);
         lines.truncate(height);
 
@@ -604,41 +651,10 @@ impl App {
             .lay_with(banner, &blocks, &content, width, self.view.rows);
     }
 
-    fn head_visible(&self, key: page::Key) -> bool {
-        self.view
-            .outline
-            .screen()
-            .iter()
-            .any(|row| row.key == Some(key) && row.part == OutlinePart::Head(0))
-    }
-
-    fn tail_below(&self, key: page::Key) -> bool {
-        let next = self.view.outline.top() + self.view.outline.screen().len();
-        self.view
-            .outline
-            .rows()
-            .get(next)
-            .is_some_and(|row| row.key == Some(key) && row.part != OutlinePart::Gap)
-    }
-
-    fn cursor_visibility(&self) -> Option<(page::Key, bool)> {
-        (self.focus() == Focus::History && !self.view.outline.follows())
-            .then(|| self.view.outline.cursor())
-            .flatten()
-            .filter(|&cursor| self.head_visible(cursor))
-            .map(|cursor| (cursor, !self.tail_below(cursor)))
-    }
-
     /// Pins the first line of the last scrolled-over user prompt at the top of
     /// the transcript when there is room, rolling back if shrinking reveals no
     /// scrolled prompt.
-    fn pin_scrolled_user(
-        &mut self,
-        lines: &mut Vec<Line>,
-        history: &mut usize,
-        width: usize,
-        reveal_cursor: Option<(page::Key, bool)>,
-    ) {
+    fn pin_scrolled_user(&mut self, lines: &mut Vec<Line>, history: &mut usize, width: usize) {
         if *history < 2 || width == 0 {
             return;
         }
@@ -651,12 +667,6 @@ impl App {
         self.view.rows = *history - 1;
         self.view.outline.set_height(self.view.rows);
 
-        if let Some((cursor, was_full)) = reveal_cursor
-            && (!self.head_visible(cursor) || (was_full && self.tail_below(cursor)))
-        {
-            self.view.outline.go(cursor);
-        }
-
         let resolved = if self.view.outline.top() == old_top {
             Some(initial)
         } else {
@@ -667,17 +677,7 @@ impl App {
             && let Some(line) = self.view.outline.rows()[row_index].line()
         {
             let sticky_row = lines.len();
-            let sticky_dim = self.focus() == Focus::History
-                && self
-                    .view
-                    .outline
-                    .cursor()
-                    .is_some_and(|cursor| cursor != key);
-            let sticky_line = line
-                .clone()
-                .clip(width)
-                .on(Some(Style::Paper))
-                .dimmed(sticky_dim);
+            let sticky_line = line.clone().clip(width).on(Some(Style::Paper));
 
             lines.push(sticky_line);
             self.sticky_prompt = Some((sticky_row, key));
@@ -755,6 +755,7 @@ impl App {
             .chain(self.again)
             .chain(self.view.mirror.seen_due())
             .chain(self.border_due(now_ms))
+            .chain(self.pointer.due)
             .min()
     }
 
@@ -778,12 +779,13 @@ impl App {
     }
 
     /// Where the keys go now: to the menu while one is open, then to a
-    /// question that waits and was not put off, then where they were.
+    /// question that waits and was not put off, then to the draft, which is
+    /// where they always are otherwise.
     pub fn focus(&self) -> Focus {
         match (self.menus.is_empty(), self.asking()) {
             (false, _) => Focus::Menu,
             (true, Some(_)) => Focus::Question,
-            (true, None) => self.view.base,
+            (true, None) => Focus::Composer,
         }
     }
 
@@ -912,25 +914,22 @@ impl App {
         })
     }
 
-    /// Folds or unfolds what the cursor is on: always, or only when it
-    /// shows `when`. Says whether it did.
-    fn fold(&mut self, when: Option<Glyph>) -> bool {
-        let Some(cursor) = self.view.outline.cursor() else {
-            return false;
-        };
+    /// Folds or unfolds `key` when it has a fold to give: a plain block has
+    /// none. Lays out again so the next key, which may come before any
+    /// screen is shown, finds the rows the fold left, and keeps the item's
+    /// head in sight. Says whether it folded.
+    fn fold(&mut self, key: page::Key) -> bool {
         let blocks = self.blocks();
-        let Some(block) = blocks.iter().find(|block| block.key == cursor) else {
+        let Some(block) = blocks.iter().find(|block| block.key == key) else {
             return false;
         };
-        if matches!(block.shape, Shape::Plain)
-            || when.is_some_and(|glyph| self.view.outline.is_open(block) != (glyph == Glyph::Open))
-        {
+        if matches!(block.shape, Shape::Plain) {
             return false;
         }
 
-        self.view.outline.toggle(cursor);
+        self.view.outline.toggle(key);
         self.lay();
-        self.view.outline.go(cursor);
+        self.view.outline.show(key);
         true
     }
 
@@ -944,9 +943,9 @@ impl App {
         });
 
         match set {
-            Ok(Ok(())) => self.view.base = Focus::Composer,
             Ok(Err(_)) => self.tell("too long for a draft: it is as it was".into()),
             Err(why) => self.tell(format!("not edited: {why}")),
+            Ok(Ok(())) => {}
         }
     }
 
@@ -1176,7 +1175,7 @@ impl App {
 
             view::Fetch::First => {
                 self.lay();
-                self.view.outline.step(Step::First);
+                self.view.outline.start();
 
                 if first == 0 {
                     self.view.fetch = view::Fetch::None;

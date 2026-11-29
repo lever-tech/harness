@@ -23,6 +23,7 @@ fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -
         key,
         text: "go".into(),
         load: Vec::new(),
+        files: Vec::new(),
     };
     client.send(&prompt).unwrap();
 

@@ -56,6 +56,7 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
         key: 1,
         text: "only-prompt".into(),
         load: Vec::new(),
+        files: Vec::new(),
     };
     client.send(&prompt).unwrap();
     assert_eq!(ended(&client, &session), Outcome::Failed);

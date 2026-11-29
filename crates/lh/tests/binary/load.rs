@@ -46,6 +46,7 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
         key,
         text: format!("do as @{name} says"),
         load: vec![name.into()],
+        files: Vec::new(),
     };
 
     // What cannot be read refuses the prompt, and no turn begins.
@@ -184,6 +185,7 @@ fn a_prompt_attaches_non_utf8_media_from_mounts_into_objects() {
             key: 1,
             text: "inspect @own/shot.png".into(),
             load: vec!["own/shot.png".into()],
+            files: Vec::new(),
         })
         .unwrap();
     assert_eq!(daemon::done(&client, &mut mirror), Outcome::Completed);

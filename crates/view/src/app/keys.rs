@@ -1,14 +1,14 @@
 //! Keys and commands change the app, never the terminal directly.
 use super::{
-    App, Intent, REPEAT, along,
+    App, ESC_MS, Intent, along,
     menus::{self, StageKind},
     review::Review,
     view::Fetch,
 };
 use crate::{
-    command::{Action, Command, Focus, Scroll, Way, Zooming},
+    command::{Action, COMMANDS, Command, Focus, Scroll, Way},
     keys::Press,
-    outline::{Glyph, Part, Step},
+    outline::Part,
     page::{self, lines::live::Live},
 };
 use lh_core::policy::Approval;
@@ -25,9 +25,13 @@ impl App {
         if key.for_binding() == Key::control('c') {
             self.pending.clear();
         }
+        // Any key but `esc` ends the gesture a lone `esc` may have begun.
+        if key.for_binding() != Key::new(Code::Esc) {
+            self.last_esc = None;
+        }
 
         match self.keymap.press(&mut self.pending, focus, key) {
-            Press::Run { command, count } => self.invoke(command, count, intents),
+            Press::Run { command } => self.invoke(command, intents),
 
             Press::More => {}
 
@@ -39,6 +43,13 @@ impl App {
                     Focus::Composer
                         if bound == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
                     {
+                        // The same command as its chord, and told the same way.
+                        if let Some(command) = COMMANDS
+                            .iter()
+                            .find(|command| command.action == Action::Palette)
+                        {
+                            self.did(command, intents);
+                        }
                         self.menus.push(self.slash_palette());
                     }
                     // And a file to send along as `@name`, where a word begins.
@@ -50,7 +61,7 @@ impl App {
                         self.full();
                     }
                     Focus::Menu => self.typed(key, intents),
-                    Focus::History | Focus::Question => {}
+                    Focus::Question => {}
                 }
             }
         }
@@ -58,12 +69,7 @@ impl App {
 
     /// Runs a command from a key or the palette, asking for its argument first
     /// when it needs one.
-    pub(super) fn invoke(
-        &mut self,
-        command: &'static Command,
-        count: Option<u32>,
-        intents: &mut Vec<Intent>,
-    ) {
+    pub(super) fn invoke(&mut self, command: &'static Command, intents: &mut Vec<Intent>) {
         self.did(command, intents);
 
         // What a command needs first, the menu asks for.
@@ -79,19 +85,7 @@ impl App {
             return;
         }
 
-        let moves = matches!(
-            command.action,
-            Action::Step(_) | Action::Scroll(_) | Action::Prompt(_) | Action::Again(_)
-        );
-        let times = if moves {
-            count.unwrap_or(1).min(REPEAT)
-        } else {
-            1
-        };
-
-        for _ in 0..times {
-            self.act(command.action, intents);
-        }
+        self.act(command.action, intents);
     }
 
     /// Tells the owner that the person ran `command` here: it keeps how
@@ -158,9 +152,7 @@ impl App {
 
             Action::Quit => intents.push(Intent::Quit),
 
-            Action::Focus(focus) => {
-                self.view.base = focus;
-            }
+            Action::Escape => self.escape(intents),
 
             Action::Palette => {
                 self.menus.push(self.palette());
@@ -219,20 +211,6 @@ impl App {
                 }
             }
 
-            Action::Step(step) => {
-                self.view.outline.step(step);
-                let more = self.view.mirror.history().first() > 0;
-
-                match step {
-                    Step::First if more => self.view.fetch = Fetch::First,
-                    Step::Up if more && self.view.outline.top() <= self.view.rows => {
-                        self.view.fetch = Fetch::Page;
-                    }
-                    Step::Last => self.view.outline.follow(),
-                    _ => {}
-                }
-            }
-
             Action::Scroll(Scroll::Page(way)) if !self.menus.is_empty() => {
                 if let Some(stage) = self.menus.last_mut() {
                     stage.menu.page(way);
@@ -244,8 +222,10 @@ impl App {
                 let rows = self.review.as_ref().map_or(1, Review::rows);
                 let (lines, way) = match scroll {
                     Scroll::Line(way) => (1, way),
-                    Scroll::Half(way) => ((rows / 2).max(1), way),
                     Scroll::Page(way) => (rows, way),
+                    // A review reads one fixed request: an end key moves it
+                    // a line, as the review has no ends of its own.
+                    Scroll::End(way) => (1, way),
                 };
                 let delta = isize::try_from(lines).unwrap_or(isize::MAX);
                 let signed = match way {
@@ -257,24 +237,24 @@ impl App {
             }
 
             // Without an open review, only PageUp/PageDown scroll history
-            // behind a question; line and half-page keys belong to review.
-            Action::Scroll(Scroll::Line(_) | Scroll::Half(_))
+            // behind a question; the line keys belong to the review.
+            Action::Scroll(Scroll::Line(_))
                 if self.focus() == Focus::Question || !self.menus.is_empty() => {}
 
-            // The draft's own line scroll moves what it shows, leaving the
-            // caret where it is; the history's line scroll is below.
-            Action::Scroll(Scroll::Line(way)) if self.focus() == Focus::Composer => {
-                self.view.composer.scroll(way == Way::On);
-            }
+            Action::Scroll(scroll) => match scroll {
+                // The whole of it: the newest, which the view then follows,
+                // or the first record, which is read back to.
+                Scroll::End(Way::On) => self.view.outline.follow(),
+                Scroll::End(Way::Back) => {
+                    self.view.outline.start();
 
-            Action::Scroll(scroll) => {
-                let (lines, way) = match scroll {
-                    Scroll::Line(way) => (1, way),
-                    Scroll::Half(way) => ((self.view.rows / 2).max(1), way),
-                    Scroll::Page(way) => (self.view.rows.max(1), way),
-                };
-                self.scroll(lines, way);
-            }
+                    if self.view.mirror.history().first() > 0 {
+                        self.view.fetch = Fetch::First;
+                    }
+                }
+                Scroll::Line(way) => self.scroll(1, way),
+                Scroll::Page(way) => self.scroll(self.view.rows.max(1), way),
+            },
 
             Action::Prompt(way) => self.prompt(way),
 
@@ -285,11 +265,12 @@ impl App {
                     self.waiting_view()
                         .map(|waiting| Live::review_text(&waiting))
                 } else {
-                    self.selected()
+                    self.view.outline.here().and_then(|key| self.whole(key))
                 };
 
-                if let Some(text) = text {
-                    intents.push(Intent::Read(text));
+                match text {
+                    Some(text) => intents.push(Intent::Read(text)),
+                    None => self.tell("there is nothing here to read".into()),
                 }
             }
 
@@ -298,30 +279,7 @@ impl App {
                 self.menus.push(stage);
             }
 
-            Action::Again(way) => {
-                self.again(way);
-            }
-
-            Action::Toggle => {
-                self.fold(None);
-            }
-
-            // In the history, what the cursor is on is opened even where
-            // what stands beneath it is closed: the chevron opens those. A
-            // menu has no open of its own: the row is its choice.
-            Action::Open => {
-                if self.menus.is_empty() {
-                    self.fold(Some(Glyph::Closed));
-                }
-            }
-            Action::Close => {
-                if !self.fold(Some(Glyph::Open)) {
-                    self.view.outline.step(Step::Out);
-                    self.lay();
-                }
-            }
-
-            Action::Zoom(zooming) => self.zooms(zooming),
+            Action::Zoom => self.zoom(),
 
             Action::Review => self.open_review(),
 
@@ -403,10 +361,14 @@ impl App {
         self.wrote(&text);
 
         self.key += 1;
-        let up =
-            self.view
-                .mirror
-                .send_prompt(&mut self.tag, self.key, text, load, self.connections);
+        let up = self.view.mirror.send_prompt(
+            &mut self.tag,
+            self.key,
+            text,
+            load,
+            Vec::new(),
+            self.connections,
+        );
         intents.push(Intent::Send(up));
         self.view.outline.follow();
     }
@@ -420,12 +382,12 @@ impl App {
     }
 
     /// Staged Ctrl+C:
-    /// 1. Clear any non-empty draft in the composer (undoable via Ctrl+Z) when focused on Composer or History.
-    /// 2. Withdraw the latest queued prompt into the draft when focused on Composer or History.
+    /// 1. Clear any non-empty draft in the composer (undoable via Ctrl+Z).
+    /// 2. Withdraw the latest queued prompt into the draft.
     /// 3. Stop only the primary session.
     /// 4. On a subsequent press (or once primary is idle), stop running children too.
     fn stop(&mut self, intents: &mut Vec<Intent>) {
-        let on_transcript = matches!(self.focus(), Focus::Composer | Focus::History);
+        let on_transcript = self.focus() == Focus::Composer;
 
         if on_transcript && !self.view.composer.is_empty() {
             self.view.composer.clear();
@@ -501,23 +463,15 @@ impl App {
         }));
     }
 
-    /// Takes back the queued prompt under the history cursor, or the latest
-    /// queued prompt if none is selected.
+    /// Takes back the newest queued prompt: the one the turn will run next
+    /// is the last to have waited.
     fn withdraw(&mut self, intents: &mut Vec<Intent>) {
         if self.lost.is_some() {
             self.tell("not withdrawn: there is no connection to lh yet".into());
             return;
         }
 
-        let queue = &self.view.mirror.glance.queue;
-        let selected = (self.view.base == Focus::History)
-            .then(|| self.view.outline.cursor())
-            .flatten()
-            .and_then(|key| match key {
-                page::Key::Queued(id) => queue.iter().any(|input| input.id == id).then_some(id),
-                _ => None,
-            });
-        let Some(id) = selected.or_else(|| queue.last().map(|input| input.id)) else {
+        let Some(id) = self.view.mirror.glance.queue.last().map(|input| input.id) else {
             self.tell("there is no queued prompt to withdraw".into());
             return;
         };
@@ -529,8 +483,9 @@ impl App {
         }));
     }
 
-    /// Goes to the prompt after the selected block, or the one before
-    /// it, asking for earlier pages until one arrives when there is none before.
+    /// Goes to the prompt after the block the screen begins with, or the
+    /// one before it, asking for earlier pages until one arrives when there
+    /// is none before.
     fn prompt(&mut self, way: Way) {
         if !self.prompt_in(way) && way == Way::Back && self.view.mirror.history().first() > 0 {
             self.view.fetch = Fetch::PrevPrompt;
@@ -546,7 +501,9 @@ impl App {
             .iter()
             .filter(|row| row.part == Part::Head(0));
         let blocks: Vec<page::Key> = heads.filter_map(|row| row.key).collect();
-        let at = blocks.iter().position(|key| Some(*key) == outline.cursor());
+        // The reading position may be a later row of a wrapped head, or a
+        // turn's footer: both are in `blocks` as the block they belong to.
+        let at = blocks.iter().position(|key| Some(*key) == outline.here());
 
         let nodes = self.view.mirror.history().nodes();
         let prompt = |key: &&page::Key| match key {
@@ -568,7 +525,7 @@ impl App {
         };
 
         if let Some(key) = to {
-            self.view.outline.go(*key);
+            self.view.outline.show(*key);
             true
         } else {
             false
@@ -576,13 +533,28 @@ impl App {
     }
 
     /// Shows more or less of each block, and says which.
-    fn zooms(&mut self, zooming: Zooming) {
-        self.zoom = match zooming {
-            Zooming::Next => self.zoom.next(),
-            Zooming::Step(way) => self.zoom.step(way == Way::On),
-            Zooming::To(zoom) => zoom,
-        };
+    fn zoom(&mut self) {
+        self.zoom = self.zoom.next();
         self.tell(format!("{}: {}", self.zoom.name(), self.zoom.about()));
         self.lay();
+    }
+
+    /// The draft's `esc`: alone it does nothing, and a second one within
+    /// `ESC_MS` goes back to a point of the conversation.
+    fn escape(&mut self, intents: &mut Vec<Intent>) {
+        let soon = self
+            .last_esc
+            .is_some_and(|at| self.now_ms >= at && self.now_ms - at <= ESC_MS);
+
+        if !soon {
+            self.last_esc = Some(self.now_ms);
+            return;
+        }
+
+        self.last_esc = None;
+
+        if let Some(rewind) = (COMMANDS.iter()).find(|command| command.action == Action::Rewind) {
+            self.invoke(rewind, intents);
+        }
     }
 }

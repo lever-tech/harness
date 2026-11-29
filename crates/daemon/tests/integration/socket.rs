@@ -144,6 +144,7 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
             key: 1,
             text: "first".into(),
             load: Vec::new(),
+            files: Vec::new(),
         })
         .unwrap();
     let mut mirror = Mirror::new("s");

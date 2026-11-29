@@ -70,6 +70,7 @@ impl Coordinator {
                 if self.loadable_tag == Some(tag) {
                     self.loadable_tag = None;
                     self.loadable = files.into_iter().filter(Loadable::spelled).collect();
+                    self.loadable_dirty = true;
                 }
                 if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
                     self.load(command);
@@ -91,6 +92,7 @@ impl Coordinator {
                 from,
                 records,
             } => self.on_page(tag, session, from, records, wire_bytes),
+            Down::Uploaded { tag, session, file } => self.on_uploaded(tag, session, file),
         }
         self.flow();
         self.encode(recorded)
@@ -246,7 +248,18 @@ impl Coordinator {
         if self.connection != Connection::Online {
             return;
         }
+        // The profiles are read once on each connection without being asked
+        // for: a page's composer offers them, and its reply asks nothing.
+        if self.profiles_tag.is_none() && self.profiles_for != Some(self.generation) {
+            self.profiles();
+        }
         let Some(session) = self.selected.clone() else {
+            // Nothing is shown: no profile's files are this page's to offer.
+            if self.loadable_profile.take().is_some() || !self.loadable.is_empty() {
+                self.loadable.clear();
+                self.loadable_dirty = true;
+            }
+
             return;
         };
         let generation = self.generation;
@@ -287,6 +300,7 @@ impl Coordinator {
             self.loadable_profile = Some(profile.clone());
             self.loadable_tag = Some(tag);
             self.loadable.clear();
+            self.loadable_dirty = true;
             out.push(Up::Loadable { tag, profile });
         }
 

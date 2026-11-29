@@ -1,35 +1,17 @@
-//! Prompt motion is observed through the selected screen text.
+//! The history scrolls by lines, screens, ends and prompts, and a prompt that
+//! scrolls past stays in sight at the top.
 use super::*;
 use lh_front::line::Style;
 
-/// Read the content the screen paints as selected, without inspecting the outline.
-pub(super) fn selected(app: &mut App) -> Vec<String> {
-    if app.focus() != Focus::History {
-        return Vec::new();
-    }
+/// The block the screen begins with: its head rows, top to bottom. This is
+/// the block a person is reading, and what a prompt jump steps from.
+pub(super) fn begins(app: &mut App) -> Vec<String> {
     let lines = app.screen(0).lines;
-    let border = lines
-        .iter()
-        .rposition(|line| {
-            line.spans
-                .first()
-                .is_some_and(|(style, text)| *style == Style::Chrome && text.starts_with('─'))
-        })
-        .unwrap_or(lines.len());
 
-    lines[..border]
-        .iter()
-        .filter(|line| {
-            !line.dim
-                && !line
-                    .spans
-                    .first()
-                    .is_some_and(|(style, _)| *style == Style::Notice)
-        })
-        .filter_map(|line| {
-            let text = line.text();
-            (!text.is_empty()).then_some(text)
-        })
+    (lines.iter())
+        .map(Line::text)
+        .skip_while(String::is_empty)
+        .take_while(|text| !text.is_empty() && !text.starts_with('─'))
         .collect()
 }
 
@@ -49,59 +31,149 @@ pub(super) fn many_prompts() -> App {
         }
     }
     text(&mut app);
-    press(&mut app, Key::new(Code::Esc));
     app
 }
 
-/// Prompt motion skips replies and treats a wrapped prompt as one block.
+/// Two prompts answered at length: enough history that a jump can bring
+/// either prompt to the top of the screen.
+fn tall() -> App {
+    let mut app = following();
+    let reply = |name: &str| {
+        (1..=16)
+            .map(|row| format!("{name} row {row}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let records = [
+        started(1),
+        user("one"),
+        answer(&reply("first")),
+        done(1),
+        started(2),
+        user("two\nlines"),
+        answer(&reply("second")),
+        done(2),
+    ];
+
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+    text(&mut app);
+
+    app
+}
+
+/// A prompt jump puts the prompt at the top of the screen, past replies and
+/// past a wrapped prompt's own second line.
 #[test]
 fn prompt_jumps_skip_replies_and_do_not_stop_on_a_prompts_second_line() {
-    let mut app = talked();
-    press(&mut app, Key::new(Code::Esc));
+    let mut app = tall();
+    press(&mut app, key("ctrl+home"));
+    assert_eq!(begins(&mut app), ["one"]);
+
+    press(&mut app, key("ctrl+pagedown"));
+    assert_eq!(begins(&mut app), ["two", "lines"]);
+
+    // There is no prompt after the last one: the screen stays where it is.
+    press(&mut app, key("ctrl+pagedown"));
+    assert_eq!(begins(&mut app), ["two", "lines"]);
+
+    press(&mut app, key("ctrl+pageup"));
+    assert_eq!(begins(&mut app), ["one"]);
+}
+
+/// Six prompts answered at length: more history than the screen holds.
+fn chatty() -> App {
+    let mut app = following();
+
+    for turn in 1..=6 {
+        let reply = (1..=3)
+            .map(|row| format!("reply {turn} row {row}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let records = [
+            started(turn),
+            user(&format!("prompt {turn}")),
+            answer(&reply),
+            done(turn),
+        ];
+        for (offset, record) in records.into_iter().enumerate() {
+            app.handle(recorded((turn - 1) * 4 + offset as u64, record), 0);
+        }
+    }
     text(&mut app);
-    kind(&mut app, "gg");
-    assert_eq!(selected(&mut app), ["one"]);
 
-    kind(&mut app, "]]");
-    assert_eq!(selected(&mut app), ["two", "lines"]);
-    kind(&mut app, "]]");
-    assert_eq!(selected(&mut app), ["two", "lines"]);
-    kind(&mut app, "[[");
-    assert_eq!(selected(&mut app), ["one"]);
-
-    kind(&mut app, "j");
-    assert_eq!(selected(&mut app), ["first"]);
-    kind(&mut app, "]]");
-    assert_eq!(selected(&mut app), ["two", "lines"]);
+    app
 }
 
-/// Counts repeat prompt motion and each destination is brought into view.
+/// Every prompt jump advances: the prompt it lands on is the block being
+/// read, so the next jump starts after it and never stalls. Where the far
+/// end of the history cannot bring it to the top, it is still the one read.
 #[test]
-fn counted_prompt_jumps_reveal_the_target_beyond_the_viewport() {
-    let mut app = many_prompts();
-    kind(&mut app, "gg");
-    assert_eq!(selected(&mut app), ["prompt 1"]);
+fn prompt_jumps_advance_past_the_prompt_the_screen_begins_with() {
+    let mut app = chatty();
+    press(&mut app, key("ctrl+home"));
+    assert_eq!(begins(&mut app), ["prompt 1"]);
 
-    kind(&mut app, "3]]");
-    assert_eq!(selected(&mut app), ["prompt 4"]);
-    kind(&mut app, "2[[");
-    assert_eq!(selected(&mut app), ["prompt 2"]);
-    kind(&mut app, "99999]]");
-    assert_eq!(selected(&mut app), ["prompt 5"]);
+    // A jump lands on the next prompt, and it is the one being read.
+    press(&mut app, key("ctrl+pagedown"));
+    assert_eq!(begins(&mut app), ["prompt 2"]);
+    assert_eq!(read_here(&mut app).as_deref(), Some("prompt 2"));
+
+    for prompt in ["prompt 3", "prompt 4", "prompt 5", "prompt 6"] {
+        press(&mut app, key("ctrl+pagedown"));
+        assert_eq!(read_here(&mut app).as_deref(), Some(prompt));
+    }
+
+    // Past the last prompt the jump stalls nowhere and loses nothing.
+    press(&mut app, key("ctrl+pagedown"));
+    assert_eq!(read_here(&mut app).as_deref(), Some("prompt 6"));
+
+    // And back is the prompt just before the one read, not one further back.
+    press(&mut app, key("ctrl+pageup"));
+    assert_eq!(read_here(&mut app).as_deref(), Some("prompt 5"));
 }
 
-/// Without a cursor, the direction chooses the first or last loaded prompt.
+/// Lines, screens and ends each move the history by what they say, and none
+/// of them takes the keys out of the draft.
 #[test]
-fn prompt_jumps_can_start_without_a_history_cursor() {
-    let mut app = many_prompts();
-    kind(&mut app, "[[");
-    assert_eq!(selected(&mut app), ["prompt 5"]);
+fn the_history_moves_by_a_line_a_screen_its_end_and_its_beginning() {
+    let mut app = chatty();
+    press(&mut app, key("ctrl+home"));
+    assert_eq!(begins(&mut app), ["prompt 1"]);
 
-    let mut empty = following();
-    press(&mut empty, Key::new(Code::Esc));
-    text(&mut empty);
-    kind(&mut empty, "]][[");
-    assert!(selected(&mut empty).is_empty());
+    // A line at a time: the prompt just scrolled over keeps its own row at
+    // the top, and the history goes on under it.
+    press(&mut app, key("ctrl+down"));
+    press(&mut app, key("ctrl+down"));
+    let rows: Vec<String> = (app.screen(0).lines.iter()).map(Line::text).collect();
+    assert_eq!(rows[0], "prompt 1");
+    assert_eq!(rows[1], "reply 1 row 1", "{rows:?}");
+
+    press(&mut app, key("ctrl+up"));
+    let rows: Vec<String> = (app.screen(0).lines.iter()).map(Line::text).collect();
+    assert_eq!(rows[1], "", "the row between two blocks is back: {rows:?}");
+
+    press(&mut app, key("ctrl+up"));
+    assert_eq!(begins(&mut app), ["prompt 1"], "one line back");
+
+    press(&mut app, key("pagedown"));
+    assert_ne!(begins(&mut app), ["prompt 1"], "a screen down");
+
+    press(&mut app, key("pageup"));
+    assert_eq!(begins(&mut app), ["prompt 1"], "a screen back");
+
+    press(&mut app, key("ctrl+end"));
+    let end: Vec<String> = app.screen(0).lines.iter().map(Line::text).collect();
+    assert!(
+        end.iter().any(|line| line.contains("prompt 6")),
+        "the newest is in sight: {end:?}"
+    );
+
+    press(&mut app, key("ctrl+home"));
+    assert_eq!(begins(&mut app), ["prompt 1"]);
+
+    assert_eq!(app.focus(), Focus::Composer);
 }
 
 /// The owner's answer to the read under `tag`.
@@ -162,14 +234,17 @@ fn loaded(next: u64, newest: Vec<Arc<Record>>) -> App {
     assert_eq!(before, next);
     page(&mut app, tag, next - 4, newest);
     text(&mut app);
-    press(&mut app, Key::new(Code::Esc));
     app
 }
 
-/// Presses `key` twice, as `g g` or `[ [`, and returns the read it asks for.
-fn twice(app: &mut App, key: char) -> Option<(u64, u64)> {
-    assert!(press(app, char(key)).is_empty());
-    read_intent(&press(app, char(key)))
+/// The earlier page a `ctrl+home` asks for.
+fn home(app: &mut App) -> Option<(u64, u64)> {
+    read_intent(&press(app, key("ctrl+home")))
+}
+
+/// The earlier page a `ctrl+pageup` asks for when no prompt is loaded above.
+fn prev(app: &mut App) -> Option<(u64, u64)> {
+    read_intent(&press(app, key("ctrl+pageup")))
 }
 
 /// Moving before the first loaded prompt requests one earlier page, not a duplicate.
@@ -186,26 +261,26 @@ fn the_previous_jump_at_the_first_loaded_prompt_reads_earlier_history() {
     assert_eq!(app.handle(head(8), 0), [Intent::Send(read), files(3)]);
     page(&mut app, 2, 4, turn_page(2, "loaded", "reply"));
     text(&mut app);
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "]]");
-    assert_eq!(selected(&mut app), ["loaded"]);
+    press(&mut app, key("ctrl+pagedown"));
+    assert_eq!(begins(&mut app), ["loaded"]);
 
-    assert_eq!(twice(&mut app, '['), Some((4, 4)));
-    kind(&mut app, "[[");
-    assert_eq!(selected(&mut app), ["loaded"]);
+    assert_eq!(prev(&mut app), Some((4, 4)));
+    press(&mut app, key("ctrl+pageup"));
+    assert_eq!(begins(&mut app), ["loaded"]);
 
     page(&mut app, 4, 0, turn_page(1, "earlier", "old reply"));
     text(&mut app);
-    kind(&mut app, "[[");
-    assert_eq!(selected(&mut app), ["earlier"]);
+    press(&mut app, key("ctrl+pageup"));
+    assert_eq!(begins(&mut app), ["earlier"]);
 }
 
-/// A single `g g` pages continuously back to record 0 and lands on the first block.
+/// A single `ctrl+home` pages continuously back to record 0 and lands on the
+/// first block.
 #[test]
-fn gg_pages_continuously_to_record_zero() {
+fn the_beginning_pages_continuously_to_record_zero() {
     let mut app = loaded(16, turn_page(4, "prompt 4", "reply 4"));
 
-    let (mut tag, from) = twice(&mut app, 'g').expect("page 8..12");
+    let (mut tag, from) = home(&mut app).expect("page 8..12");
     assert_eq!(from, 12);
     for (turn, from) in [(3, 8), (2, 4)] {
         let records = turn_page(turn, "prompt", "reply");
@@ -215,12 +290,12 @@ fn gg_pages_continuously_to_record_zero() {
 
     let intents = page(&mut app, tag, 0, turn_page(1, "prompt 1", "reply 1"));
     assert_eq!(read_intent(&intents), None);
-    assert_eq!(selected(&mut app), ["prompt 1"]);
+    assert_eq!(begins(&mut app), ["prompt 1"]);
 }
 
-/// Any input, a lost connection, or another session shown cancels a `g g`
-/// in flight, though the view is only put away; search reads back on its
-/// own, one page at a time.
+/// Any input, a lost connection, or another session shown cancels reading
+/// back to the beginning, though the view is only put away; search reads
+/// back on its own, one page at a time.
 #[test]
 fn paging_back_to_the_start_is_cancelled_by_input_a_loss_or_a_switch() {
     let cancels: [fn(&mut App); 3] = [
@@ -230,7 +305,7 @@ fn paging_back_to_the_start_is_cancelled_by_input_a_loss_or_a_switch() {
     ];
     for cancel in cancels {
         let mut app = loaded(16, turn_page(4, "prompt 4", "reply 4"));
-        let (tag, _) = twice(&mut app, 'g').expect("page 8..12");
+        let (tag, _) = home(&mut app).expect("page 8..12");
         cancel(&mut app);
         let intents = page(&mut app, tag, 8, turn_page(3, "prompt 3", "reply 3"));
         assert_eq!(read_intent(&intents), None);
@@ -243,7 +318,7 @@ fn paging_back_to_the_start_is_cancelled_by_input_a_loss_or_a_switch() {
     let [Intent::Send(Up::Fork { tag: forked, .. })] = enter(&mut app)[..] else {
         panic!("a fork asked for");
     };
-    let (tag, _) = twice(&mut app, 'g').expect("page 8..12");
+    let (tag, _) = home(&mut app).expect("page 8..12");
     let made = Down::Created {
         tag: forked,
         session: "copy".into(),
@@ -254,26 +329,30 @@ fn paging_back_to_the_start_is_cancelled_by_input_a_loss_or_a_switch() {
     assert_eq!(read_intent(&intents), None);
 
     let mut app = loaded(16, turn_page(4, "prompt 4", "reply 4"));
-    let (tag, _) = twice(&mut app, 'g').expect("page 8..12");
-    press(&mut app, char('/'));
+    let (tag, _) = home(&mut app).expect("page 8..12");
+    press(&mut app, key("ctrl+r"));
     assert_eq!(app.focus(), Focus::Menu);
     let read = read_intent(&page(&mut app, tag, 8, turn_page(3, "prompt 3", "reply 3")));
     let (tag, from) = read.expect("search reads the next page");
     assert_eq!(from, 8);
-    press(&mut app, Key::new(Code::Esc));
-    let intents = page(&mut app, tag, 4, turn_page(2, "prompt 2", "reply 2"));
+
+    // And goes on to the first record, one page at a time.
+    let read = read_intent(&page(&mut app, tag, 4, turn_page(2, "prompt 2", "reply 2")));
+    let (tag, from) = read.expect("the search goes on reading back");
+    assert_eq!(from, 4);
+    let intents = page(&mut app, tag, 0, turn_page(1, "prompt 1", "reply 1"));
     assert_eq!(read_intent(&intents), None);
 }
 
-/// A single `[ [` keeps paging across pages without prompts until the previous
-/// prompt arrives, then selects it and stops.
+/// A single `ctrl+pageup` keeps paging across pages without prompts until a
+/// prompt arrives, then shows it and stops.
 #[test]
 fn prev_prompt_pages_across_tool_only_pages_until_target_arrives() {
     let mut app = loaded(12, turn_page(3, "latest prompt", "latest reply"));
-    kind(&mut app, "]]");
-    assert_eq!(selected(&mut app), ["latest prompt"]);
+    press(&mut app, key("ctrl+pagedown"));
+    assert_eq!(begins(&mut app), ["latest prompt"]);
 
-    let (tag, from) = twice(&mut app, '[').expect("page 4..8");
+    let (tag, from) = prev(&mut app).expect("page 4..8");
     assert_eq!(from, 8);
     let read = read_intent(&page(&mut app, tag, 4, tool_only_page(2, "c2")));
     let (tag, from) = read.expect("page 0..4");
@@ -286,7 +365,7 @@ fn prev_prompt_pages_across_tool_only_pages_until_target_arrives() {
         turn_page(1, "earlier prompt", "earlier reply"),
     );
     assert_eq!(read_intent(&intents), None);
-    assert_eq!(selected(&mut app), ["earlier prompt"]);
+    assert_eq!(begins(&mut app), ["earlier prompt"]);
 }
 
 /// Scrolling up prefetches an earlier page once within one screen of row 0,
@@ -298,39 +377,38 @@ fn scroll_up_prefetches_one_screen_before_row_zero() {
     let mut app = loaded(8, turn_page(2, "prompt 2", &tall.join("\n")));
 
     // One line up is still more than a screen from row 0.
-    assert_eq!(read_intent(&press(&mut app, control('y'))), None);
+    assert_eq!(read_intent(&press(&mut app, key("ctrl+up"))), None);
 
-    let fetched = (0..3).find_map(|_| read_intent(&press(&mut app, control('u'))));
+    let fetched = (0..3).find_map(|_| read_intent(&press(&mut app, key("pageup"))));
     let (_, from) = fetched.expect("prefetch triggered before row 0");
     assert_eq!(from, 4);
 }
 
-/// `g g` when `first == 0` issues no read; `[[` stops cleanly at `first == 0`
-/// when no earlier prompt exists; an empty `Down::Page` stops paging.
+/// `ctrl+home` when `first == 0` issues no read; `ctrl+pageup` stops cleanly
+/// at `first == 0` when no earlier prompt exists; an empty `Down::Page` stops
+/// paging.
 #[test]
 fn fetch_edge_cases_stop_cleanly_without_looping() {
     let mut app = many_prompts();
-    assert_eq!(twice(&mut app, 'g'), None);
-    assert_eq!(selected(&mut app), ["prompt 1"]);
+    assert_eq!(home(&mut app), None);
+    assert_eq!(begins(&mut app), ["prompt 1"]);
 
     let mut app = loaded(8, turn_page(2, "only prompt", "reply"));
-    kind(&mut app, "]]");
-    assert_eq!(selected(&mut app), ["only prompt"]);
-    let (tag, from) = twice(&mut app, '[').expect("page 0..4");
+    press(&mut app, key("ctrl+pagedown"));
+    assert_eq!(begins(&mut app), ["only prompt"]);
+    let (tag, from) = prev(&mut app).expect("page 0..4");
     assert_eq!(from, 4);
     let intents = page(&mut app, tag, 0, tool_only_page(1, "c1"));
     assert_eq!(read_intent(&intents), None);
 
     let mut app = loaded(12, turn_page(3, "prompt 3", "reply 3"));
-    let (tag, from) = twice(&mut app, 'g').expect("page 4..8");
+    let (tag, from) = home(&mut app).expect("page 4..8");
     assert_eq!(from, 8);
     assert_eq!(read_intent(&page(&mut app, tag, 4, Vec::new())), None);
 }
 
 #[test]
 fn sticky_user_prompt_pins_last_scrolled_over_prompt_and_clicks_back_to_it() {
-    use lh_front::keys::MouseKind;
-
     let mut app = following();
     let long_reply_1 = (1..=20)
         .map(|i| format!("first reply line {i}"))
@@ -358,22 +436,13 @@ fn sticky_user_prompt_pins_last_scrolled_over_prompt_and_clicks_back_to_it() {
     assert_eq!(screen.lines[0].paper, Some(Style::Paper));
     assert!(!screen.lines[0].dim);
 
-    // Clicking the sticky row jumps directly back to `first question` in History,
-    // and because `first question` is now at row 0 of history, it is not duplicated.
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::Press,
-            column: 2,
-            row: 0,
-        },
-        0,
-    );
-    assert_eq!(app.focus(), Focus::History);
+    // Clicking the sticky row scrolls back to `first question` and keeps the
+    // keys in the draft; there it is at the top of the screen, not doubled.
+    click(&mut app, 2, 0);
+    assert_eq!(app.focus(), Focus::Composer);
     let jumped = app.screen(0);
     assert_eq!(jumped.lines[0].text(), "first question");
     assert_eq!(jumped.lines[1].text(), "second line of first");
-    assert!(!jumped.lines[0].dim);
-    assert!(!jumped.lines[1].dim);
 
     // Adding a second long turn and following the bottom updates the sticky row
     // to the second user message.
@@ -386,11 +455,11 @@ fn sticky_user_prompt_pins_last_scrolled_over_prompt_and_clicks_back_to_it() {
     for (offset, record) in more.into_iter().enumerate() {
         app.handle(recorded(4 + offset as u64, record), 0);
     }
-    kind(&mut app, "G");
+    press(&mut app, key("ctrl+end"));
     let screen = app.screen(0);
     assert_eq!(screen.lines[0].text(), "second question");
     assert_eq!(screen.lines[0].paper, Some(Style::Paper));
-    assert!(screen.lines[0].dim);
+    assert!(!screen.lines[0].dim);
 
     // A short conversation where the prompt is already visible has no sticky row.
     let mut short = following();
@@ -444,15 +513,14 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
 
     // Lay out once, then jump to top so all three lines of the prompt are visible at rows 0..3.
     let _ = app.screen(0);
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "gg");
+    press(&mut app, key("ctrl+home"));
     let at_top = app.screen(0);
     assert_eq!(at_top.lines[0].text(), "prompt line one");
     assert!(!at_top.lines[0].dim);
 
     // Scroll down 1 row: row 0 is now `prompt line two` (same user prompt), so
     // `prompt line one` must NOT stick above it.
-    press(&mut app, control('e'));
+    press(&mut app, key("ctrl+down"));
     let scrolled_one = app.screen(0);
     assert_eq!(scrolled_one.lines[0].text(), "prompt line two");
     assert!(!scrolled_one.lines[0].dim);
@@ -460,7 +528,7 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
 
     // Scroll down past line two and line three (and gap): now sticky appears.
     for _ in 0..4 {
-        press(&mut app, control('e'));
+        press(&mut app, key("ctrl+down"));
     }
     let past_prompt = app.screen(0);
     assert_eq!(past_prompt.lines[0].text(), "prompt line one");
@@ -511,9 +579,7 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
         follow_app.handle(recorded(seq as u64, record), 0);
     }
     // Select the answer block in History, then return to Composer and follow bottom.
-    press(&mut follow_app, Key::new(Code::Esc));
-    kind(&mut follow_app, "G");
-    press(&mut follow_app, Key::new(Code::Char('i')));
+    press(&mut follow_app, key("ctrl+end"));
     assert_eq!(follow_app.focus(), Focus::Composer);
     let _ = follow_app.screen(0);
 
@@ -556,8 +622,8 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
         rewound.handle(recorded(seq as u64, record), 0);
     }
     // Cycle zoom to Zoom::All so the rewind group unfolds.
-    press(&mut rewound, Key::new(Code::Esc));
-    kind(&mut rewound, "zz");
+    press(&mut rewound, key("ctrl+t"));
+    press(&mut rewound, key("ctrl+t"));
     let screen = rewound.screen(0);
     assert_ne!(
         screen.lines[0].text(),
@@ -569,7 +635,6 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
 
 #[test]
 fn sticky_prompt_sent_along_attached_click_below_notice_and_question_guard() {
-    use lh_front::keys::MouseKind;
     use lh_front::line::Style;
     use lh_session::protocol::Down;
 
@@ -622,15 +687,8 @@ fn sticky_prompt_sent_along_attached_click_below_notice_and_question_guard() {
     assert_eq!(with_notice.lines[1].text(), "inspect attached file");
 
     // Clicking the sticky row at y=1 jumps history back to the prompt.
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::Press,
-            column: 2,
-            row: 1,
-        },
-        10,
-    );
-    assert_eq!(app.focus(), Focus::History);
+    click_at(&mut app, 2, 1, 10);
+    assert_eq!(app.focus(), Focus::Composer);
     let jumped = app.screen(10);
     assert!(
         jumped
@@ -651,8 +709,7 @@ fn sticky_prompt_sent_along_attached_click_below_notice_and_question_guard() {
 
     // Scroll back down to bottom, then surface an approval question: clicking
     // the sticky row during Focus::Question must be ignored.
-    kind(&mut app, "G");
-    press(&mut app, Key::new(Code::Char('i')));
+    press(&mut app, key("ctrl+end"));
     let before_q = app.screen(10);
     assert_eq!(before_q.lines[0].text(), "inspect attached file");
 
@@ -664,19 +721,12 @@ fn sticky_prompt_sent_along_attached_click_below_notice_and_question_guard() {
         .iter()
         .position(|line| line.text() == "inspect attached file" && line.paper == Some(Style::Paper))
         .expect("sticky prompt should still be rendered above transcript during question");
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::Press,
-            column: 2,
-            row: sticky_y as u16,
-        },
-        10,
-    );
+    click_at(&mut app, 2, sticky_y as u16, 10);
     assert_eq!(app.focus(), Focus::Question);
 }
 
 #[test]
-fn sticky_prompt_keeps_bottom_of_multiline_selected_block_visible() {
+fn the_sticky_prompt_takes_one_row_and_the_history_begins_under_it() {
     let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
     app.open();
     app.handle(head(0), 0);
@@ -692,9 +742,6 @@ fn sticky_prompt_keeps_bottom_of_multiline_selected_block_visible() {
         started(2),
         answer("selected top line\nselected bottom line"),
         done(2),
-        started(3),
-        answer("below line 1\nbelow line 2\nbelow line 3"),
-        done(3),
     ]
     .into_iter()
     .enumerate()
@@ -702,25 +749,25 @@ fn sticky_prompt_keeps_bottom_of_multiline_selected_block_visible() {
         app.handle(recorded(seq as u64, record), 0);
     }
 
+    // Past the prompt's own row, the prompt stands at the top in one row and
+    // the history under it begins at once: no row of the pane is left blank.
     let _ = app.screen(0);
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "gg");
-    for _ in 0..8 {
-        kind(&mut app, "j");
-        let screen = app.screen(0);
-        let texts: Vec<_> = screen.lines.iter().map(Line::text).collect();
-        if texts.iter().any(|line| line.contains("selected top line")) {
-            assert_eq!(texts[0], "pinned prompt");
-            assert!(
-                texts
-                    .iter()
-                    .any(|line| line.contains("selected bottom line")),
-                "sticky prompt clipped bottom row of selected block: {texts:?}"
-            );
-            return;
-        }
+    press(&mut app, key("ctrl+home"));
+    for _ in 0..2 {
+        press(&mut app, key("ctrl+down"));
     }
-    panic!("never landed on selected two-line answer");
+
+    let screen = app.screen(0);
+    let texts: Vec<_> = screen.lines.iter().map(Line::text).collect();
+    assert_eq!(texts[0], "pinned prompt");
+    assert_eq!(texts[1], "filler row 1", "{texts:?}");
+
+    // And the pane is full: the draft's border is the last row, with no
+    // blank row left above it.
+    assert!(
+        texts[..texts.len() - 1].iter().all(|row| !row.is_empty()),
+        "{texts:?}"
+    );
 }
 
 #[test]
@@ -768,14 +815,13 @@ fn ctrl_y_scrolls_up_past_bottom_selected_block_under_sticky_prompt() {
         }
 
         let _ = app.screen(0);
-        press(&mut app, Key::new(Code::Esc));
         let before = app.screen(0);
         assert_eq!(before.lines[0].text(), "top prompt");
         assert!(before.lines.iter().any(|line| line.text().contains("tail")));
 
         let mut previous: Vec<_> = before.lines.iter().map(Line::text).collect();
         for step in 0..3 {
-            press(&mut app, control('y'));
+            press(&mut app, key("ctrl+up"));
             let after: Vec<_> = app.screen(0).lines.iter().map(Line::text).collect();
             assert_ne!(
                 after, previous,
@@ -808,12 +854,11 @@ fn sticky_prompt_appears_while_scrolling_unfolded_sent_along_user_body() {
 
     // Unfold the sent-along user message and scroll down into its body rows.
     let _ = app.screen(0);
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "gg");
-    enter(&mut app);
+    press(&mut app, key("ctrl+home"));
+    click(&mut app, 4, 0);
     let _ = app.screen(0);
     for _ in 0..5 {
-        press(&mut app, control('e'));
+        press(&mut app, key("ctrl+down"));
         let _ = app.screen(0);
     }
 
@@ -871,11 +916,10 @@ fn sticky_prompt_does_not_pin_previous_prompt_on_next_prompts_leading_gap() {
     // immediately after Turn 1's `▸ 0s · 00:00` summary row at row 8):
     // `first prompt` must not stick above `second prompt`.
     let _ = app.screen(0);
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "gg");
+    press(&mut app, key("ctrl+home"));
     let _ = app.screen(0);
     for _ in 0..9 {
-        press(&mut app, control('e'));
+        press(&mut app, key("ctrl+down"));
         let _ = app.screen(0);
     }
     let screen = app.screen(0);

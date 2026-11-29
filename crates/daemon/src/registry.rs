@@ -324,6 +324,9 @@ fn refuse(mail: Mail, error: &Error) {
         Mail::Warm { mut done, .. } => {
             done.send(Err(lh_session::protocol::WireError::from(error)));
         }
+        Mail::Upload { mut reply, .. } => {
+            reply.send(Err(lh_session::protocol::WireError::from(error)));
+        }
         // Unkeyed internal inputs have no remote sender.
         _ => {}
     }

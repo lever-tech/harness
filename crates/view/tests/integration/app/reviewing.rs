@@ -732,8 +732,8 @@ fn reviewed(lines: usize) -> App {
     app
 }
 
-/// A request read whole scrolls by line, half page, page and the wheel over
-/// it, within a full pane that refills on resize; what does not fit nothing
+/// A request read whole scrolls by line, a screen and the wheel over it,
+/// within a full pane that refills on resize; what does not fit nothing
 /// scrolls. `y`/`n`/`e`/`esc` stay the question's.
 #[test]
 fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
@@ -748,9 +748,10 @@ fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
         (K(Key::new(Code::Down)), "↑ 2\n"),
         (K(char('k')), "↑ 1\n"),
         (K(Key::new(Code::Up)), TOP),
-        (K(control('d')), "↑ "),
-        (K(control('u')), ""),
-        (K(control('u')), TOP),
+        (K(Key::new(Code::PageDown)), "↑ "),
+        // A page back is the rows that fit, and a mark is a row of them.
+        (K(Key::new(Code::PageUp)), "↑ "),
+        (K(Key::new(Code::PageUp)), TOP),
         (Wheel(WheelDown, 1), "↑ 3\n"),
         (Wheel(WheelUp, 1), TOP),
     ] {
@@ -790,7 +791,11 @@ fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
     // A request that fits does not scroll.
     let mut app = reviewed(1);
     let before = text(&mut app);
-    for input in [K(char('j')), K(control('d')), Wheel(WheelDown, 0)] {
+    for input in [
+        K(char('j')),
+        K(Key::new(Code::PageDown)),
+        Wheel(WheelDown, 0),
+    ] {
         give(&mut app, input);
     }
     assert_eq!(text(&mut app), before);
@@ -901,7 +906,7 @@ fn deferred_approval_border_omits_key_teaching_and_keeps_muted_runs() {
         border_line
             .spans
             .iter()
-            .any(|(style, s)| *style == Style::Ask && s.contains("approval deferred")),
+            .any(|span| span.style == Style::Ask && span.text.contains("approval deferred")),
         "{:?}",
         border_line.spans
     );
@@ -909,7 +914,7 @@ fn deferred_approval_border_omits_key_teaching_and_keeps_muted_runs() {
         border_line
             .spans
             .iter()
-            .any(|(style, s)| *style == Style::Muted && s.contains("main")),
+            .any(|span| span.style == Style::Muted && span.text.contains("main")),
         "{:?}",
         border_line.spans
     );

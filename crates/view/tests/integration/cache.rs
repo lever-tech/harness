@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_session::{history::Part, protocol::Event, record::Record};
 use lh_view::{
-    outline::{Block, Content, Outline, Shape, Step},
+    outline::{Block, Content, Outline, Shape},
     page::{
         self,
         lines::{Env, Lines},
@@ -50,7 +50,7 @@ fn policy_content_invalidates_lines() {
         previous = Some(stamp);
         let lines = Lines::new(&mirror, &env);
         outline.lay(&blocks, &lines, 40, 4);
-        let screen = paint(&outline, 4, false);
+        let screen = paint(&outline, 4, &[]);
 
         assert!(screen[0].text().ends_with(expected));
         if decision == "allow" {
@@ -104,7 +104,8 @@ fn blocks() -> Vec<Block<u8>> {
     blocks
 }
 
-/// Invalidation refreshes content without resetting open leaves, groups, cursor or scroll.
+/// Invalidation refreshes content without resetting open leaves, groups or the
+/// reading place.
 #[test]
 fn invalidate_preserves_place() {
     let content = Counted::default();
@@ -113,23 +114,23 @@ fn invalidate_preserves_place() {
     outline.toggle(0);
     outline.toggle(1);
     outline.lay(&blocks, &content, 40, 4);
-    outline.step(Step::First);
+    outline.show(1);
     outline.scroll(2);
-    let before = (outline.cursor(), outline.top(), outline.follows());
+    let before = (outline.top(), outline.follows());
     let rows: Vec<_> = outline
         .rows()
         .iter()
         .map(|row| (row.key, row.part))
         .collect();
     assert_eq!((content.heads.get(), content.bodies.get()), (10, 1));
-    assert!(!before.2);
+    assert!(!before.1);
 
     content.revision.set(1);
     outline.invalidate_lines();
     assert_eq!((content.heads.get(), content.bodies.get()), (10, 1));
     outline.lay(&blocks, &content, 40, 4);
 
-    assert_eq!((outline.cursor(), outline.top(), outline.follows()), before);
+    assert_eq!((outline.top(), outline.follows()), before);
     assert_eq!((content.heads.get(), content.bodies.get()), (20, 2));
     let after: Vec<_> = outline
         .rows()
@@ -156,14 +157,14 @@ fn timezone_invalidates_footer() {
     outline.toggle(key);
     let env = Env::default();
     outline.lay(&blocks, &Lines::new(&mirror, &env), 40, 4);
-    assert_eq!(paint(&outline, 4, false)[0].text(), "▾ 0s · 00:00");
+    assert_eq!(paint(&outline, 4, &[])[0].text(), "▾ 0s · 00:00");
 
     let local = Env {
         utc_offset_seconds: -3600,
     };
     outline.invalidate_lines();
     outline.lay(&blocks, &Lines::new(&mirror, &local), 40, 4);
-    let screen = paint(&outline, 4, false);
+    let screen = paint(&outline, 4, &[]);
     assert_eq!(screen[0].text(), "▾ 0s · 23:00");
     assert_eq!(screen[1].text(), "│ ended · 1969-12-31 23:00");
 }

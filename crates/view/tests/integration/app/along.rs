@@ -4,6 +4,19 @@ use super::*;
 use lh_session::protocol::Loadable;
 use serde_json::json;
 
+/// A click on the row of a block's head, as the person would give it.
+fn press_head(app: &mut App, row: u16) {
+    click(app, 4, row);
+}
+
+fn rewind(key: u64, to: u64) -> Vec<Intent> {
+    vec![Intent::Send(Up::Rewind {
+        tag: key + 2,
+        session: "root".into(),
+        to,
+    })]
+}
+
 fn file(name: &str, about: &str) -> Loadable {
     Loadable {
         name: name.into(),
@@ -33,6 +46,7 @@ fn sent(tag: u64, key: u64, text: &str, load: &[&str]) -> Vec<Intent> {
         key,
         text: text.into(),
         load: load.iter().map(|name| (*name).to_owned()).collect(),
+        files: Vec::new(),
     })]
 }
 
@@ -207,17 +221,22 @@ fn what_went_along_is_the_detail_of_a_prompt_and_only_the_person_s_part_comes_ba
     assert!(screen.contains("sent along · 2 lines"));
     assert!(!screen.contains("Fix it."));
 
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "gg");
-    enter(&mut app);
+    // A press on its head opens what went with it.
+    let row = text(&mut app)
+        .lines()
+        .position(|line| line.contains("▸ as @prompts/fix.md says"))
+        .unwrap() as u16;
+    press_head(&mut app, row);
+
     let screen = text(&mut app);
     assert!(screen.contains("▾ as @prompts/fix.md says"));
     assert!(screen.contains("Then test it."));
 
     // Going back to before it gives back what is sent again, to be sent
     // with the file as it then is.
-    press(&mut app, char('r'));
+    kind(&mut app, "/rewind ");
     enter(&mut app);
+    assert_eq!(enter(&mut app), rewind(1, 1));
     app.handle(recorded(5, json!({"type": "rewind", "to": 1})), 0);
     assert_eq!(app.focus(), Focus::Composer);
 
@@ -255,10 +274,8 @@ fn inline_at_keeps_typos_editable_and_explicit_load_never_auto_ejects() {
     assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("@prompts/fix.md @someone"));
 
-    // Explicit `/load` from History never auto-ejects on typo or Space, and
-    // focuses Composer once a file is chosen.
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
+    // Explicit `/load` never auto-ejects on typo or Space, and comes back to
+    // the draft once a file is chosen.
     press(&mut app, control('p'));
     kind(&mut app, "load");
     enter(&mut app);
@@ -321,8 +338,8 @@ fn sends_files_along_badge_is_muted_and_keeps_runs_visible() {
         border_line
             .spans
             .iter()
-            .filter(|(_, text)| text.contains("sends 1 file along"))
-            .all(|(style, _)| *style == Style::Muted),
+            .filter(|span| span.text.contains("sends 1 file along"))
+            .all(|span| span.style == Style::Muted),
         "{:?}",
         border_line.spans
     );

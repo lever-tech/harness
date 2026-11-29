@@ -8,7 +8,10 @@
 //! shows, a link keeps its URL after the text that names it, and that URL is
 //! set clickable where the terminal takes OSC 8. A row is one logical line:
 //! the width it is drawn at is the grid's, not the parser's.
-use crate::line::{Cell, Line, Link, Row, RowKind, Style, safe_borrowed};
+use crate::{
+    line::{Cell, Line, Link, Row, RowKind, Span, Style, safe_borrowed},
+    source::{MapBuilder, NodeKind, Place, RowSource},
+};
 use std::ops::Range;
 
 /// Raw parser lookahead is bounded independently of rendered row text. The
@@ -23,10 +26,24 @@ struct Pending {
 }
 impl Pending {
     fn row(&self) -> Row {
-        let (line, links) = spans_with(&safe_borrowed(&self.text), self.style);
-        let mut row = Row::new(RowKind::Paragraph, line);
-        row.links = links;
+        let scanned = self.scan(self.style);
+        let mut row = Row::new(RowKind::Paragraph, scanned.line);
+        row.links = scanned.links;
+        row.source = scanned.source;
         row
+    }
+    /// The row as the heading its underline makes it. Its own markers are
+    /// parsed again over the accent, so a bold setext heading keeps its `**`
+    /// and a copy can still reach it.
+    fn heading(&self, level: u8) -> Row {
+        let scanned = self.scan(Style::Heading);
+        let mut row = Row::new(RowKind::Heading { level }, scanned.line);
+        row.links = scanned.links;
+        row.source = scanned.source;
+        row
+    }
+    fn scan(&self, style: Style) -> Inline {
+        spans_with(&safe_borrowed(&self.text), style)
     }
 }
 
@@ -52,6 +69,8 @@ pub struct Blocks {
     /// Only the first raw row waits for its possible delimiter. Every later
     /// table row streams directly into the same window, with no retained copy.
     table: Option<String>,
+    /// The rows the open table has emitted, so each cell knows its row.
+    table_row: u32,
     /// The last text row, held until the next row says whether it was a
     /// heading's own row or the row under it is a rule.
     pending: Option<Pending>,
@@ -121,12 +140,10 @@ impl Blocks {
 
         // The row before waited for this one: an underline makes it a
         // heading.
-        if let Some(held) = self.pending.as_ref().filter(|_| underline(text)) {
-            let held = held.row();
-            let line = Line::raw(Style::Heading, held.line.text());
-
-            rows.push(linked(RowKind::Heading { level: 1 }, line, held.links));
-            self.pending = None;
+        if let Some(level) = underline_level(text)
+            && let Some(held) = self.pending.take()
+        {
+            rows.push(held.heading(level));
             self.block = Block::Text;
             return;
         }
@@ -138,21 +155,34 @@ impl Blocks {
         self.block = Block::Text;
 
         if rule(text) {
-            rows.push(row(RowKind::Rule, Line::raw(Style::Muted, String::new())));
+            // The `─` row is chrome; the rule itself is still source.
+            let source = RowSource::own("").prefixed(text.trim()).placed(Place::Rule);
+
+            rows.push(row(RowKind::Rule, Line::raw(Style::Muted, String::new())).sourced(source));
         } else if let Some((indent, marker, content)) = list(text) {
+            let scanned = spans_with(content, style);
             let kind = RowKind::List {
-                depth: (indent / 2) as u8,
+                indent: indent as u8,
                 ordered: marker.as_bytes()[0].is_ascii_digit(),
                 marker: marker.to_owned(),
             };
-            let (line, links) = spans_with(content, style);
+            let source = scanned
+                .source
+                .unwrap_or_else(|| RowSource::own(scanned.line.text()))
+                .prefixed(format!("{}{marker} ", " ".repeat(indent)));
 
-            rows.push(linked(kind, line, links));
+            rows.push(linked(kind, scanned.line, scanned.links).sourced(source));
             self.block = Block::List;
         } else if let Some(content) = quote(text) {
-            let (line, links) = spans_with(content, Style::Muted);
+            let scanned = spans_with(content, Style::Muted);
+            // The marker as written: `>x` keeps its one character, `> x` two.
+            let prefix = text[..text.len() - content.len()].to_owned();
+            let source = scanned
+                .source
+                .unwrap_or_else(|| RowSource::own(scanned.line.text()))
+                .prefixed(prefix);
 
-            rows.push(linked(RowKind::Quote, line, links));
+            rows.push(linked(RowKind::Quote, scanned.line, scanned.links).sourced(source));
         } else if self.blank && !listed && text.starts_with("    ") {
             // Four spaces after a blank row, with no list item before it,
             // are an indented code row.
@@ -165,9 +195,11 @@ impl Blocks {
             // the accent.
             if !rest.trim().is_empty() {
                 let level = (text.len() - rest.len()) as u8;
-                let (line, links) = spans_with(text, Style::Heading);
+                let scanned = spans_with(text, Style::Heading);
+                let mut row = linked(RowKind::Heading { level }, scanned.line, scanned.links);
+                row.source = scanned.source;
 
-                rows.push(linked(RowKind::Heading { level }, line, links));
+                rows.push(row);
             }
         } else if !raw.is_empty() {
             // A text row waits: the next row may be the underline that
@@ -202,12 +234,14 @@ impl Blocks {
         if let Some(first) = self.table.take() {
             let delimiter = cells(text).all(dashed);
 
-            rows.push(table_row(&first, delimiter));
+            rows.push(table_row(&first, delimiter, 0));
+            self.table_row = 1;
             if delimiter {
                 return true;
             }
         }
-        rows.push(table_row(raw, false));
+        rows.push(table_row(raw, false, self.table_row));
+        self.table_row += 1;
 
         true
     }
@@ -216,10 +250,11 @@ impl Blocks {
     /// it into a heading or make it a table's header.
     #[cfg(test)]
     fn pending(&self) -> Option<Row> {
-        self.pending
-            .as_ref()
-            .map(Pending::row)
-            .or_else(|| self.table.as_ref().map(|raw| table_row(raw, false)))
+        self.pending.as_ref().map(Pending::row).or_else(|| {
+            self.table
+                .as_ref()
+                .map(|raw| table_row(raw, false, self.table_row))
+        })
     }
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
@@ -238,7 +273,8 @@ impl Blocks {
     fn close(&mut self) -> Vec<Row> {
         let mut rows = Vec::new();
         if let Some(first) = self.table.take() {
-            rows.push(table_row(&first, false));
+            rows.push(table_row(&first, false, self.table_row));
+            self.table_row = 0;
         }
         rows.extend(self.pending.take().map(|held| held.row()));
         if matches!(self.block, Block::Table) {
@@ -267,9 +303,11 @@ fn fence_row(text: &str) -> Line {
     let rest = &text[indent..];
     let size = rest.bytes().take_while(|byte| *byte == b'`').count();
     let mut line = Line::raw(Style::Text, text[..indent].to_owned());
-    line.spans.push((Style::Muted, rest[..size].to_owned()));
-    line.spans.push((Style::Text, rest[size..].to_owned()));
-    line.spans.retain(|(_, text)| !text.is_empty());
+    line.spans
+        .push(Span::of(Style::Muted, rest[..size].to_owned()));
+    line.spans
+        .push(Span::of(Style::Text, rest[size..].to_owned()));
+    line.spans.retain(|span| !span.text.is_empty());
     line
 }
 
@@ -296,12 +334,18 @@ fn pipe(text: &str) -> bool {
     text.len() > 1 && text.starts_with('|') && ends_with_unescaped_pipe(text)
 }
 
-/// Answers whether a row underlines the row above it: `=` or `-`, alone on the
-/// row.
-fn underline(text: &str) -> bool {
+/// The heading level a row underlines the row above it with: `=` for one, `-`
+/// for two, and nothing for a row that is neither.
+fn underline_level(text: &str) -> Option<u8> {
     let text = text.trim();
-    !text.is_empty()
-        && (text.bytes().all(|byte| byte == b'=') || text.bytes().all(|byte| byte == b'-'))
+    if text.is_empty() {
+        return None;
+    }
+    if text.bytes().all(|byte| byte == b'=') {
+        return Some(1);
+    }
+
+    text.bytes().all(|byte| byte == b'-').then_some(2)
 }
 
 /// Answers whether a row is a rule: three or more of `-`, `*` or `_`, and
@@ -349,22 +393,31 @@ fn quote(text: &str) -> Option<&str> {
 /// them; a page lays them out as a `<table>`. The narrow fallback uses these
 /// same cell spans, independent of storage fragmentation, with no raw-line
 /// duplicate.
-fn table_row(raw: &str, header: bool) -> Row {
+fn table_row(raw: &str, header: bool, row: u32) -> Row {
     let shown = safe_borrowed(raw);
     let style = if header { Style::Strong } else { Style::Text };
-    let parsed = cells(&shown)
-        .map(|cell| {
-            let (line, links) = table_cell_spans(cell, style);
-            Cell { line, links }
+    let scanned: Vec<Inline> = cells(&shown)
+        .map(|cell| table_cell_spans(cell, style))
+        .collect();
+    let columns = u32::try_from(scanned.len()).unwrap_or(u32::MAX);
+    let cells = scanned
+        .into_iter()
+        .zip(0..)
+        .map(|(scanned, col)| Cell {
+            line: scanned.line,
+            links: scanned.links,
+            // A cell's place is what a copy of the table emits it by.
+            source: scanned.source.map(|source| {
+                source.placed(Place::Cell {
+                    row,
+                    col,
+                    columns,
+                    header,
+                })
+            }),
         })
         .collect();
-    Row::new(
-        RowKind::Table {
-            header,
-            cells: parsed,
-        },
-        Line::default(),
-    )
+    Row::new(RowKind::Table { header, cells }, Line::default())
 }
 
 /// Borrow cell slices while parsing; a punctuation-dense table never makes a
@@ -486,35 +539,62 @@ fn heading(text: &str) -> Option<&str> {
     ((1..=6).contains(&hashes) && rest.starts_with(' ')).then_some(rest)
 }
 
-fn table_cell_spans(text: &str, style: Style) -> (Line, Vec<Link>) {
-    let output = InlineOutput::parse_with(text, style, true);
-    (output.line, output.links)
+/// What one row's inline scan produced: the spans it draws, the links they
+/// hold, and where they were written when the row carries any marker.
+struct Inline {
+    line: Line,
+    links: Vec<Link>,
+    source: Option<RowSource>,
+}
+
+fn table_cell_spans(text: &str, style: Style) -> Inline {
+    InlineOutput::parse_with(text, style, true).finish(text)
 }
 
 /// `text` as spans, with its markers removed, its escapes resolved, and the
 /// styles those markers pick; the links hold the byte ranges of the line's text
 /// that cover each label, and a link's URL follows the text that names it.
-fn spans_with(text: &str, style: Style) -> (Line, Vec<Link>) {
-    let output = InlineOutput::parse(text, style);
-    (output.line, output.links)
+fn spans_with(text: &str, style: Style) -> Inline {
+    InlineOutput::parse(text, style).finish(text)
 }
 
 /// The spans `chars[from..to]` become, in `style` and the styles nested in
 /// it. A marker with no closer on the line shows as it is, so a lone `*` is
 /// safe, and so is a name like `snake_case`.
-fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut InlineOutput) {
+///
+/// Every run it draws is recorded in the output's map as it is drawn, and
+/// `raw_at` is the byte offset of each source character, so the map falls out
+/// of this one scan and no row is ever parsed twice.
+fn inline(
+    chars: &[char],
+    raw_at: &[u32],
+    from: usize,
+    to: usize,
+    style: Style,
+    output: &mut InlineOutput,
+) {
     let mut plain = String::new();
+    let mut plain_at = from;
     let mut at = from;
     while at < to {
         let ch = chars[at];
         if ch == '\\' {
             match chars.get(at + 1).filter(|next| next.is_ascii_punctuation()) {
                 Some(next) => {
-                    plain.push(*next);
+                    // The escaped character is one atom of two source bytes:
+                    // flushing first keeps it from being drawn twice.
+                    flush(output, style, &mut plain, plain_at..at, raw_at);
+                    output.push_node(
+                        style,
+                        next.to_string(),
+                        NodeKind::Atom,
+                        raw_at[at]..raw_at[at + 2],
+                    );
                     at += 2;
+                    plain_at = at;
                 }
                 None => {
-                    plain.push(ch);
+                    push_plain(&mut plain, &mut plain_at, at, ch);
                     at += 1;
                 }
             }
@@ -525,20 +605,40 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
             let size = run(chars, at, '`', to);
             match code(chars, at, size, to) {
                 Some((content, next)) => {
-                    output.take(style, &mut plain);
-                    let text = if output.unescape_code_pipes {
-                        copied_unescaping_pipes(chars, content)
+                    flush(output, style, &mut plain, plain_at..at, raw_at);
+                    let (text, unescaped) = if output.unescape_code_pipes {
+                        copied_unescaping_pipes(chars, content.clone())
                     } else {
-                        copied(chars, content)
+                        (copied(chars, content.clone()), false)
                     };
-                    output.push(Style::Code, text);
+                    // An unescaped `\|` draws one byte where the cell wrote two:
+                    // an atom, so covering it copies the escape the cell holds.
+                    let kind = if unescaped {
+                        NodeKind::Atom
+                    } else {
+                        NodeKind::Text
+                    };
+                    // The pad and the backticks are the container's own bytes;
+                    // the content is its one child, so a copy of the content
+                    // alone never re-spells the pad.
+                    let drawn = output.bytes as u32;
+                    output.map.wrap();
+                    output.push_node(
+                        Style::Code,
+                        text,
+                        kind,
+                        raw_at[content.start]..raw_at[content.end],
+                    );
+                    let shown = drawn..output.bytes as u32;
+                    output.map.close(shown, raw_at[at]..raw_at[next]);
                     at = next;
+                    plain_at = at;
                 }
                 None => {
                     for _ in 0..size {
-                        plain.push('`');
+                        push_plain(&mut plain, &mut plain_at, at, '`');
+                        at += 1;
                     }
-                    at += size;
                 }
             }
             continue;
@@ -547,18 +647,24 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
             let size = run(chars, at, ch, to);
             match quoted(chars, at, ch, size, to) {
                 Some((content, next)) => {
-                    output.take(style, &mut plain);
+                    flush(output, style, &mut plain, plain_at..at, raw_at);
+                    let drawn = output.bytes as u32;
+                    output.map.wrap();
                     inline(
                         chars,
+                        raw_at,
                         content.start,
                         content.end,
                         emphasis(style, size),
                         output,
                     );
+                    let shown = drawn..output.bytes as u32;
+                    output.map.close(shown, raw_at[at]..raw_at[next]);
                     at = next;
+                    plain_at = at;
                 }
                 None => {
-                    plain.push(ch);
+                    push_plain(&mut plain, &mut plain_at, at, ch);
                     at += 1;
                 }
             }
@@ -567,24 +673,32 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
         if ch == '['
             && let Some((label, url, next)) = link(chars, at, to)
         {
-            output.take(style, &mut plain);
+            flush(output, style, &mut plain, plain_at..at, raw_at);
             let href = copied(chars, url);
             let mut rendered = InlineOutput {
                 unescape_code_pipes: output.unescape_code_pipes,
                 ..InlineOutput::default()
             };
-            inline(chars, label.start, label.end, style, &mut rendered);
+            inline(chars, raw_at, label.start, label.end, style, &mut rendered);
             let label_text = rendered.line.text();
 
+            let drawn = output.bytes as u32;
+            output.map.wrap();
             let start = output.offset();
             if label_text.trim() == href {
-                output.push(Style::Link, label_text);
+                output.push_node(
+                    Style::Link,
+                    label_text,
+                    NodeKind::Text,
+                    raw_at[label.start]..raw_at[label.end],
+                );
                 let end = output.offset();
                 output.links.push(Link { start, end, href });
             } else {
-                for (span_style, span_text) in rendered.line.spans {
-                    output.push(span_style, span_text);
+                for span in rendered.line.spans {
+                    output.push(span.style, span.text);
                 }
+                output.map.splice(rendered.map, drawn);
                 for mut inner in rendered.links {
                     inner.start += start;
                     inner.end += start;
@@ -597,28 +711,73 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
                     href: href.clone(),
                 });
                 // The URL after its text is one run: a terminal shows it, and a
-                // page drops the run a `Link` does not cover.
-                output.push(Style::Link, format!(" ({href})"));
+                // page drops the run a `Link` does not cover. It exists only
+                // after parsing, so it is never written back as source.
+                output.push_node(Style::Link, format!(" ({href})"), NodeKind::Synth, 0..0);
             }
+            let shown = drawn..output.bytes as u32;
+            output.map.close(shown, raw_at[at]..raw_at[next]);
             at = next;
+            plain_at = at;
             continue;
         }
         if ch == '<'
             && let Some((url, next)) = autolink(chars, at, to)
         {
-            output.take(style, &mut plain);
-            let start = output.offset();
+            flush(output, style, &mut plain, plain_at..at, raw_at);
             let href = copied(chars, url.clone());
-            output.push(Style::Link, href.clone());
+            let drawn = output.bytes as u32;
+            output.map.wrap();
+            let start = output.offset();
+            output.push_node(
+                Style::Link,
+                href.clone(),
+                NodeKind::Text,
+                raw_at[url.start]..raw_at[url.end],
+            );
             let end = output.offset();
             output.links.push(Link { start, end, href });
+            let shown = drawn..output.bytes as u32;
+            output.map.close(shown, raw_at[at]..raw_at[next]);
             at = next;
+            plain_at = at;
             continue;
         }
-        plain.push(ch);
+        push_plain(&mut plain, &mut plain_at, at, ch);
         at += 1;
     }
-    output.take(style, &mut plain);
+    flush(output, style, &mut plain, plain_at..at, raw_at);
+}
+
+/// Adds one literal character to the run of plain text, remembering the
+/// source character the run started at.
+fn push_plain(plain: &mut String, plain_at: &mut usize, at: usize, ch: char) {
+    if plain.is_empty() {
+        *plain_at = at;
+    }
+    plain.push(ch);
+}
+
+/// Flushes the run of plain text as one node: the bytes it draws and the
+/// source characters it was written as.
+fn flush(
+    output: &mut InlineOutput,
+    style: Style,
+    plain: &mut String,
+    raw: Range<usize>,
+    raw_at: &[u32],
+) {
+    if plain.is_empty() {
+        return;
+    }
+    let text = std::mem::take(plain);
+
+    output.push_node(
+        style,
+        text,
+        NodeKind::Text,
+        raw_at[raw.start]..raw_at[raw.end],
+    );
 }
 
 /// How many `marker` characters the run at `at` holds, up to `to`.
@@ -755,9 +914,10 @@ fn copied(chars: &[char], range: Range<usize>) -> String {
 
 /// Copies a code span inside a table cell, unescaping `\|` (an odd run of
 /// backslashes before `|`) per GFM while leaving all other escapes literal.
-fn copied_unescaping_pipes(chars: &[char], range: Range<usize>) -> String {
+fn copied_unescaping_pipes(chars: &[char], range: Range<usize>) -> (String, bool) {
     let slice = &chars[range];
     let mut out = String::with_capacity(slice.len());
+    let mut unescaped = false;
     let mut at = 0;
     while at < slice.len() {
         if slice[at] == '\\' {
@@ -767,6 +927,7 @@ fn copied_unescaping_pipes(chars: &[char], range: Range<usize>) -> String {
                     out.push('\\');
                 }
                 out.push('|');
+                unescaped = true;
                 at += slashes + 1;
                 continue;
             }
@@ -779,7 +940,8 @@ fn copied_unescaping_pipes(chars: &[char], range: Range<usize>) -> String {
         out.push(slice[at]);
         at += 1;
     }
-    out
+
+    (out, unescaped)
 }
 
 /// One output across recursive inline spans. Offsets count rendered UTF-8
@@ -789,6 +951,8 @@ struct InlineOutput {
     line: Line,
     links: Vec<Link>,
     bytes: usize,
+    /// The row's drawing tree, recorded as it is drawn.
+    map: MapBuilder,
     unescape_code_pipes: bool,
     /// Constant-time length updates/reads only, not delimiter-search work.
     #[cfg(test)]
@@ -806,11 +970,27 @@ impl InlineOutput {
         // A line without a marker is one plain run, as `inline` would make it.
         if text.contains(['\\', '`', '*', '_', '[', '<']) {
             let chars: Vec<char> = text.chars().collect();
-            inline(&chars, 0, chars.len(), style, &mut output);
+            let raw_at = offsets(text);
+            inline(&chars, &raw_at, 0, chars.len(), style, &mut output);
         } else if !text.is_empty() {
             output.push(style, text.to_owned());
         }
         output
+    }
+    /// The row's spans, its links, and where its text came from: nothing for a
+    /// row that carries no marker, and nothing past the map's bound.
+    fn finish(self, raw: &str) -> Inline {
+        let shown = self.line.text();
+        let source = self
+            .map
+            .finish(shown.len() as u32, raw.len() as u32)
+            .map(|map| RowSource::parsed(shown, raw, map));
+
+        Inline {
+            line: self.line,
+            links: self.links,
+            source,
+        }
     }
     fn offset(&mut self) -> usize {
         #[cfg(test)]
@@ -819,12 +999,15 @@ impl InlineOutput {
         }
         self.bytes
     }
-    fn take(&mut self, style: Style, plain: &mut String) {
-        if !plain.is_empty() {
-            self.push(style, std::mem::take(plain));
-        }
+    /// Draws `text` and records the source bytes it was written as.
+    fn push_node(&mut self, style: Style, text: String, kind: NodeKind, raw: Range<u32>) {
+        let start = self.bytes as u32;
+        let end = start + text.len() as u32;
+        self.map.node(kind, start..end, raw);
+        self.push(style, text);
     }
-    /// Merges adjacent equal styles, and never revisits a preceding span.
+    /// Merges adjacent equal styles, and never revisits a preceding span. Two
+    /// runs share a span only when both are chrome.
     fn push(&mut self, style: Style, text: String) {
         self.bytes += text.len();
         #[cfg(test)]
@@ -832,10 +1015,24 @@ impl InlineOutput {
             self.length_ops += 1;
         }
         match self.line.spans.last_mut() {
-            Some((last, held)) if *last == style => held.push_str(&text),
-            _ => self.line.spans.push((style, text)),
+            Some(last) if last.joins(style, None) => last.text.push_str(&text),
+            _ => self.line.spans.push(Span::of(style, text)),
         }
     }
+}
+
+/// Each character's byte offset in `text`, then its length: one walk, so the
+/// positions the scan records convert to bytes once for the whole row.
+fn offsets(text: &str) -> Vec<u32> {
+    let mut offsets = Vec::with_capacity(text.chars().count() + 1);
+    let mut at = 0;
+    for ch in text.chars() {
+        offsets.push(at);
+        at += ch.len_utf8() as u32;
+    }
+    offsets.push(at);
+
+    offsets
 }
 
 #[cfg(test)]

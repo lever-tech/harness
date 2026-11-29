@@ -117,7 +117,7 @@ fn faults_and_questions() {
         text(narrow.clone()),
         "fault ·\nDiskFull:\ncannot write\nallow? rm\nreport\noutside\nworkspace"
     );
-    assert_eq!(narrow[0].spans[0].0, Style::Fault);
+    assert_eq!(narrow[0].spans[0].style, Style::Fault);
 
     mirror.status = None;
     let live = Live::new(&mirror, 2000);

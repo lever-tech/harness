@@ -1,7 +1,11 @@
 //! Terminal lines: escaped text, and the row a transcript holds before any
 //! width is known.
-use super::width::columns;
+use super::{
+    source::{RowSource, Slot},
+    width::columns,
+};
 use lh_core::text;
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 /// What a span is for. It says nothing of how it looks: a theme gives each
 /// role its look, and the terminal and a page each draw that their own way.
@@ -80,7 +84,8 @@ pub enum RowKind {
         level: u8,
     },
     List {
-        depth: u8,
+        /// The spaces the marker stands after, as written.
+        indent: u8,
         ordered: bool,
         marker: String,
     },
@@ -104,6 +109,9 @@ pub enum RowKind {
 pub struct Cell {
     pub line: Line,
     pub links: Vec<Link>,
+    /// Where its text came from, moved into the layout's `RowSource` when the
+    /// cell is placed: transport, never a second stored copy.
+    pub source: Option<RowSource>,
 }
 /// One transcript row, before any width is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +120,9 @@ pub struct Row {
     pub line: Line,
     /// Byte ranges of `line.text()`, covering the label only.
     pub links: Vec<Link>,
+    /// Where its text came from, moved into the layout's `RowSource` when the
+    /// row is placed: transport, never a second stored copy.
+    pub source: Option<RowSource>,
 }
 impl Row {
     pub fn new(kind: RowKind, line: Line) -> Self {
@@ -119,17 +130,80 @@ impl Row {
             kind,
             line,
             links: Vec::new(),
+            source: None,
         }
+    }
+    /// The row with where its text came from.
+    pub fn sourced(mut self, source: RowSource) -> Self {
+        self.source = Some(source);
+        self
     }
     pub fn text(&self) -> String {
         self.line.text()
     }
 }
 
+/// One run of a row, and where its columns copy from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub style: Style,
+    pub text: String,
+    /// `None` for chrome: a gutter, a box's edge, padding, a spinner mark.
+    pub slot: Option<Slot>,
+}
+impl Span {
+    /// A run that is drawn only: chrome, or text whose source is the row.
+    pub fn of(style: Style, text: impl Into<String>) -> Self {
+        Self {
+            style,
+            text: text.into(),
+            slot: None,
+        }
+    }
+    /// A run whose columns are bytes of `row`'s drawn text.
+    pub fn at(style: Style, text: impl Into<String>, row: &Arc<RowSource>, at: u32) -> Self {
+        Self {
+            style,
+            text: text.into(),
+            slot: Some(Slot {
+                row: row.clone(),
+                at,
+            }),
+        }
+    }
+    /// The same run cut to `from..to` of its own text, in `style`.
+    fn part(&self, from: usize, to: usize, style: Style) -> Self {
+        Self {
+            style,
+            text: self.text[from..to].to_owned(),
+            slot: self.slot.as_ref().map(|slot| Slot {
+                row: slot.row.clone(),
+                at: slot.at + from as u32,
+            }),
+        }
+    }
+    /// Whether `text` continues this run: same style, same row, and a byte
+    /// position that abuts it. A chrome run never absorbs a sourced one.
+    pub(crate) fn joins(&self, style: Style, slot: Option<&Slot>) -> bool {
+        if self.style != style {
+            return false;
+        }
+
+        match (&self.slot, slot) {
+            (None, None) => true,
+            (Some(held), Some(next)) => {
+                Arc::ptr_eq(&held.row, &next.row)
+                    && next.at as usize == held.at as usize + self.text.len()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// One terminal line, already escaped, as styled spans, on a ground.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Line {
-    pub spans: Vec<(Style, String)>,
+    pub spans: Vec<Span>,
     /// The role whose ground the row stands on: its background runs the
     /// row's whole width, and a span that names no color takes its own.
     pub paper: Option<Style>,
@@ -143,7 +217,7 @@ impl Line {
     /// The text is used as given, so it must be escaped already.
     pub fn raw(style: Style, text: String) -> Self {
         Self {
-            spans: vec![(style, text)],
+            spans: vec![Span::of(style, text)],
             paper: None,
             dim: false,
         }
@@ -153,15 +227,15 @@ impl Line {
         let mut line = Self::default();
         for (index, part) in parts.into_iter().enumerate() {
             if index > 0 {
-                line.spans.push((Style::Muted, " · ".into()));
+                line.spans.push(Span::of(Style::Muted, " · "));
             }
-            line.spans.push(part);
+            line.spans.push(Span::of(part.0, part.1));
         }
         line
     }
     /// Appends one span of text that is escaped already.
     pub fn and(mut self, style: Style, text: String) -> Self {
-        self.spans.push((style, text));
+        self.spans.push(Span::of(style, text));
         self
     }
     /// The row on this role's ground, its background across the whole width.
@@ -175,19 +249,49 @@ impl Line {
         self
     }
     pub fn text(&self) -> String {
-        self.spans.iter().map(|(_, text)| text.as_str()).collect()
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+    /// This row's text is its own source: a tool head, a notice, a fence's
+    /// rows, a prompt. Every span is slotted against one row source.
+    ///
+    /// Chrome that must stay uncopyable is joined *after* owning: a row built
+    /// from owned parts keeps its separator and its padding slotless.
+    pub fn own(self, index: u32) -> Line {
+        let row = Arc::new(RowSource::own(self.text()).at(index));
+        let mut at = 0;
+        let spans = self
+            .spans
+            .into_iter()
+            .map(|span| {
+                let held = Slot {
+                    row: row.clone(),
+                    at,
+                };
+                at += span.text.len() as u32;
+                Span {
+                    slot: Some(held),
+                    ..span
+                }
+            })
+            .collect();
+
+        Line {
+            spans,
+            paper: self.paper,
+            dim: self.dim,
+        }
     }
     /// Trims the line to the longest prefix that fits in `width` columns.
     pub fn clip(mut self, width: usize) -> Self {
         let text = self.text();
         let end = clip_end(&text, width);
         let mut at = 0;
-        for (_, text) in &mut self.spans {
-            let keep = end.saturating_sub(at).min(text.len());
-            at += text.len();
-            text.truncate(keep);
+        for span in &mut self.spans {
+            let keep = end.saturating_sub(at).min(span.text.len());
+            at += span.text.len();
+            span.text.truncate(keep);
         }
-        self.spans.retain(|(_, text)| !text.is_empty());
+        self.spans.retain(|span| !span.text.is_empty());
         self
     }
     pub fn wrap(&self, width: usize) -> Vec<Line> {
@@ -204,6 +308,151 @@ impl Line {
     pub fn rows(&self, width: usize) -> usize {
         self.wrap_range(width, 0..0, |_, _| {}).1
     }
+    /// The display columns this screen row draws of `row`, when it is slotted
+    /// from it: the inverse of `runs`, for a highlight. Columns snap out to
+    /// whole display clusters, so no highlight ever halves one.
+    pub fn columns_of(&self, row: &Arc<RowSource>, bytes: Range<u32>) -> Option<Range<usize>> {
+        let (_, seams) = self.seams();
+        let mut covered: Option<(usize, usize)> = None;
+        let mut at = 0;
+        for span in &self.spans {
+            let end = at + span.text.len();
+            if let Some(slot) = &span.slot
+                && Arc::ptr_eq(&slot.row, row)
+            {
+                let base = slot.at as usize;
+                let from = base.max(bytes.start as usize);
+                let to = (base + span.text.len()).min(bytes.end as usize);
+                if from < to {
+                    let lo = at + (from - base);
+                    let hi = at + (to - base);
+                    covered = Some(match covered {
+                        None => (lo, hi),
+                        Some((first, last)) => (first.min(lo), last.max(hi)),
+                    });
+                }
+            }
+            at = end;
+        }
+        let (from, to) = covered?;
+
+        Some(column_at(&seams, from)..column_at_end(&seams, to))
+    }
+    /// The slot at display column `column`, and the byte of its row's drawn
+    /// text there. Chrome resolves forward to the text that follows it, and a
+    /// column past the row's text to the last text it holds.
+    pub fn source_at(&self, column: usize) -> Option<(&Arc<RowSource>, u32)> {
+        let (_, seams) = self.seams();
+        let byte = seam_from(&seams, column);
+        let mut at = 0;
+        let mut before = None;
+        for span in &self.spans {
+            let end = at + span.text.len();
+            if let Some(slot) = &span.slot {
+                if byte < end {
+                    let from = byte.max(at).min(end);
+                    return Some((&slot.row, slot.at + (from - at) as u32));
+                }
+                before = Some((&slot.row, slot.at + span.text.len() as u32));
+            }
+            at = end;
+        }
+
+        before
+    }
+    /// Reports the source runs of `columns` in order: each is one logical row
+    /// and the bytes of its drawn text the columns show. Chrome between two
+    /// runs is a gap, never text.
+    pub fn runs(&self, columns: Range<usize>, mut each: impl FnMut(&Arc<RowSource>, Range<u32>)) {
+        if columns.start >= columns.end {
+            return;
+        }
+        let (_, seams) = self.seams();
+        let from = seam_from(&seams, columns.start);
+        let to = seam_to(&seams, columns.end);
+        if from >= to {
+            return;
+        }
+
+        let mut at = 0;
+        for span in &self.spans {
+            let end = at + span.text.len();
+            let low = from.max(at);
+            let high = to.min(end);
+            if low < high
+                && let Some(slot) = &span.slot
+            {
+                let base = slot.at + (low - at) as u32;
+                each(&slot.row, base..base + (high - low) as u32);
+            }
+            at = end;
+            if at >= to {
+                break;
+            }
+        }
+    }
+    /// The logical row this screen row draws, and the bytes of its drawn text
+    /// covered here, when every byte of it comes from one row. A screen row
+    /// that draws several rows' columns, as a boxed table does, reports none:
+    /// `runs` is the exact answer there.
+    pub fn coverage(&self) -> Option<(u32, Range<u32>)> {
+        let mut row: Option<&Arc<RowSource>> = None;
+        let mut from = u32::MAX;
+        let mut to = 0;
+        for span in &self.spans {
+            let Some(slot) = &span.slot else {
+                continue;
+            };
+            match row {
+                None => row = Some(&slot.row),
+                Some(held) if Arc::ptr_eq(held, &slot.row) => {}
+                Some(_) => return None,
+            }
+            from = from.min(slot.at);
+            to = to.max(slot.at + span.text.len() as u32);
+        }
+
+        row.map(|row| (row.index, from..to))
+    }
+    /// The same row with `from_col..to_col` on the selection ground, split at
+    /// display cluster seams so no cluster is ever halved.
+    pub fn selected(&self, from_col: usize, to_col: usize) -> Line {
+        if from_col >= to_col {
+            return self.clone();
+        }
+        let (_, seams) = self.seams();
+        let from = seam_from(&seams, from_col);
+        let to = seam_to(&seams, to_col);
+        if from >= to {
+            return self.clone();
+        }
+
+        let mut spans = Vec::with_capacity(self.spans.len() + 2);
+        let mut at = 0;
+        for span in &self.spans {
+            let end = at + span.text.len();
+            let low = from.max(at);
+            let high = to.min(end);
+            if low >= high {
+                spans.push(span.clone());
+            } else {
+                if at < low {
+                    spans.push(span.part(0, low - at, span.style));
+                }
+                spans.push(span.part(low - at, high - at, Style::Selection));
+                if high < end {
+                    spans.push(span.part(high - at, end - at, span.style));
+                }
+            }
+            at = end;
+        }
+
+        Line {
+            spans,
+            paper: self.paper,
+            dim: self.dim,
+        }
+    }
     /// Full-layout callers collect every start. Viewport and copy callers
     /// keep sparse source/selected-row geometry through `wrap_range` below.
     #[cfg(test)]
@@ -219,7 +468,7 @@ impl Line {
     pub(crate) fn wrap_range(
         &self,
         width: usize,
-        requested: std::ops::Range<usize>,
+        requested: Range<usize>,
         started: impl FnMut(usize, usize),
     ) -> (Vec<Line>, usize) {
         self.wrap_with(width, None, requested, started)
@@ -228,7 +477,7 @@ impl Line {
         &self,
         width: usize,
         hang: Option<usize>,
-        requested: std::ops::Range<usize>,
+        requested: Range<usize>,
         mut started: impl FnMut(usize, usize),
     ) -> (Vec<Line>, usize) {
         let text = self.text();
@@ -260,9 +509,9 @@ impl Line {
         } else {
             self.spans
                 .iter()
-                .scan(0, |at, (_, text)| {
+                .scan(0, |at, span| {
                     let start = *at;
-                    *at += text.len();
+                    *at += span.text.len();
                     Some(start)
                 })
                 .collect()
@@ -289,7 +538,9 @@ impl Line {
                     dim: self.dim,
                     ..Line::default()
                 },
-                None => self.slice(0..indent),
+                // A continuation indent is drawn, not written: it carries no
+                // slot, so joining the row back never repeats it.
+                None => self.slice(0..indent).unslotted(),
             });
         };
 
@@ -353,36 +604,55 @@ impl Line {
         }
         (rows, index + 1)
     }
-    fn append_range(&self, row: &mut Line, range: std::ops::Range<usize>, starts: &[usize]) {
+    fn append_range(&self, row: &mut Line, range: Range<usize>, starts: &[usize]) {
         let first = starts
             .partition_point(|at| *at <= range.start)
             .saturating_sub(1);
         let mut at = starts.get(first).copied().unwrap_or(0);
-        for (style, text) in self.spans.iter().skip(first) {
-            let from = range.start.saturating_sub(at).min(text.len());
-            let to = range.end.saturating_sub(at).min(text.len());
+        for span in self.spans.iter().skip(first) {
+            let from = range.start.saturating_sub(at).min(span.text.len());
+            let to = range.end.saturating_sub(at).min(span.text.len());
             if from < to {
+                let text = &span.text[from..to];
+                let slot = span.slot.as_ref().map(|slot| Slot {
+                    row: slot.row.clone(),
+                    at: slot.at + from as u32,
+                });
                 match row.spans.last_mut() {
-                    Some((last, run)) if last == style => run.push_str(&text[from..to]),
-                    _ => row.spans.push((*style, text[from..to].to_owned())),
+                    Some(last) if last.joins(span.style, slot.as_ref()) => {
+                        last.text.push_str(text);
+                    }
+                    _ => row.spans.push(Span {
+                        style: span.style,
+                        text: text.to_owned(),
+                        slot,
+                    }),
                 }
             }
-            at += text.len();
+            at += span.text.len();
             if at >= range.end {
                 break;
             }
         }
     }
-    fn slice(&self, range: std::ops::Range<usize>) -> Line {
+    fn slice(&self, range: Range<usize>) -> Line {
         let mut out = Vec::new();
         let mut at = 0;
-        for (style, text) in &self.spans {
-            let from = range.start.saturating_sub(at).min(text.len());
-            let to = range.end.saturating_sub(at).min(text.len());
+        for span in &self.spans {
+            let from = range.start.saturating_sub(at).min(span.text.len());
+            let to = range.end.saturating_sub(at).min(span.text.len());
             if from < to {
-                out.push((*style, text[from..to].to_owned()));
+                let slot = span.slot.as_ref().map(|slot| Slot {
+                    row: slot.row.clone(),
+                    at: slot.at + from as u32,
+                });
+                out.push(Span {
+                    style: span.style,
+                    text: span.text[from..to].to_owned(),
+                    slot,
+                });
             }
-            at += text.len();
+            at += span.text.len();
             if at >= range.end {
                 break;
             }
@@ -393,6 +663,90 @@ impl Line {
             dim: self.dim,
         }
     }
+    /// The same spans with no provenance: chrome, or a continuation indent
+    /// that is drawn but was never written.
+    fn unslotted(mut self) -> Line {
+        for span in &mut self.spans {
+            span.slot = None;
+        }
+        self
+    }
+    /// The row's whole text without a copy when it is one span.
+    fn whole(&self) -> Cow<'_, str> {
+        match self.spans.as_slice() {
+            [] => Cow::Borrowed(""),
+            [span] => Cow::Borrowed(span.text.as_str()),
+            _ => Cow::Owned(self.text()),
+        }
+    }
+    /// One walk over the row's whole text: each display cluster's first byte,
+    /// with the column it starts at, and the row's end after the last.
+    ///
+    /// The walk is over the whole row, not over each span, because a span may
+    /// start inside a cluster (`e` then `\u{301}`): columns follow the screen,
+    /// which draws clusters whole.
+    fn seams(&self) -> (Cow<'_, str>, Vec<Seam>) {
+        let text = self.whole();
+        let mut seams = Vec::new();
+        let mut byte = 0;
+        let mut column = 0;
+        for cluster in crate::width::clusters(&text) {
+            seams.push(Seam { byte, column });
+            byte += cluster.len();
+            column += columns(cluster);
+        }
+        seams.push(Seam { byte, column });
+
+        (text, seams)
+    }
+}
+
+/// One display cluster of a row: the byte it starts at, and the column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seam {
+    byte: usize,
+    column: usize,
+}
+
+/// The cluster a display column falls in: the last one starting at or before
+/// it, with a zero-width cluster counted where it stands.
+fn seam_at(seams: &[Seam], column: usize) -> usize {
+    let last = seams.len().saturating_sub(1);
+    let mut at = seams
+        .partition_point(|seam| seam.column <= column)
+        .saturating_sub(1);
+    while at > 0 && seams[at - 1].column == seams[at].column {
+        at -= 1;
+    }
+
+    at.min(last)
+}
+/// The byte a display column starts at, snapped down to its cluster.
+fn seam_from(seams: &[Seam], column: usize) -> usize {
+    seams[seam_at(seams, column)].byte
+}
+/// The byte a display column ends at, snapped up to its cluster: the first
+/// seam at or after it, so a column inside a wide cluster ends after it.
+fn seam_to(seams: &[Seam], column: usize) -> usize {
+    let at = seams.partition_point(|seam| seam.column < column);
+
+    seams[at.min(seams.len().saturating_sub(1))].byte
+}
+/// The column a byte starts at, snapped down to its cluster.
+fn column_at(seams: &[Seam], byte: usize) -> usize {
+    let last = seams.len().saturating_sub(1);
+    let at = seams
+        .partition_point(|seam| seam.byte <= byte)
+        .saturating_sub(1);
+
+    seams[at.min(last)].column
+}
+/// The column a byte ends at, snapped up to its cluster.
+fn column_at_end(seams: &[Seam], byte: usize) -> usize {
+    let last = seams.len().saturating_sub(1);
+    let at = seams.partition_point(|seam| seam.byte < byte);
+
+    seams[at.min(last)].column
 }
 
 /// Borrow unchanged display text; allocate only when the shared escape policy
@@ -421,9 +775,9 @@ fn shown(ch: char, out: &mut String) {
 }
 
 fn trim_gap(line: &mut Line) {
-    while let Some((_, text)) = line.spans.last_mut() {
-        text.truncate(text.trim_end_matches(' ').len());
-        if !text.is_empty() {
+    while let Some(span) = line.spans.last_mut() {
+        span.text.truncate(span.text.trim_end_matches(' ').len());
+        if !span.text.is_empty() {
             break;
         }
         line.spans.pop();

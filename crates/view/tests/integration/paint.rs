@@ -1,7 +1,11 @@
-//! Painting never owns folds, scrolling or an extra cursor glyph.
-use lh_front::{Line, line::Style, width::columns};
+//! Painting never owns folds, scrolling or a cursor glyph.
+use lh_front::{
+    Line,
+    line::{Span, Style},
+    width::columns,
+};
 use lh_view::{
-    outline::{Block, Content, Outline, Shape, Step},
+    outline::{Block, Content, Outline, Shape},
     paint::paint,
 };
 
@@ -51,7 +55,7 @@ fn block(key: u8, depth: usize, shape: Shape) -> Block<u8> {
 
 /// All six visible gutter forms come from the outline, with depth counted once.
 #[test]
-fn gutters_and_cursor() {
+fn gutters() {
     let blocks = [
         block(1, 0, Shape::Plain),
         block(2, 0, Shape::Leaf { open: true }),
@@ -63,8 +67,7 @@ fn gutters_and_cursor() {
     ];
     let mut outline = Outline::default();
     outline.lay(&blocks, &Words, 40, 30);
-    outline.step(Step::Last);
-    let screen = paint(&outline, 30, true);
+    let screen = paint(&outline, 30, &[]);
     let words: Vec<_> = screen.iter().map(Line::text).collect();
 
     assert_eq!(
@@ -91,22 +94,17 @@ fn gutters_and_cursor() {
         ]
     );
     assert!(words[18..].iter().all(String::is_empty));
-    assert_eq!(screen[16].spans[0], (Style::Chrome, "▸ ".into()));
-    assert_eq!(screen[16].spans[1].0, Style::Text);
-    assert_eq!(screen[17].spans[0], (Style::Chrome, "  ".into()));
-    assert_eq!(screen[17].spans[1].0, Style::Code);
-    assert!(!screen[16].dim);
-    assert!(!screen[17].dim);
-    assert!(screen[0].dim);
-    assert!(screen[1].dim);
-    assert!(!screen[2].dim);
-    assert!(screen[3].dim);
-    assert_eq!(screen[1].spans[1].0, Style::Code);
+    assert_eq!(screen[16].spans[0], Span::of(Style::Chrome, "▸ "));
+    assert_eq!(screen[16].spans[1].style, Style::Text);
+    assert_eq!(screen[17].spans[0], Span::of(Style::Chrome, "  "));
+    assert_eq!(screen[17].spans[1].style, Style::Code);
+    assert_eq!(screen[1].spans[1].style, Style::Code);
+    assert!(screen.iter().all(|line| !line.dim));
     assert!(
         screen
             .iter()
             .flat_map(|line| &line.spans)
-            .all(|(style, _)| *style != Style::Selection)
+            .all(|span| span.style != Style::Selection)
     );
 }
 
@@ -114,40 +112,29 @@ fn gutters_and_cursor() {
 #[test]
 fn exact_height() {
     let mut outline = Outline::<u8, Line>::default();
-    assert_eq!(paint(&outline, 0, false).len(), 0);
-    let empty = paint(&outline, 4, false);
+    assert_eq!(paint(&outline, 0, &[]).len(), 0);
+    let empty = paint(&outline, 4, &[]);
     assert_eq!(empty.len(), 4);
     assert!(empty.iter().all(|line| line.text().is_empty()));
 
     outline.lay(&[block(1, 0, Shape::Plain)], &Words, 40, 4);
-    assert_eq!(paint(&outline, 0, false).len(), 0);
-    assert_eq!(paint(&outline, 1, false)[0].text(), "item 1");
+    assert_eq!(paint(&outline, 0, &[]).len(), 0);
+    assert_eq!(paint(&outline, 1, &[])[0].text(), "item 1");
     assert_eq!(outline.screen().len(), 2);
 }
 
 #[test]
-fn a_focused_plain_row_keeps_its_paper_and_position_while_dimming_unfocused_rows() {
+fn a_papered_row_keeps_its_paper_and_position() {
     let blocks = [block(1, 0, Shape::Plain), block(2, 0, Shape::Plain)];
     let mut outline = Outline::default();
     outline.lay(&blocks, &Papered, 40, 4);
 
-    // Without a cursor nothing is dimmed.
-    let screen = paint(&outline, 4, true);
+    let screen = paint(&outline, 4, &[]);
     assert_eq!(screen[0].paper, Some(Style::Paper));
+    assert_eq!(screen[0].text(), "asked");
+    assert_eq!(screen[2].paper, Some(Style::Paper));
+    assert_eq!(screen[2].text(), "asked");
     assert!(screen.iter().all(|line| !line.dim));
-
-    outline.step(Step::First);
-    let unfocused = paint(&outline, 4, false);
-    assert_eq!(unfocused[0].paper, Some(Style::Paper));
-    assert!(unfocused.iter().all(|line| !line.dim));
-
-    let focused = paint(&outline, 4, true);
-    assert_eq!(focused[0].paper, Some(Style::Paper));
-    assert_eq!(focused[0].text(), "asked");
-    assert!(!focused[0].dim);
-    assert!(!focused[1].dim);
-    assert!(focused[2].dim);
-    assert_eq!(focused[2].text(), "asked");
 }
 
 struct Wrapped;
@@ -169,35 +156,30 @@ impl Content<u8> for Wrapped {
 }
 
 #[test]
-fn focusing_plain_rows_never_shifts_or_rewraps_at_any_width() {
+fn plain_rows_never_shift_or_rewrap_at_any_width() {
     let blocks = [block(1, 0, Shape::Plain), block(2, 0, Shape::Plain)];
 
     let mut outline = Outline::default();
     outline.lay(&blocks, &Wrapped, 10, 8);
-    let before: Vec<_> = paint(&outline, 8, false)
+    let before: Vec<_> = paint(&outline, 8, &[])
         .into_iter()
         .map(|line| line.text())
         .collect();
 
-    outline.step(Step::First);
     outline.lay(&blocks, &Wrapped, 10, 8);
-    let screen = paint(&outline, 8, true);
+    let screen = paint(&outline, 8, &[]);
     let after: Vec<_> = screen.iter().map(Line::text).collect();
 
     assert_eq!(before, after);
     assert_eq!(screen[0].text(), "abcdefghij");
-    assert!(!screen[0].dim);
-    assert!(!screen[1].dim);
     assert_eq!(screen[2].text(), "abcdefghij");
-    assert!(screen[2].dim);
 
     // Narrow widths (0, 1, 2): never exceed width or shift plain text.
     for width in [0usize, 1, 2] {
         let mut narrow = Outline::default();
         narrow.lay(&[block(1, 0, Shape::Plain)], &Wrapped, width, 12);
-        narrow.step(Step::First);
 
-        let lines = paint(&narrow, 12, true);
+        let lines = paint(&narrow, 12, &[]);
         for line in &lines {
             assert!(
                 columns(&line.text()) <= width,
@@ -213,4 +195,68 @@ fn focusing_plain_rows_never_shifts_or_rewraps_at_any_width() {
             assert_eq!(lines[0].text(), "ab");
         }
     }
+}
+
+/// A block whose one row is its own source, so a mark can be read back.
+struct Sourced;
+
+impl Content<u8> for Sourced {
+    type Line = Line;
+
+    fn head(&self, _key: &u8, _width: usize) -> Vec<Line> {
+        vec![Line::new(Style::Text, "sourced").own(0)]
+    }
+
+    fn body(&self, _key: &u8, _width: usize) -> Vec<Line> {
+        Vec::new()
+    }
+}
+
+/// The spans of `line` that a mark covered, in the order they are drawn.
+fn covered(line: &Line) -> Vec<&str> {
+    line.spans
+        .iter()
+        .filter(|span| span.style == Style::Selection)
+        .map(|span| span.text.as_str())
+        .collect()
+}
+
+/// A mark counts its columns from the content, never from the left edge of
+/// the screen: the gutter a deeper row stands behind is not selected.
+#[test]
+fn a_mark_is_content_relative_and_never_covers_the_gutter() {
+    let blocks = [
+        block(1, 0, Shape::Group { open: true }),
+        block(2, 1, Shape::Plain),
+    ];
+    let mut outline = Outline::default();
+    outline.lay(&blocks, &Sourced, 40, 6);
+
+    let plain = paint(&outline, 6, &[]);
+    let at = plain
+        .iter()
+        .position(|line| line.text().ends_with("sourced"))
+        .expect("the deeper row is drawn");
+    assert!(
+        plain[at].text().len() > "sourced".len(),
+        "the row stands behind a gutter: {:?}",
+        plain[at].text()
+    );
+
+    let mut marks = vec![None; 6];
+    marks[at] = Some(0..7);
+    let painted = paint(&outline, 6, &marks);
+    assert_eq!(
+        painted[at].text(),
+        plain[at].text(),
+        "a mark rewrites nothing"
+    );
+    assert_eq!(covered(&painted[at]), ["sourced"], "the content only");
+
+    marks[at] = Some(0..3);
+    let painted = paint(&outline, 6, &marks);
+    assert_eq!(covered(&painted[at]), ["sou"], "columns from the content");
+    assert!(painted.iter().enumerate().all(|(row, line)| {
+        row == at || line.spans.iter().all(|span| span.style != Style::Selection)
+    }));
 }

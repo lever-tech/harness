@@ -4,6 +4,7 @@ pub mod border;
 pub mod keys;
 pub mod line;
 pub mod markdown;
+pub mod source;
 pub mod theme;
 pub mod width;
 

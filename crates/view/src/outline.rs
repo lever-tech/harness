@@ -1,10 +1,11 @@
-//! One tree on screen: what is folded, where the cursor is, and which rows
-//! show.
+//! One tree on screen: what is folded, where the reading position is, and
+//! which rows show.
 //!
 //! Its owner describes the tree as [`Block`]s in reading order, each with a
 //! depth, and supplies their lines through [`Content`]. The outline keeps
-//! what the person did to it by key: a block that moves, grows or is read
-//! in again stays folded, selected and in place.
+//! what the person did to it: a block that moves, grows or is read in again
+//! stays folded and in place, and the block the screen begins with is what
+//! the person is reading.
 //!
 //! Three shapes make every tree lh shows:
 //!
@@ -13,8 +14,8 @@
 //! - group: a summary, then its children when open (the calls between two
 //!   answers, what a rewind left behind).
 //!
-//! Only a chevron discloses its item. Branches and rails mark the tree;
-//! the rest of a row belongs to its block.
+//! Branches and rails mark the tree; the rest of a row belongs to its
+//! block, and a press anywhere on a head row is a press on that block.
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -163,7 +164,6 @@ struct Lines<L> {
 pub struct Outline<K, L> {
     /// Blocks the person set against their shape's default.
     toggled: BTreeSet<K>,
-    cursor: Option<K>,
     scroll: Scroll<K>,
     lines: BTreeMap<K, Lines<L>>,
     rows: Vec<Row<K, L>>,
@@ -175,7 +175,6 @@ impl<K: Copy + Ord, L> Default for Outline<K, L> {
     fn default() -> Self {
         Self {
             toggled: BTreeSet::new(),
-            cursor: None,
             scroll: Scroll::Follow,
             lines: BTreeMap::new(),
             rows: Vec::new(),
@@ -185,20 +184,8 @@ impl<K: Copy + Ord, L> Default for Outline<K, L> {
     }
 }
 
-/// A step of the cursor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step {
-    Up,
-    Down,
-    First,
-    Last,
-    /// Out of the group this block is in: the group closes and holds the
-    /// cursor. Lay out again afterwards.
-    Out,
-}
-
 impl<K: Copy + Ord, L> Outline<K, L> {
-    /// Discard content caches; the next lay refreshes lines, retaining folds, cursor and scroll.
+    /// Discard content caches; the next lay refreshes lines, retaining folds and scroll.
     pub fn invalidate_lines(&mut self) {
         self.lines.clear();
     }
@@ -233,9 +220,6 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             && let Some(to) = to
         {
             self.toggled.insert(to);
-        }
-        if self.cursor == Some(from) {
-            self.cursor = to;
         }
         if let Scroll::Pin { key, part, at } = self.scroll
             && key == from
@@ -405,12 +389,9 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         default != self.toggled.contains(&block.key)
     }
 
-    /// A closed group hides `key`: a cursor or a pin on it is on the group
-    /// from now on, so closing never loses the place.
+    /// A closed group hides `key`: a pin on it is on the group from now on,
+    /// so closing never loses the place.
     fn stand_in(&mut self, key: K, group: K, top: usize) {
-        if self.cursor == Some(key) {
-            self.cursor = Some(group);
-        }
         if let Scroll::Pin {
             key: pinned, at, ..
         } = self.scroll
@@ -441,14 +422,8 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             .map(|index| index.saturating_sub(top))
     }
 
-    /// A cursor on what is no longer in the layout is dropped; a pin on a
-    /// part that went moves to the head that stands for it.
+    /// A pin on a part that went moves to the head that stands for it.
     fn settle(&mut self, held: Option<usize>) {
-        if let Some(key) = self.cursor
-            && self.index(key, Part::Head(0)).is_none()
-        {
-            self.cursor = None;
-        }
         if let Scroll::Pin { key, part, at } = self.scroll
             && self.index(key, part).is_none()
         {
@@ -516,10 +491,6 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         self.scroll == Scroll::Follow
     }
 
-    pub fn cursor(&self) -> Option<K> {
-        self.cursor
-    }
-
     /// Moves the rows by `lines`, down the tree when positive. At the end
     /// it follows again.
     pub fn scroll(&mut self, lines: isize) {
@@ -574,140 +545,58 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             return None;
         }
 
-        let gutter = row.gutter();
-        let on_glyph = gutter >= 2 && (gutter - 2..gutter).contains(&x);
-
-        if on_glyph && matches!(row.glyph, Glyph::Closed | Glyph::Open) {
-            return Some(Hit::Fold(key));
-        }
-
-        Some(Hit::Block {
+        Some(Hit {
             key,
             part: row.part,
-            column: x.saturating_sub(gutter),
+            column: x.saturating_sub(row.gutter()),
         })
     }
 
-    /// Moves the cursor from block to block, and brings it on screen.
-    pub fn step(&mut self, step: Step) {
-        let mut blocks: Vec<K> = Vec::new();
-        for row in &self.rows {
-            if let Some(key) = row.key
-                && row.part != Part::Gap
-                && blocks.last() != Some(&key)
-            {
-                blocks.push(key);
-            }
+    /// Puts the head of `key` at the top of the screen: that block is what
+    /// the person is reading from now on. An unknown key does nothing.
+    pub fn show(&mut self, key: K) {
+        if let Some(index) = self.index(key, Part::Head(0)) {
+            self.pin(index, 0);
         }
-        if blocks.is_empty() {
-            return;
-        }
+    }
 
-        // Without a cursor, a step starts from what is on screen.
-        let at = (self.cursor)
-            .and_then(|cursor| blocks.iter().position(|key| *key == cursor))
-            .map(|at| at as isize);
-        let edge = |from_top: bool| {
-            let mut keys = self
-                .screen()
-                .iter()
-                .filter_map(|row| (row.part != Part::Gap).then_some(row.key).flatten());
-            let row = if from_top {
-                keys.next()
-            } else {
-                keys.next_back()
-            };
-            let at = row.and_then(|row| blocks.iter().position(|key| *key == row));
-            at.unwrap_or(0) as isize
-        };
-        let last = blocks.len() as isize - 1;
+    /// Puts the first row of the layout at the top: the beginning of the
+    /// history, with the rows a page adds later coming above it. A pin
+    /// would stand on the row it named; an index is what walking back needs.
+    pub fn start(&mut self) {
+        self.scroll = Scroll::Top(0);
+    }
 
-        let to = match (step, at) {
-            (Step::First, _) => 0,
-            (Step::Last, _) => last,
-            (Step::Up, Some(at)) => at - 1,
-            (Step::Down, Some(at)) => at + 1,
-            (Step::Up, None) => edge(false),
-            (Step::Down, None) => edge(true),
-            (Step::Out, at) => {
-                let from = at.unwrap_or(0).clamp(0, last) as usize;
-                let under = (self.rows.iter())
-                    .find(|row| row.key == Some(blocks[from]))
-                    .and_then(|row| row.parent);
-
-                match under {
-                    // Its children show, so it is open: this closes it.
-                    Some(group) => {
-                        self.toggle(group);
-                        self.cursor = Some(group);
-                        return;
-                    }
-                    None => from as isize,
-                }
-            }
-        };
-
-        let key = blocks[to.clamp(0, last) as usize];
-        self.go(key);
-        if step == Step::First
-            && self.top() > 0
-            && self.block_end(key).is_some_and(|end| end < self.height)
+    /// The block the screen begins with: the first row on screen that
+    /// belongs to one, past any banner row and the blank row between two
+    /// blocks. This is the block a person is reading, and what the verbs
+    /// that act on "this one" act on.
+    pub fn here(&self) -> Option<K> {
+        // A pin names the block the person asked for. Where the screen ends
+        // before that row reaches the top, it is still what they asked for,
+        // and the next jump must start after it.
+        if let Scroll::Pin {
+            key,
+            part: Part::Head(0),
+            at: 0,
+        } = self.scroll
+            && self.index(key, Part::Head(0)).is_some()
         {
-            self.pin(0, 0);
+            return Some(key);
         }
-    }
 
-    /// Selects a visible block and brings it on screen; an unknown key does nothing.
-    pub fn go(&mut self, key: K) {
-        if self.index(key, Part::Head(0)).is_some() {
-            self.cursor = Some(key);
-            self.reveal(key);
-        }
-    }
-
-    fn block_end(&self, key: K) -> Option<usize> {
-        let first = self.index(key, Part::Head(0))?;
-        let count = (self.rows.iter())
-            .filter(|row| row.key == Some(key) && row.part != Part::Gap)
-            .count();
-
-        Some(first + count.saturating_sub(1))
-    }
-
-    /// Brings the head of `key` on screen, moving the rows as little as
-    /// that takes.
-    fn reveal(&mut self, key: K) {
-        let Some(first) = self.index(key, Part::Head(0)) else {
-            return;
-        };
-        let Some(last) = self.block_end(key) else {
-            return;
-        };
-
-        let top = self.top();
-        let bottom = top + self.height.saturating_sub(1);
-
-        if first < top {
-            self.pin(first, 0);
-        } else if last > bottom {
-            // A block taller than the screen shows from its head.
-            let at = (self.height.saturating_sub(1)).saturating_sub(last - first);
-            self.pin(first, at);
-
-            if last + 1 == self.rows.len() && first >= self.last_top() {
-                self.scroll = Scroll::Follow;
-            }
-        }
+        (self.screen().iter())
+            .find(|row| row.key.is_some() && row.part != Part::Gap)
+            .and_then(|row| row.key)
     }
 }
 
-/// What a click landed on.
+/// What a click landed on: a block's own row, `column` columns into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hit<K> {
-    /// The glyph column: fold or unfold this.
-    Fold(K),
-    /// The block's own line, `column` columns into it.
-    Block { key: K, part: Part, column: usize },
+pub struct Hit<K> {
+    pub key: K,
+    pub part: Part,
+    pub column: usize,
 }
 
 /// Whether no later block shares this one's parent.

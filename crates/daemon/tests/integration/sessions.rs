@@ -129,6 +129,7 @@ impl Running {
         self.mail(Mail::Submit {
             input,
             load: Vec::new(),
+            attached: Vec::new(),
             taken: sender.into(),
             mark: 0,
         });
@@ -917,6 +918,7 @@ impl Running {
         self.mail(Mail::Submit {
             input,
             load: Vec::new(),
+            attached: Vec::new(),
             taken: sender.into(),
             mark: 0,
         });

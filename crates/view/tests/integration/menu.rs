@@ -143,7 +143,7 @@ fn the_list_stands_over_the_border_and_the_query_with_the_cursor_in_sight() {
         lines[0]
             .spans
             .iter()
-            .all(|(style, _)| *style == Style::Selection)
+            .all(|span| span.style == Style::Selection)
     );
 
     // Two rows of list: stepping past them scrolls, and back again.

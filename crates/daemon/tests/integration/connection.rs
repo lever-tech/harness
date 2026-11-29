@@ -482,6 +482,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         key: 7,
         text: "hello".into(),
         load: Vec::new(),
+        files: Vec::new(),
     });
     stage.take(Up::Compact {
         tag: 8,
@@ -781,6 +782,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         key: 1,
         text: "hello".into(),
         load: Vec::new(),
+        files: Vec::new(),
     });
     let mut mirror = Mirror::new("s");
     loop {
@@ -826,6 +828,7 @@ fn unopened_prompt_is_refused_directly_without_a_subscription() {
         key: 9,
         text: "keep me".into(),
         load: Vec::new(),
+        files: Vec::new(),
     });
     assert!(matches!(
         stage.down.try_recv().unwrap(),
@@ -918,6 +921,7 @@ fn attendance(attended: bool) {
         key: 1,
         text: "work".into(),
         load: Vec::new(),
+        files: Vec::new(),
     });
     let Post::Mail {
         mail: Mail::Submit { input, .. },
@@ -942,6 +946,7 @@ fn a_prompt_goes_with_its_files_and_the_files_of_a_profile_are_listed() {
         key: 7,
         text: "see @docs/notes".into(),
         load: vec!["docs/notes".into()],
+        files: Vec::new(),
     });
     let sent: Vec<_> = stage.registry.host().mail[&session]
         .try_iter()
@@ -970,6 +975,133 @@ fn a_prompt_goes_with_its_files_and_the_files_of_a_profile_are_listed() {
     assert_eq!(files[0].about, "What review reads.");
 }
 
+/// A PNG, whole enough for `media::detect` to read it.
+fn tiny_png() -> Vec<u8> {
+    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
+        let len = (data.len() as u32).to_be_bytes();
+        [&len[..], kind, data, &[0; 4]].concat()
+    };
+    let ihdr = [
+        &1u32.to_be_bytes()[..],
+        &1u32.to_be_bytes(),
+        &[8, 2, 0, 0, 0],
+    ]
+    .concat();
+
+    [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &ihdr),
+        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
+        &chunk(b"IEND", b""),
+    ]
+    .concat()
+}
+
+#[test]
+fn an_upload_goes_to_its_session_whole_and_comes_back_as_the_file_it_became() {
+    use lh_session::protocol::{Uploaded, UploadedKind};
+
+    let mut stage = Stage::new();
+    stage.hello();
+    let session = stage.create();
+    let png = tiny_png();
+
+    stage.take(Up::Upload {
+        tag: 7,
+        session: session.clone(),
+        name: "shot.png".into(),
+        data: lh_core::base64::standard(&png),
+    });
+    let Mail::Upload {
+        name,
+        bytes,
+        mut reply,
+    } = stage.registry.host().mail[&session].try_recv().unwrap()
+    else {
+        panic!("an upload")
+    };
+    assert_eq!(
+        (name.as_str(), bytes.as_slice()),
+        ("shot.png", png.as_slice())
+    );
+
+    // What the session stored comes back by the digest a prompt names it by.
+    let file = Uploaded {
+        id: "a".repeat(64),
+        name: "shot.png".into(),
+        kind: UploadedKind::Media,
+        bytes: png.len(),
+    };
+    assert!(reply.send(Ok(file.clone())));
+    let Down::Uploaded {
+        tag: 7,
+        session: heard,
+        file: came,
+    } = stage.down.try_recv().unwrap()
+    else {
+        panic!("the file")
+    };
+    assert_eq!((heard.as_str(), came), (session.as_str(), file));
+}
+
+#[test]
+fn an_upload_that_is_no_file_or_no_base64_is_refused_before_any_session_hears_of_it() {
+    use lh_session::protocol::UPLOAD_LIMIT;
+
+    let mut stage = Stage::new();
+    stage.hello();
+    let session = stage.create();
+
+    let refused = |stage: &mut Stage, name: &str, data: String| {
+        stage.take(Up::Upload {
+            tag: 8,
+            session: session.clone(),
+            name: name.into(),
+            data,
+        });
+        let Down::Failed { tag, error } = stage.down.try_recv().unwrap() else {
+            panic!("refused")
+        };
+        assert_eq!(tag, 8);
+        assert_eq!(error.code, "InvalidUpload");
+        assert!(stage.registry.host().mail[&session].try_recv().is_err());
+        error.display_detail().to_owned()
+    };
+
+    assert!(refused(&mut stage, "a/b.png", "AAAA".into()).contains("is not a file name"));
+    assert!(refused(&mut stage, "shot.png", "not base64!".into()).contains("is not base64"));
+    // The most an upload may carry, and the base64 that fits it.
+    let over = lh_core::base64::standard(&vec![b'a'; UPLOAD_LIMIT + 1]);
+    assert!(refused(&mut stage, "huge.txt", over).contains("is over 8 MiB"));
+}
+
+#[test]
+fn a_prompt_naming_more_files_than_can_be_attached_is_refused_whole() {
+    use lh_core::media::FILES_LIMIT;
+
+    let mut stage = Stage::new();
+    stage.hello();
+    let session = stage.create();
+    let file = lh_session::protocol::Attached {
+        id: "a".repeat(64),
+        name: "shot.png".into(),
+    };
+
+    stage.take(Up::Prompt {
+        tag: 9,
+        session: session.clone(),
+        key: 9,
+        text: "see".into(),
+        load: Vec::new(),
+        files: vec![file; FILES_LIMIT + 1],
+    });
+    let Down::Failed { tag, error } = stage.down.try_recv().unwrap() else {
+        panic!("refused")
+    };
+    assert_eq!((tag, error.code.as_str()), (9, "InvalidPrompt"));
+    assert!(stage.registry.host().mail[&session].try_recv().is_err());
+}
+
 #[test]
 fn prompt_refusal_is_delivered_via_down_failed_with_structured_wire_error() {
     let mut stage = Stage::new();
@@ -982,6 +1114,7 @@ fn prompt_refusal_is_delivered_via_down_failed_with_structured_wire_error() {
         key: 99,
         text: "bad prompt".into(),
         load: Vec::new(),
+        files: Vec::new(),
     });
     let Mail::Submit { mut taken, .. } = stage.registry.host().mail[&session].try_recv().unwrap()
     else {
@@ -1196,6 +1329,7 @@ fn fork_and_restore_deliver_briefs_strictly_before_reply() {
         key: 1,
         text: "hi".into(),
         load: Vec::new(),
+        files: Vec::new(),
     });
     loop {
         if let Down::Briefs { briefs } = heard(&down)

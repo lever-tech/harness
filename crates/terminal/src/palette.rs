@@ -28,6 +28,8 @@ impl Env {
 
     /// The theme as this terminal shows it. Without colors a role keeps its
     /// attributes, and one a background of its own set apart is reversed.
+    /// The selection is underlined instead: a paper row is set apart the same
+    /// way, and reversing both would leave the selection invisible on it.
     pub(crate) fn theme(self, theme: &Theme) -> Theme {
         let shown = |color| match color {
             Color::Rgb(r, g, b) if !self.truecolor => Color::Index(nearest([r, g, b])),
@@ -36,12 +38,14 @@ impl Env {
 
         theme.map(|style, look| {
             if self.no_color {
-                let apart = style != Style::Text && look.bg.is_some();
+                let selected = style == Style::Selection;
+                let apart = style != Style::Text && look.bg.is_some() && !selected;
 
                 return Look {
                     fg: None,
                     bg: None,
                     reverse: look.reverse || apart,
+                    underline: look.underline || selected,
                     ..look
                 };
             }
@@ -175,14 +179,17 @@ mod tests {
                 let (look, was) = (shown.stated(style), theme.stated(style));
                 assert_eq!((look.fg, look.bg), (None, None), "{style:?}");
                 assert_eq!(look.bold, was.bold, "{style:?}");
-                assert_eq!(look.underline, was.underline, "{style:?}");
             }
 
-            // The selection stood on palette 8; text has the screen's
-            // background, which sets nothing apart.
-            assert!(shown.stated(Style::Selection).reverse);
+            // Text has the screen's background, which sets nothing apart; the
+            // selection stood on palette 8, and is underlined so that a paper
+            // row, reversed the same way, still shows it.
+            let selection = shown.stated(Style::Selection);
+            assert!(selection.underline);
+            assert!(!selection.reverse);
             assert!(!shown.stated(Style::Text).reverse);
             assert!(!shown.stated(Style::Muted).reverse);
+            assert!(!shown.stated(Style::Paper).underline);
         }
     }
 }

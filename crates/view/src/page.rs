@@ -121,23 +121,12 @@ pub enum Zoom {
 }
 
 impl Zoom {
-    pub const LEVELS: [Self; 3] = [Self::Story, Self::Steps, Self::All];
-
-    /// The level one step from this, towards everything or the story;
-    /// the last stays.
-    pub fn step(self, closer: bool) -> Self {
-        match (self, closer) {
-            (Self::Story, true) | (Self::All, false) => Self::Steps,
-            (Self::Steps, true) | (Self::All, true) => Self::All,
-            (Self::Steps, false) | (Self::Story, false) => Self::Story,
-        }
-    }
-
     /// The next level, around: one key reaches all three.
     pub fn next(self) -> Self {
         match self {
+            Self::Story => Self::Steps,
+            Self::Steps => Self::All,
             Self::All => Self::Story,
-            other => other.step(true),
         }
     }
 

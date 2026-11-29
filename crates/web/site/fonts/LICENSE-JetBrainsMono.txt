@@ -1,0 +1,4 @@
+JetBrains Mono — Copyright 2020 JetBrains s.r.o. (https://www.jetbrains.com/lp/mono/)
+Licensed under the SIL Open Font License, Version 1.1 (OFL-1.1).
+Reserved Font Name: "JetBrains Mono".
+Full license text: https://scripts.sil.org/OFL

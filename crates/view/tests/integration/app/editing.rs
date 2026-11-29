@@ -120,14 +120,10 @@ fn ctrl_underscore_takes_back_the_last_edit_of_the_draft() {
     assert!(back.contains("a draft"), "{back}");
 }
 
-/// A tall draft's border counts the rows it hides, and alt+up/down moves
-/// what shows a row without moving the caret; what fits whole says nothing.
+/// A tall draft's border counts the rows it hides above and below the
+/// window the caret is in, and what fits whole says nothing.
 #[test]
-fn alt_up_and_down_scroll_a_tall_draft_and_its_hidden_rows_are_counted() {
-    let alt = |code| Key {
-        alt: true,
-        ..Key::new(code)
-    };
+fn a_tall_drafts_border_counts_the_rows_it_hides() {
     let mut app = following();
     app.handle(
         Occurrence::Resize {
@@ -138,27 +134,41 @@ fn alt_up_and_down_scroll_a_tall_draft_and_its_hidden_rows_are_counted() {
     );
     app.handle(Occurrence::Paste("one\ntwo\nthree\nfour\nfive".into()), 0);
 
+    let shown = |app: &mut App| {
+        let screen = text(app);
+        let rows: Vec<String> = screen.lines().map(str::to_owned).collect();
+        let border = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
+
+        (rows[border].clone(), rows[border + 1..].to_vec())
+    };
+
     // A third of six rows shows two: three stand above the window.
-    let screen = text(&mut app);
-    let rows: Vec<&str> = screen.lines().collect();
-    let border = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
-    assert!(rows[border].contains("↑ 3"), "{}", rows[border]);
-    assert_eq!(&rows[border + 1..], ["four", "five"]);
+    let (edge, rows) = shown(&mut app);
+    assert!(edge.contains("↑ 3"), "{edge}");
+    assert_eq!(rows, ["four", "five"]);
 
-    // One row back: the row under the window is counted too, and the
-    // caret stays where the paste left it, out of sight.
-    assert!(press(&mut app, alt(Code::Up)).is_empty());
-    let screen = text(&mut app);
-    let rows: Vec<&str> = screen.lines().collect();
-    assert!(rows[border].contains("↑ 2 ↓ 1"), "{}", rows[border]);
-    assert_eq!(&rows[border + 1..], ["three", "four"]);
+    // The window follows the caret by a row, and the row under it is counted
+    // too once the caret leaves it behind.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
+    let (edge, rows) = shown(&mut app);
+    assert!(edge.contains("↑ 2 ↓ 1"), "{edge}");
+    assert_eq!(rows, ["three", "four"]);
 
-    // Down again is the end of the draft.
-    assert!(press(&mut app, alt(Code::Down)).is_empty());
-    let screen = text(&mut app);
-    let rows: Vec<&str> = screen.lines().collect();
-    assert!(rows[border].contains("↑ 3"), "{}", rows[border]);
-    assert_eq!(&rows[border + 1..], ["four", "five"]);
+    // At the first row nothing stands above the window.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
+    let (edge, rows) = shown(&mut app);
+    assert!(edge.contains("↓ 3"), "{edge}");
+    assert_eq!(rows, ["one", "two"]);
+
+    // And down again is the end of the draft.
+    for _ in 0..4 {
+        press(&mut app, Key::new(Code::Down));
+    }
+    let (edge, rows) = shown(&mut app);
+    assert!(edge.contains("↑ 3"), "{edge}");
+    assert_eq!(rows, ["four", "five"]);
 
     // Every row in sight: the border has nothing to count.
     app.handle(
@@ -168,11 +178,9 @@ fn alt_up_and_down_scroll_a_tall_draft_and_its_hidden_rows_are_counted() {
         },
         0,
     );
-    let screen = text(&mut app);
-    let rows: Vec<&str> = screen.lines().collect();
-    let border = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
-    assert!(!rows[border].contains('↑') && !rows[border].contains('↓'));
-    assert!(screen.contains("one") && screen.contains("five"));
+    let (edge, _) = shown(&mut app);
+    assert!(!edge.contains('↑') && !edge.contains('↓'), "{edge}");
+    assert!(text(&mut app).contains("one") && text(&mut app).contains("five"));
 }
 
 #[test]
@@ -193,10 +201,9 @@ fn a_keymap_set_on_the_app_binds_a_key_that_was_not_bound() {
 }
 
 #[test]
-fn applying_an_edited_draft_from_history_focuses_the_composer() {
+fn an_edited_draft_comes_back_to_the_composer() {
     let mut app = following();
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
 
     app.handle(Occurrence::Edited(Ok("from editor\n".into())), 0);
     assert_eq!(app.focus(), Focus::Composer);

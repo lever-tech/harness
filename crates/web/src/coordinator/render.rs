@@ -11,11 +11,15 @@ use super::{Asking, Connection, Coordinator};
 use crate::{
     abi::ANSWER_MOST,
     blocks::{name, project},
-    state::{Answer, BlockOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row, State},
+    state::{
+        Answer, AttachmentOut, BlockOut, FileOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row,
+        SettingOut, SettingsOut, State,
+    },
 };
-use lh_core::{conversation::Call, status::Phase, value::Load};
+use lh_core::{conversation::Call, model::Effort, status::Phase, value::Load};
 use lh_session::{
     approvals::relative_child,
+    protocol::UploadedKind,
     record::Seq,
     roster::{self, Attention, Brief},
 };
@@ -26,6 +30,16 @@ use lh_view::{
     },
     roster::{label, news},
 };
+
+/// One approval waiting beneath the session on screen, with where it stands
+/// and with what its answer must carry.
+pub(super) struct PendingAsk<'a> {
+    pub(super) session: &'a str,
+    pub(super) call: &'a Call,
+    why: &'a str,
+    loads: &'a [Load],
+    from: Option<&'a str>,
+}
 
 impl Coordinator {
     fn phase(&self) -> Option<Phase> {
@@ -109,25 +123,18 @@ impl Coordinator {
         ]))
     }
 
-    /// The call the person is asked about — from the selected session or any
-    /// descendant beneath it, in stable arrival order — recorded whole with
-    /// everything it would be given, or nothing at all.
-    pub(super) fn asking(&self) -> Option<Asking> {
-        if self.connection != Connection::Online {
-            return None;
-        }
-        let selected = self.selected.as_deref()?;
+    /// Every approval waiting beneath the session on screen, in the order
+    /// every client of the owner's shows them: the subtree's in arrival
+    /// order, each as the owner last said it, and the shown session's own
+    /// when it asks and the others do not already carry it.
+    pub(super) fn approval_queue(&self) -> Vec<PendingAsk<'_>> {
+        let Some(selected) = self.selected.as_deref() else {
+            return Vec::new();
+        };
         let hot = self.current();
         let own_head = hot.and_then(|hot| hot.mirror.head());
         let own_unanswered = hot.and_then(|hot| hot.mirror.unanswered());
         let mut own_included = false;
-        struct PendingAsk<'a> {
-            session: &'a str,
-            call: &'a Call,
-            why: &'a str,
-            loads: &'a [Load],
-            from: Option<&'a str>,
-        }
 
         let mut items: Vec<PendingAsk<'_>> = Vec::new();
 
@@ -186,8 +193,50 @@ impl Coordinator {
             });
         }
 
+        items
+    }
+
+    /// Where in `items` the person stepped to, or the head of the queue.
+    pub(super) fn review_index(&self, items: &[PendingAsk<'_>]) -> usize {
+        let focus = self.review_focus.as_ref();
+        let found = focus.and_then(|(session, call)| {
+            items
+                .iter()
+                .position(|item| item.session == session.as_str() && &item.call.id == call)
+        });
+
+        found.unwrap_or(0)
+    }
+
+    /// The approval the person stepped to is no longer waiting: the queue
+    /// begins again at its head.
+    pub(super) fn reconcile_review(&mut self) {
+        let Some((session, call)) = self.review_focus.as_ref() else {
+            return;
+        };
+        let waiting = self
+            .approval_queue()
+            .iter()
+            .any(|item| item.session == session.as_str() && &item.call.id == call);
+
+        if !waiting {
+            self.review_focus = None;
+        }
+    }
+
+    /// The call the person is asked about — from the selected session or any
+    /// descendant beneath it, at the place in the queue they stepped to —
+    /// recorded whole with everything it would be given, or nothing at all.
+    pub(super) fn asking(&self) -> Option<Asking> {
+        if self.connection != Connection::Online {
+            return None;
+        }
+        let selected = self.selected.as_deref()?;
+        let own_head = self.current().and_then(|hot| hot.mirror.head());
+        let items = self.approval_queue();
         let total = items.len();
-        let head_item = items.into_iter().next()?;
+        let idx = self.review_index(&items);
+        let head_item = items.into_iter().nth(idx)?;
         let loads = head_item
             .loads
             .iter()
@@ -215,12 +264,137 @@ impl Coordinator {
                 session: head_item.session.to_owned(),
                 from: head_item.from.map(str::to_owned),
                 queued: (total > 1).then_some(total),
+                index: (total > 1).then_some(idx.saturating_add(1)),
                 tool: head_item.call.function.name.clone(),
                 arguments: head_item.call.function.arguments.clone(),
                 why: head_item.why.to_owned(),
                 loads,
             },
         })
+    }
+
+    /// The profile the session on screen says it runs on, where it says one.
+    fn selected_profile(&self) -> Option<String> {
+        let profile = &self.current_mirror().glance.profile;
+
+        (!profile.is_empty()).then(|| profile.clone())
+    }
+
+    /// The files a prompt may send along now: the shown profile's, once they
+    /// have arrived, and nothing of another profile's.
+    fn loadables(&self) -> Vec<FileOut> {
+        let wanted = self.selected_profile();
+        let arrived =
+            self.loadable_tag.is_none() && wanted.is_some() && wanted == self.loadable_profile;
+
+        if !arrived {
+            return Vec::new();
+        }
+
+        self.loadable
+            .iter()
+            .map(|file| FileOut {
+                name: file.name.clone(),
+                about: file.about.clone(),
+            })
+            .collect()
+    }
+
+    /// What the session shown is set to, where one is shown: its profile and
+    /// its effort as they are and as a mid-turn change staged them, and every
+    /// effort it can run at.
+    fn settings(&self) -> Option<SettingsOut> {
+        let mirror = &self.current()?.mirror;
+        let glance = &mirror.glance;
+        let runtime = &mirror.runtime;
+
+        let now_profile = Some(glance.profile.clone()).filter(|now| !now.is_empty());
+        let next_profile = runtime
+            .pending
+            .profile
+            .clone()
+            .filter(|next| !next.is_empty() && now_profile.as_deref() != Some(next.as_str()));
+
+        // A staged effort is a change: one equal to what the session runs at
+        // now says nothing, as the terminal's own line says nothing of it.
+        let now_effort = glance.effort;
+        let staged = runtime
+            .pending
+            .effort
+            .map(|effort| effort.unwrap_or(Effort::Default));
+        let next_effort = staged.filter(|next| match now_effort {
+            Some(now) => *next != now,
+            None => *next != Effort::Default,
+        });
+
+        let efforts = runtime.efforts.as_deref().unwrap_or(&Effort::ALL);
+        let efforts = efforts
+            .iter()
+            .map(|effort| effort.label().to_owned())
+            .collect();
+
+        Some(SettingsOut {
+            profile: SettingOut {
+                now: now_profile,
+                next: next_profile,
+            },
+            effort: SettingOut {
+                now: now_effort.map(|effort| effort.label().to_owned()),
+                next: next_effort.map(|effort| effort.label().to_owned()),
+            },
+            efforts,
+        })
+    }
+
+    /// The files the session shown holds for a prompt of the person's, in the
+    /// order they arrived.
+    fn attachments(&self) -> Vec<AttachmentOut> {
+        let Some(session) = self.selected.as_deref() else {
+            return Vec::new();
+        };
+
+        self.attachments
+            .get(session)
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| AttachmentOut {
+                        id: file.id.clone(),
+                        name: file.name.clone(),
+                        kind: match file.kind {
+                            UploadedKind::Media => "media",
+                            UploadedKind::Text => "text",
+                        },
+                        bytes: file.bytes,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether a file of the session shown is still arriving: its prompt
+    /// waits for it.
+    fn uploading(&self) -> bool {
+        let session = self.selected.as_deref();
+
+        self.uploads
+            .values()
+            .any(|upload| Some(upload.session.as_str()) == session)
+    }
+
+    /// How full the context window is, in hundredths of it, where the owner
+    /// has said both how much is used and how much it holds: the one gauge
+    /// a page draws as a bar, and no line of [`Coordinator::meta`]'s parse.
+    fn context_percent(&self) -> Option<u8> {
+        let runtime = &self.current_mirror().runtime;
+        let used = runtime.context_used?;
+        let threshold = runtime.context_tokens.filter(|tokens| *tokens > 0)?;
+
+        // Clamped to the window, so a hundredth of it is no more than a
+        // hundred, whatever the owner counted.
+        let percent = (u128::from(used.min(threshold)) * 100 / u128::from(threshold)) as u8;
+
+        Some(percent)
     }
 
     /// What the session shown runs on, has spent and holds, as the
@@ -309,6 +483,12 @@ impl Coordinator {
         let visible_end = hot.and_then(|hot| hot.visible_end);
         let dwell_due = hot.and_then(|hot| hot.mirror.seen_due());
 
+        // A pending approval is decided first: a steer would cancel it.
+        let can_steer = self.ready()
+            && question.is_none()
+            && self.stop_token().is_some()
+            && !mirror.glance.queue.is_empty();
+
         State {
             connection: self.connection.name(),
             selected: self.selected.clone(),
@@ -317,6 +497,7 @@ impl Coordinator {
                 .roster_dirty
                 .then(|| self.briefs.keys().cloned().collect()),
             profiles: self.profiles_dirty.then(|| self.profiles.clone()),
+            loadable: self.loadable_dirty.then(|| self.loadables()),
             creating: self.creating.is_some(),
             ready: self.ready(),
             notice: self.notice.clone(),
@@ -332,12 +513,18 @@ impl Coordinator {
             recovered: self.recovered.clone(),
             blocks,
             meta: self.meta(),
+            zoom: self.zoom.name(),
+            settings: self.settings(),
+            attachments: self.attachments(),
+            uploading: self.uploading(),
+            context_percent: self.context_percent(),
             phase,
             retry,
             fault,
             stop_token: self.stop_token(),
             continue_token: self.continue_token(),
             question,
+            can_steer,
             older: self.older(),
             earlier_ready: self.older() && !reading && !cut && self.earlier_fits(),
             partial: cut || trimmed || !self.earlier_fits() || (capped && !whole),
@@ -352,12 +539,15 @@ impl Coordinator {
         self.roster_dirty = false;
         self.blocks_dirty = false;
         self.profiles_dirty = false;
+        self.loadable_dirty = false;
     }
 
     /// This exchange, as JSON, within [`ANSWER_MOST`]: the blocks are what
     /// gives way, oldest first, so that what is happening now is what a page
     /// is told. Unchanged heavy sections are omitted.
     pub(super) fn encode(&mut self, recorded: Vec<(String, String)>) -> Vec<u8> {
+        self.reconcile_review();
+
         let up = self.drain();
         let submitted = std::mem::take(&mut self.submitted);
         let refused = self.refused.take();
@@ -365,6 +555,7 @@ impl Coordinator {
         let withdrawn = self.withdrawn.take();
         let ask = self.ask.take();
         let insert = self.insert.take();
+        let upload_tag = self.upload_tag.take();
         let reconnect = self.reconnect();
         let question = self.asking().map(|asking| asking.out);
         let answer = |state| Answer {
@@ -378,6 +569,7 @@ impl Coordinator {
             withdrawn: withdrawn.as_ref(),
             ask: ask.as_ref(),
             insert: insert.as_deref(),
+            upload_tag,
         };
 
         if !self.blocks_dirty {
@@ -452,7 +644,9 @@ impl Coordinator {
 }
 
 /// What gives way when an answer is too large even without blocks: the
-/// heavy sections, said empty rather than passed off as whole.
+/// heavy sections, said empty rather than passed off as whole. What a person
+/// attached or staged is never emptied here: it is theirs, and not a section
+/// one exchange may pass off as nothing.
 fn shed(answer: &mut Answer) {
     let asked = answer.ask.take().map(|ask| ask.name);
     let state = &mut answer.state;
@@ -465,6 +659,9 @@ fn shed(answer: &mut Answer) {
         .flatten()
     {
         list.clear();
+    }
+    if let Some(files) = state.loadable.as_mut() {
+        files.clear();
     }
     state.notice = Some(match asked {
         Some(name) => format!("{name}: the choices exceed this page's size limit"),

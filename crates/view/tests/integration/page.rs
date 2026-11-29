@@ -497,12 +497,8 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
 }
 
 #[test]
-fn a_zoom_steps_to_its_ends_and_goes_around() {
+fn a_zoom_goes_around_its_three_views() {
     assert_eq!(Zoom::default(), Zoom::Steps);
-    assert_eq!(Zoom::Steps.step(false), Zoom::Story);
-    assert_eq!(Zoom::Story.step(false), Zoom::Story);
-    assert_eq!(Zoom::Steps.step(true), Zoom::All);
-    assert_eq!(Zoom::All.step(true), Zoom::All);
 
     let mut zoom = Zoom::Steps;
     let around: Vec<Zoom> = (0..3)

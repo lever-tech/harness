@@ -9,7 +9,7 @@ use crate::{
     dwell::Dwell,
     history::History,
     machine::Live,
-    protocol::{Event, Glance, PAGE_RECORDS, Question, Runtime, Stream, Up, WireError},
+    protocol::{Attached, Event, Glance, PAGE_RECORDS, Question, Runtime, Stream, Up, WireError},
     record::{Record, Seq},
 };
 use lh_core::status::{Phase, Status};
@@ -81,6 +81,9 @@ pub struct Pending {
     key: u64,
     pub text: String,
     load: Vec<String>,
+    /// Files uploaded before it, by digest: what the prompt names, kept so
+    /// a retry or a replay sends it whole.
+    pub files: Vec<Attached>,
     /// Where the window ended when it was sent: what a reconciliation reads
     /// back to after a reconnect.
     at: Seq,
@@ -99,6 +102,7 @@ impl Pending {
             key: self.key,
             text: self.text.clone(),
             load: self.load.clone(),
+            files: self.files.clone(),
         }
     }
 }
@@ -310,6 +314,7 @@ impl Mirror {
         key: u64,
         text: String,
         load: Vec<String>,
+        files: Vec<Attached>,
         generation: u64,
     ) -> Up {
         *tag = tag.saturating_add(1);
@@ -318,6 +323,7 @@ impl Mirror {
             key,
             text,
             load,
+            files,
             at: self.history.next(),
             uncertain: false,
             sent_in: generation,
@@ -852,18 +858,25 @@ mod tests {
         assert!(mirror.settle_read_failed(tag) && mirror.capped() && !mirror.reading());
     }
 
+    fn attached() -> Attached {
+        Attached {
+            id: "a".repeat(64),
+            name: "shot.png".into(),
+        }
+    }
+
     #[test]
     fn after_a_gap_a_pending_prompt_settles_by_tag_or_by_the_catchup_of_a_joining_head() {
         let mut mirror = Mirror::new("s1");
         mirror.apply(head(0), CLIENT, 0, 0);
         let mut tag = 0;
-        mirror.send_prompt(&mut tag, 7, "hello".into(), Vec::new(), 1);
+        mirror.send_prompt(&mut tag, 7, "hello".into(), Vec::new(), Vec::new(), 1);
         let gap = mirror.apply(record(5, message("x")), CLIENT, 0, 1);
         assert_eq!(gap, EventOutcome::Gap);
         assert!(mirror.pending().unwrap().uncertain);
         assert!(mirror.settle(tag).is_some());
 
-        mirror.send_prompt(&mut tag, 8, "again".into(), Vec::new(), 1);
+        mirror.send_prompt(&mut tag, 8, "again".into(), Vec::new(), Vec::new(), 1);
         let head = Event::Head {
             next: 2,
             glance: Box::default(),
@@ -890,34 +903,47 @@ mod tests {
         mirror.apply(head(1), CLIENT, 0, 0);
 
         let mut tag = 9;
-        let up = mirror.send_prompt(&mut tag, 1, "hello".into(), vec!["skill/a.md".into()], 1);
+        let up = mirror.send_prompt(
+            &mut tag,
+            1,
+            "hello".into(),
+            vec!["skill/a.md".into()],
+            vec![attached()],
+            1,
+        );
         let Up::Prompt {
             tag: 10,
             key: 1,
             load,
+            files,
             ..
         } = up
         else {
             panic!("expected a prompt, got {up:?}");
         };
         assert_eq!(load, ["skill/a.md"]);
+        assert_eq!(files, [attached()]);
         assert!(mirror.settle(10).is_some());
         assert!(mirror.pending().is_none());
 
-        mirror.send_prompt(&mut tag, 2, "again".into(), Vec::new(), 1);
+        mirror.send_prompt(&mut tag, 2, "again".into(), Vec::new(), vec![attached()], 1);
         mirror.lose();
         assert!(mirror.pending().unwrap().uncertain);
         mirror.apply(head(1), CLIENT, 10, 0);
         tag = 20;
         let replayed = mirror.replay_pending(&mut tag, 2);
-        assert!(matches!(
-            replayed,
-            Some(Up::Prompt {
-                tag: 21,
-                key: 2,
-                ..
-            })
-        ));
+        assert!(
+            matches!(
+                &replayed,
+                Some(Up::Prompt {
+                    tag: 21,
+                    key: 2,
+                    files,
+                    ..
+                }) if files == &[attached()]
+            ),
+            "an upload survives the replay: {replayed:?}"
+        );
         assert!(!mirror.pending().unwrap().uncertain);
         assert_eq!(mirror.replay_pending(&mut tag, 2), None);
 
@@ -952,7 +978,7 @@ mod tests {
         let lost = |key| {
             let mut mirror = Mirror::new("s1");
             mirror.apply(head(1), CLIENT, 0, 0);
-            mirror.send_prompt(&mut 9, key, "hello".into(), Vec::new(), 1);
+            mirror.send_prompt(&mut 9, key, "hello".into(), Vec::new(), Vec::new(), 1);
             mirror.lose();
             mirror
         };

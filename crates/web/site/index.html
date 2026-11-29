@@ -2,139 +2,269 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
-<meta name="color-scheme" content="dark">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark light">
 <meta name="referrer" content="no-referrer">
-<title>lh</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%3E%3Crect%20width='16'%20height='16'%20rx='2'%20fill='%23000'/%3E%3Cpath%20fill='%23fff'%20d='M2,11V10H3V9H4V8H5V7H6V6H7V5H8V10H9V9H10V8H11V7H12V6H13V5H14V11Z'/%3E%3C/svg%3E">
+<title>lever harness</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20shape-rendering='crispEdges'%3E%3Crect%20width='16'%20height='16'%20fill='%23000'/%3E%3Cpath%20fill='%23fff'%20d='M7%205h1v1H7zM13%205h1v1h-1zM6%206h2v1H6zM12%206h2v1h-2zM5%207h3v1H5zM11%207h3v1h-3zM4%208h4v1H4zM10%208h4v1h-4zM3%209h5v1H3zM9%209h5v1H9zM2%2010h12v1H2z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="web.css">
 <script type="module" src="web.mjs"></script>
 </head>
 <body>
-<div id="app" data-view="roster" data-connection="offline">
-  <div id="feedback" aria-label="Connection and status">
-    <p id="connection" aria-live="polite">Offline</p>
-    <p id="notice" aria-live="polite"></p>
-    <p id="transport" aria-live="polite"></p>
-    <button id="reconnect" type="button" hidden>Reconnect</button>
+<div id="app" data-view="roster" data-sidebar="open" data-connection="offline">
+
+  <!-- Zero-shift Brand Anchor: stays at exact (18px, 18px) folded or unfolded -->
+  <div class="brand-anchor">
+    <button class="brand-toggle" id="brand-toggle" type="button" aria-label="unfold sidebar" aria-expanded="true" title="unfold sidebar (ctrl+b)">
+      <svg class="mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
+        <path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/>
+      </svg>
+      <span class="brand-wordmark">lever harness</span>
+      <span class="folded-meta">
+        <span id="folded-title"></span>
+        <span class="folded-ask" id="folded-ask" hidden></span>
+      </span>
+    </button>
   </div>
 
-  <main id="workspace">
-    <section id="roster-pane" aria-labelledby="roster-heading">
-      <h1 id="roster-heading" tabindex="-1">Sessions</h1>
-      <details id="create-panel">
-        <summary id="create-toggle">New session</summary>
-        <form id="create-form" autocomplete="off">
-          <div class="field">
-            <label for="create-profile">Profile</label>
-            <select id="create-profile"></select>
-          </div>
-          <div class="field">
-            <label for="create-directory">Directory on the daemon</label>
-            <input id="create-directory" type="text" spellcheck="false" autocomplete="off" placeholder="Daemon home">
-          </div>
-          <button id="create-submit" type="submit" disabled>Create</button>
-        </form>
-      </details>
-      <ul id="roster" role="list"></ul>
-      <p id="roster-empty" class="hint" hidden>No sessions yet.</p>
+  <!-- Borderless Foldable Sidebar -->
+  <aside id="roster-pane" aria-label="Sessions">
+    <div class="rail-head">
+      <button class="icon-btn fold-btn" id="rail-fold" type="button" aria-label="fold sidebar" title="fold sidebar (ctrl+b)">
+        <svg class="ic" viewBox="0 0 14 14"><path d="M9 3L5 7l4 4"/></svg>
+      </button>
+      <button class="icon-btn" id="mobile-roster-palette" type="button" aria-label="commands">
+        <svg class="ic" viewBox="0 0 14 14"><circle cx="6" cy="6" r="3.5"/><path d="M8.8 8.8L12 12"/></svg>
+      </button>
+    </div>
 
-      <section id="recovery" aria-labelledby="recovery-heading" hidden>
-        <h2 id="recovery-heading" tabindex="-1">Held here</h2>
-        <ul id="recovery-items" role="list"></ul>
-      </section>
+    <button class="new-chat-row" id="new-session-open" type="button">
+      <svg class="ic" viewBox="0 0 14 14"><path d="M7 3v8M3 7h8"/></svg>
+      <span>new</span>
+    </button>
+
+    <ul id="roster" role="list"></ul>
+    <p id="roster-empty" hidden>no sessions</p>
+
+    <section id="recovery" aria-label="Held prompts" hidden>
+      <div class="recovery-title">held here</div>
+      <ul id="recovery-items" role="list"></ul>
     </section>
+  </aside>
 
-    <section id="conversation-pane" aria-labelledby="conversation-heading">
-      <div class="conversation-nav">
-        <button id="back" type="button" aria-label="Back to sessions"><span aria-hidden="true">←</span> Sessions</button>
-        <div class="conversation-title">
-          <h2 id="conversation-heading" tabindex="-1">Conversation</h2>
-          <p id="session-meta" class="session-meta" hidden></p>
-        </div>
-        <button id="palette-open" type="button" aria-haspopup="dialog">Commands</button>
-      </div>
+  <!-- Main Conversation Column (0px desktop topbar!) -->
+  <main id="conversation-pane">
 
-      <p id="empty" class="hint">No session selected.</p>
-      <div id="transcript" tabindex="0" role="region" aria-label="Conversation" hidden>
-        <div class="reading">
-          <div class="window-head">
-            <button id="older" type="button" hidden>Load earlier</button>
-            <p id="partial-note" class="hint" hidden></p>
-          </div>
-          <ol id="blocks" role="list" aria-label="Conversation history"></ol>
+    <div class="gutter-actions">
+      <button class="gutter-btn" id="zoom-toggle" type="button" title="cycle zoom" hidden>story</button>
+      <button class="gutter-btn" id="theme-toggle" type="button" title="toggle theme">light</button>
+      <button class="gutter-btn" id="palette-open" type="button" aria-label="commands" title="commands (ctrl+k)">
+        <svg class="ic" viewBox="0 0 14 14"><circle cx="6" cy="6" r="3.5"/><path d="M8.8 8.8L12 12"/></svg>
+      </button>
+    </div>
 
-          <div class="turn-end">
-            <section id="approval" aria-labelledby="approval-heading" tabindex="-1" hidden>
-              <h2 id="approval-heading">Tool approval</h2>
-              <dl>
-                <dt hidden>Agent</dt>
-                <dd id="approval-from" hidden></dd>
-                <dt>Tool</dt>
-                <dd id="approval-tool"></dd>
-                <dt>Arguments</dt>
-                <dd><pre id="approval-arguments"></pre></dd>
-                <dt>Why</dt>
-                <dd><pre id="approval-why"></pre></dd>
-                <dt>Loads</dt>
-                <dd><pre id="approval-loads"></pre></dd>
-              </dl>
-              <div class="field approval-note-field">
-                <label for="approval-note">Note for denial (optional)</label>
-                <input id="approval-note" type="text" autocomplete="off" placeholder="Tell the model what to do instead">
-              </div>
-              <div id="approval-controls" class="controls"></div>
-            </section>
+    <div class="mobile-bar">
+      <button id="back" type="button">← sessions</button>
+      <h1 id="conversation-heading" tabindex="-1"><button id="conversation-switch" type="button" aria-haspopup="dialog" title="sessions"></button></h1>
+      <button id="mobile-palette" type="button" aria-label="commands">
+        <svg class="ic" viewBox="0 0 14 14"><circle cx="6" cy="6" r="3.5"/><path d="M8.8 8.8L12 12"/></svg>
+      </button>
+    </div>
 
-            <section id="pending" aria-labelledby="pending-heading" hidden>
-              <h2 id="pending-heading">Unconfirmed prompt</h2>
-              <pre id="pending-text"></pre>
-              <p id="pending-note" class="hint"></p>
-              <button id="retry" type="button" hidden>Retry send</button>
-            </section>
+    <!-- Quiet status feedback strip in normal flow: never overlaps the header or line 1 -->
+    <div id="feedback" data-empty="true" aria-live="polite">
+      <span id="connection"></span>
+      <span id="notice"></span>
+      <span id="transport"></span>
+      <button id="reconnect" type="button" hidden>reconnect</button>
+    </div>
 
-            <section id="refused" aria-labelledby="refused-heading" hidden>
-              <h2 id="refused-heading">Not sent</h2>
-              <pre id="refused-text"></pre>
-              <button id="dismiss-refusal" type="button">Dismiss</button>
-            </section>
-          </div>
-        </div>
-      </div>
-
-      <div id="dock" hidden>
-        <button id="latest" type="button" hidden>Latest</button>
-        <div class="dock-main">
-          <p id="fault" role="alert" hidden></p>
-          <div id="turn-state" hidden>
-            <p id="phase" aria-live="polite" hidden></p>
-            <div class="controls turn-controls">
-              <button id="continue" type="button" hidden>Continue</button>
-              <button id="stop" type="button" hidden>Stop</button>
-            </div>
-          </div>
-          <form id="composer">
-            <label for="draft" class="sr-only">Message</label>
-            <textarea id="draft" rows="2" placeholder="Message" spellcheck="true" aria-describedby="draft-limit" readonly></textarea>
-            <p id="draft-limit" class="hint" hidden></p>
-            <button id="send" type="submit" disabled>Send</button>
-          </form>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <dialog id="palette" aria-labelledby="palette-heading">
-    <div class="palette-head">
-      <h2 id="palette-heading">Commands</h2>
-      <div class="palette-head-actions">
-        <button id="palette-notify" type="button" hidden>Enable notifications</button>
-        <button id="palette-close" type="button" aria-label="Close">Close</button>
+    <!-- No session: the page is the empty state, and the mark is all of it. -->
+    <div id="empty">
+      <div class="empty-lockup">
+        <svg class="mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
+          <path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/>
+        </svg>
+        <span class="empty-wordmark">lever harness</span>
       </div>
     </div>
-    <input id="palette-query" type="search" autocomplete="off" spellcheck="false" aria-labelledby="palette-heading">
+
+    <div class="viewport-wrap" id="viewport-wrap" hidden>
+      <section id="transcript" tabindex="0" aria-label="Conversation">
+        <div class="reading">
+          <div class="window-head" id="window-head" hidden>
+            <button id="older" type="button" hidden>load earlier</button>
+            <span id="partial-note" hidden></span>
+          </div>
+          <ol id="blocks" role="list" aria-label="Conversation history"></ol>
+        </div>
+      </section>
+
+      <nav id="turn-spine" aria-label="Turns" hidden></nav>
+
+      <!-- The session a horizontal swipe is heading for, named at the edge it
+           comes from. Never the transcript's own text: the column never moves. -->
+      <div id="swipe-peek" aria-hidden="true" hidden>
+        <span class="swipe-name" id="swipe-name"></span>
+        <span class="swipe-about" id="swipe-about" hidden></span>
+      </div>
+    </div>
+
+    <!-- Unified Bottom Control Dock -->
+    <footer id="dock" hidden>
+      <div class="dock-inner">
+        <button id="latest" type="button" hidden aria-label="jump to latest" title="jump to latest">
+          <svg class="ic" viewBox="0 0 14 14"><path d="M7 2.5v9M3.5 8L7 11.5 10.5 8"/></svg>
+        </button>
+
+        <div class="dock-banner fault" id="fault" role="alert" hidden></div>
+
+        <section class="dock-banner" id="pending" hidden>
+          <pre id="pending-text"></pre>
+          <div class="dock-banner-actions">
+            <span id="pending-note" role="status" aria-live="polite"></span>
+            <button id="retry" type="button" hidden>retry</button>
+          </div>
+        </section>
+
+        <section class="dock-banner" id="refused" role="status" aria-live="polite" hidden>
+          <pre id="refused-text"></pre>
+          <div class="dock-banner-actions">
+            <span>not sent</span>
+            <button id="dismiss-refusal" type="button">dismiss</button>
+          </div>
+        </section>
+
+        <!-- A session with nothing said yet: the dock stands alone, and this
+             is the only thing above it. Shown by `#app[data-empty="true"]`. -->
+        <div class="empty-lockup" id="dock-lockup" aria-hidden="true">
+          <svg class="mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
+            <path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/>
+          </svg>
+          <span class="empty-wordmark">lever harness</span>
+        </div>
+
+        <div class="composer-shell" id="composer-shell" data-approval="closed">
+          <div class="context-horizon">
+            <div class="context-horizon-fill" id="context-fill"></div>
+          </div>
+
+          <!-- Approval context docked directly above shared composer input -->
+          <section id="approval" aria-label="Tool approval" tabindex="-1" hidden>
+            <div class="approval-head">
+              <span class="approval-title" id="approval-title" role="status" aria-live="polite"></span>
+              <div class="approval-nav">
+                <button id="approval-prev" type="button" aria-label="previous approval" title="previous approval (←)" hidden>‹</button>
+                <span class="approval-meta" id="approval-meta"></span>
+                <button id="approval-next" type="button" aria-label="next approval" title="next approval (→)" hidden>›</button>
+              </div>
+            </div>
+            <pre class="approval-cmd" id="approval-arguments"></pre>
+            <div class="approval-why" id="approval-why" hidden></div>
+            <div class="approval-loads" id="approval-loads" hidden></div>
+          </section>
+
+          <!-- Files the session holds for this prompt: name, size, and a way off. -->
+          <ul id="attachments" class="attachments" role="list" aria-label="Files for this prompt" hidden></ul>
+
+          <ul id="mention-list" class="mention-list" role="listbox" aria-label="files" hidden></ul>
+
+          <form id="composer">
+            <label for="draft" class="sr-only">Prompt</label>
+            <textarea id="draft" rows="1" spellcheck="true" readonly aria-describedby="draft-limit"></textarea>
+          </form>
+
+          <!-- Bottom row: devices and settings at the left, the turn at the right.
+               `#send` belongs to the form above by `form="composer"`; `#stop` and
+               the rest stay outside it, so no stray submit reaches a turn. -->
+          <div class="composer-toolbar">
+            <div class="toolbar-group">
+              <button class="tool-btn" id="attach-btn" type="button" aria-label="attach file" title="attach file">
+                <svg class="ic" viewBox="0 0 14 14"><path d="M7 2.5v9M2.5 7h9"/></svg>
+              </button>
+              <input id="file-upload" type="file" multiple hidden>
+              <span class="toolbar-field" id="profile-field" hidden>
+                <select id="profile-select" class="toolbar-select" aria-label="profile"></select>
+                <span class="staged-mark" id="profile-next" hidden></span>
+              </span>
+              <span class="toolbar-field" id="effort-field" hidden>
+                <select id="effort-select" class="toolbar-select" aria-label="effort"></select>
+                <span class="staged-mark" id="effort-next" hidden></span>
+              </span>
+            </div>
+
+            <div class="toolbar-group toolbar-actions">
+              <button class="bar-btn" id="continue" type="button" hidden>continue</button>
+              <button class="bar-btn danger" id="stop" type="button" hidden>stop</button>
+              <button class="bar-btn" id="steer" type="button" hidden>steer</button>
+
+              <div class="dock-slot" id="slot-send">
+                <button class="sq-btn" id="send" type="submit" form="composer" disabled aria-label="send" title="send">
+                  <svg class="ic" viewBox="0 0 14 14"><path d="M7 11.5v-9M3.5 6L7 2.5 10.5 6"/></svg>
+                </button>
+              </div>
+
+              <div class="dock-slot" id="slot-approval" hidden>
+                <button class="sq-btn deny" id="approval-deny" type="button" aria-label="deny" title="deny (n)">
+                  <svg class="ic" viewBox="0 0 14 14"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg>
+                </button>
+                <button class="sq-btn primary" id="approval-allow" type="button" aria-label="allow" title="allow (y)">
+                  <svg class="ic" viewBox="0 0 14 14"><path d="M2.5 7.5l3 3 6-6.5"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dock-bar">
+          <div class="bar-group">
+            <span id="session-meta"></span>
+            <span id="phase" aria-live="polite" hidden></span>
+            <span id="draft-limit" hidden></span>
+          </div>
+          <div class="bar-group">
+            <button class="bar-btn" id="dock-commands" type="button">commands</button>
+          </div>
+        </div>
+      </div>
+    </footer>
+
+  </main>
+
+  <!-- Command Palette Dialog -->
+  <dialog id="palette" class="lv-dialog" aria-labelledby="palette-heading">
+    <div class="dialog-head">
+      <span id="palette-heading">commands</span>
+      <div>
+        <button id="palette-notify" type="button" hidden>notifications</button>
+        <button id="palette-close" type="button" aria-label="close">esc</button>
+      </div>
+    </div>
+    <input id="palette-query" type="search" autocomplete="off" spellcheck="false" aria-labelledby="palette-heading" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list">
     <ul id="palette-list" role="listbox" aria-labelledby="palette-heading"></ul>
   </dialog>
+
+  <!-- New Session Dialog -->
+  <dialog id="create-dialog" class="lv-dialog" aria-labelledby="create-heading">
+    <div class="dialog-head">
+      <span id="create-heading">new session</span>
+      <button id="create-close" type="button" aria-label="close">esc</button>
+    </div>
+    <form class="create-form" id="create-form" autocomplete="off">
+      <div class="field">
+        <label for="create-profile">profile</label>
+        <select id="create-profile"></select>
+      </div>
+      <div class="field">
+        <label for="create-directory">directory</label>
+        <input id="create-directory" type="text" spellcheck="false" autocomplete="off">
+      </div>
+      <p class="create-reason" id="create-reason" role="status" aria-live="polite"></p>
+      <button class="create-submit" id="create-submit" type="submit" disabled>create</button>
+    </form>
+  </dialog>
+
 </div>
 </body>
 </html>

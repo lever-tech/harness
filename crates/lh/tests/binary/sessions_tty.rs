@@ -56,6 +56,7 @@ fn next_opens_the_session_that_asks() {
             key: 1,
             text: "go".into(),
             load: Vec::new(),
+            files: Vec::new(),
         })
         .unwrap();
     let brief = daemon::brief(&mut connection, |brief| {

@@ -387,6 +387,7 @@ impl<H: Host> Registry<H> {
         let mail = Mail::Submit {
             input,
             load: Vec::new(),
+            attached: Vec::new(),
             mark: 0,
             taken,
         };

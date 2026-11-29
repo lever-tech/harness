@@ -9,12 +9,10 @@ use crate::{
     menu::{Item, Menu},
     page,
 };
-use lh_core::{
-    argv::Shell, conversation::Message, model::Effort, policy::Approval, record::Switch,
-};
+use lh_core::{argv::Shell, model::Effort, policy::Approval, record::Switch};
 use lh_front::keys::{Code, Key};
 use lh_session::{
-    history::{Id, Kind, Node},
+    history::{Id, Node},
     protocol::{Launch, Up},
     record::Seq,
 };
@@ -118,7 +116,7 @@ impl App {
         let named = COMMANDS.iter().filter(|command| !command.name.is_empty());
 
         let items = named.map(|command| {
-            let keys = self.keymap.keys(command, self.view.base).join(" · ");
+            let keys = self.keymap.keys(command, Focus::Composer).join(" · ");
 
             item(command.name, command.about, keys, Choice::Run(command))
         });
@@ -139,7 +137,6 @@ impl App {
     pub(super) fn help(&self) -> Stage {
         let places = [
             (Focus::Composer, "in the draft"),
-            (Focus::History, "in the history"),
             (Focus::Menu, "in a menu"),
             (Focus::Question, "at a question"),
         ];
@@ -282,30 +279,27 @@ impl App {
             }
             (Argument::Held, _) => return None,
 
-            // From the history, the block the cursor is on is the point.
-            (Argument::Point, _) => match self.point().filter(|_| self.menus.is_empty()) {
-                Some((to, draft)) => rewind_confirm(to, draft),
-                None => {
-                    let points = crate::prompts(self.view.mirror.history().nodes());
-                    let items: Vec<_> = points
-                        .into_iter()
-                        .map(|(to, text)| {
-                            let draft = Some(text.to_owned());
-                            let point = Choice::Point {
-                                to,
-                                draft,
-                                sure: false,
-                            };
-                            item(text, "", String::new(), point)
-                        })
-                        .collect();
+            // Every prompt is a point to go back to, newest first.
+            (Argument::Point, _) => {
+                let points = crate::prompts(self.view.mirror.history().nodes());
+                let items: Vec<_> = points
+                    .into_iter()
+                    .map(|(to, text)| {
+                        let draft = Some(text.to_owned());
+                        let point = Choice::Point {
+                            to,
+                            draft,
+                            sure: false,
+                        };
+                        item(text, "", String::new(), point)
+                    })
+                    .collect();
 
-                    if items.is_empty() {
-                        return None;
-                    }
-                    listed("rewind · to before a prompt", items)
+                if items.is_empty() {
+                    return None;
                 }
-            },
+                listed("rewind · to before a prompt", items)
+            }
         })
     }
 
@@ -352,31 +346,6 @@ impl App {
             items,
             |a, b| matches!((a, b), (Choice::Switch(a), Choice::Switch(b)) if a.name == b.name),
         );
-    }
-
-    /// The point the history's cursor stands for: before a prompt, which
-    /// comes back to the draft, and after anything else.
-    fn point(&self) -> Option<(Seq, Option<String>)> {
-        if self.view.base != Focus::History {
-            return None;
-        }
-
-        let id = match self.view.outline.cursor()? {
-            page::Key::Node(id) | page::Key::Footer(id) => id,
-            _ => return None,
-        };
-        let node = find(self.view.mirror.history().nodes(), id)?;
-
-        let to = match &node.kind {
-            Kind::User(said) => return Some((id.seq.checked_sub(1)?, written(said))),
-
-            // Forward again: to the last of what the rewind left behind.
-            Kind::Rewind { .. } => node.children.iter().map(last).max()?,
-
-            _ => last(node),
-        };
-
-        Some((to, None))
     }
 
     /// A key no binding took, in the menu: it is typed.
@@ -496,7 +465,7 @@ impl App {
             Some(Choice::Run(command)) => {
                 let open = self.menus.len();
 
-                self.invoke(command, None, intents);
+                self.invoke(command, intents);
 
                 if self.menus.len() <= open {
                     self.menus.clear();
@@ -836,25 +805,10 @@ fn rewind_confirm(to: Seq, draft: Option<String>) -> Stage {
     confirm("rewind", name, about, String::new(), sure)
 }
 
-/// What the person wrote of a prompt: the files sent along with it are
-/// read again when it is.
-fn written(said: &Message) -> Option<String> {
-    let text = said.content.as_deref()?;
-
-    Some(Message::written(text, said.own).to_owned())
-}
-
 /// Find a history node by its stable identity.
 pub(super) fn find(nodes: &[Node], id: Id) -> Option<&Node> {
     nodes.iter().find_map(|node| match node.id == id {
         true => Some(node),
         false => find(&node.children, id),
     })
-}
-
-/// The last record a node or anything under it was made from.
-fn last(node: &Node) -> Seq {
-    let under = node.children.iter().map(last);
-
-    under.fold(node.id.seq, Seq::max)
 }

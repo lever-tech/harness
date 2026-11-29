@@ -278,6 +278,7 @@ impl Stage {
             Mail::Input(Input::Rested { key }) => format!("rested {key}"),
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
             Mail::Warm { .. } => "warm".into(),
+            Mail::Upload { name, .. } => format!("upload {name}"),
             Mail::Subscribe { .. } => "subscribe".into(),
             Mail::Leave => "leave".into(),
             Mail::Read { .. } => "read".into(),
@@ -1019,6 +1020,7 @@ fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
         mail: Mail::Submit {
             input,
             load: Vec::new(),
+            attached: Vec::new(),
             taken: reply.into(),
             mark: 0,
         },

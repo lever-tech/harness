@@ -9,7 +9,10 @@ use lh_core::{
 };
 use lh_session::{
     machine::{Delta, Live},
-    protocol::{Asked, Down, Event, Glance, Launch, Loadable, Runtime, Up, VERSION, WireError},
+    protocol::{
+        Asked, Attached, Down, Event, Glance, Launch, Loadable, Runtime, Up, Uploaded,
+        UploadedKind, VERSION, WireError,
+    },
     record::{Outcome, Record},
     roster::{Brief, Ended},
 };
@@ -62,6 +65,7 @@ fn every_message_up_reads_back_as_it_was() {
             key: 3,
             text: "hi".into(),
             load: Vec::new(),
+            files: Vec::new(),
         },
         Up::Withdraw {
             session: session(),
@@ -131,6 +135,10 @@ fn every_message_up_reads_back_as_it_was() {
             key: 15,
             text: "as @skill/review/SKILL.md says".into(),
             load: vec!["skill/review/SKILL.md".into()],
+            files: vec![Attached {
+                id: "a".repeat(64),
+                name: "shot.png".into(),
+            }],
         },
         Up::Loadable {
             tag: 16,
@@ -167,6 +175,12 @@ fn every_message_up_reads_back_as_it_was() {
             session: session(),
         },
         Up::Steer { session: session() },
+        Up::Upload {
+            tag: 21,
+            session: session(),
+            name: "shot.png".into(),
+            data: "iVBORw0KGgo=".into(),
+        },
     ];
 
     for up in &ups {
@@ -205,7 +219,13 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[19]).unwrap(),
         json!({"type": "prompt", "tag": 15, "session": "abcd1234/review", "key": 15,
-               "text": "as @skill/review/SKILL.md says", "load": ["skill/review/SKILL.md"]})
+               "text": "as @skill/review/SKILL.md says", "load": ["skill/review/SKILL.md"],
+               "files": [{"id": "a".repeat(64), "name": "shot.png"}]})
+    );
+    assert_eq!(
+        to_value(&ups[28]).unwrap(),
+        json!({"type": "upload", "tag": 21, "session": "abcd1234/review",
+               "name": "shot.png", "data": "iVBORw0KGgo="})
     );
     assert_eq!(
         to_value(&ups[25]).unwrap(),
@@ -442,6 +462,16 @@ fn every_message_down_reads_back_as_it_was() {
         session: "abcd1234/review".into(),
         asked: None,
     });
+    downs.push(Down::Uploaded {
+        tag: 4,
+        session: "abcd1234".into(),
+        file: Uploaded {
+            id: "b".repeat(64),
+            name: "shot.png".into(),
+            kind: UploadedKind::Media,
+            bytes: 1024,
+        },
+    });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -518,6 +548,11 @@ fn every_message_down_reads_back_as_it_was() {
     assert_eq!(
         written[20],
         json!({"type": "deleted", "sessions": ["abcd1234", "abcd1234/review"]})
+    );
+    assert_eq!(
+        written[23],
+        json!({"type": "uploaded", "tag": 4, "session": "abcd1234",
+               "file": {"id": "b".repeat(64), "name": "shot.png", "kind": "media", "bytes": 1024}})
     );
 }
 
@@ -716,7 +751,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 24);
+    assert_eq!(VERSION, 25);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -725,7 +760,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 24})
+        json!({"type": "hello", "version": 25})
     );
 
     let hello_some = Down::Hello {
@@ -734,7 +769,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 24, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 25, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).
