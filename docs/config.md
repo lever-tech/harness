@@ -93,8 +93,9 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
     A profile without `shells` offers the one default, `/bin/sh -c`; `shells: []` offers none.
     `command` is what a command runs through, as its last argument, or its stdin with
     `input: stdin`. A session keeps the shells its profile named when it began, and an agent has the
-    shells of its own profile. `--shell [NAME=]VALUE` where a new session begins says where one runs
-    instead, that shell's or the first one's, and changes no record.
+    shells of its own profile. `--shell [NAME=]VALUE` where a new session begins, or where a fork's
+    copy begins, says where one runs instead, that shell's or the first one's, and changes no
+    record.
 11. **Files.** A rule file, skill directory or script is a path relative to the file that names
     it. The person's own files are those under the directory of their root file. A file included
     from outside it is foreign, and confined to its own directory: its paths and its includes

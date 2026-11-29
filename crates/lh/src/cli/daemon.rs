@@ -17,7 +17,8 @@ use std::{
     os::fd::AsRawFd,
     path::PathBuf,
     sync::{
-        atomic::Ordering,
+        Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Sender, channel},
     },
 };
@@ -32,6 +33,21 @@ fn rests(inbox: &Sender<Post>) -> bool {
     let (reply, answer) = channel();
 
     inbox.send(Post::Yield(reply.into())).is_ok() && answer.recv().unwrap_or(false)
+}
+
+/// Why the owner stopped serving, as the one line its log keeps.
+///
+/// A signal is named as far as `cancel` tells it: a hangup, or how many
+/// interrupts and terminates came, as it keeps no signal's number. One killed
+/// outright writes nothing: no line of this process runs then.
+fn leaving(made_way: bool) -> String {
+    if made_way {
+        return "another lh takes over".into();
+    }
+    match cancel::requests() {
+        0 => "signal: hangup".into(),
+        asked => format!("signal: interrupted or terminated {asked} time(s)"),
+    }
 }
 
 /// Runs in the foreground; the launcher, not the owner, detaches it.
@@ -100,21 +116,27 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     for (id, error) in scanned.unreadable {
         writeln!(std::io::stderr(), "session {id}: {error}")?;
     }
+    // Set by the registry thread where it ends of itself, which it does only
+    // for another lh: what the loop below cannot tell from a signal.
+    let made_way = Arc::new(AtomicBool::new(false));
+    let for_another = Arc::clone(&made_way);
     let registry = std::thread::Builder::new()
         .name("registry".into())
         .spawn(move || {
             registry.run(mailbox, || clock.moment());
 
             // It ends by itself when the owner makes way for another lh.
+            for_another.store(true, Ordering::Release);
             cancel::CANCELLED.store(true, Ordering::SeqCst);
         })?;
     let stopped = cancel::CANCELLED.wake_fd()?;
     writeln!(std::io::stderr(), "daemon ready build={build}")?;
     let mut peers = Vec::new();
     let mut alone = false;
-    let result = loop {
+    // Each way out says why the owner goes: the line its log keeps.
+    let (result, why) = loop {
         if cancel::CANCELLED.load(Ordering::Acquire) {
-            break Ok(());
+            break (Ok(()), leaving(made_way.load(Ordering::Acquire)));
         }
         let mut fds = [
             libc::pollfd {
@@ -140,16 +162,21 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            break Err(error.into());
+            let why = format!("waiting for a client failed: {error}");
+
+            break (Err(error.into()), why);
         }
         if cancel::CANCELLED.load(Ordering::Acquire) {
-            break Ok(());
+            break (Ok(()), leaving(made_way.load(Ordering::Acquire)));
         }
         // The socket or the directory above it was renamed, unlinked or
         // replaced: this owner's name no longer reaches it, and whatever
         // holds the name now is not this one's to remove.
         if fds[2].revents & libc::POLLIN != 0 && !watch.valid() {
-            break Ok(());
+            break (
+                Ok(()),
+                "its socket or a directory above it was replaced".into(),
+            );
         }
         peers.retain(|peer: &lh_daemon::socket::Peer| !peer.is_closed());
 
@@ -157,7 +184,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         // this loop lets a client in, so none comes while it asks.
         if status == 0 {
             if alone && peers.is_empty() && rests(&inbox) {
-                break Ok(());
+                break (Ok(()), "a rest went by with nobody here".into());
             }
             alone = peers.is_empty();
             continue;
@@ -181,10 +208,17 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
                         error.facts().contains(&os)
                     }) => {}
-                Err(error) => break Err(error),
+                Err(error) => {
+                    let why = format!("accepting a client failed: {error}");
+
+                    break (Err(error), why);
+                }
             }
         }
     };
+    // The line a reader has the next morning, before a client's socket closes
+    // and it starts asking why the owner it was on is gone.
+    let _ = writeln!(std::io::stderr(), "owner leaving: {why}");
     // Keep the directory lock until every old actor has synced and joined;
     // otherwise a new owner could open logs that this one still owns.
     server.stop_accepting();

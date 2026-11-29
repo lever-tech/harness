@@ -240,7 +240,7 @@ not bind the sessions of that profile started beneath it. Every other layer stil
 can write this, and nothing else widens a grant.
 
 **The tree's values** come from the root and reach every session beneath it, across wide edges
-too: `auto` (every call is allowed and no rule of any layer is consulted), `running` (how many
+too: `auto` (what would ask is allowed; a deny stands), `running` (how many
 sessions beneath the root may be in a turn at once) and `attended` (a person answers what the tree
 asks: a call that asks waits for the answer, in whichever session it is; without one it ends its
 turn and says so). A stop of a session stops every session beneath it.

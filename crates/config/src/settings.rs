@@ -257,10 +257,10 @@ pub struct Config {
     pub prompts: Prompts,
     /// The configuration file, which an error names.
     pub path: PathBuf,
-    /// `--auto`: calls that `policy` would ask about are allowed while
-    /// `deny` rules stay enforced. A process flag, never a field of the
-    /// configuration file, and it follows this process's turns, including
-    /// the children they start.
+    /// `--auto`: what a layer would ask about is allowed while its `deny`
+    /// rules stay enforced. It is the session tree's, fixed at its birth and
+    /// kept by its log, so a resume or a fork keeps it. Never a field of the
+    /// configuration file.
     pub auto: bool,
 }
 impl Config {
