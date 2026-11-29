@@ -190,12 +190,15 @@ fn a_turn_that_ended_below_the_catchup_is_read_back_and_ends_the_run() {
     let step = mine.take(
         page(
             tag,
-            30,
-            vec![
-                Record::Input(accepted(1)),
-                message(Role::Assistant, "finished", Some(1)),
-                done(1, Outcome::Completed),
-            ],
+            0,
+            (0..40)
+                .map(|seq| match seq {
+                    30 => Record::Input(accepted(1)),
+                    31 => message(Role::Assistant, "finished", Some(1)),
+                    32 => done(1, Outcome::Completed),
+                    _ => Record::Started { turn: 1, at_ms: 0 },
+                })
+                .collect(),
         ),
         SESSION,
         CLIENT,
@@ -330,7 +333,7 @@ fn a_done_from_before_the_prompt_is_not_this_runs() {
     let step = mine.take(
         page(
             tag,
-            3,
+            4,
             vec![
                 done(0, Outcome::Completed),
                 message(Role::Assistant, "finished", None),
@@ -366,11 +369,14 @@ fn a_replayed_tail_prints_the_answer_once() {
     let step = mine.take(
         page(
             tag,
-            6,
-            vec![
-                message(Role::Assistant, "finished", None),
-                done(1, Outcome::Completed),
-            ],
+            0,
+            (0..8)
+                .map(|seq| match seq {
+                    6 => message(Role::Assistant, "finished", None),
+                    7 => done(1, Outcome::Completed),
+                    _ => Record::Started { turn: 1, at_ms: 0 },
+                })
+                .collect(),
         ),
         SESSION,
         CLIENT,
@@ -447,6 +453,186 @@ fn a_page_that_overlaps_its_catchup_prints_the_answer_once() {
         mine.answer, "the answer and more",
         "a record the catchup carried is not folded again by the page that overlaps it"
     );
+}
+
+/// A page of the log from `from` to `to`, as the owner answers a read, with
+/// the records a hole of this run's holds at the numbers `said` names.
+fn hole(from: Seq, to: Seq, said: &[(Seq, Record)]) -> Vec<Record> {
+    (from..to)
+        .map(|seq| match said.iter().find(|(at, _)| *at == seq) {
+            Some((_, record)) => record.clone(),
+            None => Record::Started { turn: 1, at_ms: 0 },
+        })
+        .collect()
+}
+
+#[test]
+fn a_hole_deeper_than_a_page_is_read_whole_and_follows_the_turn_it_holds() {
+    let mut mine = begun(Some("go"));
+    lost(&mut mine);
+
+    // Away while the turn went on: the way back carries nothing, so what became
+    // of the prompt is two pages below the head, and its own record is in the
+    // lower of them.
+    let step = mine.take(
+        look(260, Vec::new(), Vec::new(), Some(ended(259))),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read { tag, before, .. })) = step else {
+        panic!("the page below the head is asked for");
+    };
+    assert_eq!(before, 260, "the page ends where the log's head does");
+
+    // The upper page holds the turn's end and nothing of the prompt's; the
+    // run reads no page before the one that reaches what it folded.
+    let step = mine.take(
+        page(
+            tag,
+            132,
+            hole(132, 260, &[(200, done(1, Outcome::Completed))]),
+        ),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read { tag, before, .. })) = step else {
+        panic!("the page below the upper one is asked for: {step:?}");
+    };
+    assert_eq!(before, 132, "the pages go down where they end");
+
+    let step = mine.take(
+        page(
+            tag,
+            4,
+            hole(
+                4,
+                132,
+                &[
+                    (5, Record::Input(accepted(1))),
+                    (6, message(Role::User, "go", Some(1))),
+                    (60, message(Role::Assistant, "the answer", None)),
+                ],
+            ),
+        ),
+        SESSION,
+        CLIENT,
+    );
+
+    assert!(
+        matches!(step, Ok(Step::Done(0))),
+        "the end the upper page holds is the end of the turn the lower one names: {step:?}"
+    );
+    assert_eq!(mine.answer, "the answer", "the reply is printed once");
+}
+
+#[test]
+fn two_messages_across_a_page_boundary_are_printed_in_the_logs_order() {
+    let mut mine = begun(Some("go"));
+    mine.consumed = Some(4);
+    lost(&mut mine);
+
+    let step = mine.take(
+        look(260, Vec::new(), Vec::new(), Some(ended(259))),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read { tag, .. })) = step else {
+        panic!("the page below the head is asked for");
+    };
+    let mut tag = tag;
+
+    // The reply is written across the page boundary: its beginning in the lower
+    // page, its end in the upper one, and the turn's end above both.
+    let step = mine.take(
+        page(
+            tag,
+            132,
+            hole(
+                132,
+                260,
+                &[
+                    (180, message(Role::Assistant, "second", None)),
+                    (200, done(1, Outcome::Completed)),
+                ],
+            ),
+        ),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read { tag: next, .. })) = step else {
+        panic!("the page below the upper one is asked for: {step:?}");
+    };
+    tag = next;
+
+    let step = mine.take(
+        page(
+            tag,
+            4,
+            hole(4, 132, &[(60, message(Role::Assistant, "first", None))]),
+        ),
+        SESSION,
+        CLIENT,
+    );
+
+    assert!(matches!(step, Ok(Step::Done(0))), "{step:?}");
+    assert_eq!(
+        mine.answer, "firstsecond",
+        "the pages are read in the log's order, not the order they came in"
+    );
+}
+
+#[test]
+fn a_hole_deeper_than_the_pages_may_read_is_never_answered_with_what_was_read() {
+    let mut mine = begun(Some("go"));
+    mine.consumed = Some(4);
+    lost(&mut mine);
+
+    // The turn's end is in the first page below the head, and the reply it
+    // speaks is further back than the pages may read.
+    let step = mine.take(
+        look(2000, Vec::new(), Vec::new(), Some(ended(1999))),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read { tag, .. })) = step else {
+        panic!("the page below the head is asked for");
+    };
+    let mut tag = tag;
+
+    for page_number in 1..=TAIL_PAGES {
+        let to = 2000 - (page_number as Seq - 1) * PAGE_RECORDS as Seq;
+        let from = to - PAGE_RECORDS as Seq;
+        let step = mine.take(
+            page(
+                tag,
+                from,
+                hole(from, to, &[(1950, done(1, Outcome::Completed))]),
+            ),
+            SESSION,
+            CLIENT,
+        );
+
+        if page_number == TAIL_PAGES {
+            // The pages last exactly so long: what they read is not a reply.
+            let Err(error) = step else {
+                panic!("a hole deeper than the pages is never settled by what they read: {step:?}");
+            };
+            assert_eq!(error.name(), "RuntimeDisconnected", "it says what it lost");
+            assert!(
+                error.report(false).contains(SESSION),
+                "and names the session: {}",
+                error.report(false)
+            );
+            assert!(mine.answer.is_empty(), "no reply was printed");
+
+            return;
+        }
+
+        match step {
+            Ok(Step::Send(Up::Read { tag: next, .. })) => tag = next,
+            other => panic!("a page asks for the one below it: {other:?}"),
+        }
+    }
 }
 
 #[test]
