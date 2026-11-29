@@ -19,7 +19,7 @@ use lh_host::clock::Clock;
 use lh_session::{
     machine::Live,
     protocol::{Down, Event, Glance, PAGE_RECORDS, Runtime, Up},
-    record::{Done, Record, Seq},
+    record::{Record, Seq},
 };
 use std::{
     io::Write,
@@ -92,13 +92,11 @@ pub(super) struct Mine {
     pub(super) asked: Option<Seq>,
     /// Where the log ended when the request that begins this run went in.
     pub(super) sent_at: Option<Seq>,
-    /// The earliest end of a turn the pages read back hold: while they are
-    /// read, an end is not this run's until they reach the record that took
-    /// its prompt, and the first end after that record is this run's.
-    pub(super) first: Option<(Seq, Done)>,
-    /// Whether pages are being read back for what became of the prompt, how
-    /// many were asked for, and the tag of the one in flight.
+    /// Whether a read-back is gathering pages, the pages it has gathered so
+    /// far — each with the record it begins at, newest first — and how many it
+    /// has asked for: none of them is read before the rest of the hole is.
     pub(super) looking: bool,
+    pub(super) gathered: Vec<(Seq, Vec<Arc<Record>>)>,
     pub(super) pages: usize,
     pub(super) reading: Option<u64>,
     /// How many attempts the way back has made, and how long it has waited.
@@ -284,6 +282,14 @@ impl Mine {
         }
         self.head = Some(seq + 1);
 
+        // While pages are gathered, a record of the stream waits for them: what
+        // the log holds below it is older, and is read first.
+        if self.looking {
+            self.gathered.push((seq, vec![Arc::new(record.clone())]));
+
+            return Ok(Step::Wait);
+        }
+
         self.record(seq, record, client, session)
     }
 
@@ -336,7 +342,10 @@ impl Mine {
                 }
             }
 
-            Record::Done(done) if self.ours(seq) => return self.ended(seq, done, session),
+            // The first end of a turn after the record that took the prompt is
+            // this run's: the records are read in the log's own order, so no
+            // earlier end can come after this one.
+            Record::Done(done) if self.ours(seq) => return finish(done, session).map(Step::Done),
 
             _ => {}
         }
@@ -355,6 +364,15 @@ impl Mine {
         session: &str,
         client: &str,
     ) -> Result<Step> {
+        // A read-back whose connection went before its pages were read keeps
+        // them: they are the log's own records, and are folded here in its
+        // order before the new head is weighed.
+        if self.looking
+            && let Some(step) = self.flush(session, client)?
+        {
+            return Ok(step);
+        }
+
         // Where the subscription that brought this head began, and where what
         // it carried ends: a catchup too long to carry anything leaves a hole
         // this run knows it has, between the head and the last record it saw.
@@ -422,80 +440,56 @@ impl Mine {
         self.walk(session)
     }
 
-    /// Reads the log back for what became of this run's prompt: the record
-    /// that took it, and the first end of a turn after that record.
+    /// Reads the log back for what became of this run's prompt: the hole
+    /// between the records this run folded and the span it holds whole is
+    /// gathered page by page, and only then read, in the log's own order.
     fn walk(&mut self, session: &str) -> Result<Step> {
         self.looking = true;
-        self.first = None;
+        self.gathered.clear();
         self.pages = 0;
 
         self.decide(session)
     }
 
-    /// Says what the pages read back settle, and asks for another while they
-    /// settle nothing: the pages are the bound on not settling in time.
+    /// Says whether a hole is left to gather, and what the records folded so
+    /// far settle once there is none: another page while the hole is, and
+    /// otherwise [`Mine::settled`].
     fn decide(&mut self, session: &str) -> Result<Step> {
-        let Some(low) = self.low else {
-            return Err(uncertain(session));
-        };
-
-        // A turn took the prompt: the first end of a turn after that record is
-        // this run's, and an end before it is another client's.
-        if let Some(at) = self.consumed {
-            if let Some((_, done)) = &self.first {
-                let done = done.clone();
-                self.looking = false;
-
-                return finish(&done, session).map(Step::Done);
-            }
-
-            // The pages reach past the record that took the prompt and hold no
-            // end after it: that turn is still the session's running one.
-            if low <= at {
-                self.looking = false;
-
-                return Ok(Step::Wait);
-            }
-
-            return self.read(session);
+        if self.low.is_some_and(|low| low > self.seen) {
+            return self.gather(session);
         }
 
-        // The owner has the prompt and no turn has it: the record that takes
-        // it is in the log, further back than these pages reach.
-        if let Some(at) = self.recorded {
-            if low <= at {
-                // Every record after the prompt is here and none took it: the
-                // owner has the prompt, and the turn that takes it is the
-                // stream's to say. Another client's turn ending says nothing.
-                self.looking = false;
+        self.looking = false;
 
-                return Ok(Step::Wait);
-            }
-
-            return self.read(session);
-        }
-
-        // The log may never have held the prompt at all. Where the pages reach
-        // the log's beginning, or its end at the time the prompt went in, it
-        // never did: the prompt goes again, once for the connection it came
-        // back on.
-        if low == 0 || self.sent_at.is_some_and(|at| low <= at) {
-            self.looking = false;
-
-            return match self.sent_in < self.generation && !self.stopping {
-                true => Ok(self.submit(session)),
-                false => Ok(Step::Wait),
-            };
-        }
-
-        self.read(session)
+        self.settled(session)
     }
 
-    /// Asks for the page below the span this run holds: the records end where
-    /// its knowledge does, and one page is what it may ask for at a time.
-    fn read(&mut self, session: &str) -> Result<Step> {
-        let Some(before) = self.low else {
+    /// Says what the records this run has folded settle about its prompt: a
+    /// turn that took it, with no end of its turn among them, is the session's
+    /// running one; the owner holding it is the stream's to say more of; and a
+    /// prompt no record of the log holds goes again — once for the connection
+    /// it came back on, and never while stopping.
+    fn settled(&mut self, session: &str) -> Result<Step> {
+        if self.low.is_none() {
             return Err(uncertain(session));
+        }
+        if self.consumed.is_some() || self.recorded.is_some() {
+            return Ok(Step::Wait);
+        }
+
+        Ok(match self.sent_in < self.generation && !self.stopping {
+            true => self.submit(session),
+            false => Step::Wait,
+        })
+    }
+
+    /// Asks for the page below the records gathered so far, or below the span
+    /// this run holds whole when none are: `TAIL_PAGES` of them is the bound on
+    /// a read-back that does not reach the hole's other side.
+    fn gather(&mut self, session: &str) -> Result<Step> {
+        let before = match self.gathered.last() {
+            Some((from, _)) => *from,
+            None => self.low.ok_or_else(|| uncertain(session))?,
         };
         if self.pages >= TAIL_PAGES {
             return Err(uncertain(session));
@@ -512,8 +506,8 @@ impl Mine {
         }))
     }
 
-    /// A page of the log: followed as if it had just come over the stream, and
-    /// kept as the span this run now holds whole.
+    /// A page of the log, kept until the gathered records reach the span this
+    /// run folded or the log's beginning: only then is any of them read.
     fn page(
         &mut self,
         from: Seq,
@@ -522,20 +516,52 @@ impl Mine {
         client: &str,
     ) -> Result<Step> {
         self.reading = None;
-        self.low = Some(from);
+        self.gathered.push((from, records.to_vec()));
         if records.is_empty() {
-            // The log has nothing below the span: this is its beginning.
-            return self.decide(session);
+            // Nothing below the page: the log begins where it does, and no
+            // page further back holds anything.
+            self.seen = self.seen.max(from);
         }
-        if let Some(step) = self.replay(from, records, session, client)? {
+        if records.is_empty() || from == 0 || from <= self.seen {
+            return self.complete(session, client);
+        }
+
+        self.gather(session)
+    }
+
+    /// Reads what the pages gathered so far hold, and says what it settles.
+    fn complete(&mut self, session: &str, client: &str) -> Result<Step> {
+        if let Some(step) = self.flush(session, client)? {
             return Ok(step);
         }
 
         self.decide(session)
     }
 
-    /// Follows records the log holds as if each had just come over the
-    /// stream, from the record at `from`: the one that ends this run says so.
+    /// Folds the gathered records, whichever page or event carried them and
+    /// however they came in, in the log's own order and once each.
+    fn flush(&mut self, session: &str, client: &str) -> Result<Option<Step>> {
+        self.looking = false;
+        let mut gathered = std::mem::take(&mut self.gathered);
+        if let Some((from, _)) = gathered.last() {
+            self.low = Some(*from);
+        }
+        gathered.sort_by_key(|(from, _)| *from);
+
+        for (from, records) in &gathered {
+            for (index, record) in records.iter().enumerate() {
+                match self.record(from + index as Seq, record, client, session)? {
+                    Step::Wait => {}
+                    step => return Ok(Some(step)),
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Follows records the log holds as if each had just come over the stream,
+    /// from the record at `from`: the one that ends this run says so.
     fn replay(
         &mut self,
         from: Seq,
@@ -544,8 +570,7 @@ impl Mine {
         client: &str,
     ) -> Result<Option<Step>> {
         for (index, record) in records.iter().enumerate() {
-            let seq = from + index as Seq;
-            match self.record(seq, record, client, session)? {
+            match self.record(from + index as Seq, record, client, session)? {
                 Step::Wait => {}
                 step => return Ok(Some(step)),
             }
@@ -565,20 +590,6 @@ impl Mine {
     /// than one comes after it, is `ended`'s to say.
     fn ours(&self, seq: Seq) -> bool {
         self.consumed.is_some_and(|at| seq > at)
-    }
-
-    /// The end of a turn this run follows. While pages are read back the
-    /// earliest end they hold is kept, and only the first end after the record
-    /// that took the prompt is this run's; without them it is that end at once.
-    fn ended(&mut self, seq: Seq, done: &Done, session: &str) -> Result<Step> {
-        if !self.looking {
-            return finish(done, session).map(Step::Done);
-        }
-        if self.first.as_ref().is_none_or(|(first, _)| seq < *first) {
-            self.first = Some((seq, done.clone()));
-        }
-
-        Ok(Step::Wait)
     }
 
     /// The end of a run whose turn has ended: the reply, and the code.
