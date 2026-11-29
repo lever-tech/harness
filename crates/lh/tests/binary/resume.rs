@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::{
     ffi::CString,
     fs::{OpenOptions, read_dir, read_to_string},
+    io::Read,
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -134,6 +135,90 @@ fn started(root: &Path, host: Option<&str>) -> thread::JoinHandle<std::process::
 
         crate::command::output(&mut command)
     })
+}
+
+/// `lh run` of `prompt` on the session `id` names, on a thread: the test
+/// drives the model while the run is going on.
+fn following(
+    root: &Path,
+    host: &str,
+    id: &str,
+    prompt: &str,
+) -> thread::JoinHandle<std::process::Output> {
+    let dir = root.to_owned();
+    let host = host.to_owned();
+    let id = id.to_owned();
+    let prompt = prompt.to_owned();
+
+    thread::spawn(move || {
+        let mut command = crate::lh(&dir);
+        command.args([
+            "run",
+            "--session",
+            &id,
+            "--prompt",
+            &prompt,
+            "--host",
+            &host,
+        ]);
+
+        crate::command::output(&mut command)
+    })
+}
+
+/// `lh run` of `prompt` in a session of its own, on the thread that drives
+/// the model while it goes on.
+fn first(root: &Path, state: &Path, prompt: &str) -> thread::JoinHandle<std::process::Output> {
+    let dir = root.to_owned();
+    let state = state.to_owned();
+    let prompt = prompt.to_owned();
+
+    thread::spawn(move || {
+        let mut command = crate::lh(&dir);
+        command.args(["run", "--session", "new", "--prompt", &prompt, "--auto"]);
+        command.arg("--state-dir").arg(&state);
+
+        crate::command::output(&mut command)
+    })
+}
+
+/// The id of the session the one log of `state` belongs to.
+fn session_of(log: &Path) -> String {
+    let id = log
+        .parent()
+        .and_then(Path::file_name)
+        .expect("a log in a session's directory");
+
+    id.to_string_lossy().into_owned()
+}
+
+/// The command `--host` takes twice: the first connection carries what this
+/// run sends up to its subscription, and drops that and everything after it,
+/// so the prompt never reaches the owner; the second waits on `gate` and
+/// reaches the owner only when the test lets it go.
+fn dropping(root: &Path, state: &Path, later: &str) -> String {
+    let used = root.join("way-used");
+    let script = root.join("way.sh");
+    let text = format!(
+        r#"#!/bin/sh
+if [ ! -e '{used}' ]; then
+: > '{used}'
+{{ while read -r line; do
+case "$line" in *'"type":"subscribe"'*) break;; esac
+printf '%s\n' "$line"
+done
+read -r line
+}} | {pipe}
+exit 0
+fi
+{later}
+"#,
+        used = used.display(),
+        pipe = pipe(state),
+    );
+    std::fs::write(&script, text).unwrap();
+
+    format!("sh '{}'", script.display())
 }
 
 /// The log of the one session the owner of `state` holds, once it is there.
@@ -337,6 +422,106 @@ fn a_completed_turn_whose_reader_left_keeps_its_code() {
 
     assert_eq!(lh_testkit::exited(&mut client), Some(0));
     assert_eq!(counted(&only_log(&state), "done"), 1);
+    end(&state);
+}
+
+#[test]
+fn another_clients_turn_ending_while_away_is_not_this_runs_end() {
+    let root = tempdir();
+    let provider = Provider::start(vec![chat(None, "A"), chat(None, "B")]);
+    settings(root.path(), &provider.url());
+    let state = root.path().join("daemon");
+    let again = root.path().join("again");
+    gate(&again);
+    let host = dropping(root.path(), &state, &back(&state, &again));
+
+    // Another client holds the session's turn, and the model is with it.
+    let holder = first(root.path(), &state, "A");
+    provider.arrived(0);
+    let log = only_log(&state);
+    let id = session_of(&log);
+
+    // This run's prompt is lost with the connection that carried it, before
+    // the owner had it: no queue entry, and no record of the log.
+    let client = following(root.path(), &host, &id, "go");
+
+    // The other client's turn ends while this run is away, and the way back
+    // shows its end: the end is the other client's, and no turn took this
+    // run's prompt, so the prompt goes again rather than the run ending on a
+    // turn that was never its own.
+    provider.reply();
+    assert!(until(|| counted(&log, "done") == 1), "the turn ended");
+    release(&again);
+    assert!(
+        until(|| counted(&log, "input") == 2),
+        "the prompt goes again: another client's turn ended"
+    );
+    provider.arrived(1);
+    provider.reply();
+
+    // The reply this run prints is its own turn's, and it ends 0 with it.
+    let output = lh_testkit::joined(client);
+    lh_testkit::succeeded(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "B\n",
+        "the reply is this run's own"
+    );
+
+    // The other client's run kept to its own turn, and said what it got.
+    let output = lh_testkit::joined(holder);
+    lh_testkit::succeeded(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "A\n");
+
+    // One prompt each, and one turn each.
+    assert_eq!(counted(&log, "input"), 2);
+    assert_eq!(counted(&log, "done"), 2);
+    end(&state);
+}
+
+#[test]
+fn a_json_reader_that_left_is_no_failure() {
+    let root = tempdir();
+    let provider = Provider::start(vec![chat(None, "finished")]);
+    settings(root.path(), &provider.url());
+    let state = root.path().join("daemon");
+    let mut command = run(root.path(), None);
+    command.args(["--json"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    // The messages of the session's making reach a reader that is there, and
+    // no fork of this test holds a copy of it.
+    let forking = crate::FORKING
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut client = command.spawn().unwrap();
+    drop(forking);
+    provider.arrived(0);
+
+    // The reader goes while the turn runs: this run has no one left to tell.
+    drop(client.stdout.take().unwrap());
+    provider.reply();
+
+    // A reader that left is no failure, and no I/O error either: the run says
+    // nothing of one, and the turn it began is the session's to finish.
+    let code = lh_testkit::exited(&mut client);
+    let mut said = String::new();
+    client
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+
+    assert_eq!(code, Some(130), "the run leaves where nothing is printed");
+    assert_eq!(said, "", "a reader that left is not a failure");
+    let log = only_log(&state);
+    assert!(
+        until(|| so_far(&log)
+            .iter()
+            .any(|record| record["type"] == "done" && record["outcome"] == "completed")),
+        "the accepted turn finished without its view"
+    );
     end(&state);
 }
 

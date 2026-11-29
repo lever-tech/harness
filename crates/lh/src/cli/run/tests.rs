@@ -1,16 +1,17 @@
-use super::resume::{KEY, SUBMIT, TAIL_PAGES};
+use super::resume::{KEY, LOOK, SLICE, STOP_LIMIT, SUBMIT, TAIL_PAGES};
 use super::*;
 use lh_core::{
     conversation::{Message, Role},
+    error::Class,
     record::{Failure, InputOrigin},
     status::Timing,
 };
 use lh_session::{
-    protocol::{Event, Glance, PAGE_RECORDS, Runtime},
+    protocol::{Event, Glance, PAGE_RECORDS, Runtime, WireError},
     record::{Accepted, Done, Outcome, Record, Seq},
     roster::Ended,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 const CLIENT: &str = "c1";
 const SESSION: &str = "s1";
@@ -25,6 +26,14 @@ fn accepted(id: u64) -> Accepted {
         files: Vec::new(),
         at_ms: 0,
         origin: InputOrigin::View,
+    }
+}
+
+/// The prompt of a client that is not this run.
+fn theirs(id: u64) -> Accepted {
+    Accepted {
+        client: "c2".into(),
+        ..accepted(id)
     }
 }
 
@@ -71,6 +80,17 @@ fn look(next: Seq, catchup: Vec<Record>, held: Vec<Accepted>, ended: Option<Ende
             },
             catchup: catchup.into_iter().map(Arc::new).collect(),
         },
+    }
+}
+
+/// A page of the log, as the owner answers a read: its records begin at
+/// `from`, and the run then holds the log from there up.
+fn page(tag: u64, from: Seq, records: Vec<Record>) -> Down {
+    Down::Page {
+        tag,
+        session: SESSION.into(),
+        from,
+        records: records.into_iter().map(Arc::new).collect(),
     }
 }
 
@@ -141,34 +161,51 @@ fn the_catchup_that_holds_the_end_ends_the_run_with_its_code() {
 }
 
 #[test]
-fn a_head_too_long_to_catch_up_asks_for_the_page_that_ends_the_turn() {
+fn a_turn_that_ended_below_the_catchup_is_read_back_and_ends_the_run() {
     let mut mine = begun(Some("go"));
-    assert!(matches!(
-        mine.take(at(4, Record::Input(accepted(1))), SESSION, CLIENT),
-        Ok(Step::Wait)
-    ));
     lost(&mut mine);
 
-    // The log is longer than a catchup carries: the head says where the
-    // turn ended, and a page brings back the end and the answer before it.
+    // The log is longer than a catchup carries: the head says where it ends,
+    // and the page below it holds the prompt, the reply, and the end.
     let step = mine.take(
-        look(40, Vec::new(), Vec::new(), Some(ended(40))),
+        look(40, Vec::new(), Vec::new(), Some(ended(39))),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read {
+        tag,
+        before,
+        limit,
+        session,
+    })) = step
+    else {
+        panic!("the page below the head is asked for");
+    };
+    assert_eq!(
+        (session.as_str(), before, limit),
+        (SESSION, 40, PAGE_RECORDS),
+        "the page ends where this run's knowledge does"
+    );
+
+    let step = mine.take(
+        page(
+            tag,
+            30,
+            vec![
+                Record::Input(accepted(1)),
+                message(Role::Assistant, "finished", Some(1)),
+                done(1, Outcome::Completed),
+            ],
+        ),
         SESSION,
         CLIENT,
     );
 
-    match step {
-        Ok(Step::Send(Up::Read {
-            tag,
-            session,
-            before,
-            limit,
-        })) => assert_eq!(
-            (tag, session.as_str(), before, limit),
-            (SUBMIT + 2, SESSION, 41, PAGE_RECORDS)
-        ),
-        _ => panic!("the page that ends the turn is asked for"),
-    }
+    assert!(
+        matches!(step, Ok(Step::Done(0))),
+        "the end the page holds is this run's"
+    );
+    assert_eq!(mine.answer, "finished");
 }
 
 #[test]
@@ -208,87 +245,264 @@ fn a_prompt_nobody_has_is_sent_again_once_a_connection() {
 }
 
 #[test]
-fn a_done_from_before_the_prompt_is_not_this_runs() {
-    let mut mine = begun(Some("go"));
-    assert!(matches!(
-        mine.take(at(4, Record::Input(accepted(1))), SESSION, CLIENT),
-        Ok(Step::Wait)
-    ));
-    mine.taken = true;
-    mine.tail = Some(9);
-
-    // A page that holds another turn's end, and none of this one's.
-    mine.reading = Some(5);
-    let page = Down::Page {
-        tag: 5,
-        session: SESSION.into(),
-        from: 3,
-        records: vec![Arc::new(done(0, Outcome::Completed))],
+fn a_run_whose_first_head_never_came_sends_its_prompt_again() {
+    // The connection was lost before any head came, so this run knows neither
+    // where the log ended nor that the prompt is in it; the way back asks from
+    // the log's beginning, and the catchup carries all of it.
+    let mut mine = Mine {
+        text: Some("go".into()),
+        generation: 2,
+        sent_in: 1,
+        asks: 1,
+        asked: Some(0),
+        ..Mine::default()
     };
 
-    // That end is not this run's to take, and the run says it lost its
-    // own rather than end on another's.
-    let error = mine.take(page, SESSION, CLIENT).unwrap_err();
-    assert_eq!(error.name(), "RuntimeDisconnected");
+    // Another client's turn is the only end the log holds: this run's prompt
+    // is not in it, and the log from its beginning is what says so.
+    let step = mine.take(
+        look(
+            1,
+            vec![done(1, Outcome::Completed)],
+            Vec::new(),
+            Some(ended(0)),
+        ),
+        SESSION,
+        CLIENT,
+    );
+
+    assert!(
+        matches!(step, Ok(Step::Send(Up::Prompt { .. }))),
+        "the log's beginning holds no prompt of this run's: it goes again"
+    );
+    assert_eq!(mine.sent_in, 2, "once for the connection it came back on");
+}
+
+#[test]
+fn another_clients_turn_ending_is_not_this_runs_end() {
+    let mut mine = begun(Some("go"));
+    lost(&mut mine);
+
+    // Another client's prompt, and the end of its turn, came while this run
+    // was away: the session's last end is that turn's, and no record of it
+    // names this run's prompt.
+    let step = mine.take(
+        look(
+            6,
+            vec![Record::Input(theirs(2)), done(1, Outcome::Completed)],
+            Vec::new(),
+            Some(ended(5)),
+        ),
+        SESSION,
+        CLIENT,
+    );
+
+    // So the run does not end on it: its own prompt is in nobody's hands, and
+    // a reply nobody printed comes no closer by ending there.
+    match step {
+        Ok(Step::Send(Up::Prompt { tag, key, text, .. })) => {
+            assert_eq!((tag, key, text.as_str()), (SUBMIT + 2, KEY, "go"));
+        }
+        other => panic!("the prompt goes again, not this run's end: {other:?}"),
+    }
+    assert!(mine.answer.is_empty(), "there was no reply to print");
+}
+
+#[test]
+fn a_done_from_before_the_prompt_is_not_this_runs() {
+    let mut mine = begun(Some("go"));
+    mine.consumed = Some(4);
+    lost(&mut mine);
+
+    // A page that holds another turn's end below the record that took this
+    // run's prompt, and the reply of this run's own turn.
+    let step = mine.take(
+        look(20, Vec::new(), Vec::new(), Some(ended(8))),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read { tag, .. })) = step else {
+        panic!("the page below the head is asked for");
+    };
+
+    // That end is not this run's to take: its turn goes on, and the run waits
+    // for the end that comes after its own prompt.
+    let step = mine.take(
+        page(
+            tag,
+            3,
+            vec![
+                done(0, Outcome::Completed),
+                message(Role::Assistant, "finished", None),
+            ],
+        ),
+        SESSION,
+        CLIENT,
+    );
+
+    assert!(
+        matches!(step, Ok(Step::Wait)),
+        "another turn's end is not this run's"
+    );
+    assert_eq!(mine.answer, "finished", "the reply is the one it was");
 }
 
 #[test]
 fn a_replayed_tail_prints_the_answer_once() {
     let mut mine = begun(Some("go"));
-    assert!(matches!(
-        mine.take(at(4, Record::Input(accepted(1))), SESSION, CLIENT),
-        Ok(Step::Wait)
-    ));
-    mine.taken = true;
-    mine.tail = Some(8);
+    mine.consumed = Some(4);
+    lost(&mut mine);
 
     // The page's records are followed as if they had just arrived: the
     // answer, then the end, in the order the log keeps them.
-    mine.reading = Some(5);
-    let page = Down::Page {
-        tag: 5,
-        session: SESSION.into(),
-        from: 7,
-        records: vec![
-            Arc::new(message(Role::Assistant, "finished", None)),
-            Arc::new(done(1, Outcome::Completed)),
-        ],
+    let step = mine.take(
+        look(20, Vec::new(), Vec::new(), Some(ended(18))),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read { tag, .. })) = step else {
+        panic!("the page below the head is asked for");
     };
+    let step = mine.take(
+        page(
+            tag,
+            6,
+            vec![
+                message(Role::Assistant, "finished", None),
+                done(1, Outcome::Completed),
+            ],
+        ),
+        SESSION,
+        CLIENT,
+    );
 
-    assert!(matches!(
-        mine.take(page, SESSION, CLIENT),
-        Ok(Step::Done(0))
-    ));
+    assert!(matches!(step, Ok(Step::Done(0))));
     assert_eq!(mine.answer, "finished");
 }
 
 #[test]
 fn reading_back_gives_up_after_the_pages_it_reads() {
     let mut mine = begun(Some("go"));
-    mine.taken = true;
-    let mut pages = 0;
+    mine.consumed = Some(4);
+    lost(&mut mine);
+
+    let step = mine.take(
+        look(500, Vec::new(), Vec::new(), Some(ended(499))),
+        SESSION,
+        CLIENT,
+    );
+    let Ok(Step::Send(Up::Read { tag, .. })) = step else {
+        panic!("the page below the head is asked for");
+    };
+    let mut tag = tag;
+    let mut pages = 1;
 
     loop {
-        // A page that neither ends the turn nor reaches the prompt: the
-        // run asks for the one before it, while the pages last.
-        mine.reading = Some(1);
-        let page = Down::Page {
-            tag: 1,
-            session: SESSION.into(),
-            from: 398,
-            records: vec![Arc::new(message(Role::User, "more", None))],
-        };
-        match mine.take(page, SESSION, CLIENT) {
-            Ok(Step::Send(Up::Read { .. })) => pages += 1,
-            Ok(_) => panic!("a page asks for the one before it"),
+        // A page that neither ends the turn nor reaches the prompt: the run
+        // asks for the one below it, while the pages last.
+        match mine.take(
+            page(tag, 498, vec![message(Role::User, "more", None)]),
+            SESSION,
+            CLIENT,
+        ) {
+            Ok(Step::Send(Up::Read { tag: next, .. })) => {
+                pages += 1;
+                tag = next;
+            }
+            Ok(_) => panic!("a page asks for the one below it"),
             Err(error) => {
                 assert_eq!(pages, TAIL_PAGES, "the bound is the pages it reads");
                 assert_eq!(error.name(), "RuntimeDisconnected", "it says what it lost");
+                assert!(
+                    error.report(false).contains(SESSION),
+                    "and names the session: {}",
+                    error.report(false)
+                );
 
                 return;
             }
         }
     }
+}
+
+#[test]
+fn a_wait_is_never_nothing() {
+    let clock = Clock::default();
+    let mut mine = Mine::default();
+
+    assert_eq!(mine.wait(&clock), LOOK, "a wait is a look");
+
+    // A deadline already passed is found by the check that follows the wait:
+    // a wait of nothing would run the loop on the spot, and spin a core.
+    mine.deadline = clock.now().checked_sub(Duration::from_secs(1));
+
+    assert_eq!(mine.wait(&clock), SLICE, "never a wait of nothing");
+}
+
+#[test]
+fn a_deadline_passed_while_stopping_still_ends_the_run() {
+    let clock = Clock::default();
+    let mut mine = Mine::default();
+    mine.stop_requested(&clock);
+    assert!(!mine.overdue(&clock), "a stop just asked for is waited on");
+
+    // The person asked to stop, and `--timeout` runs out while the turn goes
+    // on: the run still ends, with the clock that ran out.
+    mine.deadline = clock.now().checked_sub(Duration::from_secs(1));
+
+    assert!(
+        mine.overdue(&clock),
+        "the deadline is not stopped by a stop"
+    );
+    assert_eq!(mine.wait(&clock), SLICE);
+}
+
+#[test]
+fn a_stop_no_turn_answers_is_bounded() {
+    let clock = Clock::default();
+    let mut mine = Mine::default();
+    mine.stop_requested(&clock);
+    assert!(!mine.overdue(&clock));
+
+    // A session that does not answer the stop is not waited on forever, with
+    // no `--timeout` and nothing coming.
+    mine.stopped_at = clock.now().checked_sub(STOP_LIMIT);
+
+    assert!(mine.overdue(&clock), "a stop is bounded too");
+}
+
+#[test]
+fn a_stopped_run_sends_nothing() {
+    let clock = Clock::default();
+    let mut mine = begun(None);
+
+    // The person stops the run while it is away, and the connection comes
+    // back with the log gone on past what this run saw: nothing of this
+    // run's goes in, `--continue` included.
+    lost(&mut mine);
+    mine.stop_requested(&clock);
+    let step = mine.take(look(40, Vec::new(), Vec::new(), None), SESSION, CLIENT);
+
+    assert!(
+        matches!(step, Ok(Step::Wait)),
+        "a stopped run asks for nothing"
+    );
+
+    // A page asked for before the stop, answered after it, reaches the log's
+    // end at the time the request went in: it still does not go again.
+    let mut mine = begun(None);
+    lost(&mut mine);
+    let step = mine.take(look(40, Vec::new(), Vec::new(), None), SESSION, CLIENT);
+    let Ok(Step::Send(Up::Read { tag, .. })) = step else {
+        panic!("the page below the head is asked for");
+    };
+    mine.stop_requested(&clock);
+    let step = mine.take(page(tag, 0, Vec::new()), SESSION, CLIENT);
+
+    assert!(
+        matches!(step, Ok(Step::Wait)),
+        "no `Continue` goes in once stopping"
+    );
 }
 
 #[test]
@@ -314,14 +528,29 @@ fn an_interrupted_turn_says_how_to_go_on() {
 
 #[test]
 fn a_completed_turn_the_owner_would_not_archive_says_so() {
-    let error = Error::new("SessionRuns").with(Fact::Reason("ab is running; stop it first".into()));
-    let (saying, code) = refused("ab", &error);
+    // The owner's own error, as its refusal comes over the wire: the name at
+    // its head is the class the run ends with.
+    let refusal = WireError::new(
+        "RuntimeStopping",
+        "RuntimeStopping · session ab",
+        Some("RuntimeStopping: ab is stopping; wait for it"),
+    );
+    let (saying, code) = refused("ab", &refusal);
 
     assert!(
-        saying.starts_with("lh: ab completed; not archived: SessionRuns: ab is running"),
+        saying.starts_with("lh: ab completed; not archived: RuntimeStopping: ab is stopping"),
         "{saying}"
     );
-    assert_eq!(code, 1);
+    assert_eq!(code, Class::of("RuntimeStopping").exit_code());
+
+    // A refusal whose class is not the wrapper's: the code is the owner's,
+    // never this run's guess at one.
+    let cancelled = WireError::code(Error::CANCELLED);
+    let (saying, code) = refused("ab", &cancelled);
+
+    assert!(saying.ends_with(Error::CANCELLED), "{saying}");
+    assert_eq!(code, 130, "the owner's own code");
+    assert_ne!(code, Class::of("SessionNotArchived").exit_code());
 }
 
 #[test]
