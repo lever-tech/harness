@@ -93,6 +93,10 @@ impl Coordinator {
                 records,
             } => self.on_page(tag, session, from, records, wire_bytes),
             Down::Uploaded { tag, session, file } => self.on_uploaded(tag, session, file),
+
+            // The page never asks for the shelf (`Up::Archived`), so an
+            // answer to it is not this page's and changes nothing.
+            Down::Archived { .. } | Down::Unreadable { .. } => {}
         }
         self.flow();
         self.encode(recorded)
