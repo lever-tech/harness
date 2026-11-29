@@ -23,7 +23,7 @@ use lh_host::{
     output,
 };
 use lh_session::{
-    protocol::{Down, Loadable, Up},
+    protocol::{Down, Loadable, Up, WireError},
     record::{Done, Outcome},
 };
 use resume::{Mine, Step};
@@ -74,71 +74,92 @@ struct Link {
     connection: Connection,
 }
 
+/// The command line of a run, read and checked before anything is asked of
+/// anyone: a run that cannot be what it says is no run at all.
+struct Flags<'a> {
+    /// The session to reach, or `new`.
+    named: &'a str,
+    /// Every message of the daemon as NDJSON, rather than the reply.
+    json: bool,
+    /// The whole seconds this run may take, where it may take no more.
+    seconds: Option<u64>,
+}
+
+impl<'a> Flags<'a> {
+    fn read(invocation: &'a Invocation<'_>, going: bool) -> Result<Self> {
+        let named = invocation.get("session").expect("required by grammar");
+
+        if named == "new" && going {
+            return Err(invalid("--continue needs a session to go on with", None));
+        }
+
+        if named != "new" && invocation.has("auto") {
+            // It is what a session is made with, and this one is made.
+            return Err(invalid("--auto needs --session new", None));
+        }
+        if named != "new" && invocation.all("shell").len() > 1 {
+            return Err(invalid(
+                "at most one --shell may be given for an existing session",
+                None,
+            ));
+        }
+        if invocation.has("archive") && named.contains('/') {
+            return Err(invalid("--archive needs a root session", None));
+        }
+
+        Ok(Self {
+            named,
+            json: invocation.has("json"),
+            seconds: timeout(invocation)?,
+        })
+    }
+}
+
+/// What a run has once it is in its session: the state it follows its prompt
+/// with, the connection it follows it on, and the session's id.
+struct Started {
+    mine: Mine,
+    link: Link,
+    session: String,
+}
+
+/// What one turn of the loop calls for.
+enum Keep {
+    /// Go on waiting for the next message.
+    On,
+    /// This run is over, with this exit code.
+    End(u8),
+}
+
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     // Read before anything is asked of anyone: a prompt that cannot be read
     // changes nothing.
     let text = prompt(invocation)?;
-    let named = invocation.get("session").expect("required by grammar");
-    let json = invocation.has("json");
-    let seconds = timeout(invocation)?;
-
-    if named == "new" && text.is_none() {
-        return Err(invalid("--continue needs a session to go on with", None));
-    }
-
-    if named != "new" && invocation.has("auto") {
-        // It is what a session is made with, and this one is made.
-        return Err(invalid("--auto needs --session new", None));
-    }
-    if named != "new" && invocation.all("shell").len() > 1 {
-        return Err(invalid(
-            "at most one --shell may be given for an existing session",
-            None,
-        ));
-    }
-    if invocation.has("archive") && named.contains('/') {
-        return Err(invalid("--archive needs a root session", None));
-    }
+    let flags = Flags::read(invocation, text.is_none())?;
     let wanted = Wanted::read(invocation)?;
 
     let _signals = Signals::install()?;
+    let mut running = start(invocation, &flags, wanted, text, out)?;
+
+    follow(invocation, &mut running, &flags, out)
+}
+
+/// Reaches the session and puts the request on the way, subscribing first so
+/// that the head answering it says where the request goes in.
+fn start(
+    invocation: &Invocation<'_>,
+    flags: &Flags<'_>,
+    wanted: Wanted,
+    text: Option<String>,
+    out: &mut dyn Write,
+) -> Result<Started> {
     let clock = Clock::from_env();
     let mut connection = super::connect(invocation, false, None)?;
     // One name for this run's whole life: a prompt the owner already took is
     // this run's own to follow, over whatever connection.
     let client = connection.identity().to_owned();
 
-    let mut seen = |down: &Down| match json {
-        true => line(&mut *out, down),
-        false => Ok(()),
-    };
-
-    let (session, made, profile) = match named {
-        "new" => {
-            let session = resolve::create(&mut connection, invocation, &mut seen)?;
-            let profile = invocation.get("profile").unwrap_or_default().to_owned();
-            (session, true, profile)
-        }
-        id => {
-            let brief = resolve::brief(&mut connection, id)?;
-            let profile = invocation
-                .get("profile")
-                .map_or(brief.profile, str::to_owned);
-            (brief.id, false, profile)
-        }
-    };
-
-    // The prompt goes to the session that was asked for, or not at all.
-    if let Err(error) = wanted.settle(&mut connection, &session, made, &mut seen) {
-        if made {
-            let _ = resolve::delete(&mut connection, &session);
-        }
-        return Err(error);
-    }
-
-    if made && !json {
-        writeln!(std::io::stderr(), "session {session}")?;
-    }
+    let (session, profile) = reach(invocation, flags, wanted, &mut connection, out)?;
 
     let load = match text.as_deref() {
         Some(text) if text.contains(Loadable::SIGIL) => {
@@ -153,13 +174,15 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         text,
         load,
         generation: 1,
-        seconds,
-        deadline: seconds.map(|seconds| clock.now() + Duration::from_secs(seconds)),
+        seconds: flags.seconds,
+        deadline: flags
+            .seconds
+            .map(|seconds| clock.now() + Duration::from_secs(seconds)),
         ..Mine::default()
     };
 
     // Nothing is caught up on this first subscription: this run was not here
-    // before it. The head that answers it says where its prompt goes in.
+    // before it.
     connection.send(&Up::Subscribe {
         session: session.clone(),
         after: None,
@@ -168,105 +191,223 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         connection.send(&up)?;
     }
 
-    let mut link = Link {
+    let link = Link {
         client,
         clock,
         connection,
     };
+
+    Ok(Started {
+        mine,
+        link,
+        session,
+    })
+}
+
+/// The session this run follows, made or found, with what it was asked to be
+/// settled on it before the prompt goes: nothing is sent to a session that
+/// would not take it.
+fn reach(
+    invocation: &Invocation<'_>,
+    flags: &Flags<'_>,
+    wanted: Wanted,
+    connection: &mut Connection,
+    out: &mut dyn Write,
+) -> Result<(String, String)> {
+    let mut seen = |down: &Down| match flags.json {
+        true => line(&mut *out, down).map_err(Error::from),
+        false => Ok(()),
+    };
+
+    let (session, made, profile) = match flags.named {
+        "new" => {
+            let session = resolve::create(connection, invocation, &mut seen)?;
+            let profile = invocation.get("profile").unwrap_or_default().to_owned();
+            (session, true, profile)
+        }
+        id => {
+            let brief = resolve::brief(connection, id)?;
+            let profile = invocation
+                .get("profile")
+                .map_or(brief.profile, str::to_owned);
+            (brief.id, false, profile)
+        }
+    };
+
+    // The prompt goes to the session that was asked for, or not at all.
+    if let Err(error) = wanted.settle(connection, &session, made, &mut seen) {
+        if made {
+            let _ = resolve::delete(connection, &session);
+        }
+        return Err(error);
+    }
+
+    if made && !flags.json {
+        writeln!(std::io::stderr(), "session {session}")?;
+    }
+
+    Ok((session, profile))
+}
+
+/// Follows the turn this run's request began, to its end: every message from
+/// the owner is weighed here, and every wait is bounded.
+fn follow(
+    invocation: &Invocation<'_>,
+    running: &mut Started,
+    flags: &Flags<'_>,
+    out: &mut dyn Write,
+) -> Result<u8> {
     let mut printing = true;
 
     loop {
-        let down = match link.connection.events.recv_timeout(mine.wait(&link.clock)) {
-            Ok(down) => down,
-
-            Err(RecvTimeoutError::Timeout) => {
-                if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
-                    return Ok(130);
-                }
-                if !mine.stopping && cancel::requested() {
-                    mine.stopping = true;
-                    if !link.halt(invocation, &mut mine, &session)? {
-                        return Ok(130);
-                    }
-                }
-                // A turn with `--timeout` on it is over when its time is.
-                if mine.overdue(&link.clock) {
-                    return mine.over(invocation, &mut link, &session);
-                }
-                continue;
-            }
-
-            // The owner, or the way to it, went: the same client comes back,
-            // and the log says what this run missed in the meantime.
-            Err(RecvTimeoutError::Disconnected) => {
-                if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
-                    return Ok(130);
-                }
-                match link.renew(invocation, &mut mine, &session) {
-                    Ok(()) => {}
-                    // A signal ends the run as it ends any other wait.
-                    Err(error) if error.name() == Error::CANCELLED => return Ok(130),
-                    Err(error) => return Err(error),
-                }
-                // A stop asked for before the loss goes again: the turn that
-                // took the prompt is still the session's.
-                if mine.stopping && !link.halt(invocation, &mut mine, &session)? {
-                    return Ok(130);
-                }
-                continue;
-            }
+        let keep = match running
+            .link
+            .connection
+            .events
+            .recv_timeout(running.mine.wait(&running.link.clock))
+        {
+            Ok(down) => message(invocation, running, flags, out, &mut printing, down)?,
+            Err(RecvTimeoutError::Timeout) => idle(invocation, running)?,
+            Err(RecvTimeoutError::Disconnected) => away(invocation, running)?,
         };
 
-        // A busy stream must not starve signals. Hangup only detaches; an
-        // explicit cancellation must still withdraw/stop our work.
-        if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
-            return Ok(130);
-        }
-        if !mine.stopping && cancel::requested() {
-            printing = false;
-            mine.stopping = true;
-            if !link.halt(invocation, &mut mine, &session)? {
-                return Ok(130);
-            }
-        }
-
-        if json
-            && printing
-            && let Err(error) = line(out, &down)
-        {
-            if !cancel::CANCELLED.load(Ordering::Acquire) {
-                return Err(error);
-            }
-            if !cancel::requested() {
-                return Ok(130);
-            }
-            printing = false;
-            mine.stopping = true;
-            if !link.halt(invocation, &mut mine, &session)? {
-                return Ok(130);
-            }
-        }
-
-        match mine.take(down, &session, &link.client)? {
-            Step::Wait => {}
-
-            Step::Send(up) => match link.send(invocation, &mut mine, &session, &up) {
-                Ok(()) => {}
-                Err(error) if error.name() == Error::CANCELLED => return Ok(130),
-                Err(error) => return Err(error),
-            },
-
-            Step::Done(code) => {
-                return mine.settle(code, out, json, invocation, &mut link, &session);
-            }
+        match keep {
+            Keep::On => {}
+            Keep::End(code) => return Ok(code),
         }
 
         // A turn whose time is up ends here, with what came in before this
-        // message printed as any other turn's reply is.
-        if mine.overdue(&link.clock) {
-            return mine.over(invocation, &mut link, &session);
+        // check printed as any other turn's reply is.
+        if running.mine.overdue(&running.link.clock) {
+            let Started {
+                mine,
+                link,
+                session,
+            } = running;
+
+            return mine.over(invocation, link, session);
         }
     }
+}
+
+/// A look that brought nothing: the signals, and the bounds this run is under.
+fn idle(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
+    let Started {
+        mine,
+        link,
+        session,
+    } = running;
+
+    if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
+        return Ok(Keep::End(130));
+    }
+    if !mine.stopping && cancel::requested() && !ask_stop(invocation, mine, link, session)? {
+        return Ok(Keep::End(130));
+    }
+
+    Ok(Keep::On)
+}
+
+/// The owner, or the way to it, went: the same client comes back, and the log
+/// says what this run missed in the meantime.
+fn away(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
+    let Started {
+        mine,
+        link,
+        session,
+    } = running;
+
+    if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
+        return Ok(Keep::End(130));
+    }
+    match link.renew(invocation, mine, session) {
+        Ok(()) => {}
+        // A signal ends the run as it ends any other wait.
+        Err(error) if error.name() == Error::CANCELLED => return Ok(Keep::End(130)),
+        Err(error) => return Err(error),
+    }
+    // A stop asked for before the loss goes again: the turn that took the
+    // prompt is still the session's.
+    if mine.stopping && !link.halt(invocation, mine, session)? {
+        return Ok(Keep::End(130));
+    }
+
+    Ok(Keep::On)
+}
+
+/// One message from the owner: the signals, the stream's own output, and what
+/// the message says to do next.
+fn message(
+    invocation: &Invocation<'_>,
+    running: &mut Started,
+    flags: &Flags<'_>,
+    out: &mut dyn Write,
+    printing: &mut bool,
+    down: Down,
+) -> Result<Keep> {
+    let Started {
+        mine,
+        link,
+        session,
+    } = running;
+
+    // A busy stream must not starve signals. Hangup only detaches; an
+    // explicit cancellation must still withdraw/stop our work.
+    if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
+        return Ok(Keep::End(130));
+    }
+    if !mine.stopping && cancel::requested() {
+        *printing = false;
+        if !ask_stop(invocation, mine, link, session)? {
+            return Ok(Keep::End(130));
+        }
+    }
+
+    if flags.json && *printing {
+        match line(out, &down) {
+            Ok(()) => {}
+            // A reader that left is no failure: nothing of this run's is
+            // lost, and the turn this run began is the session's to finish.
+            Err(error) if reader_left(&error) => return Ok(Keep::End(130)),
+            Err(error) if !cancel::CANCELLED.load(Ordering::Acquire) => {
+                return Err(Error::from(error));
+            }
+            Err(_) if !cancel::requested() => return Ok(Keep::End(130)),
+            Err(_) => {
+                *printing = false;
+                if !ask_stop(invocation, mine, link, session)? {
+                    return Ok(Keep::End(130));
+                }
+            }
+        }
+    }
+
+    match mine.take(down, session, &link.client)? {
+        Step::Wait => Ok(Keep::On),
+
+        Step::Send(up) => match link.send(invocation, mine, session, &up) {
+            Ok(()) => Ok(Keep::On),
+            Err(error) if error.name() == Error::CANCELLED => Ok(Keep::End(130)),
+            Err(error) => Err(error),
+        },
+
+        Step::Done(code) => mine
+            .settle(code, out, flags.json, invocation, link, session)
+            .map(Keep::End),
+    }
+}
+
+/// Asks the session to end what this run started, and says whether anything
+/// of this run's is left to wait for.
+fn ask_stop(
+    invocation: &Invocation<'_>,
+    mine: &mut Mine,
+    link: &mut Link,
+    session: &str,
+) -> Result<bool> {
+    mine.stop_requested(&link.clock);
+
+    link.halt(invocation, mine, session)
 }
 
 impl Link {
@@ -368,7 +509,7 @@ impl Link {
 fn stop(connection: &mut Connection, session: &str, mine: &Mine) -> Result<bool> {
     let session = session.to_owned();
 
-    match (mine.taken, mine.id) {
+    match (mine.taken(), mine.id) {
         (true, _) => connection.send(&Up::Stop {
             session,
             children: true,
@@ -419,8 +560,10 @@ fn loadable(connection: &mut Connection, profile: &str) -> Result<Vec<Loadable>>
     )
 }
 
-/// Puts `session` away once its turn has completed cleanly.
-fn archive(connection: &mut Connection, session: &str) -> Result<()> {
+/// Puts `session` away once its turn has completed cleanly, and answers with
+/// the owner's own refusal when it will not: `None` is away, `Some` is the
+/// error the owner gave, whose name is what the exit code is read from.
+fn archive(connection: &mut Connection, session: &str) -> Result<Option<WireError>> {
     let up = Up::Archive {
         tag: ARCHIVE,
         session: session.to_owned(),
@@ -432,13 +575,12 @@ fn archive(connection: &mut Connection, session: &str) -> Result<()> {
         Some(client::WAIT),
         |_| Ok(()),
         |down| match down {
-            Down::Done { tag: ARCHIVE } => Some(Ok(())),
+            Down::Done { tag: ARCHIVE } => Some(Ok(None)),
 
             Down::Failed {
                 tag: ARCHIVE,
                 error,
-            } => Some(Err(Error::new("SessionNotArchived")
-                .with(Fact::Told(error.display_detail().to_owned())))),
+            } => Some(Ok(Some(error))),
 
             _ => None,
         },
@@ -449,7 +591,7 @@ fn archive(connection: &mut Connection, session: &str) -> Result<()> {
 /// would not: the turn is what this run came for, and what became of the
 /// archive is the code.
 fn archived(connection: &mut Connection, session: &str) -> Result<u8> {
-    let Err(error) = archive(connection, session) else {
+    let Some(error) = archive(connection, session)? else {
         return Ok(0);
     };
     let (saying, code) = refused(session, &error);
@@ -458,22 +600,23 @@ fn archived(connection: &mut Connection, session: &str) -> Result<u8> {
     Ok(code)
 }
 
-/// What a run says when the owner would not put a completed session away,
-/// and the code it ends with: the reply was this run's, and the archive is
-/// a separate answer.
-fn refused(session: &str, error: &Error) -> (String, u8) {
+/// What a run says when the owner would not put a completed session away, and
+/// the code it ends with: the reply was this run's, and the archive is a
+/// separate answer, in the class of the error the owner gave. The owner's
+/// error names itself at the head of its detail, so the code is not repeated.
+fn refused(session: &str, error: &WireError) -> (String, u8) {
     (
         format!(
             "lh: {session} completed; not archived: {}",
-            error.report(false)
+            error.display_detail()
         ),
-        exit_code(error.name()),
+        exit_code(&error.code),
     )
 }
 
 /// With `--json`, every message as it came, one a line: the protocol is the schema.
-fn line(out: &mut dyn Write, down: &Down) -> Result<()> {
-    serde_json::to_writer(&mut *out, down)?;
+fn line(out: &mut dyn Write, down: &Down) -> std::io::Result<()> {
+    serde_json::to_writer(&mut *out, down).map_err(std::io::Error::from)?;
     writeln!(out)?;
 
     Ok(())
@@ -527,13 +670,15 @@ fn uncertain(session: &str) -> Error {
 /// ended is not a failure because nobody waits for its reply.
 fn printed(written: std::io::Result<()>) -> Result<()> {
     match written {
-        Err(error)
-            if error.kind() == std::io::ErrorKind::BrokenPipe && output::Stdout::closed() =>
-        {
-            Ok(())
-        }
+        Err(error) if reader_left(&error) => Ok(()),
         written => written.map_err(Error::from),
     }
+}
+
+/// Whether a write found nobody reading: the reader of a run's answer closed
+/// it, and there is no one left to tell.
+fn reader_left(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::BrokenPipe && output::Stdout::closed()
 }
 
 /// The seconds `--timeout` names, where it names any: a whole number of
