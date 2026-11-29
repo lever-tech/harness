@@ -122,6 +122,47 @@ fn a_change_that_waits_on_the_owner_has_a_bound_and_names_what_it_waited_for() {
 }
 
 #[test]
+fn a_change_waits_no_longer_than_its_bound_when_no_answer_comes() {
+    use lh_host::clock::Clock;
+    use lh_session::protocol::Down;
+    use sessions::Change;
+    use std::time::Duration;
+
+    let clock = Clock::test(None);
+    let (owner, events) = std::sync::mpsc::channel::<Down>();
+    let (heard, answer) = std::sync::mpsc::channel();
+    let waiting = clock.clone();
+    std::thread::spawn(move || {
+        let result = sessions::changed(&events, &waiting, Change::Fork, "abcd1234");
+
+        heard.send(result.map(|_| ())).ok();
+    });
+
+    // Time moves past the bound and a message nobody asked for wakes the
+    // wait, however late it began: with no bound the wait would hold the
+    // thread for ever, and with its bound it says what it waited for.
+    let mut refused = None;
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(1800));
+        owner.send(Down::Done { tag: 99 }).unwrap();
+        if let Ok(answer) = answer.recv_timeout(Duration::from_millis(100)) {
+            refused = Some(answer.unwrap_err());
+            break;
+        }
+    }
+
+    let refused = refused.expect("a wait that ends within its bound");
+    assert_eq!(refused.name(), "Timeout");
+    assert!(
+        refused
+            .report(false)
+            .contains("fork of abcd1234 took longer than 1800 s"),
+        "{}",
+        refused.report(false)
+    );
+}
+
+#[test]
 fn a_listing_of_the_shelf_is_printed_once_and_not_followed() {
     let words = args("sessions --archived --watch");
     let invocation = parse(&words).unwrap();

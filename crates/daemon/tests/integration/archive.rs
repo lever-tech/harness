@@ -12,11 +12,11 @@ use lh_daemon::{
 };
 use lh_session::{
     machine::Input,
-    protocol::{Down, Event},
+    protocol::{Down, Event, WireError},
     roster::Brief,
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, Sender, channel},
     thread,
 };
@@ -56,8 +56,24 @@ fn archive(inbox: &Sender<Post>, id: &str, back: bool) -> Result<()> {
     heard(&done)
 }
 
-/// The sessions put away, as the owner tells a listing of them.
-fn put_away(inbox: &Sender<Post>, tag: u64) -> Vec<Brief> {
+/// A session put on the shelf as a person's copy of a state directory leaves
+/// one: a directory of `mode`, holding `log` as its log when given.
+fn shelf_entry(shelf: &Path, id: &str, log: Option<&str>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = shelf.join(id);
+    std::fs::create_dir_all(&path).unwrap();
+    if let Some(log) = log {
+        let file = path.join("log.jsonl");
+        std::fs::write(&file, log).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The sessions put away, as the owner tells a listing of them: the ones it
+/// can show, and the ones it cannot with the error each gave.
+fn put_away(inbox: &Sender<Post>, tag: u64) -> (Vec<Brief>, Vec<(String, WireError)>) {
     let (sender, downs) = channel();
     let post = Post::Archived {
         tag,
@@ -66,10 +82,12 @@ fn put_away(inbox: &Sender<Post>, tag: u64) -> Vec<Brief> {
     inbox.send(post).ok().unwrap();
 
     let mut briefs = Vec::new();
+    let mut unreadable = Vec::new();
     loop {
         match heard(&downs) {
             Down::Archived { brief, .. } => briefs.push(brief),
-            Down::Done { .. } => return briefs,
+            Down::Unreadable { id, error, .. } => unreadable.push((id, error)),
+            Down::Done { .. } => return (briefs, unreadable),
             other => panic!("a listing said {other:?}"),
         }
     }
@@ -566,8 +584,9 @@ fn the_shelf_says_of_a_session_what_the_list_said_while_it_ran() {
 
     // One line a session, the same one the list would print, though
     // nothing of it runs: the owner reads its logs and starts nothing.
-    let away = put_away(&inbox, 3);
+    let (away, unreadable) = put_away(&inbox, 3);
 
+    assert!(unreadable.is_empty(), "{unreadable:?}");
     assert_eq!(
         away.iter()
             .map(|brief| brief.id.as_str())
@@ -588,7 +607,7 @@ fn the_shelf_says_of_a_session_what_the_list_said_while_it_ran() {
     assert_eq!(one.context_used, None);
 
     archive(&inbox, &root, true).unwrap();
-    assert!(put_away(&inbox, 4).is_empty());
+    assert_eq!(put_away(&inbox, 4), (Vec::new(), Vec::new()));
 
     inbox.send(Post::Close).ok().unwrap();
 }
@@ -650,6 +669,63 @@ fn a_session_put_away_is_not_warmed_where_it_lies() {
     );
     assert!(dir.0.path().join("archive").join(&root).is_dir());
     assert!(!sessions(&dir).join(&root).exists());
+
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn a_shelf_entry_that_cannot_be_read_is_named_and_not_dropped() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let good = created(&inbox, None);
+    archive(&inbox, &good, false).unwrap();
+
+    // A shelf may hold entries lh cannot read: it says so rather than
+    // nothing.
+    let shelf = dir.0.path().join("archive");
+    shelf_entry(&shelf, "bad00001", Some("not a log at all\n"), 0o700);
+    shelf_entry(&shelf, "blank001", Some(""), 0o700);
+    // A directory others may read is no session of ours, whatever it holds.
+    shelf_entry(&shelf, "unsafe01", Some("not a log at all\n"), 0o755);
+    // A session whose log went away as the walk reached it: a restore racing
+    // the listing leaves the same, and it is no failure.
+    shelf_entry(&shelf, "gone0001", None, 0o700);
+
+    let (listed, unreadable) = put_away(&inbox, 5);
+
+    assert_eq!(
+        listed
+            .iter()
+            .map(|brief| brief.id.as_str())
+            .collect::<Vec<_>>(),
+        [good.as_str()]
+    );
+
+    let named: Vec<&str> = unreadable.iter().map(|(id, _)| id.as_str()).collect();
+
+    assert_eq!(named, ["bad00001", "blank001", "unsafe01"]);
+    for (id, error) in &unreadable {
+        assert_eq!(error.code, "SessionUnreadable", "{id}");
+        assert!(!error.display_detail().is_empty(), "{id}");
+    }
+    // Each says what was wrong with it: the one nobody may read is refused
+    // for its permissions, and the two that can be read for what they hold.
+    let why = |id: &str| -> String {
+        let (_, error) = unreadable.iter().find(|(other, _)| other == id).unwrap();
+
+        error.display_detail().to_owned()
+    };
+    assert!(
+        why("unsafe01").contains("UnsafePermissions"),
+        "{}",
+        why("unsafe01")
+    );
+    assert!(
+        !why("bad00001").contains("UnsafePermissions"),
+        "{}",
+        why("bad00001")
+    );
+    assert_eq!(why("blank001"), "its log holds no record lh can read");
 
     inbox.send(Post::Close).ok().unwrap();
 }
