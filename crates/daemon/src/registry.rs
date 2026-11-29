@@ -206,6 +206,12 @@ pub enum Post {
         id: String,
         reply: Sink<Result<String>>,
     },
+    /// List the sessions put away: each one's log is read off the registry
+    /// thread, and one `Down::Archived` goes to `sink` for each, then `Done`.
+    Archived {
+        tag: u64,
+        sink: Sink<Down>,
+    },
     /// A wait's time may be up.
     Tick,
     /// A client that would start another lh as the owner came, and nobody
@@ -511,6 +517,8 @@ impl<H: Host> Registry<H> {
             Post::Delete { id, reply } => self.delete(&id, reply),
 
             Post::Fork { id, reply } => self.fork(&id, reply),
+
+            Post::Archived { tag, sink } => self.archived(tag, sink),
 
             Post::Tick => {}
 
@@ -904,24 +912,7 @@ impl<H: Host> Registry<H> {
             told = Some(ended.seq);
         }
 
-        let glance = report.glance;
-        let brief = Brief {
-            id: id.to_owned(),
-            saved: report.saved,
-            name: glance.name,
-            profile: glance.profile,
-            model: glance.model,
-            turns: glance.turns,
-            usage: glance.usage,
-            context_tokens: report.context_tokens,
-            context_used: report.context_used,
-            active_ms: glance.active_ms,
-            phase: report.phase,
-            call: report.call,
-            ended: report.ended,
-            seen,
-            fault: report.fault,
-        };
+        let brief = report.brief(id, seen);
 
         if self.known.get(id).is_none_or(|known| known.brief != brief) {
             self.publish(&brief);

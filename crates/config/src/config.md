@@ -86,8 +86,15 @@ A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
 
 `lh sessions` prints the daemon's list. `--json` prints one session per JSON
-line; `--watch` keeps printing changes. `--state-dir DIR` selects the daemon;
-`--config FILE` applies only if this command starts it.
+line; `--watch` keeps printing changes. `--archived` prints the sessions put
+away instead, one each, read from their logs while nothing of them runs, so
+what only a running session gives, the context window a summary fills, is not
+there to print. `--state-dir DIR` selects the daemon; `--config FILE` applies
+only if this command starts it.
+
+A session put away is out of the list and no beginning of its id names it:
+`lh restore ID` names it whole. Until then the commands that would change it
+say `SessionArchived`, and it is not copied: bring it back first.
 
 `lh next` opens the first session that asks, failed, or finished unseen,
 with `--config FILE` and `--state-dir DIR`. With none it prints
@@ -98,6 +105,12 @@ one of a daemon elsewhere: the one `COMMAND` reaches, whose stdin and stdout
 are the connection. `lh pipe` is the other end, so `--host 'ssh box lh pipe'`
 opens the sessions on `box`, with the configuration there. Who may reach a
 daemon is whoever may run the command.
+
+`lh paths [NAME] [--json]` prints where the configuration, state, socket,
+log and login are, or the one `NAME` asks for, as JSON with `--json`. A
+client exits 0 when the work completed or the call was allowed, 1 on a
+failure, 2 on a usage, 3 when policy denied the call, 4 when it needs an
+approval, 5 when auth needs a login, and 130 when cancelled or signalled.
 
 ## Fields
 
@@ -188,6 +201,11 @@ session began; a record written in the file says what it says, and no more.
   seconds, 60 unless said.
 - `output_bytes` is the output the model reads of a call, 1024 to 1048576,
   32768 unless said.
+
+A shell whose far side needs more than one word, an image or a mount or a
+user, takes one: `target` a name that a wrapper of your own parses, as in
+`{command: [my-box, $target], input: stdin}`. lh substitutes whole words
+only, and runs no `cd` of its own.
 
 A shell is written once and selected by name, as any record:
 `shells: [shells/bash]` offers the entry `bash` under its own name. A

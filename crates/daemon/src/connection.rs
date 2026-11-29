@@ -320,6 +320,7 @@ impl Connection {
 
             // The journal has it already, and nothing else is to be done.
             Up::Did { .. } => {}
+            Up::Archived { tag } => self.archived(tag),
             Up::Recall { tag } => {
                 let prompts = self.house.journal.prompts();
 
@@ -723,6 +724,15 @@ impl Connection {
                 done,
             },
         );
+    }
+
+    /// Has the owner list the sessions put away beside the list, one message
+    /// each: what their logs say, with nothing of them running.
+    fn archived(&self, tag: u64) {
+        let output = self.output.clone();
+        let sink = Sink::new(move |down| output.send(down));
+
+        self.post(Post::Archived { tag, sink });
     }
 
     /// Asks for the session `id` to be put away, or brought `back`.

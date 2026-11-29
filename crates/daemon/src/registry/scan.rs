@@ -1,11 +1,16 @@
 //! Cold inventory, suitable for a helper thread. Discovery never starts an actor.
-use super::Post;
+use super::{Post, SEEN};
 use crate::{actor::Report, log};
 use lh_core::{
     error::{Error, Fact, Result},
     text,
 };
-use lh_host::{cancel::Flag, file::Directory, session::id};
+use lh_host::{
+    cancel::Flag,
+    file::{self, Directory},
+    session::id,
+};
+use lh_session::{record::Seq, roster::Brief};
 use std::{
     fs,
     io::ErrorKind,
@@ -63,8 +68,54 @@ impl Scan {
 /// Walks real session directories and posts cold reports; it starts no helper itself.
 pub fn scan(root: &Path, inbox: &Sender<Post>) -> Scan {
     let mut scan = Scan::default();
-    walk(root, "", inbox, None, &mut scan);
+    let mut take = posting(inbox);
+    walk(root, "", None, &mut scan, &mut take);
     scan
+}
+
+/// Every session put away on the `shelf`, each as the list would show it: no
+/// actor is started and nothing is written, so a listing says only what the
+/// logs say. Sorted by id, so two listings say the same thing.
+pub fn shelf(shelf: &Path, cancel: &Flag) -> Result<Vec<Brief>> {
+    match fs::symlink_metadata(shelf) {
+        // Nothing was ever put away, or what is there is no shelf of ours.
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Ok(Vec::new()),
+    }
+
+    let mut scan = Scan::default();
+    let mut briefs = Vec::new();
+    let mut take = |id: &str, path: &Path, report: Report| {
+        briefs.push(report.brief(id, seen(path)));
+        true
+    };
+    walk(shelf, "", Some(cancel), &mut scan, &mut take);
+
+    if scan.cancelled {
+        return Err(Error::new("Cancelled"));
+    }
+    briefs.sort_by(|one, other| one.id.cmp(&other.id));
+    Ok(briefs)
+}
+
+/// The last `done` somebody saw, from the file beside the log in `directory`.
+pub(super) fn seen(directory: &Path) -> Option<Seq> {
+    let text = file::read(&directory.join(SEEN), 32).ok()?;
+
+    text.trim().parse().ok()
+}
+
+/// Sends a cold report to the registry: `false` when it has closed.
+fn posting(inbox: &Sender<Post>) -> impl FnMut(&str, &Path, Report) -> bool + '_ {
+    move |id, _, report| {
+        let post = Post::Report {
+            id: id.into(),
+            life: 0,
+            report: Box::new(report),
+        };
+
+        inbox.send(post).is_ok()
+    }
 }
 
 /// Reads the one session `id` that a person began, and all beneath it: what
@@ -86,13 +137,20 @@ fn session_opt(root: &Path, id: &str, inbox: &Sender<Post>, cancel: Option<&Flag
     }
 
     let path = root.join(id);
-    read(&path, id, inbox, &mut scan);
+    let mut take = posting(inbox);
+    if let Some(report) = read(&path, id, &mut scan) {
+        if take(id, &path, report) {
+            scan.found += 1;
+        } else {
+            scan.disconnected = true;
+        }
+    }
     if stopped(cancel) {
         scan.cancelled = true;
         return scan;
     }
     if !scan.disconnected {
-        walk(&path.join("agents"), id, inbox, cancel, &mut scan);
+        walk(&path.join("agents"), id, cancel, &mut scan, &mut take);
     }
     scan
 }
@@ -102,12 +160,14 @@ fn stopped(cancel: Option<&Flag>) -> bool {
 }
 
 /// Streams each level; valid_id's 128-byte bound also bounds recursion depth.
+/// What a log says goes to `take`, which says whether it was taken: a listing
+/// keeps it, and discovery posts it to the registry.
 fn walk(
     directory: &Path,
     parent: &str,
-    inbox: &Sender<Post>,
     cancel: Option<&Flag>,
     scan: &mut Scan,
+    take: &mut dyn FnMut(&str, &Path, Report) -> bool,
 ) {
     if stopped(cancel) {
         scan.cancelled = true;
@@ -164,43 +224,41 @@ fn walk(
             }
         }
         let path = entry.path();
-        read(&path, &id, inbox, scan);
-        if stopped(cancel) {
-            scan.cancelled = true;
-            return;
-        }
-        if !scan.disconnected {
-            walk(&path.join("agents"), &id, inbox, cancel, scan);
-        }
-    }
-}
-
-/// Reads only a regular log through the host's no-follow, private-file checks.
-fn read(path: &Path, id: &str, inbox: &Sender<Post>, scan: &mut Scan) {
-    match fs::symlink_metadata(path.join(log::NAME)) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return,
-        Err(error) if error.kind() == ErrorKind::NotFound => return,
-        Err(error) => {
-            scan.failed(id, error);
-            return;
-        }
-    }
-    let report = Directory::open(path).and_then(|dir| Report::read(&dir));
-    match report {
-        Ok(report) => {
-            let post = Post::Report {
-                id: id.into(),
-                life: 0,
-                report: Box::new(report),
-            };
-            if inbox.send(post).is_ok() {
+        if let Some(report) = read(&path, &id, scan) {
+            if take(&id, &path, report) {
                 scan.found += 1;
             } else {
                 scan.disconnected = true;
             }
         }
-        Err(error) => scan.failed(id, error.report(false)),
+        if stopped(cancel) {
+            scan.cancelled = true;
+            return;
+        }
+        if !scan.disconnected {
+            walk(&path.join("agents"), &id, cancel, scan, take);
+        }
+    }
+}
+
+/// Reads only a regular log through the host's no-follow, private-file checks.
+fn read(path: &Path, id: &str, scan: &mut Scan) -> Option<Report> {
+    match fs::symlink_metadata(path.join(log::NAME)) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return None,
+        Err(error) if error.kind() == ErrorKind::NotFound => return None,
+        Err(error) => {
+            scan.failed(id, error);
+            return None;
+        }
+    }
+
+    match Directory::open(path).and_then(|dir| Report::read(&dir)) {
+        Ok(report) => Some(report),
+        Err(error) => {
+            scan.failed(id, error.report(false));
+            None
+        }
     }
 }
 

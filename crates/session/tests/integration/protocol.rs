@@ -181,6 +181,7 @@ fn every_message_up_reads_back_as_it_was() {
             name: "shot.png".into(),
             data: "iVBORw0KGgo=".into(),
         },
+        Up::Archived { tag: 22 },
     ];
 
     for up in &ups {
@@ -272,6 +273,10 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[16]).unwrap(),
         json!({"type": "restore", "tag": 12, "session": "abcd1234"})
+    );
+    assert_eq!(
+        to_value(&ups[29]).unwrap(),
+        json!({"type": "archived", "tag": 22})
     );
 
     // What a client leaves out is absent.
@@ -407,7 +412,7 @@ fn every_message_down_reads_back_as_it_was() {
             config: None,
         },
         Down::Briefs {
-            briefs: vec![brief],
+            briefs: vec![brief.clone()],
         },
         Down::Created {
             tag: 1,
@@ -472,6 +477,7 @@ fn every_message_down_reads_back_as_it_was() {
             bytes: 1024,
         },
     });
+    downs.push(Down::Archived { tag: 11, brief });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -492,6 +498,13 @@ fn every_message_down_reads_back_as_it_was() {
         written[9]["event"],
         json!({"type": "live", "data": {"type": "delta", "data": {"type": "call", "text": "shell"}}})
     );
+
+    // One session of the shelf arrives as the list would have shown it.
+    let last = written.len() - 1;
+
+    assert_eq!(written[last]["type"], json!("archived"));
+    assert_eq!(written[last]["tag"], json!(11));
+    assert_eq!(written[last]["brief"], written[1]["briefs"][0]);
 
     // Unnamed call delta (`Delta::Call(None)`) also round-trips cleanly on the wire.
     let unnamed = Down::Event {
@@ -751,7 +764,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 25);
+    assert_eq!(VERSION, 26);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -760,7 +773,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 25})
+        json!({"type": "hello", "version": 26})
     );
 
     let hello_some = Down::Hello {
@@ -769,7 +782,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 25, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 26, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).
