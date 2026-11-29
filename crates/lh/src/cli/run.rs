@@ -366,19 +366,21 @@ fn message(
     if flags.json && *printing {
         match line(out, &down) {
             Ok(()) => {}
+
             // A reader that left is no failure: nothing of this run's is
             // lost, and the turn this run began is the session's to finish.
-            Err(error) if reader_left(&error) => return Ok(Keep::End(130)),
-            Err(error) if !cancel::CANCELLED.load(Ordering::Acquire) => {
-                return Err(Error::from(error));
-            }
-            Err(_) if !cancel::requested() => return Ok(Keep::End(130)),
-            Err(_) => {
-                *printing = false;
-                if !ask_stop(invocation, mine, link, session)? {
-                    return Ok(Keep::End(130));
+            Err(error) => match unwritten(&error, cancel::requested()) {
+                Unwritten::Left => return Ok(Keep::End(130)),
+
+                Unwritten::Stopping => {
+                    *printing = false;
+                    if !ask_stop(invocation, mine, link, session)? {
+                        return Ok(Keep::End(130));
+                    }
                 }
-            }
+
+                Unwritten::Failed => return Err(Error::from(error)),
+            },
         }
     }
 
@@ -672,6 +674,31 @@ fn printed(written: std::io::Result<()>) -> Result<()> {
     match written {
         Err(error) if reader_left(&error) => Ok(()),
         written => written.map_err(Error::from),
+    }
+}
+
+/// What a failed write on the NDJSON stream leaves this run to do.
+enum Unwritten {
+    /// The reader left: the run goes, and the turn it began is the session's.
+    Left,
+    /// A signal asked for the turn to end: the stop goes in, and the turn is
+    /// followed to its end as any other stop's is.
+    Stopping,
+    /// The failure it is: a full disk, a closed descriptor, a stream gone
+    /// wrong — a reader that left is the one thing a lost write is read as.
+    Failed,
+}
+
+/// Whether the write that failed was one nobody was reading, and what is left
+/// to do about it: only a reader of this run's own stdout that left turns a
+/// lost write into a departure.
+fn unwritten(error: &std::io::Error, asked: bool) -> Unwritten {
+    match (reader_left(error), asked) {
+        (true, _) => Unwritten::Left,
+        // The stop was asked for before the write failed: it goes in, and
+        // the write's failure is not the run's to report.
+        (false, true) => Unwritten::Stopping,
+        (false, false) => Unwritten::Failed,
     }
 }
 

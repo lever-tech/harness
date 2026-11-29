@@ -381,6 +381,75 @@ fn a_replayed_tail_prints_the_answer_once() {
 }
 
 #[test]
+fn a_page_that_overlaps_its_catchup_prints_the_answer_once() {
+    let mut mine = begun(Some("go"));
+    for down in [
+        at(4, Record::Input(accepted(1))),
+        at(5, message(Role::User, "go", Some(1))),
+        at(6, message(Role::Assistant, "the answer", None)),
+    ] {
+        assert!(matches!(mine.take(down, SESSION, CLIENT), Ok(Step::Wait)));
+    }
+    assert_eq!(mine.answer, "the answer");
+
+    // Away while the turn went on. The way back asks from record 7 and the
+    // catchup carries only what it can: the head is far above it, so the span
+    // this run holds whole begins at the head, and the records below it — the
+    // answer's own among them — are the pages' to reach.
+    lost(&mut mine);
+    assert_eq!(mine.asked, Some(7));
+    let carried = (7..100)
+        .map(|seq| match seq {
+            90 => message(Role::Assistant, " and more", None),
+            _ => Record::Started { turn: 1, at_ms: 0 },
+        })
+        .collect::<Vec<_>>();
+    let step = mine.take(
+        look(200, carried, Vec::new(), Some(ended(150))),
+        SESSION,
+        CLIENT,
+    );
+
+    // The catchup held no end of the turn's, and the head says one came: the
+    // page below what this run holds is asked for.
+    let Ok(Step::Send(Up::Read { tag, before, .. })) = step else {
+        panic!("the page below the head is asked for");
+    };
+    assert_eq!(before, 200, "the page ends where the log's head does");
+    assert_eq!(
+        mine.answer, "the answer and more",
+        "the catchup's records are folded once"
+    );
+
+    // The page ends where the catchup's own span began: part of it — the
+    // answer's text among it — is a record this run folded already.
+    let step = mine.take(
+        page(
+            tag,
+            200 - PAGE_RECORDS as Seq,
+            (72..200)
+                .map(|seq| match seq {
+                    90 => message(Role::Assistant, " and more", None),
+                    150 => done(1, Outcome::Completed),
+                    _ => Record::Started { turn: 1, at_ms: 0 },
+                })
+                .collect(),
+        ),
+        SESSION,
+        CLIENT,
+    );
+
+    assert!(
+        matches!(step, Ok(Step::Done(0))),
+        "the turn's end is in the page"
+    );
+    assert_eq!(
+        mine.answer, "the answer and more",
+        "a record the catchup carried is not folded again by the page that overlaps it"
+    );
+}
+
+#[test]
 fn reading_back_gives_up_after_the_pages_it_reads() {
     let mut mine = begun(Some("go"));
     mine.consumed = Some(4);
@@ -551,6 +620,25 @@ fn a_completed_turn_the_owner_would_not_archive_says_so() {
     assert!(saying.ends_with(Error::CANCELLED), "{saying}");
     assert_eq!(code, 130, "the owner's own code");
     assert_ne!(code, Class::of("SessionNotArchived").exit_code());
+}
+
+#[test]
+fn a_lost_write_is_a_departure_only_where_the_reader_left() {
+    let full = std::io::Error::from_raw_os_error(libc::ENOSPC);
+    let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+
+    assert!(
+        matches!(unwritten(&full, false), Unwritten::Failed),
+        "a full disk is the failure it is, not a reader that left"
+    );
+    assert!(
+        matches!(unwritten(&full, true), Unwritten::Stopping),
+        "a stop asked for goes in whatever the write did"
+    );
+    assert!(
+        matches!(unwritten(&broken, false), Unwritten::Failed),
+        "a pipe broken elsewhere is no reason to leave quietly"
+    );
 }
 
 #[test]
