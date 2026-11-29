@@ -214,6 +214,15 @@ impl<H: Host> Registry<H> {
                     return;
                 }
             }
+            // The names are bounded; the count says how many were left out.
+            if listed.unnamed > 0
+                && !sink.send(Down::Unnamed {
+                    tag,
+                    count: listed.unnamed as u64,
+                })
+            {
+                return;
+            }
 
             let _ = sink.send(Down::Done { tag });
         }));

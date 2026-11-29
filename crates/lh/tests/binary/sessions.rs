@@ -776,3 +776,79 @@ fn a_shelf_entry_the_listing_cannot_read_is_named_and_fails_the_command() {
     owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
+
+#[test]
+fn a_shelf_bigger_than_the_budget_names_its_share_and_counts_the_rest() {
+    let provider = Peer::start(vec![]);
+    let (root, mut owner, connection) = inventory(&provider, &["alpha001", "alpha002"]);
+    let lh = |words: &[&str]| {
+        let mut command = crate::lh(root.path());
+        command.args(words).args(["--state-dir", "daemon"]);
+
+        super::command::output(&mut command)
+    };
+    let said = |output: &Output| String::from_utf8(output.stderr.clone()).unwrap();
+
+    lh_testkit::succeeded(&lh(&["archive", "alpha001"]));
+
+    // More unreadable entries than a listing names: the bound is the budget,
+    // not the size of the shelf.
+    let shelf = owner.state.join("archive");
+    let over = 2;
+    let held = lh_daemon::registry::scan::UNREADABLE_LIMIT + over;
+    for number in 0..held {
+        shelf_entry(
+            &shelf,
+            &format!("bad{number:05}"),
+            Some("not a log at all\n"),
+            0o700,
+        );
+    }
+
+    let listed = lh(&["sessions", "--archived"]);
+    assert_eq!(listed.status.code(), Some(1));
+    // What it can show is still printed, and the ones beyond the budget are
+    // said as a count rather than dropped in silence.
+    assert_eq!(
+        String::from_utf8(listed.stdout.clone()).unwrap(),
+        "alpha0  idle  now\n"
+    );
+    let named = said(&listed);
+    assert_eq!(
+        named.matches("lh: SessionUnreadable: bad").count(),
+        lh_daemon::registry::scan::UNREADABLE_LIMIT,
+        "{named}"
+    );
+    assert!(
+        named.contains(&format!("{over} more could not be named")),
+        "{named}"
+    );
+
+    let json = lh(&["sessions", "--archived", "--json"]);
+    assert_eq!(json.status.code(), Some(1));
+    assert_eq!(said(&json), "");
+    let lines: Vec<String> = String::from_utf8(json.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        lh_daemon::registry::scan::UNREADABLE_LIMIT + 1 + 1,
+        "{lines:?}"
+    );
+    let counted: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|line: &serde_json::Value| line["type"] == "unnamed")
+        .collect();
+
+    assert_eq!(
+        counted,
+        [serde_json::json!({"type": "unnamed", "count": over})]
+    );
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}

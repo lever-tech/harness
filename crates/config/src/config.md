@@ -89,8 +89,8 @@ number of `/` parts. An exact id wins over longer ids that begin alike.
 line; `--watch` keeps printing changes. `--archived` prints the sessions put
 away instead, one each, read from their logs while nothing of them runs, so
 what only a running session gives, the context window a summary fills, is not
-there to print; one whose log cannot be read is named with the error, and the
-command then fails. `--state-dir DIR` selects the daemon; `--config FILE` applies
+there to print; one whose log cannot be read is named with the error, up to a
+bounded number of them, the rest counted, and the command then fails. `--state-dir DIR` selects the daemon; `--config FILE` applies
 only if this command starts it.
 
 A session put away is out of the list and no beginning of its id names it:
