@@ -769,6 +769,18 @@ impl<H: Host> Registry<H> {
             return Ok(());
         }
 
+        // Nothing of a session put away is in reach, so a warm of it says
+        // so as the commands that change one do, instead of waking nothing.
+        if matches!(mail, Mail::Warm { .. })
+            && !self.live.contains_key(id)
+            && self.locate(id).is_none()
+        {
+            let error = self.away_or_unknown(id);
+            refuse(mail, &error);
+
+            return Err(error);
+        }
+
         self.used += 1;
         let used = self.used;
 

@@ -11,6 +11,7 @@ use lh_daemon::{
     registry::{Post, Registry},
 };
 use lh_session::{
+    machine::Input,
     protocol::{Down, Event},
     roster::Brief,
 };
@@ -617,6 +618,38 @@ fn a_session_put_away_is_not_copied_where_it_lies() {
 
     assert_ne!(copy, root);
     assert!(sessions(&dir).join(&copy).is_dir());
+
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn a_session_put_away_is_not_warmed_where_it_lies() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let root = created(&inbox, None);
+    archive(&inbox, &root, false).unwrap();
+
+    let (sender, done) = channel();
+    let post = Post::Mail {
+        id: root.clone(),
+        mail: Mail::Warm {
+            input: Input::Warm {},
+            done: sender.into(),
+        },
+    };
+    inbox.send(post).ok().unwrap();
+
+    // The one rule of a session named and not in reach: it is put away,
+    // and the way back is to restore it.
+    let refused = heard(&done).unwrap_err();
+
+    assert_eq!(refused.code, "SessionArchived");
+    assert_eq!(
+        refused.display_detail(),
+        "SessionArchived: restore it first"
+    );
+    assert!(dir.0.path().join("archive").join(&root).is_dir());
+    assert!(!sessions(&dir).join(&root).exists());
 
     inbox.send(Post::Close).ok().unwrap();
 }
