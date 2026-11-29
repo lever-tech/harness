@@ -32,6 +32,18 @@ use std::{
 
 mod start;
 
+/// Whether this error is a way to the owner that went away: the owner is
+/// still there, or will be again, and a client may come back to it. A path
+/// that is wrong is not this, and waiting for it mends nothing.
+pub fn lost(error: &Error) -> bool {
+    let place = |fact: &Fact| matches!(fact, Fact::Path(_));
+    if error.name() == Error::FILE_NOT_FOUND && error.facts().iter().any(place) {
+        return false;
+    }
+
+    start::unavailable(error) || start::hung_up(error) || error.name() == "HostUnreachable"
+}
+
 /// Maximum time spent connecting, greeting or writing one request.
 pub const WAIT: Duration = Duration::from_secs(3);
 /// How long a command may take to reach an owner elsewhere and be greeted.
