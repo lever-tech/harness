@@ -564,6 +564,14 @@ fn a_session_is_deleted_with_its_agents_from_the_command_line() {
     assert!(state.join("archive/alpha001/log.jsonl").is_file());
     assert!(!state.join("sessions/alpha001").exists());
 
+    let warmed = lh(&["warm", "alpha001"]);
+    assert_eq!(warmed.status.code(), Some(1));
+    assert!(
+        said(&warmed).starts_with("lh: SessionNotWarmed: SessionArchived: restore it first"),
+        "{}",
+        said(&warmed)
+    );
+
     lh_testkit::succeeded(&lh(&["restore", "alpha001"]));
     lh_testkit::succeeded(&lh(&["fork", "alpha001"]));
 
