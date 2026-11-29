@@ -10,11 +10,11 @@ use lh_daemon::client::{self, Connection};
 use lh_front::{line::safe, width::columns};
 use lh_host::{clock::Clock, output, session::id};
 use lh_session::{
-    protocol::{Down, Up},
+    protocol::{Down, Up, WireError},
     roster::{self, Brief},
 };
 use serde_json::json;
-use std::{collections::BTreeMap, io::Write, time::Duration};
+use std::{collections::BTreeMap, io::Write, sync::mpsc::Receiver, time::Duration};
 
 /// The tag of the one request `archive`, `restore`, `delete`, `fork` and
 /// `warm` make.
@@ -158,13 +158,26 @@ fn change_on(connection: &mut Connection, how: Change, text: &str) -> Result<Opt
 /// Asks the owner on `connection` to `change` the exact `session` id without
 /// re-resolving it through the session list.
 fn apply_on(connection: &mut Connection, how: Change, session: &str) -> Result<Option<String>> {
-    let up = how.up(session.to_owned());
+    connection.send(&how.up(session.to_owned()))?;
+
+    changed(&connection.events, &Clock::from_env(), how, session)
+}
+
+/// The owner's answer to `how` on `session`, within the bound the command has,
+/// saying what the wait was if it ran out. The clock is the caller's, so that a
+/// test moves time itself and no test waits on it.
+pub(super) fn changed(
+    events: &Receiver<Down>,
+    clock: &Clock,
+    how: Change,
+    session: &str,
+) -> Result<Option<String>> {
     let limit = how.wait();
     let what = format!("{} of {session}", how.words());
 
-    let answer = resolve::ask(
-        connection,
-        &up,
+    let answer = resolve::wait_for(
+        events,
+        clock,
         Some(limit),
         |_| Ok(()),
         |down| match (how, down) {
@@ -289,9 +302,14 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let mut connection = connect(invocation)?;
     let mut briefs: BTreeMap<String, Brief> = BTreeMap::new();
+    let mut unreadable: Vec<(String, WireError)> = Vec::new();
     let mut keep = |down: &Down| {
-        if let Down::Archived { brief, .. } = down {
-            briefs.insert(brief.id.clone(), brief.clone());
+        match down {
+            Down::Archived { brief, .. } => {
+                briefs.insert(brief.id.clone(), brief.clone());
+            }
+            Down::Unreadable { id, error, .. } => unreadable.push((id.clone(), error.clone())),
+            _ => {}
         }
         Ok(())
     };
@@ -314,14 +332,28 @@ fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     )
     .map_err(|error| resolve::slow(error, "the listing of the archive", SLOW))?;
 
-    print(
-        out,
-        &briefs,
-        None,
-        invocation.has("json"),
-        Clock::from_env().wall_ms(),
-    )?;
-    Ok(0)
+    let json = invocation.has("json");
+    print(out, &briefs, None, json, Clock::from_env().wall_ms())?;
+
+    // Nothing on the shelf is dropped without a word: each one the owner could
+    // not read is named, and the command says it did not print the whole shelf.
+    for (id, error) in &unreadable {
+        if json {
+            output::json(
+                out,
+                &json!({"type": "unreadable", "id": id, "error": error}),
+            )?;
+        } else {
+            let why = error.display_detail();
+
+            writeln!(std::io::stderr(), "lh: {}: {id}: {why}", error.code)?;
+        }
+    }
+    if unreadable.is_empty() {
+        return Ok(0);
+    }
+
+    Ok(1)
 }
 
 /// Says that the session `id` left the list: whoever follows the list

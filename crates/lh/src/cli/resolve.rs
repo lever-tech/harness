@@ -63,7 +63,7 @@ pub(super) fn slow(error: Error, what: &str, limit: Duration) -> Error {
 
 /// Receives from `events` until `take` claims a message, bounded by a single
 /// total `limit` deadline when given so unrelated messages never reset the wait.
-fn wait_for<T>(
+pub(super) fn wait_for<T>(
     events: &Receiver<Down>,
     clock: &Clock,
     limit: Option<Duration>,

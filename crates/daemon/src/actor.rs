@@ -377,6 +377,11 @@ fn read_brief(dir: &Directory, expected: BriefKey) -> Option<Report> {
 }
 
 fn write_brief(dir: &Directory, key: BriefKey, report: &Report) {
+    // A log with no record has no brief to keep, and a cached one would say
+    // it was a session that had.
+    if !report.saved {
+        return;
+    }
     let cache = BriefCache {
         key,
         glance: report.glance.clone(),
@@ -427,7 +432,9 @@ impl Report {
         }
 
         let mut state = State::default();
+        let mut records = 0;
         log::scan(dir, |_, record| {
+            records += 1;
             state.apply(&record)?;
             Ok(())
         })?;
@@ -444,7 +451,9 @@ impl Report {
             views: 0,
             mark: 0,
             gone: true,
-            saved: true,
+            // A log with no record is a session nothing was sent to, which the
+            // list does not print: the same as a draft an actor holds.
+            saved: records > 0,
             fault: None,
         };
 

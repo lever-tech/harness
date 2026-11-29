@@ -546,6 +546,14 @@ pub enum Down {
         tag: u64,
         brief: Brief,
     },
+    /// A session on the shelf whose log could not be read, named with why: a
+    /// listing says one of these for each it cannot show, so that nothing put
+    /// away is ever dropped without a word.
+    Unreadable {
+        tag: u64,
+        id: String,
+        error: WireError,
+    },
 }
 
 /// A file a person can send along with a prompt.
