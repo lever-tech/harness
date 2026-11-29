@@ -68,7 +68,10 @@ fn usages_are_the_grammar() {
         "fork ab",
         "fork --host reach ab",
         "fork --profile p --name n --effort high ab",
+        "fork --shell box=/srv ab",
         "sessions --host reach --watch",
+        "sessions --archived",
+        "sessions --archived --json",
         "--host reach --session ab",
         "next --host reach",
         "pipe --state-dir state --config c",
@@ -98,6 +101,45 @@ fn usages_are_the_grammar() {
 }
 
 #[test]
+fn a_change_that_waits_on_the_owner_has_a_bound_and_names_what_it_waited_for() {
+    // A copy, a delete and a warm take as long as the files or the provider
+    // do, and no longer than half an hour, so that an owner gone deaf does
+    // not hold a script for ever.
+    for how in [
+        sessions::Change::Delete,
+        sessions::Change::Fork,
+        sessions::Change::Warm,
+    ] {
+        assert_eq!(how.wait(), std::time::Duration::from_secs(1800));
+    }
+
+    // Putting one away or bringing it back is a move, answered as soon.
+    for how in [sessions::Change::Archive, sessions::Change::Restore] {
+        assert_eq!(how.wait(), lh_daemon::client::WAIT);
+    }
+
+    assert_eq!(sessions::Change::Warm.words(), "warm");
+    assert_eq!(sessions::Change::Fork.words(), "fork");
+}
+
+#[test]
+fn a_listing_of_the_shelf_is_printed_once_and_not_followed() {
+    let words = args("sessions --archived --watch");
+    let invocation = parse(&words).unwrap();
+    let mut out = Vec::new();
+    let error = sessions::run(&invocation, &mut out).unwrap_err();
+
+    // Nothing of a session put away changes, so a watch of one is refused
+    // before any connection is opened.
+    assert!(
+        error.report(false).contains("--archived"),
+        "{}",
+        error.report(false)
+    );
+    assert!(out.is_empty());
+}
+
+#[test]
 fn removed_commands_and_options_are_rejected() {
     for line in [
         "serve --host reach",
@@ -121,6 +163,7 @@ fn removed_commands_and_options_are_rejected() {
         "delete ../x",
         "restore ~/path",
         "fork .",
+        "fork --shell /a --shell /b ab",
         "warm ..",
     ] {
         assert!(parse(&args(line)).is_err(), "{line}");

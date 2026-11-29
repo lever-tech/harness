@@ -5,7 +5,7 @@
 //! one it was given to keeps it. It is made beside the sessions and moved
 //! among them whole, so nothing ever finds half of one; and as a filesystem
 //! job off the registry thread, so a long copy holds nobody's mail.
-use super::{Host, Post, Registry, beside, scan, unknown};
+use super::{Host, Post, Registry, beside, scan};
 use crate::actor::{Mail, Sink};
 use lh_core::error::Result;
 use lh_host::{
@@ -22,7 +22,7 @@ impl<H: Host> Registry<H> {
     /// lists.
     pub(super) fn fork(&mut self, id: &str, mut reply: Sink<Result<String>>) {
         let named = (|| -> Result<_> {
-            let from = self.locate(id).ok_or_else(|| unknown(id))?;
+            let from = self.placed(id)?;
             let new = id::new_id()?;
             let slot = self.fs.reserve()?;
 

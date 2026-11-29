@@ -24,7 +24,7 @@ use lh_session::{
     },
     protocol::{Asked, Attached, Event, Glance, Runtime, Stream, Uploaded, WireError},
     record::{Record, Seq, VERSION},
-    roster::Ended,
+    roster::{Brief, Ended},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -392,6 +392,30 @@ fn write_brief(dir: &Directory, key: BriefKey, report: &Report) {
 }
 
 impl Report {
+    /// What the list says of the session `id`: the one way a report becomes a
+    /// `Brief`, whether the session runs or is read off its log.
+    pub fn brief(&self, id: &str, seen: Option<Seq>) -> Brief {
+        let glance = &self.glance;
+
+        Brief {
+            id: id.to_owned(),
+            saved: self.saved,
+            name: glance.name.clone(),
+            profile: glance.profile.clone(),
+            model: glance.model.clone(),
+            turns: glance.turns,
+            usage: glance.usage.clone(),
+            context_tokens: self.context_tokens,
+            context_used: self.context_used,
+            active_ms: glance.active_ms,
+            phase: self.phase,
+            call: self.call.clone(),
+            ended: self.ended.clone(),
+            seen,
+            fault: self.fault.clone(),
+        }
+    }
+
     /// The report of a session nobody owns, read from its `.brief` cache when
     /// fresh or replayed from its log otherwise. Never takes the log lock.
     pub fn read(dir: &Directory) -> Result<Self> {

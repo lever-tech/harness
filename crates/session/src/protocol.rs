@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 25;
+pub const VERSION: u32 = 26;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -452,6 +452,10 @@ pub enum Up {
     /// changes nothing and is answered by nothing: the owner keeps it
     /// with what it was asked, as how the person works.
     Did { session: String, what: String },
+    /// Which sessions are put away beside the list. Each is read from its log
+    /// alone, so nothing of it runs and nothing on disk changes: one
+    /// `Archived` each, then `Done`, or `Failed`.
+    Archived { tag: u64 },
 }
 
 /// What comes down to a client.
@@ -534,6 +538,13 @@ pub enum Down {
         session: String,
         from: Seq,
         records: Vec<Arc<Record>>,
+    },
+    /// A session that is put away, as the list would show it. Its brief comes
+    /// from its log alone, so what only a running configuration gives — how
+    /// full the model's window is — is absent.
+    Archived {
+        tag: u64,
+        brief: Brief,
     },
 }
 

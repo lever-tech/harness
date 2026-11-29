@@ -11,7 +11,7 @@ use super::{Host, Registry, beside, fs::FsJob, scan, unknown};
 use crate::actor::{Mail, Sink};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{file, session::id};
-use lh_session::protocol::Down;
+use lh_session::protocol::{Down, WireError};
 use std::{ffi::OsStr, path::PathBuf, sync::mpsc::Sender};
 
 /// The directory beside the sessions that holds those put away.
@@ -31,6 +31,22 @@ fn root(id: &str) -> Result<()> {
 impl<H: Host> Registry<H> {
     fn shelf(&self) -> PathBuf {
         self.root.with_file_name(ARCHIVE)
+    }
+
+    /// Where the session `id` is. One that is put away is named but not in
+    /// reach: nothing acts on it until its directory is back, and the error
+    /// says how. One that is nowhere is unknown.
+    pub(super) fn placed(&self, id: &str) -> Result<PathBuf> {
+        if let Some(path) = self.locate(id) {
+            return Ok(path);
+        }
+        if id::find(&self.shelf(), id).is_some() {
+            let why = "restore it first";
+
+            return Err(Error::new("SessionArchived").with(Fact::Reason(why.into())));
+        }
+
+        Err(unknown(id))
     }
 
     /// The session `root` and every session beneath it that the owner
@@ -71,7 +87,7 @@ impl<H: Host> Registry<H> {
     /// anything runs stays: it is stopped first.
     pub(super) fn archive(&mut self, id: &str) -> Result<()> {
         root(id)?;
-        let path = self.locate(id).ok_or_else(|| unknown(id))?;
+        let path = self.placed(id)?;
         let name = path
             .file_name()
             .and_then(OsStr::to_str)
@@ -118,15 +134,7 @@ impl<H: Host> Registry<H> {
     /// Moves the session `id` out of the list, then tells every list.
     fn take_out(&mut self, id: &str) -> Result<PathBuf> {
         root(id)?;
-        let path = match self.locate(id) {
-            Some(path) => path,
-            None if id::find(&self.shelf(), id).is_some() => {
-                let why = "restore it first";
-
-                return Err(Error::new("SessionArchived").with(Fact::Reason(why.into())));
-            }
-            None => return Err(unknown(id)),
-        };
+        let path = self.placed(id)?;
         let name = path
             .file_name()
             .and_then(OsStr::to_str)
@@ -160,6 +168,41 @@ impl<H: Host> Registry<H> {
         let root = id.split('/').next().unwrap_or(id);
 
         self.away.contains(root)
+    }
+
+    /// Lists the sessions put away: one `Down::Archived` for each, then
+    /// `Done`. The shelf is read off the registry thread and nothing of a
+    /// session is started, so a listing says what its logs say and no more.
+    pub(super) fn archived(&mut self, tag: u64, mut sink: Sink<Down>) {
+        let shelf = self.shelf();
+
+        let slot = match self.fs.reserve() {
+            Ok(slot) => slot,
+            Err(error) => {
+                let error = WireError::from(&error);
+                let _ = sink.send(Down::Failed { tag, error });
+                return;
+            }
+        };
+
+        let _ = slot.send(Box::new(move |cancel| {
+            let listed = match scan::shelf(&shelf, cancel) {
+                Ok(listed) => listed,
+                Err(error) => {
+                    let error = WireError::from(&error);
+                    let _ = sink.send(Down::Failed { tag, error });
+                    return;
+                }
+            };
+
+            // A client that went away mid-list is told nothing more.
+            if listed
+                .into_iter()
+                .all(|brief| sink.send(Down::Archived { tag, brief }))
+            {
+                let _ = sink.send(Down::Done { tag });
+            }
+        }));
     }
 
     /// Brings back the session `id` that was put away. The rename runs here;
