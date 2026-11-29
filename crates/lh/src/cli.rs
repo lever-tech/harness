@@ -91,7 +91,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "sessions",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--json] [--watch]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--json] [--watch] [--archived]",
         "print the sessions; --watch prints each later change",
         sessions::run,
     ),
@@ -115,7 +115,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "fork",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--profile NAME] [--name NAME] [--effort EFFORT] SESSION",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--profile NAME] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE] SESSION",
         "copy a session and its agents as a new session, and print its id",
         sessions::fork,
     ),

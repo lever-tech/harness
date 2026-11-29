@@ -343,6 +343,35 @@ fn a_session_is_put_away_and_brought_back_from_the_command_line() {
         "alpha001  idle  now\nalpha002  idle  now\n"
     );
 
+    // The shelf says what is on it, one line a session by the list's own
+    // rules, and the list does not.
+    let live = lh(&["sessions", "--json"]);
+    lh_testkit::succeeded(&live);
+    let live = String::from_utf8(live.stdout).unwrap();
+    assert!(!live.contains("beta0001"), "{live}");
+
+    let shelf = lh(&["sessions", "--archived", "--json"]);
+    lh_testkit::succeeded(&shelf);
+    let shelf = String::from_utf8(shelf.stdout).unwrap();
+    assert_eq!(shelf.lines().count(), 1, "{shelf}");
+    assert!(shelf.contains("\"id\":\"beta0001\""), "{shelf}");
+
+    let rows = lh(&["sessions", "--archived"]);
+    lh_testkit::succeeded(&rows);
+    assert_eq!(
+        String::from_utf8(rows.stdout).unwrap(),
+        "beta00  idle  now\n"
+    );
+
+    // Nothing of it changes, so nothing follows it.
+    let followed = lh(&["sessions", "--archived", "--watch"]);
+    assert_eq!(followed.status.code(), Some(2), "{}", said(&followed));
+    assert!(
+        said(&followed).contains("--archived"),
+        "{}",
+        said(&followed)
+    );
+
     // One put away has no name but its id.
     let unknown = lh(&["restore", "bet"]);
     assert_eq!(unknown.status.code(), Some(1));
@@ -355,6 +384,11 @@ fn a_session_is_put_away_and_brought_back_from_the_command_line() {
     lh_testkit::succeeded(&lh(&["restore", "beta0001"]));
     assert!(state.join("sessions/beta0001/log.jsonl").is_file());
     assert!(!state.join("archive/beta0001").exists());
+
+    // Nothing is left on the shelf, so the listing of it says nothing.
+    let shelf = lh(&["sessions", "--archived", "--json"]);
+    lh_testkit::succeeded(&shelf);
+    assert!(shelf.stdout.is_empty());
 
     let listed = lh(&["sessions"]);
     assert_eq!(
@@ -518,6 +552,21 @@ fn a_session_is_deleted_with_its_agents_from_the_command_line() {
     );
     assert!(state.join("archive/alpha001/log.jsonl").is_file());
 
+    // Nor is one put away copied where it lies: the way back is to
+    // restore it, and then it is copied as any other.
+    let copied = lh(&["fork", "alpha001"]);
+    assert_eq!(copied.status.code(), Some(1));
+    assert!(
+        said(&copied).starts_with("lh: SessionNotForked: SessionArchived: restore it first"),
+        "{}",
+        said(&copied)
+    );
+    assert!(state.join("archive/alpha001/log.jsonl").is_file());
+    assert!(!state.join("sessions/alpha001").exists());
+
+    lh_testkit::succeeded(&lh(&["restore", "alpha001"]));
+    lh_testkit::succeeded(&lh(&["fork", "alpha001"]));
+
     watch.lose();
     drop(connection);
     watch.owner.stop(libc::SIGTERM);
@@ -545,6 +594,9 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
     );
     let (_owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, false);
+    let elsewhere = root.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let elsewhere = elsewhere.to_str().unwrap();
 
     let lh = |words: &[&str]| {
         let mut command = crate::lh(root.path());
@@ -562,6 +614,8 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
         "branch",
         "--effort",
         "high",
+        "--shell",
+        elsewhere,
         &session,
     ]);
     lh_testkit::succeeded(&forked);
@@ -588,6 +642,26 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
 
     let requests = provider.finish();
     assert_eq!(lh_testkit::body(&requests[1])["model"], "second-model");
+
+    // A copy takes the shell the command asks for, and only its own
+    // prompt says that it changed.
+    let said = |request: &lh_testkit::Captured| -> Vec<String> {
+        let body = lh_testkit::body(request);
+        let messages = body["messages"].as_array().unwrap().clone();
+
+        messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let changed = |words: &Vec<String>| {
+        words
+            .iter()
+            .any(|word| word.contains("the tool `shell` changed:") && word.contains(elsewhere))
+    };
+    assert!(changed(&said(&requests[1])), "{:?}", said(&requests[1]));
+    assert!(!changed(&said(&requests[0])), "{:?}", said(&requests[0]));
 
     // A failed settle on fork deletes the copy so no orphan remains.
     let before = String::from_utf8(lh(&["sessions", "--json"]).stdout)

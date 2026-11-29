@@ -20,6 +20,12 @@ use std::{collections::BTreeMap, io::Write, time::Duration};
 /// `warm` make.
 const ASKED: u64 = 1;
 
+/// The most a change of a session may take when the work itself is slow: a
+/// copy or a delete of a large session, or a warm waiting on a provider. Long
+/// enough that a big session finishes, short enough that an owner gone deaf
+/// does not hold a script for ever.
+const SLOW: Duration = Duration::from_secs(1800);
+
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let result = list(invocation, out);
 
@@ -78,7 +84,7 @@ pub(super) fn warm(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<
 /// The five commands that change one session, as the owner sees them: what
 /// each asks, how long its answer may take, and what a refusal is called.
 #[derive(Clone, Copy)]
-enum Change {
+pub(super) enum Change {
     Archive,
     Delete,
     Restore,
@@ -100,13 +106,25 @@ impl Change {
         }
     }
 
-    /// How long the owner has to answer: a copy, delete or warm takes as long
-    /// as the session's files or provider do, and putting one away or bringing
-    /// it back is a move the owner answers within `client::WAIT`.
-    fn wait(self) -> Option<Duration> {
+    /// How long the owner has to answer: putting one away or bringing it back
+    /// is a move the owner answers within `client::WAIT`, and a copy, delete
+    /// or warm takes as long as the session's files or provider do, within
+    /// `SLOW`.
+    pub(super) fn wait(self) -> Duration {
         match self {
-            Self::Archive | Self::Restore => Some(client::WAIT),
-            Self::Delete | Self::Fork | Self::Warm => None,
+            Self::Archive | Self::Restore => client::WAIT,
+            Self::Delete | Self::Fork | Self::Warm => SLOW,
+        }
+    }
+
+    /// The command's own word, for the reason a wait that ran out gives.
+    pub(super) fn words(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Delete => "delete",
+            Self::Restore => "restore",
+            Self::Fork => "fork",
+            Self::Warm => "warm",
         }
     }
 
@@ -141,11 +159,13 @@ fn change_on(connection: &mut Connection, how: Change, text: &str) -> Result<Opt
 /// re-resolving it through the session list.
 fn apply_on(connection: &mut Connection, how: Change, session: &str) -> Result<Option<String>> {
     let up = how.up(session.to_owned());
+    let limit = how.wait();
+    let what = format!("{} of {session}", how.words());
 
-    resolve::ask(
+    let answer = resolve::ask(
         connection,
         &up,
-        how.wait(),
+        Some(limit),
         |_| Ok(()),
         |down| match (how, down) {
             (
@@ -168,30 +188,29 @@ fn apply_on(connection: &mut Connection, how: Change, session: &str) -> Result<O
 
             _ => None,
         },
-    )
+    );
+
+    answer.map_err(|error| resolve::slow(error, &what, limit))
 }
 
 /// The id the owner knows `text` by. `restore` names a session no list holds
-/// and takes the word as written. `delete` also takes a whole root id the list
-/// does not hold: the owner decides whether it is archived or unknown. The
-/// others resolve what the list holds.
+/// and takes the word as written. So does every other command when the word is
+/// a whole root id the list does not hold: a session put away has no short
+/// name, and the owner says whether it is `SessionArchived` — with the way
+/// back — or unknown.
 fn named(connection: &mut Connection, how: Change, text: &str) -> Result<String> {
-    match how {
-        Change::Restore => Ok(text.to_owned()),
-        Change::Delete => match resolve::session(connection, text) {
-            Ok(session) => Ok(session),
-            // A whole root id that is not in the list may be archived, or not
-            // yet read. The daemon decides: SessionArchived or UnknownSession.
-            Err(error)
-                if error.name() == "SessionNotOpened"
-                    && id::valid_id(text)
-                    && !text.contains('/') =>
-            {
-                Ok(text.to_owned())
-            }
-            Err(error) => Err(error),
-        },
-        Change::Archive | Change::Fork | Change::Warm => resolve::session(connection, text),
+    if let Change::Restore = how {
+        return Ok(text.to_owned());
+    }
+
+    match resolve::session(connection, text) {
+        Ok(session) => Ok(session),
+        Err(error)
+            if error.name() == "SessionNotOpened" && id::valid_id(text) && !text.contains('/') =>
+        {
+            Ok(text.to_owned())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -201,9 +220,21 @@ fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
     super::connect(invocation, false, None)
 }
 
-/// Keeps one current brief per id; updates never accumulate a history.
+/// `lh sessions`: the owner's list once, or followed with `--watch`, and
+/// with `--archived`, the sessions put away instead of those running.
 fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    if invocation.has("archived") {
+        if invocation.has("watch") {
+            return Err(super::invalid(
+                "--archived cannot be watched: nothing of a session put away changes",
+                None,
+            ));
+        }
+        return archived(invocation, out);
+    }
+
     let mut connection = connect(invocation)?;
+    // Keeps one current brief per id; updates never accumulate a history.
     let mut briefs: BTreeMap<_, _> = resolve::watch(&mut connection)?
         .into_iter()
         .map(|brief| (brief.id.clone(), brief))
@@ -249,6 +280,48 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             _ => {}
         }
     }
+}
+
+/// `--archived`: the sessions put away, each printed once by the list's own
+/// rules. Nothing of them runs, so the owner reads their logs, and what only a
+/// running configuration gives — the context window a summary fills — is not
+/// there to print.
+fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let mut briefs: BTreeMap<String, Brief> = BTreeMap::new();
+    let mut keep = |down: &Down| {
+        if let Down::Archived { brief, .. } = down {
+            briefs.insert(brief.id.clone(), brief.clone());
+        }
+        Ok(())
+    };
+
+    resolve::ask(
+        &mut connection,
+        &Up::Archived { tag: ASKED },
+        Some(SLOW),
+        &mut keep,
+        |down| match down {
+            Down::Done { tag: ASKED } => Some(Ok(())),
+
+            Down::Failed { tag: ASKED, error } => {
+                Some(Err(Error::new("SessionsNotListed")
+                    .with(Fact::Told(error.display_detail().to_owned()))))
+            }
+
+            _ => None,
+        },
+    )
+    .map_err(|error| resolve::slow(error, "the listing of the archive", SLOW))?;
+
+    print(
+        out,
+        &briefs,
+        None,
+        invocation.has("json"),
+        Clock::from_env().wall_ms(),
+    )?;
+    Ok(0)
 }
 
 /// Says that the session `id` left the list: whoever follows the list

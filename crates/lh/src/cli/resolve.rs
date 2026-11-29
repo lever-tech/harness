@@ -49,6 +49,18 @@ pub(super) fn ask<T>(
     wait_for(&connection.events, &clock, limit, seen, take)
 }
 
+/// A wait that ran out of time on an answer with no other end: `what` was
+/// asked for, and how long it had, so that a stalled caller learns what hung.
+/// Anything but a timeout is left as it is.
+pub(super) fn slow(error: Error, what: &str, limit: Duration) -> Error {
+    if error.name() != "Timeout" {
+        return error;
+    }
+    let why = format!("{what} took longer than {} s", limit.as_secs());
+
+    error.with(Fact::Reason(why))
+}
+
 /// Receives from `events` until `take` claims a message, bounded by a single
 /// total `limit` deadline when given so unrelated messages never reset the wait.
 fn wait_for<T>(
@@ -311,6 +323,33 @@ fn match_brief(briefs: &[Brief], text: &str) -> Result<Brief> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_wait_that_ran_out_says_what_was_asked_for_and_how_long_it_had() {
+        let over = slow(
+            Error::new("Timeout"),
+            "fork of abcd1234",
+            Duration::from_secs(1800),
+        );
+
+        assert_eq!(over.name(), "Timeout");
+        assert!(
+            over.report(false)
+                .contains("fork of abcd1234 took longer than 1800 s"),
+            "{}",
+            over.report(false)
+        );
+
+        // A refused or closed connection is not a wait that ran out.
+        let closed = slow(
+            Error::new("DaemonClosed"),
+            "fork of abcd1234",
+            Duration::from_secs(1800),
+        );
+
+        assert_eq!(closed.name(), "DaemonClosed");
+        assert!(!closed.report(false).contains("took longer"));
+    }
 
     #[test]
     fn wait_for_bounds_total_time_and_distinguishes_timeout_from_disconnect() {

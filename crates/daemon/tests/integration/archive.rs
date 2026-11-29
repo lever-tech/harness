@@ -10,7 +10,10 @@ use lh_daemon::{
     actor::Mail,
     registry::{Post, Registry},
 };
-use lh_session::protocol::{Down, Event};
+use lh_session::{
+    protocol::{Down, Event},
+    roster::Brief,
+};
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
@@ -50,6 +53,36 @@ fn archive(inbox: &Sender<Post>, id: &str, back: bool) -> Result<()> {
     inbox.send(post).ok().unwrap();
 
     heard(&done)
+}
+
+/// The sessions put away, as the owner tells a listing of them.
+fn put_away(inbox: &Sender<Post>, tag: u64) -> Vec<Brief> {
+    let (sender, downs) = channel();
+    let post = Post::Archived {
+        tag,
+        sink: sender.into(),
+    };
+    inbox.send(post).ok().unwrap();
+
+    let mut briefs = Vec::new();
+    loop {
+        match heard(&downs) {
+            Down::Archived { brief, .. } => briefs.push(brief),
+            Down::Done { .. } => return briefs,
+            other => panic!("a listing said {other:?}"),
+        }
+    }
+}
+
+/// What the list says of `id` the next time it is told of it.
+fn brief_of(list: &Receiver<Down>, id: &str) -> Brief {
+    loop {
+        if let Down::Briefs { briefs } = heard(list)
+            && let Some(brief) = briefs.into_iter().find(|brief| brief.id == id)
+        {
+            return brief;
+        }
+    }
 }
 
 /// The next thing the list is told that is not a brief.
@@ -225,7 +258,7 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     assert!(shelf.join(&root).join(&log).is_file());
 
     // Nobody knows it any more: a view of it is told so, and it is not
-    // put away twice.
+    // put away twice: the one way back is to restore it.
     let (view, events) = channel();
     let mail = Mail::Subscribe {
         after: None,
@@ -243,7 +276,7 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     assert!(fault.code.starts_with("UnknownSession"), "{fault}");
     assert_eq!(
         archive(&inbox, &root, false).unwrap_err().name(),
-        "UnknownSession"
+        "SessionArchived"
     );
 
     // A word of the first look at the directory that comes late is of
@@ -514,4 +547,76 @@ fn shutdown_cancels_and_joins_in_flight_fs_worker_cleanly() {
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(".fork-"))
         .collect();
     assert!(leftovers.is_empty(), "leftover partial fork: {leftovers:?}");
+}
+
+#[test]
+fn the_shelf_says_of_a_session_what_the_list_said_while_it_ran() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let (root, _) = begun(&inbox);
+    let review = format!("{root}/review");
+
+    let (list, lists) = channel();
+    inbox.send(Post::Watch(list.into())).ok().unwrap();
+    let live = brief_of(&lists, &root);
+
+    archive(&inbox, &root, false).unwrap();
+    assert_eq!(gone(&lists), [root.clone(), review.clone()]);
+
+    // One line a session, the same one the list would print, though
+    // nothing of it runs: the owner reads its logs and starts nothing.
+    let away = put_away(&inbox, 3);
+
+    assert_eq!(
+        away.iter()
+            .map(|brief| brief.id.as_str())
+            .collect::<Vec<_>>(),
+        [root.as_str(), review.as_str()]
+    );
+    let one = &away[0];
+    assert_eq!(one.name, live.name);
+    assert_eq!(one.profile, live.profile);
+    assert_eq!(one.model, live.model);
+    assert_eq!(one.turns, live.turns);
+    assert_eq!(one.usage, live.usage);
+    assert_eq!(one.ended, live.ended);
+
+    // What only a running configuration gives is not there to say.
+    assert!(one.phase.is_none());
+    assert_eq!(one.context_tokens, None);
+    assert_eq!(one.context_used, None);
+
+    archive(&inbox, &root, true).unwrap();
+    assert!(put_away(&inbox, 4).is_empty());
+
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn a_session_put_away_is_not_copied_where_it_lies() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let root = created(&inbox, None);
+    archive(&inbox, &root, false).unwrap();
+
+    let before = std::fs::read_dir(sessions(&dir)).unwrap().count();
+    let error = fork(&inbox, &root).unwrap_err();
+
+    assert_eq!(error.name(), "SessionArchived");
+    assert!(
+        error.report(false).contains("restore it first"),
+        "{}",
+        error.report(false)
+    );
+    assert_eq!(std::fs::read_dir(sessions(&dir)).unwrap().count(), before);
+    assert!(dir.0.path().join("archive").join(&root).is_dir());
+
+    // Brought back, it is copied as any other.
+    archive(&inbox, &root, true).unwrap();
+    let copy = fork(&inbox, &root).unwrap();
+
+    assert_ne!(copy, root);
+    assert!(sessions(&dir).join(&copy).is_dir());
+
+    inbox.send(Post::Close).ok().unwrap();
 }
