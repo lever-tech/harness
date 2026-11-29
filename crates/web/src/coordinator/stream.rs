@@ -93,6 +93,10 @@ impl Coordinator {
                 records,
             } => self.on_page(tag, session, from, records, wire_bytes),
             Down::Uploaded { tag, session, file } => self.on_uploaded(tag, session, file),
+            // The shelf is listed for the command line alone: this page asks
+            // for none of it, and an owner that says it anyway changes nothing
+            // here.
+            Down::Archived { .. } | Down::Unreadable { .. } | Down::Unnamed { .. } => {}
         }
         self.flow();
         self.encode(recorded)
