@@ -15,6 +15,11 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/index.html"),
     ),
     (
+        "/tokens.css",
+        "text/css; charset=utf-8",
+        include_bytes!("../../../../web/site/tokens.css"),
+    ),
+    (
         "/web.css",
         "text/css; charset=utf-8",
         include_bytes!("../../../../web/site/web.css"),
@@ -28,6 +33,61 @@ pub(super) const BUNDLED: &[Asset] = &[
         "/transport.mjs",
         "text/javascript; charset=utf-8",
         include_bytes!("../../../../web/site/transport.mjs"),
+    ),
+    (
+        "/bridge.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/bridge.mjs"),
+    ),
+    (
+        "/icons.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/icons.mjs"),
+    ),
+    (
+        "/drafts.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/drafts.mjs"),
+    ),
+    (
+        "/markdown.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/markdown.mjs"),
+    ),
+    (
+        "/views/roster.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/views/roster.mjs"),
+    ),
+    (
+        "/views/transcript.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/views/transcript.mjs"),
+    ),
+    (
+        "/views/dock.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/views/dock.mjs"),
+    ),
+    (
+        "/views/palette.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/views/palette.mjs"),
+    ),
+    (
+        "/fonts/Inter.woff2",
+        "font/woff2",
+        include_bytes!("../../../../web/site/fonts/Inter.woff2"),
+    ),
+    (
+        "/fonts/Inter-Italic.woff2",
+        "font/woff2",
+        include_bytes!("../../../../web/site/fonts/Inter-Italic.woff2"),
+    ),
+    (
+        "/fonts/JetBrainsMono.woff2",
+        "font/woff2",
+        include_bytes!("../../../../web/site/fonts/JetBrainsMono.woff2"),
     ),
     (
         "/web.wasm",
@@ -60,6 +120,7 @@ mod tests {
     const FIXTURE: &[Asset] = &[
         ("/", "text/html; charset=utf-8", b"<!doctype html>"),
         ("/web.wasm", "application/wasm", b"module"),
+        ("/fonts/Inter.woff2", "font/woff2", b"wOF2"),
     ];
 
     fn response(path: &str, assets: &[Asset]) -> String {
@@ -81,6 +142,13 @@ mod tests {
         let wasm = response("/web.wasm", FIXTURE);
         assert!(wasm.starts_with("HTTP/1.1 200 OK\r\ncontent-type: application/wasm\r\n"));
         assert!(wasm.ends_with("\r\n\r\nmodule"));
+
+        // A font is served as a font, and the policy lets the page load it
+        // from no other origin.
+        let font = response("/fonts/Inter.woff2", FIXTURE);
+        assert!(font.starts_with("HTTP/1.1 200 OK\r\ncontent-type: font/woff2\r\n"));
+        assert!(font.contains("font-src 'self';"));
+        assert!(font.ends_with("\r\n\r\nwOF2"));
     }
 
     #[test]

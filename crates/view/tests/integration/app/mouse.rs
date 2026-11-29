@@ -1,5 +1,5 @@
 //! Pointer reports share keyboard actions without stealing approval keys.
-use super::navigation::{many_prompts, selected};
+use super::navigation::{begins, many_prompts};
 use super::sessions::{brief, known};
 use super::*;
 use lh_front::keys::MouseKind;
@@ -7,6 +7,28 @@ use lh_front::keys::MouseKind;
 /// Sends a pointer occurrence on the test surface's clock.
 fn point(app: &mut App, kind: MouseKind, column: u16, row: u16) -> Vec<Intent> {
     asked(app.handle(Occurrence::Mouse { kind, column, row }, 0))
+}
+
+/// Clicks a history row on the test clock, `now` being past any click before.
+fn point_at(app: &mut App, column: u16, row: u16, now: u64) -> Vec<Intent> {
+    asked(app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column,
+            row,
+        },
+        now,
+    ))
+    .into_iter()
+    .chain(asked(app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Release,
+            column,
+            row,
+        },
+        now,
+    )))
+    .collect()
 }
 
 /// Finds a painted row without inspecting the app's stored geometry.
@@ -53,7 +75,7 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     assert_eq!(before[0], "prompt 3");
     assert_eq!(after[0], "prompt 3");
     assert_eq!(&after[3..16], &before[1..14]);
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
     point(&mut app, MouseKind::WheelDown, 10, 0);
     assert_eq!(text(&mut app), before.join("\n"));
     ask(&mut app, "waiting");
@@ -90,30 +112,88 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     assert_eq!(paging.focus(), Focus::Composer);
 }
 
-/// History rows select blocks and their glyphs fold them, while a question ignores presses.
+/// A press on any head row of a foldable block folds it and keeps the keys in
+/// the draft; a plain block's head only scrolls to it; a question ignores
+/// presses.
 #[test]
-fn history_presses_select_and_fold_unless_a_question_has_the_keys() {
+fn presses_on_foldable_heads_fold_without_taking_the_keys_from_the_draft() {
     let mut app = super::folding::worked();
+
+    // A plain block has no fold: a press brings it to the top of the screen.
     let begin = row(&mut app, "begin");
-    point(&mut app, MouseKind::Press, 10, begin);
-    assert_eq!(app.focus(), Focus::History);
-    assert_eq!(selected(&mut app), ["begin"]);
-    kind(&mut app, "zM");
+    point_at(&mut app, 10, begin, 0);
+    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(begins(&mut app), ["begin"]);
+
+    // A group folds from its own head, wherever on the row the press lands.
     let group = row(&mut app, "2 calls");
-    point(&mut app, MouseKind::Press, 0, group);
-    assert!(text(&mut app).contains("▾ 2 calls"));
-    let call = row(&mut app, "shell");
-    point(&mut app, MouseKind::Press, 2, call);
-    assert!(text(&mut app).contains("ok"));
-    let group = row(&mut app, "2 calls");
-    point(&mut app, MouseKind::Press, 0, group);
+    point_at(&mut app, 10, group, 1_000);
     assert!(text(&mut app).contains("▸ 2 calls"));
+    assert!(!text(&mut app).contains("shell"));
+
+    let group = row(&mut app, "2 calls");
+    point_at(&mut app, 0, group, 2_000);
+    assert!(text(&mut app).contains("▾ 2 calls"));
+    assert!(text(&mut app).contains("shell"));
+
+    // A call folds from its head, and its body row folds nothing.
+    let call = row(&mut app, "shell");
+    point_at(&mut app, 20, call, 0);
+    assert!(text(&mut app).contains("ok"));
+
+    let body = row(&mut app, "ok");
+    point_at(&mut app, 20, body, 1_000);
+    assert!(text(&mut app).contains("ok"), "a body row is no fold");
+
+    let call = row(&mut app, "shell");
+    point_at(&mut app, 2, call, 2_000);
+    assert!(!text(&mut app).contains("ok"));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    // A question has the keys: a press on a head changes nothing at all.
     ask(&mut app, "pending");
     let before = text(&mut app);
     let group = row(&mut app, "2 calls");
-    assert!(point(&mut app, MouseKind::Press, 0, group).is_empty());
+    assert!(point(&mut app, MouseKind::Press, 2, group).is_empty());
     assert_eq!(text(&mut app), before);
     assert_eq!(app.focus(), Focus::Question);
+}
+
+/// A press on a row of the page ends whatever sequence the keys had begun,
+/// the `esc` gesture among them.
+#[test]
+fn a_press_on_the_page_ends_a_pending_sequence_and_the_esc_gesture() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    let mut records = vec![started(1), user("first prompt")];
+    for i in 1..=10 {
+        records.push(answer(&format!("reply block {i}")));
+    }
+    records.push(done(1));
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    let overrides = BTreeMap::from([("ctrl+b s".to_owned(), "stop".to_owned())]);
+    app.set_keymap(Keymap::with_overrides(&overrides).unwrap());
+
+    // Half a sequence, then a press on a history row: the rest is text.
+    press(&mut app, control('b'));
+    let reply = row(&mut app, "reply block 10");
+    point(&mut app, MouseKind::Press, 4, reply);
+    assert!(
+        press(&mut app, char('s')).is_empty(),
+        "the sequence was dropped by the press"
+    );
+
+    // Half the `esc` gesture, then a press: the second `esc` is the first of
+    // a new gesture, not a rewind.
+    press(&mut app, Key::new(Code::Esc));
+    point(&mut app, MouseKind::Press, 4, reply);
+    let intents = press(&mut app, Key::new(Code::Esc));
+    assert!(did(&intents).is_empty(), "a press ended the gesture");
+    assert!(!text(&mut app).contains("no prompt to go back to"));
 }
 
 /// A press below the draft border restores editing and places the caret at `(row, column)`.
@@ -304,52 +384,5 @@ fn clicking_in_single_line_and_multiline_menu_queries_positions_the_caret() {
     assert!(
         matches!(&sent[..], [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "oZne\ntwo"),
         "{sent:?}"
-    );
-}
-
-#[test]
-fn clicking_history_or_sticky_prompt_clears_pending_chord() {
-    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
-    app.open();
-    app.handle(head(0), 0);
-    let mut records = vec![started(1), user("first prompt")];
-    for i in 1..=10 {
-        records.push(answer(&format!("reply block {i}")));
-    }
-    records.push(done(1));
-    for (seq, record) in records.into_iter().enumerate() {
-        app.handle(recorded(seq as u64, record), 0);
-    }
-
-    let _ = app.screen(0);
-    press(&mut app, Key::new(Code::Esc));
-    // Start a pending `g` chord in History, then click a history row near the bottom.
-    kind(&mut app, "g");
-    let reply_row = row(&mut app, "reply block 10");
-    point(&mut app, MouseKind::Press, 4, reply_row);
-    // A second `g` must start a fresh chord instead of firing `gg` to the top.
-    kind(&mut app, "g");
-    assert_eq!(
-        selected(&mut app),
-        ["reply block 10"],
-        "stale `g` should not fire `gg` after clicking a history row"
-    );
-
-    // Click the sticky prompt at row 0 while `g` is pending: it jumps to the
-    // prompt and clears the pending chord so a following `5`+`j` or `g` starts clean.
-    let sticky_row = row(&mut app, "first prompt");
-    assert_eq!(sticky_row, 0);
-    point(&mut app, MouseKind::Press, 4, sticky_row);
-    assert_eq!(selected(&mut app), ["first prompt"]);
-    // Start a count `5`, click the sticky row's neighbor block `reply block 1`,
-    // then press `j`: count must be cleared so it moves only 1 step to `reply block 2`.
-    kind(&mut app, "5");
-    let block1_row = row(&mut app, "reply block 1");
-    point(&mut app, MouseKind::Press, 4, block1_row);
-    kind(&mut app, "j");
-    assert_eq!(
-        selected(&mut app),
-        ["reply block 2"],
-        "stale count should be cleared by click"
     );
 }

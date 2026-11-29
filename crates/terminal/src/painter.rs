@@ -67,7 +67,8 @@ impl Frame {
                 };
                 let mut left = (usize::from(size.0) * 16).min(16_384);
                 if let Some(line) = line {
-                    for (style, text) in &line.spans {
+                    for span in &line.spans {
+                        let text = &span.text;
                         let prefix: String = text.chars().take(left).collect();
                         if prefix.len() < text.len() {
                             return Err(Error::new("TerminalLineLimit"));
@@ -76,7 +77,7 @@ impl Frame {
                         if prefix.is_empty() {
                             continue;
                         }
-                        let mut ink: Ink = theme.ink(*style, paper).into();
+                        let mut ink: Ink = theme.ink(span.style, paper).into();
                         ink.dim |= dimmed;
                         row.inks.push((row.text.len(), ink));
                         row.text.push_str(&safe(&prefix));

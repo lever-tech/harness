@@ -804,7 +804,7 @@ fn a_prompt_ends_with_the_files_a_person_sends_along() {
         let done = session
             .actor
             .workers()
-            .loaded(&mut prompt, &mut files, &load);
+            .loaded(&mut prompt, &mut files, &load, &[]);
 
         (prompt, done.map_err(|error| error.report(false)))
     };
@@ -849,6 +849,168 @@ fn tiny_png() -> Vec<u8> {
         &chunk(b"IEND", b""),
     ]
     .concat()
+}
+
+/// The digest `lh_core` names stored bytes by.
+fn digest(bytes: &[u8]) -> String {
+    lh_core::digest::hex(&lh_host::file::sha256(bytes))
+}
+
+/// What the session stores under `id`.
+fn stored(root: &std::path::Path, id: &str) -> Vec<u8> {
+    fs::read(root.join("objects").join(id)).unwrap()
+}
+
+fn attached(id: &str, name: &str) -> lh_session::protocol::Attached {
+    lh_session::protocol::Attached {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+#[test]
+fn an_upload_is_stored_by_its_digest_as_media_or_as_text() {
+    use lh_session::protocol::UploadedKind;
+
+    let png = tiny_png();
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"model": {"media": ["image/png"]}}),
+    );
+    let root = session.root.path().to_owned();
+
+    // Media the profile takes: stored whole, and named by its own bytes.
+    let media = session.actor.workers().upload("shot.png", &png).unwrap();
+    assert_eq!(media.kind, UploadedKind::Media);
+    assert_eq!(media.name, "shot.png");
+    assert_eq!(
+        (media.bytes, media.id.as_str()),
+        (png.len(), digest(&png).as_str())
+    );
+    assert_eq!(stored(&root, &media.id), png);
+
+    // Text: the object a prompt may follow, by the same rule.
+    let notes = b"the notes\n";
+    let text = session.actor.workers().upload("notes.txt", notes).unwrap();
+    assert_eq!(text.kind, UploadedKind::Text);
+    assert_eq!(
+        (text.bytes, text.id.as_str()),
+        (notes.len(), digest(notes).as_str())
+    );
+    assert_eq!(stored(&root, &text.id), notes);
+}
+
+#[test]
+fn an_upload_no_prompt_could_carry_is_refused() {
+    use lh_core::conversation::PROMPT_LIMIT;
+    use lh_session::protocol::UPLOAD_LIMIT;
+
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"model": {"media": ["image/png"]}}),
+    );
+    let why = |session: &mut Session, name: &str, bytes: &[u8]| {
+        session
+            .actor
+            .workers()
+            .upload(name, bytes)
+            .unwrap_err()
+            .report(false)
+    };
+
+    // The name is what a prompt would show on one line.
+    assert!(why(&mut session, "a/b.png", b"x").contains("is not a file name"));
+
+    // A kind the profile does not take is refused with what it is.
+    let gif =
+        b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x00\x3b";
+    assert!(why(&mut session, "loop.gif", gif).contains("is GIF; this model takes"));
+
+    // Neither media nor text: nothing a prompt could hold.
+    assert!(why(&mut session, "raw.bin", &[0xff, 0xfe]).contains("is not text"));
+
+    // A profile that takes no media has only text to take.
+    let mut text_only = Session::configured("http://127.0.0.1:1", "chat_completions", json!({}));
+    assert!(
+        text_only
+            .actor
+            .workers()
+            .upload("shot.png", &tiny_png())
+            .unwrap_err()
+            .report(false)
+            .contains("is not text")
+    );
+
+    // Text a prompt could not hold whole, and bytes past any upload.
+    assert!(
+        why(&mut session, "long.txt", &vec![b'a'; PROMPT_LIMIT + 1]).contains("is over 256 KiB")
+    );
+    let over = vec![b'a'; UPLOAD_LIMIT + 1];
+    assert!(why(&mut session, "huge.txt", &over).contains("is over 8 MiB"));
+}
+
+#[test]
+fn a_prompt_names_uploads_by_digest_and_their_bytes_are_read_again() {
+    use lh_core::media::Kind;
+
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"model": {"media": ["image/png"]}}),
+    );
+    let png = tiny_png();
+    let shot = session.actor.workers().upload("shot.png", &png).unwrap();
+    let notes = session
+        .actor
+        .workers()
+        .upload("notes.txt", b"the notes")
+        .unwrap();
+
+    // Media is taken from the bytes stored, never from what a client said
+    // of them: the digest, the size and the pixels are all re-derived.
+    let mut prompt = "look".to_owned();
+    let mut files = Vec::new();
+    let uploads = [
+        attached(&shot.id, "shot.png"),
+        attached(&notes.id, "notes.txt"),
+    ];
+    session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &[], &uploads)
+        .unwrap();
+
+    assert_eq!(prompt, "look\n\nthe notes");
+    assert_eq!(files.len(), 1);
+    let media = &files[0];
+    assert_eq!(media.kind, Kind::Png);
+    assert_eq!(
+        (media.sha256.as_str(), media.bytes),
+        (shot.id.as_str(), png.len())
+    );
+    assert_eq!((media.width, media.height), (1, 1));
+    assert_eq!(media.name.as_deref(), Some("shot.png"));
+
+    // A digest no session stores, and one that is no digest at all.
+    let prompt = "keep".to_owned();
+    let files: Vec<lh_core::media::Media> = Vec::new();
+    let missing = digest(b"never uploaded");
+    let why = |session: &mut Session, upload: &[lh_session::protocol::Attached]| {
+        session
+            .actor
+            .workers()
+            .loaded(&mut prompt.clone(), &mut Vec::new(), &[], upload)
+            .unwrap_err()
+            .report(false)
+    };
+    assert!(why(&mut session, &[attached(&missing, "gone.png")]).contains("is not stored"));
+    assert!(
+        why(&mut session, &[attached(&"z".repeat(64), "odd.png")])
+            .contains("is not an uploaded file")
+    );
+    assert!(files.is_empty() && prompt == "keep");
 }
 
 #[test]
@@ -896,7 +1058,7 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
     session
         .actor
         .workers()
-        .loaded(&mut prompt, &mut files, &load)
+        .loaded(&mut prompt, &mut files, &load, &[])
         .unwrap();
     assert_eq!(
         prompt,
@@ -935,6 +1097,7 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
             &mut mixed_prompt,
             &mut mixed_files,
             &["docs/notes".into(), "docs/sub/chart.png".into()],
+            &[],
         )
         .unwrap();
     assert_eq!(mixed_prompt, "check\n\nplain text");
@@ -950,7 +1113,7 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
     let err = session
         .actor
         .workers()
-        .loaded(&mut prompt, &mut files, &too_many)
+        .loaded(&mut prompt, &mut files, &too_many, &[])
         .unwrap_err()
         .report(false);
     assert!(err.contains("at most 16 files"), "{err}");
@@ -963,7 +1126,7 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
     let err = session
         .actor
         .workers()
-        .loaded(&mut prompt, &mut files, &["docs/huge.png".into()])
+        .loaded(&mut prompt, &mut files, &["docs/huge.png".into()], &[])
         .unwrap_err()
         .report(false);
     assert!(err.contains("over 384 MiB"), "{err}");
@@ -974,7 +1137,12 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
     let err = session
         .actor
         .workers()
-        .loaded(&mut prompt, &mut files, &["docs/unsupported.gif".into()])
+        .loaded(
+            &mut prompt,
+            &mut files,
+            &["docs/unsupported.gif".into()],
+            &[],
+        )
         .unwrap_err()
         .report(false);
     assert!(err.contains("is GIF; this model takes"), "{err}");
@@ -1000,7 +1168,7 @@ fn along_refuses_disallowed_media() {
     let err = no_media
         .actor
         .workers()
-        .loaded(&mut prompt, &mut files, &["docs/shot.png".into()])
+        .loaded(&mut prompt, &mut files, &["docs/shot.png".into()], &[])
         .unwrap_err()
         .report(false);
     assert!(err.contains("is not text"), "{err}");
@@ -1021,6 +1189,7 @@ fn along_refuses_disallowed_media() {
             &mut prompt,
             &mut files,
             &["docs/shot.png".into(), "docs/doc.pdf".into()],
+            &[],
         )
         .unwrap_err()
         .report(false);
@@ -1051,7 +1220,7 @@ fn along_enforces_load_limit_before_opening_files() {
     session
         .actor
         .workers()
-        .loaded(&mut prompt, &mut files, &at_limit)
+        .loaded(&mut prompt, &mut files, &at_limit, &[])
         .unwrap();
     assert!(files.is_empty());
     assert_eq!(prompt.matches("\n\nx").count(), LOAD_LIMIT);
@@ -1067,7 +1236,7 @@ fn along_enforces_load_limit_before_opening_files() {
     let err = session
         .actor
         .workers()
-        .loaded(&mut prompt, &mut files, &over_limit)
+        .loaded(&mut prompt, &mut files, &over_limit, &[])
         .unwrap_err();
     assert_eq!(err.name(), "InvalidPrompt");
     assert!(

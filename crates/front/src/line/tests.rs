@@ -19,6 +19,17 @@ fn texts(lines: &[Line]) -> Vec<String> {
     lines.iter().map(Line::text).collect()
 }
 
+fn sourced(shown: &str, index: u32) -> std::sync::Arc<RowSource> {
+    std::sync::Arc::new(RowSource::own(shown).at(index))
+}
+
+fn pairs(spans: &[Span]) -> Vec<(Style, String)> {
+    spans
+        .iter()
+        .map(|span| (span.style, span.text.clone()))
+        .collect()
+}
+
 #[test]
 fn wrap_indent_applies_hanging_spaces_to_continuation_rows_and_clamps_to_width() {
     let bullet =
@@ -26,11 +37,11 @@ fn wrap_indent_applies_hanging_spaces_to_continuation_rows_and_clamps_to_width()
     let rows = bullet.wrap_indent(10, 2);
     assert_eq!(texts(&rows), ["- first", "  second", "  third"]);
     assert_eq!(
-        rows[0].spans,
+        pairs(&rows[0].spans),
         [(Style::Marker, "- ".into()), (Style::Text, "first".into())]
     );
-    assert_eq!(rows[1].spans, [(Style::Text, "  second".into())]);
-    assert_eq!(rows[2].spans, [(Style::Text, "  third".into())]);
+    assert_eq!(pairs(&rows[1].spans), [(Style::Text, "  second".into())]);
+    assert_eq!(pairs(&rows[2].spans), [(Style::Text, "  third".into())]);
 
     let nested = Line::raw(Style::Marker, "  10. ".into())
         .and(Style::Strong, "alpha".into())
@@ -40,7 +51,10 @@ fn wrap_indent_applies_hanging_spaces_to_continuation_rows_and_clamps_to_width()
         texts(&nested_rows),
         ["  10. alpha", "      beta", "      gamma"]
     );
-    assert_eq!(nested_rows[1].spans, [(Style::Text, "      beta".into())]);
+    assert_eq!(
+        pairs(&nested_rows[1].spans),
+        [(Style::Text, "      beta".into())]
+    );
 
     let styled_cont = Line::raw(Style::Marker, "- ".into())
         .and(Style::Text, "one ".into())
@@ -48,7 +62,7 @@ fn wrap_indent_applies_hanging_spaces_to_continuation_rows_and_clamps_to_width()
     let styled_rows = styled_cont.wrap_indent(6, 2);
     assert_eq!(texts(&styled_rows), ["- one", "  bold"]);
     assert_eq!(
-        styled_rows[1].spans,
+        pairs(&styled_rows[1].spans),
         [(Style::Text, "  ".into()), (Style::Strong, "bold".into())]
     );
 
@@ -353,9 +367,9 @@ fn wrapping_keeps_every_style_and_breaks_between_words() {
         .and(Style::Strong, " done".into());
     let rows = line.wrap(8);
     assert_eq!(texts(&rows), ["$ ls -la", "file", "done"]);
-    assert_eq!(rows[0].spans[0], (Style::Heading, "$ ".into()));
-    assert_eq!(rows[1].spans, [(Style::Text, "file".into())]);
-    assert_eq!(rows[2].spans, [(Style::Strong, "done".into())]);
+    assert_eq!(rows[0].spans[0], Span::of(Style::Heading, "$ "));
+    assert_eq!(pairs(&rows[1].spans), [(Style::Text, "file".into())]);
+    assert_eq!(pairs(&rows[2].spans), [(Style::Strong, "done".into())]);
     assert_eq!(line.wrap(80), std::slice::from_ref(&line));
     assert_eq!(Line::default().wrap(10), [Line::default()]);
     let wrapped = |style, text: &str, width| texts(&Line::raw(style, text.into()).wrap(width));
@@ -449,4 +463,121 @@ fn wrap_indent_does_not_emit_empty_first_row_when_leading_exceeds_indent() {
         wrapped.iter().map(Line::text).collect::<Vec<_>>(),
         ["    abcdef", "  gh"]
     );
+}
+
+#[test]
+fn owning_a_row_slots_its_text_and_leaves_chrome_uncopyable() {
+    let line = Line::raw(Style::Text, "ls".into())
+        .and(Style::Muted, " -la".into())
+        .own(7)
+        .and(Style::Muted, " · ".into());
+
+    let placed: Vec<_> = line
+        .spans
+        .iter()
+        .map(|span| span.slot.as_ref().map(|slot| (slot.row.index, slot.at)))
+        .collect();
+    assert_eq!(placed, [Some((7, 0)), Some((7, 2)), None]);
+    // Chrome after the text is drawn, and never part of what the row copies.
+    assert_eq!(line.text(), "ls -la · ");
+    assert_eq!(line.coverage(), Some((7, 0..6)));
+    let (row, bytes) = line.coverage().unwrap();
+    assert_eq!(
+        crate::source::copy_row(
+            &line.spans[0].slot.as_ref().unwrap().row,
+            bytes.start,
+            bytes.end
+        ),
+        "ls -la"
+    );
+    assert_eq!(row, 7);
+}
+
+#[test]
+fn a_wrapped_continuation_indent_copies_nothing() {
+    let line = Line::raw(Style::Text, "alpha beta gamma".into()).own(0);
+    let rows = line.wrap_indent(10, 2);
+
+    assert_eq!(texts(&rows), ["alpha beta", "  gamma"]);
+    let indent = &rows[1].spans[0];
+    assert_eq!(indent.text, "  ");
+    assert_eq!(indent.slot, None, "a drawn indent is not written");
+    // What the row copies is the word, at the byte it stands at.
+    assert_eq!(rows[1].coverage(), Some((0, 11..16)));
+    let mut runs = Vec::new();
+    rows[1].runs(0..usize::MAX, |row, bytes| runs.push((row.clone(), bytes)));
+    assert_eq!(runs.len(), 1);
+    assert_eq!(&runs[0].1, &(11..16));
+}
+
+#[test]
+fn a_column_resolves_to_the_byte_of_the_row_it_shows() {
+    let left = sourced("ab", 0);
+    let right = sourced("cd", 1);
+    let line = Line {
+        spans: vec![
+            Span::at(Style::Text, "ab", &left, 0),
+            Span::of(Style::Chrome, " · "),
+            Span::at(Style::Text, "cd", &right, 0),
+        ],
+        ..Line::default()
+    };
+
+    assert_eq!(line.source_at(1), Some((&left, 1)));
+    // Chrome resolves forward to the text that follows it.
+    assert_eq!(line.source_at(2), Some((&right, 0)));
+    assert_eq!(line.source_at(6), Some((&right, 1)));
+    // Columns that show one row's bytes map back to them, and a row's bytes
+    // no column shows are none.
+    assert_eq!(line.columns_of(&left, 0..2), Some(0..2));
+    assert_eq!(line.columns_of(&right, 0..1), Some(5..6));
+    assert_eq!(line.columns_of(&right, 5..6), None);
+    // Two rows on one screen row are no single coverage.
+    assert_eq!(line.coverage(), None);
+}
+
+#[test]
+fn a_selection_splits_at_cluster_seams_and_marks_what_it_covers() {
+    let row = sourced("e\u{301}x", 3);
+    let line = Line {
+        spans: vec![Span::at(Style::Text, "e\u{301}x", &row, 0)],
+        paper: Some(Style::Paper),
+        dim: false,
+    };
+
+    // The row stays whole; the part the columns cover takes the style.
+    let one = line.selected(0, 1);
+    assert_eq!(one.text(), "e\u{301}x");
+    assert_eq!(
+        pairs(&one.spans),
+        [
+            (Style::Selection, "e\u{301}".to_owned()),
+            (Style::Text, "x".to_owned()),
+        ]
+    );
+    assert_eq!(one.spans[0].slot, line.spans[0].slot);
+    assert_eq!(one.paper, Some(Style::Paper));
+    assert_eq!(
+        pairs(&line.selected(1, 2).spans),
+        [
+            (Style::Text, "e\u{301}".to_owned()),
+            (Style::Selection, "x".to_owned()),
+        ]
+    );
+    // A column inside a wide cluster snaps out to the whole of it.
+    let wide = Line::raw(Style::Text, "中x".into());
+    assert_eq!(
+        pairs(&wide.selected(1, 2).spans),
+        [
+            (Style::Selection, "中".to_owned()),
+            (Style::Text, "x".to_owned()),
+        ]
+    );
+    assert_eq!(pairs(&wide.selected(2, 3).spans)[1].0, Style::Selection);
+
+    let both = line.selected(0, 2);
+    assert_eq!(pairs(&both.spans), [(Style::Selection, "e\u{301}x".into())]);
+    assert_eq!(both.spans[0].slot, line.spans[0].slot);
+    // A backward or empty range changes nothing.
+    assert_eq!(line.selected(2, 1), line);
 }

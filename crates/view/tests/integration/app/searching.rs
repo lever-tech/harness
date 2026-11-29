@@ -1,4 +1,5 @@
-//! Search lists the session's lines in the one menu, and goes to the one chosen.
+//! Search lists the session's lines in the one menu, and goes to the one
+//! chosen while the keys stay in the draft.
 use super::*;
 use serde_json::json;
 
@@ -27,40 +28,33 @@ fn a_line_is_found_by_its_words_and_gone_to() {
     assert_eq!(listed(&mut app), ["you  lines"]);
 
     assert!(enter(&mut app).is_empty());
-    assert_eq!(app.focus(), Focus::History);
-    assert_eq!(
-        press(&mut app, char('y')),
-        [Intent::Copy("two\nlines".into())]
-    );
+    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(read_here(&mut app).as_deref(), Some("two\nlines"));
+
+    // The palette copies the last answer and no other block.
+    press(&mut app, control('p'));
+    kind(&mut app, "copy");
+    assert_eq!(enter(&mut app), [Intent::Copy("second".into())]);
 }
 
 #[test]
-fn what_was_searched_for_is_gone_to_again_up_and_down() {
+fn what_was_searched_for_can_be_searched_again() {
     let mut app = talked();
-    let copied = |app: &mut App| match &press(app, char('y'))[..] {
-        [Intent::Copy(text)] => text.clone(),
-        other => panic!("{other:?}"),
-    };
 
-    // With nothing searched for yet, the key asks for it.
-    press(&mut app, Key::new(Code::Esc));
-    kind(&mut app, "n");
-    assert!(border(&mut app).starts_with("─ search ─"));
-
+    press(&mut app, control('r'));
     kind(&mut app, "you");
     enter(&mut app);
-    assert_eq!(copied(&mut app), "two\nlines");
+    assert_eq!(read_here(&mut app).as_deref(), Some("two\nlines"));
 
-    kind(&mut app, "N");
-    assert_eq!(copied(&mut app), "one");
-    kind(&mut app, "N");
-    assert!(text(&mut app).contains("no more above"));
-    assert_eq!(copied(&mut app), "one");
-
-    kind(&mut app, "n");
-    assert_eq!(copied(&mut app), "two\nlines");
-    kind(&mut app, "n");
-    assert!(text(&mut app).contains("no more below"));
+    // The same words again list the same lines, and another of them is one
+    // step down the list.
+    press(&mut app, control('r'));
+    kind(&mut app, "you");
+    assert_eq!(listed(&mut app), ["you  two", "you  lines", "you  one"]);
+    press(&mut app, Key::new(Code::Down));
+    press(&mut app, Key::new(Code::Down));
+    enter(&mut app);
+    assert_eq!(read_here(&mut app).as_deref(), Some("one"));
 }
 
 #[test]
@@ -98,13 +92,11 @@ fn what_is_found_in_a_closed_list_is_opened_to() {
     assert_eq!(listed(&mut app), ["call  cargo test"]);
     enter(&mut app);
 
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("cargo test"));
-
-    let copied = press(&mut app, char('y'));
     assert!(
-        matches!(&copied[..], [Intent::Copy(text)] if text.contains("cargo test")),
-        "{copied:?}"
+        read_here(&mut app).is_some_and(|read| read.contains("cargo test")),
+        "the call gone to is the one read"
     );
 }
 
@@ -144,6 +136,9 @@ fn the_line_chosen_is_the_one_gone_to() {
         app.handle(recorded(seq as u64, record), 0);
     }
 
+    // The screen comes before the keys, as it does from a surface.
+    text(&mut app);
+
     // "row0" is in every line of the output: what is typed narrows the
     // list, and what is chosen is the one line that says `47`.
     press(&mut app, control('r'));
@@ -175,6 +170,7 @@ fn a_line_of_a_heading_is_gone_to_without_its_marks() {
     for (seq, record) in records.into_iter().enumerate() {
         app.handle(recorded(seq as u64, record), 0);
     }
+    text(&mut app);
 
     press(&mut app, control('r'));
     kind(&mut app, "notes");
@@ -246,28 +242,22 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
 }
 
 #[test]
-fn again_matches_kind_and_words_case_insensitively_across_blocks() {
+fn a_block_is_found_by_its_kind_and_its_words_in_any_case() {
     let mut app = talked();
-    let copied = |app: &mut App| match &press(app, char('y'))[..] {
-        [Intent::Copy(text)] => text.clone(),
-        other => panic!("{other:?}"),
-    };
 
-    // Search for a block kind paired with a word in mixed case.
+    // A word of the list names the kind: both answers are found, in mixed
+    // case, the latest first.
     press(&mut app, control('r'));
     kind(&mut app, "ANSWER");
+    assert_eq!(listed(&mut app), ["answer  second", "answer  first"]);
+
     enter(&mut app);
-    assert_eq!(copied(&mut app), "second");
+    assert_eq!(read_here(&mut app).as_deref(), Some("second"));
 
-    // Step backward to the earlier answer, skipping prompts and footers.
-    kind(&mut app, "N");
-    assert_eq!(copied(&mut app), "first");
-    kind(&mut app, "N");
-    assert!(text(&mut app).contains("no more above"));
-
-    // Step forward back to the later answer.
-    kind(&mut app, "n");
-    assert_eq!(copied(&mut app), "second");
-    kind(&mut app, "n");
-    assert!(text(&mut app).contains("no more below"));
+    // The same words again, and the other one chosen.
+    press(&mut app, control('r'));
+    kind(&mut app, "ANSWER");
+    press(&mut app, Key::new(Code::Down));
+    enter(&mut app);
+    assert_eq!(read_here(&mut app).as_deref(), Some("first"));
 }

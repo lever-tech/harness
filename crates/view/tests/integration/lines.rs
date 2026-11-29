@@ -1,6 +1,10 @@
 //! Text snapshots from handwritten records, independent of a live owner.
 use super::common::*;
-use lh_front::{Line, line::Style, width::columns};
+use lh_front::{
+    Line,
+    line::{Span, Style},
+    width::columns,
+};
 use lh_session::{
     history::{Id, Part},
     machine::{Delta, Live},
@@ -44,7 +48,7 @@ fn user_and_answer() {
         prompt
             .iter()
             .flat_map(|line| &line.spans)
-            .all(|(style, _)| *style == Style::Prompt)
+            .all(|span| span.style == Style::Prompt)
     );
     // What a person wrote stands on the ground of their messages.
     assert!(prompt.iter().all(|line| line.paper == Some(Style::Paper)));
@@ -52,8 +56,18 @@ fn user_and_answer() {
     let answer = lines.head(&node(2, Part::Text), 40);
     assert!(answer.iter().all(|line| line.paper.is_none()));
     assert_eq!(words(answer.clone()), ["bold and code", "", "- item"]);
-    assert!(answer[0].spans.contains(&(Style::Strong, "bold".into())));
-    assert!(answer[0].spans.contains(&(Style::Code, "code".into())));
+    assert!(
+        answer[0]
+            .spans
+            .iter()
+            .any(|span| (span.style, span.text.as_str()) == (Style::Strong, "bold"))
+    );
+    assert!(
+        answer[0]
+            .spans
+            .iter()
+            .any(|span| (span.style, span.text.as_str()) == (Style::Code, "code"))
+    );
 }
 
 /// What lh told the model stands where it was said, and is nobody's prompt.
@@ -73,7 +87,7 @@ fn a_note_is_read_as_said_and_is_no_prompt() {
     assert!(
         said.iter()
             .flat_map(|line| &line.spans)
-            .all(|(style, _)| *style == Style::Muted)
+            .all(|span| span.style == Style::Muted)
     );
     assert_eq!(lines.kind(&key), "note");
     assert_eq!(lines.kind(&node(2, Part::User)), "you");
@@ -96,7 +110,7 @@ fn thought() {
     assert!(
         body.iter()
             .flat_map(|line| &line.spans)
-            .all(|(style, _)| *style == Style::Muted)
+            .all(|span| span.style == Style::Muted)
     );
 }
 
@@ -135,7 +149,7 @@ fn shell() {
         let lines = Lines::new(&named, &env);
         let head = lines.head(&key, 24);
 
-        assert_eq!(head[0].spans[0], (Style::Muted, "db ".to_owned()));
+        assert_eq!(head[0].spans[0], Span::of(Style::Muted, "db "));
         assert_eq!(words(head), [said]);
         assert!(!lines.source(&key).starts_with("db"));
     }
@@ -524,13 +538,10 @@ fn narrow_call_facts() {
     assert_eq!(rows, ["ls interrupt"]);
 }
 
-/// The whole session screen uses the one outline's folds, gaps, gutters and cursor.
+/// The whole session screen uses the one outline's folds, gaps and gutters.
 #[test]
 fn session_screen() {
-    use lh_view::{
-        outline::{Outline, Step},
-        paint::paint,
-    };
+    use lh_view::{outline::Outline, paint::paint};
 
     let mirror = mirror(vec![
         started(1),
@@ -553,8 +564,7 @@ fn session_screen() {
 
     outline.toggle(footer);
     outline.lay(&blocks, &lines, 40, 12);
-    outline.step(Step::Last);
-    let screen = paint(&outline, 12, true);
+    let screen = paint(&outline, 12, &[]);
 
     assert_eq!(
         words(screen.clone()),
@@ -573,12 +583,11 @@ fn session_screen() {
             "",
         ]
     );
-    assert_eq!(screen[6].spans.last().unwrap().0, Style::Strong);
-    assert!(screen[6].dim);
-    assert_eq!(screen[8].spans[0], (Style::Chrome, "▾ ".into()));
-    assert_eq!(screen[9].spans[0], (Style::Chrome, "│ ".into()));
-    assert_eq!(screen[10].spans[0], (Style::Chrome, "│ ".into()));
-    assert!(screen[8..11].iter().all(|line| !line.dim));
+    assert_eq!(screen[6].spans.last().unwrap().style, Style::Strong);
+    assert_eq!(screen[8].spans[0], Span::of(Style::Chrome, "▾ "));
+    assert_eq!(screen[9].spans[0], Span::of(Style::Chrome, "│ "));
+    assert_eq!(screen[10].spans[0], Span::of(Style::Chrome, "│ "));
+    assert!(screen.iter().all(|line| !line.dim));
     assert!(
         screen[8..11]
             .iter()
@@ -587,7 +596,7 @@ fn session_screen() {
 
     outline.lay(&blocks, &lines, 40, 3);
     assert_eq!(
-        words(paint(&outline, 3, true)),
+        words(paint(&outline, 3, &[])),
         [
             "▾ 0s · 00:00",
             "│ ended · 1970-01-01 00:00",

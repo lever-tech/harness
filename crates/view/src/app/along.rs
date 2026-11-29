@@ -12,10 +12,7 @@ use super::{
     App, Intent,
     menus::{self, Choice, Stage, StageKind},
 };
-use crate::{
-    command::{Action, Focus},
-    menu::Menu,
-};
+use crate::{command::Action, menu::Menu};
 use lh_session::protocol::{Loadable, Up};
 
 /// What a mention begins with.
@@ -134,10 +131,8 @@ impl App {
         self.files(true, intents);
     }
 
-    /// Puts `text` in the draft where the caret is and focuses the composer.
+    /// Puts `text` in the draft where the caret is.
     pub(super) fn write(&mut self, text: &str) {
-        self.view.base = Focus::Composer;
-
         if self.view.composer.paste(text).is_err() {
             self.tell("the draft is at its size limit".into());
         }

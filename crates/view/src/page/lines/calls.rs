@@ -198,7 +198,10 @@ fn collapse_lines(text: &str) -> String {
 /// What a call asks for in one row: a shell named where the command runs
 /// somewhere else, a single-line preview of what it acts on, then what it asks
 /// beside that. The rest of a long request is its detail's to show.
-fn asked_line(called: &Called) -> Line {
+///
+/// The span of the preview is named beside the row when one is: it is the
+/// only part of that row a copy reads.
+fn asked_line(called: &Called) -> (Line, Option<usize>) {
     let name = &called.call().function.name;
     let tool = called.call().tool(true);
     // A call no tool could read still says what it is, and its arguments are
@@ -216,24 +219,26 @@ fn asked_line(called: &Called) -> Line {
             .to_owned(),
     };
     let shell = tool.as_ref().ok().and_then(|tool| named_shell(name, tool));
-    let said = match (shell, preview.is_empty()) {
-        (Some(shell), true) => Line::new(Style::Muted, shell),
-        (Some(shell), false) => {
-            Line::new(Style::Muted, &format!("{shell} ")).and(Style::Text, safe(&preview))
-        }
-        (None, true) => Line::new(Style::Text, name),
-        (None, false) => Line::new(Style::Text, &preview),
+    let (said, asked) = match (shell, preview.is_empty()) {
+        // Nothing of what it asks for is drawn: the row is its shell's name.
+        (Some(shell), true) => (Line::new(Style::Muted, shell), None),
+        (Some(shell), false) => (
+            Line::new(Style::Muted, &format!("{shell} ")).and(Style::Text, safe(&preview)),
+            Some(1),
+        ),
+        (None, true) => (Line::new(Style::Text, name), None),
+        (None, false) => (Line::new(Style::Text, &preview), Some(0)),
     };
 
     match asks.is_empty() {
-        true => said,
-        false => said.and(Style::Muted, safe(&asks)),
+        true => (said, asked),
+        false => (said.and(Style::Muted, safe(&asks)), asked),
     }
 }
 
 /// The call in one line, with no width: what it ran, and how it ended.
 pub(super) fn statement(called: &Called) -> String {
-    let said = asked_line(called).text();
+    let said = asked_line(called).0.text();
     let facts = facts(called);
 
     match (said.is_empty(), facts.is_empty()) {
@@ -243,15 +248,25 @@ pub(super) fn statement(called: &Called) -> String {
     }
 }
 
-/// Clip the call and its recorded facts into a single row.
-pub(super) fn head(called: &Called, width: usize) -> Vec<Line> {
-    let said = asked_line(called);
+/// The call in one row, named so a copy of it reads what it shows.
+pub(super) fn head(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
+    vec![row(called, width, Some(next))]
+}
+
+/// Clip the call and its recorded facts into a single row, the request in it
+/// named when a caller asks for one.
+fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
+    let (said, asked) = asked_line(called);
+    let said = match (next, asked) {
+        (Some(next), Some(index)) => format::named_span(said, index, next),
+        _ => said,
+    };
     let facts = facts(called);
     let fact_line = Line::new(Style::Muted, &facts);
     let fact_width = columns(&fact_line.text());
 
     if fact_width == 0 {
-        return vec![said.clip(width)];
+        return said.clip(width);
     }
 
     let said_room = if width >= 6 {
@@ -264,30 +279,28 @@ pub(super) fn head(called: &Called, width: usize) -> Vec<Line> {
     let used = columns(&line.text());
 
     if used == 0 {
-        return vec![fact_line.clip(width)];
+        return fact_line.clip(width);
     }
 
     let remaining = width.saturating_sub(used);
 
     if fact_width < remaining {
-        return vec![
-            line.and(Style::Muted, " ".repeat(remaining - fact_width))
-                .and(Style::Muted, fact_line.text()),
-        ];
+        return line
+            .and(Style::Muted, " ".repeat(remaining - fact_width))
+            .and(Style::Muted, fact_line.text());
     }
 
     if remaining >= 2 {
         let fact = fact_line.clip(remaining - 1);
 
         if !fact.spans.is_empty() {
-            return vec![
-                line.and(Style::Muted, " ".into())
-                    .and(Style::Muted, fact.text()),
-            ];
+            return line
+                .and(Style::Muted, " ".into())
+                .and(Style::Muted, fact.text());
         }
     }
 
-    vec![line]
+    line
 }
 
 /// What a call's result says happened, where it is anything but a clean
@@ -429,10 +442,10 @@ fn pieces(called: &Called) -> Vec<String> {
 
 /// The policy reason, the arguments no tool could read, then exactly the tool
 /// text retained for the model, wrapped to a width.
-pub(super) fn body(called: &Called, width: usize) -> Vec<Line> {
+pub(super) fn body(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
     pieces(called)
         .into_iter()
-        .flat_map(|piece| format::text(&piece, Style::Muted, width))
+        .flat_map(|piece| format::text(&piece, Style::Muted, width, next))
         .collect()
 }
 

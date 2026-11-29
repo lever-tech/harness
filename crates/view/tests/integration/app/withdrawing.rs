@@ -62,38 +62,30 @@ fn withdraw_takes_back_the_latest_queued_prompt_and_restores_into_empty_composer
 }
 
 #[test]
-fn withdraw_targets_the_selected_queued_block_in_history() {
+fn withdraw_takes_the_newest_queued_prompt() {
     let mut app = following();
     queue_input(&mut app, 0, 1, "first queued");
     queue_input(&mut app, 1, 2, "second queued");
 
-    // Lay out the outline so history navigation sees both queued blocks.
+    // The keys stay in the draft; the command names the session's queue and
+    // takes back what was queued last.
     let _ = text(&mut app);
-
-    // Move to history: the first `k` places the cursor on the last queued
-    // block, and the second steps up to the first queued block.
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
-    press(&mut app, char('k'));
-    press(&mut app, char('k'));
-
-    // Run `withdraw` from the palette while history cursor is on queued #1.
-    press(&mut app, char(':'));
+    press(&mut app, control('p'));
     kind(&mut app, "withdraw");
     assert_eq!(
         enter(&mut app),
         [Intent::Send(Up::Withdraw {
             session: "root".into(),
-            inputs: vec![1],
+            inputs: vec![2],
         })]
     );
 
-    withdrawn(&mut app, 2, vec![1]);
+    withdrawn(&mut app, 2, vec![2]);
 
     let screen = text(&mut app);
     assert_eq!(app.focus(), Focus::Composer);
     assert!(screen.contains("withdrawn: back in the draft"), "{screen}");
-    assert!(screen.contains("first queued"), "{screen}");
+    assert!(screen.contains("second queued"), "{screen}");
 }
 
 #[test]

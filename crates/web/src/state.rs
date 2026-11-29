@@ -33,6 +33,11 @@ pub struct Answer<'a> {
     /// Text for the draft, at its caret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insert: Option<&'a str>,
+    /// This page's own number for the file it is to upload for
+    /// [`Action::StartUpload`](crate::action::Action::StartUpload): the page
+    /// sends the bytes under it, and the owner answers them by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_tag: Option<u64>,
 }
 
 /// A session as it stands now.
@@ -56,6 +61,10 @@ pub struct State {
     /// Profiles available to create or switch to. Omitted when unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<String>>,
+    /// Loadable `@` files for the selected session's profile; omitted when
+    /// unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loadable: Option<Vec<FileOut>>,
     /// A session was asked for and is not made yet.
     pub creating: bool,
     /// The session shown has said where its records begin and could take a
@@ -76,12 +85,31 @@ pub struct State {
     pub blocks: Option<Vec<BlockOut>>,
     /// What the session shown runs on, has spent and holds, in one line.
     pub meta: Option<String>,
+    /// How much of the log the transcript shows: `story`, `steps` or
+    /// `everything`, because nothing of the line above is a page's to parse.
+    pub zoom: &'static str,
+    /// How full the context window is, in hundredths, where the owner has
+    /// said both how much is used and how much it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_percent: Option<u8>,
     /// What its running turn is doing, where it runs.
     pub phase: Option<PhaseOut>,
     /// A scheduled provider retry, when one is waiting.
     pub retry: Option<RetryOut>,
     /// A session fault the owner reported, if any.
     pub fault: Option<String>,
+    /// What the session shown is set to now and what is staged for its next
+    /// request, where one is shown: the composer's own controls, with no line
+    /// of [`State::meta`] to parse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<SettingsOut>,
+    /// Files the session shown has uploaded and a prompt of the person's may
+    /// name, in the order they arrived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentOut>,
+    /// A file of the session shown is still arriving: its prompt waits.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uploading: bool,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
     /// What a Continue must say to be about the turn the log ended last and
@@ -91,6 +119,11 @@ pub struct State {
     /// The call waiting for the person, with everything it would run, or
     /// nothing where the call is not on screen whole.
     pub question: Option<QuestionOut>,
+    /// Whether a queued prompt can be steered into the running turn now.
+    /// Recomputed on every exchange; lags the owner by one round trip; owner
+    /// ignores when queue is empty.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_steer: bool,
     /// There are records before the window shown.
     pub older: bool,
     /// Load Earlier can make another request within this window's limits.
@@ -148,7 +181,8 @@ pub struct BlockOut {
     /// The same name for the same thing, whatever else moves.
     pub id: String,
     /// What it is: `you`, `answer`, `call`, `thought`, `failed`, `note`,
-    /// `queued`, `work`, `group`, `rewound`, `footer`, `done`.
+    /// `queued`, `work`, `rewound`, or nothing where the block is a turn's
+    /// own line.
     pub kind: String,
     /// What it is and what the log recorded of it, in one bounded row: how
     /// a call went, what a list holds. Empty where the block's words are
@@ -162,6 +196,49 @@ pub struct BlockOut {
     /// This action is still in progress.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub active: bool,
+    /// What it holds shows now: a leaf's text, or a group's children.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    /// What it holds is other blocks rather than lines of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub group: bool,
+}
+
+/// One setting of the session shown: what it is now, and what is staged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SettingOut {
+    /// The value in force, where the session has said one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now: Option<String>,
+    /// The value a mid-turn change staged for its next request, where it
+    /// differs from `now`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// What the session shown is set to, as its own words: the composer's
+/// controls, without a line of [`State::meta`] to parse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SettingsOut {
+    pub profile: SettingOut,
+    pub effort: SettingOut,
+    /// Every effort the session can run at, in picker order, each as
+    /// [`Effort::parse`](lh_core::model::Effort::parse) takes it.
+    pub efforts: Vec<String>,
+}
+
+/// One file the session shown holds for a prompt of the person's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttachmentOut {
+    /// 64 lowercase hex digits: the digest the prompt names it by.
+    pub id: String,
+    /// The name it was uploaded as.
+    pub name: String,
+    /// What it is for: `media`, which the prompt carries, or `text`, which
+    /// follows the prompt's words.
+    pub kind: &'static str,
+    /// How many bytes its object holds.
+    pub bytes: usize,
 }
 
 /// The call a turn waits on, whole, and what answering it means.
@@ -181,6 +258,9 @@ pub struct QuestionOut {
     /// waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued: Option<usize>,
+    /// One-based position in the approval queue, present iff `queued` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
     /// The tool as the model called it.
     pub tool: String,
     /// Its arguments, exactly as they were recorded.
@@ -189,6 +269,15 @@ pub struct QuestionOut {
     pub why: String,
     /// Every input the call would be given, one line each.
     pub loads: String,
+}
+
+/// One file a prompt can send along, named as a mention names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileOut {
+    /// As `@` names it: `MOUNT/PATH` of the profile's mounts.
+    pub name: String,
+    /// One line of what it is, where the profile says.
+    pub about: String,
 }
 
 /// A prompt whose session left the list before anything settled it: it may

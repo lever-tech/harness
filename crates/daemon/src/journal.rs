@@ -110,6 +110,33 @@ impl Journal {
             return;
         }
 
+        // An upload is the person's own bytes: the journal keeps what it
+        // was, never the base64 that carried it.
+        if let Up::Upload {
+            session,
+            name,
+            data,
+            ..
+        } = up
+        {
+            let normal = serde_json::json!({
+                "type": "upload",
+                "session": session,
+                "name": name,
+                "bytes": carried(data),
+            });
+
+            // A string and a count make a line of JSON, so what cannot be
+            // kept is nothing: the journal is never what stops a session,
+            // and the base64 is never what it falls back to.
+            let Ok(line) = serde_json::to_vec(&normal) else {
+                return;
+            };
+
+            keep(&kept.file, &kept.clock, client, "up", &line);
+            return;
+        }
+
         keep(&kept.file, &kept.clock, client, "up", line);
     }
 
@@ -233,6 +260,14 @@ fn refuses(down: &Down) -> bool {
     }
 }
 
+/// The bytes `data`, standard base64, carries: what the line that replaces
+/// an upload's says, without holding any of them.
+fn carried(data: &str) -> usize {
+    let padding = data.len() - data.trim_end_matches('=').len();
+
+    (data.len() / 4 * 3).saturating_sub(padding.min(2))
+}
+
 /// Whether `up` only looks: it asks to be shown something, and nothing is
 /// different for it. What a later version adds is kept until it is named
 /// here.
@@ -267,6 +302,7 @@ mod tests {
             key: 1,
             text: "remembered".into(),
             load: Vec::new(),
+            files: Vec::new(),
         };
         let line = serde_json::to_vec(&prompt).unwrap();
         journal.took("0123456789abcdef", &prompt, &line);
@@ -274,6 +310,43 @@ mod tests {
         // Holding the write mutex must not block `prompts()`.
         let _guard = journal.kept.as_ref().unwrap().file.lock().unwrap();
         assert_eq!(journal.prompts(), vec!["remembered"]);
+    }
+
+    #[test]
+    fn an_upload_is_kept_without_a_byte_of_it() {
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let journal = Journal::open(&state, Clock::test(None));
+        let png = b"\x89PNG\r\n\x1a\nthe bytes";
+        let data = lh_core::base64::standard(png);
+        let upload = Up::Upload {
+            tag: 3,
+            session: "s1".into(),
+            name: "shot.png".into(),
+            data: data.clone(),
+        };
+        let line = serde_json::to_vec(&upload).unwrap();
+        journal.took("0123456789abcdef", &upload, &line);
+
+        let kept = String::from_utf8(fs::read(state.path().join(NAME)).unwrap()).unwrap();
+        assert!(!kept.contains("\"data\""), "{kept}");
+        assert!(
+            !kept.contains(&data),
+            "no base64 reaches the journal: {kept}"
+        );
+        assert!(!kept.contains("iVBORw0KGgo"), "{kept}");
+
+        // What it was is still said: which session, which file, how much.
+        let entry: serde_json::Value = serde_json::from_str(kept.trim_end()).unwrap();
+        assert_eq!(
+            entry["up"],
+            serde_json::json!({
+                "type": "upload",
+                "session": "s1",
+                "name": "shot.png",
+                "bytes": png.len(),
+            })
+        );
     }
 
     #[test]
@@ -304,6 +377,7 @@ mod tests {
             key: 99,
             text: "survives-cap".into(),
             load: Vec::new(),
+            files: Vec::new(),
         };
         let prompt_line = format!(
             r#"{{"at":2,"client":"0123456789abcdef","up":{}}}"#,

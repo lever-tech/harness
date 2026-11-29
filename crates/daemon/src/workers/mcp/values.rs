@@ -240,15 +240,24 @@ fn block_value(
             false,
         ),
         Some("resource") => (
-            fields.get("blob").and_then(Value::as_str).and_then(decode),
+            fields
+                .get("blob")
+                .and_then(Value::as_str)
+                .and_then(lh_core::base64::unstandard),
             true,
         ),
         Some("image") => (
-            fields.get("data").and_then(Value::as_str).and_then(decode),
+            fields
+                .get("data")
+                .and_then(Value::as_str)
+                .and_then(lh_core::base64::unstandard),
             true,
         ),
         Some("audio") => (
-            fields.get("data").and_then(Value::as_str).and_then(decode),
+            fields
+                .get("data")
+                .and_then(Value::as_str)
+                .and_then(lh_core::base64::unstandard),
             false,
         ),
         _ => (None, false),
@@ -285,14 +294,4 @@ fn block_value(
             None,
         )),
     }
-}
-
-/// Reuses the core decoder with the standard alphabet and validates padding canonically.
-fn decode(encoded: &str) -> Option<Vec<u8>> {
-    let text = encoded
-        .trim_end_matches('=')
-        .replace('+', "-")
-        .replace('/', "_");
-    let bytes = lh_core::base64::decode(&text)?;
-    (lh_core::base64::standard(&bytes) == encoded).then_some(bytes)
 }

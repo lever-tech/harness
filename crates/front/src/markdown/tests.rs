@@ -23,10 +23,10 @@ fn all_at(text: &str, width: usize) -> Vec<Line> {
         .into_iter()
         .flat_map(|row| {
             let line = match row.kind {
-                RowKind::List { depth, marker, .. } => {
+                RowKind::List { indent, marker, .. } => {
                     let mut line = Line::raw(
                         Style::Marker,
-                        format!("{}{marker}", "  ".repeat(usize::from(depth))),
+                        format!("{}{marker}", " ".repeat(usize::from(indent))),
                     );
                     line = line.and(Style::Text, " ".into());
                     line.spans.extend(row.line.spans);
@@ -54,8 +54,15 @@ fn texts(rows: &[Line]) -> Vec<String> {
     rows.iter().map(Line::text).collect()
 }
 
+fn pairs(spans: &[Span]) -> Vec<(Style, String)> {
+    spans
+        .iter()
+        .map(|span| (span.style, span.text.clone()))
+        .collect()
+}
+
 fn spans(text: &str) -> Vec<(Style, String)> {
-    rendered(text).spans
+    pairs(&rendered(text).spans)
 }
 
 fn owned(spans: &[(Style, &str)]) -> Vec<(Style, String)> {
@@ -189,11 +196,12 @@ fn rendered_text_is_the_source_without_its_markers_and_nothing_added() {
 #[test]
 fn link_ranges_count_literal_utf8_through_nesting_escapes_code_and_autolinks() {
     // The range covers the label alone: a page drops what no range covers.
-    let (line, links) = spans_with("[the spec](https://spec.commonmark.org)", Style::Text);
+    let Inline { line, links, .. } =
+        spans_with("[the spec](https://spec.commonmark.org)", Style::Text);
     assert_eq!(links, [link(0, 8, "https://spec.commonmark.org")]);
     assert_eq!(line.text(), "the spec (https://spec.commonmark.org)");
     let source = r"é **[中 _x_](u)** \* `😀` <https://例.test> [\*é `中` **x**](v)";
-    let (line, links) = spans_with(source, Style::Text);
+    let Inline { line, links, .. } = spans_with(source, Style::Text);
     let expected = [
         (S::Text, "é "),
         (S::Strong, "中 "),
@@ -209,7 +217,7 @@ fn link_ranges_count_literal_utf8_through_nesting_escapes_code_and_autolinks() {
         (S::Strong, "x"),
         (S::Link, " (v)"),
     ];
-    assert_eq!(line.spans, owned(&expected));
+    assert_eq!(pairs(&line.spans), owned(&expected));
     assert_eq!(line.text(), "é 中 x (u) * 😀 https://例.test *é 中 x (v)");
     let expected = [
         link(3, 8, "u"),
@@ -221,17 +229,21 @@ fn link_ranges_count_literal_utf8_through_nesting_escapes_code_and_autolinks() {
 
 #[test]
 fn identical_label_links_style_the_label_and_omit_the_duplicate_url() {
-    let (line, links) = spans_with("[https://example.com](https://example.com)", Style::Text);
-    assert_eq!(line.spans, owned(&[(S::Link, "https://example.com")]));
+    let Inline { line, links, .. } =
+        spans_with("[https://example.com](https://example.com)", Style::Text);
+    assert_eq!(
+        pairs(&line.spans),
+        owned(&[(S::Link, "https://example.com")])
+    );
     assert_eq!(line.text(), "https://example.com");
     assert_eq!(links, [link(0, 19, "https://example.com")]);
 
-    let (line, links) = spans_with(
+    let Inline { line, links, .. } = spans_with(
         "see [https://example.com](https://example.com) now",
         Style::Text,
     );
     assert_eq!(
-        line.spans,
+        pairs(&line.spans),
         owned(&[
             (S::Text, "see "),
             (S::Link, "https://example.com"),
@@ -241,23 +253,30 @@ fn identical_label_links_style_the_label_and_omit_the_duplicate_url() {
     assert_eq!(links, [link(4, 23, "https://example.com")]);
 
     // Trimmed, escaped, and formatted labels whose rendered text equals the URL.
-    let (line, links) = spans_with("[ https://example.com ](https://example.com)", Style::Text);
-    assert_eq!(line.spans, owned(&[(S::Link, " https://example.com ")]));
+    let Inline { line, links, .. } =
+        spans_with("[ https://example.com ](https://example.com)", Style::Text);
+    assert_eq!(
+        pairs(&line.spans),
+        owned(&[(S::Link, " https://example.com ")])
+    );
     assert_eq!(links, [link(0, 21, "https://example.com")]);
 
-    let (line, links) = spans_with(
+    let Inline { line, links, .. } = spans_with(
         r"[https://example.com/a\_b](https://example.com/a_b)",
         Style::Text,
     );
-    assert_eq!(line.spans, owned(&[(S::Link, "https://example.com/a_b")]));
+    assert_eq!(
+        pairs(&line.spans),
+        owned(&[(S::Link, "https://example.com/a_b")])
+    );
     assert_eq!(links, [link(0, 23, "https://example.com/a_b")]);
 
-    let (line, links) = spans_with(
+    let Inline { line, links, .. } = spans_with(
         "**[https://example.com](https://example.com)** and [`https://a.test`](https://a.test)",
         Style::Text,
     );
     assert_eq!(
-        line.spans,
+        pairs(&line.spans),
         owned(&[
             (S::Link, "https://example.com"),
             (S::Text, " and "),
@@ -296,8 +315,8 @@ fn identical_label_links_style_the_label_and_omit_the_duplicate_url() {
             link(0, 17, "https://evil.test"),
         ),
     ] {
-        let (line, links) = spans_with(source, Style::Text);
-        assert_eq!(line.spans, owned(expected_spans), "{source}");
+        let Inline { line, links, .. } = spans_with(source, Style::Text);
+        assert_eq!(pairs(&line.spans), owned(expected_spans), "{source}");
         assert_eq!(links, [expected_link], "{source}");
     }
 }
@@ -327,10 +346,13 @@ fn lawful_many_links_use_constant_time_length_accounting_and_literal_offsets() {
         if raw == "[a](u)" {
             assert_eq!(output.line.spans.len(), 2 * LINKS);
             for pair in output.line.spans.as_chunks::<2>().0 {
-                assert_eq!(pair[..], owned(&[(S::Text, "a"), (S::Link, " (u)")]));
+                assert_eq!(pairs(pair), owned(&[(S::Text, "a"), (S::Link, " (u)")]));
             }
         } else {
-            assert_eq!(output.line.spans, [(Style::Link, rendered.repeat(LINKS))]);
+            assert_eq!(
+                output.line.spans,
+                [Span::of(Style::Link, rendered.repeat(LINKS))]
+            );
         }
     }
 }
@@ -380,14 +402,18 @@ fn a_fence_left_open_ends_with_the_text_block() {
 fn bullets_and_quotes_keep_their_markers_and_indent() {
     let line = rendered("- one **two**");
     assert_eq!(line.text(), "- one two");
-    assert_eq!(line.spans[0], (Style::Marker, "-".into()));
-    assert!(line.spans.contains(&(Style::Strong, "two".into())));
-    assert_eq!(rendered("- `a`").spans[2], (Style::Code, "a".into()));
+    assert_eq!(line.spans[0], Span::of(Style::Marker, "-"));
+    assert!(
+        line.spans
+            .iter()
+            .any(|span| (span.style, span.text.as_str()) == (Style::Strong, "two"))
+    );
+    assert_eq!(rendered("- `a`").spans[2], Span::of(Style::Code, "a"));
     let quote = rendered("> a").spans;
-    assert!(quote.iter().all(|(style, _)| *style == Style::Muted));
+    assert!(quote.iter().all(|span| span.style == Style::Muted));
     for (source, text) in [
         ("  - two", "  - two"),
-        ("   - three", "  - three"),
+        ("   - three", "   - three"),
         ("10. ten", "10. ten"),
         ("3) three", "3) three"),
         ("-3 below zero", "-3 below zero"),
@@ -457,7 +483,7 @@ fn a_table_consumes_the_delimiter_and_preserves_cells_and_header_styles() {
         assert!(
             cells
                 .iter()
-                .all(|c| c.line.spans.iter().all(|(s, _)| *s == style))
+                .all(|c| c.line.spans.iter().all(|span| span.style == style))
         );
     }
     let rows = blocks_of("| a | b |\n| c | d |");
@@ -520,8 +546,8 @@ fn table_cells_respect_escaped_pipes_and_inline_code_spans() {
     let RowKind::Table { cells: row1, .. } = &rows[1].kind else {
         panic!("table row");
     };
-    assert_eq!(row1[0].line.spans, owned(&[(S::Code, "x | y")]));
-    assert_eq!(row1[1].line.spans, owned(&[(S::Code, "p | q")]));
+    assert_eq!(pairs(&row1[0].line.spans), owned(&[(S::Code, "x | y")]));
+    assert_eq!(pairs(&row1[1].line.spans), owned(&[(S::Code, "p | q")]));
 
     // Outside tables, `\|` inside an inline code span stays literal.
     assert_eq!(spans(r"`x \| y`"), owned(&[(S::Code, r"x \| y")]));
@@ -617,4 +643,83 @@ fn table_code_spans_distinguish_even_and_odd_backslashes_before_pipe() {
     assert_eq!(rows.len(), 3);
     assert_eq!(table_cells(&rows[1]), [r"a \\| b", r"a \\| b"]);
     assert_eq!(table_cells(&rows[2]), [r"a \\\\| b", r"c | d"]);
+}
+
+#[test]
+fn a_row_carries_the_source_its_text_came_from() {
+    // A row with a marker keeps the source its map restores.
+    let rows = blocks_of("a **b** c");
+    let source = rows[0].source.clone().expect("a row with a map");
+    assert_eq!(&*source.shown, "a b c");
+    assert_eq!(source.raw.as_deref(), Some("a **b** c"));
+    assert_eq!(crate::source::copy_whole(&source), "a **b** c");
+
+    // A list marker is structural source: the grid draws it, and a copy of
+    // the whole row keeps the indent it was written with.
+    let rows = blocks_of("   - two");
+    let RowKind::List { indent, marker, .. } = &rows[0].kind else {
+        panic!("a list row, not {:?}", rows[0].kind);
+    };
+    assert_eq!((*indent, marker.as_str()), (3, "-"));
+    let source = rows[0].source.clone().expect("a list keeps its prefix");
+    assert_eq!(source.prefix.as_deref(), Some("   - "));
+    assert_eq!(crate::source::copy_whole(&source), "   - two");
+
+    // A quote's marker is the one it was written with.
+    for (text, prefix) in [("> x", "> "), (">x", ">")] {
+        let rows = blocks_of(text);
+        let source = rows[0].source.clone().expect("a quote keeps its prefix");
+        assert_eq!(source.prefix.as_deref(), Some(prefix), "{text}");
+    }
+
+    // A rule is drawn as chrome, and copied as written.
+    let rows = blocks_of("---");
+    let source = rows[0].source.clone().expect("a rule keeps its source");
+    assert_eq!(source.place, Place::Rule);
+    assert_eq!(rows[0].text(), "", "the grid draws the rule itself");
+    assert_eq!(crate::source::copy_whole(&source), "---");
+
+    // Each cell of a table carries its own text: a marked cell its map, and a
+    // plain one nothing to restore.
+    let rows = blocks_of("| a | **b** |\n|---|---|");
+    let RowKind::Table {
+        header: true,
+        cells,
+    } = &rows[0].kind
+    else {
+        panic!("a header row, not {:?}", rows[0].kind);
+    };
+    assert!(cells[0].source.is_none());
+    let source = cells[1].source.clone().expect("a cell with a marker");
+    assert_eq!(&*source.shown, "b");
+    assert_eq!(crate::source::copy_whole(&source), "**b**");
+    // A cell knows where it stands, so a copy of the table can emit it.
+    assert_eq!(
+        source.place,
+        Place::Cell {
+            row: 0,
+            col: 1,
+            columns: 2,
+            header: true,
+        }
+    );
+
+    let rows = blocks_of("| a | b |\n|---|---|\n| c | **d** |");
+    let RowKind::Table {
+        header: false,
+        cells,
+    } = &rows[1].kind
+    else {
+        panic!("a body row, not {:?}", rows[1].kind);
+    };
+    let source = cells[1].source.clone().expect("a cell with a marker");
+    assert_eq!(
+        source.place,
+        Place::Cell {
+            row: 1,
+            col: 1,
+            columns: 2,
+            header: false,
+        }
+    );
 }

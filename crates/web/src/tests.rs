@@ -13,7 +13,7 @@ use lh_core::{
 };
 use lh_session::{
     machine::Live,
-    protocol::{Down, Event, Glance, VERSION},
+    protocol::{Down, Event, Glance, Uploaded, UploadedKind, VERSION},
     record::{Accepted, Record, Seq},
     roster::Brief,
 };
@@ -390,6 +390,82 @@ fn online() -> Page {
     let mut page = Page::new();
     reach_online(&mut page);
     page
+}
+
+/// One action of the page's, exactly as the page writes it: the bytes a
+/// browser sends.
+fn raw(page: &mut Page, action: &str) -> Value {
+    let mut framed = b"!".to_vec();
+    framed.extend_from_slice(action.as_bytes());
+
+    page.exchange(&framed).expect("an action is taken")
+}
+
+/// The owner asks whether `call` may run in `session`.
+fn asked_in(session: &str, call: &str, command: &str) -> Down {
+    let call =
+        lh_core::conversation::Call::shell(call.into(), json!({"command": command}).to_string());
+
+    Down::Asked {
+        session: session.into(),
+        asked: Some(lh_session::protocol::Asked {
+            call,
+            why: "the rule asks".into(),
+            loads: Vec::new(),
+        }),
+    }
+}
+
+/// A prompt the person wrote, as the log records it.
+fn told(text: &str) -> Record {
+    record_of(json!({
+        "type": "message",
+        "message": {"role": "user", "content": text},
+    }))
+}
+
+/// A page that follows [`SESSION`] and has `children` beneath it in the
+/// list, each of them asking about one call.
+fn asking_beneath(children: &[&str]) -> (Page, Vec<String>) {
+    let mut page = among(&["other"]);
+    let leaves: Vec<String> = children
+        .iter()
+        .map(|name| format!("{SESSION}/{name}"))
+        .collect();
+    let mut list = vec![brief(SESSION), brief("other")];
+
+    list.extend(leaves.iter().map(|id| brief(id)));
+    page.down(&record(1, started(1)));
+    page.down(&briefs(list));
+    page.down(&status(Phase::Agents));
+
+    for (at, leaf) in leaves.iter().enumerate() {
+        page.down(&asked_in(leaf, &format!("c{at}"), "echo"));
+    }
+
+    (page, leaves)
+}
+
+/// The token of the question one answer carries.
+fn question_token(answer: &Value) -> String {
+    answer["state"]["question"]["token"]
+        .as_str()
+        .expect("a token")
+        .to_owned()
+}
+
+/// Steps the approval queue beneath [`SESSION`] one way, with the token of
+/// the question the page holds now.
+fn stepped(page: &mut Page, way: &str, token: &str) -> Value {
+    let action = json!({
+        "type": "review",
+        "session": SESSION,
+        "token": token,
+        "way": way,
+    });
+    let action = action.to_string();
+
+    raw(page, &action)
 }
 
 #[test]
@@ -2054,6 +2130,17 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
 }
 
 #[test]
+fn the_clipboard_and_the_editor_are_the_terminals_and_are_not_offered() {
+    let offered: Vec<(String, String)> =
+        serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
+    let names: Vec<&str> = offered.iter().map(|(name, _)| name.as_str()).collect();
+
+    assert!(!names.contains(&"copy"), "{names:?}");
+    assert!(!names.contains(&"read"), "{names:?}");
+    assert!(!names.contains(&"edit"), "{names:?}");
+}
+
+#[test]
 fn every_offered_command_does_something_when_given_nothing() {
     let offered: Vec<(String, String)> =
         serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
@@ -2691,4 +2778,997 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
         run(&mut page, "compact", Some(""))["state"]["notice"],
         "not compacted: there is no connection"
     );
+}
+
+#[test]
+fn an_answer_naming_a_child_session_is_no_consent_for_its_approval() {
+    let (mut page, leaves) = asking_beneath(&["a/leaf"]);
+    let leaf = leaves[0].clone();
+    let answer = page.act(json!({"type": "select", "session": SESSION}));
+    let token = answer["state"]["question"]["token"]
+        .as_str()
+        .expect("a token")
+        .to_owned();
+    assert_eq!(answer["state"]["question"]["session"], leaf);
+
+    // The child that asks is not the session on screen: the id a page sends
+    // is the selected one, and no other gives consent.
+    let refused = raw(
+        &mut page,
+        &format!(r#"{{"type":"answer","session":"{leaf}","token":"{token}","allow":true}}"#),
+    );
+    assert!(sent(&refused, "answer").is_empty());
+    assert_eq!(
+        refused["state"]["notice"],
+        "that approval is out of date: read it again"
+    );
+    assert_eq!(
+        refused["state"]["question"]["token"], token,
+        "it still asks"
+    );
+
+    // The selected session's own id answers it, and the answer goes to the
+    // child that asks.
+    let answered = page.act(json!({
+        "type": "answer",
+        "session": SESSION,
+        "token": token,
+        "allow": true,
+    }));
+    let up = sent(&answered, "answer");
+
+    assert_eq!(up.len(), 1);
+    assert_eq!(up[0]["session"], leaf);
+    assert_eq!(up[0]["call"], "c0");
+}
+
+#[test]
+fn review_steps_the_approvals_waiting_beneath_the_session_shown() {
+    let (mut page, leaves) = asking_beneath(&["a", "b", "c"]);
+    let answer = page.act(json!({"type": "select", "session": SESSION}));
+    let first = &answer["state"]["question"];
+
+    assert_eq!(first["session"], leaves[0]);
+    assert_eq!(first["queued"], 3);
+    assert_eq!(first["index"], 1);
+
+    let mut token = question_token(&answer);
+    let second = stepped(&mut page, "next", &token);
+
+    assert_eq!(second["state"]["question"]["session"], leaves[1]);
+    assert_eq!(second["state"]["question"]["index"], 2);
+    assert!(sent(&second, "answer").is_empty(), "a look sends nothing");
+
+    token = question_token(&second);
+    let third = stepped(&mut page, "next", &token);
+
+    assert_eq!(third["state"]["question"]["session"], leaves[2]);
+    assert_eq!(third["state"]["question"]["index"], 3);
+
+    // The queue is a ring: the one after the last is the first, and the one
+    // before the first is the last.
+    token = question_token(&third);
+    let wrapped = stepped(&mut page, "next", &token);
+
+    assert_eq!(wrapped["state"]["question"]["session"], leaves[0]);
+    assert_eq!(wrapped["state"]["question"]["index"], 1);
+
+    token = question_token(&wrapped);
+    let back = stepped(&mut page, "prev", &token);
+
+    assert_eq!(back["state"]["question"]["session"], leaves[2]);
+    assert_eq!(back["state"]["question"]["index"], 3);
+
+    token = question_token(&back);
+    let back = stepped(&mut page, "prev", &token);
+
+    assert_eq!(back["state"]["question"]["session"], leaves[1]);
+    assert_eq!(back["state"]["question"]["index"], 2);
+
+    // A control drawn for another queue is no step.
+    let stale = stepped(&mut page, "next", "0000000000000000");
+
+    assert_eq!(
+        stale["state"]["notice"],
+        "that approval is out of date: read it again"
+    );
+    assert_eq!(
+        stale["state"]["question"]["session"], leaves[1],
+        "still there"
+    );
+
+    // The one shown is the one answered, and the queue goes back to its head.
+    token = question_token(&stale);
+    let answered = page.act(json!({
+        "type": "answer",
+        "session": SESSION,
+        "token": token,
+        "allow": true,
+    }));
+    assert_eq!(sent(&answered, "answer")[0]["session"], leaves[1]);
+    assert_eq!(answered["state"]["question"]["session"], leaves[0]);
+    assert_eq!(answered["state"]["question"]["queued"], 2);
+    assert_eq!(answered["state"]["question"]["index"], 1);
+
+    // Another session shown, and back: the queue begins again at its head.
+    page.act(json!({"type": "select", "session": "other"}));
+    let again = page.act(json!({"type": "select", "session": SESSION}));
+    assert_eq!(again["state"]["question"]["session"], leaves[0]);
+    assert_eq!(again["state"]["question"]["index"], 1);
+}
+
+#[test]
+fn a_single_approval_is_no_queue_to_step_and_a_loss_forgets_where_it_was() {
+    let (mut page, leaves) = asking_beneath(&["a"]);
+    let answer = page.act(json!({"type": "select", "session": SESSION}));
+    let question = &answer["state"]["question"];
+
+    assert_eq!(question["session"], leaves[0]);
+    assert!(question.get("queued").is_none(), "one waits, not a queue");
+    assert!(question.get("index").is_none(), "one waits, not a queue");
+
+    let token = question_token(&answer);
+    let step = stepped(&mut page, "next", &token);
+    assert_eq!(step["state"]["notice"], "no other approval is waiting");
+    assert_eq!(step["state"]["question"]["session"], leaves[0]);
+
+    // Stepped to the second of two, then the connection goes: the queue
+    // that comes back begins at its head.
+    let (mut page, leaves) = asking_beneath(&["a", "b"]);
+    let answer = page.act(json!({"type": "select", "session": SESSION}));
+    let token = question_token(&answer);
+    let moved = stepped(&mut page, "next", &token);
+    assert_eq!(moved["state"]["question"]["session"], leaves[1]);
+
+    page.act(json!({"type": "lost"}));
+    reach_online_among(&mut page, &["other", &leaves[0], &leaves[1]]);
+    page.down(&head_of(SESSION, 7));
+    page.down(&asked_in(&leaves[0], "c0", "echo"));
+    page.down(&asked_in(&leaves[1], "c1", "echo"));
+
+    let back = page.act(json!({"type": "select", "session": SESSION}));
+    assert_eq!(back["state"]["question"]["session"], leaves[0]);
+    assert_eq!(back["state"]["question"]["index"], 1);
+}
+
+#[test]
+fn a_steer_sends_the_queue_into_the_running_turn_and_a_deciding_approval_hides_it() {
+    let other = "fedcba9876543210";
+    let mut glance = Glance::default();
+    glance.queue.push(accepted(other, 9, "queued"));
+
+    let mut page = Page::new();
+    let answer = reach_head(&mut page, glance, Some(status_of(Phase::Thinking)));
+    assert_eq!(answer["state"]["can_steer"], json!(true));
+
+    let steer = raw(
+        &mut page,
+        &format!(r#"{{"type":"steer","session":"{SESSION}"}}"#),
+    );
+    assert_eq!(
+        sent(&steer, "steer"),
+        vec![json!({"type": "steer", "session": SESSION})]
+    );
+
+    // Nothing queued: there is nothing to steer, and the control says so.
+    let mut page = Page::new();
+    let answer = reach_head(
+        &mut page,
+        Glance::default(),
+        Some(status_of(Phase::Thinking)),
+    );
+    assert_eq!(answer["state"].get("can_steer"), None);
+
+    let steer = raw(
+        &mut page,
+        &format!(r#"{{"type":"steer","session":"{SESSION}"}}"#),
+    );
+    assert!(sent(&steer, "steer").is_empty());
+    assert_eq!(steer["state"]["notice"], "nothing is queued to send now");
+
+    // An approval waiting is decided first: a steer would cancel it.
+    let mut glance = Glance::default();
+    glance.queue.push(accepted(other, 9, "queued"));
+    let mut page = Page::new();
+    reach_online(&mut page);
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head(glance, Some(status_of(Phase::Approval))));
+    page.down(&record(0, started(1)));
+    page.down(&record(1, called("c1")));
+    let answer = page.down(&asked("c1"));
+    assert_eq!(answer["state"]["question"]["tool"], "shell");
+    assert_eq!(answer["state"].get("can_steer"), None);
+
+    let steer = raw(
+        &mut page,
+        &format!(r#"{{"type":"steer","session":"{SESSION}"}}"#),
+    );
+    assert!(sent(&steer, "steer").is_empty());
+    assert_eq!(
+        steer["state"]["notice"],
+        "decide the pending approval first"
+    );
+}
+
+#[test]
+fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
+    let records = [
+        started(1),
+        told("first prompt"),
+        said("an answer"),
+        done(1),
+        started(2),
+        told("second prompt"),
+    ];
+    let mut page = page(records);
+
+    let asked = raw(
+        &mut page,
+        &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"6:user"}}"#),
+    );
+    assert_eq!(
+        asked["ask"],
+        json!({
+            "name": "rewind",
+            "text": null,
+            "choices": [["back to before: second prompt", format!("{SESSION}:5!")]],
+        })
+    );
+
+    // The confirmation is the palette's own: the same line goes out.
+    let rewound = run(&mut page, "rewind", Some(&format!("{SESSION}:5!")));
+    assert_eq!(sent(&rewound, "rewind")[0]["to"], 5);
+    assert_eq!(sent(&rewound, "rewind")[0]["session"], SESSION);
+
+    // What is not a prompt of the session shown is no point to go back to.
+    for block in ["1:turn", "3:text", "thinking", "9:user", "6:work0"] {
+        let refused = raw(
+            &mut page,
+            &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"{block}"}}"#),
+        );
+        assert!(
+            refused.get("ask").is_none(),
+            "{block} is no point to rewind to"
+        );
+    }
+    let not_prompt = raw(
+        &mut page,
+        &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"1:turn"}}"#),
+    );
+    assert_eq!(
+        not_prompt["state"]["notice"],
+        "not rewound: that is not a prompt"
+    );
+
+    let elsewhere = raw(
+        &mut page,
+        r#"{"type":"rewind","session":"other","block":"6:user"}"#,
+    );
+    assert!(elsewhere.get("ask").is_none(), "not the session shown");
+
+    // A turn running is no time to rewind.
+    page.down(&status(Phase::Thinking));
+    let running = raw(
+        &mut page,
+        &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"6:user"}}"#),
+    );
+    assert!(running.get("ask").is_none());
+    assert_eq!(
+        running["state"]["notice"],
+        "a turn runs: rewind when it ends"
+    );
+
+    let stopped = Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: Default::default(),
+        },
+    };
+    page.down(&stopped);
+
+    // What a rewind left behind is no longer the session's: going back to it
+    // again would go nowhere.
+    page.down(&record(7, record_of(json!({"type": "rewind", "to": 1}))));
+    let rewound = raw(
+        &mut page,
+        &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"6:user"}}"#),
+    );
+    assert!(rewound.get("ask").is_none());
+    assert_eq!(
+        rewound["state"]["notice"],
+        "not rewound: that is no point of the session shown"
+    );
+}
+
+#[test]
+fn the_files_of_the_profile_on_screen_are_said_again_only_when_they_change() {
+    use lh_session::protocol::Loadable;
+
+    let mut page = Page::new();
+    let glance = Glance {
+        profile: "dev".into(),
+        ..Glance::default()
+    };
+    reach_online_among(&mut page, &["other"]);
+    page.act(json!({"type": "select", "session": SESSION}));
+    let shown = page.down(&head(glance, None));
+    let read = sent(&shown, "loadable");
+    assert_eq!(read[0]["profile"], "dev");
+    assert_eq!(shown["state"]["loadable"], json!([]), "none offered yet");
+
+    let files = vec![
+        Loadable {
+            name: "skill/review.md".into(),
+            about: "how to review".into(),
+        },
+        Loadable {
+            name: "bad name/file.md".into(),
+            about: String::new(),
+        },
+    ];
+    let listed = page.down(&Down::Loadable {
+        tag: read[0]["tag"].as_u64().unwrap(),
+        files,
+    });
+    let review = json!([{"name": "skill/review.md", "about": "how to review"}]);
+    assert_eq!(listed["state"]["loadable"], review);
+
+    // Unchanged since: what the page holds is what it has.
+    let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert!(next["state"].get("loadable").is_none());
+
+    // Another session is another profile's: none of these files is offered.
+    let elsewhere = page.act(json!({"type": "select", "session": "other"}));
+    assert_eq!(elsewhere["state"]["loadable"], json!([]));
+
+    // And back: the profile on screen is the one these are for.
+    let back = page.act(json!({"type": "select", "session": SESSION}));
+    assert_eq!(back["state"]["loadable"], review);
+    assert!(
+        page.act(json!({"type": "sight", "now_ms": 2.0}))["state"]
+            .get("loadable")
+            .is_none()
+    );
+
+    // Files that never come are no files: the stale ones are not offered.
+    let mut page = Page::new();
+    let glance = Glance {
+        profile: "dev".into(),
+        ..Glance::default()
+    };
+    reach_online(&mut page);
+    page.act(json!({"type": "select", "session": SESSION}));
+    let shown = page.down(&head(glance, None));
+    let tag = sent(&shown, "loadable")[0]["tag"].as_u64().unwrap();
+    let failed = page.down(&Down::Failed {
+        tag,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("NotOurs")),
+    });
+    assert_eq!(failed["state"]["loadable"], json!([]));
+    assert!(
+        page.act(json!({"type": "sight", "now_ms": 3.0}))["state"]
+            .get("loadable")
+            .is_none()
+    );
+}
+
+#[test]
+fn the_zoom_and_how_full_the_context_is_are_said_apart_from_the_line() {
+    let mut page = page([]);
+    let shown = page.act(json!({"type": "select", "session": SESSION}));
+
+    assert_eq!(
+        shown["state"]["zoom"], "steps",
+        "the level a page begins at"
+    );
+
+    // The widest level carries the one name the line and the page share.
+    for level in ["everything", "story", "steps"] {
+        assert_eq!(run(&mut page, "zoom", None)["state"]["zoom"], level);
+    }
+
+    // Both numbers said: a hundredth of the window, and no more than all
+    // of it however much the owner counted.
+    let gauge = |page: &mut Page, used: Option<u64>, window: Option<u64>| {
+        let runtime = lh_session::protocol::Runtime {
+            context_used: used,
+            context_tokens: window,
+            ..Default::default()
+        };
+
+        page.down(&event(
+            SESSION,
+            Event::Status {
+                status: None,
+                runtime,
+            },
+        ))
+    };
+
+    let answer = gauge(&mut page, Some(12_000), Some(200_000));
+    assert_eq!(answer["state"]["context_percent"], json!(6));
+
+    let answer = gauge(&mut page, Some(0), Some(200_000));
+    assert_eq!(answer["state"]["context_percent"], json!(0));
+
+    let answer = gauge(&mut page, Some(250_000), Some(200_000));
+    assert_eq!(answer["state"]["context_percent"], json!(100), "all of it");
+
+    // A window that holds nothing, and a gauge with a number missing: no
+    // fullness is known, and none is said.
+    for (used, window) in [
+        (Some(12_000), Some(0)),
+        (Some(12_000), None),
+        (None, Some(200_000)),
+    ] {
+        let answer = gauge(&mut page, used, window);
+        assert!(
+            answer["state"].get("context_percent").is_none(),
+            "{used:?} of {window:?}"
+        );
+    }
+}
+
+/// A file the owner stored, as the answer to an upload says it.
+fn uploaded(id: &str, name: &str, kind: UploadedKind, bytes: usize) -> Uploaded {
+    Uploaded {
+        id: id.repeat(64),
+        name: name.into(),
+        kind,
+        bytes,
+    }
+}
+
+#[test]
+fn a_block_says_whether_it_folds_and_what_it_holds() {
+    // A prompt (plain), a list of two calls (a group), and each call (a leaf).
+    let mut page = page([started(1)]);
+    page.down(&record(
+        2,
+        record_of(json!({"type": "message", "message": {"role": "user", "content": "run it"}})),
+    ));
+    page.down(&record(
+        3,
+        record_of(json!({"type": "message", "message": {"role": "assistant", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"ls\"}"}},
+            {"id": "b", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"pwd\"}"}},
+        ]}})),
+    ));
+    for (seq, id) in [(4, "a"), (5, "b")] {
+        page.down(&record(
+            seq,
+            record_of(json!({"type": "message", "message": {
+                "role": "tool",
+                "tool_call_id": id,
+                "content": "said",
+                "result": {"status": "exited", "exit_code": 0},
+            }})),
+        ));
+    }
+
+    // Steps, the level a page begins at: a list is open, a call's body is not.
+    let steps = page.down(&record(6, done(1)));
+    assert_eq!(block(&steps, "3:work1")["open"], json!(true));
+    assert_eq!(block(&steps, "3:work1")["group"], json!(true));
+    assert!(block(&steps, "3:call0").get("open").is_none());
+    assert!(block(&steps, "3:call0").get("group").is_none());
+    assert!(block(&steps, "2:user").get("open").is_none());
+    assert!(block(&steps, "2:user").get("group").is_none());
+
+    // Everything: what each call holds shows too, and the end of the turn.
+    let everything = run(&mut page, "zoom", None);
+    assert_eq!(everything["state"]["zoom"], "everything");
+    assert_eq!(block(&everything, "3:call0")["open"], json!(true));
+    assert!(block(&everything, "3:call0").get("group").is_none());
+    assert_eq!(block(&everything, "3:work1")["open"], json!(true));
+    assert_eq!(block(&everything, "footer:1:turn")["open"], json!(true));
+    assert!(block(&everything, "footer:1:turn").get("group").is_none());
+
+    // Story: the list folds what it holds, and a call stays a closed leaf.
+    let story = run(&mut page, "zoom", None);
+    assert_eq!(story["state"]["zoom"], "story");
+    assert!(block(&story, "3:work1").get("open").is_none());
+    assert_eq!(block(&story, "3:work1")["group"], json!(true));
+    assert!(block(&story, "3:call0").get("open").is_none());
+
+    // Back around: the same flags as the first pass.
+    let again = run(&mut page, "zoom", None);
+    assert_eq!(again["state"]["zoom"], "steps");
+    assert_eq!(block(&again, "3:work1")["open"], json!(true));
+    assert!(block(&again, "3:call0").get("open").is_none());
+}
+
+#[test]
+fn the_settings_a_composer_offers_are_structured_and_every_effort_runs() {
+    use lh_core::model::Effort;
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    let answer = page.down(&head(Glance::default(), None));
+
+    // The session has said nothing yet: every effort it could run at, and no
+    // value passed off as one it runs at.
+    assert_eq!(answer["state"]["settings"]["profile"], json!({}));
+    assert_eq!(answer["state"]["settings"]["effort"], json!({}));
+    let efforts = answer["state"]["settings"]["efforts"].as_array().unwrap();
+    let labels: Vec<&str> = efforts
+        .iter()
+        .map(|label| label.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "default", "none", "minimal", "low", "medium", "high", "xhigh", "max"
+        ]
+    );
+    for label in labels {
+        assert!(Effort::parse(label).is_some(), "{label} runs");
+    }
+
+    // Now it says what it runs on, and what a mid-turn change staged.
+    let glance = Glance {
+        profile: "dev".into(),
+        effort: Some(Effort::High),
+        ..Glance::default()
+    };
+    let runtime = Runtime {
+        pending: PendingGlance {
+            profile: Some("fast".into()),
+            effort: Some(None),
+            ..Default::default()
+        },
+        efforts: Some(vec![Effort::Default, Effort::Low, Effort::High]),
+        ..Default::default()
+    };
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(glance),
+        status: None,
+        runtime,
+        catchup: Vec::new(),
+    };
+    let answer = page.down(&event(SESSION, head));
+    assert_eq!(
+        answer["state"]["settings"],
+        json!({
+            "profile": {"now": "dev", "next": "fast"},
+            "effort": {"now": "high", "next": "default"},
+            "efforts": ["default", "low", "high"],
+        })
+    );
+
+    // A staged value equal to the one in force is no change to show.
+    let runtime = Runtime {
+        pending: PendingGlance {
+            profile: Some("dev".into()),
+            effort: Some(Some(Effort::High)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(Glance {
+            profile: "dev".into(),
+            effort: Some(Effort::High),
+            ..Glance::default()
+        }),
+        status: None,
+        runtime,
+        catchup: Vec::new(),
+    };
+    let answer = page.down(&event(SESSION, head));
+    assert_eq!(
+        answer["state"]["settings"],
+        json!({
+            "profile": {"now": "dev"},
+            "effort": {"now": "high"},
+            "efforts": ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        })
+    );
+
+    // No session shown: no session's settings are said.
+    let away = page.act(json!({"type": "select", "session": null}));
+    assert!(away["state"].get("settings").is_none());
+
+    // Every label a control offers is one `run effort` takes.
+    page.act(json!({"type": "select", "session": SESSION}));
+    for effort in Effort::ALL {
+        let label = effort.label();
+        let answer = run(&mut page, "effort", Some(label));
+        let set = sent(&answer, "set");
+        assert_eq!(set.len(), 1, "{label}");
+        assert_eq!(set[0]["effort"], label, "{label}");
+        assert_eq!(Effort::parse(label), Some(effort), "{label}");
+    }
+}
+
+#[test]
+fn the_profiles_are_read_on_every_connection_without_asking_a_question() {
+    let mut page = Page::new();
+    page.act(json!({"type": "connect", "client": CLIENT}));
+
+    // The greeting alone is not a connection to read anything over.
+    let greeted = page.down(&hello());
+    assert!(sent(&greeted, "profiles").is_empty());
+
+    // The list makes it one, and the profiles are read unasked.
+    let listed = page.down(&briefs(vec![brief(SESSION)]));
+    let read = sent(&listed, "profiles");
+    assert_eq!(read.len(), 1);
+    let tag = read[0]["tag"].as_u64().expect("a tag");
+
+    // The background answer fills the list and asks the person nothing.
+    let filled = page.down(&Down::Profiles {
+        tag,
+        profiles: vec!["default".into(), "fast".into()],
+    });
+    assert!(filled.get("ask").is_none());
+    assert_eq!(filled["state"]["profiles"], json!(["default", "fast"]));
+
+    // The command is a question, and its own reply is what is asked.
+    page.act(json!({"type": "select", "session": SESSION}));
+    let asked = run(&mut page, "profile", None);
+    assert!(asked.get("ask").is_none());
+    let tag = sent(&asked, "profiles")[0]["tag"].as_u64().expect("a tag");
+    let listed = page.down(&Down::Profiles {
+        tag,
+        profiles: vec!["default".into()],
+    });
+    assert_eq!(listed["ask"]["name"], "profile");
+    assert_eq!(listed["state"]["profiles"], json!(["default"]));
+
+    // Another connection reads them again, and its answer asks nothing.
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    let again = page.down(&briefs(vec![brief(SESSION)]));
+    let read = sent(&again, "profiles");
+    assert_eq!(read.len(), 1, "one read for each connection");
+    let tag = read[0]["tag"].as_u64().expect("a tag");
+    let filled = page.down(&Down::Profiles {
+        tag,
+        profiles: vec!["fast".into()],
+    });
+    assert!(filled.get("ask").is_none());
+    assert_eq!(filled["state"]["profiles"], json!(["fast"]));
+}
+
+#[test]
+fn an_uploaded_file_is_attached_detached_and_sent_with_the_prompt() {
+    let mut page = page([started(1)]);
+    let image = uploaded("a", "shot.png", UploadedKind::Media, 4096);
+    let notes = uploaded("b", "notes.txt", UploadedKind::Text, 12);
+
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+    assert_eq!(answer["state"]["uploading"], json!(true));
+
+    let answer = page.down(&Down::Uploaded {
+        tag,
+        session: SESSION.into(),
+        file: image.clone(),
+    });
+    assert!(answer["state"].get("uploading").is_none());
+    assert_eq!(
+        answer["state"]["attachments"],
+        json!([{"id": "a".repeat(64), "name": "shot.png", "kind": "media", "bytes": 4096}])
+    );
+
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "notes.txt"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+    let answer = page.down(&Down::Uploaded {
+        tag,
+        session: SESSION.into(),
+        file: notes.clone(),
+    });
+    assert_eq!(answer["state"]["attachments"][1]["kind"], "text");
+    assert_eq!(answer["state"]["attachments"][1]["bytes"], json!(12));
+
+    // The person takes the image back out: the prompt carries the notes alone.
+    let answer = page.act(json!({"type": "detach", "session": SESSION, "id": image.id}));
+    assert_eq!(
+        answer["state"]["attachments"],
+        json!([{"id": "b".repeat(64), "name": "notes.txt", "kind": "text", "bytes": 12}])
+    );
+
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "read this"}));
+    let prompt = sent(&answer, "prompt");
+    assert_eq!(
+        prompt[0]["files"],
+        json!([{"id": "b".repeat(64), "name": "notes.txt"}])
+    );
+    assert!(
+        answer["state"].get("attachments").is_none(),
+        "the prompt took them"
+    );
+}
+
+#[test]
+fn a_prompt_refused_for_its_words_keeps_the_files_the_person_attached() {
+    use lh_core::conversation::PROMPT_LIMIT;
+
+    let mut page = page([started(1)]);
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+    page.down(&Down::Uploaded {
+        tag,
+        session: SESSION.into(),
+        file: uploaded("a", "shot.png", UploadedKind::Media, 10),
+    });
+
+    // No words: nothing is sent, and the file is still the person's.
+    let empty = page.act(json!({"type": "send", "session": SESSION, "text": "  "}));
+    assert!(sent(&empty, "prompt").is_empty());
+    assert_eq!(empty["state"]["notice"], "not sent: nothing was written");
+    assert_eq!(empty["state"]["attachments"][0]["name"], "shot.png");
+
+    // Too many words: the same.
+    let long = "x".repeat(PROMPT_LIMIT + 1);
+    let oversized = page.act(json!({"type": "send", "session": SESSION, "text": long}));
+    assert!(sent(&oversized, "prompt").is_empty());
+    assert_eq!(
+        oversized["state"]["notice"],
+        "not sent: it is longer than a prompt may be"
+    );
+    assert_eq!(oversized["state"]["attachments"][0]["name"], "shot.png");
+
+    // A prompt that is taken is the one that takes them.
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
+    assert_eq!(sent(&answer, "prompt")[0]["files"][0]["name"], "shot.png");
+}
+
+#[test]
+fn a_prompt_waits_for_a_file_that_is_still_arriving() {
+    let mut page = page([started(1)]);
+    let image = uploaded("a", "shot.png", UploadedKind::Media, 10);
+
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+
+    let refused = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
+    assert!(sent(&refused, "prompt").is_empty());
+    assert_eq!(
+        refused["state"]["notice"],
+        "not sent: a file is still arriving"
+    );
+    assert_eq!(
+        refused["submitted"],
+        json!(false),
+        "the draft is still there"
+    );
+
+    // The file arrives, and the same prompt goes with it.
+    let answer = page.down(&Down::Uploaded {
+        tag,
+        session: SESSION.into(),
+        file: image,
+    });
+    assert_eq!(answer["state"]["attachments"][0]["name"], "shot.png");
+
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
+    assert_eq!(sent(&answer, "prompt").len(), 1);
+    assert_eq!(sent(&answer, "prompt")[0]["files"][0]["name"], "shot.png");
+}
+
+#[test]
+fn at_most_the_limit_of_files_is_attached_to_one_session() {
+    use lh_core::media::FILES_LIMIT;
+
+    let mut page = page([started(1)]);
+    let mut tags = Vec::new();
+
+    for at in 0..FILES_LIMIT {
+        let name = format!("f{at}.png");
+        let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": name}));
+        tags.push(
+            answer["upload_tag"]
+                .as_u64()
+                .expect("a tag to upload under"),
+        );
+    }
+
+    let refused = page.act(json!({
+        "type": "start_upload",
+        "session": SESSION,
+        "name": "one-too-many.png",
+    }));
+    assert!(refused.get("upload_tag").is_none());
+    assert_eq!(
+        refused["state"]["notice"],
+        "at most 16 files can be attached"
+    );
+
+    // One that arrived is one the prompt holds: still as many as a prompt
+    // takes, and no room for another.
+    let id = "c".repeat(64);
+    let answer = page.down(&Down::Uploaded {
+        tag: tags[0],
+        session: SESSION.into(),
+        file: uploaded("c", "f0.png", UploadedKind::Media, 1),
+    });
+    assert_eq!(answer["state"]["attachments"].as_array().unwrap().len(), 1);
+    let still = page.act(json!({
+        "type": "start_upload",
+        "session": SESSION,
+        "name": "still-too-many.png",
+    }));
+    assert!(still.get("upload_tag").is_none());
+
+    // Taking one out makes room for the next.
+    page.act(json!({"type": "detach", "session": SESSION, "id": id}));
+    let allowed = page.act(json!({"type": "start_upload", "session": SESSION, "name": "room.png"}));
+    assert!(allowed.get("upload_tag").is_some());
+    assert_eq!(allowed["state"]["uploading"], json!(true));
+}
+
+#[test]
+fn an_upload_refused_by_the_owner_is_no_prompt_returned_to_the_draft() {
+    use lh_session::protocol::WireError;
+
+    let mut page = page([started(1)]);
+    let sent_prompt = page.act(json!({"type": "send", "session": SESSION, "text": "hello"}));
+    let prompt = sent(&sent_prompt, "prompt")[0]["tag"]
+        .as_u64()
+        .expect("a tag");
+
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+
+    let failed = page.down(&Down::Failed {
+        tag,
+        error: WireError::new("UploadFailed", "no room on disk", None),
+    });
+    assert_eq!(failed["state"]["notice"], "shot.png: no room on disk");
+    assert!(
+        failed["refused"].is_null(),
+        "a file that failed is no prompt to send again"
+    );
+    assert_eq!(
+        failed["state"]["pending"]["session"], SESSION,
+        "the prompt in the air is untouched"
+    );
+    assert!(failed["state"].get("attachments").is_none());
+    assert!(failed["state"].get("uploading").is_none());
+
+    // The prompt it was written beside still settles by its own tag.
+    let settled = page.down(&Down::Done { tag: prompt });
+    assert!(settled["state"]["pending"].is_null());
+}
+
+#[test]
+fn an_upload_lands_on_its_own_session_even_when_another_is_shown() {
+    let mut page = among(&["other"]);
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+
+    page.act(json!({"type": "select", "session": "other"}));
+    let answer = page.down(&Down::Uploaded {
+        tag,
+        session: SESSION.into(),
+        file: uploaded("a", "shot.png", UploadedKind::Media, 10),
+    });
+    assert_eq!(answer["state"]["selected"], "other");
+    assert!(
+        answer["state"].get("attachments").is_none(),
+        "another session's file is not this one's"
+    );
+
+    let back = page.act(json!({"type": "select", "session": SESSION}));
+    assert_eq!(back["state"]["selected"], SESSION);
+    assert_eq!(back["state"]["attachments"][0]["name"], "shot.png");
+}
+
+#[test]
+fn a_session_that_leaves_takes_its_files_with_it() {
+    let mut page = page([started(1)]);
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+
+    let gone = page.down(&Down::Gone {
+        sessions: vec![SESSION.into()],
+    });
+    assert_eq!(gone["state"]["notice"], "not sent: the session is gone");
+
+    // The file arriving after the session went is nothing to keep.
+    let late = page.down(&Down::Uploaded {
+        tag,
+        session: SESSION.into(),
+        file: uploaded("a", "shot.png", UploadedKind::Media, 10),
+    });
+    assert!(late["state"].get("attachments").is_none());
+
+    // The same for one the person had already attached: the list holds no
+    // session to send it to, and what was not sent is said.
+    page.down(&briefs(vec![brief(SESSION)]));
+    page.act(json!({"type": "select", "session": SESSION}));
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+    let attached = page.down(&Down::Uploaded {
+        tag,
+        session: SESSION.into(),
+        file: uploaded("b", "shot.png", UploadedKind::Media, 10),
+    });
+    assert_eq!(attached["state"]["attachments"][0]["name"], "shot.png");
+
+    let gone = page.down(&Down::Gone {
+        sessions: vec![SESSION.into()],
+    });
+    assert_eq!(gone["state"]["notice"], "not sent: the session is gone");
+
+    // Back in the list, the session holds none of what was not sent.
+    page.down(&briefs(vec![brief(SESSION)]));
+    let back = page.act(json!({"type": "select", "session": SESSION}));
+    assert!(back["state"].get("attachments").is_none());
+}
+
+#[test]
+fn a_connection_that_went_forgets_the_files_it_was_carrying() {
+    let mut page = page([started(1)]);
+    let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = answer["upload_tag"]
+        .as_u64()
+        .expect("a tag to upload under");
+
+    let lost = page.act(json!({"type": "lost"}));
+    assert!(lost["state"].get("uploading").is_none());
+
+    // A new connection will not answer a file the old one was carrying, and
+    // a prompt is free to go without waiting for it.
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    page.down(&briefs(vec![brief(SESSION)]));
+    page.down(&head_of(SESSION, 0));
+    let late = page.down(&Down::Uploaded {
+        tag,
+        session: SESSION.into(),
+        file: uploaded("a", "shot.png", UploadedKind::Media, 10),
+    });
+    assert!(late["state"].get("attachments").is_none());
+
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
+    assert_eq!(sent(&answer, "prompt").len(), 1);
+    assert!(sent(&answer, "prompt")[0].get("files").is_none());
+}
+
+#[test]
+fn a_cancelled_upload_releases_the_slot_so_sending_unblocks() {
+    let mut page = page([started(1)]);
+    let start = page.act(json!({"type": "start_upload", "session": SESSION, "name": "shot.png"}));
+    let tag = start["upload_tag"].as_u64().expect("a tag to upload under");
+    assert_eq!(start["state"]["uploading"], true);
+
+    let blocked = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
+    assert_eq!(
+        blocked["state"]["notice"],
+        "not sent: a file is still arriving"
+    );
+    assert!(sent(&blocked, "prompt").is_empty());
+
+    let cancelled = page.act(json!({"type": "cancel_upload", "tag": tag}));
+    assert!(cancelled["state"].get("uploading").is_none());
+
+    // Idempotent when called again.
+    let again = page.act(json!({"type": "cancel_upload", "tag": tag}));
+    assert!(again["state"].get("uploading").is_none());
+
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
+    assert_eq!(sent(&answer, "prompt").len(), 1);
 }

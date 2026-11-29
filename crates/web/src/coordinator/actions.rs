@@ -5,11 +5,12 @@
 //! follows from the state it holds, never from what a page says the owner
 //! should hear.
 
-use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror};
-use crate::state::Refused;
+use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror, PendingUpload};
+use crate::{action::ReviewWay, blocks, state::Refused};
 use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
 use lh_session::{
-    protocol::{Loadable, Up, WireError},
+    history::Part,
+    protocol::{Attached, Loadable, Up, WireError},
     record::Seq,
 };
 use lh_view::error_words;
@@ -38,9 +39,11 @@ impl Coordinator {
         }
         self.stopping = false;
         self.asking = None;
+        self.review_focus = None;
         self.selected = session;
         self.roster_dirty = true;
         self.blocks_dirty = true;
+        self.loadable_dirty = true;
 
         if let Some(id) = self.selected.clone() {
             self.mirror_tick = self.mirror_tick.saturating_add(1);
@@ -97,9 +100,13 @@ impl Coordinator {
         Some(self.tag)
     }
 
-    /// Which profiles a new session can be of.
+    /// Which profiles a new session can be of: read once for each
+    /// connection, so that the ones a page unasked offers are the owner's.
     pub(super) fn profiles(&mut self) {
         self.profiles_tag = self.tagged("read", |tag| Up::Profiles { tag });
+        if self.profiles_tag.is_some() {
+            self.profiles_for = Some(self.generation);
+        }
     }
 
     /// A session of `profile`, in `directory` on the owner's machine: empty
@@ -118,8 +125,74 @@ impl Coordinator {
         });
     }
 
-    /// Sends a draft to the session on screen, attaching any `@MOUNT/PATH`
-    /// mentions from the active profile's loadable files.
+    /// Numbers the file `name` a page is to upload for `session`: the page
+    /// sends its bytes under the tag the answer carries, and the owner
+    /// answers them by it.
+    pub(super) fn start_upload(&mut self, session: &str, name: &str) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not attached: there is no connection".into());
+            return;
+        }
+        if !self.briefs.contains_key(session) {
+            self.notice = Some(format!(
+                "not attached: no session {session}: the list is what there is"
+            ));
+            return;
+        }
+        if !lh_core::media::name(name) {
+            self.notice = Some(format!("not attached: {name:?} is not a file name"));
+            return;
+        }
+
+        // What the prompt would carry is what the owner holds and what is
+        // still arriving: the most files one prompt takes is both bounds.
+        let existing = self.attachments.get(session).map_or(0, Vec::len);
+        let arriving = self
+            .uploads
+            .values()
+            .filter(|upload| upload.session == session)
+            .count();
+        if existing.saturating_add(arriving) >= lh_core::media::FILES_LIMIT {
+            self.notice = Some(format!(
+                "at most {} files can be attached",
+                lh_core::media::FILES_LIMIT
+            ));
+            return;
+        }
+
+        self.tag = self.tag.saturating_add(1);
+        self.upload_tag = Some(self.tag);
+        self.uploads.insert(
+            self.tag,
+            PendingUpload {
+                session: session.to_owned(),
+                name: name.to_owned(),
+            },
+        );
+    }
+
+    /// Releases an in-flight upload slot when the browser POST fails before
+    /// reaching the owner; idempotent if the tag already finished.
+    pub(super) fn cancel_upload(&mut self, tag: u64) {
+        self.uploads.remove(&tag);
+    }
+
+    /// Takes the file `id` out of what a prompt of `session` would carry:
+    /// the owner still holds it, and nothing is sent.
+    pub(super) fn detach(&mut self, session: &str, id: &str) {
+        let Some(files) = self.attachments.get_mut(session) else {
+            return;
+        };
+        let at = files.iter().position(|file| file.id == id);
+
+        if let Some(at) = at {
+            files.remove(at);
+        }
+    }
+
+    /// Sends a draft to the session on screen, with any `@MOUNT/PATH`
+    /// mentions of the active profile's loadable files and every file the
+    /// person attached to it.
     pub(super) fn send_prompt(&mut self, session: &str, text: String) {
         if self.connection != Connection::Online || !self.ready() {
             self.notice = Some("not sent: the session is not connected".into());
@@ -129,6 +202,17 @@ impl Coordinator {
             self.notice = Some("not sent: that is not the session on screen".into());
             return;
         }
+        if self
+            .uploads
+            .values()
+            .any(|upload| upload.session == session)
+        {
+            self.notice = Some("not sent: a file is still arriving".into());
+            return;
+        }
+        // The owner takes no prompt without words, however many files it
+        // carries: `lh_session`'s admission (`fold.rs:check_input`) refuses
+        // an empty `text` before it reads `files`.
         if text.trim().is_empty() {
             self.notice = Some("not sent: nothing was written".into());
             return;
@@ -142,7 +226,21 @@ impl Coordinator {
             return;
         }
 
+        let attached = self.attachments.remove(session).unwrap_or_default();
+        let files: Vec<Attached> = attached
+            .iter()
+            .map(|file| Attached {
+                id: file.id.clone(),
+                name: file.name.clone(),
+            })
+            .collect();
+
         let Some(hot) = self.mirrors.get_mut(session) else {
+            // Nothing was sent, so the files stay the person's to send.
+            if !attached.is_empty() {
+                self.attachments.insert(session.to_owned(), attached);
+            }
+
             return;
         };
         let session_profile = &hot.mirror.glance.profile;
@@ -155,7 +253,7 @@ impl Coordinator {
         let (key, generation) = (self.key, self.generation);
         let up = hot
             .mirror
-            .send_prompt(&mut self.tag, key, text, load, generation);
+            .send_prompt(&mut self.tag, key, text, load, files, generation);
         self.send(up);
         self.submitted = true;
     }
@@ -240,7 +338,91 @@ impl Coordinator {
         if let Some(hot) = self.mirrors.get_mut(&asking.session) {
             hot.mirror.mark_answered(asking.wire);
         }
+        self.review_focus = None;
         self.stopping = false;
+    }
+
+    /// Steps the approval queue beneath the session on screen, if the
+    /// control is the one showing now: to the one after it, or to the one
+    /// before it. Nothing is sent: what the person answers is the one shown,
+    /// and the token is the one they looked at.
+    pub(super) fn review(&mut self, session: &str, token: &str, way: ReviewWay) {
+        let fresh = self.asking().is_some_and(|asking| {
+            self.selected.as_deref() == Some(session) && asking.out.token == token
+        });
+
+        if !fresh {
+            self.notice = Some("that approval is out of date: read it again".into());
+            return;
+        }
+
+        let items = self.approval_queue();
+        let total = items.len();
+
+        if total <= 1 {
+            self.notice = Some("no other approval is waiting".into());
+            return;
+        }
+
+        let idx = self.review_index(&items);
+        let next = match way {
+            ReviewWay::Next => (idx + 1) % total,
+            ReviewWay::Prev => (idx + total - 1) % total,
+        };
+        let focus = (items[next].session.to_owned(), items[next].call.id.clone());
+
+        self.review_focus = Some(focus);
+    }
+
+    /// Sends the queued prompts of the session on screen into the turn
+    /// running now.
+    pub(super) fn steer(&mut self, session: &str) {
+        if self.selected.as_deref() != Some(session) || !self.ready() {
+            return;
+        }
+        if self.asking().is_some() {
+            self.notice = Some("decide the pending approval first".into());
+            return;
+        }
+        if self.current_mirror().glance.queue.is_empty() {
+            self.notice = Some("nothing is queued to send now".into());
+            return;
+        }
+
+        self.send(Up::Steer {
+            session: session.to_owned(),
+        });
+    }
+
+    /// Goes back to before the prompt `block` names, once the person
+    /// confirms: the control the transcript draws on a prompt of this
+    /// session.
+    pub(super) fn rewind_block(&mut self, session: &str, block: &str) {
+        if self.selected.as_deref() != Some(session) || !self.ready() {
+            return;
+        }
+        if self.current_mirror().status.is_some() {
+            self.notice = Some("a turn runs: rewind when it ends".into());
+            return;
+        }
+
+        // The context a rewind keeps is what was there before the prompt.
+        let prompt = blocks::named(block).filter(|id| id.part == Part::User);
+        let Some(to) = prompt.and_then(|id| id.seq.checked_sub(1)) else {
+            self.notice = Some("not rewound: that is not a prompt".into());
+            return;
+        };
+        let points = lh_view::prompts(self.current_mirror().history().nodes());
+        let Some(text) = points
+            .into_iter()
+            .find(|(at, _)| *at == to)
+            .map(|(_, text)| text.to_owned())
+        else {
+            self.notice = Some("not rewound: that is no point of the session shown".into());
+            return;
+        };
+
+        self.rewind_confirm(session, to, &text);
     }
 
     /// Asks the session to go on with the turn that failed or was stopped,

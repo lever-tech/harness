@@ -1,5 +1,5 @@
 //! The outline, drawn as text: a row is its indent, its glyph and its line.
-use lh_view::outline::{Block, Content, Glyph, Hit, Outline, Part, Shape, Step};
+use lh_view::outline::{Block, Content, Glyph, Hit, Outline, Part, Shape};
 use std::{cell::Cell, collections::BTreeMap};
 
 #[derive(Default)]
@@ -75,15 +75,8 @@ impl Tree {
         self.lay();
     }
 
-    fn step(&mut self, step: Step) {
-        self.outline.step(step);
-        self.lay();
-    }
-
-    fn click(&mut self, x: usize, y: usize) {
-        if let Some(Hit::Fold(key)) = self.outline.hit(x, y) {
-            self.toggle(key);
-        }
+    fn hit(&self, x: usize, y: usize) -> Option<Hit<u32>> {
+        self.outline.hit(x, y)
     }
 
     fn screen(&self) -> Vec<String> {
@@ -102,15 +95,8 @@ impl Tree {
                 let glyph_width = if glyph.is_empty() { 0 } else { 2 };
                 let indent = " ".repeat(row.gutter().saturating_sub(glyph_width));
                 let line = row.line().map(String::as_str).unwrap_or_default();
-                let cursor = match row.key.is_some()
-                    && self.outline.cursor() == row.key
-                    && row.part != Part::Gap
-                {
-                    true => " <",
-                    false => "",
-                };
 
-                format!("{indent}{glyph}{line}{cursor}")
+                format!("{indent}{glyph}{line}")
             })
             .collect()
     }
@@ -167,10 +153,24 @@ fn a_group_and_its_child_have_separate_disclosure_targets() {
     let mut tree = turn(20);
     tree.toggle(4);
 
-    // The outer header and the nested disclosure act independently.
-    assert_eq!(tree.outline.hit(2, 4), Some(Hit::Fold(4)));
-    assert_eq!(tree.outline.hit(0, 2), Some(Hit::Fold(2)));
-    tree.click(0, 2);
+    // The outer header and the nested disclosure are separate blocks: a
+    // press anywhere on a head row names the block it belongs to.
+    let on_call = Hit {
+        key: 4,
+        part: Part::Head(0),
+        column: 0,
+    };
+    assert_eq!(tree.hit(2, 4), Some(on_call));
+    assert_eq!(
+        tree.hit(0, 2),
+        Some(Hit {
+            key: 2,
+            part: Part::Head(0),
+            column: 0
+        })
+    );
+
+    tree.toggle(2);
     assert_eq!(
         tree.screen(),
         [
@@ -183,29 +183,32 @@ fn a_group_and_its_child_have_separate_disclosure_targets() {
         ]
     );
 
-    tree.click(1, 2);
+    // The call kept its own fold: opening the group shows it open again.
+    tree.toggle(2);
     assert_eq!(
         tree.screen()[2..6],
         ["▾ 3 calls", "  ▸ ls", "  ▾ pwd", "  │ /tmp"],
         "the call stayed open"
     );
 
-    // Past the glyph, a row is its block's.
-    let on_line = Hit::Block {
-        key: 3,
-        part: Part::Head(0),
-        column: 1,
-    };
-    assert_eq!(tree.outline.hit(5, 3), Some(on_line));
+    // Past the glyph, a row is still its block's.
     assert_eq!(
-        tree.outline.hit(0, 0),
-        Some(Hit::Block {
+        tree.hit(5, 3),
+        Some(Hit {
+            key: 3,
+            part: Part::Head(0),
+            column: 1
+        })
+    );
+    assert_eq!(
+        tree.hit(0, 0),
+        Some(Hit {
             key: 1,
             part: Part::Head(0),
             column: 0
         })
     );
-    assert_eq!(tree.outline.hit(0, 1), None, "a gap is nothing");
+    assert_eq!(tree.hit(0, 1), None, "a gap is nothing");
 }
 
 #[test]
@@ -218,26 +221,30 @@ fn a_leaf_at_the_edge_folds_itself() {
 
     assert_eq!(tree.screen(), ["why?", "", "▸ thought"]);
 
-    tree.click(0, 2);
+    tree.toggle(2);
     assert_eq!(
         tree.screen(),
         ["why?", "", "▾ thought", "│ because", "│ of this"]
     );
 
-    // The rail beside the body is no glyph: it folds nothing.
-    tree.click(0, 4);
+    // The rail beside the body is a body row: a press there is not a head.
     assert_eq!(
-        tree.screen(),
-        ["why?", "", "▾ thought", "│ because", "│ of this"]
+        tree.hit(0, 4),
+        Some(Hit {
+            key: 2,
+            part: Part::Body(1),
+            column: 0
+        })
     );
 
-    tree.click(0, 2);
+    tree.toggle(2);
     assert_eq!(tree.screen(), ["why?", "", "▸ thought"]);
 }
 
-/// Neither a branch nor a rail is a disclosure.
+/// Neither a branch nor a rail is a disclosure: a head row names its block
+/// and a body row its line, whatever stands in the gutter.
 #[test]
-fn branches_and_rails_fold_nothing() {
+fn branches_and_rails_name_the_block_below_them() {
     let mut tree = Tree::new(20);
     tree.add(1, 0, GROUP, &["3 steps"]);
     tree.add(2, 1, Shape::Plain, &["read", "the file"]);
@@ -249,24 +256,28 @@ fn branches_and_rails_fold_nothing() {
         ["▾ 3 steps", "  ├ read", "  │ the file", "  ▸ shell"]
     );
 
-    assert!(matches!(
-        tree.outline.hit(2, 1),
-        Some(Hit::Block { key: 2, .. })
-    ));
     assert_eq!(
-        tree.outline.hit(2, 2),
-        Some(Hit::Block {
+        tree.hit(2, 1),
+        Some(Hit {
+            key: 2,
+            part: Part::Head(0),
+            column: 0
+        })
+    );
+    assert_eq!(
+        tree.hit(2, 2),
+        Some(Hit {
             key: 2,
             part: Part::Head(1),
             column: 0
         })
     );
 
-    tree.click(2, 2);
-    tree.click(2, 1);
-    assert_eq!(tree.screen()[0], "▾ 3 steps");
-
-    tree.click(0, 0);
+    // A branch folds nothing by itself: the block's own head is where its
+    // fold is reached.
+    assert!(tree.outline.is_open(&tree.blocks[0]));
+    assert!(!tree.outline.is_open(&tree.blocks[2]));
+    tree.toggle(1);
     assert_eq!(tree.screen(), ["▸ 3 steps"]);
 }
 
@@ -333,13 +344,13 @@ fn what_is_folded_stays_where_it_was_on_screen() {
     );
 
     // The list closes onto the row its first line was on.
-    tree.click(0, 2);
+    tree.toggle(2);
     assert_eq!(
         &tree.screen()[0..5],
         ["list the files", "", "▸ 3 calls", "", "two files,"]
     );
 
-    tree.click(0, 2);
+    tree.toggle(2);
     assert_eq!(
         &tree.screen()[0..6],
         [
@@ -374,37 +385,6 @@ fn folds_and_pins_outlive_what_is_read_in_above() {
 }
 
 #[test]
-fn the_cursor_walks_blocks_and_brings_them_on_screen() {
-    let mut tree = turn(4);
-
-    // The first step up starts from the last block on screen.
-    tree.step(Step::Up);
-    assert_eq!(
-        tree.screen(),
-        ["  ▸ wc -l a", "", "two files, <", "in /tmp <"]
-    );
-
-    tree.step(Step::Up);
-    tree.step(Step::Up);
-    assert_eq!(
-        tree.screen(),
-        ["  ▸ pwd <", "  ▸ wc -l a", "", "two files,"]
-    );
-
-    // Out of the list: it closes, and holds the cursor.
-    tree.step(Step::Out);
-    assert_eq!(tree.outline.cursor(), Some(2));
-    assert!(tree.screen().contains(&"▸ 3 calls <".to_owned()));
-
-    tree.step(Step::First);
-    assert_eq!(tree.screen()[0], "list the files <");
-
-    tree.step(Step::Last);
-    assert_eq!(tree.screen().last().unwrap(), "in /tmp <");
-    assert!(tree.outline.follows());
-}
-
-#[test]
 fn lines_are_asked_for_once_until_they_change() {
     let mut tree = turn(20);
     let asked = tree.text.asked.get();
@@ -423,63 +403,85 @@ fn lines_are_asked_for_once_until_they_change() {
     assert_eq!(tree.text.asked.get(), asked + 1 + 6);
 }
 
-/// Direct selection reveals a named block without changing its fold.
+/// Showing a block puts its head at the top of the screen, whatever its fold,
+/// and an unknown key changes nothing.
 #[test]
-fn go_selects_a_known_block_and_ignores_an_unknown_one() {
+fn show_puts_a_known_block_at_the_top_and_ignores_an_unknown_one() {
     let mut tree = turn(3);
 
-    tree.outline.go(1);
+    tree.outline.show(1);
     tree.lay();
-    assert_eq!(tree.outline.cursor(), Some(1));
-    assert_eq!(tree.screen()[0], "list the files <");
+    assert_eq!(tree.outline.top(), 0);
+    assert_eq!(tree.outline.here(), Some(1));
+    assert_eq!(tree.screen()[0], "list the files");
 
-    tree.outline.go(5);
+    tree.outline.show(5);
     tree.lay();
-    assert_eq!(tree.outline.cursor(), Some(5));
-    assert!(tree.screen().iter().any(|line| line == "  ▸ wc -l a <"));
+    assert_eq!(tree.outline.here(), Some(5));
+    assert_eq!(tree.screen()[0], "  ▸ wc -l a");
     assert!(!tree.screen().iter().any(|line| line.contains("/tmp")));
 
-    let before = tree.screen();
-    tree.outline.go(99);
+    let before = tree.outline.top();
+    tree.outline.show(99);
     tree.lay();
-    assert_eq!(tree.outline.cursor(), Some(5));
-    assert_eq!(tree.screen(), before);
+    assert_eq!(tree.outline.top(), before);
+    assert_eq!(tree.outline.here(), Some(5));
 }
 
-/// Closing a list hides its children, but never loses the selected place.
+/// The first block of the screen is what a person is reading: a blank row
+/// between two blocks is nobody's.
 #[test]
-fn a_cursor_hidden_by_a_closed_list_stays_on_its_summary() {
-    let mut tree = turn(4);
-    tree.toggle(4);
-    tree.outline.go(4);
+fn here_is_the_first_block_on_screen_past_a_gap() {
+    let mut tree = Tree::new(2);
+    tree.add(1, 0, Shape::Plain, &["why?"]);
+    tree.add(2, 0, Shape::Plain, &["because"]);
     tree.lay();
 
-    // The list closes around the cursor: the list has it.
-    tree.toggle(2);
-    assert_eq!(tree.outline.cursor(), Some(2));
-    assert!(tree.screen().iter().any(|line| line == "▸ 3 calls <"));
+    // Rows: "why?", the blank row between two blocks, "because".
+    tree.outline.show(2);
+    tree.lay();
+    assert_eq!(tree.screen(), ["", "because"]);
+    assert_eq!(tree.outline.here(), Some(2));
 
-    // It opens again: the selected summary can close it without another step.
-    tree.toggle(2);
-    assert_eq!(tree.outline.cursor(), Some(2));
-    assert!(tree.screen().iter().any(|line| line == "▾ 3 calls <"));
+    // Nothing on screen at all is nothing here.
+    let empty = Outline::<u32, String>::default();
+    assert_eq!(empty.here(), None);
 }
 
-/// Forgetting the folds puts every block back as its shape says, in place.
+/// Closing a list hides its children: the summary stands where the pinned
+/// child was, so the place is never lost.
 #[test]
-fn forgetting_the_folds_keeps_the_cursor_on_its_screen_row() {
+fn a_pin_hidden_by_a_closed_list_stays_on_its_summary() {
     let mut tree = turn(4);
     tree.toggle(4);
-    tree.outline.go(4);
+    tree.outline.show(4);
     tree.lay();
-    let row = |tree: &Tree| tree.screen().iter().position(|line| line.ends_with(" <"));
-    let at = row(&tree);
-    assert!(tree.screen().iter().any(|line| line == "  │ /tmp <"));
+    assert_eq!(tree.screen()[0], "  ▾ pwd");
+
+    tree.toggle(2);
+    assert_eq!(tree.outline.here(), Some(2));
+    assert_eq!(tree.screen()[0], "▸ 3 calls");
+
+    tree.toggle(2);
+    assert_eq!(tree.outline.here(), Some(2));
+    assert_eq!(tree.screen()[0], "▾ 3 calls");
+}
+
+/// Forgetting the folds puts every block back as its shape says, and the
+/// block at the top of the screen stays at the top.
+#[test]
+fn forgetting_the_folds_keeps_the_reading_place() {
+    let mut tree = turn(4);
+    tree.toggle(4);
+    tree.outline.show(4);
+    tree.lay();
+    assert_eq!(tree.screen()[0], "  ▾ pwd");
+    assert!(tree.screen().iter().any(|line| line == "  │ /tmp"));
 
     tree.outline.unfold();
     tree.lay();
-    assert_eq!(tree.outline.cursor(), Some(4));
-    assert_eq!(row(&tree), at);
+    assert_eq!(tree.outline.here(), Some(4));
+    assert_eq!(tree.screen()[0], "  ▸ pwd");
     assert!(!tree.screen().iter().any(|line| line.contains("/tmp")));
 }
 
@@ -588,7 +590,7 @@ fn history_reserves_one_empty_row_only_at_the_end() {
 }
 
 #[test]
-fn header_rows_scroll_with_the_tree_and_cannot_be_selected() {
+fn header_rows_scroll_with_the_tree_and_are_never_hit() {
     let mut tree = turn(5);
     tree.outline = tree.outline.with_tail_space();
     let header = || vec!["logo 1".to_owned(), "logo 2".to_owned()];
@@ -604,8 +606,7 @@ fn header_rows_scroll_with_the_tree_and_cannot_be_selected() {
             .collect::<Vec<_>>(),
         ["logo 1", "logo 2"]
     );
-    empty.step(Step::Down);
-    assert_eq!(empty.cursor(), None);
+    assert_eq!(empty.here(), None);
     assert_eq!(empty.hit(0, 0), None);
 
     // Tree with header: following scrolls the header off the top as rows exceed height.
@@ -624,10 +625,11 @@ fn header_rows_scroll_with_the_tree_and_cannot_be_selected() {
     assert_eq!(tree.outline.hit(0, 0), None);
     assert_eq!(tree.outline.hit(0, 1), None);
     assert_eq!(tree.outline.hit(0, 2), None);
-    assert!(matches!(
-        tree.outline.hit(0, 3),
-        Some(Hit::Block { key: 1, .. })
-    ));
+    assert_eq!(
+        tree.outline.hit(0, 3).map(|hit| (hit.key, hit.part)),
+        Some((1, Part::Head(0)))
+    );
+    assert_eq!(tree.outline.here(), Some(1));
 
     tree.add(99, 0, Shape::Plain, &["later"]);
     tree.outline
@@ -638,164 +640,20 @@ fn header_rows_scroll_with_the_tree_and_cannot_be_selected() {
         ["logo 1", "logo 2", "", "list the files"]
     );
 
-    // Stepping to First from the bottom selects block 1 and shows the header when both fit.
+    // The beginning of the history keeps the header on screen when it fits.
     tree.outline.follow();
     assert!(tree.outline.top() > 0);
-    tree.outline.step(Step::First);
-    assert_eq!(tree.outline.cursor(), Some(1));
+    tree.outline.start();
     assert_eq!(tree.outline.top(), 0);
     assert_eq!(
         &tree.screen()[..4],
-        ["logo 1", "logo 2", "", "list the files <"]
+        ["logo 1", "logo 2", "", "list the files"]
     );
 }
 
 #[test]
-fn painted_selection_marks_only_the_gutter_and_preserves_paper_and_styles() {
-    use lh_front::{Line, line::Style, width::columns};
-    use lh_view::paint::paint;
-
-    struct Styled;
-
-    impl Content<u8> for Styled {
-        type Line = Line;
-
-        fn head(&self, key: &u8, _: usize) -> Vec<Line> {
-            match key {
-                1 => vec![Line::new(Style::Prompt, "asked").on(Some(Style::Paper))],
-                2 => vec![
-                    Line::new(Style::Text, "group"),
-                    Line::new(Style::Code, "more"),
-                ],
-                3 => vec![
-                    Line::new(Style::Text, "child"),
-                    Line::new(Style::Code, "cont"),
-                ],
-                4 => vec![
-                    Line::new(Style::Text, "leaf"),
-                    Line::new(Style::Muted, "tail"),
-                ],
-                _ => vec![Line::new(Style::Text, "plain")],
-            }
-        }
-
-        fn body(&self, _: &u8, _: usize) -> Vec<Line> {
-            vec![Line::new(Style::Muted, "body")]
-        }
-    }
-
-    let blocks = [
-        Block {
-            key: 1,
-            depth: 0,
-            shape: Shape::Plain,
-            stamp: 0,
-        },
-        Block {
-            key: 2,
-            depth: 0,
-            shape: Shape::Group { open: true },
-            stamp: 0,
-        },
-        Block {
-            key: 3,
-            depth: 1,
-            shape: Shape::Leaf { open: true },
-            stamp: 0,
-        },
-        Block {
-            key: 4,
-            depth: 0,
-            shape: Shape::Leaf { open: false },
-            stamp: 0,
-        },
-    ];
-    let mut outline = Outline::default();
-    outline.lay(&blocks, &Styled, 40, 12);
-
-    // Selecting a top-level papered prompt preserves its paper, foreground style,
-    // and exact column without shifting, while dimming unfocused rows.
-    outline.go(1);
-    let screen = paint(&outline, 12, true);
-    assert_eq!(screen[0].paper, Some(Style::Paper));
-    assert_eq!(screen[0].text(), "asked");
-    assert!(!screen[0].dim);
-    assert!(screen[0].spans.contains(&(Style::Prompt, "asked".into())));
-    assert!(screen[2].dim);
-    assert!(screen[4].dim);
-    assert!(
-        screen
-            .iter()
-            .all(|line| line.paper != Some(Style::Selection))
-    );
-    assert!(
-        screen
-            .iter()
-            .flat_map(|line| &line.spans)
-            .all(|(style, _)| *style != Style::Selection)
-    );
-
-    // Selecting a depth-1 open leaf keeps its chrome gutter and content spans
-    // intact while dimming every other row.
-    outline.go(3);
-    let screen = paint(&outline, 12, true);
-    assert_eq!(screen[4].text(), "  ▾ child");
-    assert_eq!(screen[5].text(), "  │ cont");
-    assert_eq!(screen[6].text(), "  │ body");
-    assert_eq!(screen[4].spans[0], (Style::Chrome, "  ▾ ".into()));
-    assert_eq!(screen[4].spans[1], (Style::Text, "child".into()));
-    assert_eq!(screen[5].spans[1], (Style::Code, "cont".into()));
-    assert_eq!(screen[6].spans[1], (Style::Muted, "body".into()));
-    assert!(!screen[4].dim);
-    assert!(!screen[5].dim);
-    assert!(!screen[6].dim);
-    assert_eq!(screen[2].spans[0], (Style::Chrome, "▾ ".into()));
-    assert!(screen[0].dim);
-    assert!(screen[2].dim);
-
-    // Selecting a depth-0 closed leaf keeps its chrome gutter and continuation
-    // indent untouched while dimming other blocks.
-    outline.go(4);
-    let screen = paint(&outline, 12, true);
-    assert_eq!(screen[8].text(), "▸ leaf");
-    assert_eq!(screen[9].text(), "  tail");
-    assert_eq!(screen[8].spans[0], (Style::Chrome, "▸ ".into()));
-    assert_eq!(screen[8].spans[1], (Style::Text, "leaf".into()));
-    assert_eq!(screen[9].spans[0], (Style::Chrome, "  ".into()));
-    assert_eq!(screen[9].spans[1], (Style::Muted, "tail".into()));
-    assert!(!screen[8].dim);
-    assert!(!screen[9].dim);
-    assert!(screen[0].dim);
-
-    // Unfocused paint clears dimming across all rows.
-    let unfocused = paint(&outline, 12, false);
-    assert_eq!(unfocused[8].spans[0], (Style::Chrome, "▸ ".into()));
-    assert_eq!(unfocused[9].text(), "  tail");
-    assert!(unfocused.iter().all(|line| !line.dim));
-
-    // Narrow screen with gutter == 1 keeps its space indent and preserves width.
-    outline.lay(&blocks, &Styled, 2, 12);
-    outline.go(4);
-    let narrow = paint(&outline, 12, true);
-    let selected_rows: Vec<_> = outline
-        .screen()
-        .iter()
-        .zip(&narrow)
-        .filter(|(row, _)| row.key == Some(4) && row.part != Part::Gap)
-        .collect();
-    assert!(!selected_rows.is_empty());
-    for (row, line) in selected_rows {
-        assert_eq!(row.gutter(), 1);
-        assert_eq!(line.spans[0], (Style::Chrome, " ".into()));
-        assert_eq!(columns(&line.spans[0].1), 1);
-        assert!(!line.dim);
-    }
-}
-
-#[test]
-fn focusing_exact_width_plain_block_at_bottom_does_not_rewrap() {
+fn showing_an_exact_width_plain_block_at_the_bottom_does_not_rewrap() {
     use lh_front::{Line, line::Style};
-    use lh_view::paint::paint;
 
     struct ExactWidth;
 
@@ -841,23 +699,21 @@ fn focusing_exact_width_plain_block_at_bottom_does_not_rewrap() {
     // while block 3 sits below (so outline is pinned, not following).
     let mut outline = Outline::default();
     outline.lay(&blocks, &ExactWidth, 10, 3);
-    outline.go(1);
-    outline.go(2);
+    outline.show(1);
+    outline.show(2);
     assert!(!outline.follows());
     assert_eq!(outline.screen().len(), 3);
-    assert_eq!(outline.screen()[2].key, Some(2));
+    assert_eq!(outline.screen()[0].key, Some(2));
 
-    // Focusing block 2 keeps exact-width text on a single row and dims block 1.
+    // Laying out again keeps the block at the top, its text on one row.
     outline.lay(&blocks, &ExactWidth, 10, 3);
-    let painted = paint(&outline, 3, true);
-    assert_eq!(painted[0].text(), "first");
-    assert!(painted[0].dim);
-    assert_eq!(painted[2].text(), "abcdefghij");
-    assert!(!painted[2].dim);
+    assert_eq!(outline.screen()[0].key, Some(2));
+    assert_eq!(outline.screen()[0].part, Part::Head(0));
+    assert_eq!(outline.here(), Some(2));
 }
 
 #[test]
-fn reveal_with_tail_space_keeps_head_of_viewport_tall_final_block_visible() {
+fn revealing_with_tail_space_keeps_the_head_of_a_tall_final_block_visible() {
     use lh_front::line::{Line, Style};
 
     struct Tall;
@@ -896,10 +752,13 @@ fn reveal_with_tail_space_keeps_head_of_viewport_tall_final_block_visible() {
 
     let mut outline = Outline::default().with_tail_space();
     outline.lay(&blocks, &Tall, 20, 4);
-    outline.go(1);
-    outline.go(2);
+    outline.show(1);
+    outline.show(2);
 
+    // A block taller than the screen shows its head: the top of it is the
+    // block, not whatever row of it happens to be last.
     assert!(!outline.follows());
     assert_eq!(outline.screen()[0].key, Some(2));
     assert_eq!(outline.screen()[0].part, Part::Head(0));
+    assert_eq!(outline.here(), Some(2));
 }

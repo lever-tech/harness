@@ -3,14 +3,16 @@ use super::{Env, calendar, table};
 use lh_core::usage::{Rate, dollars};
 use lh_front::{
     Line,
-    line::{Row, RowKind, Style, tokens},
+    line::{Cell, Row, RowKind, Span, Style, tokens},
     markdown::Blocks,
+    source::{Place, RowSource},
     width::columns,
 };
 use lh_session::{
     history::{Edited, End, Turn},
     record::{Done, EditKind, Outcome},
 };
+use std::sync::Arc;
 
 /// Wrap escaped spans and enforce the bound even for an overwide grapheme.
 pub(super) fn wrap(line: &Line, width: usize) -> Vec<Line> {
@@ -20,27 +22,79 @@ pub(super) fn wrap(line: &Line, width: usize) -> Vec<Line> {
         .collect()
 }
 
-/// Preserve source line breaks, escaping control bytes before wrapping.
-pub(super) fn text(text: &str, style: Style, width: usize) -> Vec<Line> {
+/// Whether the row draws text of its own: the name of a row that draws
+/// nothing takes no columns, so it is no text at all.
+fn says(line: &Line) -> bool {
+    line.spans
+        .iter()
+        .any(|span| span.slot.is_some() && !span.text.is_empty())
+}
+
+/// Wrap a row to `width`, keeping whole a row whose own text draws nothing.
+///
+/// Clipping folds away an empty span, and an empty span is how a row that
+/// draws nothing is still named: a blank line inside a fence, a quoted blank
+/// line, a marker with no words after it. A copy reaches them by that name
+/// and keeps the line it stands for.
+fn keep(line: Line, width: usize) -> Vec<Line> {
+    match says(&line) {
+        true => wrap(&line, width),
+        false => vec![line],
+    }
+}
+
+/// The same for a row that wraps under a hanging indent, as a list item does.
+fn keep_indent(line: Line, width: usize, hang: usize) -> Vec<Line> {
+    match says(&line) {
+        true => line
+            .wrap_indent(width, hang)
+            .into_iter()
+            .map(|line| line.clip(width))
+            .collect(),
+        false => vec![line],
+    }
+}
+
+/// The name the next logical row of one block part takes. Every producer of
+/// that part is handed the same counter, so no two rows of one `(key, part)`
+/// ever share a name, however many of them a block is made of.
+pub(super) fn take(next: &mut u32) -> u32 {
+    let at = *next;
+    *next += 1;
+
+    at
+}
+
+/// Preserve source line breaks, escaping control bytes before wrapping. Each
+/// source line is one logical row, named in reading order.
+pub(super) fn text(text: &str, style: Style, width: usize, next: &mut u32) -> Vec<Line> {
     if text.is_empty() {
         return Vec::new();
     }
 
     text.split('\n')
-        .flat_map(|raw| wrap(&Line::new(style, raw), width))
+        .flat_map(|raw| {
+            let line = named(Line::new(style, raw), None, next).1;
+            // A blank source line draws nothing, and clipping it would drop
+            // the name a copy finds it by: it keeps the row it is.
+            match line.text().is_empty() {
+                true => vec![line],
+                false => wrap(&line, width),
+            }
+        })
         .collect()
 }
 
 /// What a person wrote, standing on the ground a message of theirs has.
-pub(super) fn words(written: &str, width: usize) -> Vec<Line> {
-    text(written, Style::Prompt, width)
+pub(super) fn words(written: &str, width: usize, next: &mut u32) -> Vec<Line> {
+    text(written, Style::Prompt, width, next)
         .into_iter()
         .map(|line| line.on(Some(Style::Paper)))
         .collect()
 }
 
 /// Render markdown through the front's parser, without a second view model.
-pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
+pub(super) fn markdown(text: &str, width: usize, next: &mut u32) -> Vec<Line> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -50,6 +104,7 @@ pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
         lines: Vec::new(),
         cells: Vec::new(),
         width,
+        next,
     };
 
     for raw in text.split('\n') {
@@ -59,12 +114,16 @@ pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
             Err(_) => {
                 layout.add(parser.flush());
                 layout.flush();
-                layout.lines.extend(self::text(raw, Style::Text, width));
+                let Markdown {
+                    lines, width, next, ..
+                } = &mut layout;
+                lines.extend(self::text(raw, Style::Text, *width, next));
             }
         }
         if blank {
             layout.flush();
-            layout.lines.push(Line::default());
+            let line = layout.blank();
+            layout.lines.push(line);
         }
     }
 
@@ -73,75 +132,216 @@ pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
     layout.lines
 }
 
-struct Markdown {
+struct Markdown<'a> {
     lines: Vec<Line>,
     cells: Vec<Row>,
     width: usize,
+    next: &'a mut u32,
 }
 
-impl Markdown {
+impl Markdown<'_> {
     fn add(&mut self, rows: Vec<Row>) {
         for row in rows {
             if matches!(row.kind, RowKind::Table { .. }) {
                 self.cells.push(row);
             } else {
                 self.flush();
-                self.lines.extend(markdown_row(row, self.width));
+                self.lines
+                    .extend(markdown_row(row, self.width, 0, 0, self.next));
             }
         }
     }
 
     fn flush(&mut self) {
-        if let Some(table) = table::boxed(&self.cells, self.width) {
-            self.lines.extend(table);
-            self.cells.clear();
-        } else {
-            let width = self.width;
-            self.lines.extend(
-                self.cells
-                    .drain(..)
-                    .flat_map(|row| markdown_row(row, width)),
-            );
+        if self.cells.is_empty() {
+            return;
         }
+
+        let held = table_columns(&self.cells);
+        let width = self.width;
+        if let Some(lines) = table::boxed(&self.cells, width, self.next) {
+            self.cells.clear();
+            self.lines.extend(lines);
+            return;
+        }
+
+        // No box fits: the same cells, one row each, in table order.
+        for (at, row) in std::mem::take(&mut self.cells).into_iter().enumerate() {
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            let lines = markdown_row(row, width, at, held, self.next);
+            self.lines.extend(lines);
+        }
+    }
+
+    /// A blank source line inside a block: it draws nothing, and copies as
+    /// the paragraph break it is.
+    fn blank(&mut self) -> Line {
+        invisible(
+            Line::default(),
+            Some(RowSource::blank()),
+            Place::Blank,
+            self.next,
+        )
     }
 }
 
-/// Materialize the structural markers not stored in a markdown row's spans.
-fn markdown_row(row: Row, width: usize) -> Vec<Line> {
-    if let RowKind::List { depth, marker, .. } = row.kind {
-        let prefix = format!("{}{marker} ", "  ".repeat(usize::from(depth)));
-        let indent = usize::from(depth) * 2 + columns(&marker) + 1;
-        let mut line = Line::new(Style::Marker, &prefix);
-        line.spans.extend(row.line.spans);
+/// The columns a table has: its longest row's cells, so the box and the
+/// narrow fallback emit the same table at any width.
+fn table_columns(rows: &[Row]) -> u32 {
+    let most = rows
+        .iter()
+        .map(|row| match &row.kind {
+            RowKind::Table { cells, .. } => cells.len(),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
 
-        return line
-            .wrap_indent(width, indent)
-            .into_iter()
-            .map(|line| line.clip(width))
-            .collect();
-    }
+    u32::try_from(most).unwrap_or(u32::MAX)
+}
 
-    let line = match row.kind {
+/// Draw one parsed row, naming it (and every cell it holds) in reading order.
+/// `at` is its place in its table, and `held` how many columns that table has.
+fn markdown_row(row: Row, width: usize, at: u32, held: u32, next: &mut u32) -> Vec<Line> {
+    let Row {
+        kind, line, source, ..
+    } = row;
+
+    let line = match kind {
+        RowKind::List { indent, marker, .. } => {
+            let prefix = format!("{}{marker} ", " ".repeat(usize::from(indent)));
+            let hang = usize::from(indent) + columns(&marker) + 1;
+            let (row, content) = named(line, source, next);
+            // The marker is drawn, not written here: it stays chrome, and the
+            // row's own text keeps the columns a copy reads. A marker with no
+            // words after it draws nothing, and is named all the same.
+            let mut drawn = Line::new(Style::Marker, &prefix);
+            drawn.spans.extend(content.spans);
+
+            return keep_indent(named_only(drawn, &row), width, hang);
+        }
         RowKind::Quote => {
-            let mut line = Line::new(Style::Muted, "  ");
-            line.spans.extend(row.line.spans);
-            line
+            let (row, content) = named(line, source, next);
+            let mut drawn = Line::new(Style::Muted, "  ");
+            drawn.spans.extend(content.spans);
+
+            named_only(drawn, &row)
         }
-        RowKind::Rule => Line::new(Style::Chrome, &"─".repeat(width)),
-        RowKind::Table { cells, .. } => {
-            let mut line = Line::default();
-            for (index, cell) in cells.into_iter().enumerate() {
-                if index > 0 {
-                    line = line.and(Style::Chrome, " │ ".into());
-                }
-                line.spans.extend(cell.line.spans);
+        RowKind::Rule => {
+            let mut drawn = wrap(&Line::new(Style::Chrome, &"─".repeat(width)), width);
+            let first = match drawn.first_mut() {
+                Some(first) => std::mem::take(first),
+                None => Line::default(),
+            };
+            let named = invisible(first, source, Place::Rule, next);
+            match drawn.first_mut() {
+                Some(first) => *first = named,
+                None => drawn.push(named),
             }
-            line
+
+            return drawn;
         }
-        _ => row.line,
+        RowKind::Table { cells, header } => {
+            let mut drawn = Line::default();
+            for (col, cell) in cells.into_iter().enumerate() {
+                if col > 0 {
+                    drawn = drawn.and(Style::Chrome, " │ ".into());
+                }
+                let place = Place::Cell {
+                    row: at,
+                    col: u32::try_from(col).unwrap_or(u32::MAX),
+                    columns: held,
+                    header,
+                };
+                drawn.spans.extend(cell_line(cell, place, next).spans);
+            }
+            drawn
+        }
+        _ => named(line, source, next).1,
     };
 
-    wrap(&line, width)
+    keep(line, width)
+}
+
+/// One table cell, named and placed so a copy emits it in table order
+/// whatever the layout did to the rows it wraps into.
+pub(super) fn cell_line(cell: Cell, place: Place, next: &mut u32) -> Line {
+    let at = take(next);
+    let row = Arc::new(match cell.source {
+        Some(source) => source.placed(place).at(at),
+        None => RowSource::own(cell.line.text()).placed(place).at(at),
+    });
+
+    name(cell.line, &row)
+}
+
+/// The line's spans named by one logical row, the row built from `source`
+/// when the parser recorded one and from the line's own text otherwise.
+fn named(line: Line, source: Option<RowSource>, next: &mut u32) -> (Arc<RowSource>, Line) {
+    let at = take(next);
+    let row = Arc::new(match source {
+        Some(source) => source.at(at),
+        None => RowSource::own(line.text()).at(at),
+    });
+
+    (row.clone(), name(line, &row))
+}
+
+/// The line's spans named by `row`, each at the byte of its text it starts.
+///
+/// The spans are the row's own drawing, so their bytes run in order; nothing
+/// is parsed again, and chrome added after this stays uncopyable.
+fn name(line: Line, row: &Arc<RowSource>) -> Line {
+    let mut at = 0;
+    let spans = line
+        .spans
+        .into_iter()
+        .map(|span| {
+            let named = Span::at(span.style, span.text, row, at);
+            at += named.text.len() as u32;
+            named
+        })
+        .collect();
+
+    Line { spans, ..line }
+}
+
+/// The row named by one span of it, the spans around that one drawn only.
+///
+/// A call's head says what it ran as in the same row as what it asks for: the
+/// shell's name is chrome, and a copy of the row reads the request alone.
+pub(super) fn named_span(line: Line, index: usize, next: &mut u32) -> Line {
+    let at = take(next);
+    let mut line = line;
+    let Some(span) = line.spans.get_mut(index) else {
+        return line;
+    };
+    let row = Arc::new(RowSource::own(span.text.as_str()).at(at));
+
+    line.spans[index] = Span::at(span.style, span.text.as_str(), &row, 0);
+
+    line
+}
+
+/// A row that draws no text of its own (a rule, a blank line), named so a
+/// copy still reaches it. Its zero columns are not text: they are the row's
+/// name, and the source it copies by.
+fn invisible(line: Line, source: Option<RowSource>, place: Place, next: &mut u32) -> Line {
+    let at = take(next);
+    let row = Arc::new(source.unwrap_or_default().placed(place).at(at));
+
+    named_only(line, &row)
+}
+
+/// The line named by the row it stands for, when nothing else of it can be
+/// reached: a bare `>`, a marker with no words after it.
+fn named_only(mut line: Line, row: &Arc<RowSource>) -> Line {
+    if line.spans.iter().any(|span| span.slot.is_some()) {
+        return line;
+    }
+    line.spans.push(Span::at(Style::Chrome, "", row, 0));
+
+    line
 }
 
 /// Format execution time compactly, or a turn's total with spaced units.
@@ -241,9 +441,9 @@ pub(super) fn footer_line(turn: &Turn, env: &Env) -> Option<(String, Style)> {
 }
 
 /// Render the outcome, recorded total, local end time and known usage price.
-pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
+pub(super) fn footer(turn: &Turn, env: &Env, width: usize, next: &mut u32) -> Vec<Line> {
     match footer_line(turn, env) {
-        Some((line, style)) => text(&line, style, width),
+        Some((line, style)) => text(&line, style, width, next),
         None => Vec::new(),
     }
 }
@@ -258,10 +458,16 @@ fn speed(label: &str, rate: Rate) -> Option<String> {
 }
 
 /// Show each recorded phase in phase order, usage counts, then failure detail.
-pub(super) fn ledger(turn: &Turn, done: &Done, env: &Env, width: usize) -> Vec<Line> {
+pub(super) fn ledger(
+    turn: &Turn,
+    done: &Done,
+    env: &Env,
+    width: usize,
+    next: &mut u32,
+) -> Vec<Line> {
     let mut lines = Vec::new();
     for fact in ledger_facts(turn, done, env) {
-        lines.extend(text(&fact, Style::Muted, width));
+        lines.extend(text(&fact, Style::Muted, width, next));
     }
 
     if let Some(detail) = done
@@ -269,7 +475,7 @@ pub(super) fn ledger(turn: &Turn, done: &Done, env: &Env, width: usize) -> Vec<L
         .as_ref()
         .and_then(|failure| failure.detail.as_deref())
     {
-        lines.extend(text(detail, Style::Fault, width));
+        lines.extend(text(detail, Style::Fault, width, next));
     }
     lines
 }

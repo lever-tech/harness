@@ -1,6 +1,5 @@
 //! Few rows and columns: what must be read is whole while it can be, what
 //! is cut says so, and the border says a part whole or not at all.
-use super::navigation::selected;
 use super::sessions::{brief, known};
 use super::*;
 use crate::common::{call, started, user};
@@ -539,7 +538,8 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
     let screen = rows(&mut app, 80, 18);
     assert!(screen[1].contains('▄'), "{screen:#?}");
 
-    // A press on it is a press on no block.
+    // A press on it is a press on no block: nothing folds, nothing moves.
+    let before = rows(&mut app, 80, 18);
     app.handle(
         Occurrence::Mouse {
             kind: MouseKind::Press,
@@ -549,7 +549,7 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
         0,
     );
     assert_eq!(app.focus(), Focus::Composer);
-    assert!(selected(&mut app).is_empty());
+    assert_eq!(rows(&mut app, 80, 18), before, "a banner is no block");
 
     // Once something was said, the banner remains above it and still ignores presses,
     // while the prompt below takes the press.
@@ -567,7 +567,7 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
         0,
     );
     assert_eq!(app.focus(), Focus::Composer);
-    assert!(selected(&mut app).is_empty());
+    assert_eq!(rows(&mut app, 80, 18), screen, "a banner is no block");
 
     let said = screen
         .iter()
@@ -583,10 +583,11 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
         },
         0,
     );
-    assert_eq!(app.focus(), Focus::History);
-    assert!(
-        selected(&mut app).join("").contains("hello there"),
-        "{screen:#?}"
+    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(
+        read_here(&mut app).as_deref(),
+        Some("hello there"),
+        "the block pressed is the one read"
     );
 }
 

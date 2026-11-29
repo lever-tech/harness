@@ -200,9 +200,13 @@ fn csi(bytes: &[u8], end: bool) -> Step {
         return Step::Skip(used);
     }
     if let Some(report) = text.strip_prefix('<') {
-        if last != b'M' {
-            return Step::Skip(used);
-        }
+        // `M` ends a press or a motion and `m` a release: the same report,
+        // one bit apart.
+        let released = match last {
+            b'M' => false,
+            b'm' => true,
+            _ => return Step::Skip(used),
+        };
         let fields = report.split(';').map(|field| {
             if field.is_empty() || !field.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
@@ -215,11 +219,8 @@ fn csi(bytes: &[u8], end: bool) -> Step {
         let [button, column, row] = fields.as_slice() else {
             return Step::Skip(used);
         };
-        let kind = match button {
-            0 => MouseKind::Press,
-            64 => MouseKind::WheelUp,
-            65 => MouseKind::WheelDown,
-            _ => return Step::Skip(used),
+        let Some(kind) = mouse(*button, released) else {
+            return Step::Skip(used);
         };
         if *column == 0 || *row == 0 {
             return Step::Skip(used);
@@ -308,6 +309,34 @@ fn modify_other_keys(
     ascii_u32(third?)
 }
 
+/// What one SGR report says happened, from its button number and its final
+/// byte: the primary button's press, drag and release, and the wheel.
+///
+/// The person's modifiers are masked, so a Shift-drag is the drag it is. A
+/// middle, right or extra button, a wheel turned sideways, and a release of
+/// nothing are not events this UI draws, and decode to none.
+fn mouse(button: u16, released: bool) -> Option<MouseKind> {
+    /// Shift, Alt and Ctrl: what the person held, not what happened.
+    const MODIFIERS: u16 = 4 | 8 | 16;
+    /// The button is held and the pointer moved.
+    const MOTION: u16 = 32;
+    /// The wheel, with its direction in the low bit: 64 up, 65 down.
+    const WHEEL: u16 = 64;
+    const WHEEL_DOWN: u16 = WHEEL | 1;
+
+    if button & !(0b11 | MODIFIERS | MOTION | WHEEL) != 0 {
+        return None;
+    }
+    match (button & !MODIFIERS, released) {
+        (0, false) => Some(MouseKind::Press),
+        (MOTION, false) => Some(MouseKind::Drag),
+        (0, true) => Some(MouseKind::Release),
+        (WHEEL, false) => Some(MouseKind::WheelUp),
+        (WHEEL_DOWN, false) => Some(MouseKind::WheelDown),
+        _ => None,
+    }
+}
+
 /// Maps a kitty or xterm `modifyOtherKeys` code point to a key code.
 fn keycode(code: u32, decoded: Key, shifted: Option<u32>) -> Code {
     match code {
@@ -315,6 +344,21 @@ fn keycode(code: u32, decoded: Key, shifted: Option<u32>) -> Code {
         9 => Code::Tab,
         8 | 127 => Code::Backspace,
         27 => Code::Esc,
+        // The kitty functional keys, whose numbers run up to the keypad block.
+        57344 => Code::Esc,
+        57345 => Code::Enter,
+        57346 => Code::Tab,
+        57347 => Code::Backspace,
+        // 57348 is Insert, which no `Code` names.
+        57349 => Code::Delete,
+        57350 => Code::Left,
+        57351 => Code::Right,
+        57352 => Code::Up,
+        57353 => Code::Down,
+        57354 => Code::PageUp,
+        57355 => Code::PageDown,
+        57356 => Code::Home,
+        57357 => Code::End,
         57399..=57408 => Code::Char(char::from_u32(b'0' as u32 + code - 57399).unwrap()),
         57409 => Code::Char('.'),
         57410 => Code::Char('/'),

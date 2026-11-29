@@ -5,15 +5,16 @@
 //! only once the app does it. A row says what the command is called, what
 //! it needs, which keys reach it from where, and what it does as a value
 //! the app acts on.
-use crate::{outline::Step, page::Zoom};
+//!
+//! Two things are named and reachable only through the palette, because a
+//! key for them would spend a chord that reading history wants more: what
+//! is rare is a name in the palette, not a chord in the draft.
 
 /// What the keys go to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Focus {
     /// The draft: text is typed, and only chords are commands.
     Composer,
-    /// A cursor on the history: letters are commands.
-    History,
     /// The menu surface: text filters.
     Menu,
     /// An approval that waits for its answer.
@@ -42,18 +43,10 @@ pub enum Way {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scroll {
     Line(Way),
-    Half(Way),
     Page(Way),
-}
-
-/// A change of how much shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Zooming {
-    /// The next level, around.
-    Next,
-    /// One level, towards the story or towards everything.
-    Step(Way),
-    To(Zoom),
+    /// The whole history: its end, where the newest is and the view follows
+    /// it, or its beginning, where the first record is.
+    End(Way),
 }
 
 /// What a command does.
@@ -114,29 +107,24 @@ pub enum Action {
     // Where the keys go.
     Palette,
     Help,
-    Focus(Focus),
+    /// A lone `esc` in the draft: nothing yet. A second one within the
+    /// window is the rewind.
+    Escape,
     Quit,
 
     // The history.
-    /// Copy the selected block with all of its details open.
+    /// Copy the last answer, as it was recorded, to the clipboard.
     Copy,
-    /// Read the selected block, all of its details open, in the person's
-    /// own editor.
+    /// Read the block the screen begins with, all of its details open, in
+    /// the person's own editor.
     Read,
     /// Find a line of the session.
     Search,
-    /// The next block that holds what was last searched for.
-    Again(Way),
-    Step(Step),
     Scroll(Scroll),
     /// Move between the prompts the model received.
     Prompt(Way),
-    Open,
-    /// Close what the cursor is on, or step out of the list it is in.
-    Close,
-    Toggle,
     /// Show less or more of every session.
-    Zoom(Zooming),
+    Zoom,
 
     // The menu.
     Move(Way),
@@ -166,10 +154,9 @@ impl Action {
     pub fn passes(self) -> bool {
         matches!(
             self,
-            Self::Step(_)
-                | Self::Scroll(_)
+            Self::Scroll(_)
                 | Self::Prompt(_)
-                | Self::Again(_)
+                | Self::Escape
                 | Self::Newline
                 | Self::Clear
                 | Self::Move(_)
@@ -217,7 +204,7 @@ const fn key(
     named("", about, action, Argument::None, keys)
 }
 
-use Focus::{Composer as C, History as H, Menu as M, Question as Q};
+use Focus::{Composer as C, Menu as M, Question as Q};
 
 pub static COMMANDS: &[Command] = &[
     // The session.
@@ -244,14 +231,14 @@ pub static COMMANDS: &[Command] = &[
         "stop the turn",
         Action::Stop,
         Argument::None,
-        &[(H, "ctrl+c"), (C, "ctrl+c"), (Q, "ctrl+c")],
+        &[(C, "ctrl+c"), (Q, "ctrl+c")],
     ),
     named(
         "continue",
         "go on with a turn that failed or was stopped, as if it had not",
         Action::Continue,
         Argument::None,
-        &[(H, "c")],
+        &[],
     ),
     named(
         "warm",
@@ -262,7 +249,7 @@ pub static COMMANDS: &[Command] = &[
     ),
     named(
         "withdraw",
-        "take a queued prompt back",
+        "take the newest queued prompt back",
         Action::Withdraw,
         Argument::None,
         &[],
@@ -279,7 +266,7 @@ pub static COMMANDS: &[Command] = &[
         "take the context back to a point",
         Action::Rewind,
         Argument::Point,
-        &[(H, "r")],
+        &[],
     ),
     named(
         "name",
@@ -343,7 +330,7 @@ pub static COMMANDS: &[Command] = &[
         "every session, those that need you first",
         Action::Sessions,
         Argument::None,
-        &[(C, "ctrl+s"), (H, "ctrl+s"), (Q, "ctrl+s")],
+        &[(C, "ctrl+s"), (Q, "ctrl+s")],
     ),
     named(
         "new",
@@ -364,7 +351,7 @@ pub static COMMANDS: &[Command] = &[
         "the session shown before this one",
         Action::Before,
         Argument::None,
-        &[(C, "ctrl+o"), (H, "ctrl+o"), (Q, "ctrl+o")],
+        &[(C, "ctrl+o"), (Q, "ctrl+o")],
     ),
     named(
         "archive",
@@ -393,147 +380,101 @@ pub static COMMANDS: &[Command] = &[
     key(
         "the next session that needs you",
         Action::Waiting(Way::On),
-        &[(H, "] a"), (C, "alt+]")],
+        &[(C, "alt+]")],
     ),
     key(
         "the previous session that needs you",
         Action::Waiting(Way::Back),
-        &[(H, "[ a"), (C, "alt+[")],
+        &[(C, "alt+[")],
     ),
     // Where the keys go.
     key(
         "every command",
         Action::Palette,
-        &[(C, "ctrl+p"), (H, "ctrl+p"), (H, ":"), (Q, "ctrl+p")],
+        &[(C, "ctrl+p"), (Q, "ctrl+p")],
     ),
-    named(
-        "help",
-        "every key",
-        Action::Help,
-        Argument::None,
-        &[(H, "?")],
+    named("help", "every key", Action::Help, Argument::None, &[]),
+    key(
+        "twice, go back to a point of the conversation",
+        Action::Escape,
+        &[(C, "esc")],
     ),
-    key("to the history", Action::Focus(H), &[(C, "esc")]),
-    key("to the draft", Action::Focus(C), &[(H, "i"), (H, "esc")]),
     named(
         "quit",
         "leave lh; the session goes on",
         Action::Quit,
         Argument::None,
-        &[
-            (H, "q"),
-            (H, "ctrl+q"),
-            (C, "ctrl+q"),
-            (Q, "ctrl+q"),
-            (M, "ctrl+q"),
-        ],
+        &[(C, "ctrl+q"), (Q, "ctrl+q"), (M, "ctrl+q")],
     ),
-    // The history.
-    key("down", Action::Step(Step::Down), &[(H, "j"), (H, "down")]),
-    key("up", Action::Step(Step::Up), &[(H, "k"), (H, "up")]),
-    key("to the beginning", Action::Step(Step::First), &[(H, "g g")]),
-    key(
-        "to the end, and follow it",
-        Action::Step(Step::Last),
-        &[(H, "G")],
-    ),
+    // The history. Every motion here is a scroll of the same axis: a line, a
+    // screen, or the whole of it.
     key(
         "scroll a line",
         Action::Scroll(Scroll::Line(Way::On)),
-        &[(H, "ctrl+e"), (C, "alt+down"), (Q, "down"), (Q, "j")],
+        &[(C, "ctrl+down"), (Q, "down"), (Q, "j")],
     ),
     key(
         "scroll a line back",
         Action::Scroll(Scroll::Line(Way::Back)),
-        &[(H, "ctrl+y"), (C, "alt+up"), (Q, "up"), (Q, "k")],
-    ),
-    key(
-        "scroll half a screen",
-        Action::Scroll(Scroll::Half(Way::On)),
-        &[(H, "ctrl+d"), (Q, "ctrl+d")],
-    ),
-    key(
-        "scroll half a screen back",
-        Action::Scroll(Scroll::Half(Way::Back)),
-        &[(H, "ctrl+u"), (Q, "ctrl+u")],
+        &[(C, "ctrl+up"), (Q, "up"), (Q, "k")],
     ),
     key(
         "scroll a screen",
         Action::Scroll(Scroll::Page(Way::On)),
-        &[
-            (H, "pagedown"),
-            (C, "pagedown"),
-            (Q, "pagedown"),
-            (M, "pagedown"),
-        ],
+        &[(C, "pagedown"), (Q, "pagedown"), (M, "pagedown")],
     ),
     key(
         "scroll a screen back",
         Action::Scroll(Scroll::Page(Way::Back)),
-        &[(H, "pageup"), (C, "pageup"), (Q, "pageup"), (M, "pageup")],
+        &[(C, "pageup"), (Q, "pageup"), (M, "pageup")],
     ),
-    key("the next prompt", Action::Prompt(Way::On), &[(H, "] ]")]),
+    key(
+        "to the end, and follow it",
+        Action::Scroll(Scroll::End(Way::On)),
+        &[(C, "ctrl+end")],
+    ),
+    key(
+        "to the beginning",
+        Action::Scroll(Scroll::End(Way::Back)),
+        &[(C, "ctrl+home")],
+    ),
+    key(
+        "the next prompt",
+        Action::Prompt(Way::On),
+        &[(C, "ctrl+pagedown")],
+    ),
     key(
         "the previous prompt",
         Action::Prompt(Way::Back),
-        &[(H, "[ [")],
+        &[(C, "ctrl+pageup")],
     ),
-    key("open", Action::Open, &[(H, "l"), (H, "right")]),
-    key(
-        "close, or step out",
-        Action::Close,
-        &[(H, "h"), (H, "left")],
+    named(
+        "copy",
+        "copy the last answer as it was recorded",
+        Action::Copy,
+        Argument::None,
+        &[],
     ),
-    key("copy", Action::Copy, &[(H, "y")]),
-    key(
-        "read in your editor",
+    named(
+        "read",
+        "read what is here, whole, in your editor",
         Action::Read,
-        &[(H, "e"), (Q, "ctrl+g")],
+        Argument::None,
+        &[(Q, "ctrl+g")],
     ),
     named(
         "search",
         "find a line of the session, and go to it",
         Action::Search,
         Argument::None,
-        &[(H, "/"), (H, "ctrl+r"), (C, "ctrl+r")],
+        &[(C, "ctrl+r")],
     ),
-    key(
-        "the next that holds what was searched for",
-        Action::Again(Way::On),
-        &[(H, "n")],
-    ),
-    key(
-        "the previous that holds it",
-        Action::Again(Way::Back),
-        &[(H, "N")],
-    ),
-    key("open or close", Action::Toggle, &[(H, "enter")]),
     named(
         "zoom",
         "show more or less: the story, the steps, everything",
-        Action::Zoom(Zooming::Next),
+        Action::Zoom,
         Argument::None,
-        &[(C, "ctrl+t"), (H, "ctrl+t"), (Q, "ctrl+t")],
-    ),
-    key(
-        "show less",
-        Action::Zoom(Zooming::Step(Way::Back)),
-        &[(H, "z m")],
-    ),
-    key(
-        "show more",
-        Action::Zoom(Zooming::Step(Way::On)),
-        &[(H, "z r")],
-    ),
-    key(
-        "show the story: prompts and answers",
-        Action::Zoom(Zooming::To(Zoom::Story)),
-        &[(H, "z M")],
-    ),
-    key(
-        "show everything",
-        Action::Zoom(Zooming::To(Zoom::All)),
-        &[(H, "z R")],
+        &[(C, "ctrl+t"), (Q, "ctrl+t")],
     ),
     // The menu.
     key("down", Action::Move(Way::On), &[(M, "down"), (M, "ctrl+n")]),
@@ -552,7 +493,7 @@ pub static COMMANDS: &[Command] = &[
     key("complete", Action::Complete, &[(M, "tab")]),
     key("back", Action::Back, &[(M, "esc"), (M, "ctrl+c")]),
     // A question. Its answers are letters; a chord is what it is anywhere,
-    // so the way to another session or up the history stays open.
+    // so the way to another session stays open.
     key("allow once", Action::Allow, &[(Q, "y")]),
     key("deny", Action::Deny, &[(Q, "n")]),
     named(
@@ -568,6 +509,6 @@ pub static COMMANDS: &[Command] = &[
         "read the whole request a waiting approval asks about",
         Action::Review,
         Argument::None,
-        &[(C, "alt+a"), (H, "alt+a"), (M, "alt+a"), (Q, "alt+a")],
+        &[(C, "alt+a"), (M, "alt+a"), (Q, "alt+a")],
     ),
 ];

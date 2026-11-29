@@ -28,6 +28,9 @@ fn offered(command: &Command) -> bool {
                 | Action::Search
                 | Action::Review
                 | Action::New
+                // The terminal's clipboard and its editor are not the page's.
+                | Action::Copy
+                | Action::Read
         )
 }
 
@@ -54,7 +57,7 @@ impl Coordinator {
         };
         let global = matches!(
             command.action,
-            Action::Sessions | Action::Before | Action::Zoom(_)
+            Action::Sessions | Action::Before | Action::Zoom
         );
         let Some(session) = self.selected.clone().or_else(|| global.then(String::new)) else {
             self.notice = Some(format!("{name}: no session is open"));
@@ -150,10 +153,12 @@ impl Coordinator {
                     return;
                 }
                 let points = lh_view::prompts(self.current_mirror().history().nodes());
-                let text = points.into_iter().find(|(at, _)| *at == to);
-                let text = text.map_or_else(String::new, |(_, text)| shortened(text));
-                let sure = (format!("back to before: {text}"), format!("{point}!"));
-                self.ask(command, None, vec![sure]);
+                let text = points
+                    .into_iter()
+                    .find(|(at, _)| *at == to)
+                    .map_or_else(String::new, |(_, text)| text.to_owned());
+
+                self.rewind_confirm(&session, to, &text);
             }
 
             (Action::Switch(tool), None) => {
@@ -210,7 +215,7 @@ impl Coordinator {
             (Action::Delete { .. }, Some(session)) => {
                 self.tagged("deleted", |tag| Up::Delete { tag, session });
             }
-            (Action::Zoom(_), _) => {
+            (Action::Zoom, _) => {
                 self.zoom = self.zoom.next();
                 self.blocks_dirty = true;
                 self.notice = Some(format!(
@@ -219,6 +224,10 @@ impl Coordinator {
                     self.zoom.about()
                 ));
             }
+
+            // Never offered, and so never here: a clipboard and an editor
+            // are the terminal's own.
+            (Action::Copy | Action::Read, _) => {}
 
             // Not offered: the terminal's own, or only a key's.
             (
@@ -231,18 +240,11 @@ impl Coordinator {
                 | Action::Waiting(_)
                 | Action::Palette
                 | Action::Help
-                | Action::Focus(_)
+                | Action::Escape
                 | Action::Quit
-                | Action::Copy
-                | Action::Read
                 | Action::Search
-                | Action::Again(_)
-                | Action::Step(_)
                 | Action::Scroll(_)
                 | Action::Prompt(_)
-                | Action::Open
-                | Action::Close
-                | Action::Toggle
                 | Action::Move(_)
                 | Action::Tree(_)
                 | Action::Choose
@@ -275,6 +277,25 @@ impl Coordinator {
             text,
             choices,
         });
+    }
+
+    /// Asks the person to confirm going back to before the prompt whose text
+    /// is `text`: the one the palette's own `rewind` asks, said once for
+    /// both it and a prompt of the transcript.
+    pub(super) fn rewind_confirm(&mut self, session: &str, to: Seq, text: &str) {
+        let Some(command) = COMMANDS
+            .iter()
+            .find(|command| command.action == Action::Rewind)
+        else {
+            self.notice = Some("not rewound: there is no rewind command".into());
+            return;
+        };
+        let sure = (
+            format!("back to before: {}", shortened(text)),
+            format!("{session}:{to}!"),
+        );
+
+        self.ask(command, None, vec![sure]);
     }
 
     /// Asks which file of the profile to load, once they are read.

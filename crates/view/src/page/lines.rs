@@ -266,23 +266,31 @@ impl<'a> Lines<'a> {
     }
 
     /// A block's words, before any mark of work still going is put to them.
+    /// Every row it holds is named here, in reading order.
     fn shown(&self, key: &Key, width: usize) -> Vec<Line> {
+        let mut next = 0;
         match key {
-            Key::Node(id) => self.node(id, width),
+            Key::Node(id) => self.node(id, width, &mut next),
             Key::Footer(id) => match self.turn(id) {
-                Some(turn) => format::footer(turn, self.env, width),
+                Some(turn) => format::footer(turn, self.env, width, &mut next),
                 None => Vec::new(),
             },
-            Key::Thinking => thought(self.thinking_label(), &self.mirror.stream.reasoning, width),
+            Key::Thinking => thought(
+                self.thinking_label(),
+                &self.mirror.stream.reasoning,
+                width,
+                &mut next,
+            ),
             Key::Calling => {
-                vec![Line::new(Style::Muted, &calling(&self.mirror.stream.calls)).clip(width)]
+                let line = Line::new(Style::Muted, &calling(&self.mirror.stream.calls)).clip(width);
+                vec![line.own(format::take(&mut next))]
             }
-            Key::Saying => format::markdown(&self.mirror.stream.text, width),
+            Key::Saying => format::markdown(&self.mirror.stream.text, width, &mut next),
             Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
-                format::text(&format!("queued · {text}"), Style::Muted, width)
+                format::text(&format!("queued · {text}"), Style::Muted, width, &mut next)
             }),
             Key::Between(id) => self.between.get(id).map_or_else(Vec::new, |counts| {
-                format::text(&counts.summary(), Style::Muted, width)
+                format::text(&counts.summary(), Style::Muted, width, &mut next)
             }),
         }
     }
@@ -310,7 +318,7 @@ impl<'a> Lines<'a> {
     }
 
     /// Render the recorded node's head without searching its ancestry.
-    fn node(&self, id: &Id, width: usize) -> Vec<Line> {
+    fn node(&self, id: &Id, width: usize, next: &mut u32) -> Vec<Line> {
         let Some(entry) = self.nodes.get(id) else {
             return Vec::new();
         };
@@ -318,41 +326,43 @@ impl<'a> Lines<'a> {
         match &entry.node.kind {
             Kind::User(said) => {
                 let (written, along) = parts(said);
-                let mut lines = format::words(written, width);
+                let mut lines = format::words(written, width, next);
 
                 // What went with it is its detail: here, how much it is.
                 if let Some(along) = along {
                     let amount = crate::page::count(along.lines().count(), "line");
                     let note = format!("sent along · {amount}");
 
-                    lines.extend(format::text(&note, Style::Muted, width));
+                    lines.extend(format::text(&note, Style::Muted, width, next));
                 }
                 for file in &said.files {
                     let note = format!("attached · {}", file.label());
-                    lines.extend(format::text(&note, Style::Muted, width));
+                    lines.extend(format::text(&note, Style::Muted, width, next));
                 }
                 lines
             }
             Kind::Text(said) => {
-                format::markdown(said.content.as_deref().unwrap_or_default(), width)
+                format::markdown(said.content.as_deref().unwrap_or_default(), width, next)
             }
             Kind::Note(said) => format::text(
                 said.content.as_deref().unwrap_or_default(),
                 Style::Muted,
                 width,
+                next,
             ),
             // A thought shows one clipped row of itself, whatever its length.
             Kind::Thought(said) => thought(
                 "thought",
                 said.reasoning.as_deref().unwrap_or_default(),
                 width,
+                next,
             ),
-            Kind::Call(called) => calls::head(called, width),
+            Kind::Call(called) => calls::head(called, width, next),
             Kind::Turn(_) => Vec::new(),
             // What stands for work, and a request that failed, say what
             // they were in one row of their own.
             Kind::Failure(_) | Kind::Edit(_) | Kind::Work | Kind::Rewind { .. } => {
-                format::text(&self.statement_of(entry), Style::Muted, width)
+                format::text(&self.statement_of(entry), Style::Muted, width, next)
             }
         }
     }
@@ -380,8 +390,10 @@ fn bounded(text: &str) -> String {
 }
 
 /// A disclosure says what it is and shows one line of the work itself.
-fn thought(label: &str, text: &str, width: usize) -> Vec<Line> {
-    vec![Line::new(Style::Muted, &title(label, text)).clip(width)]
+fn thought(label: &str, text: &str, width: usize, next: &mut u32) -> Vec<Line> {
+    let line = Line::new(Style::Muted, &title(label, text)).clip(width);
+
+    vec![line.own(format::take(next))]
 }
 
 /// Streamed tool call names, or `call` alone before any name arrives.
@@ -437,8 +449,14 @@ impl Content<Key> for Lines<'_> {
 
     /// An unfolded block's detail, retaining the same source and width bound.
     fn body(&self, key: &Key, width: usize) -> Vec<Line> {
+        let mut next = 0;
         if *key == Key::Thinking {
-            return format::text(&self.mirror.stream.reasoning, Style::Muted, width);
+            return format::text(
+                &self.mirror.stream.reasoning,
+                Style::Muted,
+                width,
+                &mut next,
+            );
         }
 
         let id = match key {
@@ -453,25 +471,29 @@ impl Content<Key> for Lines<'_> {
             Kind::User(said) => {
                 let (_, along) = parts(said);
 
-                format::text(along.unwrap_or_default(), Style::Muted, width)
+                format::text(along.unwrap_or_default(), Style::Muted, width, &mut next)
             }
             Kind::Thought(said) => format::text(
                 said.reasoning.as_deref().unwrap_or_default(),
                 Style::Muted,
                 width,
+                &mut next,
             ),
-            Kind::Call(called) => calls::body(called, width),
+            Kind::Call(called) => calls::body(called, width, &mut next),
             Kind::Failure(tried) => format::text(
                 tried.detail.as_deref().unwrap_or_default(),
                 Style::Muted,
                 width,
+                &mut next,
             ),
-            Kind::Edit(edited) => format::markdown(edited.summary().unwrap_or_default(), width),
+            Kind::Edit(edited) => {
+                format::markdown(edited.summary().unwrap_or_default(), width, &mut next)
+            }
             Kind::Turn(turn) if matches!(key, Key::Footer(_)) => {
                 let End::Done(done) = &turn.end else {
                     return Vec::new();
                 };
-                format::ledger(turn, done, self.env, width)
+                format::ledger(turn, done, self.env, width, &mut next)
             }
             _ => Vec::new(),
         }

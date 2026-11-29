@@ -24,21 +24,18 @@ const fill = (page, id, value) => page.js(`(() => {
 })()`);
 const roster = '#roster button';
 const active = `document.querySelector(${JSON.stringify(roster + '[aria-current=true]')})`;
-const allow = '#approval-controls [data-answer=allow]';
+const allow = '#approval-allow';
 const view = pane => `document.getElementById('app').dataset.view === ${JSON.stringify(pane)}`;
-const formOpen = 'document.getElementById("create-panel").open';
-const createMarker = glyph => `getComputedStyle(document.getElementById('create-toggle'), '::marker').content.includes(${JSON.stringify(glyph)})`;
+const createOpen = 'document.getElementById("create-dialog").open';
 const visible = id => `document.getElementById(${JSON.stringify(id)}).checkVisibility()`;
 
 async function createSession(page) {
-  assert.equal(await page.js(formOpen), false);
+  assert.equal(await page.js(createOpen), false);
   assert.equal(await page.js(visible('create-form')), false, 'closed setup is not visible');
-  assert.equal(await page.js(createMarker('▸')), true);
-  await page.click('#create-toggle');
-  await page.wait(`${formOpen} && ${enable('create-submit')}`);
-  assert.equal(await page.js(createMarker('▾')), true);
+  await page.click('#new-session-open');
+  await page.wait(`${createOpen} && ${enable('create-submit')}`);
   await page.click('#create-submit');
-  await page.wait(`${view('conversation')} && !${formOpen} && ${visible('composer')} && !${active}`);
+  await page.wait(`${view('conversation')} && !${createOpen} && ${visible('composer')} && !${active}`);
 }
 
 async function checkViewport(page) {
@@ -112,7 +109,7 @@ async function checkPinned(page) {
 
 async function checkMarkdown(page) {
   assert.equal(await page.js(`(() => {
-    const prose = document.querySelector('.prose');
+    const prose = document.querySelector('.md');
     const safe = prose.querySelector('a');
     return prose.querySelector('h2')?.textContent === 'Fixture structure' &&
       prose.querySelector('strong')?.textContent === 'bold' &&
@@ -148,7 +145,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await checkMarkdown(desktop);
   assert.equal(await desktop.js(`(() => {
     const reasoning = document.querySelector('.block[data-kind="thought"] details');
-    return !reasoning.open && reasoning.querySelector('summary').textContent === 'thinking · First reasoning line.' &&
+    return !reasoning.open && reasoning.querySelector('summary').textContent === 'thought · First reasoning line.' &&
       reasoning.querySelector('pre').textContent.includes('Second reasoning line.');
   })()`), true, 'reasoning has a stable one-line preview without losing its full text');
   await checkViewport(desktop);
@@ -159,9 +156,21 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait(`document.querySelector(${JSON.stringify(roster)})`);
   assert.equal(await mobile.js(visible('roster-pane')), true);
   assert.equal(await mobile.js(visible('conversation-pane')), false);
+  assert.equal(await mobile.js(visible('mobile-roster-palette')), true,
+    'the roster offers the command palette where the roster is the page');
+  await mobile.click('#mobile-roster-palette');
+  await mobile.wait(`document.getElementById('palette').open`);
+  assert.equal(await mobile.js(`document.getElementById('palette-list').textContent.includes('theme')`), true,
+    'the palette the roster opens lists the theme command');
+  await mobile.click('#palette-close');
+  await mobile.wait(`!document.getElementById('palette').open`);
   await mobile.click(roster);
   await mobile.wait(`${active} && document.activeElement.id === 'conversation-heading'`);
-  assert.equal(await mobile.js("document.title === document.getElementById('conversation-heading').textContent + ' · lh'"), true);
+  assert.equal(await mobile.js(`(() => {
+    // A waiting count may stand in front of the name, and nothing else may.
+    const title = document.title.replace(/^\\(\\d+\\) /, '');
+    return title === document.getElementById('conversation-heading').textContent + ' · lever harness';
+  })()`), true, 'the tab names the conversation under the harness');
   assert.equal(await mobile.js(visible('roster-pane')), false);
   await checkViewport(mobile);
   const first = await mobile.js(active + '.dataset.session');
@@ -253,8 +262,17 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
     return answer && Boolean(answer.compareDocumentPosition(call) & Node.DOCUMENT_POSITION_FOLLOWING);
   })()`), true, 'streamed assistant text is a message and the tool appears after it');
   await mobile.wait(`document.getElementById('phase').dataset.active === 'true'`);
-  assert.equal(await mobile.js(`getComputedStyle(document.querySelector('.block[data-kind="call"][data-active="true"] summary'), '::after').animationName`), 'progress-turn');
-  assert.equal(await mobile.js(`getComputedStyle(document.getElementById('phase'), '::before').animationName`), 'progress-turn');
+  assert.deepEqual(await mobile.js(`(() => {
+    const call = getComputedStyle(document.querySelector('.block[data-kind="call"][data-active="true"] summary'), '::after');
+    const phase = getComputedStyle(document.getElementById('phase'), '::before');
+    return {
+      callAnimation: call.animationName,
+      callSquare: call.content !== 'none' && parseFloat(call.width) > 0,
+      phaseAnimation: phase.animationName,
+      phaseSquare: phase.content !== 'none' && parseFloat(phase.width) > 0,
+    };
+  })()`), {callAnimation: 'none', callSquare: true, phaseAnimation: 'none', phaseSquare: true},
+  'a call in flight and an active phase are each marked by a static square, and nothing moves');
   await mobile.js(`(() => {
     const transcript = document.getElementById('transcript');
     transcript.scrollTop = 80;
@@ -263,7 +281,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait(`${visible('latest')} && document.getElementById('transcript').scrollTop === 80`);
   finishCall();
   await mobile.wait(contains('approval-arguments', 'printf approved'));
-  await mobile.wait(contains('latest', 'Review approval'));
+  await mobile.wait(`${visible('approval')} && document.getElementById('latest').getAttribute('aria-label') === 'review approval'`);
   assert.equal(await mobile.js('document.getElementById("transcript").scrollTop'), 80,
     'a new approval does not move a person reading earlier messages');
   await mobile.click('#latest');
@@ -274,16 +292,18 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.click('.block[data-kind="call"] details summary');
   await mobile.wait(`document.querySelector(${JSON.stringify(allow)}) && !document.querySelector(${JSON.stringify(allow)}).disabled`);
   assert.equal(await mobile.js(visible('approval-loads')), false, 'an unused Loads field adds no empty row');
-  for (const id of ['approval-tool', 'approval-arguments', 'approval-why']) {
+  for (const id of ['approval-title', 'approval-arguments', 'approval-why']) {
     assert.equal(await mobile.js(visible(id)), true);
   }
   assert.equal(await mobile.js(`(() => {
+    const dock = document.getElementById('dock');
+    const approval = document.getElementById('approval');
     const stop = document.getElementById('stop');
-    return document.getElementById('transcript').contains(document.getElementById('approval')) &&
-      !document.getElementById('approval').contains(stop) &&
-      document.getElementById('dock').contains(stop) && stop.checkVisibility() &&
-      stop.closest('form') === null;
-  })()`), true, 'the consent details stay in the transcript and Stop stays reachable in the dock');
+    const box = approval.getBoundingClientRect();
+    return dock.contains(approval) && !approval.contains(stop) && dock.contains(stop) &&
+      stop.checkVisibility() && stop.closest('form') === null &&
+      box.top >= 0 && box.bottom <= innerHeight;
+  })()`), true, 'the approval is docked above the shared composer, in reach, and Stop stays reachable in the dock');
   await checkViewport(mobile);
 
   // Repainting an approval whose text has not changed keeps that text, and a
@@ -296,8 +316,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
     document.getSelection().addRange(range);
     globalThis.approvalChoice = { node: pre.firstChild, chosen: document.getSelection().toString() };
   })()`);
-  await fill(mobile, 'draft', 'quiet');
-  await fill(mobile, 'draft', '');
+  await mobile.js(`${active}.click()`);
   await mobile.js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
   assert.deepEqual(await mobile.js(`(() => {
     const pre = document.getElementById('approval-arguments');
@@ -336,6 +355,15 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait(`!${visible('latest')}`);
   await checkComposer(mobile);
 
+  await mobile.click('.block[data-kind="you"] .msg-actions [aria-label="rewind"]');
+  await mobile.wait(`document.getElementById('palette').open && document.getElementById('palette-list').textContent.includes('back to before:')`);
+  assert.equal(await mobile.js('document.getElementById("draft").value'), 'keep this draft on the first session',
+    'asking about a rewind leaves the draft where it was');
+  await mobile.click('#palette-close');
+  await mobile.wait(`!document.getElementById('palette').open`);
+  assert.equal(await mobile.js(contains('blocks', 'A single handheld prompt')), true,
+    'a rewind nobody confirmed leaves the prompt in the conversation');
+
   await fill(mobile, 'draft', 'Stop this turn');
   await mobile.wait(enable('send'));
   await mobile.click('#send');
@@ -349,6 +377,8 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await checkLocalRecovery(mobile, owner);
   await mobile.close();
   assert.equal(requests(),19);
+
+  return {first};
 }
 
 async function checkDraftBounds(page) {
@@ -560,6 +590,17 @@ try {
       res.write(delta({content:'Still running until stopped.'}, null));
     } else if (count <= 19) {
       res.end(delta({content:'Seed reply.'}, 'stop') + end);
+    } else if (count === 20) {
+      // Two tools in one turn: what it did between the two things it told is
+      // one group at story zoom, and two calls of its own at the others.
+      const one = {name:'direct', arguments:JSON.stringify({command:'echo one'})};
+      const two = {name:'direct', arguments:JSON.stringify({command:'echo two'})};
+      res.write(delta({tool_calls:[{index:0,id:'fixture-one',type:'function',function:one}]}, null));
+      res.end(delta({tool_calls:[{index:1,id:'fixture-two',type:'function',function:two}]}, 'tool_calls') + end);
+    } else if (count === 21) {
+      res.end(delta({content:'Group turn finished.'}, 'stop') + end);
+    } else if (count <= 23) {
+      res.end(delta({content:'Later fixture reply.'}, 'stop') + end);
     } else {
       res.end(delta({content:'Unexpected request.'}, 'stop') + end);
     }
@@ -574,8 +615,14 @@ try {
     default:'fixture',
     profiles:{fixture:{
       model:{id:'fixture',provider:{endpoint:`http://127.0.0.1:${provider}/v1/chat/completions`,allow_http:true,api_key_command:'echo fixture',wire:'chat_completions'}},
-      // A launcher is one word a line, so /bin/sh takes the call as its script.
-      shells:{shell:'printf "/bin/sh\\n-c\\n"'}, policy:{shell:['ask .*']},
+      // One shell, named as the fixture's tool calls it, running each command
+      // through /bin/sh -c in the directory the daemon was started in. A second
+      // one runs without asking, so a turn can do two things and fold them.
+      shells:[
+        {name:'shell', shell:{command:['/bin/sh','-c'], cwd:'$target', target:'$PWD'}},
+        {name:'direct', shell:{command:['/bin/sh','-c'], cwd:'$target', target:'$PWD'}},
+      ],
+      policy:{shell:['ask .*'], direct:'allow'},
     }},
   }));
   const env = {...process.env, HOME:root, XDG_STATE_HOME:root, XDG_CONFIG_HOME:root, LH_CLOCK:clock};
@@ -622,7 +669,13 @@ try {
   const rootPage = await bounded(fetch(address));
   assert.equal(rootPage.status, 200);
   assert.match(rootPage.headers.get('content-security-policy'), /frame-ancestors 'none'/);
-  await rootPage.arrayBuffer();
+  const pageBytes = (await rootPage.arrayBuffer()).byteLength;
+  assert.ok(pageBytes > 0);
+  const headPage = await bounded(fetch(address, {method:'HEAD'}));
+  assert.equal(headPage.status, 200);
+  assert.equal(Number(headPage.headers.get('content-length')), pageBytes,
+    'a HEAD reports the length of the body its GET sends');
+  assert.equal((await headPage.arrayBuffer()).byteLength, 0, 'a HEAD sends no body');
   const wasm = await bounded(fetch(new URL('web.wasm', address)));
   assert.equal(wasm.headers.get('content-type'), 'application/wasm');
   const bytes = await wasm.arrayBuffer();
@@ -691,7 +744,7 @@ try {
       return reply.result.value;
     };
     const wait = async condition => js(`new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { observer.disconnect(); reject(Error('waiting for ${condition.replaceAll('`','').replaceAll("'",'')}; ' + ['connection','transport','notice'].map(id=>document.getElementById(id)?.textContent).join(' | '))); }, 8000);
+      const timer = setTimeout(() => { observer.disconnect(); reject(Error(${JSON.stringify('waiting for ' + condition + '; ')} + ['connection','transport','notice'].map(id=>document.getElementById(id)?.textContent).join(' | '))); }, 8000);
       const check = () => {if (${condition}) { clearTimeout(timer); observer.disconnect(); resolve(true); }};
       const observer = new MutationObserver(check);
       observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
@@ -709,9 +762,17 @@ try {
       await call('Input.dispatchMouseEvent',{type:'mousePressed',...position,button:'left',clickCount:1},sessionId);
       await call('Input.dispatchMouseEvent',{type:'mouseReleased',...position,button:'left',clickCount:1},sessionId);
     };
-    return {js,wait,click,type:text=>call('Input.insertText',{text},sessionId),close:()=>call('Target.closeTarget',{targetId})};
+    const touch = async ({type,x=0,y=0}) => {
+      const touchPoints = type === 'touchEnd' ? [] : [{x,y,id:1,radiusX:2,radiusY:2,force:1}];
+      await call('Input.dispatchTouchEvent',{type,touchPoints},sessionId);
+    };
+    const press = async (key, modifiers = 0, code = key) => {
+      await call('Input.dispatchKeyEvent',{type:'keyDown',key,code,modifiers},sessionId);
+      await call('Input.dispatchKeyEvent',{type:'keyUp',key,code,modifiers},sessionId);
+    };
+    return {js,wait,click,press,touch,sessionId,type:text=>call('Input.insertText',{text},sessionId),close:()=>call('Target.closeTarget',{targetId})};
   };
-  await exercise({
+  const {first} = await exercise({
     direct:() => page(address,false), viaProxy:() => page(`http://127.0.0.1:${proxy}/workspace/`,true),
     owner: async (command, id) => {
       const child = run(resolve(binary), [command, ...common, id], 'ignore', env);
@@ -728,7 +789,392 @@ try {
     finishCall:() => { assert.equal(count, 2); finishCall(); },
     requests:() => count,
   });
+  // ── The bundled face, from this origin, under the page's own policy ──
+  stage = 'font asset';
+  const face = await bounded(fetch(new URL('fonts/Inter.woff2', address)));
+  assert.equal(face.status, 200);
+  assert.equal(face.headers.get('content-type'), 'font/woff2');
+  assert.ok((await face.arrayBuffer()).byteLength > 0, 'the bundled face is served with bytes');
+  assert.match(rootPage.headers.get('content-security-policy'), /font-src 'self'/,
+    'the page may load faces from its own origin and no other');
+
+  // ── Zoom, the group a turn folds, and the two fold commands ──
+  stage = 'zoom folds';
+  const wide = await page(address, false);
+  await wide.wait(online);
+  await wide.wait(`document.querySelector(${JSON.stringify(roster)})`);
+  await createSession(wide);
+  await fill(wide, 'draft', 'Two tools at once');
+  await wide.wait(enable('send'));
+  await wide.click('#send');
+  await wide.wait(contains('blocks', 'Group turn finished.'));
+  // A session has a row once it has said something.
+  const grouped = await wide.js(active + '.dataset.session');
+
+  const zoomName = () => wide.js(`document.getElementById('zoom-toggle').textContent`);
+  const zoomTo = async name => {
+    for (let step = 0; step < 4 && (await zoomName()) !== name; step += 1) {
+      const before = await zoomName();
+      await wide.click('#zoom-toggle');
+      await wide.wait(`document.getElementById('zoom-toggle').textContent !== ${JSON.stringify(before)}`);
+      await wide.js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
+    }
+    assert.equal(await zoomName(), name);
+  };
+  // The list a turn folds what it did into is a `work` block (`group: true` on
+  // the wire); the calls it did are its children, one step in.
+  const folds = `(() => {
+    const work = [...document.querySelectorAll('#blocks > .block[data-kind="work"]')].at(-1) ?? null;
+    const details = work === null ? null : work.querySelector(':scope > details');
+    const nested = work === null ? [] : [...work.querySelectorAll('.group-children > .block[data-kind="call"]')];
+    return {
+      work: work !== null,
+      open: details === null ? null : details.open,
+      nested: nested.length,
+      nestedOpen: nested.filter(call => call.querySelector(':scope > details')?.open === true).length,
+    };
+  })()`;
+
+  assert.equal(await zoomName(), 'steps', 'a conversation opens at the level that names each call');
+  assert.deepEqual(await wide.js(folds), {work: true, open: true, nested: 2, nestedOpen: 0},
+    'at steps a turn is one open group of the calls it made, each call a line');
+  await zoomTo('story');
+  assert.deepEqual(await wide.js(folds), {work: true, open: false, nested: 2, nestedOpen: 0},
+    'at story the same group is closed, so the calls it made are one line');
+  await zoomTo('everything');
+  assert.deepEqual(await wide.js(folds), {work: true, open: true, nested: 2, nestedOpen: 2},
+    'at everything the group and each call in it are open, holding what they ran');
+  await zoomTo('story');
+  assert.deepEqual(await wide.js(folds), {work: true, open: false, nested: 2, nestedOpen: 0},
+    'cycling back to story folds them again without a click of its own');
+
+  await wide.click('#blocks > .block[data-kind="work"] summary');
+  await wide.wait(`document.querySelector('#blocks > .block[data-kind="work"] details').open`);
+  assert.equal(await wide.js(`(() => {
+    const work = document.querySelector('#blocks > .block[data-kind="work"]');
+    const children = work.querySelector('.group-children');
+    return children.checkVisibility() && [...children.children].every(child => child.dataset.kind === 'call');
+  })()`), true, 'opening the group shows the calls it holds, still inside it');
+  await wide.click('#blocks > .block[data-kind="work"] summary');
+  await wide.wait(`!document.querySelector('#blocks > .block[data-kind="work"] details').open`);
+  assert.equal(await wide.js(`(() => {
+    const work = document.querySelector('#blocks > .block[data-kind="work"]');
+    return !work.querySelector('.block-details').open &&
+      work.querySelectorAll('.group-children > .block').length === 2;
+  })()`), true, 'closing it puts every call away and keeps them where they are');
+
+  const paletteRun = async name => {
+    await wide.click('#palette-open');
+    await wide.wait(`document.getElementById('palette').open`);
+    await fill(wide, 'palette-query', name);
+    await wide.wait(`document.querySelector('#palette-list .palette-item') !== null`);
+    assert.equal(await wide.js(`document.querySelector('#palette-list .palette-item span').textContent`), name,
+      "the palette offers the page's own command");
+    await wide.click('#palette-list .palette-item');
+    await wide.wait(`!document.getElementById('palette').open`);
+  };
+
+  await zoomTo('everything');
+  await paletteRun('fold all');
+  assert.equal(await wide.js(`(() => {
+    const drawn = [...document.querySelectorAll('#blocks details')];
+    return drawn.length >= 3 && drawn.every(details => !details.open);
+  })()`), true, 'fold all closes every fold on the page');
+  await paletteRun('unfold all');
+  assert.equal(await wide.js(`[...document.querySelectorAll('#blocks details')].every(details => details.open)`), true,
+    'unfold all opens every fold on the page');
+  await zoomTo('steps');
+
+  // ── A title that is the way to the sessions, and the sessions themselves ──
+  stage = 'session switcher';
+  await wide.click('#palette-open');
+  await wide.wait(`document.getElementById('palette').open`);
+  await fill(wide, 'palette-query', 'go to session');
+  await wide.click('#palette-list .palette-item');
+  await wide.wait(`document.getElementById('palette').open &&
+    document.getElementById('palette-heading').textContent === 'sessions'`);
+  assert.equal(await wide.js(`document.querySelectorAll('#palette-list .palette-item').length`),
+    await wide.js(`document.querySelectorAll(${JSON.stringify(roster)}).length`),
+    'the switcher lists every session the roster does, in its order');
+  assert.deepEqual(await wide.js(`(() => {
+    const rows = [...document.querySelectorAll(${JSON.stringify(roster)})];
+    const items = [...document.querySelectorAll('#palette-list .palette-item')];
+    return items.map((item, index) => ({
+      id: item.dataset.session === rows[index].dataset.session,
+      name: item.firstChild.textContent === rows[index].querySelector('.session-name').textContent,
+    }));
+  })()`).then(rows => rows.every(row => row.id && row.name)), true,
+  'each row in the switcher is the session in the roster, by id and by name');
+  const switched = await wide.js(`(() => {
+    const item = document.querySelectorAll('#palette-list .palette-item')[0];
+    return {id: item.dataset.session, name: item.firstChild.textContent};
+  })()`);
+  await wide.click('#palette-list .palette-item:nth-child(1)');
+  await wide.wait(`!document.getElementById('palette').open`);
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(switched.id)}`);
+  assert.equal(await wide.js(`document.getElementById('conversation-heading').textContent`), switched.name,
+    'choosing a session in the switcher opens it');
+  await wide.js(`document.querySelector('#roster button[data-session=${JSON.stringify(grouped)}]').click()`);
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(grouped)}`);
+
+  // ── A file from the device: attached, detached, attached and sent ──
+  stage = 'device upload';
+  const file = join(root, 'fixture note.txt');
+  await fs.writeFile(file, 'a note from the device\n');
+  const attach = async () => {
+    const {root: documentRoot} = await call('DOM.getDocument', {depth: -1}, wide.sessionId);
+    const {nodeId} = await call('DOM.querySelector', {nodeId: documentRoot.nodeId, selector: '#file-upload'}, wide.sessionId);
+    await call('DOM.setFileInputFiles', {files: [file], nodeId}, wide.sessionId);
+    await wide.wait(`document.querySelectorAll('#attachments .attachment-name').length === 1`);
+  };
+  await attach();
+  assert.deepEqual(await wide.js(`(() => {
+    const chip = document.querySelector('#attachments .attachment');
+    return {
+      shown: document.getElementById('attachments').checkVisibility(),
+      name: chip.querySelector('.attachment-name').textContent,
+      size: chip.querySelector('.attachment-size').textContent,
+      off: chip.querySelector('[data-detach]') !== null,
+      detach: document.getElementById('draft').value,
+    };
+  })()`), {shown: true, name: 'fixture note.txt', size: '23 B', off: true, detach: ''},
+  'a file picked on the device is a chip with its name, its size and a way off');
+  await wide.click('#attachments .attachment [data-detach]');
+  await wide.wait(`document.querySelectorAll('#attachments .attachment').length === 0`);
+  assert.equal(await wide.js(`document.getElementById('attachments').hidden`), true,
+    'the strip is gone once it holds nothing');
+
+  await attach();
+  await fill(wide, 'draft', 'Take this file with it');
+  await wide.wait(enable('send'));
+  await wide.click('#send');
+  await wide.wait(contains('blocks', "Take this file with it"));
+  await wide.wait(contains('blocks', 'Later fixture reply.'));
+  assert.equal(await wide.js(`document.querySelectorAll('#attachments .attachment').length`), 0,
+    'a prompt that carried the file leaves the strip empty');
+  assert.equal(await wide.js(`document.getElementById('fault').hidden && !document.getElementById('transport').textContent.includes('larger')`),
+    true, 'the prompt with a file from the device finished cleanly');
+
+  // ── The prompts, walked from the keyboard and from the palette ──
+  stage = 'prompt jumps';
+  await fill(wide, 'draft', 'A second prompt');
+  await wide.wait(enable('send'));
+  await wide.click('#send');
+  await wide.wait(`document.querySelectorAll('#blocks .block[data-kind="you"]').length === 3`);
+  await wide.wait(contains('blocks', 'Later fixture reply.'));
+  const promptLine = `(() => {
+    const frame = document.getElementById('transcript').getBoundingClientRect();
+    const prompts = [...document.querySelectorAll('#blocks .block[data-kind="you"]')];
+    return {
+      count: prompts.length,
+      at: prompts.map(prompt => Math.round(prompt.getBoundingClientRect().top - frame.top)),
+      end: document.getElementById('transcript').scrollTop + document.getElementById('transcript').clientHeight >=
+        document.getElementById('transcript').scrollHeight - 1,
+    };
+  })()`;
+  // A short frame, so a prompt can be the first line of what is read.
+  await wide.js(`(() => {
+    document.getElementById('transcript').style.cssText = 'flex:0 0 auto;height:180px';
+  })()`);
+  await wide.js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
+  await wide.js(`(() => {
+    const transcript = document.getElementById('transcript');
+    transcript.scrollTop = transcript.scrollHeight;
+    transcript.dispatchEvent(new Event('scroll'));
+  })()`);
+  await wide.js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
+  const settle = () => wide.js('new Promise(settle => setTimeout(settle, 700))');
+  const many = await wide.js(promptLine);
+  assert.equal(many.count, 3, 'the conversation holds the prompts the jumps walk');
+  assert.equal(many.end, true, 'the page was reading the end');
+  assert.ok(many.at[0] < 0, 'and the first prompt it wrote is behind');
+
+  await wide.press('ArrowUp', 1);
+  await settle();
+  const tailUp = await wide.js(promptLine);
+  assert.ok(Math.abs(tailUp.at[2]) <= 40 && tailUp.at[1] < 0,
+    'Alt+Up puts the prompt the page was reading the answer of first in what is read');
+  await wide.press('ArrowUp', 1);
+  await settle();
+  await wide.press('ArrowUp', 1);
+  await settle();
+  const firstAgain = await wide.js(promptLine);
+  assert.equal(firstAgain.at[0], 0, 'and again to the first prompt it wrote');
+  await wide.press('ArrowUp', 1);
+  await settle();
+  const noFurther = await wide.js(promptLine);
+  assert.equal(noFurther.at[0], 0, 'where a jump further up stays');
+  await wide.press('ArrowDown', 1);
+  await settle();
+  const downOne = await wide.js(promptLine);
+  assert.ok(Math.abs(downOne.at[1]) <= 40 && downOne.at[0] < 0,
+    'Alt+Down puts the next prompt first, the one before it behind');
+  await paletteRun('previous prompt');
+  await settle();
+  const palettePrev = await wide.js(promptLine);
+  assert.equal(palettePrev.at[0], 0, 'the palette walks the prompts the same way');
+  await paletteRun('next prompt');
+  await settle();
+  const paletteNext = await wide.js(promptLine);
+  assert.ok(Math.abs(paletteNext.at[1]) <= 40, 'and the other way round');
+  await wide.press('ArrowDown', 1);
+  await settle();
+  await wide.press('ArrowDown', 1);
+  await settle();
+  const past = await wide.js(promptLine);
+  assert.ok(Math.abs(past.at[2]) <= 40 && past.at[1] < 0, 'and down to the last prompt it wrote');
+  await wide.press('ArrowDown', 1);
+  await settle();
+  const pastMore = await wide.js(promptLine);
+  assert.equal(pastMore.at[2], 0, 'where a jump further down stays');
+  await wide.js(`document.getElementById('transcript').style.cssText = ''`);
+
+  // ── A draft marks its row, and the readout counts what it copied ──
+  stage = 'row marks and copy';
+  await fill(wide, 'draft', 'a draft the row shows');
+  await wide.wait(`document.getElementById('draft').value === 'a draft the row shows'`);
+  await wide.wait(`document.querySelector(${JSON.stringify(roster + '[aria-current=true]')})?.title.startsWith('draft · ')`);
+  assert.deepEqual(await wide.js(`(() => {
+    const row = document.querySelector(${JSON.stringify(roster + '[aria-current=true]')});
+    const mark = row.querySelector('.st-sq[data-draft="true"]');
+    return {
+      shown: mark !== null && mark.checkVisibility(),
+      label: (row.getAttribute('aria-label') ?? '').includes('draft'),
+      title: row.title.startsWith('draft · '),
+      square: mark === null ? '' : getComputedStyle(mark).width,
+    };
+  })()`), {shown: true, label: true, title: true, square: '4px'},
+  'a row with a draft says so, in a 4px mark and in words');
+
+  await call('Browser.grantPermissions', {origin: new URL(address).origin,
+    permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite']});
+  await wide.js(`document.querySelector('#roster button[data-session=${JSON.stringify(first)}]').click()`);
+  await wide.wait(contains('blocks', 'First fixture chunk.'));
+  await wide.click('.block[data-kind="answer"] .msg-actions [aria-label="copy response"]');
+  await wide.wait(`/^copied \\d+ lines$/.test(document.getElementById('transport').textContent)`);
+  await wide.js(`document.querySelector('#roster button[data-session=${JSON.stringify(grouped)}]').click()`);
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(grouped)}`);
+  await wide.click('.block[data-kind="answer"] .msg-actions [aria-label="copy response"]');
+  await wide.wait(`/^copied \\d+ chars$/.test(document.getElementById('transport').textContent)`);
+
+  // ── Keys: another session, the composer, and the prompt written before ──
+  stage = 'keys';
+  await wide.js(`document.getElementById('transcript').focus({preventScroll:true})`);
+  const before = await wide.js(active + '.dataset.session');
+  await wide.press(']', 1, 'BracketRight');
+  await wide.wait(`${active}?.dataset.session !== ${JSON.stringify(before)}`);
+  assert.deepEqual(await wide.js(`(() => {
+    const rows = [...document.querySelectorAll(${JSON.stringify(roster)})];
+    const ids = rows.map(row => row.dataset.session);
+    const at = ids.indexOf(${JSON.stringify(before)});
+    return {now: document.querySelector(${JSON.stringify(roster + '[aria-current=true]')}).dataset.session,
+      next: ids[(at + 1) % ids.length]};
+  })()`).then(pair => pair.now === pair.next), true, 'Alt+] opens the session after this one');
+  await wide.press('[', 1, 'BracketLeft');
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(before)}`);
+
+  await wide.press('/', 0, 'Slash');
+  assert.equal(await wide.js('document.activeElement.id'), 'draft', 'a bare slash puts the caret in the prompt');
+  await fill(wide, 'draft', '');
+  await wide.js(`document.getElementById('draft').setSelectionRange(0,0)`);
+  await wide.press('ArrowUp', 0, 'ArrowUp');
+  await wide.wait(`document.getElementById('palette').open`);
+  assert.equal(await wide.js(`document.getElementById('palette-heading').textContent.startsWith('recall')`), true,
+    'up in an empty prompt asks for a prompt written before');
+  await wide.click('#palette-close');
+  await wide.wait(`!document.getElementById('palette').open`);
+  await wide.close();
+
+  // ── A horizontal swipe, on a touch-emulated narrow page of its own ──
+  stage = 'swipe';
+  const touch = await page(address, true);
+  await call('Emulation.setTouchEmulationEnabled', {enabled:true, maxTouchPoints:5}, touch.sessionId);
+  await touch.wait(online);
+  await touch.wait(`document.querySelector(${JSON.stringify(roster)})`);
+  await checkViewport(touch);
+  const order = await touch.js(`Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session)`);
+  const at = order.indexOf(first);
+  assert.ok(at >= 0 && order.length >= 3, 'the sessions a swipe can reach');
+  const nextId = order[(at + 1) % order.length];
+  const nameOf = id => touch.js(`document.querySelector('#roster button[data-session=${JSON.stringify(id)}]').querySelector('.session-name').textContent`);
+  const nowShowing = `${active}?.dataset.session`;
+  await touch.click(`#roster button[data-session=${JSON.stringify(first)}]`);
+  await touch.wait(`${nowShowing} === ${JSON.stringify(first)}`);
+  await touch.wait(`document.activeElement.id === 'conversation-heading'`);
+
+  // The heading's own text is the session's name, and the name is a control.
+  assert.equal(await touch.js(`document.getElementById('conversation-heading').textContent`),
+    await nameOf(first), 'the heading names the session and nothing else');
+  await touch.click('#conversation-switch');
+  await touch.wait(`document.getElementById('palette').open &&
+    document.getElementById('palette-heading').textContent === 'sessions'`);
+  await touch.click('#palette-close');
+  await touch.wait(`!document.getElementById('palette').open`);
+  assert.equal(await touch.js(nowShowing), first, 'the title opens the sessions, and choosing none changes none');
+
+  await fill(touch, 'draft', 'a draft that outlives a swipe');
+  await touch.wait(`document.getElementById('draft').value === 'a draft that outlives a swipe'`);
+
+  await touch.touch({type:'touchStart', x:330, y:320});
+  await touch.touch({type:'touchMove', x:300, y:320});
+  await touch.touch({type:'touchMove', x:250, y:320});
+  assert.deepEqual(await touch.js(`(() => {
+    const peek = document.getElementById('swipe-peek');
+    return {
+      shown: !peek.hidden && peek.checkVisibility(),
+      name: peek.querySelector('.swipe-name').textContent,
+      side: peek.dataset.side,
+      inside: document.getElementById('viewport-wrap').contains(peek),
+      narrow: document.documentElement.scrollWidth === innerWidth,
+      still: getComputedStyle(peek).pointerEvents,
+    };
+  })()`), {shown:true, name: await nameOf(nextId), side:'right', inside:true, narrow:true, still:'none'},
+  'a drag names the session it is heading for, in the wrap, and widens nothing');
+  await touch.touch({type:'touchMove', x:100, y:320});
+  await touch.touch({type:'touchEnd'});
+  await touch.wait(`${nowShowing} === ${JSON.stringify(nextId)}`);
+  assert.equal(await touch.js(`document.getElementById('swipe-peek').hidden`), true,
+    'the peek goes with the gesture that showed it');
+  assert.equal(await touch.js(`document.getElementById('conversation-heading').textContent`), await nameOf(nextId),
+    'the conversation the swipe landed on names itself');
+
+  await touch.touch({type:'touchStart', x:60, y:320});
+  for (const x of [120, 200, 300, 360]) await touch.touch({type:'touchMove', x, y:320});
+  await touch.touch({type:'touchEnd'});
+  await touch.wait(`${nowShowing} === ${JSON.stringify(first)}`);
+  assert.equal(await touch.js(`document.getElementById('draft').value`), 'a draft that outlives a swipe',
+    'a draft survives the round trip through the session next to it');
+
+  const pannable = await touch.js(`(() => {
+    const pre = document.querySelector('#blocks .md pre');
+    if (!pre) return null;
+    pre.style.whiteSpace = 'pre';
+    pre.textContent = 'x'.repeat(4000);
+    pre.scrollIntoView({block:'center'});
+    const box = pre.getBoundingClientRect();
+    return {x: Math.round(box.left + Math.min(box.width - 8, 60)), y: Math.round(box.top + box.height / 2),
+      over: pre.scrollWidth - pre.clientWidth};
+  })()`);
+  assert.ok(pannable !== null && pannable.over > 1000, "a line too long to fit is the pre's own to pan");
+  await touch.touch({type:'touchStart', x:pannable.x, y:pannable.y});
+  for (const x of [pannable.x - 40, pannable.x - 120, pannable.x - 220]) await touch.touch({type:'touchMove', x, y:pannable.y});
+  await touch.touch({type:'touchEnd'});
+  await touch.js('new Promise(settle => setTimeout(settle, 300))');
+  assert.equal(await touch.js(nowShowing), first, 'a drag inside a line that pans sideways is the line\'s, not the page\'s');
+
+  await touch.touch({type:'touchStart', x:8, y:320});
+  await touch.touch({type:'touchMove', x:60, y:320});
+  await touch.touch({type:'touchMove', x:160, y:320});
+  assert.equal(await touch.js(`document.getElementById('swipe-peek').hidden`), true,
+    'a drag from the very edge belongs to the OS, so no session is named');
+  await touch.touch({type:'touchEnd'});
+  await touch.js('new Promise(settle => setTimeout(settle, 300))');
+  assert.equal(await touch.js(nowShowing), first, 'a swipe that starts at the edge turns nothing');
+  await checkViewport(touch);
+  await touch.close();
+
   assert.deepEqual(errors,[]);
+  assert.equal(count, 23, 'the fixture answered every request the page made, and none twice');
   console.log(`Chromium workflow passed; ${count} local provider requests, Wasm ${bytes.byteLength} bytes.`);
 } catch (error) {
   const key = address ? new URL(address).pathname : '';

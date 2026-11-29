@@ -45,6 +45,7 @@ fn ctrl_c_clears_typed_draft_before_stopping_and_undo_restores_it() {
                 key: 1,
                 text: "keep this draft".into(),
                 load: Vec::new(),
+                files: Vec::new(),
             })]
         );
     }
@@ -80,17 +81,16 @@ fn ctrl_c_before_the_session_is_followed_stops_whatever_runs() {
     );
 }
 
-/// Ctrl+C in History also clears a non-empty draft before stopping work.
+/// Ctrl+C in the draft clears a non-empty draft before stopping work.
 #[test]
-fn ctrl_c_in_history_clears_draft_first_then_stops_work() {
+fn ctrl_c_clears_the_draft_first_then_stops_work() {
     let mut app = following();
     running(&mut app);
     kind(&mut app, "still here");
-    press(&mut app, Key::new(Code::Esc));
 
     assert!(press(&mut app, control('c')).is_empty());
     assert!(!text(&mut app).contains("still here"));
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
 
     assert_eq!(
         press(&mut app, control('c')),
@@ -99,18 +99,19 @@ fn ctrl_c_in_history_clears_draft_first_then_stops_work() {
             children: false,
         })]
     );
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Composer);
 }
 
 /// With nothing to stop, Ctrl+C neither leaves nor says that it would: the
 /// way out has keys of its own.
 #[test]
 fn an_idle_ctrl_c_neither_leaves_nor_warns() {
-    for history in [false, true] {
+    for half_clear in [false, true] {
         let mut app = following();
         kind(&mut app, "not cleared");
-        if history {
-            press(&mut app, Key::new(Code::Esc));
+        if half_clear {
+            press(&mut app, control('u'));
+            kind(&mut app, "half");
         }
 
         assert!(press(&mut app, control('c')).is_empty());
@@ -137,9 +138,6 @@ fn an_idle_ctrl_c_neither_leaves_nor_warns() {
 
         // First Ctrl+C cleared the draft; leaving is still a key of its own.
         assert!(!text(&mut app).contains("not cleared"));
-        if history {
-            assert_eq!(press(&mut app, char('q')), [Intent::Quit]);
-        }
         assert_eq!(press(&mut app, control('q')), [Intent::Quit]);
     }
 }
@@ -428,20 +426,19 @@ fn stop_command_from_palette_preserves_composer_draft() {
     assert!(text(&mut app).contains("keep this draft"));
 }
 
-/// Starting a partial History chord (`g`) then opening the Sessions menu via
-/// mouse click must not prevent `Ctrl+C` from closing the menu.
+/// Starting a partial chord then opening the Sessions menu via mouse click
+/// must not prevent `Ctrl+C` from closing the menu.
 #[test]
-fn ctrl_c_closes_menu_even_after_partial_history_chord_and_mouse_click() {
+fn ctrl_c_closes_menu_even_after_a_partial_chord_and_a_mouse_click() {
     use lh_front::keys::MouseKind;
 
     let mut app = following();
     running(&mut app);
     let _ = app.screen(0);
 
-    // Focus History and type a partial chord (`g` awaits second `g`).
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
-    press(&mut app, Key::new(Code::Char('g')));
+    // Half of a sequence the person bound themselves waits for its second key.
+    app.set_keymap(overridden("ctrl+b s", "stop"));
+    press(&mut app, control('b'));
 
     // Click the border badge to open the Sessions menu.
     let screen = app.screen(0);
@@ -528,35 +525,42 @@ fn stop_from_palette_and_ctrl_c_in_question_stop_instead_of_withdrawing_queue() 
     );
 }
 
-/// Focus transitions from History to Composer via Paste, Edited, or Withdrawn
-/// clear any pending History chord so the next Enter/key binds cleanly.
+/// A paste, an editor return or a withdrawn prompt clears the half of a
+/// sequence the keys had begun, so the next key binds cleanly; a paste ends
+/// the `esc` gesture too.
 #[test]
-fn non_click_focus_transitions_clear_pending_history_chord() {
-    // Paste in History switches to Composer and clears a pending `g` chord.
+fn a_paste_and_an_editor_return_clear_a_pending_sequence_and_the_esc_gesture() {
+    // Half a sequence, pasted away.
     let mut app = following();
-    let _ = app.screen(0);
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
-    press(&mut app, Key::new(Code::Char('g')));
+    app.set_keymap(overridden("ctrl+b s", "stop"));
+    press(&mut app, control('b'));
 
     app.handle(Occurrence::Paste("hello".into()), 0);
     assert_eq!(app.focus(), Focus::Composer);
     let sent = press(&mut app, Key::new(Code::Enter));
     assert!(
         matches!(&sent[..], [Intent::Send(Up::Prompt { text, .. })] if text == "hello"),
-        "stale History chord swallowed Enter after paste: {sent:?}"
+        "a stale sequence swallowed Enter after paste: {sent:?}"
     );
 
-    // Editor return (`Occurrence::Edited`) also clears a pending `g` chord.
+    // Half a sequence, ended by the editor's return.
     let mut app = following();
-    let _ = app.screen(0);
-    press(&mut app, Key::new(Code::Esc));
-    press(&mut app, Key::new(Code::Char('g')));
+    app.set_keymap(overridden("ctrl+b s", "stop"));
+    press(&mut app, control('b'));
     app.handle(Occurrence::Edited(Ok("from editor\n".into())), 0);
     assert_eq!(app.focus(), Focus::Composer);
     let sent = press(&mut app, Key::new(Code::Enter));
     assert!(
         matches!(&sent[..], [Intent::Send(Up::Prompt { text, .. })] if text == "from editor"),
-        "stale History chord swallowed Enter after editor return: {sent:?}"
+        "a stale sequence swallowed Enter after the editor returned: {sent:?}"
     );
+
+    // Half the `esc` gesture, pasted away: the next `esc` is the first of a
+    // new one, not a rewind.
+    let mut app = following();
+    press(&mut app, Key::new(Code::Esc));
+    app.handle(Occurrence::Paste("hello".into()), 0);
+    let intents = press(&mut app, Key::new(Code::Esc));
+    assert!(did(&intents).is_empty(), "the paste ended the gesture");
+    assert!(!text(&mut app).contains("no prompt to go back to"));
 }

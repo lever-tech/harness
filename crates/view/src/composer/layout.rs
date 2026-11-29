@@ -1,7 +1,7 @@
 //! The old prompt's word preflight and source-side caret seams, using display clusters.
 use lh_front::{
     Line,
-    line::Style,
+    line::{Span, Style},
     width::{clusters, columns},
 };
 
@@ -121,7 +121,7 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
         }
         row.marks.push((at, used, cells));
         row.end = index;
-        row.line.spans.push((Style::Prompt, cell));
+        row.line.spans.push(Span::of(Style::Prompt, cell));
         used += cells;
     }
     rows.push(row);

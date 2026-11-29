@@ -3,7 +3,11 @@
 //! the scrollable history and stays there as the conversation grows.
 use super::App;
 use lh_core::argv::Shell;
-use lh_front::{Line, line::Style, width::columns};
+use lh_front::{
+    Line,
+    line::{Span, Style},
+    width::columns,
+};
 use lh_session::protocol::Glance;
 
 /// The program's mark, two levers, in three rows of half blocks:
@@ -72,7 +76,7 @@ impl App {
                 format!("{pad}{mark:<MARK_WIDTH$}")
             };
 
-            line.spans.insert(0, (Style::Text, prefix));
+            line.spans.insert(0, Span::of(Style::Text, prefix));
             out.push(line);
         }
 

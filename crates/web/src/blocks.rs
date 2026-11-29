@@ -12,10 +12,14 @@ use crate::state::BlockOut;
 use lh_session::{
     client::Mirror,
     history::{Id, Part},
+    record::Seq,
 };
-use lh_view::page::{
-    self, Key, Zoom,
-    lines::{Env, Lines},
+use lh_view::{
+    outline::Shape,
+    page::{
+        self, Key, Zoom,
+        lines::{Env, Lines},
+    },
 };
 
 /// The most blocks one window holds.
@@ -40,6 +44,13 @@ pub fn project(
     let mut used: usize = 0;
 
     for block in plan[start..].iter().rev() {
+        // What a block holds, as the one tree every surface folds says:
+        // plain lines never fold, a leaf folds its text, a group its children.
+        let (open, group) = match block.shape {
+            Shape::Plain => (false, false),
+            Shape::Leaf { open } => (open, false),
+            Shape::Group { open } => (open, true),
+        };
         let item = BlockOut {
             id: name(&block.key),
             kind: kind(&block.key, &lines),
@@ -47,6 +58,8 @@ pub fn project(
             text: lines.detail(&block.key),
             depth: block.depth,
             active: lines.active(&block.key),
+            open,
+            group,
         };
         let size = json_block_size(&item);
 
@@ -69,6 +82,10 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
     const FIXED: usize = 40 + 1;
     // ,"active":true = 14 bytes when active is true.
     const ACTIVE: usize = 14;
+    // ,"open":true = 12 bytes when open is true.
+    const OPEN: usize = 12;
+    // ,"group":true = 13 bytes when group is true.
+    const GROUP: usize = 13;
 
     FIXED
         + json_string_size(&block.id)
@@ -77,6 +94,8 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
         + json_string_size(&block.text)
         + decimal_digits(block.depth)
         + usize::from(block.active) * ACTIVE
+        + usize::from(block.open) * OPEN
+        + usize::from(block.group) * GROUP
 }
 
 /// Exact serialized JSON byte length of a UTF-8 string (including quotes).
@@ -132,6 +151,63 @@ fn node(id: &Id) -> String {
     format!("{}:{part}", id.seq)
 }
 
+/// The record and part a block's name stands for, where the name is one of
+/// a single node: the exact inverse of `name(&Key::Node(id))`. A name that
+/// stands for more than one record, or for none, is nothing here.
+pub(crate) fn named(name: &str) -> Option<Id> {
+    let (seq, part) = name.split_once(':')?;
+    if part.contains(':') {
+        return None;
+    }
+
+    Some(Id {
+        seq: count(seq)?,
+        part: part_of(part)?,
+    })
+}
+
+/// A number as [`node`] writes it: decimal digits, no sign and no space, and
+/// no zero the number does not need.
+fn count(text: &str) -> Option<Seq> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
+
+    text.parse().ok()
+}
+
+/// Which part of a record a name's second half is: the words [`node`] writes
+/// for a part that has no number, and a numbered one where the number is one
+/// it could write.
+fn part_of(name: &str) -> Option<Part> {
+    match name {
+        "turn" => return Some(Part::Turn),
+        "user" => return Some(Part::User),
+        "thought" => return Some(Part::Thought),
+        "text" => return Some(Part::Text),
+        "failure" => return Some(Part::Failure),
+        "edit" => return Some(Part::Edit),
+        "rewind" => return Some(Part::Rewind),
+        _ => {}
+    }
+
+    if let Some(rest) = name.strip_prefix("work") {
+        return index(rest).map(Part::Work);
+    }
+
+    let rest = name.strip_prefix("call")?;
+
+    index(rest).map(Part::Call)
+}
+
+/// The count a numbered part carries, where the name holds one.
+fn index(text: &str) -> Option<u32> {
+    count(text).and_then(|number| u32::try_from(number).ok())
+}
+
 /// What a block is, in a word a page can act on.
 fn kind(key: &Key, lines: &Lines<'_>) -> String {
     match key {
@@ -146,6 +222,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_of_one_node_reads_back_as_the_id_it_came_from() {
+        let id = |seq: Seq, part: Part| Id { seq, part };
+        let ids = [
+            id(0, Part::Turn),
+            id(1, Part::User),
+            id(2, Part::Work(0)),
+            id(3, Part::Work(7)),
+            id(4, Part::Thought),
+            id(5, Part::Text),
+            id(6, Part::Call(0)),
+            id(7, Part::Call(12)),
+            id(8, Part::Failure),
+            id(9, Part::Edit),
+            id(10, Part::Rewind),
+            id(Seq::MAX, Part::Work(u32::MAX)),
+        ];
+
+        for id in ids {
+            let text = name(&Key::Node(id));
+
+            assert_eq!(named(&text), Some(id), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_of_more_than_one_node_or_of_none_is_nothing_read_back() {
+        let others = [
+            "thinking",
+            "calling",
+            "saying",
+            "queued:1",
+            "between:1:user",
+            "footer:1:turn",
+            "",
+            "abc:user",
+            "+1:user",
+            "1:unknown",
+            "-1:user",
+            " 1:user",
+            "1:user ",
+            "1:",
+            ":user",
+            "1:user:2",
+            "1:work",
+            "1:work01",
+            "1:work4294967296",
+            "1:callx",
+            "1:call+1",
+            "01:user",
+        ];
+
+        for text in others {
+            assert_eq!(named(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn json_block_size_matches_serde_json_exactly() {
         let cases = [
             BlockOut {
@@ -155,6 +288,8 @@ mod tests {
                 text: "hello world".into(),
                 depth: 0,
                 active: false,
+                open: false,
+                group: false,
             },
             BlockOut {
                 id: "12:call0".into(),
@@ -163,6 +298,8 @@ mod tests {
                 text: "line1\nline2\r\t\x08\x0c\x00\x1f emoji 🚀 日本語".into(),
                 depth: 123,
                 active: true,
+                open: true,
+                group: false,
             },
             BlockOut {
                 id: String::new(),
@@ -171,6 +308,8 @@ mod tests {
                 text: String::new(),
                 depth: 9,
                 active: false,
+                open: false,
+                group: true,
             },
             BlockOut {
                 id: "thinking".into(),
@@ -179,6 +318,50 @@ mod tests {
                 text: "\u{0001}\u{001e}\"".repeat(10),
                 depth: 10,
                 active: true,
+                open: true,
+                group: true,
+            },
+            // Every pair of the two flags: each is left out when false, and
+            // each is exactly as long as serde writes it when true.
+            BlockOut {
+                id: "2:work1".into(),
+                kind: "work".into(),
+                head: "2 calls".into(),
+                text: String::new(),
+                depth: 0,
+                active: false,
+                open: true,
+                group: false,
+            },
+            BlockOut {
+                id: "2:between".into(),
+                kind: "group".into(),
+                head: "1 call".into(),
+                text: String::new(),
+                depth: 1,
+                active: false,
+                open: false,
+                group: true,
+            },
+            BlockOut {
+                id: "9:text".into(),
+                kind: "answer".into(),
+                head: String::new(),
+                text: String::new(),
+                depth: 2,
+                active: false,
+                open: true,
+                group: true,
+            },
+            BlockOut {
+                id: "9:user".into(),
+                kind: "you".into(),
+                head: String::new(),
+                text: String::new(),
+                depth: 2,
+                active: false,
+                open: false,
+                group: false,
             },
         ];
 

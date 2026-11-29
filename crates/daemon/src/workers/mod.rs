@@ -34,6 +34,7 @@ use lh_host::{
 use lh_session::{
     fold::State,
     machine::{Input, Job as CallJob, Outside, Request, ToolRequest},
+    protocol::{Attached, Uploaded},
     record::Record,
 };
 use serde_json::Value;
@@ -533,8 +534,13 @@ impl Workers for Host {
         prompt: &mut String,
         files: &mut Vec<lh_core::media::Media>,
         load: &[String],
+        attached: &[Attached],
     ) -> Result<()> {
-        load::along(&self.settings, prompt, files, load)
+        load::along(&self.settings, prompt, files, load, attached)
+    }
+
+    fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<Uploaded> {
+        load::upload(&self.settings, name, bytes)
     }
 
     /// Moves a validated remake into `pending` for adoption, or discards an

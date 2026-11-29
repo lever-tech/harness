@@ -13,7 +13,6 @@ use super::{
     view::Fetch,
 };
 use crate::{
-    command::{Focus, Way},
     menu::{Item, Menu},
     outline::{Row, Shape},
     page,
@@ -93,62 +92,6 @@ impl App {
         items
     }
 
-    /// Goes to the next block, `way` from the cursor, that holds what was
-    /// last searched for. With nothing searched for yet, asks for it.
-    pub(super) fn again(&mut self, way: Way) {
-        if self.sought.trim().is_empty() {
-            let stage = self.search();
-
-            return self.menus.push(stage);
-        }
-
-        let query = self.sought.to_lowercase();
-        let words: Vec<&str> = query.split_whitespace().collect();
-
-        let blocks = self.blocks();
-        let content = self.content();
-        let cursor = self.view.outline.cursor();
-        let at = blocks.iter().position(|block| Some(block.key) == cursor);
-        let holds = |block: &&crate::outline::Block<page::Key>| {
-            if !searchable(block) {
-                return false;
-            }
-            let kind = content.kind(&block.key);
-            let needed: Vec<&str> = words
-                .iter()
-                .copied()
-                .filter(|word| !kind.contains(*word))
-                .collect();
-
-            content
-                .source(&block.key)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .any(|line| {
-                    if needed.is_empty() {
-                        return true;
-                    }
-                    let lower = line.to_lowercase();
-
-                    needed.iter().all(|word| lower.contains(*word))
-                })
-        };
-
-        let next = match (way, at) {
-            (Way::On, Some(at)) => blocks[at + 1..].iter().find(holds),
-            (Way::Back, Some(at)) => blocks[..at].iter().rev().find(holds),
-            (_, None) => blocks.iter().rev().find(holds),
-        };
-        let next = next.map(|block| block.key);
-
-        match (next, way) {
-            (Some(key), _) => self.reveal(key, None),
-            (None, Way::On) => self.tell("no more below".into()),
-            (None, Way::Back) => self.tell("no more above".into()),
-        }
-    }
-
     /// The line `at` of the block `key`, as the search listed it: its text,
     /// trimmed, or none where the record no longer holds it.
     pub(super) fn source_line(&self, key: page::Key, at: usize) -> Option<String> {
@@ -158,11 +101,11 @@ impl App {
         Some(line)
     }
 
-    /// Puts the cursor on the block `key`, opening every list it is in and
-    /// the block itself, and brings in sight the line `line` of it that was
-    /// chosen in the list, or, with none chosen, the first of its rows that
-    /// holds what was searched for: its longest word, the likeliest to be
-    /// the one meant.
+    /// Brings the block `key` to the top of the screen, opening every list
+    /// it is in and the block itself, and brings in sight the line `line` of
+    /// it that was chosen in the list, or, with none chosen, the first of
+    /// its rows that holds what was searched for: its longest word, the
+    /// likeliest to be the one meant.
     pub(super) fn reveal(&mut self, key: page::Key, line: Option<&str>) {
         let word = self.sought.split_whitespace().max_by_key(|word| word.len());
         let word = word.unwrap_or_default().to_lowercase();
@@ -186,9 +129,8 @@ impl App {
             }
         }
 
-        self.view.base = Focus::History;
         self.lay();
-        self.view.outline.go(key);
+        self.view.outline.show(key);
 
         // The block may be taller than the screen: its head is in sight
         // now, and the row come for may be far below it.
@@ -198,7 +140,9 @@ impl App {
             .and_then(|line| line_row(rows, key, line))
             .or_else(|| word_row(rows, key, &word));
 
-        if let Some(row) = row.filter(|row| *row >= top + height) {
+        // With no screen laid out yet, nothing is out of sight: the block
+        // stands at the top of the first screen shown.
+        if let Some(row) = row.filter(|row| height > 0 && *row >= top + height) {
             let down = row - top - height / 3;
 
             self.view

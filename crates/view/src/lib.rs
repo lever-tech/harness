@@ -21,6 +21,9 @@ pub mod page;
 pub mod paint;
 pub mod roster;
 
+/// What a drag over the history selects, and the text it copies.
+mod selection;
+
 use lh_core::{conversation::Message, model::Effort, usage::dollars};
 use lh_front::line::{token_window, tokens};
 use lh_session::{
@@ -48,6 +51,11 @@ pub fn error_words(error: &WireError) -> String {
 pub fn prompts(nodes: &[Node]) -> Vec<(Seq, &str)> {
     fn walk<'a>(nodes: &'a [Node], points: &mut Vec<(Seq, &'a str)>) {
         for node in nodes {
+            // What a rewind left behind is no longer the session's: going
+            // back to it again would go nowhere.
+            if matches!(node.kind, Kind::Rewind { .. }) {
+                continue;
+            }
             if let Kind::User(said) = &node.kind
                 && let Some(text) = said.content.as_deref()
                 && let Some(to) = node.id.seq.checked_sub(1)

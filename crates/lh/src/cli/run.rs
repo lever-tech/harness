@@ -138,6 +138,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             key: KEY,
             text,
             load,
+            files: Vec::new(),
         },
         None => Up::Continue {
             tag: SUBMIT,

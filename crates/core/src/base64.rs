@@ -30,6 +30,20 @@ fn encode_with(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
     }
     out
 }
+/// The bytes of [`standard`]'s text, canonical padding and all: `None` for
+/// what [`standard`] would not have written.
+pub fn unstandard(text: &str) -> Option<Vec<u8>> {
+    let trimmed = text.trim_end_matches('=');
+
+    if text.len() - trimmed.len() > 2 {
+        return None;
+    }
+    let url = trimmed.replace('+', "-").replace('/', "_");
+    let bytes = decode(&url)?;
+
+    (standard(&bytes) == text).then_some(bytes)
+}
+
 /// `None` for padding, any other character, a cut group, or stray low bits.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
@@ -104,6 +118,18 @@ mod tests {
             assert_eq!(decode(text), None, "{text:?}");
         }
     }
+    #[test]
+    fn unstandard_reads_what_standard_wrote_and_nothing_else() {
+        for bytes in [&b""[..], b"f", b"fo", b"foo", b"\xfb\xff", &[0u8, 1, 2, 3]] {
+            assert_eq!(unstandard(&standard(bytes)).as_deref(), Some(bytes));
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(unstandard(&standard(&all)), Some(all));
+        for text in ["Zg", "Zg=", "Zg===", "Zg==\n", "Zm9v=", "_-8=", "Zg==Zg=="] {
+            assert_eq!(unstandard(text), None, "{text:?}");
+        }
+    }
+
     #[test]
     fn standard_matches_rfc_vectors_with_padding() {
         for (bytes, text) in [

@@ -130,8 +130,12 @@ impl<'a> Live<'a> {
     /// Faults and the supplied waiting approval, if any.
     pub(crate) fn facts_with(&self, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Fact> {
         let mut facts: Vec<Fact> = self.fault(width).into_iter().collect();
+        let mut next = 0;
         let mut fact = |weight, text: &str, style| {
-            facts.push(Fact::new(weight, format::text(text, style, width)));
+            facts.push(Fact::new(
+                weight,
+                format::text(text, style, width, &mut next),
+            ));
         };
 
         if let Some(waiting) = waiting {
@@ -169,7 +173,8 @@ impl<'a> Live<'a> {
     /// A fault is independent of the question being reviewed.
     pub(crate) fn fault(&self, width: usize) -> Option<Fact> {
         let fault = self.mirror.fault.as_ref()?;
-        let lines = format::text(&format!("fault · {fault}"), Style::Fault, width);
+        let mut next = 0;
+        let lines = format::text(&format!("fault · {fault}"), Style::Fault, width, &mut next);
 
         Some(Fact::new(Weight::Wrong, lines))
     }
@@ -212,9 +217,10 @@ impl<'a> Live<'a> {
     /// given. A call whose record is not here yet says so rather than nothing:
     /// what is not read is not what was asked.
     pub(crate) fn review(waiting: &Waiting<'_>, width: usize) -> Vec<Line> {
+        let mut next = 0;
         Self::review_parts(waiting)
             .into_iter()
-            .flat_map(|(style, text)| format::text(&text, style, width))
+            .flat_map(|(style, text)| format::text(&text, style, width, &mut next))
             .collect()
     }
 

@@ -1,0 +1,92 @@
+/* lever design tokens — single source of truth for lh web
+   (adapted from lever/brand/tokens/palette.css; AA contrast deviation recorded in AGENTS.md) */
+
+/* Bundled faces, served from this origin (CSP is `font-src 'self'`).
+   `font-display: block` holds the first paint for the swap window instead of
+   laying the transcript out in a fallback face and reflowing it once. */
+@font-face {
+  font-family: "Inter";
+  src: url("fonts/Inter.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("fonts/Inter-Italic.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("fonts/JetBrainsMono.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: block;
+}
+
+:root {
+  color-scheme: dark light;
+
+  --lv-ground: light-dark(#ffffff, #000000);
+  --lv-surface: light-dark(#f5f5f5, #0b0b0b);
+  --lv-surface-hi: light-dark(#ebebeb, #161616);
+  --lv-rule: light-dark(#e6e6e6, #1d1d1d);
+  --lv-rule-hi: light-dark(#cccccc, #2f2f2f);
+  --lv-rule-control: light-dark(#8c8c8c, #626262);
+  --lv-muted: light-dark(#666666, #858585);
+  --lv-body: light-dark(#262626, #d4d4d4);
+  --lv-ink: light-dark(#000000, #ffffff);
+  --lv-invert-ground: light-dark(#000000, #ffffff);
+  --lv-invert-ink: light-dark(#ffffff, #000000);
+
+  --lv-fault: light-dark(#a83838, #cc7777);
+  --lv-ask: light-dark(#8f6520, #ddbb88);
+  --lv-ok: light-dark(#256e5c, #77bbaa);
+  --lv-info: light-dark(#2b6285, #77aacc);
+
+  --lv-font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --lv-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  /* Identity register: marks, wordmarks, compact HUD counters. */
+  --lv-font-pixel: "Abstruct", "JetBrains Mono", ui-monospace, monospace;
+
+  --lv-unit: 0.25rem;
+  --lv-space: 1.5rem;
+  --lv-r-structural: 0px;
+  --lv-r-outer: 14px;
+  --lv-r-inner: 8px;
+  --lv-r-micro: 5px;
+  --lv-hairline: 1px;
+  --lv-stroke: 1.5px;
+  /* The mark is 16x16 and is only drawn at integer multiples of this. */
+  --lv-mark-unit: 16px;
+
+  --measure-content: 40rem;
+  --measure-dock: 44rem;
+  --rail-width: 216px;
+  --inset: 18px;
+
+  --lv-dither-dark: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4' viewBox='0 0 4 4' shape-rendering='crispEdges'><rect width='4' height='4' fill='%23000000' fill-opacity='0.88'/><path fill='%23ffffff' fill-opacity='0.075' d='M0 0h1v1H0zM2 2h1v1H2z'/></svg>");
+  --lv-dither-light: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4' viewBox='0 0 4 4' shape-rendering='crispEdges'><rect width='4' height='4' fill='%23ffffff' fill-opacity='0.95'/><path fill='%23000000' fill-opacity='0.10' d='M0 0h1v1H0zM2 2h1v1H2z'/></svg>");
+  --lv-dither: var(--lv-dither-dark);
+}
+
+/* Explicit themes force one scheme; unset follows the system through
+   `color-scheme: dark light` above. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --lv-dither: var(--lv-dither-light);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    --lv-dither: var(--lv-dither-light);
+  }
+}

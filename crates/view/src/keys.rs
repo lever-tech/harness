@@ -1,11 +1,12 @@
 //! From keys to commands.
 //!
-//! A binding is a sequence of keys in one focus: `ctrl+p`, `g g`, `z M`.
-//! The keymap is built from the command table and what a file bound
-//! differently. A surface sends every key here and acts on the answer.
+//! A binding is a sequence of keys in one focus: `ctrl+p`, or `ctrl+b s`
+//! for one a config file chose. The keymap is built from the command table
+//! and what a file bound differently. A surface sends every key here and
+//! acts on the answer.
 //!
-//! In the history a count may come first (`5 j`). In the draft a key that
-//! is no binding is text, so only chords and named keys are bound there.
+//! In the draft a key that is no binding is text, so only chords and named
+//! keys are bound there.
 use crate::command::{COMMANDS, Command, Focus};
 use lh_core::error::{Error, Fact};
 use lh_front::keys::{Code, Key};
@@ -55,12 +56,9 @@ pub fn name(keys: &[Key]) -> String {
 /// What a key came to.
 #[derive(Clone, Copy)]
 pub enum Press {
-    /// A command, `count` times when the person said how many.
-    Run {
-        command: &'static Command,
-        count: Option<u32>,
-    },
-    /// A sequence or a count has begun: nothing yet.
+    /// The command it is bound to.
+    Run { command: &'static Command },
+    /// A sequence has begun: nothing yet.
     More,
     /// No binding. In the draft this key is text; elsewhere it is nothing.
     Miss,
@@ -70,12 +68,11 @@ pub enum Press {
 #[derive(Default)]
 pub struct Pending {
     keys: Vec<Key>,
-    count: Option<u32>,
 }
 
 impl Pending {
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.count.is_none()
+        self.keys.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -165,12 +162,7 @@ impl Keymap {
                 return Err(Fault::Untypable(binding.clone()).into());
             }
 
-            for focus in [
-                Focus::Composer,
-                Focus::History,
-                Focus::Menu,
-                Focus::Question,
-            ] {
+            for focus in [Focus::Composer, Focus::Menu, Focus::Question] {
                 map.bound.insert((focus, keys.clone()), command);
             }
         }
@@ -200,28 +192,11 @@ impl Keymap {
     pub fn press(&self, pending: &mut Pending, focus: Focus, key: Key) -> Press {
         let key = key.for_binding();
 
-        // A count comes before a sequence, and only where letters are
-        // commands. A zero continues one and never begins it.
-        let digit = match key.code {
-            Code::Char(ch) if !key.control && !key.alt => ch.to_digit(10),
-            _ => None,
-        };
-        if let Some(digit) = digit
-            && focus == Focus::History
-            && pending.keys.is_empty()
-            && (digit != 0 || pending.count.is_some())
-        {
-            let count = pending.count.unwrap_or(0);
-            pending.count = Some(count.saturating_mul(10).saturating_add(digit));
-            return Press::More;
-        }
-
         pending.keys.push(key);
         let at = (focus, std::mem::take(&mut pending.keys));
 
         if let Some(command) = self.bound.get(&at) {
-            let count = pending.count.take();
-            return Press::Run { command, count };
+            return Press::Run { command };
         }
 
         let begins = |bound: &(Focus, Vec<Key>)| bound.0 == focus && bound.1.starts_with(&at.1);

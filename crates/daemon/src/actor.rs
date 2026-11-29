@@ -22,7 +22,7 @@ use lh_session::{
     machine::{
         Config, Effect, Input, Job, Machine, Now, Outside, Request, settings::SettingsChange,
     },
-    protocol::{Asked, Event, Glance, Runtime, Stream, WireError},
+    protocol::{Asked, Attached, Event, Glance, Runtime, Stream, Uploaded, WireError},
     record::{Record, Seq, VERSION},
     roster::Ended,
 };
@@ -114,17 +114,34 @@ pub trait Workers {
     }
 
     /// Ends `prompt` with the text of each file of `load`, which a person
-    /// sends along: `MOUNT/PATH` of any mount of the session's profile.
-    /// Nothing is added unless all of it is. Workers that know no mounts
-    /// have no file to add.
+    /// sends along: `MOUNT/PATH` of any mount of the session's profile, and
+    /// with the text of each upload of `attached`, which the session keeps
+    /// in its `objects/`, whose media is attached to `files`. Nothing is
+    /// added unless all of it is. Workers that know no mounts and keep no
+    /// objects have no file to add.
     fn loaded(
         &mut self,
         _prompt: &mut String,
         _files: &mut Vec<lh_core::media::Media>,
         load: &[String],
+        attached: &[Attached],
     ) -> Result<()> {
         let name = load.first().cloned().unwrap_or_default();
-        Err(Error::new("UnknownMount").with(Fact::Detail("load", name)))
+        Err(match attached.first() {
+            Some(file) => Error::new("InvalidPrompt").with(Fact::Reason(format!(
+                "{:?} is not an uploaded file",
+                file.name
+            ))),
+            None => Error::new("UnknownMount").with(Fact::Detail("load", name)),
+        })
+    }
+
+    /// Stores the uploaded `bytes` of the file `name` in the session's
+    /// `objects/`, as media its profile takes or as text a prompt may
+    /// follow, and answers what it was stored as. Workers that keep no
+    /// objects take none.
+    fn upload(&mut self, _name: &str, _bytes: &[u8]) -> Result<Uploaded> {
+        Err(Error::new("UploadUnsupported"))
     }
 }
 
@@ -188,10 +205,20 @@ pub enum Mail {
     Submit {
         input: Input,
         load: Vec<String>,
+        /// The uploads a prompt among them names, by the digest of their
+        /// bytes in the session's `objects/`.
+        attached: Vec<Attached>,
         /// Assigned by `Registry::forward_one` so `Report` carries this mark
         /// before `taken` replies to the caller.
         mark: u64,
         taken: Sink<Taken>,
+    },
+    /// A file sent before a prompt: `bytes`, uploaded as `name`, are stored
+    /// in the session's `objects/` and `reply` hears what they became.
+    Upload {
+        name: String,
+        bytes: Vec<u8>,
+        reply: Sink<std::result::Result<Uploaded, WireError>>,
     },
     /// A warm request: the session sends its present prefix for the least
     /// answer a provider takes. `done` hears once the exchange is in the
@@ -650,16 +677,17 @@ impl<W: Workers> Actor<W> {
         match mail {
             Mail::Input(input) => {
                 // What nobody keyed has nobody to hear of it.
-                let _ = self.take(input, &[], now);
+                let _ = self.take(input, &[], &[], now);
             }
 
             Mail::Submit {
                 input,
                 load,
+                attached,
                 mark,
                 mut taken,
             } => {
-                let came = self.take(input, &load, now);
+                let came = self.take(input, &load, &attached, now);
                 if mark > self.mark {
                     self.mark = mark;
                 }
@@ -668,6 +696,19 @@ impl<W: Workers> Actor<W> {
                 self.tell(at, gone, false);
                 taken.send(came);
                 return !gone;
+            }
+
+            Mail::Upload {
+                name,
+                bytes,
+                mut reply,
+            } => {
+                let kept = self
+                    .workers
+                    .upload(&name, &bytes)
+                    .map_err(|error| WireError::from(&error));
+
+                reply.send(kept);
             }
 
             Mail::Warm { input, done } => self.warm(input, done, now),
@@ -763,12 +804,18 @@ impl<W: Workers> Actor<W> {
 
     /// Takes one input, with the files it is sent with, and says what
     /// came of it.
-    fn take(&mut self, mut input: Input, load: &[String], now: Now) -> Taken {
+    fn take(
+        &mut self,
+        mut input: Input,
+        load: &[String],
+        attached: &[Attached],
+        now: Now,
+    ) -> Taken {
         self.refresh(&input, now)?;
 
         self.opening = self.log.is_draft();
 
-        let effects = match self.along(&mut input, load) {
+        let effects = match self.along(&mut input, load, attached) {
             Err(refused) => vec![refused],
 
             Ok(()) => match input {
@@ -880,7 +927,7 @@ impl<W: Workers> Actor<W> {
         }
 
         self.warming = Some(done);
-        let result = self.take(input, &[], now);
+        let result = self.take(input, &[], &[], now);
         if self.warming.is_some()
             && !self.machine.is_warming()
             && let Some(mut done) = self.warming.take()
@@ -892,20 +939,25 @@ impl<W: Workers> Actor<W> {
     /// A prompt sent with files ends with their text before the machine
     /// has it: the log holds what the model reads. A file that cannot be
     /// read refuses the prompt.
-    fn along(&mut self, input: &mut Input, load: &[String]) -> std::result::Result<(), Effect> {
+    fn along(
+        &mut self,
+        input: &mut Input,
+        load: &[String],
+        attached: &[Attached],
+    ) -> std::result::Result<(), Effect> {
         let Input::Prompt {
             text, own, files, ..
         } = input
         else {
             return Ok(());
         };
-        if load.is_empty() {
+        if load.is_empty() && attached.is_empty() {
             return Ok(());
         }
 
         let written = text.len();
         self.workers
-            .loaded(text, files, load)
+            .loaded(text, files, load, attached)
             .map_err(Effect::Refused)?;
         if text.len() > written {
             *own = Some(written);

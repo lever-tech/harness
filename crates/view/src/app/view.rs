@@ -5,7 +5,6 @@
 //! whether it is shown or not, so coming back asks the owner for nothing.
 use super::Intent;
 use crate::{
-    command::Focus,
     composer::Composer,
     error_words,
     outline::Outline,
@@ -45,9 +44,6 @@ pub(super) struct View {
     /// The zoom its folds were made at.
     pub(super) zoom: page::Zoom,
     pub(super) composer: Composer,
-    /// Where the keys go when no menu and no question takes them: the
-    /// draft or the history.
-    pub(super) base: Focus,
     /// Calls whose questions the person put off in this view, keyed by
     /// asking session id (`session -> call_id`).
     pub(super) deferred: BTreeMap<String, String>,
@@ -81,7 +77,6 @@ impl View {
             outline: Outline::default().with_tail_space(),
             zoom: page::Zoom::default(),
             composer: Composer::new(),
-            base: Focus::Composer,
             deferred: BTreeMap::new(),
             rewinding: None,
             warming: None,
@@ -239,7 +234,6 @@ impl View {
     /// Gives a prompt back to the draft, unless another was begun or it does not fit.
     fn restore(&mut self, text: String) -> bool {
         if self.composer.is_empty() && self.composer.set(text).is_ok() {
-            self.base = Focus::Composer;
             return true;
         }
 

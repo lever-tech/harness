@@ -515,6 +515,50 @@ export class Transport {
     }
   }
 
+  /**
+   * Sends one file's bytes for `session`, under the number the coordinator
+   * gave the upload, on the stream that carries the owner's answer: only a
+   * route the daemon still holds takes one.
+   *
+   * Nothing here parses an answer: a status is all the carrier says, and it is
+   * worded as the person reads it. `{ ok, status, text }`.
+   */
+  async uploadFile({ session, name, tag, file }) {
+    const state = this.active;
+
+    if (this.closed || state === null || state.ended) {
+      return { ok: false, status: 0, text: 'connection lost' };
+    }
+
+    const controller = new AbortController();
+    const deadline = this.timers.setTimeout(() => controller.abort(), POST_DEADLINE_MS);
+
+    try {
+      const response = await this.fetch(new URL(`upload/${state.route}`, this.base), {
+        method: 'POST',
+        body: file,
+        headers: {
+          'x-lh-session': String(session),
+          'x-lh-name': encodeURIComponent(String(name)),
+          'x-lh-tag': String(tag),
+        },
+        cache: 'no-store',
+        credentials: 'same-origin',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        signal: controller.signal,
+      });
+
+      return { ok: response.ok, status: response.status, text: uploadSentence(response.status) };
+    } catch {
+      // No answer is no evidence the file arrived: the stream is what carries
+      // the owner's word, and it is gone.
+      return { ok: false, status: 0, text: 'connection lost' };
+    } finally {
+      this.timers.clearTimeout(deadline);
+    }
+  }
+
   clearLead(state) {
     if (state.lead === null) return;
 
@@ -633,6 +677,18 @@ function startsWith(bytes, prefix) {
   }
 
   return true;
+}
+
+/** What a status of the carrier's says to the person, in one line. */
+function uploadSentence(status) {
+  if (status >= 200 && status < 300) return '';
+
+  if (status === 413) return 'file is larger than 8 MiB';
+  if (status === 403) return 'not from this page';
+  if (status === 400) return 'the daemon took no such upload';
+  if (status === 410) return 'connection lost';
+
+  return `upload answered ${status}`;
 }
 
 function kindOf(error) {

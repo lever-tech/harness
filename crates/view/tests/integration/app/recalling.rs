@@ -106,10 +106,8 @@ fn with_nothing_written_before_the_command_says_so() {
 }
 
 #[test]
-fn recall_from_history_focuses_the_composer() {
+fn recall_from_the_palette_comes_back_to_the_draft() {
     let mut app = recalling();
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::History);
 
     press(&mut app, control('p'));
     kind(&mut app, "recall");

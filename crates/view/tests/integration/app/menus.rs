@@ -22,6 +22,14 @@ fn rewind(key: u64, to: u64) -> Vec<Intent> {
     })]
 }
 
+/// Where the rewind among `intents` goes back to.
+fn pointed(intents: &[Intent]) -> Option<u64> {
+    intents.iter().find_map(|intent| match intent {
+        Intent::Send(Up::Rewind { to, .. }) => Some(*to),
+        _ => None,
+    })
+}
+
 #[test]
 fn a_slash_on_an_empty_draft_is_a_command_and_its_name_and_a_space_ask_its_argument() {
     let mut app = following();
@@ -154,46 +162,43 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
 }
 
 #[test]
-fn a_rewind_from_the_history_is_confirmed_and_gives_a_prompt_back() {
+fn a_rewind_from_the_palette_is_confirmed_and_gives_a_prompt_back() {
     let mut app = talked();
-    press(&mut app, Key::new(Code::Esc));
 
-    // The cursor moves on what was drawn. On a reply: it is the last
-    // thing kept.
-    text(&mut app);
-    kind(&mut app, "ggj");
-    assert!(press(&mut app, char('r')).is_empty());
+    // A rewind is a name in the palette: what it lists is every prompt the
+    // session was given, the newest first.
+    press(&mut app, control('p'));
+    kind(&mut app, "rewind");
+    press(&mut app, Key::new(Code::Tab));
     assert_eq!(app.focus(), Focus::Menu);
-    assert!(text(&mut app).contains("back to here"));
+    assert!(border(&mut app).starts_with("─ rewind · to before a prompt ─"));
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 2, "{rows:?}");
 
-    // Escape leaves everything as it was.
-    assert!(press(&mut app, Key::new(Code::Esc)).is_empty());
-    assert_eq!(app.focus(), Focus::History);
-
-    press(&mut app, char('r'));
-    assert_eq!(enter(&mut app), rewind(1, 2));
-
-    // On a prompt: to before it.
-    kind(&mut app, "gg");
-    press(&mut app, char('r'));
+    // Choosing one asks once more, and says what it does.
+    assert!(enter(&mut app).is_empty());
     assert!(text(&mut app).contains("back to before this prompt"));
-    assert_eq!(enter(&mut app), rewind(2, 0));
+    assert_eq!(app.focus(), Focus::Menu);
+
+    // Confirmed, the session goes back.
+    assert_eq!(enter(&mut app), rewind(1, 4));
+    assert_eq!(app.focus(), Focus::Composer);
 
     // The prompt comes back when the session has gone back, not before.
-    assert_eq!(app.focus(), Focus::History);
     app.handle(
-        recorded(8, serde_json::json!({"type": "rewind", "to": 0})),
+        recorded(8, serde_json::json!({"type": "rewind", "to": 4})),
         0,
     );
-    assert_eq!(app.focus(), Focus::Composer);
     assert_eq!(enter(&mut app).len(), 1, "the draft holds the prompt");
 
-    // From the rewind itself: forward again, to the last of what it left.
-    press(&mut app, Key::new(Code::Esc));
-    text(&mut app);
-    kind(&mut app, "gg");
-    press(&mut app, char('r'));
-    assert_eq!(enter(&mut app), rewind(4, 6));
+    // From there the rewind lists what is left: the earlier prompt, only.
+    press(&mut app, control('p'));
+    kind(&mut app, "rewind");
+    press(&mut app, Key::new(Code::Tab));
+    let rows = listed(&mut app);
+    assert_eq!(rows, ["one"], "{rows:?}");
+    enter(&mut app);
+    assert_eq!(pointed(&enter(&mut app)), Some(0));
 }
 
 #[test]
@@ -216,9 +221,10 @@ fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
     app.handle(refused, 0);
     assert!(text(&mut app).contains("nothing to go on with"));
 
-    // And one key from the history.
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(press(&mut app, char('c')), going(2));
+    // And a name in the palette.
+    press(&mut app, control('p'));
+    kind(&mut app, "continue");
+    assert_eq!(enter(&mut app), going(2));
 }
 
 #[test]
@@ -312,8 +318,9 @@ fn a_question_waits_for_an_open_menu_and_then_takes_no_key_typed_before_it() {
 #[test]
 fn help_lists_every_key_by_where_it_is_one() {
     let mut app = following();
-    press(&mut app, Key::new(Code::Esc));
-    press(&mut app, char('?'));
+    press(&mut app, control('p'));
+    kind(&mut app, "help");
+    enter(&mut app);
 
     assert!(border(&mut app).starts_with("─ keys ─"));
 

@@ -2,7 +2,7 @@
 use lh_core::error::{Error, Fact, Result};
 use serde::{Deserialize, Serialize};
 
-/// A mouse report that the shared view can use without knowing its surface.
+/// A pointer report that the shared view can use without knowing its surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mouse {
     pub kind: MouseKind,
@@ -12,11 +12,17 @@ pub struct Mouse {
     pub row: u16,
 }
 
-/// A primary press or a wheel step, never pointer motion or a release.
+/// What a mouse report says happened, once the terminal's button number,
+/// modifiers and motion bits are read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseKind {
+    /// The primary button went down.
     Press,
+    /// The primary button is held and the pointer moved.
+    Drag,
+    /// The primary button came up.
+    Release,
     WheelUp,
     WheelDown,
 }
@@ -198,6 +204,26 @@ mod tests {
     fn parsed(text: &str) -> Option<Key> {
         Key::parse(text).ok()
     }
+
+    /// A page sends a pointer event as the name of its kind, so the two ends
+    /// agree on `drag` and `release` as they do on `press`.
+    #[test]
+    fn a_mouse_kind_names_itself_in_a_page_message() {
+        use serde::de::value::{Error, StrDeserializer};
+
+        for (kind, name) in [
+            (MouseKind::Press, "press"),
+            (MouseKind::Drag, "drag"),
+            (MouseKind::Release, "release"),
+            (MouseKind::WheelUp, "wheel_up"),
+            (MouseKind::WheelDown, "wheel_down"),
+        ] {
+            let read = MouseKind::deserialize(StrDeserializer::<Error>::new(name));
+
+            assert_eq!(read.ok(), Some(kind), "{name}");
+        }
+    }
+
     #[test]
     fn keys_parse_to_what_the_decoder_sends() {
         assert_eq!(parsed("esc"), Some(Key::new(Code::Esc)));

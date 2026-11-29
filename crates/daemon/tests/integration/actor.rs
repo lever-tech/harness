@@ -247,7 +247,11 @@ impl Workers for Notes {
         prompt: &mut String,
         _files: &mut Vec<lh_core::media::Media>,
         load: &[String],
+        attached: &[lh_session::protocol::Attached],
     ) -> Result<()> {
+        for file in attached {
+            *prompt += &format!("\n\n{}", file.name);
+        }
         for name in load {
             if name == "nosuch" {
                 return Err(Error::new("UnknownMount"));
@@ -715,6 +719,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
         Mail::Submit {
             input,
             load: Vec::new(),
+            attached: Vec::new(),
             taken: taken.clone().into(),
             mark: 0,
         }
@@ -732,6 +737,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
         Mail::Submit {
             input,
             load: Vec::new(),
+            attached: Vec::new(),
             taken: taken.clone().into(),
             mark: 0,
         }
@@ -872,6 +878,7 @@ fn a_parent_hears_that_its_message_was_not_taken() {
     let mail = Mail::Submit {
         input,
         load: Vec::new(),
+        attached: Vec::new(),
         taken: sender.into(),
         mark: 0,
     };
@@ -897,6 +904,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
         let mail = Mail::Submit {
             input,
             load: load.iter().map(|name| (*name).to_owned()).collect(),
+            attached: Vec::new(),
             taken: sender.clone().into(),
             mark: 0,
         };
@@ -936,6 +944,57 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
 }
 
 #[test]
+fn a_prompt_sent_with_an_upload_keeps_what_the_person_wrote_and_hands_it_back_alone() {
+    let (dir, mut actor) = actor();
+    let (sender, taken) = channel();
+    let file = lh_session::protocol::Attached {
+        id: "a".repeat(64),
+        name: "shot.png".into(),
+    };
+    let submit = |actor: &mut Actor<Notes>, key, text: &'static str| {
+        let Mail::Input(input) = prompt(key, text) else {
+            panic!("a prompt")
+        };
+        let mail = Mail::Submit {
+            input,
+            load: Vec::new(),
+            attached: vec![file.clone()],
+            taken: sender.clone().into(),
+            mark: 0,
+        };
+
+        actor.deliver(mail, now(1_000 * key));
+    };
+
+    // The first begins the turn; the second waits in the queue.
+    submit(&mut actor, 1, "hello");
+    assert_eq!(taken.try_recv().unwrap(), Ok(()));
+    submit(&mut actor, 2, "again");
+    assert_eq!(taken.try_recv().unwrap(), Ok(()));
+
+    // The queued one is taken back: the record keeps the bytes the person
+    // wrote, and the rest is what the session added to them.
+    actor.deliver(Mail::Input(Input::Withdraw { inputs: vec![2] }), now(3_000));
+
+    let (_log, records) = {
+        drop(actor);
+        Log::open(&dir.0).unwrap()
+    };
+    let queued = records.iter().find_map(|record| match record {
+        Record::Input(input) if input.key == 2 => Some(input),
+        _ => None,
+    });
+    let queued = queued.expect("the queued prompt");
+    assert_eq!(queued.text, "again\n\nshot.png");
+    assert_eq!(queued.text.get(..queued.own.unwrap()), Some("again"));
+
+    let withdrawn = records
+        .iter()
+        .any(|record| matches!(record, Record::Withdrawn { inputs } if inputs == &[queued.id]));
+    assert!(withdrawn, "the queued prompt was taken back");
+}
+
+#[test]
 fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
     let (_dir, mut actor) = actor();
     let (taken, events) = channel();
@@ -963,6 +1022,7 @@ fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
             }),
         },
         load: Vec::new(),
+        attached: Vec::new(),
         mark: 0,
         taken: taken.clone().into(),
     };
@@ -981,6 +1041,7 @@ fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
             }),
         },
         load: Vec::new(),
+        attached: Vec::new(),
         mark: 0,
         taken: taken.into(),
     };

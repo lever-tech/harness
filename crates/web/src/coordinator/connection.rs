@@ -8,7 +8,7 @@ use super::{Connection, Coordinator, Hello};
 use crate::state::Recovered;
 use lh_session::{
     client::Pending,
-    protocol::{Up, VERSION, WireError, valid_client},
+    protocol::{Up, Uploaded, VERSION, WireError, valid_client},
     roster::{Attention, Brief},
 };
 use lh_view::{
@@ -43,12 +43,16 @@ impl Coordinator {
         self.loadable.clear();
         self.asking = None;
         self.warming_tag = None;
+        // An upload in flight on the last connection will not be answered on
+        // this one: what the owner holds stays, what was arriving is gone.
+        self.uploads.clear();
 
         // Full sync on connect: emit all sections so a freshly loaded page
         // starts from authoritative coordinator state.
         self.roster_dirty = true;
         self.blocks_dirty = true;
         self.profiles_dirty = true;
+        self.loadable_dirty = true;
 
         for hot in self.mirrors.values_mut() {
             hot.mirror.lose();
@@ -92,7 +96,10 @@ impl Coordinator {
         self.loadable_profile = None;
         self.asking = None;
         self.warming_tag = None;
+        self.review_focus = None;
+        self.uploads.clear();
         self.blocks_dirty = true;
+        self.loadable_dirty = true;
 
         let had_answered = self
             .current()
@@ -211,6 +218,7 @@ impl Coordinator {
     fn departed(&mut self, id: &str, how: &str) {
         self.briefs.remove(id);
         self.approvals.remove(id);
+        self.review_focus = None;
         self.roster_dirty = true;
 
         if self.previous_selected.as_deref() == Some(id) {
@@ -234,6 +242,21 @@ impl Coordinator {
 
         if let Some(pending) = removed.and_then(|mut hot| hot.mirror.take_pending()) {
             self.strand_pending(id.to_owned(), pending, how);
+        }
+
+        // A file of this session's, arriving or held, has no prompt to be
+        // sent with now: it was not sent, and it is no longer this page's.
+        let arriving = self.uploads.values().any(|upload| upload.session == id);
+        if arriving {
+            self.uploads.retain(|_, upload| upload.session != id);
+        }
+        let held = self
+            .attachments
+            .remove(id)
+            .is_some_and(|files| !files.is_empty());
+
+        if arriving || held {
+            self.notice = Some("not sent: the session is gone".into());
         }
     }
 
@@ -285,9 +308,37 @@ impl Coordinator {
         self.show(Some(session));
     }
 
+    /// The owner stored the file this page uploaded under `tag`: the session
+    /// holds it now, and a prompt of this page's may name it. A session that
+    /// left the list while it was arriving takes nothing.
+    pub(super) fn on_uploaded(&mut self, tag: u64, session: String, file: Uploaded) {
+        if self.uploads.remove(&tag).is_none() {
+            return;
+        }
+        if !self.briefs.contains_key(&session) {
+            self.notice = Some("not sent: the session is gone".into());
+            return;
+        }
+
+        let files = self.attachments.entry(session).or_default();
+
+        if files.len() < lh_core::media::FILES_LIMIT {
+            files.push(file);
+        }
+    }
+
     pub(super) fn on_replied(&mut self, tag: u64, error: Option<WireError>) {
         for hot in self.mirrors.values_mut() {
             hot.mirror.settle_read_failed(tag);
+        }
+        // An upload is no prompt: a refusal is about the file alone, and no
+        // prompt of the person's is returned to the draft by it.
+        if let Some(upload) = self.uploads.remove(&tag) {
+            if let Some(error) = error {
+                self.notice = Some(format!("{}: {}", upload.name, error.summary));
+            }
+
+            return;
         }
         let making = self.creating == Some(tag);
         if making {
@@ -297,7 +348,9 @@ impl Coordinator {
             self.profiles_tag = None;
         }
         if self.loadable_tag == Some(tag) {
+            // The files did not come: none of another profile's is offered.
             self.loadable_tag = None;
+            self.loadable_dirty = true;
         }
         self.asking.take_if(|(asked, _)| *asked == tag);
         let warming = self.warming_tag == Some(tag);

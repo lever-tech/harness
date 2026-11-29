@@ -12,7 +12,10 @@ use lh_core::{
 };
 use lh_session::{
     machine::{Input, settings::SettingsChange},
-    protocol::{Down, Greeting, LOAD_LIMIT, Launch, Up, VERSION, WireError, valid_client},
+    protocol::{
+        Attached, Down, Greeting, LOAD_LIMIT, Launch, UPLOAD_LIMIT, Up, Uploaded, VERSION,
+        WireError, valid_client,
+    },
     record::{Record, Seq},
 };
 use std::{
@@ -293,6 +296,9 @@ impl Connection {
             if self.greeted {
                 return self.fault(Error::new(match up {
                     Up::Hello { .. } => "UnexpectedHello",
+                    // An upload is a client's, and one that comes before a
+                    // hello has not said who it is.
+                    Up::Upload { .. } => "MissingHello",
                     _ => "MissingHello",
                 }));
             }
@@ -358,16 +364,36 @@ impl Connection {
                 limit,
             } => self.page(tag, session, before, limit),
 
+            Up::Upload {
+                tag,
+                session,
+                name,
+                data,
+            } => self.upload(tag, session, name, data),
+
             Up::Prompt {
                 tag,
                 session,
                 key,
                 text,
                 load,
+                files,
             } => {
                 if load.len() > LOAD_LIMIT {
                     let error = Error::new("InvalidPrompt").with(Fact::Reason(format!(
                         "at most {LOAD_LIMIT} files can be loaded with a prompt"
+                    )));
+                    self.output.send(Down::Failed {
+                        tag,
+                        error: WireError::from(&error),
+                    });
+                    return;
+                }
+
+                if files.len() > lh_core::media::FILES_LIMIT {
+                    let error = Error::new("InvalidPrompt").with(Fact::Reason(format!(
+                        "at most {} files can be attached to a prompt",
+                        lh_core::media::FILES_LIMIT
                     )));
                     self.output.send(Down::Failed {
                         tag,
@@ -387,13 +413,19 @@ impl Connection {
                     origin: InputOrigin::View,
                 };
 
-                self.submit(tag, session, input, load);
+                self.submit(tag, session, input, load, files);
             }
             Up::Compact {
                 tag,
                 session,
                 focus,
-            } => self.submit(tag, session, Input::Compact { focus }, Vec::new()),
+            } => self.submit(
+                tag,
+                session,
+                Input::Compact { focus },
+                Vec::new(),
+                Vec::new(),
+            ),
             Up::Warm { tag, session } => self.warm(tag, session),
             Up::Withdraw { session, inputs } => {
                 self.mail(session, Mail::Input(Input::Withdraw { inputs }));
@@ -418,10 +450,16 @@ impl Connection {
                 self.mail(session, Mail::Input(input));
             }
             Up::Rewind { tag, session, to } => {
-                self.submit(tag, session, Input::Rewind { to }, Vec::new());
+                self.submit(tag, session, Input::Rewind { to }, Vec::new(), Vec::new());
             }
             Up::Continue { tag, session } => {
-                self.submit(tag, session, Input::Continue { attended }, Vec::new());
+                self.submit(
+                    tag,
+                    session,
+                    Input::Continue { attended },
+                    Vec::new(),
+                    Vec::new(),
+                );
             }
             Up::Set {
                 tag,
@@ -563,7 +601,7 @@ impl Connection {
         let input = Input::Settings {
             change: Box::new(change),
         };
-        self.submit(tag, session, input, Vec::new());
+        self.submit(tag, session, input, Vec::new(), Vec::new());
     }
 
     /// Where the answer to the request `tag` goes: what `said` makes of
@@ -586,9 +624,64 @@ impl Connection {
         })
     }
 
-    /// A tagged input, and the files a prompt is sent with. Answers `Done`
+    /// Stores the bytes a client uploads for the session `id`: as media its
+    /// profile takes, or as text a prompt may follow, both kept in the
+    /// session's `objects/`. Answers `Down::Uploaded` with the digest
+    /// `Up::Prompt.files` names it by. What is no file name, no base64, or
+    /// no file a prompt could carry is refused here, before any session is
+    /// asked: the bounds of an upload are the same for every one.
+    fn upload(&self, tag: u64, id: String, name: String, data: String) {
+        let refused = |error: Error| {
+            self.output.send(Down::Failed {
+                tag,
+                error: WireError::from(&error),
+            });
+        };
+
+        if !lh_core::media::name(&name) {
+            return refused(invalid_upload(format!("{name:?} is not a file name")));
+        }
+
+        // The most base64 of `UPLOAD_LIMIT` bytes is four characters for
+        // each three, padded or not.
+        if data.len() > UPLOAD_LIMIT.div_ceil(3) * 4 {
+            return refused(invalid_upload(over_upload(&name)));
+        }
+
+        let Some(bytes) = lh_core::base64::unstandard(&data) else {
+            return refused(invalid_upload("the upload is not base64".into()));
+        };
+        if bytes.len() > UPLOAD_LIMIT {
+            return refused(invalid_upload(over_upload(&name)));
+        }
+
+        let output = self.output.clone();
+        let session = id.clone();
+        let reply = Sink::new(move |kept: std::result::Result<Uploaded, WireError>| {
+            output.send(match kept {
+                Ok(file) => Down::Uploaded {
+                    tag,
+                    session: session.clone(),
+                    file,
+                },
+                Err(error) => Down::Failed { tag, error },
+            })
+        });
+
+        self.mail(id, Mail::Upload { name, bytes, reply });
+    }
+
+    /// A tagged input, and the files a prompt is sent with: those of the
+    /// profile's mounts, and the uploads it names by digest. Answers `Done`
     /// or `Failed` by `tag` to this client alone.
-    fn submit(&self, tag: u64, id: String, input: Input, load: Vec<String>) {
+    fn submit(
+        &self,
+        tag: u64,
+        id: String,
+        input: Input,
+        load: Vec<String>,
+        attached: Vec<Attached>,
+    ) {
         let output = self.output.clone();
         let taken = Sink::new(move |taken: Taken| {
             output.send(match taken {
@@ -602,6 +695,7 @@ impl Connection {
             Mail::Submit {
                 input,
                 load,
+                attached,
                 mark: 0,
                 taken,
             },
@@ -654,6 +748,17 @@ impl Connection {
             self.output.close();
         }
     }
+}
+
+fn invalid_upload(reason: String) -> Error {
+    Error::new("InvalidUpload").with(Fact::Reason(reason))
+}
+
+fn over_upload(name: &str) -> String {
+    format!(
+        "upload {name:?} is over {} MiB",
+        UPLOAD_LIMIT / (1024 * 1024)
+    )
 }
 
 impl Drop for Connection {
