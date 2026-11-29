@@ -303,12 +303,14 @@ fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let mut connection = connect(invocation)?;
     let mut briefs: BTreeMap<String, Brief> = BTreeMap::new();
     let mut unreadable: Vec<(String, WireError)> = Vec::new();
+    let mut unnamed = 0;
     let mut keep = |down: &Down| {
         match down {
             Down::Archived { brief, .. } => {
                 briefs.insert(brief.id.clone(), brief.clone());
             }
             Down::Unreadable { id, error, .. } => unreadable.push((id.clone(), error.clone())),
+            Down::Unnamed { count, .. } => unnamed = *count,
             _ => {}
         }
         Ok(())
@@ -349,7 +351,18 @@ fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             writeln!(std::io::stderr(), "lh: {}: {id}: {why}", error.code)?;
         }
     }
-    if unreadable.is_empty() {
+    // The owner names a bounded number of them; the rest is said as a count.
+    if unnamed > 0 {
+        if json {
+            output::json(out, &json!({"type": "unnamed", "count": unnamed}))?;
+        } else {
+            writeln!(
+                std::io::stderr(),
+                "lh: SessionUnreadable: {unnamed} more could not be named"
+            )?;
+        }
+    }
+    if unreadable.is_empty() && unnamed == 0 {
         return Ok(0);
     }
 

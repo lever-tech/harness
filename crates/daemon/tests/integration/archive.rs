@@ -8,7 +8,7 @@ use super::{
 use lh_core::{error::Result, time::Moment};
 use lh_daemon::{
     actor::Mail,
-    registry::{Post, Registry},
+    registry::{Post, Registry, scan::UNREADABLE_LIMIT},
 };
 use lh_session::{
     machine::Input,
@@ -72,8 +72,9 @@ fn shelf_entry(shelf: &Path, id: &str, log: Option<&str>, mode: u32) {
 }
 
 /// The sessions put away, as the owner tells a listing of them: the ones it
-/// can show, and the ones it cannot with the error each gave.
-fn put_away(inbox: &Sender<Post>, tag: u64) -> (Vec<Brief>, Vec<(String, WireError)>) {
+/// can show, the ones it cannot with the error each gave, and how many more it
+/// could not name.
+fn put_away(inbox: &Sender<Post>, tag: u64) -> (Vec<Brief>, Vec<(String, WireError)>, u64) {
     let (sender, downs) = channel();
     let post = Post::Archived {
         tag,
@@ -83,11 +84,13 @@ fn put_away(inbox: &Sender<Post>, tag: u64) -> (Vec<Brief>, Vec<(String, WireErr
 
     let mut briefs = Vec::new();
     let mut unreadable = Vec::new();
+    let mut unnamed = 0;
     loop {
         match heard(&downs) {
             Down::Archived { brief, .. } => briefs.push(brief),
             Down::Unreadable { id, error, .. } => unreadable.push((id, error)),
-            Down::Done { .. } => return (briefs, unreadable),
+            Down::Unnamed { count, .. } => unnamed = count,
+            Down::Done { .. } => return (briefs, unreadable, unnamed),
             other => panic!("a listing said {other:?}"),
         }
     }
@@ -584,9 +587,10 @@ fn the_shelf_says_of_a_session_what_the_list_said_while_it_ran() {
 
     // One line a session, the same one the list would print, though
     // nothing of it runs: the owner reads its logs and starts nothing.
-    let (away, unreadable) = put_away(&inbox, 3);
+    let (away, unreadable, unnamed) = put_away(&inbox, 3);
 
     assert!(unreadable.is_empty(), "{unreadable:?}");
+    assert_eq!(unnamed, 0);
     assert_eq!(
         away.iter()
             .map(|brief| brief.id.as_str())
@@ -607,7 +611,7 @@ fn the_shelf_says_of_a_session_what_the_list_said_while_it_ran() {
     assert_eq!(one.context_used, None);
 
     archive(&inbox, &root, true).unwrap();
-    assert_eq!(put_away(&inbox, 4), (Vec::new(), Vec::new()));
+    assert_eq!(put_away(&inbox, 4), (Vec::new(), Vec::new(), 0));
 
     inbox.send(Post::Close).ok().unwrap();
 }
@@ -691,7 +695,9 @@ fn a_shelf_entry_that_cannot_be_read_is_named_and_not_dropped() {
     // the listing leaves the same, and it is no failure.
     shelf_entry(&shelf, "gone0001", None, 0o700);
 
-    let (listed, unreadable) = put_away(&inbox, 5);
+    let (listed, unreadable, unnamed) = put_away(&inbox, 5);
+
+    assert_eq!(unnamed, 0);
 
     assert_eq!(
         listed
@@ -726,6 +732,56 @@ fn a_shelf_entry_that_cannot_be_read_is_named_and_not_dropped() {
         why("bad00001")
     );
     assert_eq!(why("blank001"), "its log holds no record lh can read");
+
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn a_shelf_bigger_than_the_budget_names_its_share_and_counts_the_rest() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let good = created(&inbox, None);
+    archive(&inbox, &good, false).unwrap();
+
+    // A shelf larger than the listing's budget: what a whole disk of put-away
+    // sessions that no longer read as lh wrote them would cost. Logs that do
+    // not parse and logs that hold no record both cost a name.
+    let shelf = dir.0.path().join("archive");
+    let unparsed = UNREADABLE_LIMIT + 3;
+    let empty = UNREADABLE_LIMIT + 5;
+    for number in 0..unparsed {
+        let id = format!("bad{number:05}");
+
+        shelf_entry(&shelf, &id, Some("not a log at all\n"), 0o700);
+    }
+    for number in 0..empty {
+        let id = format!("blank{number:03}");
+
+        shelf_entry(&shelf, &id, Some(""), 0o700);
+    }
+
+    let (listed, unreadable, unnamed) = put_away(&inbox, 6);
+
+    // The one that reads is still shown, and the budget bounds the names.
+    assert_eq!(
+        listed
+            .iter()
+            .map(|brief| brief.id.as_str())
+            .collect::<Vec<_>>(),
+        [good.as_str()]
+    );
+    assert_eq!(unreadable.len(), UNREADABLE_LIMIT);
+    assert_eq!(unnamed, (unparsed + empty - UNREADABLE_LIMIT) as u64);
+    // The first by id, so two listings name the same ones.
+    assert_eq!(unreadable[0].0, "bad00000");
+    assert_eq!(unreadable[UNREADABLE_LIMIT - 1].0, {
+        format!("bad{:05}", UNREADABLE_LIMIT - 1)
+    });
+    assert!(
+        unreadable
+            .iter()
+            .all(|(_, error)| error.code == "SessionUnreadable")
+    );
 
     inbox.send(Post::Close).ok().unwrap();
 }

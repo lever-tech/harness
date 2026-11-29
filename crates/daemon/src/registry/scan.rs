@@ -25,7 +25,7 @@ const ERROR_LIMIT: usize = 512;
 /// Why a session on the shelf that holds no record is named, not printed.
 const EMPTY_LOG: &str = "its log holds no record lh can read";
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Scan {
     /// Readable logs successfully posted to the registry.
     pub found: usize,
@@ -37,34 +37,9 @@ pub struct Scan {
     pub disconnected: bool,
     /// Discovery stopped early because its cancellation flag was raised.
     pub cancelled: bool,
-    /// How many failures to keep: discovery keeps a bounded diagnostic
-    /// budget, and a listing keeps every one so that it names each.
-    keep: usize,
-}
-
-impl Default for Scan {
-    fn default() -> Self {
-        Self {
-            found: 0,
-            unreadable: Vec::new(),
-            unreadable_count: 0,
-            disconnected: false,
-            cancelled: false,
-            keep: UNREADABLE_LIMIT,
-        }
-    }
 }
 
 impl Scan {
-    /// A scan that keeps every failure: a listing names each session it could
-    /// not show, so it has no diagnostic budget to spend.
-    fn every() -> Self {
-        Self {
-            keep: usize::MAX,
-            ..Self::default()
-        }
-    }
-
     /// `Ok` when a log was read; else why the first one could not be.
     pub fn readable(self) -> Result<()> {
         if self.cancelled {
@@ -83,7 +58,7 @@ impl Scan {
     /// Counts every failure while retaining the diagnostics budget's worth.
     fn failed(&mut self, id: &str, error: impl std::fmt::Display) {
         self.unreadable_count += 1;
-        if self.unreadable.len() < self.keep {
+        if self.unreadable.len() < UNREADABLE_LIMIT {
             let error = error.to_string();
             self.unreadable.push((
                 text::prefix(id, 128).into(),
@@ -111,6 +86,10 @@ pub struct Shelf {
     /// walk reached it is in neither: a restore racing the listing is not a
     /// failure.
     pub unreadable: Vec<(String, String)>,
+    /// How many further entries could not be named: a listing names at most
+    /// [`UNREADABLE_LIMIT`] of them and says the rest as a count, so a shelf
+    /// however large costs a bounded listing.
+    pub unnamed: usize,
 }
 
 /// Every session put away on the `shelf`, each as the list would show it: no
@@ -124,20 +103,25 @@ pub fn shelf(shelf: &Path, cancel: &Flag) -> Result<Shelf> {
             return Ok(Shelf {
                 briefs: Vec::new(),
                 unreadable: Vec::new(),
+                unnamed: 0,
             });
         }
     }
 
-    let mut scan = Scan::every();
+    let mut scan = Scan::default();
     let mut briefs = Vec::new();
     let mut empty = Vec::new();
+    let mut empty_count = 0;
     let mut take = |id: &str, path: &Path, report: Report| {
         if report.saved {
             briefs.push(report.brief(id, seen(path)));
         } else {
             // A log with no record lh can read says nothing of its session,
             // and the list would print nothing true of it.
-            empty.push((id.to_owned(), EMPTY_LOG.to_owned()));
+            empty_count += 1;
+            if empty.len() < UNREADABLE_LIMIT {
+                empty.push((id.to_owned(), EMPTY_LOG.to_owned()));
+            }
         }
         true
     };
@@ -154,9 +138,15 @@ pub fn shelf(shelf: &Path, cancel: &Flag) -> Result<Shelf> {
     briefs.sort_by(|one, other| one.id.cmp(&other.id));
     scan.unreadable.sort();
 
+    // The names a listing says are bounded; the rest it counts.
+    let total = scan.unreadable_count + empty_count;
+    let named = scan.unreadable.len().min(UNREADABLE_LIMIT);
+    scan.unreadable.truncate(named);
+
     Ok(Shelf {
         briefs,
         unreadable: scan.unreadable,
+        unnamed: total - named,
     })
 }
 

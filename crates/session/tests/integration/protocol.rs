@@ -483,6 +483,7 @@ fn every_message_down_reads_back_as_it_was() {
         id: "abcd1234".into(),
         error: WireError::new("SessionUnreadable", "NotALog: the first line", None),
     });
+    downs.push(Down::Unnamed { tag: 11, count: 2 });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -505,8 +506,9 @@ fn every_message_down_reads_back_as_it_was() {
     );
 
     // One session of the shelf arrives as the list would have shown it.
-    let archived = written.len() - 2;
-    let unreadable = written.len() - 1;
+    let archived = written.len() - 3;
+    let unreadable = written.len() - 2;
+    let unnamed = written.len() - 1;
 
     assert_eq!(written[archived]["type"], json!("archived"));
     assert_eq!(written[archived]["tag"], json!(11));
@@ -518,6 +520,11 @@ fn every_message_down_reads_back_as_it_was() {
     assert_eq!(
         written[unreadable]["error"]["code"],
         json!("SessionUnreadable")
+    );
+    // And the ones beyond the budget are said as a count, not dropped.
+    assert_eq!(
+        written[unnamed],
+        json!({"type": "unnamed", "tag": 11, "count": 2})
     );
 
     // Unnamed call delta (`Delta::Call(None)`) also round-trips cleanly on the wire.

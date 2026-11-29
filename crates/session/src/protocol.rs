@@ -554,6 +554,14 @@ pub enum Down {
         id: String,
         error: WireError,
     },
+    /// How many more sessions on the shelf could not be named: a listing names
+    /// a bounded number of them, and this says the count of those the budget
+    /// left out, so that nothing put away is dropped without a word and no
+    /// shelf however large overruns a client.
+    Unnamed {
+        tag: u64,
+        count: u64,
+    },
 }
 
 /// A file a person can send along with a prompt.
