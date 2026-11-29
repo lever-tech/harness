@@ -83,6 +83,10 @@ pub(super) struct Mine {
     /// of the span it holds whole: records below it are the pages' to bring.
     pub(super) head: Option<Seq>,
     pub(super) low: Option<Seq>,
+    /// The first record of the log this run has not folded: the catchup that
+    /// brings the log back and the pages that reach further into it may carry
+    /// the same record, and what it says is this run's once.
+    pub(super) seen: Seq,
     /// What the last subscription asked for: nothing, on the connection this
     /// run began with.
     pub(super) asked: Option<Seq>,
@@ -285,6 +289,14 @@ impl Mine {
 
     /// What one record of the log says about this run's prompt.
     fn record(&mut self, seq: Seq, record: &Record, client: &str, session: &str) -> Result<Step> {
+        // A record folded once is folded, whether the live stream carried it,
+        // a catchup replayed it, or a page read back past the catchup carries
+        // it again: the reply it speaks is this run's to print once.
+        if seq < self.seen {
+            return Ok(Step::Wait);
+        }
+        self.seen = seq + 1;
+
         match record {
             // The owner has the prompt: this is the record the log names it by.
             Record::Input(input) if input.client == client && input.key == KEY => {
@@ -378,6 +390,7 @@ impl Mine {
         if asked.is_none() {
             self.sent_at = Some(next);
             self.low = Some(next);
+            self.seen = self.seen.max(next);
 
             return Ok(Step::Wait);
         }
