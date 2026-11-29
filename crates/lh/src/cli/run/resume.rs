@@ -4,6 +4,12 @@
 //! or may not have taken: the queue and the log say which, the catchup and
 //! the pages of the log say how the turn ended, and every message the owner
 //! sends is weighed here rather than in the loop that waits for it.
+//!
+//! The log does not say whose a turn is: another client's turn may end in the
+//! same session while this run is away, and its end is the session's last end
+//! whichever client asked for the turn. So a turn's end is this run's only
+//! when the log also holds the record that took this run's prompt, in the
+//! order the log keeps them.
 use super::{Invocation, Link, archived, exit_code, finish, printed, uncertain};
 use lh_core::{
     conversation::Role,
@@ -13,10 +19,11 @@ use lh_host::clock::Clock;
 use lh_session::{
     machine::Live,
     protocol::{Down, Event, Glance, PAGE_RECORDS, Runtime, Up},
-    record::{Record, Seq},
+    record::{Done, Record, Seq},
 };
 use std::{
     io::Write,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -28,10 +35,18 @@ pub(super) const SUBMIT: u64 = 3;
 pub(super) const KEY: u64 = 1;
 
 /// How often a signal is looked for while nothing comes.
-const LOOK: Duration = Duration::from_millis(100);
+pub(super) const LOOK: Duration = Duration::from_millis(100);
 
-/// The most pages of the log read back to find a turn's end.
+/// The least a wait may be: a deadline already passed is found by the check
+/// that follows the wait, and a wait of nothing would run the loop on the spot.
+pub(super) const SLICE: Duration = Duration::from_millis(1);
+
+/// The most pages of the log read back to find what became of one prompt.
 pub(super) const TAIL_PAGES: usize = 8;
+
+/// How long this run keeps to a turn it was told to stop: past it the turn is
+/// the session's to finish, and this run says what it did and leaves.
+pub(super) const STOP_LIMIT: Duration = Duration::from_secs(10);
 
 /// The class `--timeout` ends a run with.
 const TIMEOUT: &str = "Timeout";
@@ -41,14 +56,19 @@ const TIMEOUT: &str = "Timeout";
 pub(super) struct Mine {
     /// The session's number for it, once the session has it.
     pub(super) id: Option<u64>,
-    /// A turn took it: that turn's end is this run's.
-    pub(super) taken: bool,
-    /// No prompt was sent: the turn that begins is the one asked to go on.
+    /// The record of the log that holds it, and the record that took it: a
+    /// turn has it only where the log says the prompt entered its context.
+    pub(super) recorded: Option<Seq>,
+    pub(super) consumed: Option<Seq>,
+    /// No prompt was sent: the turn that begins is the one asked to go on, and
+    /// the record that begins that turn is the record that took the request.
     pub(super) going: bool,
     /// The reply so far: what the model said since it last called a tool.
     pub(super) answer: String,
-    /// The person at the keyboard asked to end it, and the session was told.
+    /// The person at the keyboard asked to end it, when that was, and whether
+    /// the session was told: a stop nothing answers is bounded by `STOP_LIMIT`.
     pub(super) stopping: bool,
+    pub(super) stopped_at: Option<Instant>,
     /// The prompt's text and the files it sends along: what a resend sends.
     pub(super) text: Option<String>,
     pub(super) load: Vec<String>,
@@ -59,19 +79,23 @@ pub(super) struct Mine {
     /// was last sent on: a resend belongs to a connection of its own.
     pub(super) generation: u64,
     pub(super) sent_in: u64,
-    /// The first record of the log this run has not seen, and the first one
-    /// a catchup too long to send left unknown before it.
+    /// The first record of the log this run has not seen, and the first record
+    /// of the span it holds whole: records below it are the pages' to bring.
     pub(super) head: Option<Seq>,
-    pub(super) missing: Option<Seq>,
+    pub(super) low: Option<Seq>,
     /// What the last subscription asked for: nothing, on the connection this
     /// run began with.
     pub(super) asked: Option<Seq>,
-    /// Where the log ended when the prompt that begins this run went in.
+    /// Where the log ended when the request that begins this run went in.
     pub(super) sent_at: Option<Seq>,
-    /// The `done` record of the turn this run follows, once it is known.
-    pub(super) tail: Option<Seq>,
-    /// How many pages were read back for it, and the tag of the one in flight.
-    pub(super) tail_pages: usize,
+    /// The earliest end of a turn the pages read back hold: while they are
+    /// read, an end is not this run's until they reach the record that took
+    /// its prompt, and the first end after that record is this run's.
+    pub(super) first: Option<(Seq, Done)>,
+    /// Whether pages are being read back for what became of the prompt, how
+    /// many were asked for, and the tag of the one in flight.
+    pub(super) looking: bool,
+    pub(super) pages: usize,
     pub(super) reading: Option<u64>,
     /// How many attempts the way back has made, and how long it has waited.
     pub(super) tries: usize,
@@ -93,27 +117,53 @@ pub(super) enum Step {
 }
 
 impl Mine {
+    /// Whether a turn has this run's prompt: only the log says so, by holding
+    /// the record that took it.
+    pub(super) fn taken(&self) -> bool {
+        self.consumed.is_some()
+    }
+
     /// What a subscription asks the log for: nothing on the connection this
     /// run began with, else every record from the first one it has not seen.
     pub(super) fn wanted(&self) -> Option<Seq> {
-        (self.generation > 1).then(|| self.missing.or(self.head).unwrap_or(0))
+        (self.generation > 1).then(|| self.head.unwrap_or(0))
     }
 
     /// How long to wait for the next message: a look, or less when
-    /// `--timeout` runs out first.
+    /// `--timeout` runs out first, and never nothing at all.
     pub(super) fn wait(&self, clock: &Clock) -> Duration {
         match self.deadline {
-            Some(deadline) => deadline.saturating_duration_since(clock.now()).min(LOOK),
+            Some(deadline) => deadline
+                .saturating_duration_since(clock.now())
+                .clamp(SLICE, LOOK),
             None => LOOK,
         }
     }
 
-    /// Whether `--timeout` ran out while the turn goes on.
+    /// Whether this run has to end now: its own `--timeout` runs out whether
+    /// or not it is stopping, and a stop no turn answered is bounded too.
     pub(super) fn overdue(&self, clock: &Clock) -> bool {
-        !self.stopping
-            && self
-                .deadline
-                .is_some_and(|deadline| clock.now() >= deadline)
+        self.timed_out(clock) || self.kept_waiting(clock)
+    }
+
+    /// Records that the person at the keyboard asked for the turn to end, and
+    /// when: the bound on waiting for it starts there.
+    pub(super) fn stop_requested(&mut self, clock: &Clock) {
+        self.stopping = true;
+        self.stopped_at.get_or_insert_with(|| clock.now());
+    }
+
+    /// Whether `--timeout` ran out, whatever else is going on.
+    fn timed_out(&self, clock: &Clock) -> bool {
+        self.deadline
+            .is_some_and(|deadline| clock.now() >= deadline)
+    }
+
+    /// Whether a turn this run stopped is taking longer than `STOP_LIMIT` to
+    /// end: a session that does not answer its stop is not waited on forever.
+    fn kept_waiting(&self, clock: &Clock) -> bool {
+        self.stopped_at
+            .is_some_and(|at| clock.now().saturating_duration_since(at) >= STOP_LIMIT)
     }
 
     /// The tag of this run's next request: above the three tags its setup
@@ -166,22 +216,12 @@ impl Mine {
                 Ok(Step::Done(exit_code(&error.code).max(1)))
             }
 
-            // A page that will not come: the turn is past reading back.
+            // A page that will not come: what became of the prompt is past
+            // reading back.
             Down::Failed { tag, .. } if Some(tag) == self.reading => {
                 self.reading = None;
 
                 Err(uncertain(session))
-            }
-
-            // The owner has the prompt. A prompt sent again says so here and
-            // nowhere else when the log before it could not be replayed: a
-            // turn will take it, and this run follows that turn's end.
-            Down::Done { tag }
-                if tag == self.submit_tag && self.id.is_none() && self.sent_in > 1 =>
-            {
-                self.taken = true;
-
-                Ok(Step::Wait)
             }
 
             _ => Ok(Step::Wait),
@@ -202,7 +242,7 @@ impl Mine {
             Event::Record { seq, record } => self.live(seq, &record, client, session),
 
             // A tree a person attends waits for them, and they are not here.
-            Event::Live(Live::Asked { .. }) if self.taken => {
+            Event::Live(Live::Asked { .. }) if self.taken() => {
                 self.answer.clear();
                 writeln!(
                     std::io::stderr(),
@@ -246,27 +286,33 @@ impl Mine {
     /// What one record of the log says about this run's prompt.
     fn record(&mut self, seq: Seq, record: &Record, client: &str, session: &str) -> Result<Step> {
         match record {
+            // The owner has the prompt: this is the record the log names it by.
             Record::Input(input) if input.client == client && input.key == KEY => {
                 self.id = Some(input.id);
+                self.recorded = Some(seq);
             }
 
             // The turn that begins is the one a `--continue` asked to go on:
-            // no prompt of its own carries an input id.
+            // no prompt of its own names that turn.
             Record::Started { .. } if self.going && !self.early(seq) => {
-                self.taken = true;
+                self.consumed = Some(seq);
             }
 
             // Somebody took it back before a turn had it.
-            Record::Withdrawn { inputs } if !self.taken => {
+            Record::Withdrawn { inputs } if !self.taken() => {
                 if self.id.is_some_and(|id| inputs.contains(&id)) {
                     return Ok(Step::Done(130));
                 }
             }
 
             Record::Message { message, input } => {
-                self.taken |= input.is_some() && input == &self.id;
+                // The record that enters a queued prompt into the context names
+                // it: no other record says a turn took it.
+                if input.is_some() && input == &self.id {
+                    self.consumed = Some(seq);
+                }
 
-                if !self.taken {
+                if !self.taken() {
                     return Ok(Step::Wait);
                 }
 
@@ -278,7 +324,7 @@ impl Mine {
                 }
             }
 
-            Record::Done(done) if self.owns(seq) => return finish(done, session).map(Step::Done),
+            Record::Done(done) if self.ours(seq) => return self.ended(seq, done, session),
 
             _ => {}
         }
@@ -293,20 +339,25 @@ impl Mine {
         next: Seq,
         glance: Glance,
         runtime: Runtime,
-        catchup: &[std::sync::Arc<Record>],
+        catchup: &[Arc<Record>],
         session: &str,
         client: &str,
     ) -> Result<Step> {
         // Where the subscription that brought this head began, and where what
-        // it carried ends: records between the two were never sent, and the
-        // run knows they are missing.
+        // it carried ends: a catchup too long to carry anything leaves a hole
+        // this run knows it has, between the head and the last record it saw.
         let asked = self.asked;
         self.head = Some(next);
         if let Some(from) = asked {
             let carried = from + catchup.len() as Seq;
-            if carried != next {
-                self.missing = Some(carried);
-            }
+            // What this run holds whole begins where it already did, or where
+            // this subscription began, whichever is lower. A catchup that
+            // carried nothing leaves the head as the first record it knows,
+            // even where it saw none before.
+            self.low = Some(match carried == next {
+                true => self.low.map_or(from, |low| low.min(from)),
+                false => next,
+            });
             if let Some(step) = self.replay(from, catchup, session, client)? {
                 return Ok(step);
             }
@@ -322,74 +373,121 @@ impl Mine {
             self.id = self.id.or(Some(held.id));
         }
 
-        // The first head of a run that was never away: the prompt went in
-        // after it, so the log from here on is this run's to weigh.
+        // The first head of a run that was never away: nothing was missed, and
+        // the request went in after the log it shows.
         if asked.is_none() {
             self.sent_at = Some(next);
+            self.low = Some(next);
+
+            return Ok(Step::Wait);
         }
 
+        // A queue entry is the owner holding the prompt: a turn will take it,
+        // and this run waits for that turn.
         if queued {
             return Ok(Step::Wait);
         }
 
-        // Accepted, and waiting no longer: a turn has it.
-        if self.id.is_some() {
-            self.taken = true;
+        // Nothing is read back, and nothing is sent, for a run that has been
+        // asked to stop: the turn it stopped is the session's to end.
+        if self.stopping {
+            return Ok(Step::Wait);
         }
 
-        // A turn ended, and its `done` is not older than the prompt: the log
-        // holds the end this run would otherwise wait for forever.
-        if let Some(ended) = runtime.ended
-            && self.tail.is_none()
-            && (self.taken || !queued)
-            && !self.early(ended.seq)
-        {
-            self.tail = Some(ended.seq);
-
-            return self.read(ended.seq + 1, session);
+        // A turn took the prompt. The session's last end says a turn ended
+        // after that record, and the pages then say which end is this run's;
+        // with no such end, the turn that took the prompt is still running.
+        if let Some(at) = self.consumed {
+            return match runtime.ended.is_some_and(|ended| ended.seq > at) {
+                true => self.walk(session),
+                false => Ok(Step::Wait),
+            };
         }
 
-        // Nothing says the prompt arrived at all: send it again, once for the
-        // connection it came back on. The owner drops a key it already took.
-        if self.sent_in < self.generation && (self.going || self.id.is_none()) {
-            return Ok(self.submit(session));
-        }
-
-        Ok(Step::Wait)
+        // No record took the prompt, and the pages say whether the log ever
+        // held it: another client's turn ending says nothing either way.
+        self.walk(session)
     }
 
-    /// A page of the log: followed as if it had just come over the stream,
-    /// and read one page further back while it holds neither the turn's end
-    /// nor the record its prompt went in at.
-    fn page(
-        &mut self,
-        from: Seq,
-        records: &[std::sync::Arc<Record>],
-        session: &str,
-        client: &str,
-    ) -> Result<Step> {
-        self.reading = None;
-        if records.is_empty() {
-            return Err(uncertain(session));
-        }
-        if let Some(step) = self.replay(from, records, session, client)? {
-            return Ok(step);
-        }
-        // The turn began before this page: one more, while the pages last.
-        if self.sent_at.is_some_and(|at| from > at) {
-            return self.read(from, session);
-        }
+    /// Reads the log back for what became of this run's prompt: the record
+    /// that took it, and the first end of a turn after that record.
+    fn walk(&mut self, session: &str) -> Result<Step> {
+        self.looking = true;
+        self.first = None;
+        self.pages = 0;
 
-        Err(uncertain(session))
+        self.decide(session)
     }
 
-    /// Asks for the page that ends at `before`: the turn's end, and the
-    /// answer in front of it, as the log holds them.
-    fn read(&mut self, before: Seq, session: &str) -> Result<Step> {
-        if self.tail_pages >= TAIL_PAGES {
+    /// Says what the pages read back settle, and asks for another while they
+    /// settle nothing: the pages are the bound on not settling in time.
+    fn decide(&mut self, session: &str) -> Result<Step> {
+        let Some(low) = self.low else {
+            return Err(uncertain(session));
+        };
+
+        // A turn took the prompt: the first end of a turn after that record is
+        // this run's, and an end before it is another client's.
+        if let Some(at) = self.consumed {
+            if let Some((_, done)) = &self.first {
+                let done = done.clone();
+                self.looking = false;
+
+                return finish(&done, session).map(Step::Done);
+            }
+
+            // The pages reach past the record that took the prompt and hold no
+            // end after it: that turn is still the session's running one.
+            if low <= at {
+                self.looking = false;
+
+                return Ok(Step::Wait);
+            }
+
+            return self.read(session);
+        }
+
+        // The owner has the prompt and no turn has it: the record that takes
+        // it is in the log, further back than these pages reach.
+        if let Some(at) = self.recorded {
+            if low <= at {
+                // Every record after the prompt is here and none took it: the
+                // owner has the prompt, and the turn that takes it is the
+                // stream's to say. Another client's turn ending says nothing.
+                self.looking = false;
+
+                return Ok(Step::Wait);
+            }
+
+            return self.read(session);
+        }
+
+        // The log may never have held the prompt at all. Where the pages reach
+        // the log's beginning, or its end at the time the prompt went in, it
+        // never did: the prompt goes again, once for the connection it came
+        // back on.
+        if low == 0 || self.sent_at.is_some_and(|at| low <= at) {
+            self.looking = false;
+
+            return match self.sent_in < self.generation && !self.stopping {
+                true => Ok(self.submit(session)),
+                false => Ok(Step::Wait),
+            };
+        }
+
+        self.read(session)
+    }
+
+    /// Asks for the page below the span this run holds: the records end where
+    /// its knowledge does, and one page is what it may ask for at a time.
+    fn read(&mut self, session: &str) -> Result<Step> {
+        let Some(before) = self.low else {
+            return Err(uncertain(session));
+        };
+        if self.pages >= TAIL_PAGES {
             return Err(uncertain(session));
         }
-        self.tail_pages += 1;
+        self.pages += 1;
         let tag = self.ask();
         self.reading = Some(tag);
 
@@ -401,12 +499,34 @@ impl Mine {
         }))
     }
 
+    /// A page of the log: followed as if it had just come over the stream, and
+    /// kept as the span this run now holds whole.
+    fn page(
+        &mut self,
+        from: Seq,
+        records: &[Arc<Record>],
+        session: &str,
+        client: &str,
+    ) -> Result<Step> {
+        self.reading = None;
+        self.low = Some(from);
+        if records.is_empty() {
+            // The log has nothing below the span: this is its beginning.
+            return self.decide(session);
+        }
+        if let Some(step) = self.replay(from, records, session, client)? {
+            return Ok(step);
+        }
+
+        self.decide(session)
+    }
+
     /// Follows records the log holds as if each had just come over the
     /// stream, from the record at `from`: the one that ends this run says so.
     fn replay(
         &mut self,
         from: Seq,
-        records: &[std::sync::Arc<Record>],
+        records: &[Arc<Record>],
         session: &str,
         client: &str,
     ) -> Result<Option<Step>> {
@@ -421,20 +541,31 @@ impl Mine {
         Ok(None)
     }
 
-    /// Whether a record at `seq` was written before this run's prompt went
-    /// in, where this run knows where its prompt went in.
+    /// Whether a record at `seq` was written before the request that begins
+    /// this run went in, where this run knows where that was.
     fn early(&self, seq: Seq) -> bool {
         self.sent_at.is_some_and(|at| seq < at)
     }
 
-    /// Whether the turn that ended at `seq` is the one this run follows: the
-    /// `done` the owner pointed at, or, before that is known, the end of the
-    /// turn that took its prompt, which cannot come before the prompt did.
-    fn owns(&self, seq: Seq) -> bool {
-        match self.tail {
-            Some(tail) => seq == tail,
-            None => self.taken && !self.early(seq),
+    /// Whether the end at `seq` can be this run's at all: it has to come after
+    /// the record that took this run's prompt. Which end that is, where more
+    /// than one comes after it, is `ended`'s to say.
+    fn ours(&self, seq: Seq) -> bool {
+        self.consumed.is_some_and(|at| seq > at)
+    }
+
+    /// The end of a turn this run follows. While pages are read back the
+    /// earliest end they hold is kept, and only the first end after the record
+    /// that took the prompt is this run's; without them it is that end at once.
+    fn ended(&mut self, seq: Seq, done: &Done, session: &str) -> Result<Step> {
+        if !self.looking {
+            return finish(done, session).map(Step::Done);
         }
+        if self.first.as_ref().is_none_or(|(first, _)| seq < *first) {
+            self.first = Some((seq, done.clone()));
+        }
+
+        Ok(Step::Wait)
     }
 
     /// The end of a run whose turn has ended: the reply, and the code.
@@ -460,8 +591,8 @@ impl Mine {
         archived(&mut link.connection, session)
     }
 
-    /// Ends the turn when `--timeout` ran out: the session is told to stop,
-    /// as a signal tells it, and this run says why it did.
+    /// Ends the run when its time is up: the session is told to stop, as a
+    /// signal tells it, and this run says which of the two clocks it was.
     pub(super) fn over(
         &mut self,
         invocation: &Invocation<'_>,
@@ -469,15 +600,24 @@ impl Mine {
         session: &str,
     ) -> Result<u8> {
         let seconds = self.seconds.unwrap_or_default();
-        self.stopping = true;
+        let timed_out = self.timed_out(&link.clock);
+        self.stop_requested(&link.clock);
         // The request goes where there is still a way to send it: the run is
         // over either way, and says so.
         let _ = link.halt(invocation, self, session);
 
-        writeln!(
-            std::io::stderr(),
-            "lh: {session} is over its {seconds} s: the turn was asked to stop"
-        )?;
+        if timed_out {
+            writeln!(
+                std::io::stderr(),
+                "lh: {session} is over its {seconds} s: the turn was asked to stop"
+            )?;
+        } else {
+            writeln!(
+                std::io::stderr(),
+                "lh: {session} was asked to stop {} s ago and its turn has not ended",
+                STOP_LIMIT.as_secs()
+            )?;
+        }
 
         Ok(exit_code(TIMEOUT))
     }
