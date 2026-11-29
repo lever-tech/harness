@@ -124,13 +124,13 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
     }
 }
 
-fn unavailable(error: &Error) -> bool {
+pub(super) fn unavailable(error: &Error) -> bool {
     error.name() == Error::FILE_NOT_FOUND
         || os(error, &[libc::ENOENT, libc::ECONNREFUSED, libc::EAGAIN])
 }
 
 /// Whether the owner closed the connection without an answer.
-fn hung_up(error: &Error) -> bool {
+pub(super) fn hung_up(error: &Error) -> bool {
     error.name() == "DaemonClosed" || os(error, &[libc::EPIPE, libc::ECONNRESET])
 }
 

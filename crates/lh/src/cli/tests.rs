@@ -49,6 +49,7 @@ fn usages_are_the_grammar() {
             (false, false, one("name", Some("NAME"))),
             (false, false, one("effort", Some("EFFORT"))),
             (false, true, one("shell", Some("[NAME=]VALUE"))),
+            (false, false, one("timeout", Some("SECONDS"))),
             (false, false, one("archive", None)),
             (false, false, one("json", None)),
         ]
