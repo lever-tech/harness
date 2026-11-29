@@ -60,6 +60,8 @@ His words are in `decisions.md`; these are the patterns that matter.
   first. The gate stops at its first failing step; each step has a time
   budget a loaded machine can miss. `panicked` lines of passing tests are
   expected. `nix flake check` is the same in the sandbox.
+- A client of `lh run` reattaches after its connection to the owner drops,
+  instead of failing where it stood.
 - One test: `nix develop -c cargo test --offline --locked -p CRATE --test NAME -- FILTER`.
 - A killed run leaves processes: `pkill -9 -f 'target/debug'` in the
   worktree's terms, and remove `/private/tmp/lh-t-*`. Find processes with
@@ -71,8 +73,8 @@ His words are in `decisions.md`; these are the patterns that matter.
 - Style: a blank line between steps, small named functions, files under 800
   lines, comments that say why in plain words (read a few files first and
   match them), crates deny `unreachable_pub`.
-- A change of the log's format bumps `session::record::VERSION` (now 29); of
-  the protocol, `protocol::VERSION` (now 18), and new pinned messages go at
+- A change of the log's format bumps `session::record::VERSION` (now 31); of
+  the protocol, `protocol::VERSION` (now 26), and new pinned messages go at
   the END of `downs`/`ups` in `crates/session/tests/integration/protocol.rs`.
 - A text a model reads changes only after a measured trial on real models:
   `research/model-facing.md`. Such texts are pinned in

@@ -3,6 +3,22 @@ Paths are repository-relative; an item "only if" waits for its trigger. An
 X-, A- or K-number is the item's name during the overhaul, kept so that
 the research files and commit messages can point at it.
 
+## What was open and is now built
+- The `--auto` rule: what a layer would ask is allowed, and a deny stands.
+  Enforced at `crates/core/src/grant.rs:345`, in every session of the tree
+  (`crates/lh/tests/binary/agent/calls.rs`, `.../agent/children.rs`).
+- X52 — `scripts/budget` warns above 60 % of the unscaled window.
+- X107 — the client over the cap reads the admission reason, not a bare
+  close (`crates/daemon/src/socket.rs::refuse`).
+- A3's journal half — a protocol fault leaves its line
+  (`crates/daemon/src/connection.rs::fault`).
+- X118's first half — `lh paths` prints the configuration, state, socket,
+  log and login (`crates/lh/src/cli/paths.rs`).
+- X127 — `lh warm SESSION` sends the present prefix for a one-token answer,
+  and refuses a session at work (`crates/session/src/machine/warm.rs`).
+- X125's inherited-policy test — a grandchild's shell satisfies the parent's
+  policy, and a sibling's does not (`crates/config/src/tests/closed.rs`).
+
 ## What did the owner answer at the merge? [D-63]
 - A profile may have no shell: built (`shells: {}`). With no `mcp` and no
   `agents` a request offers no tool; accepted by luna, sol and haiku live.
@@ -26,21 +42,14 @@ the research files and commit messages can point at it.
   appends [X124]. Kept unless he says otherwise.
 
 ## What comes next, in handover order?
-- `--auto` promotes `ask` to `allow` and keeps `deny` denied: never bypass
-  explicit policy deny rules under `--auto` (owner rule, 2026-11-22).
 - X84, G1, G2 — Web and app: see `research/remote.md`.
-- X127 — Explicit cache warmer
-  Build `lh warm SESSION`: send the present prefix for a one-token answer,
-  record the attempt and cost, not a conversation message; refuse mid-turn.
-  A person's cron or shell loop chooses when. Start fresh, not from X46;
-  verify on providers that both warming and the next real request hit.
 - X118 — Reconnect without freezing
   Move terminal reconnect off the UI thread and return an occurrence.
   `Intent::Connect` in `crates/lh/src/cli/attach.rs` blocks for up to 30 s
   through `--host`; keep the same client identity and resend semantics.
-- X118 — Paths and remote recipes
-  Add `lh paths` for socket, state, config and auth; document a launcher.
-  Remote directories must exist there; `crates/lh/src/cli/pipe.rs` relays only.
+- X118 — Remote recipes
+  Document a launcher for a session reached over `--host`. Remote directories
+  must exist there; `crates/lh/src/cli/pipe.rs` relays only.
 - X121 — Say which wait ends
   Measure wording for agent wait: the first waited-for child becoming idle
   ends it, not all children. Compare `crates/core/src/conversation/messages.rs`
@@ -81,20 +90,15 @@ the research files and commit messages can point at it.
   Within one reply an invalid call can take a stored name while the list
   still shows its old value. Reconcile reservation and listing without
   reviving stale data; follow addresses in `crates/session/src/fold`.
-- X125 — Frame size and remaining test
+- X125 — Frame size
   A frame of 16 descriptions of 256 KiB can run launchers before failing
-  the record-size check. Consider checking the sum first. Also cover an
-  inherited policy rule on a shell offered only by the child (`crates/config`).
+  the record-size check. Consider checking the sum first.
 - X125 — Slow launchers
   `crates/daemon/src/sessions.rs`: keep launchers print-only; a slow launcher
   stalls registry mail up to `command_timeout_s`. Async opening waits for need.
-- A3 — Protocol faults and journal loss
-  A protocol-fault disconnect has no journal line. Decide how to surface it
-  in `crates/daemon/src/connection.rs` and `socket.rs`. Journal write failure
-  is deliberately silent (`journal.rs`); do not promise universal durability.
-- X107 — Refused connection feedback
-  The 257th client sees only a close, not the admission reason. Consider a
-  bounded refusal at `crates/daemon/src/socket.rs::Server::accept`.
+- A3 — Journal write failure
+  A fault now leaves its line, but a failed write of one is deliberately
+  silent (`journal.rs`): do not promise universal durability.
 - X62 — Deleted state and old owner
   A daemon can outlive deletion of its state directory; a client is not
   told when an older build still serves it. See `crates/daemon/src/socket.rs`
@@ -167,9 +171,6 @@ the research files and commit messages can point at it.
   MCP/agent switches currently refuse during a turn, as shell changes do.
   Queuing until turn end is not built; retain refusal unless it earns the
   extra pending state (`crates/session/src/machine/settings.rs`).
-- X52 — Unscaled gate warnings
-  Make `scripts/budget` warn above 60% of the unscaled window. A deadline
-  that kills compilation can require cleaning the affected crate.
 - X18 — Worktree disk cost
   Choose shared build targets or retire stale worktrees with approval.
   A disk-full incident stops two tasks; removing stale targets frees
