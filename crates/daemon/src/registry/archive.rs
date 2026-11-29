@@ -33,20 +33,23 @@ impl<H: Host> Registry<H> {
         self.root.with_file_name(ARCHIVE)
     }
 
-    /// Where the session `id` is. One that is put away is named but not in
-    /// reach: nothing acts on it until its directory is back, and the error
-    /// says how. One that is nowhere is unknown.
+    /// Where the session `id` is, or why it is not in reach.
     pub(super) fn placed(&self, id: &str) -> Result<PathBuf> {
-        if let Some(path) = self.locate(id) {
-            return Ok(path);
-        }
+        self.locate(id).ok_or_else(|| self.away_or_unknown(id))
+    }
+
+    /// The error for a session `id` that is not in reach: one put away is
+    /// named, with the way back, so that nothing acts on it until its
+    /// directory is back; one that is nowhere is unknown. This is the one
+    /// rule of every command that names a session.
+    pub(super) fn away_or_unknown(&self, id: &str) -> Error {
         if id::find(&self.shelf(), id).is_some() {
             let why = "restore it first";
 
-            return Err(Error::new("SessionArchived").with(Fact::Reason(why.into())));
+            return Error::new("SessionArchived").with(Fact::Reason(why.into()));
         }
 
-        Err(unknown(id))
+        unknown(id)
     }
 
     /// The session `root` and every session beneath it that the owner
