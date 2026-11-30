@@ -20,6 +20,18 @@
   font-display: block;
 }
 
+/* A bitmap face: its outlines are one pixel per source cell at 12px, so any
+   other size resamples them and the marks read as grey. `font-display: block`
+   for the same reason as the faces above - a wordmark that swaps in a fallback
+   reflows the page's identity line. */
+@font-face {
+  font-family: "Abstruct";
+  src: url("fonts/Abstruct.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: block;
+}
+
 @font-face {
   font-family: "JetBrains Mono";
   src: url("fonts/JetBrainsMono.woff2") format("woff2");
@@ -52,6 +64,10 @@
   --lv-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   /* Identity register: marks, wordmarks, compact HUD counters. */
   --lv-font-pixel: "Abstruct", "JetBrains Mono", ui-monospace, monospace;
+  /* The pixel face's grid, and the only size it may be set to: its glyphs are
+     12 cells tall and advance 6 cells, so 12px maps one cell to one device
+     pixel and any run is an even number of pixels wide. */
+  --lv-pixel-size: 12px;
 
   --lv-unit: 0.25rem;
   --lv-space: 1.5rem;

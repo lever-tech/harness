@@ -90,6 +90,11 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/fonts/JetBrainsMono.woff2"),
     ),
     (
+        "/fonts/Abstruct.woff2",
+        "font/woff2",
+        include_bytes!("../../../../web/site/fonts/Abstruct.woff2"),
+    ),
+    (
         "/web.wasm",
         "application/wasm",
         include_bytes!(env!(

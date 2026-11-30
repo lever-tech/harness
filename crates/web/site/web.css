@@ -107,8 +107,6 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 9px;
-  font-family: var(--lv-font-pixel);
-  font-size: 12px;
   color: var(--lv-ink);
 }
 
@@ -128,7 +126,13 @@ body,
   flex-shrink: 0;
 }
 
+/* The wordmark carries the pixel face itself, not the row that holds it: a
+   face on the row would land on the muted title and count beside it, which are
+   prose sizes the bitmap cannot take. */
 .brand-wordmark {
+  font-family: var(--lv-font-pixel);
+  font-size: var(--lv-pixel-size);
+  line-height: 1;
   white-space: nowrap;
 }
 
@@ -1119,14 +1123,23 @@ body,
 .empty-lockup {
   display: none;
   align-items: center;
-  gap: 9px;
+  /* Even: the mark is 16px and the face advances 6px a glyph, so the whole run
+     stays an even number of pixels wide. */
+  gap: 10px;
   color: var(--lv-muted);
+  /* The lockup is centred in a column whose width the window decides, and this
+     is the one place the pixel face sits in a centred box. Odd free space hands
+     the run back at a half pixel, where the face reads as grey; keeping the
+     centring box even gives up one pixel of slack and costs a visible shift of
+     at most half a pixel. */
+  margin-inline-end: mod(100%, 2px);
 }
 
 /* The wordmark is the identity register: pixel, never the sans face. */
 .empty-wordmark {
   font-family: var(--lv-font-pixel);
-  font-size: 13px;
+  font-size: var(--lv-pixel-size);
+  line-height: 1;
   white-space: nowrap;
 }
 
