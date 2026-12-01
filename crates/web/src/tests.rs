@@ -571,16 +571,17 @@ fn a_page_that_speaks_another_version_is_not_sent_anything_more() {
 fn a_created_draft_opens_before_it_is_saved_in_the_roster() {
     let mut page = online();
 
-    let answer = page.act(json!({"type": "create", "profile": "default", "directory": ""}));
+    let answer = page.act(json!({"type": "create"}));
     let create = sent(&answer, "create");
     assert_eq!(create.len(), 1);
-    assert_eq!(create[0]["directory"], "");
+    assert_eq!(create[0]["profile"], "", "the owner's default");
+    assert_eq!(create[0]["directory"], "", "the owner's home");
     assert_eq!(create[0]["auto"], json!(false));
     assert_eq!(answer["state"]["creating"], json!(true));
     let tag = create[0]["tag"].as_u64().expect("a tag");
 
     // A second ask while one is being made is not sent.
-    let answer = page.act(json!({"type": "create", "profile": "fast", "directory": "/tmp"}));
+    let answer = page.act(json!({"type": "create"}));
     assert_eq!(sent(&answer, "create").len(), 0);
 
     // Created opens the draft immediately; it need not be in the list.
@@ -1125,7 +1126,7 @@ fn one_kept_prompt_waits_for_its_slot_and_loses_no_words() {
 #[test]
 fn a_create_the_connection_interrupted_is_not_sent_again() {
     let mut page = online();
-    page.act(json!({"type": "create", "profile": "default", "directory": "/tmp/x"}));
+    page.act(json!({"type": "create"}));
 
     let answer = page.act(json!({"type": "lost"}));
     assert_eq!(answer["state"]["creating"], json!(false));
@@ -3242,6 +3243,10 @@ fn the_zoom_and_how_full_the_context_is_are_said_apart_from_the_line() {
 
     let answer = gauge(&mut page, Some(12_000), Some(200_000));
     assert_eq!(answer["state"]["context_percent"], json!(6));
+    assert_eq!(
+        answer["state"]["context"], "12k/200k",
+        "the bar's numbers, in the terminal's words"
+    );
 
     let answer = gauge(&mut page, Some(0), Some(200_000));
     assert_eq!(answer["state"]["context_percent"], json!(0));

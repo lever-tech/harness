@@ -92,6 +92,10 @@ pub struct State {
     /// said both how much is used and how much it holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_percent: Option<u8>,
+    /// How full the context is, in the terminal's words (`76k/200k`), where
+    /// the session shown has said: what the bar draws, as numbers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     /// What its running turn is doing, where it runs.
     pub phase: Option<PhaseOut>,
     /// A scheduled provider retry, when one is waiting.

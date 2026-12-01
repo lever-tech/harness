@@ -1,27 +1,21 @@
-// Command palette (<dialog> with Bayer 4x4 scrim) + new-session dialog.
+// The palette, in the composer's place: the commands in columns over the
+// filter that narrows them, the best match nearest the filter. The draft is
+// hidden while it is open and is there again, as it was, when it closes.
 
-/** What the palette runs itself, beside the coordinator's own commands. */
-const LOCAL_COMMANDS = [
-  ['theme', 'toggle light/dark theme'],
-  ['go to session', 'every session, in the order it is listed'],
-  ['next prompt', 'the prompt after this one'],
-  ['previous prompt', 'the prompt before this one'],
-  ['fold all', 'close every fold on the page'],
-  ['unfold all', 'open every fold on the page'],
+/** The themes a person can pick: the system's, or one of the two always. */
+const THEMES = [
+  ['system', 'follow the system'],
+  ['light', 'light, always'],
+  ['dark', 'dark, always'],
 ];
-
-/** The handler each local command calls. */
-const LOCAL_HANDLERS = {
-  theme: 'onToggleTheme',
-  'go to session': 'onSessions',
-  'next prompt': 'onNextPrompt',
-  'previous prompt': 'onPreviousPrompt',
-  'fold all': 'onFoldAll',
-  'unfold all': 'onUnfoldAll',
-};
 
 function setText(node, value) {
   if (node.textContent !== value) node.textContent = value;
+}
+
+/** One row: what it is called, what it is now, what it does, its key. */
+function item(name, act, { now = '', about = '', key = '', state = '' } = {}) {
+  return { name, now, about, key, state, act };
 }
 
 export class PaletteView {
@@ -29,75 +23,59 @@ export class PaletteView {
     this.dom = dom;
     this.handlers = handlers;
     this.commands = [];
+    this.state = null;
+    // What the open palette lists: `commands`, `ask`, `sessions`, `settings`
+    // or `theme`; null while it is closed.
+    this.mode = null;
     this.ask = null;
-    this.mode = 'commands';
-    this.sessions = [];
+    this.items = [];
+    this.listKey = null;
     this.selected = 0;
-    this.profileKey = '\u0000';
-    this.profilesReady = false;
-    this.online = false;
-    this.lastDirectory = '';
+    // Where the caret was when the palette opened, to put it back.
+    this.returnFocus = null;
 
-    this.dom.paletteOpen.addEventListener('click', () => this.open());
-    this.dom.mobilePalette.addEventListener('click', () => this.open());
-    this.dom.mobileRosterPalette.addEventListener('click', () => this.open());
+    this.dom.sidebarCommands.addEventListener('click', () => this.open());
+    this.dom.navCommands.addEventListener('click', () => this.open());
     this.dom.paletteClose.addEventListener('click', () => this.close());
-    this.dom.palette.addEventListener('click', (e) => {
-      if (e.target === this.dom.palette) this.close();
-    });
-
-    this.dom.paletteNotify.addEventListener('click', async () => {
-      if (typeof Notification === 'undefined') return;
-      try {
-        await Notification.requestPermission();
-      } finally {
-        this.syncNotifyButton();
-      }
-    });
-
     this.dom.paletteQuery.addEventListener('input', () => {
+      // A new filter's best match is the one chosen, whatever was before.
       this.selected = 0;
+      this.items = [];
       this.renderList();
     });
 
-    // Arrows, Enter and Escape are the dialog's: the query owns the caret but
-    // the list is the dialog's.
+    // The filter holds the caret, and the list answers to the arrows. The
+    // list reads upward from the filter, so up is the next match.
     this.dom.palette.addEventListener('keydown', (event) => {
-      if (!this.isOpen()) return;
-
-      const items = this.filteredItems();
-
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (event.key === 'Escape') {
         event.preventDefault();
-        if (items.length > 0) {
-          const step = event.key === 'ArrowDown' ? 1 : items.length - 1;
+        this.close();
+        return;
+      }
 
-          this.selected = (this.selected + step) % items.length;
-          this.renderList();
-        }
-      } else if (event.key === 'Enter' && event.target === this.dom.paletteQuery) {
+      const count = this.items.length;
+
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
         event.preventDefault();
-        this.choose(items[this.selected]);
+        if (count === 0) return;
+
+        const step = event.key === 'ArrowUp' ? 1 : count - 1;
+
+        this.selected = (this.selected + step) % count;
+        this.paintSelection();
+        return;
+      }
+
+      if (event.key === 'Enter' && event.target === this.dom.paletteQuery) {
+        event.preventDefault();
+        this.choose(this.items[this.selected] ?? null);
       }
     });
 
-    // New session dialog
-    this.dom.createClose.addEventListener('click', () => this.closeCreate());
-    this.dom.createDialog.addEventListener('click', (e) => {
-      if (e.target === this.dom.createDialog) this.closeCreate();
-    });
-    this.dom.createDirectory.addEventListener('input', () => {
-      this.lastDirectory = this.dom.createDirectory.value.trim();
-    });
-    this.dom.createForm.addEventListener('submit', (event) => {
-      event.preventDefault();
-      const profile = this.dom.createProfile.value;
-      const directory = this.dom.createDirectory.value.trim();
+    this.dom.paletteList.addEventListener('click', (event) => {
+      const li = event.target.closest?.('[data-index]');
 
-      if (!profile) return;
-      this.lastDirectory = directory;
-      this.closeCreate();
-      this.handlers.onCreate(profile, directory);
+      if (li) this.choose(this.items[Number(li.dataset.index)] ?? null);
     });
   }
 
@@ -105,46 +83,8 @@ export class PaletteView {
     this.commands = commands;
   }
 
-  /** Commands the palette runs itself, beside the coordinator's. */
-  allCommands() {
-    const offered = new Set(this.commands.map(([name]) => name));
-
-    return [...this.commands, ...LOCAL_COMMANDS.filter(([name]) => !offered.has(name))];
-  }
-
   isOpen() {
-    return this.dom.palette.open;
-  }
-
-  open(ask = null, mode = ask ? 'ask' : 'commands') {
-    // One modal at a time: a dialog stacked under another is a trap.
-    this.closeCreate();
-    this.ask = ask;
-    this.mode = mode;
-    this.selected = 0;
-    const about = this.commands.find(([name]) => name === ask?.name)?.[1];
-
-    setText(
-      this.dom.paletteHeading,
-      mode === 'sessions' ? 'sessions' : ask ? `${ask.name}${about ? ` · ${about}` : ''}` : 'commands',
-    );
-    this.dom.paletteQuery.value = ask?.text ?? '';
-    this.syncNotifyButton();
-    this.renderList();
-    if (!this.dom.palette.open) this.dom.palette.showModal();
-    this.dom.paletteQuery.focus();
-  }
-
-  /** The sessions themselves, as the palette's list. */
-  openSessions() {
-    this.open(null, 'sessions');
-  }
-
-  close() {
-    if (this.dom.palette.open) this.dom.palette.close();
-    this.dom.paletteQuery.removeAttribute('aria-activedescendant');
-    this.ask = null;
-    this.mode = 'commands';
+    return this.mode !== null;
   }
 
   toggle() {
@@ -152,211 +92,260 @@ export class PaletteView {
     else this.open();
   }
 
-  openCreate() {
-    this.handlers.onRequestProfiles();
-    this.close();
-    this.dom.createDirectory.value = this.lastDirectory;
-    if (!this.dom.createDialog.open) this.dom.createDialog.showModal();
-    this.renderCreateReason();
-    this.dom.createDirectory.focus();
+  /** Opens at `mode`; an `ask` of the coordinator's opens at what it asks. */
+  open(ask = null, mode = ask ? 'ask' : 'commands') {
+    if (!this.isOpen()) {
+      this.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+
+    this.mode = mode;
+    this.ask = ask;
+    this.listKey = null;
+    this.selected = 0;
+    this.dom.paletteQuery.value = ask?.text ?? '';
+    this.dom.paletteQuery.placeholder = mode === 'commands' ? 'commands' : '';
+    setText(this.dom.paletteHeading, this.heading());
+
+    this.dom.draftView.hidden = true;
+    this.dom.palette.hidden = false;
+    this.dom.app.dataset.palette = 'open';
+    this.dom.paletteKept.hidden = this.dom.draft.value.trim() === '';
+
+    this.renderList();
+    this.dom.paletteQuery.focus();
   }
 
-  closeCreate() {
-    this.lastDirectory = this.dom.createDirectory.value.trim();
-    if (this.dom.createDialog.open) this.dom.createDialog.close();
+  close() {
+    if (!this.isOpen()) return;
+
+    this.mode = null;
+    this.ask = null;
+    this.items = [];
+    this.listKey = null;
+    this.dom.palette.hidden = true;
+    this.dom.draftView.hidden = false;
+    delete this.dom.app.dataset.palette;
+    this.dom.paletteQuery.removeAttribute('aria-activedescendant');
+    this.dom.paletteList.replaceChildren();
+
+    const back = this.returnFocus;
+
+    this.returnFocus = null;
+    if (back?.isConnected && back.offsetParent !== null) back.focus({ preventScroll: true });
+    else this.dom.draft.focus({ preventScroll: true });
   }
 
-  renderCreateReason() {
-    let reason = '';
+  /** The path the filter row names: where in the palette this list is. */
+  heading() {
+    if (this.mode === 'ask') return this.ask?.name ?? '';
+    if (this.mode === 'commands') return '';
 
-    if (!this.online) reason = 'offline';
-    else if (!this.profilesReady) reason = 'loading profiles';
-    else if (this.dom.createProfile.options.length === 0) reason = 'no profiles';
-
-    this.dom.createSubmit.disabled = reason !== '';
-    setText(this.dom.createReason, reason);
+    return this.mode;
   }
 
+  /** Keeps what the rows say current while the palette is open. */
   render(state) {
-    if (Array.isArray(state?.sessions)) this.sessions = state.sessions;
+    this.state = state;
 
-    this.renderProfiles(state);
+    if (!this.isOpen()) return;
+
+    // A session list or a setting changed under the open palette: its rows
+    // say what is so now, and the row chosen stays chosen where it can.
+    if (this.mode !== 'ask') this.renderList();
   }
 
-  renderProfiles(state) {
-    const online = state?.connection === 'online';
-    const profiles = state?.profiles ?? null;
+  /** Every row the mode lists, before the filter. */
+  rows() {
+    const state = this.state;
 
-    this.online = online;
-
-    if (profiles !== null) {
-      this.profilesReady = true;
-
-      const key = profiles.join('\u0000');
-
-      if (key !== this.profileKey) {
-        this.profileKey = key;
-        const previous = this.dom.createProfile.value;
-        const frag = document.createDocumentFragment();
-
-        for (const name of profiles) {
-          const opt = document.createElement('option');
-
-          opt.value = name;
-          opt.textContent = name;
-          frag.append(opt);
-        }
-        this.dom.createProfile.replaceChildren(frag);
-        if (profiles.includes(previous)) this.dom.createProfile.value = previous;
-      }
-    }
-
-    if (state?.creating) {
-      this.dom.createSubmit.disabled = true;
-      setText(this.dom.createReason, 'creating');
-      return;
-    }
-
-    this.renderCreateReason();
-  }
-
-  syncNotifyButton() {
-    this.dom.paletteNotify.hidden =
-      typeof Notification === 'undefined' || Notification.permission !== 'default';
-  }
-
-  filteredItems() {
-    if (this.mode === 'sessions') return this.sessionRows();
-
-    const query = this.dom.paletteQuery.value.trim().toLowerCase();
-    const items = this.mode === 'ask' ? this.ask?.choices ?? [] : this.allCommands();
-
-    return items.filter((item) => {
-      if (!query) return true;
-      const haystack = this.mode === 'ask' ? item[0] : item.join(' ');
-
-      return haystack.toLowerCase().includes(query);
-    });
-  }
-
-  /** The sessions the owner listed, in its order, matched by what each says. */
-  sessionRows() {
-    const query = this.dom.paletteQuery.value.trim().toLowerCase();
-
-    return this.sessions.filter((session) => {
-      if (!query) return true;
-
-      return [session.name, session.attention, session.summary]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase()
-        .includes(query);
-    });
-  }
-
-  renderList() {
-    const items = this.filteredItems();
-
-    if (this.selected >= items.length) {
-      this.selected = Math.max(0, items.length - 1);
-    }
-
-    const frag = document.createDocumentFragment();
-
-    if (items.length === 0) {
-      const empty = document.createElement('li');
-
-      empty.className = 'palette-empty';
-      empty.textContent = `no ${this.mode === 'sessions' ? 'session' : 'command'} matches "${this.dom.paletteQuery.value.trim()}"`;
-      frag.append(empty);
+    if (this.mode === 'ask') {
+      return (this.ask?.choices ?? []).map(([label, value]) => item(label, () => this.run(this.ask.name, value)));
     }
 
     if (this.mode === 'sessions') {
-      items.forEach((session, index) => {
-        const li = document.createElement('li');
-        const nameSpan = document.createElement('span');
-        const aboutSpan = document.createElement('span');
+      return (Array.isArray(state?.sessions) ? state.sessions : []).map((session) =>
+        item(session.name, () => this.handlers.onSelectSession(session.id), {
+          now: session.attention === 'idle' ? '' : session.attention,
+          about: session.summary,
+          state: session.attention,
+        }),
+      );
+    }
 
-        li.className = 'palette-item';
-        li.id = `pal-opt-${index}`;
-        li.tabIndex = -1;
-        li.dataset.session = session.id;
-        li.setAttribute('role', 'option');
-        li.setAttribute('aria-selected', index === this.selected ? 'true' : 'false');
-        nameSpan.textContent = session.name;
-        aboutSpan.className = 'palette-item-about';
-        aboutSpan.textContent = [session.attention, session.summary].filter(Boolean).join(' · ');
-        li.append(nameSpan, aboutSpan);
-        li.addEventListener('click', () => this.choose(session));
-        frag.append(li);
-      });
+    if (this.mode === 'settings') {
+      return [
+        item('profile', () => this.run('profile', null), { now: state?.settings?.profile?.now ?? '', about: 'the model and its tools' }),
+        item('effort', () => this.run('effort', null), { now: state?.settings?.effort?.now ?? '', about: 'how hard the model thinks' }),
+      ];
+    }
 
-      this.dom.paletteList.replaceChildren(frag);
-      this.syncActiveDescendant();
-      this.dom.paletteList.children[this.selected]?.scrollIntoView({ block: 'nearest' });
+    if (this.mode === 'theme') {
+      const now = this.handlers.themeNow();
+
+      return THEMES.map(([name, about]) =>
+        item(name, () => this.handlers.onTheme(name), { now: name === now ? 'now' : '', about }),
+      );
+    }
+
+    return this.commandRows();
+  }
+
+  /** The coordinator's commands, then the page's own, each once. */
+  commandRows() {
+    const state = this.state;
+    const now = {
+      zoom: state?.selected ? state.zoom : '',
+      effort: state?.settings?.effort?.now ?? '',
+      profile: state?.settings?.profile?.now ?? '',
+    };
+    const rows = this.commands.map(([name, about]) =>
+      item(name, () => this.run(name, null), { now: now[name] ?? '', about }),
+    );
+    const named = new Set(rows.map((row) => row.name));
+    const own = [
+      item('theme', () => this.open(null, 'theme'), { now: this.handlers.themeNow(), about: 'light, dark or the system’s' }),
+      item('go to session', () => this.open(null, 'sessions'), { about: 'every session, in the order it is listed' }),
+      item('new session', () => this.handlers.onNewSession(), { about: 'a session of the default profile' }),
+      item('next prompt', () => this.handlers.onNextPrompt(), { about: 'the prompt after this one', key: 'alt+↓' }),
+      item('previous prompt', () => this.handlers.onPreviousPrompt(), { about: 'the prompt before this one', key: 'alt+↑' }),
+      item('next session', () => this.handlers.onStepSession('next'), { about: 'the session below this one', key: 'alt+]' }),
+      item('previous session', () => this.handlers.onStepSession('prev'), { about: 'the session above this one', key: 'alt+[' }),
+      item('fold all', () => this.handlers.onFoldAll(), { about: 'close every fold on the page' }),
+      item('unfold all', () => this.handlers.onUnfoldAll(), { about: 'open every fold on the page' }),
+    ];
+
+    // The sidebar folds only where it stands beside the page.
+    if (!matchMedia('(max-width: 720px)').matches) {
+      own.push(item('fold sidebar', () => this.handlers.onFoldSidebar(), { about: 'the page edge to edge', key: 'ctrl+b' }));
+    }
+
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      own.push(item('notifications', () => this.handlers.onNotifications(), { now: 'off', about: 'tell me when a session asks' }));
+    }
+
+    return [...rows, ...own.filter((row) => !named.has(row.name))];
+  }
+
+  run(name, arg) {
+    this.handlers.onRunCommand(name, arg);
+  }
+
+  /** The rows the filter leaves, in their own order. */
+  filtered() {
+    const query = this.dom.paletteQuery.value.trim().toLowerCase();
+
+    // A text the command asks for is what is typed, and lists nothing.
+    if (this.mode === 'ask' && this.ask?.text != null) return [];
+    if (query === '') return this.rows();
+
+    return this.rows().filter((row) =>
+      [row.name, row.now, row.about].join(' ').toLowerCase().includes(query),
+    );
+  }
+
+  /**
+   * Draws the rows bottom up: the first match sits on the filter, where the
+   * eye already is, and the rest climb away from it.
+   */
+  renderList() {
+    const chosen = this.items[this.selected]?.name ?? null;
+
+    this.items = this.filtered();
+
+    const key = this.items.map((row) => `${row.name}\u0000${row.now}\u0000${row.about}\u0000${row.state}`).join('\u0001');
+
+    // Streaming redraws the page many times a second: rows that say the same
+    // keep their nodes, and the pointer over one stays over it.
+    if (key === this.listKey && this.dom.paletteList.childElementCount > 0) {
+      this.paintSelection();
       return;
     }
 
-    items.forEach(([name, about], index) => {
-      const li = document.createElement('li');
-      const nameSpan = document.createElement('span');
+    this.listKey = key;
 
-      li.className = 'palette-item';
-      li.id = `pal-opt-${index}`;
-      li.tabIndex = -1;
-      li.setAttribute('role', 'option');
-      li.setAttribute('aria-selected', index === this.selected ? 'true' : 'false');
-      nameSpan.textContent = name;
-      li.append(nameSpan);
+    const again = chosen === null ? -1 : this.items.findIndex((row) => row.name === chosen);
 
-      if (!this.ask && about) {
-        const aboutSpan = document.createElement('span');
+    if (again >= 0) this.selected = again;
+    if (this.selected >= this.items.length) this.selected = Math.max(0, this.items.length - 1);
 
-        aboutSpan.className = 'palette-item-about';
-        aboutSpan.textContent = about;
-        li.append(aboutSpan);
-      }
+    const frag = document.createDocumentFragment();
+    const textAsk = this.mode === 'ask' && this.ask?.text != null;
 
-      li.addEventListener('click', () => this.choose([name, about]));
-      frag.append(li);
-    });
+    if (this.items.length === 0 && !textAsk) {
+      const empty = document.createElement('li');
+      const query = this.dom.paletteQuery.value.trim();
+
+      empty.className = 'palette-empty';
+      empty.textContent = query === '' ? 'nothing to choose' : `nothing matches "${query}"`;
+      frag.append(empty);
+    }
+
+    for (let index = this.items.length - 1; index >= 0; index -= 1) {
+      frag.append(this.row(this.items[index], index));
+    }
 
     this.dom.paletteList.replaceChildren(frag);
-    this.syncActiveDescendant();
-    this.dom.paletteList.children[this.selected]?.scrollIntoView({ block: 'nearest' });
+    this.dom.paletteList.hidden = textAsk;
+    this.paintSelection();
   }
 
-  syncActiveDescendant() {
-    const active = this.dom.paletteList.children[this.selected];
+  row(entry, index) {
+    const li = document.createElement('li');
 
-    if (active?.id) this.dom.paletteQuery.setAttribute('aria-activedescendant', active.id);
-    else this.dom.paletteQuery.removeAttribute('aria-activedescendant');
+    li.className = 'palette-item';
+    li.id = `pal-opt-${index}`;
+    li.dataset.index = String(index);
+    li.setAttribute('role', 'option');
+    if (entry.state) li.dataset.state = entry.state;
+
+    for (const [cls, text] of [['name', entry.name], ['now', entry.now], ['about', entry.about], ['key', entry.key]]) {
+      const span = document.createElement('span');
+
+      span.className = cls;
+      span.textContent = text;
+      li.append(span);
+    }
+
+    return li;
   }
 
-  choose(item) {
-    const ask = this.ask;
-    const mode = this.mode;
+  paintSelection() {
+    let active = null;
 
-    this.close();
+    for (const li of this.dom.paletteList.children) {
+      const on = li.dataset.index === String(this.selected);
 
-    if (mode === 'sessions') {
-      if (item) this.handlers.onSelectSession(item.id);
+      li.setAttribute('aria-selected', String(on));
+      if (on) active = li;
+    }
+
+    if (active) {
+      this.dom.paletteQuery.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView({ block: 'nearest' });
+    } else {
+      this.dom.paletteQuery.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  /**
+   * Runs the row chosen. A row that opens another list keeps the palette;
+   * everything else closes it first, so what it runs lands on the page.
+   */
+  choose(entry) {
+    if (this.mode === 'ask' && this.ask?.text != null) {
+      const name = this.ask.name;
+      const text = this.dom.paletteQuery.value;
+
+      this.close();
+      this.run(name, text);
       return;
     }
 
-    if (!ask) {
-      if (!item) return;
-      const local = LOCAL_HANDLERS[item[0]];
+    if (entry === null) return;
 
-      if (local) {
-        this.handlers[local]?.();
-        return;
-      }
-      this.handlers.onRunCommand(item[0], null);
-    } else if (item) {
-      this.handlers.onRunCommand(ask.name, item[1]);
-    } else if (ask.text != null) {
-      this.handlers.onRunCommand(ask.name, this.dom.paletteQuery.value);
-    }
+    const opensList = this.mode === 'commands' && (entry.name === 'theme' || entry.name === 'go to session');
+
+    if (!opensList) this.close();
+    entry.act();
   }
 }

@@ -1,4 +1,6 @@
-// Unified bottom control dock: shared composer + approval note, mention picker, 1px context horizon.
+// The composer: the draft, what is about it (a prompt in flight, one refused,
+// files, an approval), and one row under it of what the session runs on and
+// the one action that fits now. The context bar is its top edge.
 
 import { utf8Length, wellFormed, MAX_VISITED } from '../drafts.mjs';
 
@@ -21,7 +23,7 @@ function humanBytes(bytes) {
   return `${(size / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-export class DockView {
+export class ComposerView {
   constructor(dom, handlers) {
     this.dom = dom;
     this.handlers = handlers;
@@ -42,6 +44,9 @@ export class DockView {
     this.growFrame = 0;
     this.uploading = false;
     this.attachKey = '';
+    // What the slot offers besides send, from the last state: typing decides
+    // between them, so they are kept for the keystrokes between states.
+    this.offers = { stop: false, steer: false, continue: false, online: false };
 
     this.dom.draft.addEventListener('compositionstart', () => {
       this.composing = true;
@@ -86,7 +91,7 @@ export class DockView {
     this.dom.continue.addEventListener('click', () => this.handlers.onContinue());
     this.dom.retry.addEventListener('click', () => this.handlers.onRetryPrompt());
     this.dom.dismissRefusal.addEventListener('click', () => this.handlers.onDismissRefusal());
-    this.dom.dockCommands.addEventListener('click', () => this.handlers.onOpenPalette());
+    this.dom.settingsChip.addEventListener('click', () => this.handlers.onSettings());
 
     // A device file arrives two ways: the `+` row, and a drop or a paste of
     // one. Both hand the same list of files to the same place.
@@ -118,17 +123,6 @@ export class DockView {
 
       if (!off) return;
       this.handlers.onDetach(off.dataset.detach);
-    });
-
-    this.dom.profileSelect.addEventListener('change', () => {
-      const value = this.dom.profileSelect.value;
-
-      if (value !== '') this.handlers.onSetting('profile', value);
-    });
-    this.dom.effortSelect.addEventListener('change', () => {
-      const value = this.dom.effortSelect.value;
-
-      if (value !== '') this.handlers.onSetting('effort', value);
     });
   }
 
@@ -165,10 +159,8 @@ export class DockView {
 
     this.setDraftText(next, pos, pos);
     this.handlers.onDraftChange(next, pos, pos);
-    // A dialog owns the caret while it is open: never pull it back out.
-    if (!document.querySelector('dialog[open]')?.contains(document.activeElement)) {
-      this.dom.draft.focus();
-    }
+    // The palette owns the caret while it is open: never pull it back out.
+    if (this.dom.palette.hidden) this.dom.draft.focus();
   }
 
   autoGrow() {
@@ -273,21 +265,35 @@ export class DockView {
     return '';
   }
 
+  /**
+   * The slot: allow and deny while a call waits; otherwise stop while a turn
+   * runs and nothing is typed, continue after a turn that failed or was
+   * stopped, and send once there is something to send.
+   */
   syncControls() {
     const text = this.dom.draft.value;
+    const hasText = text.trim().length > 0;
+    const fault = this.validateDraft(text);
+    const asking = this.activeQuestion !== null;
+    const { online } = this.offers;
+    const stop = !asking && this.offers.stop && online && !hasText;
+    const resume = !asking && this.offers.continue && online && !hasText && !stop;
+    const steer = !asking && this.offers.steer && online && !hasText;
 
-    if (this.activeQuestion) {
-      const hasText = text.trim().length > 0;
-      const fault = this.validateDraft(text);
+    this.dom.approvalDeny.hidden = !asking;
+    this.dom.approvalAllow.hidden = !asking;
+    this.dom.stop.hidden = !stop;
+    this.dom.continue.hidden = !resume;
+    this.dom.steer.hidden = !steer;
+    this.dom.send.hidden = asking || stop || resume;
 
-      this.dom.approvalDeny.dataset.active = String(hasText && fault === '');
+    if (asking) {
+      // A note too long to send cannot go with a denial.
       this.dom.approvalDeny.disabled = fault !== '';
       this.dom.approvalAllow.disabled = false;
       return;
     }
 
-    const hasText = text.trim().length > 0;
-    const fault = this.validateDraft(text);
     // A prompt waits for its file: the owner is not asked to send what it has
     // not received.
     const canSend =
@@ -493,22 +499,13 @@ export class DockView {
     this.dom.draft.focus();
   }
 
-  render(state, refusalText, retryLabel, fatal = false, noSlot = false) {
+  /**
+   * Draws the composer for `state`. `opening` is a session being made for the
+   * draft written with none selected: until it is, the draft waits.
+   */
+  render(state, refusalText, retryLabel, fatal = false, noSlot = false, opening = false) {
     const selected = state?.selected ?? null;
-
-    this.dom.dock.hidden = !selected;
-    if (!selected) {
-      this.lastSession = null;
-      this.activeQuestion = null;
-      this.parkedDraft = null;
-      this.uploading = false;
-      this.attachKey = '';
-      this.hideMentions();
-      this.dom.attachments.hidden = true;
-      this.dom.attachments.replaceChildren();
-      this.dom.draftLimit.hidden = true;
-      return;
-    }
+    const online = state?.connection === 'online';
 
     if (selected !== this.lastSession) {
       this.lastSession = selected;
@@ -517,16 +514,30 @@ export class DockView {
       this.hideMentions();
     }
 
-    const online = state.connection === 'online';
-    const question = state.question ?? null;
+    const question = selected ? state.question ?? null : null;
     const prevQuestion = this.activeQuestion;
+    // Read before anything below hides the controls that hold it.
+    const approvalHadFocus =
+      this.dom.approval.contains(document.activeElement) ||
+      this.dom.approvalAllow === document.activeElement ||
+      this.dom.approvalDeny === document.activeElement;
 
     this.activeQuestion = question;
     this.fatal = fatal;
     this.noSlot = noSlot && !question;
-    this.ready = Boolean(state.ready && online && !state.pending);
-    this.uploading = state.uploading === true;
-    this.loadable = Array.isArray(state.loadable) ? state.loadable : [];
+    // With no session, the first send makes one: ready is the owner's
+    // connection and no session already being made.
+    this.ready = selected
+      ? Boolean(state.ready && online && !state.pending)
+      : online && !state?.creating && !opening;
+    this.uploading = selected ? state.uploading === true : false;
+    this.loadable = selected && Array.isArray(state.loadable) ? state.loadable : [];
+    this.offers = {
+      stop: Boolean(selected && state.stop_token),
+      steer: Boolean(selected && state.can_steer),
+      continue: Boolean(selected && state.continue_token),
+      online,
+    };
 
     // Typing is allowed while the head loads; only an explicit reason locks it.
     this.dom.draft.readOnly = fatal || !online || this.noSlot;
@@ -548,63 +559,85 @@ export class DockView {
       this.writeField(parked.text, parked.start, parked.end);
     }
 
-    // 1px Context Horizon: the share the coordinator reports, never a guess
-    // read back out of the `meta` line's prose.
-    const pct =
-      typeof state.context_percent === 'number'
-        ? Math.max(0, Math.min(100, state.context_percent))
-        : 0;
+    this.renderContext(state, selected, question);
+    this.renderApproval(question, approvalHadFocus);
+    this.renderNotes(state, selected, refusalText, online);
 
-    this.dom.composerShell.dataset.approval = question ? 'open' : 'closed';
-    this.dom.contextFill.style.width = question ? '100%' : `${pct}%`;
+    const phaseText = selected ? retryLabel || state.phase?.label || '' : '';
 
-    const approvalHadFocus =
-      this.dom.approval.contains(document.activeElement) ||
-      this.dom.slotApproval.contains(document.activeElement);
+    this.dom.phase.hidden = phaseText === '';
+    setText(this.dom.phase, phaseText);
+    this.dom.phase.dataset.active = String(Boolean(selected && state.phase?.active));
 
-    // Approval docked above shared input; × / ✓ replace send button in place
+    // A file is only taken by a stream that is up, for a session that is there.
+    this.dom.attachBtn.disabled = !online || !selected;
+
+    this.renderAttachments(selected ? state : {});
+    this.syncControls();
+    this.syncMentions();
+  }
+
+  /**
+   * The bar on the composer's edge and its numbers in the row under it: the
+   * share and the count the coordinator reports, never read out of `meta`.
+   */
+  renderContext(state, selected, question) {
+    const pct = selected && typeof state.context_percent === 'number'
+      ? Math.max(0, Math.min(100, state.context_percent))
+      : null;
+    const context = selected ? state.context ?? '' : '';
+
+    this.dom.contextBar.hidden = pct === null;
+    this.dom.contextFill.style.width = `${pct ?? 0}%`;
+    this.dom.app.dataset.asking = String(question !== null);
+
+    setText(this.dom.context, context);
+    this.dom.context.hidden = context === '';
+    this.dom.context.title = selected ? state.meta ?? '' : '';
+
+    this.renderSettings(selected ? state : {});
+    this.dom.contextSep.hidden = this.dom.settingsChip.hidden || this.dom.context.hidden;
+    // What runs and the numbers give way to the queue while a call waits.
+    this.dom.toolbarLeft.hidden = question !== null;
+  }
+
+  /** The call waiting for the person, as the terminal asks it, and its queue. */
+  renderApproval(question, approvalHadFocus) {
     this.dom.approval.hidden = !question;
-    this.dom.slotApproval.hidden = !question;
-    this.dom.slotSend.hidden = Boolean(question);
 
-    if (approvalHadFocus && (this.dom.approval.hidden || this.dom.slotApproval.hidden)) {
+    if (approvalHadFocus && !question) {
       this.dom.transcript.focus({ preventScroll: true });
     }
 
-    if (question) {
-      const from = question.from ? ` · ${question.from}` : '';
-      const queued = Number(question.queued) || 0;
-
-      setText(this.dom.approvalTitle, `approval · ${question.tool}${from}`);
-      setText(this.dom.approvalMeta, queued > 1 ? `${question.index ?? 1} / ${queued}` : '');
-      this.dom.approvalPrev.hidden = queued <= 1;
-      this.dom.approvalNext.hidden = queued <= 1;
-      setText(this.dom.approvalArguments, `${question.call}${question.asks}`);
-
-      this.dom.approvalWhy.hidden = !question.why;
-      setText(this.dom.approvalWhy, question.why ? `policy: ${question.why}` : '');
-
-      this.dom.approvalLoads.hidden = !question.loads;
-      setText(this.dom.approvalLoads, question.loads ? `loads:\n${question.loads}` : '');
-
-      this.dom.draft.placeholder = 'optional note';
-      if (!prevQuestion || prevQuestion.token !== question.token) {
-        this.dom.approvalAllow.disabled = false;
-        this.dom.approvalDeny.disabled = false;
-      }
-    } else {
+    if (!question) {
       this.dom.draft.placeholder = '';
-      this.dom.approvalPrev.hidden = true;
-      this.dom.approvalNext.hidden = true;
+      this.dom.approvalQueue.hidden = true;
+      return;
     }
 
-    // Fault / pending / refused banners
-    const fault = state.fault ?? '';
+    const queued = Number(question.queued) || 0;
+
+    setText(this.dom.approvalTitle, question.from ? `${question.tool} · ${question.from}` : question.tool);
+    setText(this.dom.approvalWhy, question.why);
+    this.dom.approvalWhy.hidden = !question.why;
+    setText(this.dom.approvalArguments, `${question.call}${question.asks}`);
+    setText(this.dom.approvalLoads, question.loads ? `loads:\n${question.loads}` : '');
+    this.dom.approvalLoads.hidden = !question.loads;
+
+    this.dom.approvalQueue.hidden = queued <= 1;
+    setText(this.dom.approvalMeta, queued > 1 ? `${question.index ?? 1} of ${queued}` : '');
+
+    this.dom.draft.placeholder = 'note';
+  }
+
+  /** A prompt in flight, one the owner refused, a fault, and the no-slot reason. */
+  renderNotes(state, selected, refusalText, online) {
+    const fault = selected ? state.fault ?? '' : '';
 
     this.dom.fault.hidden = fault === '';
     setText(this.dom.fault, fault);
 
-    const pending = state.pending && state.pending.session === selected ? state.pending : null;
+    const pending = selected && state.pending && state.pending.session === selected ? state.pending : null;
 
     this.dom.pending.hidden = !pending;
     if (pending) {
@@ -614,38 +647,12 @@ export class DockView {
     }
 
     this.dom.refused.hidden = !refusalText;
-    if (refusalText) {
-      setText(this.dom.refusedText, refusalText);
-    }
+    if (refusalText) setText(this.dom.refusedText, refusalText);
 
-    // Slim bar strictly beneath rounded input
-    setText(this.dom.sessionMeta, state.meta ?? '');
-    this.dom.sessionMeta.title = state.meta ?? '';
-
-    const phaseText = retryLabel || state.phase?.label || '';
-
-    this.dom.phase.hidden = phaseText === '';
-    this.dom.phase.dataset.active = String(Boolean(state.phase?.active));
-    setText(this.dom.phase, phaseText);
-
-    this.dom.stop.hidden = !state.stop_token || !online;
-    this.dom.steer.hidden = !(Boolean(state.can_steer) && online && !question);
-    this.dom.continue.hidden = !state.continue_token || !online;
-
-    // A single writer for the steady cap reason: hidden unless a slot is owed.
     const noSlotText = this.noSlot ? NO_SLOT : '';
 
     setText(this.dom.draftLimit, noSlotText);
     this.dom.draftLimit.hidden = noSlotText === '';
-
-    // A file is only taken by a stream that is up: the row says so by being
-    // reachable only then.
-    this.dom.attachBtn.disabled = !online;
-
-    this.renderAttachments(state);
-    this.renderSettings(state);
-    this.syncControls();
-    this.syncMentions();
   }
 
   /** The files this session holds, and whether one is still arriving. */
@@ -696,57 +703,29 @@ export class DockView {
     list.replaceChildren(frag);
   }
 
-  /** What the session runs on and at: its profile and effort, and what is staged. */
-  renderSettings(state) {
-    const profiles = Array.isArray(state.profiles) ? state.profiles : [];
-    const settings = state.settings ?? null;
-    const efforts = Array.isArray(settings?.efforts) ? settings.efforts : [];
-
-    this.syncPicker(this.dom.profileField, this.dom.profileSelect, this.dom.profileNext, profiles, settings?.profile ?? null);
-    this.syncPicker(this.dom.effortField, this.dom.effortSelect, this.dom.effortNext, efforts, settings?.effort ?? null);
-  }
-
   /**
-   * One setting, as the composer shows it: the value in force in the field
-   * itself, and what a mid-turn change staged beside it. The field never holds
-   * a value the session has not got, so picking one is a request, not a claim.
+   * What the session runs on and at, as one chip: its profile and effort,
+   * each with what a mid-turn change staged (`→ next`). A click opens the
+   * palette at them.
    */
-  syncPicker(field, select, staged, offered, setting) {
-    const now = setting?.now ?? null;
-    const next = setting?.next ?? null;
+  renderSettings(state) {
+    const settings = state.settings ?? null;
+    const profile = word(settings?.profile);
+    const effort = word(settings?.effort);
 
-    // A session can run at a value the offer does not list: it is still shown.
-    const options = now !== null && !offered.includes(now) ? [now, ...offered] : offered;
-
-    field.hidden = options.length === 0;
-    if (options.length === 0) return;
-
-    const key = `${now === null ? 'unset\u0001' : ''}${options.join('\u0000')}`;
-
-    if (key !== select.dataset.options) {
-      const frag = document.createDocumentFragment();
-
-      select.dataset.options = key;
-      if (now === null) {
-        const unset = document.createElement('option');
-
-        unset.value = '';
-        unset.disabled = true;
-        unset.textContent = 'not set';
-        frag.append(unset);
-      }
-      for (const value of options) {
-        const option = document.createElement('option');
-
-        option.value = value;
-        option.textContent = value;
-        frag.append(option);
-      }
-      select.replaceChildren(frag);
-    }
-
-    select.value = now === null ? '' : now;
-    setText(staged, next === null ? '' : `→ ${next}`);
-    staged.hidden = next === null;
+    setText(this.dom.chipProfile, profile);
+    setText(this.dom.chipEffort, effort);
+    this.dom.chipSep.hidden = profile === '' || effort === '';
+    this.dom.settingsChip.hidden = profile === '' && effort === '';
   }
+}
+
+/** One setting as the chip says it: what it is, and what is staged. */
+function word(setting) {
+  const now = setting?.now ?? '';
+  const next = setting?.next ?? '';
+
+  if (next === '') return now;
+
+  return now === '' ? `→ ${next}` : `${now} → ${next}`;
 }

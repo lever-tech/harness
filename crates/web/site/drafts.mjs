@@ -3,6 +3,9 @@
 export const MAX_VISITED = 16;
 export const DRAFTS_STORAGE_LIMIT = 256 * 1024;
 
+/** The key of the draft written before its session is made. */
+export const NEW_SESSION = '';
+
 const ENCODER = new TextEncoder();
 
 export function utf8Length(text) {
@@ -89,14 +92,16 @@ export class DraftStore {
 
   /**
    * Text held for sessions the list does not show, except the one on screen:
-   * `[{ session, text }]`, in visit order.
+   * `[{ session, text }]`, in visit order. The draft of a session not made
+   * yet (`NEW_SESSION`) is no session's, and the new-session row holds it.
    */
   heldDrafts(selected, listedIds) {
     const held = [];
     const listed = listedIds instanceof Set ? listedIds : new Set(listedIds ?? []);
 
     for (const [session, entry] of this.visits) {
-      if (entry.draft === '' || session === selected || listed.has(session)) continue;
+      if (entry.draft === '' || session === NEW_SESSION) continue;
+      if (session === selected || listed.has(session)) continue;
       held.push({ session, text: entry.draft });
     }
 

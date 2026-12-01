@@ -327,7 +327,7 @@ impl Coordinator {
             Action::Lost => self.lost(),
             Action::Select { session } => self.select(session),
             Action::Profiles => self.profiles(),
-            Action::Create { profile, directory } => self.create(profile, directory),
+            Action::Create => self.create(),
             Action::Send { session, text } => self.send_prompt(&session, text),
             Action::StartUpload { session, name } => self.start_upload(&session, &name),
             Action::CancelUpload { tag } => self.cancel_upload(tag),

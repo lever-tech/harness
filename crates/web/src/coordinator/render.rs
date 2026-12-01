@@ -399,6 +399,13 @@ impl Coordinator {
         Some(percent)
     }
 
+    /// How full the context is, as the terminal's border says it.
+    fn context(&self) -> Option<String> {
+        let hot = self.current().filter(|hot| hot.mirror.head().is_some())?;
+
+        lh_view::context(&hot.mirror)
+    }
+
     /// What the session shown runs on, has spent and holds, as the
     /// terminal's border says it.
     fn meta(&self) -> Option<String> {
@@ -520,6 +527,7 @@ impl Coordinator {
             attachments: self.attachments(),
             uploading: self.uploading(),
             context_percent: self.context_percent(),
+            context: self.context(),
             phase,
             retry,
             fault,
