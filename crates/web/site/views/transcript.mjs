@@ -55,8 +55,11 @@ function readsBackwards() {
   return document.dir === 'rtl';
 }
 
-/** The kinds whose lines fold: a call, an agent, a thought, a work list, a list of them. */
-const FOLDING = new Set(['call', 'agent', 'thought', 'work', 'group']);
+/**
+ * The kinds whose lines fold: a call, an agent, a thought, a failed request
+ * (what it was, then the cause it gave), a work list, a list of them.
+ */
+const FOLDING = new Set(['call', 'agent', 'thought', 'failed', 'work', 'group']);
 
 /** How long a word a control says after it acted (`copied`) stands. */
 const SAID_MS = 1100;
@@ -66,7 +69,7 @@ const ACTING = new Set(['you', 'queued', 'answer', 'footer']);
 
 /**
  * Whether a block shows as a `<details>`: every group the log folds, and the
- * three leaf kinds that hold detail of their own. `saying` is a plain block and
+ * leaf kinds that hold detail of their own. `saying` is a plain block and
  * never folds, so a growing answer is never inside a closed one.
  */
 function folds(block) {
@@ -242,6 +245,14 @@ export class TranscriptView {
       this.syncLatestButton();
       this.handlers.onLatest?.();
     });
+    // The frame changes height under the page when the composer grows (a
+    // longer draft, an approval, the palette): a page that was following the
+    // tail keeps it, so the newest line never sits behind the composer.
+    new ResizeObserver(() => {
+      if (this.followTail && this.pendingScrollTop === null && this.dom.transcript.clientHeight > 0) {
+        this.scrollToTail();
+      }
+    }).observe(this.dom.transcript);
     this.dom.transcript.addEventListener('scroll', () => {
       // A position being restored is not the person leaving the tail.
       if (!this.restoringScroll) this.followTail = this.atTail();
@@ -1078,6 +1089,11 @@ export class TranscriptView {
       entry.lastText = line;
       setText(entry.body, line);
     }
+  }
+
+  /** Whether a prompt of the session shown waits in the queue. */
+  hasQueued() {
+    return this.dom.blocks.querySelector('.block[data-kind="queued"]') !== null;
   }
 
   /**

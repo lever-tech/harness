@@ -901,6 +901,19 @@ try {
     'unfold all opens every fold on the page');
   await zoomTo('steps');
 
+  // A command that asks opens on what the session has now, and the choice
+  // made runs: the effort chosen is the one the chip says.
+  await wide.click('#sidebar-commands');
+  await wide.wait(paletteOpen);
+  await fill(wide, 'palette-query', 'effort');
+  await wide.click('#pal-opt-0');
+  await wide.wait(`${paletteOpen} && document.getElementById('palette-heading').textContent === 'effort'`);
+  const effortRows = `[...document.querySelectorAll('#palette-list .palette-item')]`;
+  assert.equal(await wide.js(`${effortRows}.find(item => item.querySelector('.now').textContent === 'now')
+    ?.getAttribute('aria-selected')`), 'true', 'the effort the session has now is the row chosen');
+  await wide.js(`${effortRows}.find(item => item.querySelector('.name').textContent === 'max').click()`);
+  await wide.wait(`!(${paletteOpen}) && document.getElementById('chip-effort').textContent.endsWith('max')`);
+
   // ── A title that is the way to the sessions, and the sessions themselves ──
   stage = 'session switcher';
   await wide.click('#sidebar-commands');
