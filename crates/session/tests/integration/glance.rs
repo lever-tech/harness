@@ -185,3 +185,24 @@ fn a_priced_cancel_is_metered_but_a_broken_exchange_has_an_unknown_suffix() {
         assert_eq!(usage.cost_usd, 0.2);
     }
 }
+
+#[test]
+fn a_session_is_called_by_the_first_prompt_a_turn_took() {
+    let mut session = Session::new(auto());
+    session.prompt("\n  fix the retry loop  \nin the owner");
+    session.prompt("queued meanwhile");
+
+    let view = Glance::of(&session.log);
+    assert_eq!(view.opening.as_deref(), Some("fix the retry loop"));
+    assert_eq!(State::replay(&session.log).unwrap().glance(), &view);
+
+    // Until a turn takes it, a prompt may be given back, and calls nothing.
+    let taken = session
+        .log
+        .iter()
+        .position(|record| matches!(record, Record::Message { input: Some(_), .. }))
+        .unwrap();
+    let before = Glance::of(&session.log[..taken]);
+    assert_eq!(before.queue.len(), 1);
+    assert_eq!(before.opening, None);
+}

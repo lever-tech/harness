@@ -11,6 +11,9 @@ use std::{cmp::Reverse, collections::BTreeMap};
 /// The most of an answer that a brief carries, in bytes.
 pub const SAID: usize = 200;
 
+/// The most of its first prompt that a session is called by, in chars.
+pub const OPENING: usize = 80;
+
 /// How a session's last turn ended.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Ended {
@@ -46,6 +49,10 @@ pub struct Brief {
     #[serde(default = "saved")]
     pub saved: bool,
     pub name: Option<String>,
+    /// How its first prompt begins: what it is called by while it has no
+    /// name. See [`opening`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
     pub profile: String,
     pub model: String,
     pub turns: u64,
@@ -110,6 +117,35 @@ impl Brief {
             _ => Attention::Idle,
         }
     }
+}
+
+/// What a session is called by while it has no name: the first line of
+/// `prompt` with text, cut to [`OPENING`] chars at a word where one ends
+/// in its second half. None when the prompt has no text.
+///
+/// The person's own words tell sessions apart where an id cannot, and
+/// nothing has to be asked of a model to find them.
+pub fn opening(prompt: &str) -> Option<String> {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+
+    let Some((cut, _)) = line.char_indices().nth(OPENING) else {
+        return Some(line.to_owned());
+    };
+
+    // Where the last word that fits ends, unless that drops more than half.
+    let fits = &line[..cut];
+    let word = fits
+        .rfind(char::is_whitespace)
+        .filter(|end| fits[..*end].chars().count() > OPENING / 2);
+    let kept = match word {
+        Some(end) => &fits[..end],
+        None => fits,
+    };
+
+    Some(format!("{}…", kept.trim_end()))
 }
 
 /// What a brief of an older owner says of a session: it had a log.
@@ -222,6 +258,7 @@ mod tests {
             id: id.into(),
             saved: true,
             name: None,
+            opening: None,
             profile: "default".into(),
             model: "m".into(),
             turns: 1,
@@ -244,6 +281,38 @@ mod tests {
             error: None,
             said: None,
         })
+    }
+
+    #[test]
+    fn a_session_is_called_by_the_first_line_of_its_first_prompt() {
+        assert_eq!(
+            opening("\n  fix the retry loop  \nin the owner"),
+            Some("fix the retry loop".into())
+        );
+        assert_eq!(opening(" \n\t\n"), None);
+        assert_eq!(opening(""), None);
+
+        let exact = "x".repeat(OPENING);
+        assert_eq!(opening(&exact), Some(exact.clone()));
+    }
+
+    #[test]
+    fn a_long_opening_is_cut_at_a_word_and_says_so() {
+        let words = "word ".repeat(30);
+        let cut = opening(&words).unwrap();
+        assert!(cut.ends_with("word…"), "{cut}");
+        assert!(cut.chars().count() <= OPENING + 1, "{cut}");
+
+        // One word longer than the bound is cut where the bound falls, on a
+        // char and not a byte.
+        let long = "é".repeat(OPENING + 10);
+        let cut = opening(&long).unwrap();
+        assert_eq!(cut, format!("{}…", "é".repeat(OPENING)));
+
+        // A space early on is no place to cut: it would drop most of it.
+        let early = format!("a {}", "b".repeat(OPENING + 10));
+        let cut = opening(&early).unwrap();
+        assert_eq!(cut.chars().count(), OPENING + 1, "{cut}");
     }
 
     #[test]

@@ -410,13 +410,16 @@ impl App {
         (news && shown && looking).then_some(seq)
     }
 
-    /// What a session is called. Of the one on screen the view knows it
-    /// before the list does.
+    /// What a session is called: see `roster::label`. Of the one on screen
+    /// the view knows it before the list does.
     pub(super) fn label(&self, session: &str) -> String {
-        let shown = &self.view.mirror.glance.name;
+        let glance = &self.view.mirror.glance;
+        let shown = session == self.view.session;
+        let opening = glance.opening.as_ref().filter(|_| !session.contains('/'));
 
-        match shown {
-            Some(name) if session == self.view.session => name.clone(),
+        match (shown, &glance.name, opening) {
+            (true, Some(name), _) => name.clone(),
+            (true, None, Some(opening)) => opening.clone(),
             _ => roster::label(&self.briefs, session),
         }
     }

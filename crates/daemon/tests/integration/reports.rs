@@ -148,8 +148,9 @@ fn streaming_parser_enforces_line_limit_and_visitor_errors() {
     assert_eq!(Log::open(&dir.0).err().unwrap().name(), "RecordLimit");
 }
 
-/// `.brief` skips full log replay when `(VERSION, log_len, log_mtime, seen_mtime)`
-/// matches, and invalidates cleanly on `.seen` change, `VERSION` bump, or corruption.
+/// `.brief` skips full log replay when `(shape, VERSION, log_len, log_mtime, seen_mtime)`
+/// matches, and invalidates cleanly on `.seen` change, `VERSION` bump, an older
+/// shape, or corruption.
 #[test]
 fn brief_cache_skips_log_replay_and_invalidates_on_seen_version_or_corruption() {
     let dir = Dir::new();
@@ -180,6 +181,7 @@ fn brief_cache_skips_log_replay_and_invalidates_on_seen_version_or_corruption() 
     let cached = Report::read(&dir.0).unwrap();
     assert_eq!(cached.answer.as_deref(), Some("original answer"));
     assert_eq!(cached.glance, first.glance);
+    assert_eq!(cached.glance.opening.as_deref(), Some("hello"));
 
     // Creating `.seen` changes `seen_mtime`, invalidating `.brief` so `log::scan`
     // runs (and sees the bogus log until we restore the valid log).
@@ -204,6 +206,21 @@ fn brief_cache_skips_log_replay_and_invalidates_on_seen_version_or_corruption() 
     .unwrap();
     let after_version = Report::read(&dir.0).unwrap();
     assert_eq!(after_version.answer.as_deref(), Some("original answer"));
+
+    // A cache written before `.brief` said its shape holds less than one
+    // now does, and is replayed rather than taken.
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&brief_path).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("shape");
+    json["answer"] = serde_json::json!("stale answer");
+    lh_host::file::replace_with(
+        &dir.0,
+        lh_daemon::actor::BRIEF,
+        &[&serde_json::to_vec(&json).unwrap(), b"\n"],
+    )
+    .unwrap();
+    let after_shape = Report::read(&dir.0).unwrap();
+    assert_eq!(after_shape.answer.as_deref(), Some("original answer"));
 
     // Corrupt `.brief` falls back to `log::scan` and repairs `.brief`.
     lh_host::file::replace_with(&dir.0, lh_daemon::actor::BRIEF, &[b"{not json"]).unwrap();

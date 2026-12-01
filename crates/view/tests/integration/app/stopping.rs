@@ -207,6 +207,7 @@ fn child_running(app: &mut App, phase: Option<Phase>) {
         id: "root/worker".into(),
         saved: true,
         name: None,
+        opening: None,
         profile: "child".into(),
         model: "m".into(),
         turns: 1,

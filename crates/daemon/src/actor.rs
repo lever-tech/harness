@@ -309,8 +309,14 @@ pub const BRIEF: &str = ".brief";
 
 const BRIEF_LIMIT: usize = crate::log::RECORD_LIMIT + 64 * 1024;
 
+/// What a `.brief` holds: one more each time what it holds changes, so
+/// that a cache written before is read as stale and replayed rather than
+/// taken without what it lacks.
+const BRIEF_SHAPE: u32 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct BriefKey {
+    shape: u32,
     version: u32,
     log_ino: u64,
     log_len: u64,
@@ -342,6 +348,7 @@ fn brief_key(dir: &Directory) -> Option<BriefKey> {
     };
 
     Some(BriefKey {
+        shape: BRIEF_SHAPE,
         version: VERSION,
         log_ino: log_meta.ino(),
         log_len: log_meta.len(),
@@ -406,6 +413,7 @@ impl Report {
             id: id.to_owned(),
             saved: self.saved,
             name: glance.name.clone(),
+            opening: glance.opening.clone(),
             profile: glance.profile.clone(),
             model: glance.model.clone(),
             turns: glance.turns,

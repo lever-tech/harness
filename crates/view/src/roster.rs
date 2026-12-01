@@ -81,9 +81,11 @@ fn worded(
         .collect();
 
     let since = since(now_unix_ms.saturating_sub(brief.active_ms));
-    let aside = match brief.name {
-        Some(_) => format!("{} · {since}", short(briefs, &brief.id)),
-        None => since,
+    let id = short(briefs, &brief.id);
+    let aside = if name == id {
+        since
+    } else {
+        format!("{id} · {since}")
     };
 
     Row {
@@ -122,12 +124,24 @@ pub fn news(brief: &Brief) -> String {
     }
 }
 
-/// What a session is called: its name, or as much of its id as tells it
-/// from the others.
+/// What a session is called: the name it was given; an agent's own part
+/// of its id, which the model that started it chose; how its first prompt
+/// begins; or, before it has one, as much of its id as tells it from the
+/// others.
 pub fn label(briefs: &BTreeMap<String, Brief>, session: &str) -> String {
-    let name = briefs.get(session).and_then(|brief| brief.name.clone());
+    let brief = briefs.get(session);
 
-    name.unwrap_or_else(|| short(briefs, session).to_owned())
+    if let Some(name) = brief.and_then(|brief| brief.name.clone()) {
+        return name;
+    }
+
+    let child = session.contains('/');
+    let opening = brief.and_then(|brief| brief.opening.clone());
+
+    match opening {
+        Some(opening) if !child => opening,
+        _ => short(briefs, session).to_owned(),
+    }
 }
 
 /// A session's id as it is shown: an agent's own part of it, and of any

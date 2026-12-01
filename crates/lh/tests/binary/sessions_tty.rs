@@ -64,13 +64,18 @@ fn next_opens_the_session_that_asks() {
     });
     assert_eq!(brief.call.as_deref(), Some("printf asks"));
 
-    // The list says what is asked, after the columns that line up.
+    // The list says what is asked, after the columns that line up. It is
+    // called by its prompt, so the id it is reached by stands beside it.
     let mut list = crate::lh(root.path());
     list.arg("sessions").arg("--state-dir").arg(&owner.state);
     let listed = super::command::output(&mut list);
     lh_testkit::succeeded(&listed);
     let listed = String::from_utf8(listed.stdout).unwrap();
-    assert!(listed.contains("  asks you  now  printf asks\n"), "{listed}");
+    let id = listed
+        .lines()
+        .find_map(|line| line.strip_prefix("go  asks you  "))
+        .and_then(|rest| rest.strip_suffix(" · now  printf asks"));
+    assert!(id.is_some_and(|id| id.len() >= 6 && asking.starts_with(id)), "{listed}");
 
     let mut tty = Pty::command(root.path(), &owner.state, "next", &[], &[]);
     assert_eq!(tty.session(&owner.state), asking);
