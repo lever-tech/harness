@@ -10,7 +10,7 @@ use lh_core::{
 use lh_session::{
     machine::{Delta, Live},
     protocol::{
-        Asked, Attached, Down, Event, Glance, Launch, Loadable, Runtime, Up, Uploaded,
+        Asked, Attached, Down, Event, Glance, Launch, Loadable, Offer, Runtime, Up, Uploaded,
         UploadedKind, VERSION, WireError,
     },
     record::{Outcome, Record},
@@ -436,7 +436,15 @@ fn every_message_down_reads_back_as_it_was() {
     }));
     downs.push(Down::Profiles {
         tag: 3,
-        profiles: vec!["sol".into(), "luna".into()],
+        profiles: vec![
+            Offer {
+                name: "sol".into(),
+                efforts: Some(vec![Effort::Low, Effort::High]),
+                effort: Some(Effort::High),
+                context_tokens: Some(200_000),
+            },
+            Offer::named("luna"),
+        ],
     });
     downs.push(Down::Gone {
         sessions: vec!["abcd1234".into(), "abcd1234/review".into()],
@@ -563,7 +571,10 @@ fn every_message_down_reads_back_as_it_was() {
     );
     assert_eq!(
         written[15],
-        json!({"type": "profiles", "tag": 3, "profiles": ["sol", "luna"]})
+        json!({"type": "profiles", "tag": 3, "profiles": [
+            {"name": "sol", "efforts": ["low", "high"], "effort": "high", "context_tokens": 200000},
+            {"name": "luna"},
+        ]})
     );
     assert_eq!(
         written[16],
@@ -786,7 +797,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 26);
+    assert_eq!(VERSION, 27);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -795,7 +806,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 26})
+        json!({"type": "hello", "version": 27})
     );
 
     let hello_some = Down::Hello {
@@ -804,7 +815,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 26, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 27, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

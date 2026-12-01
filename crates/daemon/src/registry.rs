@@ -31,7 +31,7 @@ use lh_host::{
 };
 use lh_session::{
     machine::Input,
-    protocol::{Asked, Down, Event, Loadable},
+    protocol::{Asked, Down, Event, Loadable, Offer},
     record::{Outcome, Seq},
     roster::Brief,
 };
@@ -69,7 +69,7 @@ pub trait Host {
 
     /// The profiles a person can start a session of, the default first.
     /// A host that knows one kind of session names none.
-    fn profiles(&self) -> Result<Vec<String>> {
+    fn profiles(&self) -> Result<Vec<Offer>> {
         Ok(Vec::new())
     }
 
@@ -131,7 +131,7 @@ pub enum Post {
         reply: Sink<Result<String>>,
     },
     /// Which profiles a new session can be of.
-    Profiles(Sink<Result<Vec<String>>>),
+    Profiles(Sink<Result<Vec<Offer>>>),
     /// The files a prompt can be sent with in a session of `profile`.
     Loadable {
         profile: String,

@@ -6,7 +6,10 @@
 use super::{CHOICES_MOST, Connection, Coordinator};
 use crate::state::Ask;
 use lh_core::{conversation::PROMPT_LIMIT, model::Effort, record::Switch, text::prefix};
-use lh_session::{protocol::Up, record::Seq};
+use lh_session::{
+    protocol::{Offer, Up},
+    record::Seq,
+};
 use lh_view::{
     command::{Action, COMMANDS, Command},
     roster::label,
@@ -266,13 +269,17 @@ impl Coordinator {
         }
     }
 
-    /// Asks for, or takes, the profile or effort of the session not made yet.
+    /// Asks for, or takes, the profile or effort of the session not made yet,
+    /// from what the owner offers: an effort the profile does not allow is
+    /// neither offered nor taken, and one chosen goes when a profile chosen
+    /// after it does not allow it.
     fn choose_fresh(&mut self, command: &'static Command, arg: Option<String>) {
         match (command.action, arg) {
             (Action::Profile, None) => {
-                let now = self.fresh_profile().map(str::to_owned);
-                let choices = self.profiles.iter().map(|profile| {
-                    let label = match now.as_deref() == Some(profile.as_str()) {
+                let now = self.fresh_profile().map(|offer| offer.name.clone());
+                let choices = self.profiles.iter().map(|offer| {
+                    let profile = &offer.name;
+                    let label = match now.as_ref() == Some(profile) {
                         true => format!("{profile} · now"),
                         false => profile.clone(),
                     };
@@ -281,13 +288,27 @@ impl Coordinator {
                 let choices = choices.collect();
                 self.ask(command, None, choices);
             }
-            (Action::Profile, Some(profile)) => match self.profiles.contains(&profile) {
-                true => self.fresh.profile = Some(profile),
-                false => self.notice = Some(format!("there is no profile {profile}")),
-            },
+            (Action::Profile, Some(profile)) => {
+                let Some(offer) = self.profiles.iter().find(|offer| offer.name == profile) else {
+                    self.notice = Some(format!("there is no profile {profile}"));
+                    return;
+                };
+                let allowed = efforts(offer);
+                let kept = self.fresh.effort.filter(|effort| allowed.contains(effort));
+
+                self.fresh.effort = kept.filter(|&effort| Some(effort) != offer.effort);
+                self.fresh.profile = Some(profile);
+            }
             (Action::Effort, None) => {
-                let now = self.fresh.effort.unwrap_or(Effort::Default);
-                let choices = Effort::ALL.iter().map(|&effort| {
+                let Some(offer) = self.fresh_profile() else {
+                    return;
+                };
+                let now = self
+                    .fresh
+                    .effort
+                    .or(offer.effort)
+                    .unwrap_or(Effort::Default);
+                let choices = efforts(offer).iter().map(|&effort| {
                     let label = match effort == now {
                         true => format!("{} · now", effort.label()),
                         false => effort.label().into(),
@@ -297,20 +318,31 @@ impl Coordinator {
                 let choices = choices.collect();
                 self.ask(command, None, choices);
             }
-            (Action::Effort, Some(label)) => match Effort::parse(&label) {
-                Some(effort) => self.fresh.effort = Some(effort).filter(|&e| e != Effort::Default),
-                None => self.notice = Some(format!("there is no effort {label}")),
-            },
+            (Action::Effort, Some(label)) => {
+                let Some(offer) = self.fresh_profile() else {
+                    return;
+                };
+                let effort = Effort::parse(&label).filter(|effort| efforts(offer).contains(effort));
+                let Some(effort) = effort else {
+                    self.notice = Some(format!("{} takes no effort {label}", offer.name));
+                    return;
+                };
+                let default = offer.effort.unwrap_or(Effort::Default);
+
+                // The profile's own effort is what no choice gives.
+                self.fresh.effort = Some(effort).filter(|&effort| effort != default);
+            }
             _ => {}
         }
     }
 
     /// The profile the session not made yet is to be: the one chosen, else
     /// the owner's default, which it lists first.
-    pub(super) fn fresh_profile(&self) -> Option<&str> {
+    pub(super) fn fresh_profile(&self) -> Option<&Offer> {
         let chosen = self.fresh.profile.as_deref();
+        let chosen = chosen.and_then(|name| self.profiles.iter().find(|offer| offer.name == name));
 
-        chosen.or(self.profiles.first().map(String::as_str))
+        chosen.or(self.profiles.first())
     }
 
     /// Asks the person what `command` needs: text, or one of `choices`.
@@ -457,4 +489,11 @@ fn shortened(text: &str) -> String {
     } else {
         shown.to_owned()
     }
+}
+
+/// The efforts a session of `offer` can run at: those the owner read from its
+/// profile, else, where it could not read them, every effort, and making the
+/// session says what is wrong.
+pub(super) fn efforts(offer: &Offer) -> &[Effort] {
+    offer.efforts.as_deref().unwrap_or(&Effort::ALL)
 }

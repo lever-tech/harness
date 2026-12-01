@@ -1,5 +1,5 @@
 //! Real process ownership, detach, backfill, policy and launch races.
-use lh_core::policy::Approval;
+use lh_core::{model::Effort, policy::Approval};
 use lh_daemon::{
     client::{self, Connection, Launch},
     connection::PAGE_RECORDS,
@@ -8,7 +8,7 @@ use lh_host::{file::Directory, socket::Watch};
 use lh_session::{
     client::{Mirror, WantStep},
     machine::Live,
-    protocol::{Down, Event, Up},
+    protocol::{Down, Event, Offer, Up},
     record::{Outcome, Record},
 };
 use lh_testkit::{
@@ -478,16 +478,30 @@ fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
 }
 
 #[test]
-fn the_owner_names_the_profiles_of_its_configuration() {
+fn the_owner_offers_each_profile_with_what_a_session_of_it_starts_with() {
     let root = tempdir();
     let provider = Peer::start(vec![]);
-    let (_owner, mut connection) = begun(root.path(), &provider);
+    let mut profile = profile("m", &provider.url);
+    profile["model"]["efforts"] = json!(["low", "high"]);
+    profile["effort"] = json!("high");
+    profile["compact_threshold"] = json!(8000);
+    write(&root.path().join("config.json"), single(profile));
+    let (_owner, mut connection) = Owner::start(root.path());
 
     connection.send(&Up::Profiles { tag: 7 }).unwrap();
     let Down::Profiles { tag: 7, profiles } = next(&connection) else {
         panic!("no profiles");
     };
-    assert_eq!(profiles, ["fixture"]);
+
+    // The efforts the profile allows, the one it runs at and the window its
+    // gauge counts against, as its session's runtime states them.
+    let offer = Offer {
+        name: "fixture".into(),
+        efforts: Some(vec![Effort::Low, Effort::High]),
+        effort: Some(Effort::High),
+        context_tokens: Some(8000),
+    };
+    assert_eq!(profiles, [offer]);
 
     assert_eq!(provider.finish().len(), 0);
 }
