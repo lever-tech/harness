@@ -71,13 +71,15 @@
         <span class="swipe-name" id="swipe-name"></span>
         <span class="swipe-about" id="swipe-about" hidden></span>
       </div>
-    </div>
 
-    <footer class="dock" id="dock">
+      <!-- The way back to the latest sits at the pane's own bottom corner,
+           never over the measure, and clear of the spine down its edge. -->
       <button class="latest" id="latest" type="button" hidden aria-label="jump to latest" title="jump to latest">
         <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 4L7 7.5 10.5 4M3 10.5h8"/></svg>
       </button>
+    </div>
 
+    <footer class="dock" id="dock">
       <div class="shell" id="composer-shell">
         <div class="context" id="context-bar" hidden><i id="context-fill"></i></div>
 

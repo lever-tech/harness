@@ -206,6 +206,11 @@ pub struct BlockOut {
     /// What it holds is other blocks rather than lines of its own.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub group: bool,
+    /// How it stands, where a surface marks it: `fault` where a call ended
+    /// other than cleanly or a turn failed, `ask` where a call waits for the
+    /// person. Empty where it says nothing of the sort, and left out then.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tone: String,
 }
 
 /// One setting of the session shown: what it is now, and what is staged.

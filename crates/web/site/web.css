@@ -246,7 +246,7 @@ main {
 
 /* A sideways drag is the page's gesture (a swipe to the next session); up
    and down stay the browser's. A scroller that pans sideways keeps its own. */
-#transcript { flex: 1; min-width: 0; overflow-y: auto; overflow-anchor: none; touch-action: pan-y; }
+#transcript { flex: 1; min-width: 0; overflow-y: auto; overflow-anchor: none; touch-action: pan-y; scrollbar-gutter: stable both-edges; }
 #transcript :is(pre, .table-scroll) { touch-action: auto; }
 
 /* A drag that runs out of content stops where it is: no pull-to-refresh, no
@@ -271,6 +271,8 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 
 .block[data-kind="you"],
 .block[data-kind="queued"] { margin: 0 calc(-1 * var(--hang)) 28px 0; }
+/* A prompt jumped to lands where the column begins, not on its edge. */
+.block[data-kind="you"] { scroll-margin-top: 48px; }
 #blocks > .block[data-kind="you"]:not(:first-child) { margin-top: 48px; }
 
 .prompt { position: relative; display: flex; justify-content: flex-end; }
@@ -287,7 +289,11 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 
 .block[data-kind="queued"] .bubble { color: var(--lv-muted); }
 
-/* Per-item actions are words, there on hover or on a tap. */
+/* Per-item actions are words, there on hover or on a tap. The strip hangs under
+   the block, so the strip itself answers the pointer — the words lift while the
+   pointer is still arriving, from below as much as from the message — while its
+   words stay inert until they are visible: nothing fires from a control nobody
+   can see. */
 .acts {
   position: absolute;
   top: 100%;
@@ -299,8 +305,10 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
   opacity: 0;
 }
 
+.acts button { pointer-events: none; }
 .acts button:hover { color: var(--lv-ink); }
 .block:hover .acts, .block[data-touched] .acts, .acts:focus-within { opacity: 1; }
+.block:hover .acts button, .block[data-touched] .acts button, .acts:focus-within button { pointer-events: auto; }
 
 /* ---- reply prose ---- */
 
@@ -314,7 +322,7 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 
 .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
   margin-top: 36px;
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 600;
   line-height: 1.35;
   letter-spacing: -0.014em;
@@ -322,13 +330,17 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
   text-wrap: balance;
 }
 
-.md h1 { font-size: 20px; }
-.md h3, .md h4, .md h5, .md h6 { font-size: 16px; }
+.md h1 { font-size: 22px; }
+.md h2 { font-size: 19px; }
+.md h3 { font-size: 17px; }
+.md h5, .md h6 { font-size: 15px; }
+.md h6 { color: var(--lv-muted); }
 .md > :first-child { margin-top: 0; }
 .md :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 8px; }
 .md strong { color: var(--lv-ink); font-weight: 600; }
 .md a { color: var(--lv-ink); text-decoration: underline; text-decoration-color: var(--lv-rule-control); text-underline-offset: 3px; }
 .md a:hover { text-decoration-color: var(--lv-ink); }
+.md [data-link="off"] { color: var(--lv-ink); text-decoration: underline dotted var(--lv-rule-control); text-underline-offset: 3px; }
 .md hr { height: 1px; border: 0; background: var(--lv-rule-hi); }
 
 .md ol, .md ul { padding-left: 24px; }
@@ -355,7 +367,7 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 .code-block pre { padding: 14px var(--hang); overflow-x: auto; }
 .code-block pre code { padding: 0; background: none; font-size: 13px; line-height: 1.65; color: var(--lv-body); }
 .code-lang { position: absolute; top: 4px; left: var(--hang); font-size: 12px; color: var(--lv-muted); }
-.code-block:has(.code-lang) pre { padding-top: 28px; }
+.code-block pre { padding-top: 28px; }
 
 .copy-button {
   position: absolute;
@@ -365,17 +377,18 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
   font-size: 12px;
   color: var(--lv-muted);
   opacity: 0;
+  pointer-events: none;
 }
 
 .copy-button:hover { color: var(--lv-ink); }
-.code-block:hover .copy-button, .copy-button:focus-visible { opacity: 1; }
+.code-block:hover .copy-button, .copy-button:focus-visible { opacity: 1; pointer-events: auto; }
 
 .diff-add { color: var(--lv-ok); }
 .diff-del { color: var(--lv-fault); }
 .diff-hdr { color: var(--lv-info); }
 
 .table-scroll { overflow-x: auto; }
-.md table { border-collapse: collapse; width: 100%; font-size: 14px; letter-spacing: -0.006em; font-variant-numeric: tabular-nums; }
+.md table { border-collapse: collapse; width: max-content; min-width: 100%; font-size: 14px; letter-spacing: -0.006em; font-variant-numeric: tabular-nums; }
 .md th { text-align: left; font-weight: 500; color: var(--lv-muted); font-size: 13px; }
 .md th, .md td { padding: 8px 14px; border-bottom: 1px solid var(--lv-rule); vertical-align: top; }
 .md th + th, .md td + td { border-left: 1px solid var(--lv-rule); }
@@ -412,9 +425,14 @@ summary::-webkit-details-marker { display: none; }
 summary:hover { color: var(--lv-ink); }
 details[open] > summary > .twisty { transform: rotate(90deg); }
 summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* What a call ran and what it gave is a work log's to copy: the words of a
+   fold are selectable, while the row itself still does not drag. */
+summary > .head { user-select: text; }
 .block:is([data-kind="call"], [data-kind="agent"]) > details > summary { color: var(--lv-body); }
 .block[data-kind="call"] > details > summary .head { font: 400 13px/1.5 var(--lv-font-mono); letter-spacing: 0; }
 .block[data-kind="failed"], .block[data-kind="failed"] > details > summary { color: var(--lv-fault); }
+.block:is([data-kind="call"], [data-kind="agent"])[data-tone="fault"] > details > summary .head { color: var(--lv-fault); }
+.block:is([data-kind="call"], [data-kind="agent"])[data-tone="ask"] > details > summary .head { color: var(--lv-ask); }
 
 .block-body-pre {
   margin: 2px 0 8px 22px;
@@ -432,6 +450,10 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 .block-details > .more-btn { margin: 0 0 8px 22px; }
 
 .block-line { color: var(--lv-muted); padding: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* A thought or a call still arriving sits where its fold will: settling
+   moves no words of it. */
+.block[data-kind="thinking"] .block-line,
+.block[data-kind="calling"] .block-line { padding-left: 22px; font-size: 13px; letter-spacing: -0.003em; }
 .block[data-kind="failed"] .block-line { color: var(--lv-fault); }
 
 /* The tree: a stem out of the parent's chevron, a branch to each child's. */
@@ -502,8 +524,11 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 .tele { display: flex; gap: 16px; min-width: 0; color: var(--lv-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tele-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .tele button:hover { color: var(--lv-ink); }
-.tele [data-act="copy"] { opacity: 0; }
-.block[data-kind="footer"]:hover .tele [data-act="copy"], .block[data-touched] .tele [data-act="copy"], .tele [data-act="copy"]:focus-visible { opacity: 1; }
+.tele [data-act="copy"] { opacity: 0; pointer-events: none; }
+.block[data-kind="footer"]:hover .tele [data-act="copy"], .block[data-touched] .tele [data-act="copy"], .tele [data-act="copy"]:focus-visible { opacity: 1; pointer-events: auto; }
+/* A turn that ended failed says so in its own line's colour, not only in
+   the fold above it. */
+.block[data-kind="footer"][data-tone="fault"] .tele-line { color: var(--lv-fault); }
 
 .tele-detail {
   margin-top: 8px;
@@ -675,19 +700,40 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 .word { height: var(--target); padding: 0 14px; background: var(--lv-invert-ground); color: var(--lv-invert-ink); white-space: nowrap; }
 .word.quiet { background: var(--plane-hover); color: var(--lv-ink); }
 
-/* Back to the latest: centred, so it never pairs with send. */
+/* Back to the latest: the pane's own bottom corner, above the composer and
+   past the measure, where the spine ends and no words sit under it. */
 .latest {
   position: absolute;
-  left: 50%;
-  bottom: calc(100% + 4px);
+  right: 12px;
+  bottom: 12px;
   z-index: 1;
   display: grid;
   place-items: center;
   width: var(--target);
   height: var(--target);
-  transform: translateX(-50%);
   background: var(--plane);
   color: var(--lv-ink);
+}
+
+/* ---- phone: the transcript's own controls are a thumb's ---- */
+
+@media (max-width: 720px) {
+  .block[data-kind="you"] { scroll-margin-top: 20px; }
+  .acts button, .copy-button, .tele [data-act="copy"], summary { min-height: var(--target); }
+
+  /* A target grown downward leaves its word where it was. */
+  .acts button, .copy-button, .tele [data-act="copy"] { display: flex; align-items: flex-start; }
+  .tele { align-items: flex-start; }
+
+  /* A phone's bubble ends flush with the column, so its words end there too,
+     and a turn's copy always ends at the column's own right edge. */
+  .block[data-kind="you"] .acts { right: 0; }
+  .tele [data-act="copy"] { margin-left: auto; }
+
+  /* A fold is a row for a thumb: the tree's branch still meets its chevron. */
+  .group-children > li::before { top: 22px; }
+  .group-children > li:last-child::after { height: 23px; }
+  .group-children > li:first-child:last-child::after { height: 32px; }
 }
 
 /* The palette: rows over the filter, best match nearest it, in columns. */
@@ -775,12 +821,11 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
   .block[data-kind="you"], .block[data-kind="queued"] { margin-right: 0; }
   .md ol, .md ul { padding-left: 20px; }
   .code-block { margin-left: -16px; margin-right: -16px; }
-  .copy-button { opacity: 1; }
+  .copy-button { opacity: 1; pointer-events: auto; }
   .dock { padding: 0; }
   .spine { display: none !important; }
   .pick li { height: 44px; column-gap: 16px; }
   .pick .key { display: none; }
-  .latest { bottom: calc(100% + 12px); }
 
   .nav { display: flex; align-items: center; height: 44px; padding: 0 6px; color: var(--lv-muted); }
   .nav button { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 10px; }

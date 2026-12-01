@@ -1499,6 +1499,62 @@ fn a_call_block_states_what_it_ran_and_keeps_the_policy_it_was_asked_under() {
     );
 }
 
+/// How a block went is a fact of the log, not of its words: a call that
+/// ended other than cleanly and the turn it ended are faults, and a call
+/// the owner says waits for the person is an ask. Neither is read off the
+/// text a page shows.
+#[test]
+fn a_block_says_how_it_went_apart_from_its_words() {
+    let mut page = page([started(1)]);
+    page.down(&record(2, called("a")));
+    let answer = page.down(&record(
+        3,
+        record_of(json!({"type": "message", "message": {
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "ls: cannot access 'x'",
+            "result": {"status": "exited", "exit_code": 2},
+        }})),
+    ));
+    assert_eq!(block(&answer, "2:call0")["tone"], "fault");
+
+    // The turn's own line says where the turn ended, whatever its words
+    // and their colour were.
+    let answer = page.down(&record(4, ended(1, "failed")));
+    assert_eq!(block(&answer, "footer:1:turn")["tone"], "fault");
+}
+
+/// A call the owner says waits for the person is an ask, where the call's
+/// own words say nothing of it yet.
+#[test]
+fn a_call_waiting_for_the_person_says_ask() {
+    let mut page = page([started(1)]);
+    page.down(&record(2, called("c1")));
+    let answer = page.down(&asked("c1"));
+    assert_eq!(block(&answer, "2:call0")["tone"], "ask");
+}
+
+/// A block that says nothing of how it went carries no tone at all, so a
+/// page's mark is there only where the log says one is due.
+#[test]
+fn a_block_that_went_well_carries_no_tone() {
+    let mut page = page([started(1)]);
+    page.down(&record(2, called("a")));
+    let answer = page.down(&record(
+        3,
+        record_of(json!({"type": "message", "message": {
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "fine",
+            "result": {"status": "exited", "exit_code": 0},
+        }})),
+    ));
+    assert!(block(&answer, "2:call0").get("tone").is_none());
+
+    let answer = page.down(&record(4, done(1)));
+    assert!(block(&answer, "footer:1:turn").get("tone").is_none());
+}
+
 #[test]
 fn a_list_of_work_states_what_it_holds_where_the_page_shows_it_unfolded() {
     let mut page = page([started(1)]);
