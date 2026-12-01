@@ -70,26 +70,27 @@ fn user_and_answer() {
     );
 }
 
-/// What lh told the model stands where it was said, and is nobody's prompt.
+/// What lh tells the model of what the session works with is the model's:
+/// at every zoom no block stands for it, and the prompt after it is the
+/// person's.
 #[test]
-fn a_note_is_read_as_said_and_is_no_prompt() {
+fn a_note_is_not_shown() {
     let mirror = mirror(vec![
         started(1),
-        note("[the session's shell changed]"),
+        note("[`shell`: commands run as the last argument of `sh -c`]"),
         user("go"),
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
-    let key = node(1, Part::User);
-    let said = lines.head(&key, 40);
 
-    assert_eq!(words(said.clone()), ["[the session's shell changed]"]);
-    assert!(
-        said.iter()
-            .flat_map(|line| &line.spans)
-            .all(|span| span.style == Style::Muted)
-    );
-    assert_eq!(lines.kind(&key), "note");
+    for zoom in [page::Zoom::Story, page::Zoom::Steps, page::Zoom::All] {
+        let keys: Vec<Key> = (page::blocks(&mirror, zoom).into_iter())
+            .map(|block| block.key)
+            .collect();
+
+        assert!(!keys.contains(&node(1, Part::User)), "{zoom:?}");
+        assert!(keys.contains(&node(2, Part::User)), "{zoom:?}");
+    }
     assert_eq!(lines.kind(&node(2, Part::User)), "you");
 }
 
