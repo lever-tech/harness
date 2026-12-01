@@ -69,25 +69,7 @@
      pixel and any run is an even number of pixels wide. */
   --lv-pixel-size: 12px;
 
-  --lv-unit: 0.25rem;
-  --lv-space: 1.5rem;
-  --lv-r-structural: 0px;
-  --lv-r-outer: 14px;
-  --lv-r-inner: 8px;
-  --lv-r-micro: 5px;
-  --lv-hairline: 1px;
   --lv-stroke: 1.5px;
-  /* The mark is 16x16 and is only drawn at integer multiples of this. */
-  --lv-mark-unit: 16px;
-
-  --measure-content: 40rem;
-  --measure-dock: 44rem;
-  --rail-width: 216px;
-  --inset: 18px;
-
-  --lv-dither-dark: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4' viewBox='0 0 4 4' shape-rendering='crispEdges'><rect width='4' height='4' fill='%23000000' fill-opacity='0.88'/><path fill='%23ffffff' fill-opacity='0.075' d='M0 0h1v1H0zM2 2h1v1H2z'/></svg>");
-  --lv-dither-light: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4' viewBox='0 0 4 4' shape-rendering='crispEdges'><rect width='4' height='4' fill='%23ffffff' fill-opacity='0.95'/><path fill='%23000000' fill-opacity='0.10' d='M0 0h1v1H0zM2 2h1v1H2z'/></svg>");
-  --lv-dither: var(--lv-dither-dark);
 }
 
 /* Explicit themes force one scheme; unset follows the system through
@@ -98,11 +80,4 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --lv-dither: var(--lv-dither-light);
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme]) {
-    --lv-dither: var(--lv-dither-light);
-  }
 }

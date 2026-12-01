@@ -58,6 +58,12 @@ impl Coordinator {
             self.notice = Some(format!("there is no command {name}"));
             return;
         };
+        // With no session shown, a profile and an effort are what the session
+        // the next send makes is to be.
+        if self.selected.is_none() && matches!(command.action, Action::Profile | Action::Effort) {
+            self.choose_fresh(command, arg);
+            return;
+        }
         let global = matches!(command.action, Action::Before | Action::Zoom);
         let Some(session) = self.selected.clone().or_else(|| global.then(String::new)) else {
             self.notice = Some(format!("{name}: no session is open"));
@@ -258,6 +264,53 @@ impl Coordinator {
                 _,
             ) => {}
         }
+    }
+
+    /// Asks for, or takes, the profile or effort of the session not made yet.
+    fn choose_fresh(&mut self, command: &'static Command, arg: Option<String>) {
+        match (command.action, arg) {
+            (Action::Profile, None) => {
+                let now = self.fresh_profile().map(str::to_owned);
+                let choices = self.profiles.iter().map(|profile| {
+                    let label = match now.as_deref() == Some(profile.as_str()) {
+                        true => format!("{profile} · now"),
+                        false => profile.clone(),
+                    };
+                    (label, profile.clone())
+                });
+                let choices = choices.collect();
+                self.ask(command, None, choices);
+            }
+            (Action::Profile, Some(profile)) => match self.profiles.contains(&profile) {
+                true => self.fresh.profile = Some(profile),
+                false => self.notice = Some(format!("there is no profile {profile}")),
+            },
+            (Action::Effort, None) => {
+                let now = self.fresh.effort.unwrap_or(Effort::Default);
+                let choices = Effort::ALL.iter().map(|&effort| {
+                    let label = match effort == now {
+                        true => format!("{} · now", effort.label()),
+                        false => effort.label().into(),
+                    };
+                    (label, effort.label().into())
+                });
+                let choices = choices.collect();
+                self.ask(command, None, choices);
+            }
+            (Action::Effort, Some(label)) => match Effort::parse(&label) {
+                Some(effort) => self.fresh.effort = Some(effort).filter(|&e| e != Effort::Default),
+                None => self.notice = Some(format!("there is no effort {label}")),
+            },
+            _ => {}
+        }
+    }
+
+    /// The profile the session not made yet is to be: the one chosen, else
+    /// the owner's default, which it lists first.
+    pub(super) fn fresh_profile(&self) -> Option<&str> {
+        let chosen = self.fresh.profile.as_deref();
+
+        chosen.or(self.profiles.first().map(String::as_str))
     }
 
     /// Asks the person what `command` needs: text, or one of `choices`.

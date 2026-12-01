@@ -302,11 +302,33 @@ impl Coordinator {
             .collect()
     }
 
+    /// What the session the next send makes is to be, where none is shown.
+    fn fresh_settings(&self) -> Option<SettingsOut> {
+        let profile = self.fresh_profile()?.to_owned();
+        let efforts = Effort::ALL.iter().map(|effort| effort.label().to_owned());
+
+        Some(SettingsOut {
+            profile: SettingOut {
+                now: Some(profile),
+                next: None,
+            },
+            effort: SettingOut {
+                now: self.fresh.effort.map(|effort| effort.label().to_owned()),
+                next: None,
+            },
+            efforts: efforts.collect(),
+        })
+    }
+
     /// What the session shown is set to, where one is shown: its profile and
     /// its effort as they are and as a mid-turn change staged them, and every
     /// effort it can run at.
     fn settings(&self) -> Option<SettingsOut> {
-        let mirror = &self.current()?.mirror;
+        if self.selected.is_none() {
+            return self.fresh_settings();
+        }
+        let current = self.current()?;
+        let mirror = &current.mirror;
         let glance = &mirror.glance;
         let runtime = &mirror.runtime;
 

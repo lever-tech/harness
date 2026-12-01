@@ -109,20 +109,24 @@ impl Coordinator {
         }
     }
 
-    /// A session of the owner's default profile, in its home: the empty
-    /// profile and directory are the owner's to fill.
+    /// A session of the profile chosen for it, in its home: an empty profile
+    /// and directory are the owner's to fill.
     pub(super) fn create(&mut self) {
         if self.creating.is_some() {
             self.notice = Some("a session is already being made".into());
             return;
         }
+        let profile = self.fresh.profile.clone().unwrap_or_default();
         self.creating = self.tagged("made", |tag| Up::Create {
             tag,
-            profile: String::new(),
+            profile,
             directory: String::new(),
             shells: Vec::new(),
             auto: false,
         });
+        // A fork is tagged under `creating` too: the choices in `fresh` go
+        // to the session this tag makes, never to a fork.
+        self.made_fresh = self.creating;
     }
 
     /// Numbers the file `name` a page is to upload for `session`: the page

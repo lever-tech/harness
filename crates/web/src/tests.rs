@@ -3831,3 +3831,58 @@ fn a_cancelled_upload_releases_the_slot_so_sending_unblocks() {
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
     assert_eq!(sent(&answer, "prompt").len(), 1);
 }
+
+#[test]
+fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
+    let mut page = Page::new();
+    let answers = [
+        page.act(json!({"type": "connect", "client": CLIENT})),
+        page.down(&hello()),
+        page.down(&briefs(vec![brief(SESSION)])),
+    ];
+    let read = answers.iter().flat_map(|answer| sent(answer, "profiles"));
+    let read: Vec<_> = read.collect();
+    assert_eq!(read.len(), 1, "the profiles are read once on connecting");
+    let tag = read[0]["tag"].as_u64().unwrap();
+
+    // With no session shown, the chip says what the next send makes: the
+    // owner's default, which it lists first.
+    let answer = page.down(&Down::Profiles {
+        tag,
+        profiles: vec!["main".into(), "fast".into()],
+    });
+    assert_eq!(answer["state"]["settings"]["profile"]["now"], "main");
+    assert_eq!(answer["state"]["settings"]["effort"]["now"], Value::Null);
+
+    let asked = run(&mut page, "profile", None);
+    assert_eq!(
+        asked["ask"]["choices"],
+        json!([["main · now", "main"], ["fast", "fast"]])
+    );
+    let chosen = run(&mut page, "profile", Some("fast"));
+    assert_eq!(chosen["state"]["settings"]["profile"]["now"], "fast");
+    let chosen = run(&mut page, "effort", Some("high"));
+    assert_eq!(chosen["state"]["settings"]["effort"]["now"], "high");
+    let refused = run(&mut page, "profile", Some("none such"));
+    assert_eq!(refused["state"]["notice"], "there is no profile none such");
+
+    let answer = page.act(json!({"type": "create"}));
+    let create = sent(&answer, "create");
+    assert_eq!(create[0]["profile"], "fast");
+    let tag = create[0]["tag"].as_u64().unwrap();
+
+    // The effort is set on the session made before anything else is sent
+    // to it, and the next new session starts from the defaults.
+    let answer = page.down(&Down::Created {
+        tag,
+        session: "made".into(),
+    });
+    let set = sent(&answer, "set");
+    assert_eq!(set.len(), 1);
+    assert_eq!(set[0]["session"], "made");
+    assert_eq!(set[0]["effort"], "high");
+
+    let answer = page.act(json!({"type": "select", "session": null}));
+    assert_eq!(answer["state"]["settings"]["profile"]["now"], "main");
+    assert_eq!(answer["state"]["settings"]["effort"]["now"], Value::Null);
+}

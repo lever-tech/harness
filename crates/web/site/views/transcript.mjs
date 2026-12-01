@@ -1174,16 +1174,18 @@ export class TranscriptView {
 
     const frag = document.createDocumentFragment();
 
-    prompts.forEach((prompt, idx) => {
+    for (const prompt of prompts) {
       const btn = document.createElement('button');
       const tip = document.createElement('span');
       const bar = document.createElement('span');
+      const preview = previewPrompt(String(prompt.text || prompt.head || ''));
 
       btn.type = 'button';
       btn.className = 'spine-tick';
       btn.dataset.blockId = prompt.id;
+      btn.setAttribute('aria-label', preview);
       tip.className = 'spine-tip';
-      tip.textContent = `${idx + 1} · ${previewPrompt(String(prompt.text || prompt.head || ''))}`;
+      tip.textContent = preview;
       bar.className = 'spine-bar';
 
       btn.append(tip, bar);
@@ -1193,7 +1195,7 @@ export class TranscriptView {
         node?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
       });
       frag.append(btn);
-    });
+    }
 
     this.dom.turnSpine.replaceChildren(frag);
     this.dom.turnSpine.hidden = false;
@@ -1227,7 +1229,27 @@ export class TranscriptView {
     const chosen = activeId ?? fallback;
 
     for (const tick of this.dom.turnSpine.children) {
-      tick.dataset.active = String(tick.dataset.blockId === chosen);
+      const active = tick.dataset.blockId === chosen;
+
+      tick.dataset.active = String(active);
+      if (active) this.keepTickInView(tick);
     }
+  }
+
+  /**
+   * More prompts than the spine has room for scroll inside it: the tick of the
+   * prompt on screen stays in its view. The spine's own scroll moves, never
+   * the transcript's, which is what scrollIntoView would also move.
+   */
+  keepTickInView(tick) {
+    const spine = this.dom.turnSpine;
+
+    if (spine.scrollHeight <= spine.clientHeight) return;
+
+    const top = tick.offsetTop;
+    const bottom = top + tick.offsetHeight;
+
+    if (top < spine.scrollTop) spine.scrollTop = top;
+    else if (bottom > spine.scrollTop + spine.clientHeight) spine.scrollTop = bottom - spine.clientHeight;
   }
 }

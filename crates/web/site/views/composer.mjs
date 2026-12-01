@@ -8,6 +8,9 @@ const NO_SLOT =
   `${MAX_VISITED} sessions hold drafts. Clear one to write here, in its session or from the ones held here.`;
 const MENTION_MOST = 8;
 
+/** A device whose pointer is a finger: its keyboard is on the screen. */
+const TOUCH = matchMedia('(pointer: coarse)');
+
 function setText(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
@@ -66,6 +69,9 @@ export class ComposerView {
       // An open approval takes Enter as a newline in its optional note: only
       // the explicit × and ✓ controls answer it.
       if (this.activeQuestion) return;
+      // A touch keyboard's return key is how a line breaks there: the send
+      // button sends. A keyboard's ctrl or cmd with Enter still does.
+      if (TOUCH.matches && !event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
       this.submitDraft();
     });
@@ -595,7 +601,8 @@ export class ComposerView {
     this.dom.context.hidden = context === '';
     this.dom.context.title = selected ? state.meta ?? '' : '';
 
-    this.renderSettings(selected ? state : {});
+    // With no session shown, the chip says what the next send makes.
+    this.renderSettings(state);
     this.dom.contextSep.hidden = this.dom.settingsChip.hidden || this.dom.context.hidden;
     // What runs and the numbers give way to the queue while a call waits.
     this.dom.toolbarLeft.hidden = question !== null;
@@ -709,7 +716,7 @@ export class ComposerView {
    * palette at them.
    */
   renderSettings(state) {
-    const settings = state.settings ?? null;
+    const settings = state?.settings ?? null;
     const profile = word(settings?.profile);
     const effort = word(settings?.effort);
 
