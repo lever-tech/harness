@@ -15,7 +15,8 @@ use lh_core::conversation::Message;
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     client::Mirror,
-    history::{End, Id, Kind, Tried, Turn},
+    history::{Called, End, Id, Kind, Tried, Turn},
+    record::Outcome,
 };
 use std::collections::BTreeMap;
 
@@ -315,6 +316,32 @@ impl<'a> Lines<'a> {
                 None => false,
             },
         }
+    }
+
+    /// What a surface marks of a block besides its words: `fault` where a
+    /// call ended other than cleanly or the turn a footer ends failed,
+    /// `ask` where a call waits for the person now. Empty where none holds.
+    pub fn tone(&self, key: &Key) -> &'static str {
+        match key {
+            Key::Footer(id) => match self.turn(id).map(|turn| &turn.end) {
+                Some(End::Done(done)) if done.outcome == Outcome::Failed => "fault",
+                _ => "",
+            },
+            Key::Node(id) => match self.nodes.get(id).map(|entry| &entry.node.kind) {
+                Some(Kind::Call(called)) if calls::failed(called) => "fault",
+                Some(Kind::Call(called)) if self.asking(called) => "ask",
+                _ => "",
+            },
+            _ => "",
+        }
+    }
+
+    /// Whether the owner names this call as the one waiting for the person.
+    fn asking(&self, called: &Called) -> bool {
+        self.mirror
+            .question
+            .as_ref()
+            .is_some_and(|question| question.call == called.call().id)
     }
 
     /// Render the recorded node's head without searching its ancestry.

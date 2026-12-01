@@ -60,6 +60,7 @@ pub fn project(
             active: lines.active(&block.key),
             open,
             group,
+            tone: lines.tone(&block.key).into(),
         };
         let size = json_block_size(&item);
 
@@ -86,6 +87,8 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
     const OPEN: usize = 12;
     // ,"group":true = 13 bytes when group is true.
     const GROUP: usize = 13;
+    // ,"tone": before the word when one is said.
+    const TONE: usize = 8;
 
     FIXED
         + json_string_size(&block.id)
@@ -96,6 +99,11 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
         + usize::from(block.active) * ACTIVE
         + usize::from(block.open) * OPEN
         + usize::from(block.group) * GROUP
+        + if block.tone.is_empty() {
+            0
+        } else {
+            json_string_size(&block.tone) + TONE
+        }
 }
 
 /// Exact serialized JSON byte length of a UTF-8 string (including quotes).
@@ -290,6 +298,7 @@ mod tests {
                 active: false,
                 open: false,
                 group: false,
+                tone: String::new(),
             },
             BlockOut {
                 id: "12:call0".into(),
@@ -300,6 +309,7 @@ mod tests {
                 active: true,
                 open: true,
                 group: false,
+                tone: "fault".into(),
             },
             BlockOut {
                 id: String::new(),
@@ -310,6 +320,7 @@ mod tests {
                 active: false,
                 open: false,
                 group: true,
+                tone: String::new(),
             },
             BlockOut {
                 id: "thinking".into(),
@@ -320,9 +331,12 @@ mod tests {
                 active: true,
                 open: true,
                 group: true,
+                tone: String::new(),
             },
-            // Every pair of the two flags: each is left out when false, and
-            // each is exactly as long as serde writes it when true.
+            // A tone said is as long as serde writes it, and asks and
+            // faults are the two it says. Every pair of the two flags: each
+            // is left out when false, and exactly as long as serde writes it
+            // when true.
             BlockOut {
                 id: "2:work1".into(),
                 kind: "work".into(),
@@ -332,6 +346,7 @@ mod tests {
                 active: false,
                 open: true,
                 group: false,
+                tone: String::new(),
             },
             BlockOut {
                 id: "2:between".into(),
@@ -342,6 +357,7 @@ mod tests {
                 active: false,
                 open: false,
                 group: true,
+                tone: "ask".into(),
             },
             BlockOut {
                 id: "9:text".into(),
@@ -352,6 +368,7 @@ mod tests {
                 active: false,
                 open: true,
                 group: true,
+                tone: String::new(),
             },
             BlockOut {
                 id: "9:user".into(),
@@ -362,6 +379,7 @@ mod tests {
                 active: false,
                 open: false,
                 group: false,
+                tone: String::new(),
             },
         ];
 

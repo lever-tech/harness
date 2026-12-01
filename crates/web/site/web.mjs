@@ -1089,7 +1089,7 @@ document.addEventListener('keydown', (event) => {
 
   const typing = inField(event.target);
 
-  // Alt+[ and Alt+] step through the sessions; Alt+Arrows through the prompts.
+  // Alt+[ and Alt+] step through the sessions.
   if (event.altKey && !event.ctrlKey && !event.metaKey && !typing) {
     if (event.key === ']' || event.key === '[') {
       const next = neighbor(state?.sessions, state?.selected, event.key === ']' ? 'next' : 'prev');
@@ -1099,11 +1099,18 @@ document.addEventListener('keydown', (event) => {
       selectSession(next.id);
       return;
     }
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      transcriptView.jumpPrompt(event.key === 'ArrowDown' ? 'next' : 'prev');
-      return;
-    }
+  }
+
+  // The prompt jumps type nothing, so an empty draft lets them through; a
+  // draft with words keeps alt+arrow for the caret's own movement in it.
+  if (
+    event.altKey && !event.ctrlKey && !event.metaKey &&
+    (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+    (!typing || (event.target === dom.draft && dom.draft.value === ''))
+  ) {
+    event.preventDefault();
+    transcriptView.jumpPrompt(event.key === 'ArrowDown' ? 'next' : 'prev');
+    return;
   }
 
   // A bare slash is the way to the prompt from anywhere on the page.

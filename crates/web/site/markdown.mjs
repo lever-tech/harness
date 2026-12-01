@@ -12,8 +12,9 @@ export function httpLink(raw) {
 
   try {
     const url = new URL(raw);
+    const reachable = url.protocol === 'https:' || url.protocol === 'http:' || url.protocol === 'mailto:';
 
-    if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password) {
+    if (reachable && !url.username && !url.password) {
       return url.href;
     }
   } catch {
@@ -74,6 +75,10 @@ export function renderMarkdown(tokens, onCopy) {
         node.href = url;
         node.target = '_blank';
         node.rel = 'noreferrer noopener';
+      } else if (value === 'a') {
+        // Still a link the writer wrote, and one the page will not follow: it
+        // keeps a link's look, dotted, so it does not read as prose.
+        node.dataset.link = 'off';
       }
       if (value === 'ol' && /^\d{1,9}$/.test(attr ?? '')) {
         node.start = Number(attr);

@@ -451,7 +451,10 @@ export class TranscriptView {
   touch(event) {
     // A drag that became a swipe is the swipe's; a touch that did not move is a tap.
     if (event.pointerType !== 'touch' || (this.swipe !== null && this.swipe.phase !== 'tracked')) return;
-    if (!(event.target instanceof Element) || event.target.closest('button, a')) return;
+    if (!(event.target instanceof Element)) return;
+    // A turn's own line is a control, but a tap on it is still a tap on the
+    // turn: it is where the copy word it holds is revealed from.
+    if (event.target.closest('button, a') && event.target.closest('.tele-line') === null) return;
 
     const block = event.target.closest('.block');
     const next = block !== null && ACTING.has(block.dataset.kind) ? block : null;
@@ -461,6 +464,11 @@ export class TranscriptView {
     this.touched?.removeAttribute('data-touched');
     next?.setAttribute('data-touched', '');
     this.touched = next;
+
+    // A tap on the strip the words hang from only lifts them: the words are
+    // live by the time the same tap's click arrives, so that click is carried
+    // to whichever word appeared under the finger. Only a second tap presses.
+    if (event.target.closest('.acts') !== null) this.swallowNextClick();
   }
 
   atTail() {
@@ -474,6 +482,16 @@ export class TranscriptView {
 
   scrollToTail() {
     this.dom.transcript.scrollTop = this.dom.transcript.scrollHeight;
+  }
+
+  /**
+   * After a fold or the ledger opens or closes under the reader: one who was
+   * at the tail keeps it, since what they opened is what is newest, and the
+   * way back to it follows what now shows.
+   */
+  keepTail() {
+    if (this.followTail) this.scrollToTail();
+    this.syncLatestButton();
   }
 
   syncLatestButton() {
@@ -864,6 +882,8 @@ export class TranscriptView {
     details.addEventListener('toggle', () => {
       // What moves follows what shows, whoever opened it.
       this.paintMotion();
+      // A fold opened or closed at the tail grows or shrinks the page there.
+      this.keepTail();
       // A fold this page set is not the person's: only a change away from
       // what was applied is one, and it is theirs from then on.
       if (details.open === entry.applied) return;
@@ -897,6 +917,7 @@ export class TranscriptView {
     line.addEventListener('click', () => {
       detail.hidden = !detail.hidden;
       line.setAttribute('aria-expanded', String(!detail.hidden));
+      this.keepTail();
     });
     copy.addEventListener('click', () => {
       const reply = this.replyOf(entry.li);
@@ -989,11 +1010,12 @@ export class TranscriptView {
   }
 
   paintBlock(entry, block, readMarkdown, zoomChanged) {
-    const depth = clampDepth(block.depth);
-
-    entry.li.dataset.depth = String(depth);
     entry.li.dataset.active = String(block.active === true);
-    entry.li.style.setProperty('--depth', String(depth));
+
+    // How the block stands, where the log says it: a fault of a call or a
+    // turn, an ask of a call waiting. No words of it are read to know this.
+    if (block.tone) entry.li.dataset.tone = block.tone;
+    else delete entry.li.dataset.tone;
 
     if (block.kind === 'you' || block.kind === 'queued') {
       const content = block.text || block.head;
@@ -1106,8 +1128,11 @@ export class TranscriptView {
     if (prompts.length === 0) return null;
 
     // What counts as read: a prompt with its first line at the top of the frame,
-    // or above it. The margins keep the prompt already at the top from matching.
-    const line = this.dom.transcript.getBoundingClientRect().top;
+    // or above it. The margins keep the prompt already at the top from matching,
+    // and a jump leaves the column's air above the prompt, so the line carries
+    // that air too — else the prompt just landed on still counts as ahead.
+    const margin = Number.parseFloat(getComputedStyle(prompts[0]).scrollMarginTop) || 0;
+    const line = this.dom.transcript.getBoundingClientRect().top + margin;
     const tops = prompts.map((node) => node.getBoundingClientRect().top);
     let at = -1;
 
@@ -1148,6 +1173,8 @@ export class TranscriptView {
       if (entry.details.open !== open) entry.details.open = open;
       changed += 1;
     }
+
+    if (changed > 0) this.keepTail();
 
     return changed;
   }
