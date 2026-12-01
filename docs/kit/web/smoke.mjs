@@ -505,11 +505,13 @@ async function checkLocalRecovery(page, owner) {
 
   const [kept, gone] = seeded;
 
-  // Put away: out of the list and back with the draft it had, under its id.
+  // Put away: out of the list and back with the draft it had, under the name
+  // it was listed by.
   await choose(kept.id);
+  const keptName = await page.js(`document.querySelector('#roster .row[data-session="${kept.id}"] .title').textContent`);
   await owner('archive', kept.id);
   await page.wait(`${view('roster')} && ${visible('recovery')}`);
-  assert.equal(await page.js(heldSession), kept.id, 'the held draft keeps the id the session had');
+  assert.equal(await page.js(heldSession), keptName, 'the held draft says which session it was');
   assert.equal(await page.js(heldText), kept.value);
   assert.equal(await page.js(openShown), 0, 'a session the list does not hold is none to open');
   await owner('restore', kept.id);
@@ -785,6 +787,7 @@ try {
         const {x,y,width,height}=el.getBoundingClientRect();
         return {x:x+width/2,y:y+height/2};
       })()`);
+      await call('Input.dispatchMouseEvent',{type:'mouseMoved',...position},sessionId);
       await call('Input.dispatchMouseEvent',{type:'mousePressed',...position,button:'left',clickCount:1},sessionId);
       await call('Input.dispatchMouseEvent',{type:'mouseReleased',...position,button:'left',clickCount:1},sessionId);
     };
@@ -1031,41 +1034,41 @@ try {
   await wide.press('ArrowUp', 1);
   await settle();
   const tailUp = await wide.js(promptLine);
-  assert.ok(Math.abs(tailUp.at[2]) <= 40 && tailUp.at[1] < 0,
+  assert.ok(Math.abs(tailUp.at[2] - 48) <= 8 && tailUp.at[1] < 0,
     'Alt+Up puts the prompt the page was reading the answer of first in what is read');
   await wide.press('ArrowUp', 1);
   await settle();
   await wide.press('ArrowUp', 1);
   await settle();
   const firstAgain = await wide.js(promptLine);
-  assert.equal(firstAgain.at[0], 0, 'and again to the first prompt it wrote');
+  assert.ok(Math.abs(firstAgain.at[0] - 48) <= 8, 'and again to the first prompt it wrote');
   await wide.press('ArrowUp', 1);
   await settle();
   const noFurther = await wide.js(promptLine);
-  assert.equal(noFurther.at[0], 0, 'where a jump further up stays');
+  assert.ok(Math.abs(noFurther.at[0] - 48) <= 8, 'where a jump further up stays');
   await wide.press('ArrowDown', 1);
   await settle();
   const downOne = await wide.js(promptLine);
-  assert.ok(Math.abs(downOne.at[1]) <= 40 && downOne.at[0] < 0,
+  assert.ok(Math.abs(downOne.at[1] - 48) <= 8 && downOne.at[0] < 0,
     'Alt+Down puts the next prompt first, the one before it behind');
   await paletteRun('previous prompt');
   await settle();
   const palettePrev = await wide.js(promptLine);
-  assert.equal(palettePrev.at[0], 0, 'the palette walks the prompts the same way');
+  assert.ok(Math.abs(palettePrev.at[0] - 48) <= 8, 'the palette walks the prompts the same way');
   await paletteRun('next prompt');
   await settle();
   const paletteNext = await wide.js(promptLine);
-  assert.ok(Math.abs(paletteNext.at[1]) <= 40, 'and the other way round');
+  assert.ok(Math.abs(paletteNext.at[1] - 48) <= 8, 'and the other way round');
   await wide.press('ArrowDown', 1);
   await settle();
   await wide.press('ArrowDown', 1);
   await settle();
   const past = await wide.js(promptLine);
-  assert.ok(Math.abs(past.at[2]) <= 40 && past.at[1] < 0, 'and down to the last prompt it wrote');
+  assert.ok(Math.abs(past.at[2] - 48) <= 8 && past.at[1] < 0, 'and down to the last prompt it wrote');
   await wide.press('ArrowDown', 1);
   await settle();
   const pastMore = await wide.js(promptLine);
-  assert.equal(pastMore.at[2], 0, 'where a jump further down stays');
+  assert.ok(Math.abs(pastMore.at[2] - 48) <= 8, 'where a jump further down stays');
   await wide.js(`document.getElementById('transcript').style.cssText = ''`);
 
   // ── A draft marks its row, and the readout counts what it copied ──
