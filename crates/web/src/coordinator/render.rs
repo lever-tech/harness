@@ -244,6 +244,7 @@ impl Coordinator {
             .collect::<Vec<_>>()
             .join("\n");
         let head = own_head.unwrap_or(0);
+        let (call, asks) = lh_view::page::lines::calls::asked(head_item.call);
         let token = token(&[
             "ask",
             &self.generation.to_string(),
@@ -266,7 +267,8 @@ impl Coordinator {
                 queued: (total > 1).then_some(total),
                 index: (total > 1).then_some(idx.saturating_add(1)),
                 tool: head_item.call.function.name.clone(),
-                arguments: head_item.call.function.arguments.clone(),
+                call,
+                asks,
                 why: head_item.why.to_owned(),
                 loads,
             },

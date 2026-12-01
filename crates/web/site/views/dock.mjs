@@ -579,7 +579,7 @@ export class DockView {
       setText(this.dom.approvalMeta, queued > 1 ? `${question.index ?? 1} / ${queued}` : '');
       this.dom.approvalPrev.hidden = queued <= 1;
       this.dom.approvalNext.hidden = queued <= 1;
-      setText(this.dom.approvalArguments, question.arguments || '');
+      setText(this.dom.approvalArguments, `${question.call}${question.asks}`);
 
       this.dom.approvalWhy.hidden = !question.why;
       setText(this.dom.approvalWhy, question.why ? `policy: ${question.why}` : '');

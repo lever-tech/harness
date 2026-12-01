@@ -158,15 +158,30 @@ fn named_shell<'a>(name: &'a str, tool: &Tool) -> Option<&'a str> {
     (matches!(tool, Tool::Shell(_)) && name != SHELL_NAME).then_some(name)
 }
 
-/// What a person is asked leave for: the call whole, and where it would run.
+/// What a person is asked leave for, in the two parts of `request`: what
+/// the call acts on (a shell's command whole), and what it asks beside
+/// that. A call no tool can read is its arguments as the model wrote them,
+/// so that nothing of what it would do is hidden.
+pub fn asked(call: &Call) -> (String, String) {
+    match call.tool(true) {
+        Ok(tool) => request(&tool),
+        Err(_) => (call.function.arguments.clone(), String::new()),
+    }
+}
+
+/// What a person is asked leave for in one line: where it would run, and
+/// the call whole.
 pub(super) fn asked_call(call: &Call) -> String {
     let name = call.function.name.as_str();
-    let tool = call.tool(true);
-    let text = tool.as_ref().map(label).unwrap_or_else(|_| name.to_owned());
+    let (what, asks) = asked(call);
+    let text = what + &asks;
 
-    match tool.as_ref().ok().and_then(|tool| named_shell(name, tool)) {
-        Some(shell) => format!("{shell} {text}"),
-        None => text,
+    match call.tool(true) {
+        Ok(tool) => match named_shell(name, &tool) {
+            Some(shell) => format!("{shell} {text}"),
+            None => text,
+        },
+        Err(_) => format!("{name} {text}"),
     }
 }
 

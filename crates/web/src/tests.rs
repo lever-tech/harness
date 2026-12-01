@@ -733,6 +733,50 @@ fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
     );
 }
 
+/// A call of `name` with the arguments `arguments`, as the model wrote them.
+fn called_with(id: &str, name: &str, arguments: &str) -> Record {
+    record_of(json!({
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            }],
+        },
+    }))
+}
+
+/// An approval says what the call would do in the words the terminal asks
+/// in: the command whole, and what it asks beside that on its own line. A
+/// call no tool can read keeps its arguments as written.
+#[test]
+fn an_approval_shows_the_command_and_not_its_arguments() {
+    let cases = [
+        (
+            "shell",
+            r#"{"command":"cargo test\n  -p lh","store":"out","timeout":90}"#,
+            "cargo test\n  -p lh",
+            r#" → "out" · timeout 1m30s"#,
+        ),
+        ("shell", r#"{"command":7}"#, r#"{"command":7}"#, ""),
+    ];
+
+    for (name, arguments, call, asks) in cases {
+        let mut page = page([started(1)]);
+        page.down(&record(2, called_with("c1", name, arguments)));
+        page.down(&status(Phase::Approval));
+
+        let answer = page.down(&asked("c1"));
+        let question = &answer["state"]["question"];
+        assert_eq!(question["tool"], name);
+        assert_eq!(question["call"], call, "{arguments}");
+        assert_eq!(question["asks"], asks, "{arguments}");
+        assert!(question.get("arguments").is_none());
+    }
+}
+
 #[test]
 fn an_approval_is_answered_once_and_a_control_from_before_is_no_consent() {
     let mut page = page([started(1)]);
@@ -761,7 +805,8 @@ fn an_approval_is_answered_once_and_a_control_from_before_is_no_consent() {
     let token = question["token"].as_str().expect("a token").to_owned();
     assert_eq!(question["tool"], "shell");
     assert_eq!(question["why"], "the rule asks");
-    assert_eq!(question["arguments"], "{\"command\":\"ls -la\"}");
+    assert_eq!(question["call"], "ls -la");
+    assert_eq!(question["asks"], "");
     assert_eq!(
         question["loads"].as_str().expect("loads"),
         "stdin ← README.md · 42 bytes · text/markdown · 3 lines"
