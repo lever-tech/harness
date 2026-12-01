@@ -44,6 +44,7 @@ export class ComposerView {
     this.mentionRange = null;
     this.mentionIndex = 0;
     this.mentionKey = '';
+    this.mentionEmpty = false;
     this.growFrame = 0;
     this.uploading = false;
     this.attachKey = '';
@@ -309,6 +310,22 @@ export class ComposerView {
     this.dom.send.classList.toggle('primary', canSend);
   }
 
+  /**
+   * Whether the page is doing nothing with the keyboard: an empty draft and no
+   * caret in a field of the person's (the page, the transcript, or that draft).
+   */
+  atRest() {
+    const active = document.activeElement;
+
+    return (
+      this.dom.draft.value === '' &&
+      (active === null ||
+        active === document.body ||
+        active === this.dom.transcript ||
+        active === this.dom.draft)
+    );
+  }
+
   /** `ArrowUp` in an empty draft, at its very start, with no list open. */
   emptyDraftRecallKey(event) {
     if (event.key !== 'ArrowUp' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false;
@@ -396,15 +413,41 @@ export class ComposerView {
       if (matches.length >= MENTION_MOST) break;
     }
 
+    this.mentionRange = range;
+
     if (matches.length === 0) {
-      this.hideMentions();
+      // `@` is answered even with nothing to offer: a list that says so beats
+      // one that stays away, as the palette's own emptiness does.
+      this.mentionIndex = 0;
+      this.paintNoMentions();
       return;
     }
 
-    this.mentionRange = range;
     this.mentionMatches = matches;
     if (this.mentionIndex >= matches.length) this.mentionIndex = 0;
     this.paintMentions();
+  }
+
+  /** One inert row, where a mention is open and no file can be chosen. */
+  paintNoMentions() {
+    const list = this.dom.mentionList;
+
+    this.mentionMatches = [];
+
+    if (!this.mentionEmpty) {
+      const row = document.createElement('li');
+
+      this.mentionEmpty = true;
+      this.mentionKey = '';
+      row.className = 'mention-item mention-empty';
+      row.textContent = 'no files to mention';
+      row.setAttribute('aria-disabled', 'true');
+      list.replaceChildren(row);
+    }
+
+    list.hidden = false;
+    this.dom.draft.setAttribute('aria-controls', 'mention-list');
+    this.dom.draft.removeAttribute('aria-activedescendant');
   }
 
   paintMentions() {
@@ -413,7 +456,7 @@ export class ComposerView {
       .map((file) => `${String(file?.name ?? '')}\u0000${String(file?.about ?? '')}`)
       .join('\u0001');
 
-    if (key !== this.mentionKey) {
+    if (key !== this.mentionKey || this.mentionEmpty) {
       const frag = document.createDocumentFragment();
 
       this.mentionMatches.forEach((file, index) => {
@@ -434,6 +477,7 @@ export class ComposerView {
       });
 
       this.mentionKey = key;
+      this.mentionEmpty = false;
       list.replaceChildren(frag);
     }
 
@@ -454,13 +498,23 @@ export class ComposerView {
     this.mentionRange = null;
     this.mentionIndex = 0;
     this.mentionKey = '';
+    this.mentionEmpty = false;
     if (!this.dom.mentionList.hidden) this.dom.mentionList.hidden = true;
     if (this.dom.mentionList.childElementCount > 0) this.dom.mentionList.replaceChildren();
     this.dom.draft.removeAttribute('aria-activedescendant');
   }
 
   mentionKeyDown(event) {
-    if (this.dom.mentionList.hidden || this.mentionMatches.length === 0) return false;
+    if (this.dom.mentionList.hidden) return false;
+
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      this.hideMentions();
+      return true;
+    }
+
+    // A row that says there is nothing to mention takes no key of its own.
+    if (this.mentionMatches.length === 0) return false;
 
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
@@ -474,12 +528,6 @@ export class ComposerView {
     if (event.key === 'Enter' || event.key === 'Tab') {
       event.preventDefault();
       this.chooseMention(this.mentionIndex);
-      return true;
-    }
-
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      this.hideMentions();
       return true;
     }
 
@@ -527,6 +575,9 @@ export class ComposerView {
       this.dom.approval.contains(document.activeElement) ||
       this.dom.approvalAllow === document.activeElement ||
       this.dom.approvalDeny === document.activeElement;
+    // Read before the draft is parked, so a prompt being written keeps the
+    // caret: only a page at rest hands its keys to the ask.
+    const rest = this.atRest();
 
     this.activeQuestion = question;
     this.fatal = fatal;
@@ -560,13 +611,21 @@ export class ComposerView {
       this.writeField('');
     } else if (prevQuestion && !question && this.parkedDraft !== null) {
       const parked = this.parkedDraft;
+      const note = this.dom.draft.value;
 
       this.parkedDraft = null;
-      this.writeField(parked.text, parked.start, parked.end);
+      // The field served as the note while the ask was open, and an allow
+      // sends none: what was typed there is the person's still. It goes under
+      // the draft that was parked, a blank line between, and either stands
+      // alone where the other is empty.
+      if (parked.text !== '') {
+        if (note.trim() === '') this.writeField(parked.text, parked.start, parked.end);
+        else this.writeField(`${parked.text}\n\n${note}`);
+      }
     }
 
     this.renderContext(state, selected, question);
-    this.renderApproval(question, approvalHadFocus);
+    this.renderApproval(question, approvalHadFocus, !prevQuestion && question !== null, rest);
     this.renderNotes(state, selected, refusalText, online);
 
     const phaseText = selected ? retryLabel || state.phase?.label || '' : '';
@@ -595,7 +654,7 @@ export class ComposerView {
       : null;
     const context = state?.context ?? '';
 
-    this.dom.contextBar.hidden = pct === null;
+    this.dom.contextBar.hidden = pct === null && question === null;
     this.dom.contextFill.style.width = `${pct ?? 0}%`;
     this.dom.app.dataset.asking = String(question !== null);
 
@@ -610,12 +669,19 @@ export class ComposerView {
     this.dom.toolbarLeft.hidden = question !== null;
   }
 
-  /** The call waiting for the person, as the terminal asks it, and its queue. */
-  renderApproval(question, approvalHadFocus) {
+  /**
+   * The call waiting for the person, as the terminal asks it, and its queue.
+   * `arrived` is the ask coming up, and `rest` where the page was at it.
+   */
+  renderApproval(question, approvalHadFocus, arrived, rest) {
     this.dom.approval.hidden = !question;
 
+    // The ask's own controls are hidden with it: hand the caret on rather than
+    // let it drop to the body. The draft is what is written next; a phone's
+    // keyboard would cover the page for it, so there the transcript takes it.
     if (approvalHadFocus && !question) {
-      this.dom.transcript.focus({ preventScroll: true });
+      if (TOUCH.matches) this.dom.transcript.focus({ preventScroll: true });
+      else this.dom.draft.focus({ preventScroll: true });
     }
 
     if (!question) {
@@ -625,10 +691,15 @@ export class ComposerView {
     }
 
     const queued = Number(question.queued) || 0;
+    const why = question.why ?? '';
+    // The tool is already this line's first word: the reason comes without it.
+    const reason = question.tool && why.startsWith(`${question.tool} `)
+      ? why.slice(question.tool.length + 1)
+      : why;
 
     setText(this.dom.approvalTitle, question.from ? `${question.tool} · ${question.from}` : question.tool);
-    setText(this.dom.approvalWhy, question.why);
-    this.dom.approvalWhy.hidden = !question.why;
+    setText(this.dom.approvalWhy, reason);
+    this.dom.approvalWhy.hidden = reason === '';
     setText(this.dom.approvalArguments, `${question.call}${question.asks}`);
     setText(this.dom.approvalLoads, question.loads ? `loads:\n${question.loads}` : '');
     this.dom.approvalLoads.hidden = !question.loads;
@@ -637,6 +708,11 @@ export class ComposerView {
     setText(this.dom.approvalMeta, queued > 1 ? `${question.index ?? 1} of ${queued}` : '');
 
     this.dom.draft.placeholder = 'note';
+
+    // `y`, `n` and the two arrows are the ask's own keys while it holds the
+    // caret: a call that arrives on a page at rest takes it, so the keys the
+    // buttons name answer instead of falling on the body.
+    if (arrived && rest) this.dom.approval.focus({ preventScroll: true });
   }
 
   /** A prompt in flight, one the owner refused, a fault, and the no-slot reason. */

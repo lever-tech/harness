@@ -105,9 +105,11 @@
 
           <p class="note" id="draft-limit" hidden></p>
 
-          <section class="approval" id="approval" aria-label="Tool approval" tabindex="-1" hidden>
+          <!-- The whole question is announced once, as one group: the tool,
+               the command it asks about, and the rule it asks under. -->
+          <section class="approval" id="approval" role="group" aria-labelledby="approval-title" aria-describedby="approval-arguments approval-why" aria-live="polite" tabindex="-1" hidden>
             <div class="ask-head">
-              <span class="tool" id="approval-title" role="status" aria-live="polite"></span>
+              <span class="tool" id="approval-title"></span>
               <span class="why" id="approval-why" hidden></span>
             </div>
             <pre class="ask-cmd" id="approval-arguments"></pre>
@@ -168,10 +170,10 @@
               <button class="sq" id="send" type="submit" form="composer" disabled aria-label="send" title="send">
                 <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 11.5v-9M3.5 6L7 2.5 10.5 6"/></svg>
               </button>
-              <button class="sq quiet" id="approval-deny" type="button" hidden aria-label="deny" title="deny (n)">
+              <button class="sq quiet" id="approval-deny" type="button" hidden aria-label="deny" aria-keyshortcuts="n" title="deny (n)">
                 <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg>
               </button>
-              <button class="sq primary" id="approval-allow" type="button" hidden aria-label="allow" title="allow (y)">
+              <button class="sq primary" id="approval-allow" type="button" hidden aria-label="allow" aria-keyshortcuts="y" title="allow (y)">
                 <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5l3 3 6-6.5"/></svg>
               </button>
             </span>

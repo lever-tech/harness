@@ -348,7 +348,10 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.click(allow);
   await mobile.wait(contains('blocks', 'Approval workflow finished.'));
   await mobile.wait('document.getElementById("approval").hidden');
-  assert.equal(await mobile.js('document.activeElement.id'), 'transcript',
+  // The caret goes to what is written next, the draft, except under a touch
+  // keyboard, which would cover the page for it.
+  const caretAfterAsk = await mobile.js(`matchMedia('(pointer: coarse)').matches`) ? 'transcript' : 'draft';
+  assert.equal(await mobile.js('document.activeElement.id'), caretAfterAsk,
     'the caret the approval held stays in the conversation when the approval goes');
   assert.equal(await mobile.js(`(() => {
     const call = document.querySelector('.block[data-kind="call"]');
