@@ -750,7 +750,7 @@ fn non_active_phases_stop_history_spinners() {
 }
 
 #[test]
-fn arriving_steps_fold_counts_and_spinners_after_work_edit_and_note() {
+fn arriving_steps_fold_counts_and_spinners_after_work_and_edit() {
     let env = Env::default();
 
     // After a recorded Work call, arriving calls fold into Work's count and spinner.
@@ -820,30 +820,6 @@ fn arriving_steps_fold_counts_and_spinners_after_work_edit_and_note() {
             .map(|block| block.stamp)
     };
     assert_ne!(story_stamp(0), story_stamp(125));
-
-    // After a Note, Zoom::Story groups [Note, Thinking] into Key::Between(note)
-    // with the arriving thought count and spinner.
-    let mut after_note = mirror(vec![started(1), user("go"), note("heads up")]);
-    after_note.apply(phase_status(Phase::Thinking), None, 0, 0);
-    after_note.apply(
-        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
-        None,
-        0,
-        0,
-    );
-
-    let note_id = lh_session::history::Id {
-        seq: 2,
-        part: Part::User,
-    };
-    let between_note = Key::Between(note_id);
-    let lines = Lines::new(&after_note, &env);
-    assert!(!lines.active(&Key::Node(note_id)));
-    assert!(lines.active(&between_note));
-    assert_eq!(
-        words(lines.head(&between_note, 40)),
-        ["1 note · 1 thought ⠋"]
-    );
 }
 
 #[test]

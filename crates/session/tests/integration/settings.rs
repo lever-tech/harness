@@ -763,8 +763,11 @@ fn a_conversation_is_told_what_it_works_with_where_it_begins_and_what_changed_on
             .filter(|node| kind(&node.kind))
             .count()
     };
-    assert_eq!(kinds(|kind| matches!(kind, Kind::Note(_))), 2);
+    // The notes are the model's: what a person reads holds the four
+    // prompts and their answers, and nothing in between.
     assert_eq!(kinds(|kind| matches!(kind, Kind::User(_))), 4);
+    assert_eq!(kinds(|kind| matches!(kind, Kind::Text(_))), 4);
+    assert_eq!(kinds(|_| true), 8);
 }
 
 /// A session of two shells: `shell` through `sh -c`, `db` through `psql -c`.

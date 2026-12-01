@@ -20,8 +20,6 @@ pub(super) struct Counts {
     /// A call a tool still owes its result, with a decision that lets it run.
     pub going: bool,
     pub thoughts: usize,
-    /// What lh said in a prompt's place.
-    pub notes: usize,
     /// Requests that failed.
     pub faults: usize,
     pub turns: usize,
@@ -38,7 +36,6 @@ impl Counts {
         self.unrun += other.unrun;
         self.going |= other.going;
         self.thoughts += other.thoughts;
-        self.notes += other.notes;
         self.faults += other.faults;
         self.turns += other.turns;
         self.compacted += other.compacted;
@@ -64,9 +61,6 @@ impl Counts {
         }
         if self.compacted > 0 {
             parts.push(count(self.compacted, "compaction"));
-        }
-        if self.notes > 0 {
-            parts.push(count(self.notes, "note"));
         }
         if self.calls == 0 && self.thoughts > 0 {
             parts.push(count(self.thoughts, "thought"));
@@ -169,7 +163,6 @@ fn collect<'a>(
                 counts.compacted += usize::from(edited.kind() == EditKind::Compaction);
             }
             Kind::Thought(_) => counts.thoughts += 1,
-            Kind::Note(_) => counts.notes += 1,
             Kind::Failure(tried) => counts.faults += usize::from(tried.error.is_some()),
             Kind::Turn(_) => {
                 counts.turns += 1;

@@ -105,7 +105,7 @@ impl<'a> Lines<'a> {
             Some(Kind::Thought(_)) => "thought",
             Some(Kind::Call(_)) => "call",
             Some(Kind::Failure(_)) => "failed",
-            Some(Kind::Edit(_) | Kind::Note(_)) => "note",
+            Some(Kind::Edit(_)) => "note",
             Some(Kind::Work) => "work",
             // What a rewind left behind stands as the closed list it is.
             Some(Kind::Rewind { .. }) => "rewound",
@@ -138,9 +138,7 @@ impl<'a> Lines<'a> {
         };
 
         match &entry.node.kind {
-            Kind::User(said) | Kind::Text(said) | Kind::Note(said) => {
-                said.content.clone().unwrap_or_default()
-            }
+            Kind::User(said) | Kind::Text(said) => said.content.clone().unwrap_or_default(),
             Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
             Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
             Kind::Failure(tried) => {
@@ -216,7 +214,7 @@ impl<'a> Lines<'a> {
                 }
                 text
             }
-            Kind::Text(said) | Kind::Note(said) => said.content.clone().unwrap_or_default(),
+            Kind::Text(said) => said.content.clone().unwrap_or_default(),
             Kind::Work | Kind::Rewind { .. } | Kind::Turn(_) => String::new(),
         }
     }
@@ -344,12 +342,6 @@ impl<'a> Lines<'a> {
             Kind::Text(said) => {
                 format::markdown(said.content.as_deref().unwrap_or_default(), width, next)
             }
-            Kind::Note(said) => format::text(
-                said.content.as_deref().unwrap_or_default(),
-                Style::Muted,
-                width,
-                next,
-            ),
             // A thought shows one clipped row of itself, whatever its length.
             Kind::Thought(said) => thought(
                 "thought",

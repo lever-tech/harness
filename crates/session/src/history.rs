@@ -1,4 +1,6 @@
 //! What a session did, for a person: the fold of its records into one tree.
+//! What lh tells the model of what the session works with (a note) is the
+//! model's, and is no node.
 //!
 //! No record removes anything from it. An edit or a rewind changes what the
 //! model is sent; here each is one more node, and what it left behind stays
@@ -53,8 +55,6 @@ pub enum Kind {
     Turn(Box<Turn>),
     /// A prompt, when the model got it.
     User(Said),
-    /// What lh told the model in the conversation, in a prompt's place.
-    Note(Said),
     /// What the model did between two things it said: its children are the
     /// thoughts, the calls and the failed requests, however many replies
     /// they came in.
@@ -398,14 +398,14 @@ impl History {
             Role::User => {
                 self.flush_unreplied();
 
-                // Nobody sent it: lh wrote it.
-                let kind = match message.prompt {
-                    Some(Prompt::Note) => Kind::Note(said),
-                    _ => Kind::User(said),
-                };
+                // Nobody sent a note: it tells the model what the session
+                // works with, which the person set and needs no telling of.
+                if message.prompt == Some(Prompt::Note) {
+                    return;
+                }
 
                 if let Some((_, children)) = self.turn() {
-                    children.push(leaf(Part::User, kind));
+                    children.push(leaf(Part::User, Kind::User(said)));
                 }
             }
 
