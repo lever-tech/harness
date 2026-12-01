@@ -104,7 +104,10 @@ pub fn cache_key(digest: Digest, session: &[u8]) -> String {
 /// there the field is sent even empty, which keeps a reply that streamed no
 /// thinking from failing the next request. Google's OpenAI shim takes thinking
 /// in `thinking_config`, streams it as `<thought>` text and takes none back.
-/// Every other endpoint takes `reasoning`, as OpenAI-compatible servers stream it.
+/// Every other endpoint takes `reasoning` unless the reply recorded the field
+/// its own server streamed its reasoning in, which then names the field it goes
+/// back under (`chat::key`): servers differ, and one that streams
+/// `reasoning_content` reads only that back.
 pub fn reasoning(dialect: Dialect) -> Reasoning {
     match dialect {
         Dialect::OpenCode => Reasoning::Content,

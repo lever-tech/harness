@@ -4,7 +4,7 @@ use super::{
     media_parts,
 };
 use crate::{
-    conversation::{self, Call, Function, Message, Replay, Role},
+    conversation::{self, Call, Function, Message, ReasoningField, Replay, Role},
     json::{self, field, optional, present},
     usage::{Speed, Usage},
 };
@@ -33,6 +33,9 @@ pub struct Decoder {
     /// The reasoning trace is recorded with the assistant message and
     /// replayed on later requests.
     out: Streamed,
+    /// The field the first reasoning fragment of this stream came in, which is
+    /// the one the server reads the text back under.
+    reasoning_field: Option<ReasoningField>,
     /// `reasoning_details` with their fragments joined, and the bytes retained
     /// across details and call extras.
     details: Vec<Value>,
@@ -118,11 +121,17 @@ impl Decode for Decoder {
         for (id, extra) in extras {
             output.push(json!({"type": "tool_call", "id": id, "extra_content": extra}));
         }
-        if !output.is_empty() {
+        // The field is state of its own: a server that names its reasoning
+        // text reads it back by that name, and the reply has nothing else to
+        // keep when it streamed no details.
+        let field = self.reasoning_field.filter(|_| message.reasoning.is_some());
+        if !output.is_empty() || field.is_some() {
             if !bounded(&output) {
                 return Err(Error::new("ResponseLimit"));
             }
-            message.provider_state = Some(Replay::new(Wire::ChatCompletions, output));
+            let mut replay = Replay::new(Wire::ChatCompletions, output);
+            replay.reasoning_field = field;
+            message.provider_state = Some(replay);
         }
         validate_replay(&message).map_err(|_| Error::new("InvalidResponse"))?;
         Ok(ModelResult {
@@ -227,8 +236,11 @@ impl Decoder {
         }
         // Reasoning traces are provider extensions the harness displays, records,
         // and replays. They are bounded like content and tolerated, not
-        // rejected, so reasoning-capable providers work.
-        append_reasoning(&mut self.out.reasoning, delta)?;
+        // rejected, so reasoning-capable providers work. The first fragment
+        // fixes the name: one reply is streamed under one name.
+        if let Some(field) = append_reasoning(&mut self.out.reasoning, delta)? {
+            self.reasoning_field.get_or_insert(field);
+        }
         self.details(delta)?;
         if let Some(content) = optional(delta, "content")? {
             self.content(content)?;
@@ -428,14 +440,20 @@ enum Phase {
 /// `reasoning`/`reasoning_content` string wins when both forms are present;
 /// `reasoning_details` is the fallback for providers that stream only the
 /// structured form. Unknown detail kinds (encrypted reasoning) carry no text.
-fn append_reasoning(out: &mut String, delta: &Value) -> Result<()> {
+/// Reports the field the text came in, which the reply records so the server
+/// reads its own name back; `reasoning_details` alone names no field.
+fn append_reasoning(out: &mut String, delta: &Value) -> Result<Option<ReasoningField>> {
     let primary = optional(delta, "reasoning")?.filter(|text| !text.is_empty());
     let secondary = optional(delta, "reasoning_content")?.filter(|text| !text.is_empty());
-    if let Some(text) = primary.or(secondary) {
-        return append(out, text, conversation::TEXT_LIMIT);
+    let named = primary
+        .map(|text| (ReasoningField::Reasoning, text))
+        .or_else(|| secondary.map(|text| (ReasoningField::ReasoningContent, text)));
+    if let Some((field, text)) = named {
+        append(out, text, conversation::TEXT_LIMIT)?;
+        return Ok(Some(field));
     }
     let Some(details) = present(delta, "reasoning_details") else {
-        return Ok(());
+        return Ok(None);
     };
     for detail in details.as_array().ok_or(Error::new("InvalidResponse"))? {
         let key = match detail.get("type").and_then(Value::as_str) {
@@ -447,7 +465,7 @@ fn append_reasoning(out: &mut String, delta: &Value) -> Result<()> {
             append(out, text, conversation::TEXT_LIMIT)?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 /// Adds a fragment's fields to its detail: text joins, and any other value
 /// that is not null replaces.
@@ -477,13 +495,30 @@ fn call_extra(item: &Value) -> Option<(&str, &Value)> {
     Some((id, extra))
 }
 /// A reply's state on this wire is its `reasoning_details` and per-call
-/// `extra_content` items as the stream built them, within the limits of a reply.
+/// `extra_content` items as the stream built them, within the limits of a reply,
+/// or the field its reasoning text was streamed in, where that text is all the
+/// state there is.
 pub(crate) fn validate_replay(message: &Message) -> Result<()> {
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
+    if message.role != Role::Assistant {
+        return Err(Error::new("IncompatibleContinuation"));
+    }
     let items = &replay.output;
-    if message.role != Role::Assistant || items.is_empty() || !bounded(items) {
+    if items.is_empty() {
+        // Without items the field says only the name to send the text under,
+        // so it holds while the message still carries that text.
+        let said = message
+            .reasoning
+            .as_deref()
+            .is_some_and(|text| !text.is_empty());
+        return match replay.reasoning_field.is_some() && said {
+            true => Ok(()),
+            false => Err(Error::new("IncompatibleContinuation")),
+        };
+    }
+    if !bounded(items) {
         return Err(Error::new("IncompatibleContinuation"));
     }
     let mut seen = HashSet::new();
@@ -532,6 +567,17 @@ fn accounting(value: &Value, finish: &str) -> Result<bool> {
         return Ok(false);
     }
     Ok(matches!(optional(delta, "role")?, None | Some("assistant")))
+}
+/// The key a reply's reasoning text goes back under: the dialect's, unless the
+/// reply recorded the field its server streamed the text in and that server is
+/// the one this request goes to. A reply to another endpoint or model has lost
+/// its state by here (`lib::request`), so it goes under the dialect's name.
+fn key(reasoning: Reasoning, state: Option<&Replay>) -> Option<&'static str> {
+    let observed = state.and_then(|replay| replay.reasoning_field);
+    match reasoning {
+        Reasoning::Text => Some(observed.map_or("reasoning", ReasoningField::key)),
+        _ => reasoning.field(),
+    }
 }
 /// The request body without `extra_body`, which the caller merges, and the
 /// hash of all it sends: the `Prefix` of its reply.
@@ -583,7 +629,11 @@ pub(crate) fn request(
                 }
             }
         }
-        let thought = match (!details.is_empty(), &message.reasoning, reasoning.field()) {
+        let thought = match (
+            !details.is_empty(),
+            &message.reasoning,
+            key(reasoning, state),
+        ) {
             (true, _, _) => {
                 value["reasoning_details"] = details.into();
                 message.reasoning.as_deref()
