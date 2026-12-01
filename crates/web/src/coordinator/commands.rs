@@ -28,6 +28,9 @@ fn offered(command: &Command) -> bool {
                 | Action::Search
                 | Action::Review
                 | Action::New
+                // The page lists its sessions beside the conversation, and
+                // `go to session` is its switcher.
+                | Action::Sessions
                 // The terminal's clipboard and its editor are not the page's.
                 | Action::Copy
                 | Action::Read
@@ -55,10 +58,7 @@ impl Coordinator {
             self.notice = Some(format!("there is no command {name}"));
             return;
         };
-        let global = matches!(
-            command.action,
-            Action::Sessions | Action::Before | Action::Zoom
-        );
+        let global = matches!(command.action, Action::Before | Action::Zoom);
         let Some(session) = self.selected.clone().or_else(|| global.then(String::new)) else {
             self.notice = Some(format!("{name}: no session is open"));
             return;
@@ -196,7 +196,6 @@ impl Coordinator {
                 self.insert = text.cloned();
             }
 
-            (Action::Sessions, _) => self.show(None),
             (Action::Fork, _) => {
                 if self.creating.is_some() {
                     self.notice = Some("a session is already being made".into());
@@ -229,10 +228,11 @@ impl Coordinator {
             // are the terminal's own.
             (Action::Copy | Action::Read, _) => {}
 
-            // Not offered: the terminal's own, or only a key's.
+            // Not offered: the terminal's own, only a key's, or the page's.
             (
                 Action::Send
                 | Action::New
+                | Action::Sessions
                 | Action::Newline
                 | Action::Clear
                 | Action::Edit

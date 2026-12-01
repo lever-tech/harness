@@ -92,7 +92,7 @@ code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   overflow: hidden;
 }
 
-.head {
+#sidebar > .head {
   display: flex;
   align-items: center;
   height: 52px;
@@ -101,7 +101,7 @@ code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   color: var(--lv-ink);
 }
 
-.head .mark { width: 16px; height: 16px; margin-right: 5px; }
+#sidebar > .head .mark { width: 16px; height: 16px; margin-right: 5px; }
 .wordmark { font: 400 var(--lv-pixel-size)/1 var(--lv-font-pixel); letter-spacing: 0; white-space: nowrap; }
 .grow { flex: 1; }
 
@@ -392,7 +392,7 @@ details[open] > summary > .twisty { transform: rotate(90deg); }
 summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .block:is([data-kind="call"], [data-kind="agent"]) > details > summary { color: var(--lv-body); }
 .block[data-kind="call"] > details > summary .head { font: 400 13px/1.5 var(--lv-font-mono); letter-spacing: 0; }
-.block[data-kind="failed"] { color: var(--lv-fault); }
+.block[data-kind="failed"], .block[data-kind="failed"] > details > summary { color: var(--lv-fault); }
 
 .block-body-pre {
   margin: 2px 0 8px 22px;
@@ -597,6 +597,8 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 }
 
 #draft { max-height: 50dvh; overflow-y: auto; }
+/* The composer is the field: its caret says where focus is, and it draws no frame. */
+#draft:focus-visible, .filter:focus-visible { outline: 0; }
 #draft::placeholder, .filter::placeholder { color: var(--lv-muted); }
 
 .toolbar {
@@ -707,7 +709,7 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
   #sidebar { display: none; grid-column: 1; box-shadow: none; }
   main { grid-column: 1; }
   #app[data-view="roster"] main { display: none; }
-  .head .fold, .unfold { display: none !important; }
+  #sidebar > .head .fold, .unfold { display: none !important; }
 
   /* The sessions pane reads from the bottom: newest nearest the thumb, then
      new session, then the mark and commands. */

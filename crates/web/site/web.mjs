@@ -413,6 +413,7 @@ const paletteView = new PaletteView(dom, {
       flashStatus(answer === 'granted' ? 'notifications on' : 'notifications not allowed');
     });
   },
+  hasQueued: () => transcriptView.hasQueued(),
   themeNow,
   onTheme: (mode) => setTheme(mode),
 });

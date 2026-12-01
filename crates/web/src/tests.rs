@@ -2310,7 +2310,7 @@ fn a_reply_finishes_what_a_command_began() {
 
     // A reply that comes once the person went elsewhere asks nothing.
     let profiles = tag(&run(&mut page, "profile", None), "profiles");
-    let elsewhere = run(&mut page, "sessions", None);
+    let elsewhere = page.act(json!({"type": "select", "session": null}));
     assert_eq!(elsewhere["state"]["selected"], Value::Null);
     let late = page.down(&Down::Profiles {
         tag: profiles,

@@ -9,8 +9,27 @@ const THEMES = [
   ['dark', 'dark, always'],
 ];
 
+/** The commands that do something with no session on screen. */
+const GLOBAL = new Set(['before']);
+
+/** The commands reached for most, in the order the palette lists them first. */
+const FIRST = ['zoom', 'effort', 'profile', 'theme', 'rewind', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
+
 function setText(node, value) {
   if (node.textContent !== value) node.textContent = value;
+}
+
+/**
+ * A choice's label as its columns: the coordinator marks the one the session
+ * has (`high · now`) or has staged (`· next`) after its name.
+ */
+function choiceWords(label) {
+  const at = label.lastIndexOf(' · ');
+  const mark = at < 0 ? '' : label.slice(at + 3);
+
+  if (mark === 'now' || mark === 'next') return [label.slice(0, at), mark];
+
+  return [label, ''];
 }
 
 /** One row: what it is called, what it is now, what it does, its key. */
@@ -100,6 +119,7 @@ export class PaletteView {
 
     this.mode = mode;
     this.ask = ask;
+    this.items = [];
     this.listKey = null;
     this.selected = 0;
     this.dom.paletteQuery.value = ask?.text ?? '';
@@ -112,7 +132,21 @@ export class PaletteView {
     this.dom.paletteKept.hidden = this.dom.draft.value.trim() === '';
 
     this.renderList();
+
+    // A choice opens on what the session has now, so a look changes nothing.
+    const current = this.items.findIndex((row) => row.now === 'now');
+
+    if (mode !== 'commands' && current >= 0) {
+      this.selected = current;
+      this.paintSelection();
+    }
+
     this.dom.paletteQuery.focus();
+  }
+
+  /** Whether the open ask takes a text, typed in the filter. */
+  takesText() {
+    return this.mode === 'ask' && this.ask?.text != null;
   }
 
   close() {
@@ -159,7 +193,14 @@ export class PaletteView {
     const state = this.state;
 
     if (this.mode === 'ask') {
-      return (this.ask?.choices ?? []).map(([label, value]) => item(label, () => this.run(this.ask.name, value)));
+      // The row runs after the palette closes, and the ask with it.
+      const command = this.ask?.name ?? '';
+
+      return (this.ask?.choices ?? []).map(([label, value]) => {
+        const [name, now] = choiceWords(label);
+
+        return item(name, () => this.run(command, value), { now });
+      });
     }
 
     if (this.mode === 'sessions') {
@@ -190,29 +231,44 @@ export class PaletteView {
     return this.commandRows();
   }
 
-  /** The coordinator's commands, then the page's own, each once. */
+  /**
+   * The commands that apply now, the ones reached for most first: the
+   * coordinator's, then the page's own, each once. What cannot run here (a
+   * stop with no turn, a session's command with no session) is not listed.
+   */
   commandRows() {
     const state = this.state;
+    const session = Boolean(state?.selected);
     const now = {
-      zoom: state?.selected ? state.zoom : '',
+      zoom: session ? state.zoom : '',
       effort: state?.settings?.effort?.now ?? '',
       profile: state?.settings?.profile?.now ?? '',
     };
-    const rows = this.commands.map(([name, about]) =>
-      item(name, () => this.run(name, null), { now: now[name] ?? '', about }),
-    );
+    const applies = {
+      stop: Boolean(state?.stop_token),
+      continue: Boolean(state?.continue_token),
+      withdraw: session && this.handlers.hasQueued(),
+    };
+    const rows = this.commands
+      .filter(([name]) => (session || GLOBAL.has(name)) && (applies[name] ?? true))
+      .map(([name, about]) => item(name, () => this.run(name, null), { now: now[name] ?? '', about }));
     const named = new Set(rows.map((row) => row.name));
     const own = [
       item('theme', () => this.open(null, 'theme'), { now: this.handlers.themeNow(), about: 'light, dark or the system’s' }),
       item('go to session', () => this.open(null, 'sessions'), { about: 'every session, in the order it is listed' }),
       item('new session', () => this.handlers.onNewSession(), { about: 'a session of the default profile' }),
-      item('next prompt', () => this.handlers.onNextPrompt(), { about: 'the prompt after this one', key: 'alt+↓' }),
-      item('previous prompt', () => this.handlers.onPreviousPrompt(), { about: 'the prompt before this one', key: 'alt+↑' }),
       item('next session', () => this.handlers.onStepSession('next'), { about: 'the session below this one', key: 'alt+]' }),
       item('previous session', () => this.handlers.onStepSession('prev'), { about: 'the session above this one', key: 'alt+[' }),
-      item('fold all', () => this.handlers.onFoldAll(), { about: 'close every fold on the page' }),
-      item('unfold all', () => this.handlers.onUnfoldAll(), { about: 'open every fold on the page' }),
     ];
+
+    if (session) {
+      own.push(
+        item('next prompt', () => this.handlers.onNextPrompt(), { about: 'the prompt after this one', key: 'alt+↓' }),
+        item('previous prompt', () => this.handlers.onPreviousPrompt(), { about: 'the prompt before this one', key: 'alt+↑' }),
+        item('fold all', () => this.handlers.onFoldAll(), { about: 'close every fold on the page' }),
+        item('unfold all', () => this.handlers.onUnfoldAll(), { about: 'open every fold on the page' }),
+      );
+    }
 
     // The sidebar folds only where it stands beside the page.
     if (!matchMedia('(max-width: 720px)').matches) {
@@ -223,7 +279,15 @@ export class PaletteView {
       own.push(item('notifications', () => this.handlers.onNotifications(), { now: 'off', about: 'tell me when a session asks' }));
     }
 
-    return [...rows, ...own.filter((row) => !named.has(row.name))];
+    const all = [...rows, ...own.filter((row) => !named.has(row.name))];
+    const rank = (row) => {
+      const at = FIRST.indexOf(row.name);
+
+      return at < 0 ? FIRST.length : at;
+    };
+
+    // A stable sort: past the first few, the rows keep the order they came in.
+    return all.sort((a, b) => rank(a) - rank(b));
   }
 
   run(name, arg) {
@@ -234,8 +298,6 @@ export class PaletteView {
   filtered() {
     const query = this.dom.paletteQuery.value.trim().toLowerCase();
 
-    // A text the command asks for is what is typed, and lists nothing.
-    if (this.mode === 'ask' && this.ask?.text != null) return [];
     if (query === '') return this.rows();
 
     return this.rows().filter((row) =>
@@ -269,7 +331,9 @@ export class PaletteView {
     if (this.selected >= this.items.length) this.selected = Math.max(0, this.items.length - 1);
 
     const frag = document.createDocumentFragment();
-    const textAsk = this.mode === 'ask' && this.ask?.text != null;
+    // A text the command asks for is what is typed: its choices, if any,
+    // are offered, and no match is no fault.
+    const textAsk = this.takesText();
 
     if (this.items.length === 0 && !textAsk) {
       const empty = document.createElement('li');
@@ -285,7 +349,7 @@ export class PaletteView {
     }
 
     this.dom.paletteList.replaceChildren(frag);
-    this.dom.paletteList.hidden = textAsk;
+    this.dom.paletteList.hidden = this.items.length === 0 && textAsk;
     this.paintSelection();
   }
 
@@ -332,7 +396,7 @@ export class PaletteView {
    * everything else closes it first, so what it runs lands on the page.
    */
   choose(entry) {
-    if (this.mode === 'ask' && this.ask?.text != null) {
+    if (this.takesText() && entry === null) {
       const name = this.ask.name;
       const text = this.dom.paletteQuery.value;
 
