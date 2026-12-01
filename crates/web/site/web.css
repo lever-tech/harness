@@ -588,6 +588,9 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 
 .context { position: absolute; top: 0; left: 0; right: 0; height: 2px; }
 .context i { display: block; height: 100%; width: 0; background: var(--lv-rule-control); }
+/* While a call waits the bar is the ask's, even with no share measured: its
+   fill is 0 wide, so the track is what shows. */
+#app[data-asking="true"] .context { background: var(--lv-ask); }
 #app[data-asking="true"] .context i { background: var(--lv-ask); }
 
 .note { padding: 12px var(--hang) 0; color: var(--lv-muted); }
@@ -615,10 +618,14 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 .ask-loads { color: var(--lv-body); }
 
 .attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px var(--hang) 0; list-style: none; }
-.attachment { display: flex; align-items: center; gap: 8px; height: 28px; padding-left: 10px; background: var(--pane); }
+.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: 28px; padding-left: 10px; background: var(--pane); }
+/* One long name must not lay the chip out on two lines: it ends in an
+   ellipsis, and the size and the detach keep their own room beside it. */
+.attachment-name { min-width: 0; max-width: 26ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .attachment-size, .attachment-waiting { color: var(--lv-muted); }
+.attachment-size { flex: none; white-space: nowrap; }
 .attachment-waiting { padding-right: 10px; }
-.attachment-x { display: grid; place-items: center; width: 28px; height: 28px; color: var(--lv-muted); }
+.attachment-x { display: grid; place-items: center; width: 28px; height: 28px; flex: none; color: var(--lv-muted); }
 .attachment-x:hover { color: var(--lv-ink); background: var(--plane-hover); }
 
 .mentions { list-style: none; padding: 8px 0 0; }
@@ -627,6 +634,9 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 .mention-about { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--lv-muted); }
 .mention-item[aria-selected="true"] { background: var(--pane); }
 .mention-item[aria-selected="true"] .mention-name { color: var(--lv-ink); }
+/* The row that answers `@` where no file can: it is said, not chosen. */
+.mention-empty { cursor: default; color: var(--lv-muted); }
+.mention-empty:hover { background: none; }
 
 #draft, .filter {
   display: block;
@@ -652,11 +662,15 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 }
 
 .toolbar .left, .queue { display: flex; align-items: center; min-width: 0; }
+.toolbar .left { overflow: hidden; }
 .toolbar .grow { min-width: 8px; }
 .sep { color: var(--lv-muted); padding: 0 6px; }
 .sep.tight { padding: 0 6px 0 0; margin-left: -2px; }
 
-.chip { height: var(--target); padding: 0 8px; white-space: nowrap; }
+.chip { display: flex; align-items: center; max-width: 40vw; height: var(--target); padding: 0 8px; overflow: hidden; white-space: nowrap; }
+/* A long profile is cut with an ellipsis; what it is set to stays whole. */
+.chip #chip-profile { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chip #chip-effort, .chip .sep { flex: none; }
 .chip:hover { color: var(--lv-ink); background: var(--plane-hover); }
 
 .ctx { font-variant-numeric: tabular-nums; }
@@ -705,7 +719,7 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 /* The palette: rows over the filter, best match nearest it, in columns. */
 .pick {
   display: grid;
-  grid-template-columns: max-content max-content minmax(0, 1fr) max-content;
+  grid-template-columns: minmax(0, 28ch) max-content minmax(0, 1fr) max-content;
   align-content: start;
   list-style: none;
   max-height: 60vh;
@@ -741,9 +755,23 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 .filter-row { display: flex; align-items: center; padding-right: 8px; color: var(--lv-muted); font-size: 13px; white-space: nowrap; }
 .path { display: flex; align-items: center; gap: 6px; padding: 0 0 0 var(--hang); color: var(--lv-muted); white-space: nowrap; }
 .path:empty { display: none; }
+/* The way back to the commands, before the name of the list that was reached. */
+.path-back { padding: 0 0 0 var(--hang); color: var(--lv-muted); }
+.path-back:hover { color: var(--lv-ink); }
+.path-back:not([hidden]) + .path { padding-left: 6px; }
 .filter-row .filter { flex: 1; min-width: 0; font-size: 16px; padding: 13px 8px 13px var(--hang); }
 .path:not(:empty) + .filter { padding-left: 8px; }
 .kept { padding: 0 8px; }
+
+/* Phone: the toolbar keeps the chip and the slot, and every control a thumb
+   lands on is a target. */
+@media (max-width: 720px) {
+  .ctx, #context-sep { display: none; }
+  .attachment { height: var(--target); }
+  .attachment-x { width: var(--target); height: var(--target); }
+  .queue .sq { width: var(--target); }
+  .mention-item { min-height: var(--target); align-items: center; }
+}
 
 /* Phone only: the connection when there is none, the sessions, and the
    commands, under the thumb. The row sits outside the pane, so the roster

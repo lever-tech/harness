@@ -550,6 +550,39 @@ fn a_page_is_online_only_once_the_owner_greeted_it_and_sent_the_list() {
 }
 
 #[test]
+fn a_listed_session_states_its_detail_beside_its_state_not_only_inside_it() {
+    // The palette words the state in its `now` column and what it is about in
+    // `about`: a session that failed carries the error there alone, and
+    // `summary` keeps both for whatever prints the line whole.
+    let failed = Brief {
+        fault: Some("HttpStatus(500)".into()),
+        ..brief(SESSION)
+    };
+    let asked = Brief {
+        phase: Some(Phase::Approval),
+        call: Some("rm -rf /tmp/lh-nothing-here".into()),
+        ..brief("other")
+    };
+    let mut page = Page::new();
+
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    let answer = page.down(&briefs(vec![failed, asked]));
+    let rows = answer["state"]["sessions"].as_array().unwrap();
+    let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap().clone();
+
+    let failed = row(SESSION);
+    assert_eq!(failed["attention"], "failed");
+    assert_eq!(failed["summary"], "failed · HttpStatus(500)");
+    assert_eq!(failed["detail"], "HttpStatus(500)");
+
+    let asked = row("other");
+    assert_eq!(asked["attention"], "asking");
+    assert_eq!(asked["summary"], "asks you · rm -rf /tmp/lh-nothing-here");
+    assert_eq!(asked["detail"], "rm -rf /tmp/lh-nothing-here");
+}
+
+#[test]
 fn a_page_that_speaks_another_version_is_not_sent_anything_more() {
     let mut page = Page::new();
     page.act(json!({"type": "connect", "client": CLIENT}));

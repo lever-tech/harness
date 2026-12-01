@@ -7,7 +7,7 @@ import { icon } from '../icons.mjs';
 export const WAITING_ATTENTION = new Set(['asking', 'failed', 'unseen']);
 
 /** The word a row ends with, for each attention the owner states. */
-const STATE_WORDS = {
+export const STATE_WORDS = {
   asking: 'asks',
   failed: 'failed',
   unseen: 'new',
