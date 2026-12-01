@@ -1,6 +1,7 @@
 // The sidebar: a new-session row, the sessions as a tree, and the text held
 // for sessions that left it. Nothing in it moves: a session's state is a word.
 
+import { NEW_SESSION } from '../drafts.mjs';
 import { icon } from '../icons.mjs';
 
 /** The attention words that mean the session wants the person. */
@@ -39,12 +40,16 @@ function clampDepth(depth) {
   return Math.max(0, Math.min(Number(depth) || 0, 6));
 }
 
+/** A fresh id for a row's word span, which the row names as its description. */
+let rowWords = 0;
+
 function heldKey(item) {
   return `${item.kind}\u0000${item.session}\u0000${item.name}\u0000${item.text}\u0000${item.open ? '1' : '0'}`;
 }
 
 /** Puts `items` in `container` in this order, moving only what is out of place. */
 function order(container, items) {
+  let moved = false;
   let next = null;
 
   for (let at = items.length - 1; at >= 0; at -= 1) {
@@ -52,9 +57,12 @@ function order(container, items) {
 
     if (li.parentElement !== container || li.nextElementSibling !== next) {
       container.insertBefore(li, next);
+      moved = true;
     }
     next = li;
   }
+
+  return moved;
 }
 
 export class SidebarView {
@@ -62,17 +70,25 @@ export class SidebarView {
     this.dom = dom;
     this.handlers = handlers;
     this.rows = new Map();
+    // The name each session was last listed under, kept while it is away: the
+    // text held for a session that left still says which session it is.
+    this.names = new Map();
     // Parents the person opened or closed, by id: what they chose wins over
     // the opening a waiting child asks for.
     this.unfolded = new Map();
     // The list the owner last sent: an exchange that leaves it out keeps it.
     this.sessions = null;
     this.recoveryKey = null;
+    // Where the roster was left: the phone hides it, and `display:none`
+    // collapses its scroll.
+    this.rosterScroll = 0;
 
     this.dom.sidebarFold.addEventListener('click', () => this.toggleSidebar());
     this.dom.unfold.addEventListener('click', () => this.toggleSidebar());
     this.dom.newSessionOpen.addEventListener('click', () => this.handlers.onNewSession());
     this.dom.back.addEventListener('click', () => this.handlers.onBack());
+    this.dom.roster.addEventListener('keydown', (event) => this.moveFocus(event));
+    this.dom.newSessionOpen.addEventListener('keydown', (event) => this.moveFocus(event));
   }
 
   folded() {
@@ -90,22 +106,101 @@ export class SidebarView {
   }
 
   showRoster(focus = false) {
+    // A pane that was `display:none` collapsed its scroll with it: put the
+    // place back before anything looks at the list.
+    const hidden = this.dom.roster.clientHeight === 0;
+
     this.dom.app.dataset.view = 'roster';
+    if (hidden) this.dom.roster.scrollTop = this.rosterScroll;
+
     if (!focus) return;
 
     const row = this.dom.roster.querySelector('[aria-current="true"]');
     const target = row ?? this.dom.newSessionOpen;
 
     target.focus({ preventScroll: true });
+    this.reveal(target);
     // A pane that was display:none a moment ago may only take focus after
     // the next style flush in older engines.
     if (document.activeElement !== target) {
-      requestAnimationFrame(() => target.focus({ preventScroll: true }));
+      requestAnimationFrame(() => {
+        target.focus({ preventScroll: true });
+        this.reveal(target);
+      });
     }
   }
 
+  /**
+   * Scrolls the roster the least it can to show `row`. `scrollIntoView` reads
+   * the reversed phone list wrong, and a rect delta holds either way: a pixel
+   * of scrollTop always moves the content one pixel up.
+   */
+  reveal(row) {
+    if (!this.dom.roster.contains(row)) return;
+
+    const box = this.dom.roster.getBoundingClientRect();
+    const place = row.getBoundingClientRect();
+
+    if (place.top < box.top) this.dom.roster.scrollTop += place.top - box.top;
+    else if (place.bottom > box.bottom) this.dom.roster.scrollTop += place.bottom - box.bottom;
+  }
+
   showConversation() {
+    // Only a roster that is on screen has a scroll position to keep: the
+    // phone hides it, and the hidden one reads zero.
+    if (this.dom.roster.clientHeight > 0) this.rosterScroll = this.dom.roster.scrollTop;
+
     this.dom.app.dataset.view = 'conversation';
+  }
+
+  /**
+   * The rows in the order they are drawn, the new-session row among them.
+   * The phone lists the top level bottom-up, so their boxes decide, not the
+   * DOM.
+   */
+  visibleRows() {
+    const box = this.dom.roster.getBoundingClientRect();
+    const rows = [...this.dom.roster.querySelectorAll('.row')]
+      .filter((row) => row.checkVisibility())
+      .map((row) => ({ row, box: row.getBoundingClientRect() }))
+      .sort((left, right) => left.box.top - right.box.top || left.box.left - right.box.left)
+      .map((place) => place.row);
+
+    // The new-session row lives outside the roster's scroller: above it on
+    // the desktop, below it on the phone. Its place is the pane's, not a
+    // row's — a row scrolled past the pane's edge is still a row of the list.
+    if (!this.dom.newSessionOpen.checkVisibility()) return rows;
+
+    return this.dom.newSessionOpen.getBoundingClientRect().top >= box.top
+      ? [...rows, this.dom.newSessionOpen]
+      : [this.dom.newSessionOpen, ...rows];
+  }
+
+  /**
+   * Arrow keys walk the rows in that order and Home/End take the ends; Tab
+   * still reaches every control, so a twist stays one Tab from its row.
+   */
+  moveFocus(event) {
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    const edge = event.key === 'Home' ? 'start' : event.key === 'End' ? 'end' : '';
+
+    if (step === 0 && edge === '') return;
+
+    const rows = this.visibleRows();
+    const at = rows.indexOf(document.activeElement);
+
+    if (at < 0) return;
+
+    const to =
+      edge === 'start'
+        ? 0
+        : edge === 'end'
+          ? rows.length - 1
+          : Math.min(Math.max(at + step, 0), rows.length - 1);
+
+    event.preventDefault();
+    rows[to].focus({ preventScroll: true });
+    this.reveal(rows[to]);
   }
 
   render(state, refusals, drafts) {
@@ -114,11 +209,21 @@ export class SidebarView {
     const sessions = this.sessions;
     const selected = state?.selected ?? null;
 
+    this.renderNewDraft(drafts);
+
     if (sessions !== null) this.renderSessions(sessions, selected, drafts);
 
     this.renderCurrent(selected);
     this.renderCounts(sessions, selected);
     this.renderRecovery(state, refusals, drafts, sessions);
+  }
+
+  /** The new-session row reads `draft` while a draft waits for a session. */
+  renderNewDraft(drafts) {
+    const drafting = (drafts?.get(NEW_SESSION)?.draft ?? '') !== '';
+
+    setText(this.dom.newWord, drafting ? 'draft' : '');
+    this.dom.newWord.hidden = !drafting;
   }
 
   /**
@@ -147,7 +252,7 @@ export class SidebarView {
         this.rows.set(session.id, entry);
       }
 
-      this.paintRow(entry, session, drafts);
+      this.paintRow(entry, session, drafts, depth);
       plan.push({ entry, parent });
       open.push({ depth, entry });
 
@@ -173,16 +278,39 @@ export class SidebarView {
       containers.get(container).push(entry.li);
     }
 
-    for (const [container, items] of containers) order(container, items);
+    // A row that keeps the caret does not slide out from under it: the list
+    // reorders as a session is read, and the one just opened moves with it.
+    const held = document.activeElement;
+    let moved = false;
+
+    for (const [container, items] of containers) {
+      if (order(container, items)) moved = true;
+    }
+
+    if (moved) this.keepFocus(held);
 
     for (const entry of this.rows.values()) {
       const kids = entry.kids !== null && entry.kids.childElementCount > 0;
 
+      const count = entry.kids?.childElementCount ?? 0;
+
       entry.twist.hidden = !kids;
+      entry.twist.setAttribute('aria-label', `${count} ${count === 1 ? 'agent' : 'agents'} of ${entry.title.textContent}`);
       if (entry.kids) entry.kids.hidden = !kids || !this.isOpen(entry);
       entry.twist.setAttribute('aria-expanded', String(kids && this.isOpen(entry)));
       entry.wanted = false;
     }
+  }
+
+  /** Brings the focused row back into the roster, where a reorder moved it. */
+  keepFocus(row) {
+    if (!(row instanceof Element) || !row.classList.contains('row')) return;
+    if (!this.dom.roster.contains(row)) return;
+
+    // Moving a row in the DOM drops the focus it held: put it back, then
+    // show the row the caret is on.
+    if (document.activeElement !== row) row.focus({ preventScroll: true });
+    this.reveal(row);
   }
 
   isOpen(entry) {
@@ -215,13 +343,15 @@ export class SidebarView {
     row.dataset.session = id;
     title.className = 'title';
     word.className = 'word-state';
+    word.id = `row-word-${(rowWords += 1)}`;
+    word.setAttribute('aria-hidden', 'true');
+    row.setAttribute('aria-describedby', word.id);
     row.append(title, word);
     row.addEventListener('click', () => this.handlers.onSelect(id));
 
     twist.type = 'button';
     twist.className = 'twist';
     twist.hidden = true;
-    twist.setAttribute('aria-label', 'agents');
     twist.append(icon('twist'));
 
     const entry = { id, li, row, title, word, twist, kids: null, wanted: false };
@@ -238,7 +368,7 @@ export class SidebarView {
   }
 
   /** A row: its title, and the one word of what it wants, or of a draft. */
-  paintRow(entry, session, drafts) {
+  paintRow(entry, session, drafts, depth) {
     const drafting = (drafts?.get(session.id)?.draft ?? '') !== '';
     const said = STATE_WORDS[session.attention] ?? '';
     const word = said || (drafting ? 'draft' : '');
@@ -248,6 +378,11 @@ export class SidebarView {
     entry.word.hidden = word === '';
     entry.row.dataset.state = session.attention || 'idle';
     entry.row.title = session.summary ? `${session.name} · ${session.summary}` : session.name;
+    // The name is the session's; the word is what it wants, and reads after
+    // it as its description rather than as part of its name.
+    entry.row.setAttribute('aria-label', session.name);
+    entry.li.style.setProperty('--d', String(depth));
+    this.names.set(session.id, session.name);
   }
 
   /** The row of what is on screen; the new-session row when nothing is. */
@@ -281,6 +416,13 @@ export class SidebarView {
       node.hidden = asks === '';
     }
 
+    // The button's label hides its subtree from assistive tech, so the count
+    // it exists for is said here.
+    this.dom.unfold.setAttribute(
+      'aria-label',
+      asks === '' ? 'unfold the sidebar' : `unfold the sidebar, ${asking} asking`,
+    );
+
     const current = selected === null ? null : this.rows.get(selected);
     const title = current?.title.textContent ?? '';
     const label = title ? `${title} · lever harness` : 'lever harness';
@@ -312,6 +454,15 @@ export class SidebarView {
       }
     }
 
+    for (const item of items) {
+      item.open = item.kind === 'draft' && known.has(item.session);
+      item.name = this.names.get(item.session) ?? item.session;
+    }
+
+    // Pruned on every pass, the empty one included: a name outlives its
+    // session only while a held text still speaks for it.
+    this.pruneNames(listed, items);
+
     if (items.length === 0) {
       this.dom.recovery.hidden = true;
       if (this.recoveryKey !== '') {
@@ -319,11 +470,6 @@ export class SidebarView {
         this.recoveryKey = '';
       }
       return;
-    }
-
-    for (const item of items) {
-      item.open = item.kind === 'draft' && known.has(item.session);
-      item.name = this.rows.get(item.session)?.title.textContent ?? item.session;
     }
 
     const key = items.map(heldKey).join('\u0001');
@@ -342,6 +488,18 @@ export class SidebarView {
     }
 
     this.dom.recoveryItems.replaceChildren(frag);
+  }
+
+  /**
+   * The names of sessions the list no longer shows, and nothing holds: the
+   * map stays as small as the list plus the held texts, both bounded.
+   */
+  pruneNames(listed, items) {
+    const held = new Set(items.map((item) => item.session));
+
+    for (const id of [...this.names.keys()]) {
+      if (!listed.has(id) && !held.has(id)) this.names.delete(id);
+    }
   }
 
   heldItem(item) {

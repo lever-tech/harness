@@ -143,7 +143,7 @@ code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   display: flex;
   align-items: center;
   width: 100%;
-  height: 34px;
+  height: var(--target);
   padding: 0 14px 0 32px;
   text-align: left;
   font-size: 14px;
@@ -154,37 +154,43 @@ code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
 #sidebar .new { flex: none; margin-bottom: 8px; }
 #sidebar .new .ic { position: absolute; left: 12px; }
 
+/* A hover is the ground showing through, a step under the plane the current
+   row is: the same hierarchy in either theme. */
 #sidebar .new:hover,
-.sessions .row:hover { background: var(--plane-hover); color: var(--lv-body); }
+.sessions .row:hover { background: var(--lv-surface); color: var(--lv-body); }
 
 #sidebar [aria-current="true"],
 #sidebar [aria-current="true"]:hover { background: var(--current); color: var(--lv-ink); }
 
+/* The roster clips whatever a row draws outside itself, so the ring is drawn
+   just inside the edge, where it reads as one box and not two rules. */
+#sidebar :is(.row, .new, .twist):focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
+
 .sessions { flex: 0 1 auto; min-height: 0; list-style: none; overflow-y: auto; padding: 0 0 8px; }
 .sessions ul { list-style: none; }
 .sessions li { position: relative; }
-.sessions .title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sessions .title,
+#sidebar .new .title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
-/* Nesting is the calls list's: a chevron in the icon column, a tree out of it. */
+/* Nesting is the calls list's: a chevron in the icon column, a tree out of
+   it. The depth the owner states is the row's `--d`, and every x that depth
+   decides is one column of twenty pixels further in. */
+.sessions .row { padding-left: calc(32px + var(--d, 0) * 20px); }
+
 .sessions .twist {
   position: absolute;
   z-index: 2;
-  left: 2px;
+  left: calc(6px + var(--d, 0) * 20px);
   top: 0;
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
+  width: 26px;
+  height: var(--target);
   color: var(--lv-muted);
 }
 
 .sessions .twist:hover { color: var(--lv-ink); }
 .sessions .twist[aria-expanded="true"] .twisty { transform: rotate(90deg); }
-.kids .row { padding-left: 52px; }
-.kids .kids .row { padding-left: 72px; }
-.kids .twist { left: 22px; }
-.kids .kids .twist { left: 42px; }
-
 .kids > li { position: relative; }
 
 .kids > li::before,
@@ -195,13 +201,18 @@ code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   background: var(--lv-rule-hi);
 }
 
-.kids > li::before { left: 19px; top: 17px; width: 26px; height: 1px; }
-.kids > li::after { left: 19px; top: 0; bottom: 0; width: 1px; }
+/* A stem hangs off the parent's chevron and the branch meets the child's row
+   where rows grow with the page's target; the last child's stem ends at its
+   own branch, the only child's runs from its parent's row. */
+.kids > li::before { left: calc(-1px + var(--d, 0) * 20px); top: calc(var(--target) / 2); width: 26px; height: 1px; }
+.kids > li::after { left: calc(-1px + var(--d, 0) * 20px); top: 0; bottom: 0; width: 1px; }
 .kids > li:first-child::after { top: -8px; }
-.kids > li:last-child::after { bottom: auto; height: 18px; }
-.kids > li:first-child:last-child::after { height: 26px; }
-.kids .kids > li::before { left: 39px; }
-.kids .kids > li::after { left: 39px; }
+.kids > li:last-child::after { bottom: auto; height: calc(var(--target) / 2 + 1px); }
+.kids > li:first-child:last-child::after { height: calc(var(--target) / 2 + 9px); }
+
+/* A child that has children of its own puts its chevron where the branch
+   would end: the branch stops before the glyph instead of crossing it. */
+.kids > li:has(> .twist:not([hidden]))::before { width: 12px; }
 
 /* A word at the row's end: what the session wants, and nothing moves. */
 .word-state { margin-left: 10px; font-size: 12px; color: var(--lv-muted); white-space: nowrap; }
@@ -214,7 +225,17 @@ code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
 #recovery-items { list-style: none; }
 .held-item { padding: 6px 14px 6px 32px; }
 .held-session { color: var(--lv-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.held-text { max-height: 4.5em; overflow: hidden; color: var(--lv-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Three whole lines, the third ending where the clamp draws its ellipsis: a
+   max-height cut the third line in half and showed nothing of the rest. */
+.held-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  color: var(--lv-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .held-actions { display: flex; gap: 16px; padding-top: 2px; color: var(--lv-muted); }
 .held-actions button:hover { color: var(--lv-ink); }
 
@@ -751,20 +772,19 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
   #sidebar > .head .icon { width: var(--target); height: var(--target); }
 
   /* The sessions pane reads from the bottom: newest nearest the thumb, then
-     new session, then the mark and commands. */
+     new session, then the mark and commands. Only the top level turns over:
+     a row stands above its own children, wherever its tree stands. */
   #app[data-view="roster"] #sidebar { display: flex; flex-direction: column-reverse; }
   .sessions { flex: 1 1 auto; display: flex; flex-direction: column-reverse; padding: 8px 0; }
-  .sessions .kids { display: flex; flex-direction: column-reverse; }
-  .sessions > li, .kids > li { display: flex; flex-direction: column-reverse; }
+  .sessions .kids { display: flex; flex-direction: column; }
+  .sessions > li, .kids > li { display: flex; flex-direction: column; }
   .recovery { box-shadow: inset 0 -1px var(--lv-rule-hi); }
   #sidebar .new { margin: 0 0 4px; }
-  #sidebar .new, .sessions .row { height: 44px; font-size: 16px; }
-  .sessions .twist { width: 34px; height: 44px; }
-  .kids > li::before { top: 22px; }
-  .kids > li::after { top: 0; bottom: 0; height: auto; }
-  .kids > li:first-child::after { top: auto; bottom: 0; height: 23px; }
-  .kids > li:last-child::after { top: -13px; bottom: 0; height: auto; }
-  .kids > li:first-child:last-child::after { top: -13px; bottom: auto; height: 36px; }
+  #sidebar .new, .sessions .row { font-size: 16px; }
+
+  /* Three held actions share a phone's row: each one a full target. */
+  .held-actions { flex-wrap: wrap; gap: 0; }
+  .held-actions button { min-height: var(--target); padding: 0 12px; margin-right: 4px; }
 
   /* The palette asked for from the sessions pane opens where it lives. */
   #app[data-view="roster"][data-palette="open"] #sidebar { display: none; }
