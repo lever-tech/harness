@@ -1,6 +1,6 @@
 //! The words of each session block, borrowed from the owner's mirror.
 mod calendar;
-mod calls;
+pub mod calls;
 mod format;
 mod index;
 pub mod live;

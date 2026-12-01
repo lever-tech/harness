@@ -263,8 +263,13 @@ pub struct QuestionOut {
     pub index: Option<usize>,
     /// The tool as the model called it.
     pub tool: String,
-    /// Its arguments, exactly as they were recorded.
-    pub arguments: String,
+    /// What the call acts on, as the terminal asks it: a shell's command
+    /// whole, an MCP server's tool, a child's task. A call no tool can read
+    /// is its arguments as recorded.
+    pub call: String,
+    /// What it asks beside that, in one line: what it reads, where its
+    /// output goes, its timeout. Empty when it asks nothing more.
+    pub asks: String,
     /// Why the rules ask.
     pub why: String,
     /// Every input the call would be given, one line each.
