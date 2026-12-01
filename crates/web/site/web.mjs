@@ -95,6 +95,7 @@ const dom = {
   sidebarCommands: byId('sidebar-commands'),
   sidebarFold: byId('sidebar-fold'),
   newSessionOpen: byId('new-session-open'),
+  newWord: byId('new-session-word'),
   roster: byId('roster'),
   recovery: byId('recovery'),
   recoveryItems: byId('recovery-items'),
