@@ -126,6 +126,11 @@ pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
     })
 }
 
+/// How much of a context window is used, as the border says it: `12k/200k`.
+pub fn gauge(used: u64, threshold: u64) -> String {
+    format!("{}/{}", tokens(used), token_window(threshold))
+}
+
 /// How full the context is. A ratio needs both numbers from the owner's
 /// runtime gauge; before an owner reports it, the last provider count can
 /// still stand on its own.
@@ -134,7 +139,7 @@ pub fn context(mirror: &Mirror) -> Option<String> {
     if let Some(used) = runtime.context_used
         && let Some(threshold) = runtime.context_tokens
     {
-        return Some(format!("{}/{}", tokens(used), token_window(threshold)));
+        return Some(gauge(used, threshold));
     }
 
     let usage = mirror.glance.measured?;

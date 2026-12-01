@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 26;
+pub const VERSION: u32 = 27;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -499,7 +499,7 @@ pub enum Down {
     /// is such a one; the rest are in the order they are written in.
     Profiles {
         tag: u64,
-        profiles: Vec<String>,
+        profiles: Vec<Offer>,
     },
     /// The files of the profile's mounts, by mount and then by name.
     Loadable {
@@ -562,6 +562,38 @@ pub enum Down {
         tag: u64,
         count: u64,
     },
+}
+
+/// A profile a new session can be of, and what a session of it starts
+/// with: the same efforts and context window its `Runtime` will state, so a
+/// client can offer them before the session exists.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offer {
+    pub name: String,
+    /// The efforts a session of it can run at, in picker order: empty where
+    /// its model takes none, and unknown where the profile cannot be read
+    /// now, which making a session of it says why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<Effort>>,
+    /// The effort it runs at where none is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// What its context gauge counts against, as `Runtime::context_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+}
+
+impl Offer {
+    /// A profile known by its name alone.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            efforts: None,
+            effort: None,
+            context_tokens: None,
+        }
+    }
 }
 
 /// A file a person can send along with a prompt.

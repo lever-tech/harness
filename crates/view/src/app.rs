@@ -1048,7 +1048,9 @@ impl App {
                 self.tell(format!("no new session: {}", error.summary));
             }
 
-            Down::Profiles { profiles, .. } => self.offer(profiles),
+            Down::Profiles { profiles, .. } => {
+                self.offer(profiles.into_iter().map(|offer| offer.name).collect())
+            }
 
             Down::Loadable { tag, files } => {
                 self.listed(tag, files, intents);

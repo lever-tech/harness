@@ -586,12 +586,14 @@ export class ComposerView {
   /**
    * The bar on the composer's edge and its numbers in the row under it: the
    * share and the count the coordinator reports, never read out of `meta`.
+   * With no session shown they are the window the next send's session will
+   * have, empty.
    */
   renderContext(state, selected, question) {
-    const pct = selected && typeof state.context_percent === 'number'
+    const pct = typeof state?.context_percent === 'number'
       ? Math.max(0, Math.min(100, state.context_percent))
       : null;
-    const context = selected ? state.context ?? '' : '';
+    const context = state?.context ?? '';
 
     this.dom.contextBar.hidden = pct === null;
     this.dom.contextFill.style.width = `${pct ?? 0}%`;

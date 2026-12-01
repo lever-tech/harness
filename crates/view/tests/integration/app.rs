@@ -11,7 +11,7 @@ use lh_front::Line;
 use lh_front::keys::{Code, Key, MouseKind};
 use lh_session::{
     machine::Live,
-    protocol::{Down, Event, Glance, Launch, Up},
+    protocol::{Down, Event, Glance, Launch, Offer, Up},
     record::Record,
     roster::Brief,
 };

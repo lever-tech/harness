@@ -21,7 +21,7 @@ use crate::{
 use lh_core::model::Effort;
 use lh_session::{
     client::{Mirror, Pending},
-    protocol::{Loadable, Up, Uploaded},
+    protocol::{Loadable, Offer, Up, Uploaded},
     record::Seq,
     roster::Brief,
 };
@@ -170,7 +170,7 @@ pub struct Coordinator {
     empty_mirror: Mirror,
     /// Current conversation zoom level (defaults to `Zoom::Steps`).
     zoom: Zoom,
-    profiles: Vec<String>,
+    profiles: Vec<Offer>,
     profiles_tag: Option<u64>,
     /// The connection generation the profiles were last read for: one
     /// background read is made for each, and none asks the person anything.

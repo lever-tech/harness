@@ -302,18 +302,25 @@ impl Coordinator {
             .collect()
     }
 
-    /// What the session the next send makes is to be, where none is shown.
+    /// What the session the next send makes is to be, where none is shown:
+    /// the profile chosen, its effort chosen else the profile's own, and the
+    /// efforts that profile allows.
     fn fresh_settings(&self) -> Option<SettingsOut> {
-        let profile = self.fresh_profile()?.to_owned();
-        let efforts = Effort::ALL.iter().map(|effort| effort.label().to_owned());
+        let offer = self.fresh_profile()?;
+        let efforts = super::commands::efforts(offer);
+        let efforts = efforts.iter().map(|effort| effort.label().to_owned());
 
         Some(SettingsOut {
             profile: SettingOut {
-                now: Some(profile),
+                now: Some(offer.name.clone()),
                 next: None,
             },
             effort: SettingOut {
-                now: self.fresh.effort.map(|effort| effort.label().to_owned()),
+                now: self
+                    .fresh
+                    .effort
+                    .or(offer.effort)
+                    .map(|effort| effort.label().to_owned()),
                 next: None,
             },
             efforts: efforts.collect(),
@@ -410,6 +417,9 @@ impl Coordinator {
     /// has said both how much is used and how much it holds: the one gauge
     /// a page draws as a bar, and no line of [`Coordinator::meta`]'s parse.
     fn context_percent(&self) -> Option<u8> {
+        if self.selected.is_none() {
+            return self.fresh_window().map(|_| 0);
+        }
         let runtime = &self.current_mirror().runtime;
         let used = runtime.context_used?;
         let threshold = runtime.context_tokens.filter(|tokens| *tokens > 0)?;
@@ -423,9 +433,20 @@ impl Coordinator {
 
     /// How full the context is, as the terminal's border says it.
     fn context(&self) -> Option<String> {
+        if self.selected.is_none() {
+            return self.fresh_window().map(|window| lh_view::gauge(0, window));
+        }
         let hot = self.current().filter(|hot| hot.mirror.head().is_some())?;
 
         lh_view::context(&hot.mirror)
+    }
+
+    /// The context window a session of the profile chosen would start with,
+    /// where the owner has said it.
+    fn fresh_window(&self) -> Option<u64> {
+        let offer = self.fresh_profile()?;
+
+        offer.context_tokens.filter(|tokens| *tokens > 0)
     }
 
     /// What the session shown runs on, has spent and holds, as the
@@ -527,7 +548,12 @@ impl Coordinator {
             known: self
                 .roster_dirty
                 .then(|| self.briefs.keys().cloned().collect()),
-            profiles: self.profiles_dirty.then(|| self.profiles.clone()),
+            profiles: self.profiles_dirty.then(|| {
+                self.profiles
+                    .iter()
+                    .map(|offer| offer.name.clone())
+                    .collect()
+            }),
             loadable: self.loadable_dirty.then(|| self.loadables()),
             creating: self.creating.is_some(),
             ready: self.ready(),

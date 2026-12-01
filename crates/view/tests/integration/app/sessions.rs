@@ -395,7 +395,11 @@ fn a_new_session_is_of_a_profile_the_owner_lists_or_of_one_that_is_typed() {
     let offered = || {
         Occurrence::Down(Down::Profiles {
             tag: 2,
-            profiles: vec!["sol".into(), "luna".into(), "opus".into()],
+            profiles: vec![
+                Offer::named("sol"),
+                Offer::named("luna"),
+                Offer::named("opus"),
+            ],
         })
     };
     let asked = || {

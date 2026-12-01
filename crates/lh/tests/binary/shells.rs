@@ -199,7 +199,8 @@ fn a_hidden_profile_is_left_out_of_the_list_and_started_by_its_name() {
             break profiles;
         }
     };
-    assert_eq!(listed, ["shown"]);
+    let names: Vec<_> = listed.into_iter().map(|offer| offer.name).collect();
+    assert_eq!(names, ["shown"]);
     drop(client);
 
     // Named, it is a profile as any other.

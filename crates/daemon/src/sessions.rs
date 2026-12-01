@@ -11,7 +11,12 @@ use lh_core::{
     model::Effort,
 };
 use lh_host::{clock::Clock, config::Config};
-use lh_session::{fold::State, machine::Now, protocol::Loadable, record::Record};
+use lh_session::{
+    fold::State,
+    machine::Now,
+    protocol::{Loadable, Offer},
+    record::Record,
+};
 use std::{
     path::{Path, PathBuf},
     thread::JoinHandle,
@@ -72,11 +77,37 @@ impl Host {
         self.root = Some((id, options));
         self
     }
+
+    /// What a session of the profile `name` would start with, read as its
+    /// machine reads it: the efforts the profile lists, else those its wire
+    /// takes, and the window compaction counts against. A profile that does
+    /// not load now is offered by name alone; making a session of it fails
+    /// with the reason.
+    fn offer(&self, name: String) -> Offer {
+        let Ok(config) = Config::load(&self.path, Some(&name)) else {
+            return Offer::named(name);
+        };
+        let profile = &config.profile;
+
+        let efforts = profile
+            .efforts
+            .clone()
+            .unwrap_or_else(|| profile.wire.efforts().to_vec());
+
+        Offer {
+            name,
+            efforts: Some(efforts),
+            effort: profile.effort,
+            context_tokens: profile.compact_threshold.map(|value| u64::from(value.0)),
+        }
+    }
 }
 
 impl RegistryHost for Host {
-    fn profiles(&self) -> Result<Vec<String>> {
-        Config::offered(&self.path)
+    fn profiles(&self) -> Result<Vec<Offer>> {
+        let names = Config::offered(&self.path)?;
+
+        Ok(names.into_iter().map(|name| self.offer(name)).collect())
     }
 
     fn loadable(&self, profile: &str) -> Result<Vec<Loadable>> {

@@ -446,7 +446,7 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
 
     let offered = Down::Profiles {
         tag: 3,
-        profiles: vec!["sol".into(), "luna".into()],
+        profiles: vec![Offer::named("sol"), Offer::named("luna")],
     };
     app.handle(Occurrence::Down(offered), 0);
 
@@ -833,7 +833,7 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
     app.handle(
         Occurrence::Down(Down::Profiles {
             tag: *tag,
-            profiles: vec!["main".into(), "fast".into()],
+            profiles: vec![Offer::named("main"), Offer::named("fast")],
         }),
         0,
     );
@@ -1088,7 +1088,7 @@ fn reverted_staged_effort_and_profile_do_not_show_next_marker() {
     app.handle(
         Occurrence::Down(Down::Profiles {
             tag,
-            profiles: vec!["main".into(), "fast".into()],
+            profiles: vec![Offer::named("main"), Offer::named("fast")],
         }),
         0,
     );

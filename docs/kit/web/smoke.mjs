@@ -141,6 +141,11 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   assert.equal(await desktop.js(visible('empty')), true, 'a page with nothing open shows the mark');
   assert.equal(await desktop.js(visible('draft')), true, 'and the composer, where a new session starts');
   assert.equal(await desktop.js(newSessionCurrent), true, 'the new-session row is the one on screen');
+  await desktop.wait(`document.getElementById('chip-profile').textContent === 'fixture'`);
+  assert.equal(await desktop.js(`document.getElementById('chip-effort').textContent`), 'high',
+    'the blank composer runs at the effort its profile names');
+  assert.equal(await desktop.js(`document.getElementById('context').textContent`), '0/64k',
+    'and counts against the window its session will have');
   await createSession(desktop);
   assert.equal(await desktop.js(visible('sidebar')), true);
   await checkViewport(desktop);
@@ -628,7 +633,11 @@ try {
   await fs.writeFile(config, JSON.stringify({
     default:'fixture',
     profiles:{fixture:{
-      model:{id:'fixture',provider:{endpoint:`http://127.0.0.1:${provider}/v1/chat/completions`,allow_http:true,api_key_command:'echo fixture',wire:'chat_completions'}},
+      model:{id:'fixture',efforts:['low','high','max'],provider:{endpoint:`http://127.0.0.1:${provider}/v1/chat/completions`,allow_http:true,api_key_command:'echo fixture',wire:'chat_completions'}},
+      // What a session of it starts at, which the blank composer states before
+      // the session exists.
+      effort:'high',
+      compact_threshold:64000,
       // One shell, named as the fixture's tool calls it, running each command
       // through /bin/sh -c in the directory the daemon was started in. A second
       // one runs without asking, so a turn can do two things and fold them.

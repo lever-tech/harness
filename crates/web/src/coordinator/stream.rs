@@ -48,7 +48,8 @@ impl Coordinator {
                         .profile
                         .as_deref()
                         .filter(|&next| !next.is_empty() && next != now);
-                    let choices = profiles.iter().map(|p| {
+                    let choices = profiles.iter().map(|offer| {
+                        let p = &offer.name;
                         let label = if !now.is_empty() && p == now {
                             format!("{p} · now")
                         } else if pending == Some(p.as_str()) {

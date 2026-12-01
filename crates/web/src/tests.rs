@@ -7,13 +7,14 @@
 //! types, so that a fixture cannot drift from what `lh serve` writes.
 use crate::abi::{Engine, ROOM_MOST};
 use lh_core::{
+    model::Effort,
     status::{Phase, Status},
     usage::UsageTotal,
     value::{Id, Kind as ValueKind, Load, Ref},
 };
 use lh_session::{
     machine::Live,
-    protocol::{Down, Event, Glance, Uploaded, UploadedKind, VERSION},
+    protocol::{Down, Event, Glance, Offer, Uploaded, UploadedKind, VERSION},
     record::{Accepted, Record, Seq},
     roster::Brief,
 };
@@ -1152,7 +1153,7 @@ fn the_profiles_of_the_owner_are_read_when_a_page_asks() {
 
     let answer = page.down(&Down::Profiles {
         tag,
-        profiles: vec!["default".into(), "fast".into()],
+        profiles: vec![Offer::named("default"), Offer::named("fast")],
     });
     assert_eq!(answer["state"]["profiles"], json!(["default", "fast"]));
 }
@@ -2278,7 +2279,7 @@ fn a_reply_finishes_what_a_command_began() {
     // The profiles are read anew, and the reply asks.
     let asked = run(&mut page, "profile", None);
     assert!(asked.get("ask").is_none());
-    let profiles = vec!["fast".into()];
+    let profiles = vec![Offer::named("fast")];
     let listed = page.down(&Down::Profiles {
         tag: tag(&asked, "profiles"),
         profiles,
@@ -2314,7 +2315,7 @@ fn a_reply_finishes_what_a_command_began() {
     assert_eq!(elsewhere["state"]["selected"], Value::Null);
     let late = page.down(&Down::Profiles {
         tag: profiles,
-        profiles: vec!["fast".into()],
+        profiles: vec![Offer::named("fast")],
     });
     assert!(late.get("ask").is_none());
 }
@@ -2327,7 +2328,7 @@ fn an_answer_too_large_without_blocks_sheds_its_heavy_sections() {
     let tag = sent(&run(&mut page, "profile", None), "profiles")[0]["tag"]
         .as_u64()
         .unwrap();
-    let profiles = vec!["x".repeat(100_000); 25];
+    let profiles = vec![Offer::named("x".repeat(100_000)); 25];
     let overflow = page.down(&Down::Profiles { tag, profiles });
 
     assert!(overflow.get("ask").is_none());
@@ -2703,7 +2704,11 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
     let tag = sent(&asked, "profiles")[0]["tag"].as_u64().unwrap();
     let listed = page.down(&Down::Profiles {
         tag,
-        profiles: vec!["dev".into(), "fast".into(), "other".into()],
+        profiles: vec![
+            Offer::named("dev"),
+            Offer::named("fast"),
+            Offer::named("other"),
+        ],
     });
     assert_eq!(
         listed["ask"]["choices"],
@@ -3462,7 +3467,7 @@ fn the_profiles_are_read_on_every_connection_without_asking_a_question() {
     // The background answer fills the list and asks the person nothing.
     let filled = page.down(&Down::Profiles {
         tag,
-        profiles: vec!["default".into(), "fast".into()],
+        profiles: vec![Offer::named("default"), Offer::named("fast")],
     });
     assert!(filled.get("ask").is_none());
     assert_eq!(filled["state"]["profiles"], json!(["default", "fast"]));
@@ -3474,7 +3479,7 @@ fn the_profiles_are_read_on_every_connection_without_asking_a_question() {
     let tag = sent(&asked, "profiles")[0]["tag"].as_u64().expect("a tag");
     let listed = page.down(&Down::Profiles {
         tag,
-        profiles: vec!["default".into()],
+        profiles: vec![Offer::named("default")],
     });
     assert_eq!(listed["ask"]["name"], "profile");
     assert_eq!(listed["state"]["profiles"], json!(["default"]));
@@ -3488,7 +3493,7 @@ fn the_profiles_are_read_on_every_connection_without_asking_a_question() {
     let tag = read[0]["tag"].as_u64().expect("a tag");
     let filled = page.down(&Down::Profiles {
         tag,
-        profiles: vec!["fast".into()],
+        profiles: vec![Offer::named("fast")],
     });
     assert!(filled.get("ask").is_none());
     assert_eq!(filled["state"]["profiles"], json!(["fast"]));
@@ -3846,21 +3851,57 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     let tag = read[0]["tag"].as_u64().unwrap();
 
     // With no session shown, the chip says what the next send makes: the
-    // owner's default, which it lists first.
+    // owner's default, which it lists first, at its own effort, offering
+    // only the efforts it allows, with the window its session will have.
+    let main = Offer {
+        name: "main".into(),
+        efforts: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+        effort: Some(Effort::Medium),
+        context_tokens: Some(200_000),
+    };
+    let fast = Offer {
+        name: "fast".into(),
+        efforts: Some(vec![Effort::Minimal, Effort::High]),
+        effort: None,
+        context_tokens: Some(32_000),
+    };
     let answer = page.down(&Down::Profiles {
         tag,
-        profiles: vec!["main".into(), "fast".into()],
+        profiles: vec![main, fast],
     });
-    assert_eq!(answer["state"]["settings"]["profile"]["now"], "main");
-    assert_eq!(answer["state"]["settings"]["effort"]["now"], Value::Null);
+    let state = &answer["state"];
+    assert_eq!(state["settings"]["profile"]["now"], "main");
+    assert_eq!(state["settings"]["effort"]["now"], "medium");
+    assert_eq!(
+        state["settings"]["efforts"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(state["context"], "0/200k");
+    assert_eq!(state["context_percent"], 0);
+
+    let asked = run(&mut page, "effort", None);
+    assert_eq!(
+        asked["ask"]["choices"],
+        json!([["low", "low"], ["medium · now", "medium"], ["high", "high"]])
+    );
+    let refused = run(&mut page, "effort", Some("max"));
+    assert_eq!(refused["state"]["notice"], "main takes no effort max");
+    let chosen = run(&mut page, "effort", Some("low"));
+    assert_eq!(chosen["state"]["settings"]["effort"]["now"], "low");
 
     let asked = run(&mut page, "profile", None);
     assert_eq!(
         asked["ask"]["choices"],
         json!([["main · now", "main"], ["fast", "fast"]])
     );
+
+    // An effort the next profile does not allow goes with the change.
     let chosen = run(&mut page, "profile", Some("fast"));
-    assert_eq!(chosen["state"]["settings"]["profile"]["now"], "fast");
+    let state = &chosen["state"];
+    assert_eq!(state["settings"]["profile"]["now"], "fast");
+    assert_eq!(state["settings"]["effort"]["now"], Value::Null);
+    assert_eq!(state["settings"]["efforts"], json!(["minimal", "high"]));
+    assert_eq!(state["context"], "0/32k");
     let chosen = run(&mut page, "effort", Some("high"));
     assert_eq!(chosen["state"]["settings"]["effort"]["now"], "high");
     let refused = run(&mut page, "profile", Some("none such"));
@@ -3884,5 +3925,5 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
 
     let answer = page.act(json!({"type": "select", "session": null}));
     assert_eq!(answer["state"]["settings"]["profile"]["now"], "main");
-    assert_eq!(answer["state"]["settings"]["effort"]["now"], Value::Null);
+    assert_eq!(answer["state"]["settings"]["effort"]["now"], "medium");
 }
