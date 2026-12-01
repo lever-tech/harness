@@ -9,8 +9,11 @@ const THEMES = [
   ['dark', 'dark, always'],
 ];
 
-/** The commands that do something with no session on screen. */
-const GLOBAL = new Set(['before']);
+/**
+ * The commands that do something with no session on screen: a profile and an
+ * effort are what the session the next send makes is to be.
+ */
+const GLOBAL = new Set(['before', 'profile', 'effort']);
 
 /** The commands reached for most, in the order the palette lists them first. */
 const FIRST = ['zoom', 'effort', 'profile', 'theme', 'rewind', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];

@@ -4,7 +4,7 @@
 //! greeting the owner, taking the roster, and the way a session that leaves
 //! strands a prompt whose fate nothing can settle.
 
-use super::{Connection, Coordinator, Hello};
+use super::{Connection, Coordinator, Fresh, Hello};
 use crate::state::Recovered;
 use lh_session::{
     client::Pending,
@@ -302,6 +302,24 @@ impl Coordinator {
             return;
         }
         self.creating = None;
+
+        // The effort chosen before the session was is set before anything is
+        // sent to it, and the next new session starts from the defaults again.
+        let fresh = match self.made_fresh.take() == Some(tag) {
+            true => std::mem::take(&mut self.fresh),
+            false => Fresh::default(),
+        };
+        if let Some(effort) = fresh.effort {
+            self.tagged("updated", |tag| Up::Set {
+                tag,
+                session: session.clone(),
+                name: None,
+                effort: Some(effort),
+                profile: None,
+                shell: None,
+                switch: None,
+            });
+        }
 
         // Created is the authority for a new draft or fork. It need not be in
         // any roster until the first record, but the creator can work in it now.

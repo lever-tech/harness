@@ -1122,6 +1122,16 @@ try {
 
   await fill(touch, 'draft', 'a draft that outlives a swipe');
   await touch.wait(`document.getElementById('draft').value === 'a draft that outlives a swipe'`);
+  // A touch keyboard's return key breaks the line; only the button sends.
+  assert.equal(await touch.js(`matchMedia('(pointer: coarse)').matches`), true, 'the touch page is a coarse pointer');
+  await touch.js(`document.getElementById('draft').focus()`);
+  // The composer takes an Enter it sends on, so whether it sent is known the
+  // moment the key lands, with no wait for the draft to clear.
+  await touch.js(`addEventListener('keydown', event => { if (event.key === 'Enter') window.enterTaken = event.defaultPrevented; }, {once: true})`);
+  await touch.press('Enter', 0, 'Enter');
+  assert.equal(await touch.js(`window.enterTaken`), false, 'return on a touch keyboard sends nothing');
+  assert.equal(await touch.js(`document.getElementById('draft').value`), 'a draft that outlives a swipe',
+    'return on a touch keyboard keeps the draft');
 
   await touch.touch({type:'touchStart', x:330, y:320});
   await touch.touch({type:'touchMove', x:300, y:320});

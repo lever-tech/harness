@@ -18,6 +18,7 @@ use crate::{
     action::Action,
     state::{Ask, QuestionOut, Recovered, Refused, Withdrawn},
 };
+use lh_core::model::Effort;
 use lh_session::{
     client::{Mirror, Pending},
     protocol::{Loadable, Up, Uploaded},
@@ -125,6 +126,14 @@ struct Asking {
     out: QuestionOut,
 }
 
+/// What a session not made yet is to be: its profile and effort, each the
+/// owner's default while it is `None`.
+#[derive(Default)]
+struct Fresh {
+    profile: Option<String>,
+    effort: Option<Effort>,
+}
+
 /// One page's coordinator.
 pub struct Coordinator {
     /// Who this page's prompts are from, as it said in its `connect`.
@@ -167,6 +176,12 @@ pub struct Coordinator {
     /// background read is made for each, and none asks the person anything.
     profiles_for: Option<u64>,
     creating: Option<u64>,
+    /// What the session the next send makes is to be: a profile and an
+    /// effort the person chose before it existed, each the default's where
+    /// none was chosen.
+    fresh: Fresh,
+    /// The tag of the `Create` the choices in `fresh` went with.
+    made_fresh: Option<u64>,
     /// Files loadable as `@MOUNT/PATH` for `loadable_profile`.
     loadable: Vec<Loadable>,
     loadable_profile: Option<String>,
@@ -247,6 +262,8 @@ impl Default for Coordinator {
             loadable_tag: None,
             loadable_dirty: true,
             asking: None,
+            fresh: Fresh::default(),
+            made_fresh: None,
             recall: Vec::new(),
             warming_tag: None,
             roster_dirty: true,

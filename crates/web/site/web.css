@@ -34,6 +34,10 @@ button:disabled { cursor: default; }
 
 :focus-visible { outline: 1px solid var(--lv-rule-control); outline-offset: 2px; }
 
+/* Scrollbars are the page's own rules: a thin thumb in the rule colour on no track. */
+html { scrollbar-color: var(--lv-rule-hi) transparent; }
+* { scrollbar-width: thin; }
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -87,21 +91,39 @@ code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  position: relative;
   background: var(--pane);
-  box-shadow: inset -1px 0 var(--lv-rule-hi);
   overflow: hidden;
 }
 
+/* The hairline at the sidebar's edge is drawn over its rows, so the current
+   row and a hovered one end at it as every other row does. */
+#sidebar::after {
+  content: "";
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--lv-rule-hi);
+  pointer-events: none;
+}
+
+/* The mark's pixels stand 12 wide and 6 tall in its 16px box: a 36px row
+   leaves as much above them as beside them, and the wordmark starts where
+   the session titles do. */
 #sidebar > .head {
   display: flex;
   align-items: center;
-  height: 52px;
-  padding: 0 6px 0 11px;
+  height: 36px;
+  padding: 0 2px 0 12px;
   flex: none;
   color: var(--lv-ink);
 }
 
-#sidebar > .head .mark { width: 16px; height: 16px; margin-right: 5px; }
+#sidebar > .head .mark { width: 16px; height: 16px; margin-right: 4px; }
+#sidebar > .head .icon { width: 32px; height: 32px; }
 .wordmark { font: 400 var(--lv-pixel-size)/1 var(--lv-font-pixel); letter-spacing: 0; white-space: nowrap; }
 .grow { flex: 1; }
 
@@ -187,7 +209,7 @@ code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
 [data-state="failed"] > .word-state { color: var(--lv-fault); }
 [data-state="unseen"] > .word-state { color: var(--lv-ink); }
 
-.recovery { flex: none; padding: 8px 0 12px; box-shadow: inset 0 1px var(--lv-rule-hi), inset -1px 0 var(--lv-rule-hi); }
+.recovery { flex: none; padding: 8px 0 12px; box-shadow: inset 0 1px var(--lv-rule-hi); }
 .recovery-title { padding: 4px 14px 4px 32px; font: inherit; color: var(--lv-muted); }
 #recovery-items { list-style: none; }
 .held-item { padding: 6px 14px 6px 32px; }
@@ -405,7 +427,8 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
   color: var(--lv-body);
 }
 
-.block[data-kind="thought"] .block-body-pre { font: 400 14px/1.6 var(--lv-font-sans); letter-spacing: -0.006em; color: var(--lv-muted); background: none; padding: 4px 0 4px 14px; box-shadow: inset 1px 0 var(--lv-rule-hi); }
+/* A thought is prose under its fold, set in from the chevron as a call's output is: no rule of its own beside the tree's. */
+.block[data-kind="thought"] .block-body-pre { font: 400 14px/1.6 var(--lv-font-sans); letter-spacing: -0.006em; color: var(--lv-muted); background: none; padding: 2px 0 4px; }
 .block-details > .more-btn { margin: 0 0 8px 22px; }
 
 .block-line { color: var(--lv-muted); padding: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -413,7 +436,8 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 
 /* The tree: a stem out of the parent's chevron, a branch to each child's. */
 .group-children { padding-left: 22px; }
-.group-children > li { position: relative; }
+/* A flow root: a child's last margin stays inside it, so the stem runs on unbroken. */
+.group-children > li { position: relative; display: flow-root; }
 
 .group-children > li::before,
 .group-children > li::after {
@@ -491,26 +515,38 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 
 .fault-line { margin-top: 8px; font-size: 14px; letter-spacing: -0.006em; color: var(--lv-fault); overflow-wrap: anywhere; }
 
-/* ---- turn spine ---- */
+/* ---- turn spine ----
+   One mark per prompt down the right edge, the prompt on screen drawn long in
+   ink. Pointing at the spine, or tabbing into it, opens it into a panel that
+   names every prompt on its own row, so a person reads where to go rather
+   than guessing at marks. The rows keep their pitch open or closed: the one
+   under the pointer stays under it. More prompts than fit scroll inside. */
 
-.spine { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; max-height: 80%; overflow: hidden; }
-.spine-tick { position: relative; display: flex; align-items: center; justify-content: flex-end; width: 24px; height: 9px; }
-.spine-bar { display: block; width: 8px; height: 1px; background: var(--lv-rule-hi); }
-.spine-tick:hover .spine-bar { background: var(--lv-muted); }
-.spine-tick[data-active="true"] .spine-bar { width: 14px; background: var(--lv-ink); }
-
-.spine-tip {
+.spine {
   position: absolute;
-  right: 28px;
-  display: none;
-  padding: 2px 8px;
-  background: var(--plane);
-  color: var(--lv-body);
-  font-size: 13px;
-  white-space: nowrap;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  width: 32px;
+  max-height: 70%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
 }
 
-.spine-tick:hover .spine-tip, .spine-tick:focus-visible .spine-tip { display: block; }
+.spine:hover, .spine:focus-within { width: 300px; background: var(--plane); }
+
+.spine-tick { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 12px; height: 20px; padding-right: 8px; text-align: left; }
+.spine-bar { flex: none; width: 10px; height: 1px; background: var(--lv-rule-control); }
+.spine-tick[data-active="true"] .spine-bar, .spine-tick:hover .spine-bar { width: 16px; background: var(--lv-ink); }
+
+.spine-tip { display: none; flex: 1; min-width: 0; padding-left: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 20px; color: var(--lv-muted); }
+.spine:hover .spine-tip, .spine:focus-within .spine-tip { display: block; }
+.spine-tick[data-active="true"] .spine-tip, .spine-tick:hover .spine-tip, .spine-tick:focus-visible .spine-tip { color: var(--lv-ink); }
+.spine-tick:hover, .spine-tick:focus-visible { background: var(--plane-hover); outline: 0; }
 
 /* ---- a swipe's destination, named at its edge ---- */
 
@@ -706,10 +742,13 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
   :root { --target: 44px; }
 
   #app, #app[data-fold="folded"] { grid-template-columns: minmax(0, 1fr); }
-  #sidebar { display: none; grid-column: 1; box-shadow: none; }
+  #sidebar { display: none; grid-column: 1; }
+  #sidebar::after { display: none; }
   main { grid-column: 1; }
   #app[data-view="roster"] main { display: none; }
   #sidebar > .head .fold, .unfold { display: none !important; }
+  #sidebar > .head { height: 52px; }
+  #sidebar > .head .icon { width: var(--target); height: var(--target); }
 
   /* The sessions pane reads from the bottom: newest nearest the thumb, then
      new session, then the mark and commands. */
