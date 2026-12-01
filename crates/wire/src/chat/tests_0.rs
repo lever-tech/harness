@@ -620,6 +620,154 @@ fn a_thinking_mode_backend_gets_its_reasoning_field_on_every_reply() {
     }
     assert_eq!(before, after);
 }
+/// A target at `endpoint` serving `model`, with the Standard dialect's field.
+fn served(endpoint: &'static str, model: &'static str) -> Target<'static> {
+    Target {
+        endpoint,
+        model,
+        ..Target::default()
+    }
+}
+/// `messages` as the harness sends them. Only this path drops the state of a
+/// reply that came from another endpoint or model, so the field it recorded
+/// cannot follow the reply there.
+fn outgoing(to: &Target, messages: &[Message]) -> Request {
+    crate::request(
+        Wire::ChatCompletions,
+        to,
+        tool(),
+        messages,
+        &mut Urls::default(),
+        lh_testkit::sha256,
+    )
+    .unwrap()
+}
+/// `reply` as the harness records it: the endpoint and model that streamed it,
+/// and the hash of the request that came before it.
+fn recorded(to: &Target, before: &[Message], mut reply: Message) -> Message {
+    let first = outgoing(to, before);
+    let state = reply.provider_state.as_mut().unwrap();
+    (state.endpoint, state.model) = (to.endpoint.into(), to.model.into());
+    state.prefix = first.prefix;
+    reply
+}
+/// A reply's reasoning goes back under the name its server streamed it in: a
+/// server that streams `reasoning_content` may read only that back, so text
+/// sent as `reasoning` is dropped and the turn loses its own thinking.
+#[test]
+fn a_replies_reasoning_goes_back_under_the_field_its_server_streamed() {
+    let to = served("https://a", "m");
+    let before = [Message::text(Role::User, "go".into())];
+    // The stream carries its reasoning in one field, then answers.
+    let streamed = |field: &str| {
+        let mut delta = Map::new();
+        delta.insert(field.into(), Value::from("think"));
+        stream(&[
+            json!({"choices":[{"index":0,"delta":delta}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}),
+        ])
+    };
+
+    // A server that streamed `reasoning_content` gets it back, and nothing
+    // under `reasoning`.
+    let reply = recorded(&to, &before, decode(&streamed("reasoning_content")).unwrap().message);
+    let state = reply.provider_state.as_ref().unwrap();
+    assert_eq!(state.reasoning_field, Some(ReasoningField::ReasoningContent));
+    assert!(state.output.is_empty(), "the field alone is the state");
+    let body = outgoing(&to, &[before[0].clone(), reply]).body;
+    assert_eq!(body["messages"][1]["reasoning_content"], "think");
+    assert!(body["messages"][1].get("reasoning").is_none());
+
+    // A server that streamed `reasoning` reads it back unchanged.
+    let reply = recorded(&to, &before, decode(&streamed("reasoning")).unwrap().message);
+    let state = reply.provider_state.as_ref().unwrap();
+    assert_eq!(state.reasoning_field, Some(ReasoningField::Reasoning));
+    let body = outgoing(&to, &[before[0].clone(), reply]).body;
+    assert_eq!(body["messages"][1]["reasoning"], "think");
+    assert!(body["messages"][1].get("reasoning_content").is_none());
+
+    // A dialect with a field of its own wins over the recorded one, even
+    // where the server streamed the other name.
+    let opencode = Target {
+        reasoning: crate::request::reasoning(lh_core::model::Dialect::OpenCode),
+        ..served("https://a", "m")
+    };
+    let reply = recorded(&to, &before, decode(&streamed("reasoning")).unwrap().message);
+    let body = outgoing(&opencode, &[before[0].clone(), reply]).body;
+    assert_eq!(body["messages"][1]["reasoning_content"], "think");
+    assert!(body["messages"][1].get("reasoning").is_none());
+}
+/// The state of a reply holds only where it came from: another model or
+/// endpoint never streamed that name, so the text goes where every chat
+/// backend reads it.
+#[test]
+fn a_streamed_field_does_not_follow_a_reply_elsewhere() {
+    let to = served("https://a", "m");
+    let before = [Message::text(Role::User, "go".into())];
+    let reply = recorded(
+        &to,
+        &before,
+        decode(&stream(&[
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"think"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}),
+        ]))
+        .unwrap()
+        .message,
+    );
+    let history = [before[0].clone(), reply];
+
+    // The endpoint and model that streamed it read the field they streamed.
+    let body = outgoing(&to, &history).body;
+    assert_eq!(body["messages"][1]["reasoning_content"], "think");
+
+    // Another model, or another endpoint, gets the text under `reasoning`.
+    for elsewhere in [served("https://a", "n"), served("https://b", "m")] {
+        let body = outgoing(&elsewhere, &history).body;
+        assert_eq!(body["messages"][1]["reasoning"], "think");
+        assert!(body["messages"][1].get("reasoning_content").is_none());
+    }
+}
+/// A reply that streamed no details keeps the field name alone, and that is a
+/// state: it round-trips, and it holds only while the text it names is there
+/// to send.
+#[test]
+fn a_state_of_the_streamed_field_alone_round_trips_and_validates() {
+    let mut message = Message::text(Role::Assistant, "answer".into());
+    message.reasoning = Some("think".into());
+    let mut state = Replay::new(Wire::ChatCompletions, Vec::new());
+    state.reasoning_field = Some(ReasoningField::ReasoningContent);
+    message.provider_state = Some(state);
+    assert!(validate_replay(&message).is_ok());
+
+    let encoded = serde_json::to_value(&message).unwrap();
+    assert_eq!(encoded["provider_state"]["output"], json!([]));
+    assert_eq!(
+        encoded["provider_state"]["reasoning_field"],
+        "reasoning_content"
+    );
+    let round_tripped: Message = serde_json::from_value(encoded).unwrap();
+    assert_eq!(round_tripped, message);
+
+    // The name with no text under it is no state: nothing goes back.
+    let mut silent = message.clone();
+    silent.reasoning = None;
+    let mut blank = message.clone();
+    blank.reasoning = Some(String::new());
+    for rejected in [silent, blank] {
+        assert_eq!(
+            validate_replay(&rejected).unwrap_err().name(),
+            "IncompatibleContinuation"
+        );
+    }
+
+    // Nor is the text without a name.
+    let mut unnamed = message.clone();
+    unnamed.provider_state.as_mut().unwrap().reasoning_field = None;
+    assert_eq!(
+        validate_replay(&unnamed).unwrap_err().name(),
+        "IncompatibleContinuation"
+    );
+}
 #[test]
 fn reasoning_deltas_are_stored_and_replayed() {
     let d = fed(concat!(

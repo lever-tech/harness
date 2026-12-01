@@ -13,6 +13,11 @@ pub struct Replay {
     /// checks signed thinking against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    /// Chat only: the field the server streamed this reply's reasoning text
+    /// in, which is the one it reads the text back under. `None` when the
+    /// reply carried no text, or only structured details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<ReasoningField>,
 }
 impl Replay {
     /// `output` as `wire` decoded it, before it is recorded.
@@ -23,6 +28,29 @@ impl Replay {
             wire,
             model: String::new(),
             prefix: None,
+            reasoning_field: None,
+        }
+    }
+}
+/// The name a Chat Completions server streams a reply's reasoning text in, and
+/// reads it back under. Servers disagree: some read only `reasoning_content`
+/// and ignore text sent as `reasoning`, so a reply records the name it saw.
+/// Only names seen in the wild are representable: the name becomes a key in a
+/// request, and no free string may become one.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningField {
+    /// `reasoning`, the name most OpenAI-compatible servers use.
+    Reasoning,
+    /// `reasoning_content`, which some servers use instead.
+    ReasoningContent,
+}
+impl ReasoningField {
+    /// The key its JSON carries.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Reasoning => "reasoning",
+            Self::ReasoningContent => "reasoning_content",
         }
     }
 }
@@ -43,8 +71,9 @@ pub struct Message {
     pub reasoning: Option<String>,
     /// Assistant messages only: the seal, what the provider needs back as it
     /// came. Responses' output items, Claude's content blocks, or chat's
-    /// `reasoning_details` and call `extra_content`. It goes back only while it
-    /// still says what the message does (see `Wire::request`).
+    /// `reasoning_details`, call `extra_content`, and the field its reasoning
+    /// text was streamed in. It goes back only while it still says what the
+    /// message does (see `Wire::request`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_state: Option<Replay>,
     /// Tool messages only: what happened to the call. Never sent; the model
