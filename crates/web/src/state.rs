@@ -164,8 +164,11 @@ pub struct Row {
     pub depth: usize,
     /// Why it is where it is: `asking`, `failed`, `unseen`, `running`, `idle`.
     pub attention: &'static str,
-    /// Where it stands and of what, in one line.
+    /// Where it stands and of what, in one line: `state · detail`.
     pub summary: String,
+    /// Of what: the call it runs or asks about, what failed, or how its last
+    /// answer begins. Empty when there is nothing to say.
+    pub detail: String,
 }
 
 /// A prompt this page sent, until the owner settles it.

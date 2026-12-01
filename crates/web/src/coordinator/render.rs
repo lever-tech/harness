@@ -28,7 +28,7 @@ use lh_view::{
         Key, Zoom,
         lines::live::{format_load, phase_active, phase_label},
     },
-    roster::{label, news},
+    roster::{detail, label, news},
 };
 
 /// One approval waiting beneath the session on screen, with where it stands
@@ -465,6 +465,7 @@ impl Coordinator {
                 depth,
                 attention: attention(brief),
                 summary: news(brief),
+                detail: detail(brief).unwrap_or_default().into(),
             })
             .collect()
     }

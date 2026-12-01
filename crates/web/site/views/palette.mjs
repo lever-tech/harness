@@ -2,6 +2,8 @@
 // filter that narrows them, the best match nearest the filter. The draft is
 // hidden while it is open and is there again, as it was, when it closes.
 
+import { STATE_WORDS } from './sidebar.mjs';
+
 /** The themes a person can pick: the system's, or one of the two always. */
 const THEMES = [
   ['system', 'follow the system'],
@@ -53,8 +55,26 @@ export class PaletteView {
     this.items = [];
     this.listKey = null;
     this.selected = 0;
+    // The selection the list was last scrolled to: an exchange that leaves the
+    // rows as they were keeps the reading position the person put it at.
+    this.scrolledTo = null;
+    // Where Escape goes back to, for a list reached from another, and the list
+    // a chosen row opens, read by that open.
+    this.backTo = null;
+    this.pendingBack = null;
     // Where the caret was when the palette opened, to put it back.
     this.returnFocus = null;
+
+    // The way back to the commands a list was reached from, set before the
+    // heading that names the list itself.
+    this.back = document.createElement('button');
+    this.back.type = 'button';
+    this.back.id = 'palette-back';
+    this.back.className = 'path-back';
+    this.back.textContent = 'commands ›';
+    this.back.hidden = true;
+    this.back.addEventListener('click', () => this.open(null, 'commands'));
+    this.dom.paletteHeading.before(this.back);
 
     this.dom.sidebarCommands.addEventListener('click', () => this.open());
     this.dom.navCommands.addEventListener('click', () => this.open());
@@ -66,15 +86,28 @@ export class PaletteView {
       this.renderList();
     });
 
-    // The filter holds the caret, and the list answers to the arrows. The
-    // list reads upward from the filter, so up is the next match.
-    this.dom.palette.addEventListener('keydown', (event) => {
+    // Escape and Tab are the palette's wherever the caret is: element-scoped
+    // handlers left both dead as soon as a Tab had walked out of it. Escape
+    // goes back one level where there is one, and closes it at the top.
+    document.addEventListener('keydown', (event) => {
+      if (!this.isOpen()) return;
+
       if (event.key === 'Escape') {
         event.preventDefault();
-        this.close();
+        if (this.backTo !== null) this.open(null, this.backTo);
+        else this.close();
         return;
       }
 
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        this.stepFocus(event.shiftKey ? -1 : 1);
+      }
+    });
+
+    // The filter holds the caret, and the list answers to the arrows. The
+    // list reads upward from the filter, so up is the next match.
+    this.dom.palette.addEventListener('keydown', (event) => {
       const count = this.items.length;
 
       if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
@@ -118,16 +151,26 @@ export class PaletteView {
   open(ask = null, mode = ask ? 'ask' : 'commands') {
     if (!this.isOpen()) {
       this.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      // A list a chosen command opens is reached from the commands, and Escape
+      // there goes back to them; one the page opened on its own (the chip, a
+      // rewind's word) has nothing behind it and closes.
+      this.backTo = this.pendingBack;
+      this.pendingBack = null;
+    } else if (mode !== 'commands' && this.mode === 'commands') {
+      this.backTo = 'commands';
     }
+
+    if (mode === 'commands') this.backTo = null;
 
     this.mode = mode;
     this.ask = ask;
     this.items = [];
     this.listKey = null;
     this.selected = 0;
+    this.scrolledTo = null;
     this.dom.paletteQuery.value = ask?.text ?? '';
     this.dom.paletteQuery.placeholder = mode === 'commands' ? 'commands' : '';
-    setText(this.dom.paletteHeading, this.heading());
+    this.paintHeading();
 
     this.dom.draftView.hidden = true;
     this.dom.palette.hidden = false;
@@ -159,6 +202,9 @@ export class PaletteView {
     this.ask = null;
     this.items = [];
     this.listKey = null;
+    this.scrolledTo = null;
+    this.backTo = null;
+    this.pendingBack = null;
     this.dom.palette.hidden = true;
     this.dom.draftView.hidden = false;
     delete this.dom.app.dataset.palette;
@@ -178,6 +224,33 @@ export class PaletteView {
     if (this.mode === 'commands') return '';
 
     return this.mode;
+  }
+
+  /**
+   * Names the list, and keeps the way back to the commands it was reached
+   * from beside that name: `commands › effort`, the first part a control.
+   */
+  paintHeading() {
+    const name = this.heading();
+
+    setText(this.dom.paletteHeading, name);
+    this.back.hidden = !(this.backTo === 'commands' && name !== '');
+  }
+
+  /** Keeps Tab inside the palette: the page behind it is not what is open. */
+  stepFocus(step) {
+    const stops = [...this.dom.palette.querySelectorAll('button, input')].filter(
+      (node) => !node.disabled && node.offsetParent !== null,
+    );
+
+    if (stops.length === 0) return;
+
+    const at = stops.indexOf(document.activeElement);
+    const next = at < 0
+      ? (step > 0 ? 0 : stops.length - 1)
+      : (at + step + stops.length) % stops.length;
+
+    stops[next].focus();
   }
 
   /** Keeps what the rows say current while the palette is open. */
@@ -207,10 +280,12 @@ export class PaletteView {
     }
 
     if (this.mode === 'sessions') {
+      // The words are the sidebar's: one session's state is one vocabulary on
+      // the page. `detail` is what the state is about, without it.
       return (Array.isArray(state?.sessions) ? state.sessions : []).map((session) =>
         item(session.name, () => this.handlers.onSelectSession(session.id), {
-          now: session.attention === 'idle' ? '' : session.attention,
-          about: session.summary,
+          now: STATE_WORDS[session.attention] ?? '',
+          about: session.detail ?? '',
           state: session.attention,
         }),
       );
@@ -353,6 +428,8 @@ export class PaletteView {
 
     this.dom.paletteList.replaceChildren(frag);
     this.dom.paletteList.hidden = this.items.length === 0 && textAsk;
+    // New rows are new ground for the selection to be brought into view.
+    this.scrolledTo = null;
     this.paintSelection();
   }
 
@@ -388,7 +465,12 @@ export class PaletteView {
 
     if (active) {
       this.dom.paletteQuery.setAttribute('aria-activedescendant', active.id);
-      active.scrollIntoView({ block: 'nearest' });
+      // An exchange redraws the page many times while a turn streams: the list
+      // is scrolled for a move of the selection, never for a repaint.
+      if (this.scrolledTo !== this.selected) {
+        active.scrollIntoView({ block: 'nearest' });
+        this.scrolledTo = this.selected;
+      }
     } else {
       this.dom.paletteQuery.removeAttribute('aria-activedescendant');
     }
@@ -410,9 +492,15 @@ export class PaletteView {
 
     if (entry === null) return;
 
-    const opensList = this.mode === 'commands' && (entry.name === 'theme' || entry.name === 'go to session');
+    const fromCommands = this.mode === 'commands';
+    const opensList = fromCommands && (entry.name === 'theme' || entry.name === 'go to session');
 
     if (!opensList) this.close();
+    // Whatever this row opens is reached from the commands, where that is
+    // where it was chosen. It runs before it returns, so the open that follows
+    // is the one that reads this.
+    this.pendingBack = fromCommands ? 'commands' : null;
     entry.act();
+    this.pendingBack = null;
   }
 }
