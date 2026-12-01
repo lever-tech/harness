@@ -67,7 +67,7 @@ html { scrollbar-color: var(--lv-rule-hi) transparent; }
 }
 
 /* Code reads as typed. */
-code, pre, .call-head, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
+code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   font-variant-ligatures: none;
   font-feature-settings: "calt" 0, "liga" 0;
 }
@@ -353,7 +353,7 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 }
 
 .code-block pre { padding: 14px var(--hang); overflow-x: auto; }
-.code-block pre code { padding: 0; background: none; font-size: 13px; line-height: 1.65; color: var(--lv-body); }
+.code-block pre code { padding: 0; background: none; letter-spacing: 0; font-size: 13px; line-height: 1.6; color: var(--lv-body); }
 .code-lang { position: absolute; top: 4px; left: var(--hang); font-size: 12px; color: var(--lv-muted); }
 .code-block:has(.code-lang) pre { padding-top: 28px; }
 
@@ -413,14 +413,14 @@ summary:hover { color: var(--lv-ink); }
 details[open] > summary > .twisty { transform: rotate(90deg); }
 summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .block:is([data-kind="call"], [data-kind="agent"]) > details > summary { color: var(--lv-body); }
-.block[data-kind="call"] > details > summary .head { font: 400 13px/1.5 var(--lv-font-mono); letter-spacing: 0; }
+.block[data-kind="call"] > details > summary .head { font: 400 13px/1.6 var(--lv-font-mono); letter-spacing: 0; }
 .block[data-kind="failed"], .block[data-kind="failed"] > details > summary { color: var(--lv-fault); }
 
 .block-body-pre {
   margin: 2px 0 8px 22px;
   padding: 10px 14px;
   background: var(--lv-surface);
-  font: 400 12.5px/1.6 var(--lv-font-mono);
+  font: 400 13px/1.6 var(--lv-font-mono);
   letter-spacing: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -494,6 +494,11 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; }
+
+  /* The two decorative layers are the motion itself: frozen, the rail is a
+     stub under the command and the shine leaves its word transparent. */
+  [data-motion="rail"] > details > summary::after { display: none; }
+  [data-motion="shine"] > details > summary .head { background: none; color: var(--shine-base); }
 }
 
 /* ---- a turn's own line ---- */
@@ -600,7 +605,7 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
   max-height: 40vh;
   overflow: auto;
   background: var(--pane);
-  font: 400 13px/1.55 var(--lv-font-mono);
+  font: 400 13px/1.6 var(--lv-font-mono);
   letter-spacing: 0;
   color: var(--lv-ink);
   white-space: pre-wrap;
@@ -648,7 +653,7 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 
 .toolbar .left, .queue { display: flex; align-items: center; min-width: 0; }
 .toolbar .grow { min-width: 8px; }
-.sep { color: var(--lv-rule-control); padding: 0 6px; }
+.sep { color: var(--lv-muted); padding: 0 6px; }
 .sep.tight { padding: 0 6px 0 0; margin-left: -2px; }
 
 .chip { height: var(--target); padding: 0 8px; white-space: nowrap; }
@@ -658,8 +663,15 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 .doing { display: flex; gap: 8px; min-width: 0; overflow: hidden; padding: 0 12px; color: var(--lv-body); }
 .doing > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .doing > span:empty { display: none; }
-#connection { color: var(--lv-fault); }
-#app[data-connection="connecting"] #connection { color: var(--lv-muted); }
+/* The state word and the way back are read whole; only the detail gives way. */
+.doing > #connection { flex: none; min-width: auto; overflow: visible; }
+.doing > #reconnect { flex: none; }
+.doing > #transport, .doing > #notice { flex: 1 1 auto; }
+/* A `·` between two things said, so three items are not one run-on sentence. */
+.doing > span:not(:empty) ~ span:not(:empty)::before { content: "·"; margin-right: 8px; color: var(--lv-muted); }
+#connection, #nav-connection { color: var(--lv-fault); }
+#app[data-connection="connecting"] :is(#connection, #nav-connection) { color: var(--lv-muted); }
+#transport { color: var(--lv-muted); }
 .link { color: var(--lv-ink); text-decoration: underline; text-underline-offset: 3px; }
 .queue { font-variant-numeric: tabular-nums; }
 .queue .sq { width: 28px; }
@@ -733,8 +745,26 @@ summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overfl
 .path:not(:empty) + .filter { padding-left: 8px; }
 .kept { padding: 0 8px; }
 
-/* Phone only: sessions and commands, under the thumb. */
+/* Phone only: the connection when there is none, the sessions, and the
+   commands, under the thumb. The row sits outside the pane, so the roster
+   shows the connection too. */
 .nav { display: none; }
+
+@media (max-width: 720px) {
+  #app { grid-template-rows: minmax(0, 1fr) auto; }
+  #sidebar, main { grid-row: 1; }
+  .nav { grid-column: 1; grid-row: 2; }
+  #app[data-view="roster"] .nav { display: none; }
+  #app[data-view="roster"]:not([data-connection="online"]):not([data-palette="open"]) .nav { display: flex; }
+  #app[data-view="roster"] .nav > button { display: none; }
+
+  /* The state is read in the nav row only where the dock's own line is off the
+     screen: the roster hides the pane, the conversation keeps the dock. */
+  .net { display: none; align-items: center; gap: 8px; min-width: 0; }
+  #app[data-view="roster"]:not([data-connection="online"]):not([data-palette="open"]) .net { display: flex; }
+  .net #nav-connection { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .net .link { flex: none; }
+}
 
 /* ---- phone: the pane is the screen ---- */
 

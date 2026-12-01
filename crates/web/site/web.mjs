@@ -72,12 +72,22 @@ function syncHash(selected) {
   }
 }
 
-function lossSentence(kind, detail) {
-  if (kind === 'timeout') return 'stream timed out';
-  if (kind === 'limit') return 'line exceeded protocol limit';
-  if (detail) return `connection lost: ${detail}`;
+const LOSS_WORDS = {
+  status: 'connection lost',
+  gone: 'connection lost',
+  closed: 'connection lost',
+  write: 'connection lost',
+  silent: 'connection timed out',
+  handshake: 'connection timed out',
+  oversize: 'line exceeded protocol limit',
+  overflow: 'line exceeded protocol limit',
+  truncated: 'stream cut short',
+  malformed: 'stream not understood',
+};
 
-  return 'connection lost';
+/** What a loss says to the person: the raw detail stays in `#transport`'s title. */
+function lossSentence(kind) {
+  return LOSS_WORDS[kind] ?? 'connection lost';
 }
 
 const dom = {
@@ -141,6 +151,8 @@ const dom = {
   transport: byId('transport'),
   phase: byId('phase'),
   reconnect: byId('reconnect'),
+  navConnection: byId('nav-connection'),
+  navReconnect: byId('nav-reconnect'),
   continue: byId('continue'),
   steer: byId('steer'),
   stop: byId('stop'),
@@ -167,6 +179,7 @@ let transport = null;
 let state = null;
 let fatal = '';
 let flash = '';
+let flashDetail = '';
 let flashTimer = 0;
 let connectedGeneration = -1;
 let sightKey = NO_SIGHT;
@@ -254,6 +267,23 @@ function themeNow() {
   return theme === 'light' || theme === 'dark' ? theme : 'system';
 }
 
+/** The ground each theme paints, for the browser chrome, which reads no CSS. */
+const THEME_GROUND = { dark: '#000000', light: '#ffffff' };
+
+/**
+ * The `theme-color` metas name the ground the page is drawn on: a theme
+ * chosen in the palette wins over the scheme the metas carry.
+ */
+function syncThemeColor() {
+  const mode = themeNow();
+
+  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+    const scheme = mode === 'system' ? (meta.media.includes('dark') ? 'dark' : 'light') : mode;
+
+    meta.content = THEME_GROUND[scheme];
+  }
+}
+
 function setTheme(mode) {
   if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
   else delete document.documentElement.dataset.theme;
@@ -264,6 +294,7 @@ function setTheme(mode) {
   } catch {
     flashStatus('The theme holds for this page only: storage is restricted.');
   }
+  syncThemeColor();
 }
 
 const sidebarView = new SidebarView(dom, {
@@ -418,27 +449,15 @@ const paletteView = new PaletteView(dom, {
   onTheme: (mode) => setTheme(mode),
 });
 
-function initTheme() {
-  let saved = null;
-
-  try {
-    saved = localStorage.getItem(THEME_KEY);
-  } catch {
-    // Storage restricted: the system's theme, as with nothing saved.
-  }
-
-  if (saved === 'light' || saved === 'dark') {
-    document.documentElement.dataset.theme = saved;
-  }
-}
-
-function flashStatus(text) {
+function flashStatus(text, detail = '') {
   clearTimeout(flashTimer);
   flashTimer = 0;
   flash = text || '';
+  flashDetail = flash ? detail : '';
   if (flash) {
     flashTimer = setTimeout(() => {
       flash = '';
+      flashDetail = '';
       flashTimer = 0;
       schedule();
     }, FLASH_MS);
@@ -933,11 +952,18 @@ function draw() {
 
   const showReconnect = fatal !== '' || (conn === 'offline' && Boolean(transport));
 
-  setText(dom.connection, fatal || (CONNECTION_WORDS[conn] ?? ''));
+  const word = fatal || (CONNECTION_WORDS[conn] ?? '');
+
+  setText(dom.connection, word);
+  setText(dom.navConnection, word);
   setText(dom.notice, state?.notice ?? '');
   setText(dom.transport, flash);
-  setText(dom.reconnect, fatal !== '' ? 'reload' : 'reconnect');
-  dom.reconnect.hidden = !showReconnect;
+  // The engine's own words, for whoever asks what went wrong.
+  if (dom.transport.title !== flashDetail) dom.transport.title = flashDetail;
+  for (const button of [dom.reconnect, dom.navReconnect]) {
+    setText(button, fatal !== '' ? 'reload' : 'reconnect');
+    button.hidden = !showReconnect;
+  }
 
   sidebarView.render(state, refusals, drafts);
   paletteView.render(state);
@@ -962,13 +988,16 @@ function draw() {
 }
 
 // Global controls & shortcuts
-dom.reconnect.addEventListener('click', () => {
+function reconnectNow() {
   if (fatal !== '') {
     location.reload();
     return;
   }
   transport?.reconnect({ manual: true });
-});
+}
+
+dom.reconnect.addEventListener('click', reconnectNow);
+dom.navReconnect.addEventListener('click', reconnectNow);
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) transport?.resume();
@@ -1094,7 +1123,7 @@ window.addEventListener('resize', anchorTail);
 window.visualViewport?.addEventListener('resize', anchorTail);
 
 async function boot() {
-  initTheme();
+  syncThemeColor();
   schedule();
 
   try {
@@ -1143,7 +1172,7 @@ async function boot() {
       onLost: ({ kind, detail }) => {
         connectedGeneration = -1;
         dispatch({ type: 'lost' });
-        flashStatus(lossSentence(kind, detail));
+        flashStatus(lossSentence(kind), detail);
       },
       onUndeliverable: ({ lines }) => {
         flashStatus(`${lines} line${lines === 1 ? '' : 's'} unsent: stream closed`);

@@ -25,6 +25,12 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/web.css"),
     ),
     (
+        // The saved theme, applied before the first paint by a blocking script.
+        "/theme.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/theme.js"),
+    ),
+    (
         "/web.mjs",
         "text/javascript; charset=utf-8",
         include_bytes!("../../../../web/site/web.mjs"),
@@ -154,6 +160,34 @@ mod tests {
         assert!(font.starts_with("HTTP/1.1 200 OK\r\ncontent-type: font/woff2\r\n"));
         assert!(font.contains("font-src 'self';"));
         assert!(font.ends_with("\r\n\r\nwOF2"));
+    }
+
+    /// The saved theme is set by a plain script ahead of the stylesheets, and
+    /// that script is served with the page it belongs to.
+    #[cfg(feature = "web")]
+    #[test]
+    fn the_saved_theme_script_is_bundled_and_read_before_the_stylesheets() {
+        let (_, kind, _) = BUNDLED
+            .iter()
+            .find(|(name, _, _)| *name == "/theme.js")
+            .expect("the theme script");
+
+        assert_eq!(*kind, "text/javascript; charset=utf-8");
+
+        let (_, _, page) = BUNDLED
+            .iter()
+            .find(|(name, _, _)| *name == "/")
+            .expect("the page");
+        let page = String::from_utf8(page.to_vec()).expect("the page is UTF-8");
+        let script = page
+            .find("<script src=\"theme.js\"></script>")
+            .expect("the blocking theme script");
+        let sheet = page.find("<link rel=\"stylesheet\"").expect("a stylesheet");
+
+        assert!(
+            script < sheet,
+            "the saved theme is set before the first stylesheet"
+        );
     }
 
     #[test]
