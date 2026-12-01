@@ -103,6 +103,8 @@ impl<'a> Lines<'a> {
             Some(Kind::User(_)) => "you",
             Some(Kind::Text(_)) => "answer",
             Some(Kind::Thought(_)) => "thought",
+            // A child session is no process: a page shows its work as its own.
+            Some(Kind::Call(called)) if calls::is_agent(called) => "agent",
             Some(Kind::Call(_)) => "call",
             Some(Kind::Failure(_)) => "failed",
             Some(Kind::Edit(_)) => "note",
