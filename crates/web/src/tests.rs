@@ -109,6 +109,7 @@ fn brief(id: &str) -> Brief {
         id: id.into(),
         saved: true,
         name: None,
+        opening: None,
         profile: "default".into(),
         model: "m".into(),
         turns: 0,
@@ -537,6 +538,14 @@ fn a_page_is_online_only_once_the_owner_greeted_it_and_sent_the_list() {
     assert_eq!(answer["state"]["sessions"][0]["id"], SESSION);
     assert_eq!(answer["state"]["sessions"][0]["attention"], "idle");
     assert_eq!(answer["state"]["sessions"][0]["depth"], 0);
+
+    // A session is called by its first prompt, before it is named.
+    let prompted = Brief {
+        opening: Some("fix the retry loop".into()),
+        ..brief(SESSION)
+    };
+    let answer = page.down(&briefs(vec![prompted]));
+    assert_eq!(answer["state"]["sessions"][0]["name"], "fix the retry loop");
 }
 
 #[test]

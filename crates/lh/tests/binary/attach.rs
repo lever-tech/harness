@@ -4,10 +4,12 @@ use lh_session::{
     machine::Live,
     protocol::{Down, Event, Up},
     record::Record,
+    roster::Brief,
 };
 use lh_testkit::{HANG, Peer, TempDir, call, chat, response, tempdir, write};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     os::{
@@ -39,28 +41,31 @@ fn fixture(provider: &Peer) -> TempDir {
     root
 }
 
-/// The session the border means: it shows as much of an id as tells it
-/// from the others, six symbols at the least. The owner knows a session
-/// before its first message, when it has only a draft.
-fn whole(state: &Path, shown: &str) -> Option<String> {
-    if shown.len() < 6 {
-        return None;
-    }
-
+/// The session the border means: the border begins with what the session
+/// is called, as every client calls it (`roster::label`), and the owner
+/// knows a session before its first message, when it has only a draft.
+fn whole(state: &Path, border: &str) -> Option<String> {
     let mut connection = lh_daemon::client::open(&state.join("daemon.sock"), true).ok()?;
     connection.send(&Up::Watch).ok()?;
 
-    let depth = shown.matches('/').count();
     loop {
         let Ok(Down::Briefs { briefs }) = connection.events.recv_timeout(HANG) else {
             continue;
         };
-        let mut ids = briefs
+        let briefs: BTreeMap<String, Brief> = briefs
             .into_iter()
-            .map(|brief| brief.id)
-            .filter(|id| id.starts_with(shown) && id.matches('/').count() == depth);
+            .map(|brief| (brief.id.clone(), brief))
+            .collect();
 
-        let id = ids.next()?;
+        let called = |id: &&String| {
+            let label = lh_view::roster::label(&briefs, id);
+            let after = border.strip_prefix(label.as_str());
+
+            after.is_some_and(|after| after.is_empty() || after.starts_with(' '))
+        };
+        let mut ids = briefs.keys().filter(called);
+
+        let id = ids.next()?.clone();
         return ids.next().is_none().then_some(id);
     }
 }
@@ -381,8 +386,7 @@ impl Pty {
                 .rows
                 .iter()
                 .filter_map(|line| line.strip_prefix("─ "))
-                .filter_map(|line| line.split_whitespace().next())
-                .find_map(|shown| whole(state, shown));
+                .find_map(|border| whole(state, border));
             session.is_some()
         });
         session.unwrap()

@@ -385,6 +385,7 @@ mod tests {
             id: id.to_owned(),
             saved: true,
             name: None,
+            opening: None,
             profile: "p".to_owned(),
             model: "m".to_owned(),
             turns: 0,

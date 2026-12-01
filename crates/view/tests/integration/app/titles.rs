@@ -25,6 +25,44 @@ fn the_title_names_the_shown_session_before_its_brief_arrives() {
     assert_eq!(app.screen(0).title, "fix-login");
 }
 
+/// A session with no name is called by how its first prompt begins, in its
+/// title and in the list, and its id stays beside it there.
+#[test]
+fn an_unnamed_session_is_called_by_its_first_prompt() {
+    let mut app = following();
+    let prompted = Brief {
+        opening: Some("fix the retry loop".into()),
+        ..at(brief("root", 1), Phase::Thinking)
+    };
+    let child = Brief {
+        opening: Some("read the owner".into()),
+        ..at(brief("root/reader", 1), Phase::Thinking)
+    };
+    known(&mut app, vec![prompted, child.clone()], 0);
+    assert_eq!(app.screen(0).title, "fix the retry loop · thinking");
+
+    // An agent keeps the name the model gave it.
+    let briefs = [child].map(|brief| (brief.id.clone(), brief)).into();
+    assert_eq!(lh_view::roster::label(&briefs, "root/reader"), "reader");
+
+    // Before the list knows it, the view's own glance says it.
+    let mut app = following();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                opening: Some("from the view".into()),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    assert_eq!(app.screen(0).title, "from the view");
+}
+
 /// Owner updates change the title's state and the label uses the shown view's name first.
 #[test]
 fn the_title_follows_the_shown_sessions_name_and_state() {

@@ -11,7 +11,7 @@ use crate::{
 };
 use lh_core::{
     argv::Shell,
-    conversation::Role,
+    conversation::{Message, Role},
     error::Error,
     model::{CacheTtl, Effort},
     policy::Approval,
@@ -652,6 +652,10 @@ pub struct Launch {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Glance {
     pub name: Option<String>,
+    /// How the first prompt a turn took begins, of those with text: see
+    /// [`crate::roster::opening`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
     pub profile: String,
     pub model: String,
     pub effort: Option<Effort>,
@@ -734,6 +738,16 @@ impl Glance {
             Record::Message {
                 input: Some(taken), ..
             } => {
+                let prompt = self.queue.iter().find(|input| input.id == *taken);
+
+                // A prompt given back before a turn took it says nothing.
+                if self.opening.is_none()
+                    && let Some(prompt) = prompt
+                {
+                    let written = Message::written(&prompt.text, prompt.own);
+
+                    self.opening = crate::roster::opening(written);
+                }
                 self.queue.retain(|input| input.id != *taken);
             }
 
