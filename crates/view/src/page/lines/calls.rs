@@ -318,12 +318,17 @@ fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
     line
 }
 
+/// Whether `called` hands its task to a child session rather than a process.
+pub(crate) fn is_agent(called: &Called) -> bool {
+    matches!(called.call().tool(true), Ok(Tool::Agent(_)))
+}
+
 /// What a call's result says happened, where it is anything but a clean
 /// exit; and what the gate said of a call nothing ran.
 fn state(called: &Called) -> String {
     // A child is no process: its code says whether it answered at all, and
     // what it did not do is its own text.
-    let child = matches!(called.call().tool(true), Ok(Tool::Agent(_)));
+    let child = is_agent(called);
     let result = called.result.as_ref().and_then(|said| said.result.as_ref());
     let Some(result) = result else {
         return match gate(called) {

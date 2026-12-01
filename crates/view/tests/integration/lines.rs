@@ -220,6 +220,22 @@ fn agent() {
     assert_eq!(rows, ["review: check this"]);
 }
 
+/// A call to a child is named apart from a process, so a page can draw a
+/// child's work as its own; a call that is no agent's stays a call.
+#[test]
+fn an_agent_call_is_its_own_kind() {
+    let mirror = mirror(vec![
+        started(1),
+        call("agent", json!({"name": "review", "prompt": "check this"})),
+        call("shell", json!({"command": "ls"})),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    assert_eq!(lines.kind(&node(1, Part::Call(0))), "agent");
+    assert_eq!(lines.kind(&node(2, Part::Call(0))), "call");
+}
+
 /// MCP labels contain the server and tool, with the same termination facts.
 #[test]
 fn mcp() {
