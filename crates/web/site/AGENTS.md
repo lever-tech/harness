@@ -46,6 +46,8 @@ palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
      composer's place.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
      the views, plus history, theme and zoom.
+   - `theme.js`: the saved theme, applied by a blocking script before the
+     stylesheets so the first paint is already the person's choice.
 
 ## Visual rules
 
@@ -78,3 +80,6 @@ prevented`.
 - `tokens.css` `--lv-rule-control` | a ninth monochrome token beyond the brand
   set | WCAG 2.1 1.4.11 needs 3:1 for focus rings and control boundaries,
   which `--lv-rule-hi` does not reach on both grounds.
+- `tokens.css` `--lv-ask` | brand `#8f6520` light | 4.35:1 on
+  `--lv-surface-hi` (`#ebebeb`) fails AA for the 12px state word; raised to
+  `#7c5518`, 5.56:1 there and 6.63:1 on white.
