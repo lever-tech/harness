@@ -36,8 +36,9 @@ pub enum Action {
     Select { session: Option<String> },
     /// Which profiles a session can be of.
     Profiles,
-    /// Make a session of `profile` in `directory` on the owner's machine.
-    Create { profile: String, directory: String },
+    /// Make a session of the owner's default profile, in its home: what a
+    /// session runs on is changed in the session, never asked up front.
+    Create,
     /// Send `text` to `session`.
     Send { session: String, text: String },
     /// Ask for the number the file `name` of `session` is to be uploaded

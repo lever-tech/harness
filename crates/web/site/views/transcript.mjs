@@ -1,8 +1,10 @@
-// Conversation transcript: right-aligned prompts, folded work, editorial markdown, turn spine.
+// The conversation: prompts on the right, replies as prose, work as a tree
+// of folds, a turn's own line under it, and a spine of the prompts beside it.
+// Only the work in progress moves, and only at one place of it.
 
-import { icon, flashCheck } from '../icons.mjs';
+import { icon } from '../icons.mjs';
 import { renderMarkdown, MARKUP_MOST } from '../markdown.mjs';
-import { neighbor, WAITING_ATTENTION } from './roster.mjs';
+import { neighbor, WAITING_ATTENTION } from './sidebar.mjs';
 
 export const BLOCK_PREVIEW = 12_000;
 export const TAIL_SLACK = 24;
@@ -53,8 +55,14 @@ function readsBackwards() {
   return document.dir === 'rtl';
 }
 
-/** The kinds whose lines fold: a call, a thought, a work list, a list of them. */
-const FOLDING = new Set(['call', 'thought', 'work', 'group']);
+/** The kinds whose lines fold: a call, an agent, a thought, a work list, a list of them. */
+const FOLDING = new Set(['call', 'agent', 'thought', 'work', 'group']);
+
+/** How long a word a control says after it acted (`copied`) stands. */
+const SAID_MS = 1100;
+
+/** The kinds a tap on a phone shows the actions of. */
+const ACTING = new Set(['you', 'queued', 'answer', 'footer']);
 
 /**
  * Whether a block shows as a `<details>`: every group the log folds, and the
@@ -95,6 +103,28 @@ function previewPrompt(text) {
 
 function reducedMotion() {
   return matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** A word-labelled control: an item's own action, named for what it does. */
+function actButton(act, label) {
+  const button = document.createElement('button');
+
+  button.type = 'button';
+  button.dataset.act = act;
+  button.textContent = act;
+  button.setAttribute('aria-label', label);
+
+  return button;
+}
+
+/** Says `word` on `button` for a moment, then its own word again. */
+function say(button, word) {
+  const own = button.dataset.act;
+
+  button.textContent = word;
+  setTimeout(() => {
+    button.textContent = own;
+  }, SAID_MS);
 }
 
 /** The one range selected in `root`, as the text before each of its ends. */
@@ -181,6 +211,12 @@ export class TranscriptView {
     this.dom = dom;
     this.handlers = handlers;
     this.entries = new Map();
+    // The entry each drawn `<li>` is, for what is found by walking the page.
+    this.byLi = new WeakMap();
+    // The one block that moves, or null.
+    this.moving = null;
+    // The block a tap on a phone showed the actions of, or null.
+    this.touched = null;
     this.followTail = true;
     this.pendingScrollTop = null;
     this.restoringScroll = false;
@@ -226,6 +262,9 @@ export class TranscriptView {
       );
     }
 
+    // A tap on a phone shows what an item can do; a hover does on a desktop.
+    this.dom.transcript.addEventListener('pointerup', (event) => this.touch(event));
+
     // A horizontal swipe is the page's; everything else stays the browser's.
     this.dom.transcript.addEventListener('pointerdown', (event) => this.startSwipe(event));
     this.dom.transcript.addEventListener('pointermove', (event) => this.moveSwipe(event));
@@ -249,15 +288,15 @@ export class TranscriptView {
 
   /**
    * Takes the touch that may become a swipe. Anything the person was already
-   * doing — reading a choice, a scroller still holding content, an open dialog,
+   * doing — reading a choice, a scroller still holding content, the open palette,
    * the OS's own edge — leaves the gesture to whoever has it.
    */
   startSwipe(event) {
     if (this.swipe !== null) return;
     if (event.pointerType !== 'touch' || !event.isPrimary) return;
-    if (!matchMedia('(max-width: 760px)').matches) return;
+    if (!matchMedia('(max-width: 720px)').matches) return;
     if (this.dom.app.dataset.view !== 'conversation') return;
-    if (document.querySelector('dialog[open]') !== null) return;
+    if (this.dom.app.dataset.palette === 'open') return;
 
     const selection = document.getSelection();
 
@@ -397,6 +436,22 @@ export class TranscriptView {
     requestAnimationFrame(() => document.removeEventListener('click', swallow, { capture: true }));
   }
 
+  /** Shows the actions of the item a touch lifted on, and hides the last one's. */
+  touch(event) {
+    // A drag that became a swipe is the swipe's; a touch that did not move is a tap.
+    if (event.pointerType !== 'touch' || (this.swipe !== null && this.swipe.phase !== 'tracked')) return;
+    if (!(event.target instanceof Element) || event.target.closest('button, a')) return;
+
+    const block = event.target.closest('.block');
+    const next = block !== null && ACTING.has(block.dataset.kind) ? block : null;
+
+    if (next === this.touched) return;
+
+    this.touched?.removeAttribute('data-touched');
+    next?.setAttribute('data-touched', '');
+    this.touched = next;
+  }
+
   atTail() {
     const el = this.dom.transcript;
 
@@ -423,6 +478,8 @@ export class TranscriptView {
   /** Drops every drawn block and spine tick, keeping where the view must land. */
   clearBlocks() {
     this.entries.clear();
+    this.moving = null;
+    this.touched = null;
     this.dom.blocks.replaceChildren();
     this.dom.turnSpine.replaceChildren();
     this.dom.turnSpine.hidden = true;
@@ -435,6 +492,10 @@ export class TranscriptView {
   reset() {
     this.clearBlocks();
     this.pendingScrollTop = null;
+    // A session coming in is drawn where its history will be, not as an empty
+    // one: the mark is for a session known to have nothing said.
+    this.dom.app.dataset.empty = 'false';
+    this.dom.viewportWrap.hidden = false;
   }
 
   /**
@@ -481,9 +542,8 @@ export class TranscriptView {
     }
 
     if (!hasSession) {
-      // No session: the page itself is the empty state, and the dock is gone.
-      this.dom.app.dataset.empty = 'false';
-      this.dom.empty.hidden = false;
+      // A session not made yet has nothing said: the mark, and the composer.
+      this.dom.app.dataset.empty = 'true';
       this.dom.viewportWrap.hidden = true;
       this.dom.latest.hidden = true;
       return;
@@ -505,15 +565,14 @@ export class TranscriptView {
       return;
     }
 
-    const isEmpty = blocks.length === 0;
+    // Nothing drawn before the session says where its records begin is not
+    // nothing said: the mark waits for that.
+    const isEmpty = blocks.length === 0 && Boolean(state.ready);
 
-    // A session with nothing said yet is the dock's own state (see `web.css`):
-    // `#empty` belongs to no session at all.
     this.dom.app.dataset.empty = String(isEmpty);
-    this.dom.empty.hidden = true;
     this.dom.viewportWrap.hidden = isEmpty;
 
-    if (isEmpty) {
+    if (blocks.length === 0) {
       this.clearBlocks();
       this.dom.latest.hidden = true;
       return;
@@ -526,6 +585,8 @@ export class TranscriptView {
     const wasAtTail = visible && this.pendingScrollTop === null && (this.followTail || this.atTail());
 
     this.reconcileBlocks(blocks, readMarkdown, state.zoom);
+    this.paintMotion();
+    this.paintCopies();
     this.renderTurnSpine(blocks);
 
     if (!visible) {
@@ -627,6 +688,8 @@ export class TranscriptView {
       this.entries.delete(id);
     }
 
+    if (this.touched !== null && !this.touched.isConnected) this.touched = null;
+
     const containers = new Map();
 
     for (const item of plan) {
@@ -710,114 +773,16 @@ export class TranscriptView {
       fold: { open: false, manual: false },
     };
 
+    this.byLi.set(li, entry);
+
     if (block.kind === 'you' || block.kind === 'queued') {
-      const surface = document.createElement('div');
-      const actions = document.createElement('div');
-      const rewind = document.createElement('button');
-      const copy = document.createElement('button');
-
-      surface.className = 'prompt-surface';
-      actions.className = 'msg-actions';
-
-      rewind.type = 'button';
-      rewind.className = 'act-icon';
-      rewind.title = 'rewind';
-      rewind.setAttribute('aria-label', 'rewind');
-      rewind.append(icon('rewind'));
-      rewind.addEventListener('click', () => this.handlers.onRewindBlock(entry.id));
-
-      copy.type = 'button';
-      copy.className = 'act-icon';
-      copy.title = 'copy';
-      copy.setAttribute('aria-label', 'copy prompt');
-      copy.append(icon('copy'));
-      copy.addEventListener('click', () => {
-        void Promise.resolve(this.handlers.onCopyText(entry.lastText ?? '', entry.body)).then((result) => {
-          if (result === 'copied') flashCheck(copy, 'copy');
-        });
-      });
-
-      if (block.kind === 'you') actions.append(rewind);
-      actions.append(copy);
-      li.append(surface, actions);
-      entry.body = surface;
+      this.buildPrompt(entry, block);
     } else if (block.kind === 'answer') {
-      const body = document.createElement('div');
-      const more = document.createElement('button');
-      const actions = document.createElement('div');
-      const copy = document.createElement('button');
-
-      body.className = 'md';
-      more.type = 'button';
-      more.className = 'more-btn';
-      more.hidden = true;
-      more.addEventListener('click', () => {
-        entry.expanded = true;
-        entry.lastText = null;
-        this.handlers.onNeedRedraw();
-      });
-
-      actions.className = 'msg-actions';
-      copy.type = 'button';
-      copy.className = 'act-icon';
-      copy.title = 'copy response';
-      copy.setAttribute('aria-label', 'copy response');
-      copy.append(icon('copy'));
-      copy.addEventListener('click', () => {
-        void Promise.resolve(this.handlers.onCopyText(entry.lastText ?? '', entry.body)).then((result) => {
-          if (result === 'copied') flashCheck(copy, 'copy');
-        });
-      });
-
-      actions.append(copy);
-      li.append(body, more, actions);
-      entry.body = body;
-      entry.more = more;
+      this.buildAnswer(entry);
     } else if (folds(block)) {
-      const details = document.createElement('details');
-      const summary = document.createElement('summary');
-      const closed = icon('fold');
-      const unfolded = icon('unfold');
-      const head = document.createTextNode('');
-      const pre = document.createElement('pre');
-      const more = document.createElement('button');
-
-      details.className = 'block-details';
-      closed.classList.add('fold-mark', 'fold-closed');
-      unfolded.classList.add('fold-mark', 'fold-open');
-      pre.className = 'block-body-pre';
-      more.type = 'button';
-      more.className = 'more-btn';
-      more.hidden = true;
-      more.addEventListener('click', () => {
-        entry.expanded = true;
-        entry.lastText = null;
-        this.handlers.onNeedRedraw();
-      });
-
-      // The summary holds a mark and one text node, and the text node is the
-      // only text it has: `summary.textContent` is the block's own head.
-      summary.append(closed, unfolded, head);
-      details.append(summary, pre, more);
-      details.addEventListener('toggle', () => {
-        // A fold this page set is not the person's: only a change away from
-        // what was applied is one, and it is theirs from then on.
-        if (details.open === entry.applied) return;
-        entry.applied = details.open;
-        entry.fold = { open: details.open, manual: true };
-      });
-
-      li.append(details);
-      entry.details = details;
-      entry.summaryText = head;
-      entry.body = pre;
-      entry.more = more;
+      this.buildFold(entry);
     } else if (block.kind === 'footer') {
-      const stats = document.createElement('div');
-
-      stats.className = 'turn-stats';
-      li.append(stats);
-      entry.body = stats;
+      this.buildFooter(entry);
     } else {
       const line = document.createElement('div');
 
@@ -827,6 +792,189 @@ export class TranscriptView {
     }
 
     return entry;
+  }
+
+  /** A prompt: the person's words on the right, rewind and copy under them. */
+  buildPrompt(entry, block) {
+    const prompt = document.createElement('div');
+    const bubble = document.createElement('div');
+    const acts = document.createElement('div');
+    const copy = actButton('copy', 'copy prompt');
+
+    prompt.className = 'prompt';
+    bubble.className = 'bubble';
+    acts.className = 'acts';
+
+    if (block.kind === 'you') {
+      const rewind = actButton('rewind', 'rewind to before this prompt');
+
+      rewind.addEventListener('click', () => this.handlers.onRewindBlock(entry.id));
+      acts.append(rewind);
+    }
+
+    copy.addEventListener('click', () => this.copy(entry.lastText ?? '', bubble, copy));
+    acts.append(copy);
+    prompt.append(bubble, acts);
+    entry.li.append(prompt);
+    entry.body = bubble;
+  }
+
+  /** A reply: prose, as long as the page may hold, and copy under it. */
+  buildAnswer(entry) {
+    const body = document.createElement('div');
+    const acts = document.createElement('div');
+    const copy = actButton('copy', 'copy reply');
+
+    body.className = 'md';
+    acts.className = 'acts';
+    copy.addEventListener('click', () => this.copy(entry.lastText ?? '', body, copy));
+    acts.append(copy);
+    entry.li.append(body, this.moreButton(entry), acts);
+    entry.body = body;
+  }
+
+  /**
+   * Work: a summary that is the block's head and nothing else, what it holds
+   * under it, and the blocks it holds in a list of their own.
+   */
+  buildFold(entry) {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    const head = document.createElement('span');
+    const pre = document.createElement('pre');
+
+    details.className = 'block-details';
+    head.className = 'head';
+    pre.className = 'block-body-pre';
+
+    // The chevron has no text: `summary.textContent` is the block's own head.
+    summary.append(icon('twist'), head);
+    details.append(summary, pre, this.moreButton(entry));
+    details.addEventListener('toggle', () => {
+      // What moves follows what shows, whoever opened it.
+      this.paintMotion();
+      // A fold this page set is not the person's: only a change away from
+      // what was applied is one, and it is theirs from then on.
+      if (details.open === entry.applied) return;
+      entry.applied = details.open;
+      entry.fold = { open: details.open, manual: true };
+    });
+
+    entry.li.append(details);
+    entry.details = details;
+    entry.summaryText = head;
+    entry.body = pre;
+  }
+
+  /**
+   * A turn's own line: what it took and cost, on one line that never wraps,
+   * the reply's copy beside it, and the whole ledger under it on a click.
+   */
+  buildFooter(entry) {
+    const tele = document.createElement('div');
+    const line = document.createElement('button');
+    const copy = actButton('copy', 'copy reply');
+    const detail = document.createElement('pre');
+
+    tele.className = 'tele';
+    line.type = 'button';
+    line.className = 'tele-line';
+    line.setAttribute('aria-expanded', 'false');
+    detail.className = 'tele-detail';
+    detail.hidden = true;
+
+    line.addEventListener('click', () => {
+      detail.hidden = !detail.hidden;
+      line.setAttribute('aria-expanded', String(!detail.hidden));
+    });
+    copy.addEventListener('click', () => {
+      const reply = this.replyOf(entry.li);
+
+      if (reply !== null) this.copy(reply.lastText ?? '', reply.body, copy);
+    });
+
+    tele.append(line, copy);
+    entry.li.append(tele, detail);
+    entry.body = line;
+    entry.detail = detail;
+    entry.copy = copy;
+  }
+
+  /** `show all`, for a block longer than the page draws at first. */
+  moreButton(entry) {
+    const more = document.createElement('button');
+
+    more.type = 'button';
+    more.className = 'more-btn';
+    more.hidden = true;
+    more.addEventListener('click', () => {
+      entry.expanded = true;
+      entry.lastText = null;
+      this.handlers.onNeedRedraw();
+    });
+    entry.more = more;
+
+    return more;
+  }
+
+  copy(text, node, button) {
+    void Promise.resolve(this.handlers.onCopyText(text, node)).then((result) => {
+      if (result === 'copied' || result === 'selected') say(button, result);
+    });
+  }
+
+  /** The reply a turn's line is under: the last one since its prompt. */
+  replyOf(footer) {
+    for (let li = footer.previousElementSibling; li !== null; li = li.previousElementSibling) {
+      const kind = li.dataset.kind;
+
+      if (kind === 'answer') return this.byLi.get(li) ?? null;
+      if (kind === 'you' || kind === 'footer') return null;
+    }
+
+    return null;
+  }
+
+  /** A turn's line offers copy where its turn has a reply to copy. */
+  paintCopies() {
+    for (const entry of this.entries.values()) {
+      if (entry.kind === 'footer') entry.copy.hidden = this.replyOf(entry.li) === null;
+    }
+  }
+
+  /**
+   * Puts motion on the one block whose work is in progress where it shows:
+   * the last running block of the page, or, where it is open, the last
+   * running block inside it, down to the one whose work is out of sight. An
+   * agent and a folded list shine through their words; a tool's command has
+   * a rail under it.
+   */
+  paintMotion() {
+    let li = null;
+
+    for (const node of this.dom.blocks.children) {
+      if (node.dataset.active === 'true') li = node;
+    }
+
+    let entry = li === null ? null : this.byLi.get(li) ?? null;
+
+    while (entry?.details?.open && entry.children !== null) {
+      let inner = null;
+
+      for (const node of entry.children.children) {
+        if (node.dataset.active === 'true') inner = node;
+      }
+
+      if (inner === null) break;
+      entry = this.byLi.get(inner) ?? null;
+    }
+
+    const next = entry !== null && entry.details !== null ? entry : null;
+
+    if (this.moving !== null && this.moving !== next) delete this.moving.li.dataset.motion;
+    if (next !== null) next.li.dataset.motion = next.kind === 'call' ? 'rail' : 'shine';
+
+    this.moving = next;
   }
 
   paintBlock(entry, block, readMarkdown, zoomChanged) {
@@ -894,7 +1042,7 @@ export class TranscriptView {
 
       if (entry.lastHead !== head) {
         entry.lastHead = head;
-        if (entry.summaryText.data !== head) entry.summaryText.data = head;
+        setText(entry.summaryText, head);
       }
 
       this.applyFold(entry, block, zoomChanged);
@@ -913,6 +1061,14 @@ export class TranscriptView {
           setText(entry.more, `show all (${full.length.toLocaleString()} chars)`);
         }
       }
+      return;
+    }
+
+    if (block.kind === 'footer') {
+      setText(entry.body, block.head);
+      setText(entry.detail, block.text);
+      entry.body.disabled = block.text === '';
+      if (block.text === '') entry.detail.hidden = true;
       return;
     }
 

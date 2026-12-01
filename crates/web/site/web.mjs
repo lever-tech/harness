@@ -2,10 +2,10 @@
 
 import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Bridge } from './bridge.mjs';
-import { DraftStore } from './drafts.mjs';
-import { RosterView, neighbor } from './views/roster.mjs';
+import { DraftStore, NEW_SESSION } from './drafts.mjs';
+import { SidebarView, neighbor } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
-import { DockView } from './views/dock.mjs';
+import { ComposerView } from './views/composer.mjs';
 import { PaletteView } from './views/palette.mjs';
 
 const DRAFTS_KEY = `lh.drafts.v1:${location.pathname}`;
@@ -20,6 +20,9 @@ const UPLOAD_MAX = 8 * 1024 * 1024;
 
 /** How long a swipe's session is the only one a swipe may reach for. */
 const SWIPE_LAND_MS = 1500;
+
+/** Where one pane is the whole page, and the sidebar is a page of its own. */
+const NARROW = '(max-width: 720px)';
 
 const CONNECTION_WORDS = {
   offline: 'offline',
@@ -79,42 +82,30 @@ function lossSentence(kind, detail) {
 
 const dom = {
   app: byId('app'),
-  brandToggle: byId('brand-toggle'),
-  foldedTitle: byId('folded-title'),
-  foldedAsk: byId('folded-ask'),
-  railFold: byId('rail-fold'),
-  mobileRosterPalette: byId('mobile-roster-palette'),
+  sidebarCommands: byId('sidebar-commands'),
+  sidebarFold: byId('sidebar-fold'),
   newSessionOpen: byId('new-session-open'),
   roster: byId('roster'),
-  rosterEmpty: byId('roster-empty'),
   recovery: byId('recovery'),
   recoveryItems: byId('recovery-items'),
-  feedback: byId('feedback'),
-  connection: byId('connection'),
-  notice: byId('notice'),
-  transport: byId('transport'),
-  reconnect: byId('reconnect'),
-  zoomToggle: byId('zoom-toggle'),
-  themeToggle: byId('theme-toggle'),
-  paletteOpen: byId('palette-open'),
-  back: byId('back'),
-  conversationHeading: byId('conversation-heading'),
-  conversationSwitch: byId('conversation-switch'),
-  mobilePalette: byId('mobile-palette'),
-  empty: byId('empty'),
+  unfold: byId('unfold'),
+  unfoldAsks: byId('unfold-asks'),
   viewportWrap: byId('viewport-wrap'),
   transcript: byId('transcript'),
   windowHead: byId('window-head'),
   older: byId('older'),
   partial: byId('partial-note'),
   blocks: byId('blocks'),
+  fault: byId('fault'),
   turnSpine: byId('turn-spine'),
   swipePeek: byId('swipe-peek'),
   swipeName: byId('swipe-name'),
   swipeAbout: byId('swipe-about'),
-  dock: byId('dock'),
   latest: byId('latest'),
-  fault: byId('fault'),
+  composerShell: byId('composer-shell'),
+  contextBar: byId('context-bar'),
+  contextFill: byId('context-fill'),
+  draftView: byId('draft-view'),
   pending: byId('pending'),
   pendingText: byId('pending-text'),
   pendingNote: byId('pending-note'),
@@ -122,53 +113,49 @@ const dom = {
   refused: byId('refused'),
   refusedText: byId('refused-text'),
   dismissRefusal: byId('dismiss-refusal'),
-  composerShell: byId('composer-shell'),
-  contextFill: byId('context-fill'),
+  draftLimit: byId('draft-limit'),
   approval: byId('approval'),
   approvalTitle: byId('approval-title'),
-  approvalMeta: byId('approval-meta'),
-  approvalPrev: byId('approval-prev'),
-  approvalNext: byId('approval-next'),
-  approvalArguments: byId('approval-arguments'),
   approvalWhy: byId('approval-why'),
+  approvalArguments: byId('approval-arguments'),
   approvalLoads: byId('approval-loads'),
+  attachments: byId('attachments'),
+  mentionList: byId('mention-list'),
   composer: byId('composer'),
   draft: byId('draft'),
-  attachments: byId('attachments'),
+  toolbarLeft: byId('toolbar-left'),
   attachBtn: byId('attach-btn'),
   fileUpload: byId('file-upload'),
-  profileField: byId('profile-field'),
-  profileSelect: byId('profile-select'),
-  profileNext: byId('profile-next'),
-  effortField: byId('effort-field'),
-  effortSelect: byId('effort-select'),
-  effortNext: byId('effort-next'),
-  mentionList: byId('mention-list'),
-  slotSend: byId('slot-send'),
-  send: byId('send'),
-  slotApproval: byId('slot-approval'),
-  approvalDeny: byId('approval-deny'),
-  approvalAllow: byId('approval-allow'),
-  sessionMeta: byId('session-meta'),
+  settingsChip: byId('settings-chip'),
+  chipProfile: byId('chip-profile'),
+  chipSep: byId('chip-sep'),
+  chipEffort: byId('chip-effort'),
+  contextSep: byId('context-sep'),
+  context: byId('context'),
+  approvalQueue: byId('approval-queue'),
+  approvalPrev: byId('approval-prev'),
+  approvalMeta: byId('approval-meta'),
+  approvalNext: byId('approval-next'),
+  connection: byId('connection'),
+  notice: byId('notice'),
+  transport: byId('transport'),
   phase: byId('phase'),
-  draftLimit: byId('draft-limit'),
+  reconnect: byId('reconnect'),
   continue: byId('continue'),
   steer: byId('steer'),
   stop: byId('stop'),
-  dockCommands: byId('dock-commands'),
+  send: byId('send'),
+  approvalDeny: byId('approval-deny'),
+  approvalAllow: byId('approval-allow'),
   palette: byId('palette'),
-  paletteHeading: byId('palette-heading'),
-  paletteNotify: byId('palette-notify'),
-  paletteClose: byId('palette-close'),
-  paletteQuery: byId('palette-query'),
   paletteList: byId('palette-list'),
-  createDialog: byId('create-dialog'),
-  createClose: byId('create-close'),
-  createForm: byId('create-form'),
-  createProfile: byId('create-profile'),
-  createDirectory: byId('create-directory'),
-  createSubmit: byId('create-submit'),
-  createReason: byId('create-reason'),
+  paletteHeading: byId('palette-heading'),
+  paletteQuery: byId('palette-query'),
+  paletteKept: byId('palette-kept'),
+  paletteClose: byId('palette-close'),
+  back: byId('back'),
+  navAsks: byId('nav-asks'),
+  navCommands: byId('nav-commands'),
 };
 
 const clientId = makeClientId();
@@ -191,6 +178,10 @@ let saveDraftTimer = 0;
 let draftSaveFailed = false;
 let frame = 0;
 let wantedSession = hashSession();
+// The session the draft written with none selected is going to: null, or
+// `{ phase: 'making' }` while the owner makes it, then `{ phase: 'made',
+// session }` until it can take the draft. Its first send makes it.
+let opening = null;
 // A resize asked for the tail: the next draw re-anchors it (M3).
 let reflowTail = false;
 
@@ -256,39 +247,35 @@ async function copyText(text, fallbackNode) {
   }
 }
 
-function currentThemeIsLight() {
-  return (
-    document.documentElement.dataset.theme === 'light' ||
-    (!document.documentElement.dataset.theme && matchMedia('(prefers-color-scheme: light)').matches)
-  );
+/** The theme chosen: `light` or `dark` always, or `system` to follow it. */
+function themeNow() {
+  const theme = document.documentElement.dataset.theme;
+
+  return theme === 'light' || theme === 'dark' ? theme : 'system';
 }
 
-function syncThemeLabel() {
-  setText(dom.themeToggle, currentThemeIsLight() ? 'dark' : 'light');
-}
+function setTheme(mode) {
+  if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+  else delete document.documentElement.dataset.theme;
 
-function toggleTheme() {
-  const next = currentThemeIsLight() ? 'dark' : 'light';
-
-  document.documentElement.dataset.theme = next;
   try {
-    localStorage.setItem(THEME_KEY, next);
+    if (mode === 'light' || mode === 'dark') localStorage.setItem(THEME_KEY, mode);
+    else localStorage.removeItem(THEME_KEY);
   } catch {
-    // Storage restricted.
+    flashStatus('The theme holds for this page only: storage is restricted.');
   }
-  syncThemeLabel();
 }
 
-const rosterView = new RosterView(dom, {
+const sidebarView = new SidebarView(dom, {
   onSelect: (id) => selectSession(id),
-  onNewSession: () => paletteView.openCreate(),
+  onNewSession: () => startNewSession(),
   onBack: () => {
     // `display: none` resets scrollTop: keep the reading position first.
     snapshotCurrentSession();
     if (state?.selected && location.hash) {
       history.pushState({ view: 'roster' }, '', location.pathname + location.search);
     }
-    rosterView.showRoster(true);
+    sidebarView.showRoster(true);
     // The view switch hides the transcript and rewrites `#recovery`: draw now.
     schedule();
   },
@@ -308,7 +295,7 @@ const rosterView = new RosterView(dom, {
     if (item.kind === 'draft') {
       noteDraftSave(drafts.discard(item.session));
       // The roster can hold the draft of the session still selected behind it.
-      if (state?.selected === item.session) dockView.setDraftText('');
+      if (state?.selected === item.session) composerView.setDraftText('');
       schedule();
       return;
     }
@@ -345,10 +332,9 @@ const transcriptView = new TranscriptView(dom, {
   onSwipeSelect: (id) => selectBySwipe(id),
 });
 
-const dockView = new DockView(dom, {
+const composerView = new ComposerView(dom, {
   onDraftChange: (text, start, end) => {
-    if (!state?.selected) return;
-    const entry = drafts.touch(state.selected);
+    const entry = drafts.touch(state?.selected ?? NEW_SESSION);
 
     if (!entry) return;
     entry.draft = text;
@@ -357,7 +343,14 @@ const dockView = new DockView(dom, {
     scheduleDraftSave();
   },
   onSend: (text) => {
-    if (!state?.selected) return;
+    if (!state?.selected) {
+      // The first send of a new session makes it; the draft goes once it is there.
+      if (opening !== null) return;
+      opening = { phase: 'making' };
+      dispatch({ type: 'create' });
+      return;
+    }
+
     const target = state.selected;
 
     dispatch({ type: 'send', session: target, text }, { session: target, text });
@@ -391,31 +384,37 @@ const dockView = new DockView(dom, {
       schedule();
     }
   },
-  onOpenPalette: () => paletteView.open(),
+  onSettings: () => paletteView.open(null, 'settings'),
   onFiles: (files) => void onUploadFiles(files),
   onDetach: (id) => {
     if (!state?.selected) return;
     dispatch({ type: 'detach', session: state.selected, id });
   },
-  onSetting: (name, value) => dispatch({ type: 'run', name, arg: value }),
   onRecall: () => dispatch({ type: 'run', name: 'recall', arg: null }),
   onFlash: (text) => flashStatus(text),
 });
 
 const paletteView = new PaletteView(dom, {
   onRunCommand: (name, arg) => dispatch({ type: 'run', name, arg }),
-  onRequestProfiles: () => dispatch({ type: 'profiles' }),
-  onCreate: (profile, directory) => {
-    rosterView.showConversation();
-    dispatch({ type: 'create', profile, directory });
-  },
-  onToggleTheme: () => toggleTheme(),
-  onSessions: () => paletteView.openSessions(),
   onSelectSession: (id) => selectSession(id),
+  onNewSession: () => startNewSession(),
+  onStepSession: (way) => {
+    const next = neighbor(state?.sessions, state?.selected, way);
+
+    if (next !== null) selectSession(next.id);
+  },
   onNextPrompt: () => transcriptView.jumpPrompt('next'),
   onPreviousPrompt: () => transcriptView.jumpPrompt('prev'),
   onFoldAll: () => transcriptView.setAllFolds(false),
   onUnfoldAll: () => transcriptView.setAllFolds(true),
+  onFoldSidebar: () => sidebarView.toggleSidebar(),
+  onNotifications: () => {
+    void Notification.requestPermission().then((answer) => {
+      flashStatus(answer === 'granted' ? 'notifications on' : 'notifications not allowed');
+    });
+  },
+  themeNow,
+  onTheme: (mode) => setTheme(mode),
 });
 
 function initTheme() {
@@ -424,15 +423,12 @@ function initTheme() {
   try {
     saved = localStorage.getItem(THEME_KEY);
   } catch {
-    // Storage restricted; fall back to system color-scheme.
+    // Storage restricted: the system's theme, as with nothing saved.
   }
 
   if (saved === 'light' || saved === 'dark') {
     document.documentElement.dataset.theme = saved;
   }
-  syncThemeLabel();
-
-  dom.themeToggle.addEventListener('click', () => toggleTheme());
 }
 
 function flashStatus(text) {
@@ -498,30 +494,103 @@ function snapshotCurrentSession() {
     entry.scrollTop = dom.transcript.scrollTop;
     entry.followTail = transcriptView.followTail;
   }
-  if (!dockView.activeQuestion) {
+  if (!composerView.activeQuestion) {
     entry.start = dom.draft.selectionStart ?? entry.start;
     entry.end = dom.draft.selectionEnd ?? entry.end;
   }
   scheduleDraftSave();
 }
 
-function focusConversationHeading() {
-  if (!matchMedia('(max-width: 760px)').matches) return;
+/** On a phone, the page that just opened takes the caret at its top. */
+function focusConversation() {
+  if (!matchMedia(NARROW).matches) return;
 
-  dom.conversationHeading.focus({ preventScroll: true });
+  dom.transcript.focus({ preventScroll: true });
 }
 
 function selectSession(id) {
   snapshotCurrentSession();
   wantedSession = id;
-  rosterView.showConversation();
+  sidebarView.showConversation();
   if (id) {
     const hash = `#${encodeURIComponent(id)}`;
 
     if (location.hash !== hash) history.pushState({ session: id }, '', hash);
   }
   dispatch({ type: 'select', session: id });
-  focusConversationHeading();
+  focusConversation();
+}
+
+/**
+ * The page of a session not made yet: nothing selected, the draft written for
+ * it, and the composer. The first send makes the session.
+ */
+function startNewSession() {
+  snapshotCurrentSession();
+  wantedSession = null;
+  sidebarView.showConversation();
+  if (location.hash) history.pushState({ view: 'new' }, '', location.pathname + location.search);
+  if (state?.selected) dispatch({ type: 'select', session: null });
+  else schedule();
+  dom.draft.focus({ preventScroll: true });
+}
+
+/**
+ * Hands the draft written with no session to the session made for it: it
+ * is that session's now, and the new-session row holds nothing.
+ */
+function adoptNewDraft(session) {
+  const text = drafts.get(NEW_SESSION)?.draft ?? '';
+  const entry = drafts.touch(session);
+
+  if (entry === null) return;
+
+  entry.draft = text;
+  entry.start = text.length;
+  entry.end = text.length;
+  noteDraftSave(drafts.discard(NEW_SESSION));
+}
+
+/**
+ * Moves a new session's first prompt along: the session it asked for is made
+ * and can take it, or it is not, and the draft stays the person's.
+ */
+function advanceOpening(next, prevSelected) {
+  if (opening === null) return false;
+
+  if (next.connection !== 'online') {
+    opening = null;
+    return false;
+  }
+
+  if (opening.phase === 'making') {
+    if (prevSelected === null && next.selected !== null) {
+      opening = { phase: 'made', session: next.selected };
+    } else if (!next.creating) {
+      // The owner did not make it: its notice says why.
+      opening = null;
+      return false;
+    }
+  }
+
+  if (opening?.phase !== 'made') return false;
+
+  if (next.selected !== opening.session) {
+    opening = null;
+    return false;
+  }
+
+  if (!next.ready || next.pending) return false;
+
+  const target = opening.session;
+  const text = dom.draft.value;
+
+  opening = null;
+  if (text.trim() === '') return false;
+
+  dispatch({ type: 'send', session: target, text }, { session: target, text });
+
+  return true;
 }
 
 let swipeTarget = null;
@@ -559,7 +628,10 @@ async function onUploadFiles(files) {
     // an id nobody is looking at.
     const session = state?.selected ?? null;
 
-    if (session === null) return;
+    if (session === null) {
+      flashStatus('A file goes to a session: send the first prompt, then attach it.');
+      return;
+    }
     if (!(file instanceof Blob) || file.size === 0) continue;
     if (file.size > UPLOAD_MAX) {
       flashStatus(`${file.name}: larger than 8 MiB`);
@@ -647,7 +719,7 @@ function apply(answer, sent) {
     }
     flushDraftSave();
     if (state.selected === sent.session) {
-      dockView.setDraftText('');
+      composerView.setDraftText('');
     }
   }
 
@@ -665,22 +737,29 @@ function apply(answer, sent) {
       flushDraftSave();
     }
     if (state.selected === answer.withdrawn.session) {
-      dockView.setDraftText(answer.withdrawn.text);
+      composerView.setDraftText(answer.withdrawn.text);
     }
   }
 
   if (next.selected !== prevSelected) {
     transcriptView.reset();
     syncHash(next.selected);
-    if (next.selected) {
-      const entry = drafts.get(next.selected);
 
-      dockView.setDraftText(entry?.draft ?? '', entry?.start ?? 0, entry?.end ?? 0);
+    // The session made for the new-session draft takes it.
+    if (opening?.phase === 'making' && prevSelected === null && next.selected !== null) {
+      adoptNewDraft(next.selected);
+    }
+
+    const entry = drafts.get(next.selected ?? NEW_SESSION);
+
+    composerView.setDraftText(entry?.draft ?? '', entry?.start ?? 0, entry?.end ?? 0);
+
+    if (next.selected) {
       transcriptView.followTail = entry ? entry.followTail : true;
       transcriptView.pendingScrollTop =
         entry && !entry.followTail && typeof entry.scrollTop === 'number' ? entry.scrollTop : null;
-      rosterView.showConversation();
-      focusConversationHeading();
+      sidebarView.showConversation();
+      focusConversation();
     } else {
       transcriptView.followTail = true;
       transcriptView.pendingScrollTop = null;
@@ -697,16 +776,19 @@ function apply(answer, sent) {
   }
 
   // The session on screen left the list: the roster is where its text is held.
-  if (prevSelected && next.selected === null) {
+  // A person who opened a new session left nothing; the list still holds it.
+  const left = Array.isArray(next.known) && !next.known.includes(prevSelected);
+
+  if (prevSelected && next.selected === null && left) {
     const heldDraft = (drafts.get(prevSelected)?.draft ?? '') !== '';
     const kept = next.recovered?.session === prevSelected;
     const refused = refusals.has(prevSelected);
 
-    if (heldDraft || kept || refused) rosterView.showRoster();
+    if (heldDraft || kept || refused) sidebarView.showRoster();
   }
 
   if (answer.insert) {
-    dockView.insertAtCaret(answer.insert);
+    composerView.insertAtCaret(answer.insert);
   }
 
   if (answer.ask) {
@@ -733,6 +815,10 @@ function apply(answer, sent) {
   scheduleWarmthTick();
   schedule();
   syncSight(false);
+
+  // A new session's first prompt goes as soon as its session can take it:
+  // that send is an exchange of its own, which draws everything after it.
+  if (advanceOpening(next, prevSelected)) return;
 
   // Deep-link resolution is last: `insert`, `ask`, `sendUp` and `reconnect`
   // of the exchange that brought the page online are already on their way, so
@@ -842,43 +928,30 @@ function draw() {
     : (state?.connection ?? (transport ? 'offline' : 'connecting'));
 
   dom.app.dataset.connection = conn;
+  dom.app.dataset.zoom = state?.zoom ?? '';
 
-  const connText = fatal || (CONNECTION_WORDS[conn] ?? '');
-  const noticeText = state?.notice ?? '';
   const showReconnect = fatal !== '' || (conn === 'offline' && Boolean(transport));
 
-  setText(dom.connection, connText);
-  setText(dom.notice, noticeText);
+  setText(dom.connection, fatal || (CONNECTION_WORDS[conn] ?? ''));
+  setText(dom.notice, state?.notice ?? '');
   setText(dom.transport, flash);
   setText(dom.reconnect, fatal !== '' ? 'reload' : 'reconnect');
   dom.reconnect.hidden = !showReconnect;
-  dom.feedback.dataset.fault = String(Boolean(fatal) || conn === 'offline' || conn === 'incompatible');
-  dom.feedback.dataset.empty = String(!connText && !noticeText && !flash && !showReconnect);
 
-  dom.zoomToggle.hidden = !state?.selected;
-  if (state?.zoom) {
-    const label = `zoom: ${state.zoom}`;
-
-    setText(dom.zoomToggle, state.zoom);
-    if (dom.zoomToggle.getAttribute('aria-label') !== label) {
-      dom.zoomToggle.setAttribute('aria-label', label);
-      dom.zoomToggle.title = `${label} · cycle`;
-    }
-  }
-
-  rosterView.render(state, refusals, drafts);
+  sidebarView.render(state, refusals, drafts);
   paletteView.render(state);
   transcriptView.render(state, readMarkdown);
 
   const selected = state?.selected ?? null;
   const noSlot = Boolean(selected) && !drafts.canHold(selected);
 
-  dockView.render(
+  composerView.render(
     state,
     selected ? refusals.get(selected) ?? '' : '',
     formatRetry(),
     fatal !== '',
     noSlot,
+    opening !== null,
   );
 
   if (reflowTail) {
@@ -888,9 +961,6 @@ function draw() {
 }
 
 // Global controls & shortcuts
-dom.zoomToggle.addEventListener('click', () => dispatch({ type: 'run', name: 'zoom', arg: null }));
-// The conversation's own title is the way to the sessions, not to a menu.
-dom.conversationSwitch.addEventListener('click', () => paletteView.openSessions());
 dom.reconnect.addEventListener('click', () => {
   if (fatal !== '') {
     location.reload();
@@ -929,18 +999,14 @@ window.addEventListener('popstate', () => {
   if (next) {
     if (next !== state?.selected) {
       wantedSession = next;
-      rosterView.showConversation();
+      sidebarView.showConversation();
       dispatch({ type: 'select', session: next });
     }
     return;
   }
-  rosterView.showRoster();
+  sidebarView.showRoster();
   schedule();
 });
-
-function dialogOpen() {
-  return document.querySelector('dialog[open]') !== null;
-}
 
 /** Whether a key belongs to the field it was typed in, and to nothing else. */
 function inField(node) {
@@ -954,17 +1020,17 @@ function inField(node) {
 function approvalKey(event) {
   const active = document.activeElement;
 
-  if (dialogOpen() || inField(active)) return false;
-  if (!dom.approval.contains(active) && !dom.slotApproval.contains(active)) return false;
+  if (paletteView.isOpen() || inField(active)) return false;
+  if (!dom.approval.contains(active) && active !== dom.approvalAllow && active !== dom.approvalDeny) return false;
 
   if (event.key === 'y' || event.key === 'n') {
     event.preventDefault();
-    dockView.submitApproval(event.key === 'y');
+    composerView.submitApproval(event.key === 'y');
     return true;
   }
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     event.preventDefault();
-    dockView.pageApproval(event.key === 'ArrowLeft' ? 'prev' : 'next');
+    composerView.pageApproval(event.key === 'ArrowLeft' ? 'prev' : 'next');
     return true;
   }
 
@@ -979,13 +1045,13 @@ document.addEventListener('keydown', (event) => {
   }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
     // On the narrow pane there is one column: folding it would blank the page.
-    if (!matchMedia('(min-width: 761px)').matches) return;
+    if (matchMedia(NARROW).matches) return;
     event.preventDefault();
-    rosterView.toggleSidebar();
+    sidebarView.toggleSidebar();
     return;
   }
 
-  if (event.defaultPrevented || dialogOpen()) return;
+  if (event.defaultPrevented || paletteView.isOpen()) return;
 
   // The approval answers to y, n and the two arrows while it holds the caret.
   if (approvalKey(event)) return;
@@ -1011,7 +1077,6 @@ document.addEventListener('keydown', (event) => {
 
   // A bare slash is the way to the prompt from anywhere on the page.
   if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey && !typing) {
-    if (!state?.selected) return;
     event.preventDefault();
     dom.draft.focus();
   }
@@ -1038,9 +1103,16 @@ async function boot() {
     return;
   }
 
-  dockView.setDraftLimit(bridge.draftLimit);
+  composerView.setDraftLimit(bridge.draftLimit);
   paletteView.setCommands(bridge.commands);
   drafts.load(bridge.draftLimit);
+
+  // A page that opens on no session opens on the draft written for a new one.
+  if (!wantedSession) {
+    const entry = drafts.get(NEW_SESSION);
+
+    composerView.setDraftText(entry?.draft ?? '', entry?.start ?? 0, entry?.end ?? 0);
+  }
 
   transport = new Transport({
     base: new URL('./', document.baseURI),

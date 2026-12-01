@@ -55,9 +55,9 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/markdown.mjs"),
     ),
     (
-        "/views/roster.mjs",
+        "/views/sidebar.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/views/roster.mjs"),
+        include_bytes!("../../../../web/site/views/sidebar.mjs"),
     ),
     (
         "/views/transcript.mjs",
@@ -65,9 +65,9 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/views/transcript.mjs"),
     ),
     (
-        "/views/dock.mjs",
+        "/views/composer.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/views/dock.mjs"),
+        include_bytes!("../../../../web/site/views/composer.mjs"),
     ),
     (
         "/views/palette.mjs",

@@ -22,20 +22,22 @@ const fill = (page, id, value) => page.js(`(() => {
   field.value = ${JSON.stringify(value)};
   field.dispatchEvent(new Event('input', {bubbles:true}));
 })()`);
-const roster = '#roster button';
+const roster = '#roster .row';
 const active = `document.querySelector(${JSON.stringify(roster + '[aria-current=true]')})`;
 const allow = '#approval-allow';
 const view = pane => `document.getElementById('app').dataset.view === ${JSON.stringify(pane)}`;
-const createOpen = 'document.getElementById("create-dialog").open';
 const visible = id => `document.getElementById(${JSON.stringify(id)}).checkVisibility()`;
+const paletteOpen = `!document.getElementById('palette').hidden`;
+const newSessionCurrent = `document.getElementById('new-session-open').getAttribute('aria-current') === 'true'`;
+// The one control of the composer's action slot that shows.
+// A finished turn's reply is copied from the telemetry line that closes it.
+const copyReply = '#blocks > .block[data-kind="footer"] .tele [data-act="copy"]';
+const slot = `[...document.querySelectorAll('#dock .slot > button')].filter(button => button.checkVisibility())`;
 
+// A new session is a blank composer: nothing is made until its first send.
 async function createSession(page) {
-  assert.equal(await page.js(createOpen), false);
-  assert.equal(await page.js(visible('create-form')), false, 'closed setup is not visible');
   await page.click('#new-session-open');
-  await page.wait(`${createOpen} && ${enable('create-submit')}`);
-  await page.click('#create-submit');
-  await page.wait(`${view('conversation')} && !${createOpen} && ${visible('composer')} && !${active}`);
+  await page.wait(`${view('conversation')} && ${newSessionCurrent} && ${visible('draft')} && !${active}`);
 }
 
 async function checkViewport(page) {
@@ -50,11 +52,13 @@ async function checkComposer(page) {
     const frame = dock.getBoundingClientRect();
     const input = document.getElementById('draft');
     const draft = input.getBoundingClientRect();
-    const send = document.getElementById('send').getBoundingClientRect();
-    return !transcript.contains(input) && dock.contains(input) &&
-      draft.height >= 44 && send.height >= 44 &&
+    const shown = ${slot};
+    const send = shown.length === 1 ? shown[0].getBoundingClientRect() : null;
+    const target = matchMedia('(max-width: 720px)').matches ? 44 : 34;
+    return !transcript.contains(input) && dock.contains(input) && send !== null &&
+      draft.height >= 20 && send.height >= target && send.width >= target &&
       draft.top >= frame.top && Math.max(draft.bottom, send.bottom) <= Math.min(frame.bottom, innerHeight);
-  })()`), true, 'the composer is visible in the dock below the transcript');
+  })()`), true, 'the composer is visible in the dock below the transcript, its one action a full target');
 }
 
 // The dock holds the draft and what is running while a person reads back, and
@@ -75,7 +79,7 @@ async function checkPinned(page) {
       away: transcript.scrollTop + transcript.clientHeight < transcript.scrollHeight,
       outside: !transcript.contains(document.getElementById('dock')) &&
         !transcript.contains(document.getElementById('draft')) && dock.top >= frame.bottom - 1,
-      draft: shown('draft'), send: shown('send'), stop: shown('stop'),
+      draft: shown('draft'), stop: shown('stop'), send: shown('send'),
       phase: shown('phase'), latest: shown('latest'),
     };
   })()`);
@@ -83,8 +87,8 @@ async function checkPinned(page) {
   assert.equal(pinned.away, true, 'the reading position is away from the tail');
   assert.equal(pinned.outside, true, 'the dock stands outside and below the transcript');
   assert.equal(pinned.draft, true, 'the draft stays in reach away from the tail');
-  assert.equal(pinned.send, true, 'Send stays in reach away from the tail');
-  assert.equal(pinned.stop, true, 'Stop stays in reach away from the tail');
+  assert.equal(pinned.stop, true, 'Stop, the one action of a running turn, stays in reach away from the tail');
+  assert.equal(pinned.send, false, 'and Send shares its place, so it is not drawn beside it');
   assert.equal(pinned.phase, true, 'the phase stays in reach away from the tail');
   assert.equal(pinned.latest, true, 'the way back to the latest is above the dock');
 
@@ -104,6 +108,8 @@ async function checkPinned(page) {
   assert.equal(after.top, before, 'typing keeps the reading position');
   assert.equal(after.draft.endsWith('typed while reading back'), true, 'the fake keyboard reaches the native draft');
   assert.equal(after.latest, true, 'typing does not take the page to the tail');
+  assert.deepEqual(await page.js(`${slot}.map(button => button.id)`), ['send'],
+    'once a running turn has a draft, its one action is to send it, to wait behind the turn');
   await fill(page, 'draft', '');
 }
 
@@ -132,9 +138,11 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   const desktop = await direct();
   await desktop.wait(online);
   assert.equal(await desktop.js(visible('connection')), false);
-  assert.equal(await desktop.js(visible('composer')), false);
+  assert.equal(await desktop.js(visible('empty')), true, 'a page with nothing open shows the mark');
+  assert.equal(await desktop.js(visible('draft')), true, 'and the composer, where a new session starts');
+  assert.equal(await desktop.js(newSessionCurrent), true, 'the new-session row is the one on screen');
   await createSession(desktop);
-  assert.equal(await desktop.js(visible('roster-pane')), true);
+  assert.equal(await desktop.js(visible('sidebar')), true);
   await checkViewport(desktop);
   assert.equal(await desktop.js(`document.querySelectorAll(${JSON.stringify(roster)}).length`), 0);
   await fill(desktop, 'draft', 'A single handheld prompt');
@@ -154,24 +162,25 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   let mobile = await viaProxy();
   await mobile.wait(online);
   await mobile.wait(`document.querySelector(${JSON.stringify(roster)})`);
-  assert.equal(await mobile.js(visible('roster-pane')), true);
+  assert.equal(await mobile.js(visible('sidebar')), true);
   assert.equal(await mobile.js(visible('conversation-pane')), false);
-  assert.equal(await mobile.js(visible('mobile-roster-palette')), true,
-    'the roster offers the command palette where the roster is the page');
-  await mobile.click('#mobile-roster-palette');
-  await mobile.wait(`document.getElementById('palette').open`);
+  assert.equal(await mobile.js(visible('sidebar-commands')), true,
+    'the sessions page offers the command palette where it is the page');
+  await mobile.click('#sidebar-commands');
+  await mobile.wait(paletteOpen);
   assert.equal(await mobile.js(`document.getElementById('palette-list').textContent.includes('theme')`), true,
-    'the palette the roster opens lists the theme command');
+    'the palette the sessions page opens lists the theme command');
+  await checkViewport(mobile);
   await mobile.click('#palette-close');
-  await mobile.wait(`!document.getElementById('palette').open`);
+  await mobile.wait(`!(${paletteOpen}) && ${view('roster')} && ${visible('sidebar')}`);
   await mobile.click(roster);
-  await mobile.wait(`${active} && document.activeElement.id === 'conversation-heading'`);
+  await mobile.wait(`${active} && document.activeElement.id === 'transcript'`);
   assert.equal(await mobile.js(`(() => {
     // A waiting count may stand in front of the name, and nothing else may.
     const title = document.title.replace(/^\\(\\d+\\) /, '');
-    return title === document.getElementById('conversation-heading').textContent + ' · lever harness';
+    return title === ${active}.querySelector('.title').textContent + ' · lever harness';
   })()`), true, 'the tab names the conversation under the harness');
-  assert.equal(await mobile.js(visible('roster-pane')), false);
+  assert.equal(await mobile.js(visible('sidebar')), false);
   await checkViewport(mobile);
   const first = await mobile.js(active + '.dataset.session');
   await mobile.wait(contains('blocks', 'First fixture chunk.'));
@@ -249,7 +258,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.click('#back');
   assert.equal(await mobile.js(`document.activeElement === ${active}`), true);
   await createSession(mobile);
-  await mobile.wait("document.activeElement.id === 'conversation-heading'");
+  await mobile.wait("document.activeElement.id === 'draft'");
   assert.equal(await mobile.js('document.getElementById("draft").value'), '');
   await fill(mobile, 'draft', 'Permission workflow');
   await mobile.wait(enable('send'));
@@ -263,16 +272,19 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   })()`), true, 'streamed assistant text is a message and the tool appears after it');
   await mobile.wait(`document.getElementById('phase').dataset.active === 'true'`);
   assert.deepEqual(await mobile.js(`(() => {
-    const call = getComputedStyle(document.querySelector('.block[data-kind="call"][data-active="true"] summary'), '::after');
-    const phase = getComputedStyle(document.getElementById('phase'), '::before');
+    const call = document.querySelector('.block[data-kind="call"][data-active="true"]');
+    const moving = [...document.querySelectorAll('[data-motion]')];
+    const mark = moving.length === 1 ? moving[0] : null;
+    const rail = mark === null ? null : getComputedStyle(mark.querySelector(':scope > details > summary'), '::after');
     return {
-      callAnimation: call.animationName,
-      callSquare: call.content !== 'none' && parseFloat(call.width) > 0,
-      phaseAnimation: phase.animationName,
-      phaseSquare: phase.content !== 'none' && parseFloat(phase.width) > 0,
+      one: moving.length,
+      at: mark !== null && (mark === call || mark.contains(call)),
+      motion: mark?.dataset.motion ?? null,
+      animated: rail !== null && rail.animationName !== 'none',
+      still: [...document.querySelectorAll('#sidebar *')].every(node => getComputedStyle(node).animationName === 'none'),
     };
-  })()`), {callAnimation: 'none', callSquare: true, phaseAnimation: 'none', phaseSquare: true},
-  'a call in flight and an active phase are each marked by a static square, and nothing moves');
+  })()`), {one: 1, at: true, motion: 'rail', animated: true, still: true},
+  'the call in flight is the one thing that moves, and nothing in the sidebar does');
   await mobile.js(`(() => {
     const transcript = document.getElementById('transcript');
     transcript.scrollTop = 80;
@@ -298,12 +310,12 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   assert.equal(await mobile.js(`(() => {
     const dock = document.getElementById('dock');
     const approval = document.getElementById('approval');
-    const stop = document.getElementById('stop');
     const box = approval.getBoundingClientRect();
-    return dock.contains(approval) && !approval.contains(stop) && dock.contains(stop) &&
-      stop.checkVisibility() && stop.closest('form') === null &&
+    const answers = ${slot}.map(button => button.id).join(' ');
+    const outside = ['approval-deny', 'approval-allow'].every(id => document.getElementById(id).closest('form') === null);
+    return dock.contains(approval) && answers === 'approval-deny approval-allow' && outside &&
       box.top >= 0 && box.bottom <= innerHeight;
-  })()`), true, 'the approval is docked above the shared composer, in reach, and Stop stays reachable in the dock');
+  })()`), true, 'the approval is docked in the composer, in reach, its answers the action slot and outside any form');
   await checkViewport(mobile);
 
   // Repainting an approval whose text has not changed keeps that text, and a
@@ -355,12 +367,12 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait(`!${visible('latest')}`);
   await checkComposer(mobile);
 
-  await mobile.click('.block[data-kind="you"] .msg-actions [aria-label="rewind"]');
-  await mobile.wait(`document.getElementById('palette').open && document.getElementById('palette-list').textContent.includes('back to before:')`);
+  await mobile.click('.block[data-kind="you"] .acts [data-act="rewind"]');
+  await mobile.wait(`${paletteOpen} && document.getElementById('palette-list').textContent.includes('back to before:')`);
   assert.equal(await mobile.js('document.getElementById("draft").value'), 'keep this draft on the first session',
     'asking about a rewind leaves the draft where it was');
   await mobile.click('#palette-close');
-  await mobile.wait(`!document.getElementById('palette').open`);
+  await mobile.wait(`!(${paletteOpen}) && document.getElementById('draft').checkVisibility()`);
   assert.equal(await mobile.js(contains('blocks', 'A single handheld prompt')), true,
     'a rewind nobody confirmed leaves the prompt in the conversation');
 
@@ -508,18 +520,20 @@ async function checkLocalRecovery(page, owner) {
   await page.click('#recovery-items [data-kind="draft"] button[data-act=discard]');
   await page.wait(`!${visible('recovery')}`);
 
-  // A session nothing was sent to is in no list, and its draft is the way back.
+  // A session nothing was sent to is not made yet: its draft is the
+  // new-session row's, held there and no text to recover.
   await back();
   await createSession(page);
   await fill(page, 'draft', 'Created but not sent');
   await page.wait(enable('send'));
   await page.click('#back');
-  await page.wait(`${visible('recovery')} && ${openShown} === 1`);
-  await page.click('#recovery-items [data-kind="draft"] button[data-act=open]');
-  await page.wait(`${view('conversation')} && document.getElementById('draft').value === 'Created but not sent'`);
-  await page.click('#back');
-  await page.click('#recovery-items [data-kind="draft"] button[data-act=discard]');
-  await page.wait(`!${visible('recovery')}`);
+  assert.equal(await page.js(visible('recovery')), false, 'a draft for a session not made yet is held by its row');
+  await choose(kept.id);
+  assert.equal(await page.js('document.getElementById("draft").value'), kept.value);
+  await back();
+  await createSession(page);
+  await page.wait(`document.getElementById('draft').value === 'Created but not sent'`);
+  await fill(page, 'draft', '');
 }
 
 const root = await fs.mkdtemp(join(tmpdir(), 'lh-web-smoke-'));
@@ -811,12 +825,25 @@ try {
   // A session has a row once it has said something.
   const grouped = await wide.js(active + '.dataset.session');
 
-  const zoomName = () => wide.js(`document.getElementById('zoom-toggle').textContent`);
+  // The palette, its best match the row on the filter.
+  const paletteRun = async name => {
+    await wide.click('#sidebar-commands');
+    await wide.wait(paletteOpen);
+    await fill(wide, 'palette-query', name);
+    await wide.wait(`document.querySelector('#pal-opt-0') !== null`);
+    assert.equal(await wide.js(`document.querySelector('#pal-opt-0 .name').textContent`), name,
+      "the palette offers the page's own command");
+    assert.equal(await wide.js(`document.getElementById('palette-list').lastElementChild.id`), 'pal-opt-0',
+      'the best match sits nearest the filter');
+    await wide.click('#pal-opt-0');
+    await wide.wait(`!(${paletteOpen})`);
+  };
+  const zoomName = () => wide.js(`document.getElementById('app').dataset.zoom`);
   const zoomTo = async name => {
     for (let step = 0; step < 4 && (await zoomName()) !== name; step += 1) {
       const before = await zoomName();
-      await wide.click('#zoom-toggle');
-      await wide.wait(`document.getElementById('zoom-toggle').textContent !== ${JSON.stringify(before)}`);
+      await paletteRun('zoom');
+      await wide.wait(`document.getElementById('app').dataset.zoom !== ${JSON.stringify(before)}`);
       await wide.js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
     }
     assert.equal(await zoomName(), name);
@@ -863,17 +890,6 @@ try {
       work.querySelectorAll('.group-children > .block').length === 2;
   })()`), true, 'closing it puts every call away and keeps them where they are');
 
-  const paletteRun = async name => {
-    await wide.click('#palette-open');
-    await wide.wait(`document.getElementById('palette').open`);
-    await fill(wide, 'palette-query', name);
-    await wide.wait(`document.querySelector('#palette-list .palette-item') !== null`);
-    assert.equal(await wide.js(`document.querySelector('#palette-list .palette-item span').textContent`), name,
-      "the palette offers the page's own command");
-    await wide.click('#palette-list .palette-item');
-    await wide.wait(`!document.getElementById('palette').open`);
-  };
-
   await zoomTo('everything');
   await paletteRun('fold all');
   assert.equal(await wide.js(`(() => {
@@ -887,34 +903,32 @@ try {
 
   // ── A title that is the way to the sessions, and the sessions themselves ──
   stage = 'session switcher';
-  await wide.click('#palette-open');
-  await wide.wait(`document.getElementById('palette').open`);
+  await wide.click('#sidebar-commands');
+  await wide.wait(paletteOpen);
   await fill(wide, 'palette-query', 'go to session');
-  await wide.click('#palette-list .palette-item');
-  await wide.wait(`document.getElementById('palette').open &&
-    document.getElementById('palette-heading').textContent === 'sessions'`);
+  await wide.click('#pal-opt-0');
+  await wide.wait(`${paletteOpen} && document.getElementById('palette-heading').textContent === 'sessions'`);
   assert.equal(await wide.js(`document.querySelectorAll('#palette-list .palette-item').length`),
     await wide.js(`document.querySelectorAll(${JSON.stringify(roster)}).length`),
-    'the switcher lists every session the roster does, in its order');
-  assert.deepEqual(await wide.js(`(() => {
+    'the switcher lists every session the sidebar does');
+  assert.equal(await wide.js(`(() => {
     const rows = [...document.querySelectorAll(${JSON.stringify(roster)})];
-    const items = [...document.querySelectorAll('#palette-list .palette-item')];
-    return items.map((item, index) => ({
-      id: item.dataset.session === rows[index].dataset.session,
-      name: item.firstChild.textContent === rows[index].querySelector('.session-name').textContent,
-    }));
-  })()`).then(rows => rows.every(row => row.id && row.name)), true,
-  'each row in the switcher is the session in the roster, by id and by name');
+    const items = [...document.querySelectorAll('#palette-list .palette-item')]
+      .sort((a, b) => Number(a.dataset.index) - Number(b.dataset.index));
+    return items.every((item, index) =>
+      item.querySelector('.name').textContent === rows[index].querySelector('.title').textContent);
+  })()`), true, 'each row in the switcher is the session in the sidebar, in its order');
   const switched = await wide.js(`(() => {
-    const item = document.querySelectorAll('#palette-list .palette-item')[0];
-    return {id: item.dataset.session, name: item.firstChild.textContent};
+    const row = document.querySelector(${JSON.stringify(roster)});
+    return {id: row.dataset.session, name: row.querySelector('.title').textContent};
   })()`);
-  await wide.click('#palette-list .palette-item:nth-child(1)');
-  await wide.wait(`!document.getElementById('palette').open`);
+  assert.equal(await wide.js(`document.querySelector('#pal-opt-0 .name').textContent`), switched.name);
+  await wide.click('#pal-opt-0');
+  await wide.wait(`!(${paletteOpen})`);
   await wide.wait(`${active}?.dataset.session === ${JSON.stringify(switched.id)}`);
-  assert.equal(await wide.js(`document.getElementById('conversation-heading').textContent`), switched.name,
+  assert.equal(await wide.js(`${active}.querySelector('.title').textContent`), switched.name,
     'choosing a session in the switcher opens it');
-  await wide.js(`document.querySelector('#roster button[data-session=${JSON.stringify(grouped)}]').click()`);
+  await wide.js(`document.querySelector('#roster .row[data-session=${JSON.stringify(grouped)}]').click()`);
   await wide.wait(`${active}?.dataset.session === ${JSON.stringify(grouped)}`);
 
   // ── A file from the device: attached, detached, attached and sent ──
@@ -974,7 +988,7 @@ try {
   })()`;
   // A short frame, so a prompt can be the first line of what is read.
   await wide.js(`(() => {
-    document.getElementById('transcript').style.cssText = 'flex:0 0 auto;height:180px';
+    document.getElementById('transcript').style.cssText = 'flex:0 0 auto;height:120px';
   })()`);
   await wide.js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
   await wide.js(`(() => {
@@ -1033,28 +1047,19 @@ try {
   stage = 'row marks and copy';
   await fill(wide, 'draft', 'a draft the row shows');
   await wide.wait(`document.getElementById('draft').value === 'a draft the row shows'`);
-  await wide.wait(`document.querySelector(${JSON.stringify(roster + '[aria-current=true]')})?.title.startsWith('draft · ')`);
-  assert.deepEqual(await wide.js(`(() => {
-    const row = document.querySelector(${JSON.stringify(roster + '[aria-current=true]')});
-    const mark = row.querySelector('.st-sq[data-draft="true"]');
-    return {
-      shown: mark !== null && mark.checkVisibility(),
-      label: (row.getAttribute('aria-label') ?? '').includes('draft'),
-      title: row.title.startsWith('draft · '),
-      square: mark === null ? '' : getComputedStyle(mark).width,
-    };
-  })()`), {shown: true, label: true, title: true, square: '4px'},
-  'a row with a draft says so, in a 4px mark and in words');
+  await wide.wait(`${active}?.querySelector('.word-state').textContent === 'draft'`);
+  assert.equal(await wide.js(`${active}.querySelector('.word-state').checkVisibility()`), true,
+    'a row with a draft says so in its word');
 
   await call('Browser.grantPermissions', {origin: new URL(address).origin,
     permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite']});
-  await wide.js(`document.querySelector('#roster button[data-session=${JSON.stringify(first)}]').click()`);
+  await wide.js(`document.querySelector('#roster .row[data-session=${JSON.stringify(first)}]').click()`);
   await wide.wait(contains('blocks', 'First fixture chunk.'));
-  await wide.click('.block[data-kind="answer"] .msg-actions [aria-label="copy response"]');
+  await wide.click(copyReply);
   await wide.wait(`/^copied \\d+ lines$/.test(document.getElementById('transport').textContent)`);
-  await wide.js(`document.querySelector('#roster button[data-session=${JSON.stringify(grouped)}]').click()`);
+  await wide.js(`document.querySelector('#roster .row[data-session=${JSON.stringify(grouped)}]').click()`);
   await wide.wait(`${active}?.dataset.session === ${JSON.stringify(grouped)}`);
-  await wide.click('.block[data-kind="answer"] .msg-actions [aria-label="copy response"]');
+  await wide.click(copyReply);
   await wide.wait(`/^copied \\d+ chars$/.test(document.getElementById('transport').textContent)`);
 
   // ── Keys: another session, the composer, and the prompt written before ──
@@ -1078,11 +1083,11 @@ try {
   await fill(wide, 'draft', '');
   await wide.js(`document.getElementById('draft').setSelectionRange(0,0)`);
   await wide.press('ArrowUp', 0, 'ArrowUp');
-  await wide.wait(`document.getElementById('palette').open`);
+  await wide.wait(paletteOpen);
   assert.equal(await wide.js(`document.getElementById('palette-heading').textContent.startsWith('recall')`), true,
     'up in an empty prompt asks for a prompt written before');
   await wide.click('#palette-close');
-  await wide.wait(`!document.getElementById('palette').open`);
+  await wide.wait(`!(${paletteOpen})`);
   await wide.close();
 
   // ── A horizontal swipe, on a touch-emulated narrow page of its own ──
@@ -1096,21 +1101,11 @@ try {
   const at = order.indexOf(first);
   assert.ok(at >= 0 && order.length >= 3, 'the sessions a swipe can reach');
   const nextId = order[(at + 1) % order.length];
-  const nameOf = id => touch.js(`document.querySelector('#roster button[data-session=${JSON.stringify(id)}]').querySelector('.session-name').textContent`);
+  const nameOf = id => touch.js(`document.querySelector('#roster .row[data-session=${JSON.stringify(id)}] .title').textContent`);
   const nowShowing = `${active}?.dataset.session`;
-  await touch.click(`#roster button[data-session=${JSON.stringify(first)}]`);
+  await touch.click(`#roster .row[data-session=${JSON.stringify(first)}]`);
   await touch.wait(`${nowShowing} === ${JSON.stringify(first)}`);
-  await touch.wait(`document.activeElement.id === 'conversation-heading'`);
-
-  // The heading's own text is the session's name, and the name is a control.
-  assert.equal(await touch.js(`document.getElementById('conversation-heading').textContent`),
-    await nameOf(first), 'the heading names the session and nothing else');
-  await touch.click('#conversation-switch');
-  await touch.wait(`document.getElementById('palette').open &&
-    document.getElementById('palette-heading').textContent === 'sessions'`);
-  await touch.click('#palette-close');
-  await touch.wait(`!document.getElementById('palette').open`);
-  assert.equal(await touch.js(nowShowing), first, 'the title opens the sessions, and choosing none changes none');
+  await touch.wait(`document.activeElement.id === 'transcript'`);
 
   await fill(touch, 'draft', 'a draft that outlives a swipe');
   await touch.wait(`document.getElementById('draft').value === 'a draft that outlives a swipe'`);
@@ -1135,7 +1130,7 @@ try {
   await touch.wait(`${nowShowing} === ${JSON.stringify(nextId)}`);
   assert.equal(await touch.js(`document.getElementById('swipe-peek').hidden`), true,
     'the peek goes with the gesture that showed it');
-  assert.equal(await touch.js(`document.getElementById('conversation-heading').textContent`), await nameOf(nextId),
+  assert.equal(await touch.js(`document.title.replace(/^\\(\\d+\\) /, '')`), await nameOf(nextId) + ' · lever harness',
     'the conversation the swipe landed on names itself');
 
   await touch.touch({type:'touchStart', x:60, y:320});
@@ -1162,9 +1157,19 @@ try {
   await touch.js('new Promise(settle => setTimeout(settle, 300))');
   assert.equal(await touch.js(nowShowing), first, 'a drag inside a line that pans sideways is the line\'s, not the page\'s');
 
-  await touch.touch({type:'touchStart', x:8, y:320});
-  await touch.touch({type:'touchMove', x:60, y:320});
-  await touch.touch({type:'touchMove', x:160, y:320});
+  // A row at the edge that no sideways scroller reaches: a drag over one is
+  // that scroller's to pan, and its overscroll the browser's.
+  const edgeY = await touch.js(`(() => {
+    const frame = document.getElementById('transcript').getBoundingClientRect();
+    for (let y = Math.ceil(frame.top) + 8; y < frame.bottom - 8; y += 8) {
+      if (!document.elementFromPoint(8, y)?.closest('pre, .table-scroll')) return y;
+    }
+    return null;
+  })()`);
+  assert.ok(edgeY !== null, 'some row of the edge is the page\'s own');
+  await touch.touch({type:'touchStart', x:8, y:edgeY});
+  await touch.touch({type:'touchMove', x:60, y:edgeY});
+  await touch.touch({type:'touchMove', x:160, y:edgeY});
   assert.equal(await touch.js(`document.getElementById('swipe-peek').hidden`), true,
     'a drag from the very edge belongs to the OS, so no session is named');
   await touch.touch({type:'touchEnd'});

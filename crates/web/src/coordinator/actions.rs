@@ -109,17 +109,17 @@ impl Coordinator {
         }
     }
 
-    /// A session of `profile`, in `directory` on the owner's machine: empty
-    /// is the owner's home, and a path is a directory that is there.
-    pub(super) fn create(&mut self, profile: String, directory: String) {
+    /// A session of the owner's default profile, in its home: the empty
+    /// profile and directory are the owner's to fill.
+    pub(super) fn create(&mut self) {
         if self.creating.is_some() {
             self.notice = Some("a session is already being made".into());
             return;
         }
         self.creating = self.tagged("made", |tag| Up::Create {
             tag,
-            profile,
-            directory,
+            profile: String::new(),
+            directory: String::new(),
             shells: Vec::new(),
             auto: false,
         });
