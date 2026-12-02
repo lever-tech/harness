@@ -319,7 +319,18 @@ fn agents<'a>(tree: &'a Tree, at: At<'a>) -> Vec<Result<Found<'a>>> {
     let lh_yaml::Value::List(items) = &agents.node.value else {
         return Vec::new();
     };
-    let named = items.iter().map(|node| tree.profile(agents.inside(node)));
+    items
+        .iter()
+        .filter_map(|node| agent_profile(tree, agents.inside(node)).map(|at| tree.profile(at)))
+        .collect()
+}
 
-    named.collect()
+/// What an `agents` entry names: the entry itself, or the profile a
+/// `{profile, name}` record selects. A record that names no profile says
+/// nothing here: `read::inspect` says so once, as its own field.
+fn agent_profile<'a>(tree: &'a Tree, at: At<'a>) -> Option<At<'a>> {
+    match scalar(at.node) {
+        Some(_) => Some(at),
+        None => profile_field(tree, at, "profile"),
+    }
 }

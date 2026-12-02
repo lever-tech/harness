@@ -95,7 +95,12 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
     `input: stdin`. A session keeps the shells its profile named when it began, and an agent has the
     shells of its own profile. `--shell [NAME=]VALUE` where a new session begins, or where a fork's
     copy begins, says where one runs instead, that shell's or the first one's, and changes no
-    record.
+    record. An `agents` entry is a profile it may start, named or shadowed under a name of this
+    profile's own: `agents: [crew/lead, {profile: helpers/builder, name: builder}]`. The name is
+    what this profile's model is told, calls, and reads back; the profile behind it is what runs,
+    and is nowhere in what that model sees. A shadow is one profile's business: another profile
+    naming the same entry starts it by its own name, and the graph, the cycle check and `lh config
+    check` all walk the profile behind the name.
 11. **Files.** A rule file, skill directory or script is a path relative to the file that names
     it. The person's own files are those under the directory of their root file. A file included
     from outside it is foreign, and confined to its own directory: its paths and its includes

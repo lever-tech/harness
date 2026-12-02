@@ -27,7 +27,7 @@ fields!(PROFILE {
     hidden: "boolean" => "Default false: leaves the profile out of the listing; by name, and as an agent, it is still reachable.",
     tool_descriptions: "name or {mcp, agent}" => "Files replacing the tools' descriptions; a shell's is its record's `description`.",
     mcp: "[SERVER or {server, tools, name}...]" => "Selected servers and optional tool patterns; absent servers grant nothing.",
-    agents: "[PROFILE...]" => "Profiles this model may start; cycles are refused.",
+    agents: "[PROFILE or {profile, name}...]" => "Profiles this model may start, each by name or under a name of this profile's own; cycles are refused.",
     policy: "POLICY name or record" => "Ordered whole-call rules per tool; default allows agent calls.",
     shells: "[SHELL or {shell, name, target}...]" => "The shells, at most 16, each a tool of its name, in the order written. Default: one, `shell`; `[]` for none.",
     mounts: "{NAME: PATH...}" => "Named host directories: the model reads them, you send their files.",
@@ -98,6 +98,11 @@ fields!(SELECTION {
     name: "NAME" => "Visible name; required for an inline server.",
 });
 
+fields!(AGENT_SELECTION {
+    profile: "PROFILE name" => "Required profile selection.",
+    name: "NAME" => "Visible name, shown and started by this profile alone; default the profile's own name.",
+});
+
 fields!(THEME {
     text: "LOOK" => "What the model says; its colors are those of every role that names none.",
     prompt: "LOOK" => "What you wrote: a prompt in the history, the draft.",
@@ -135,6 +140,7 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("MCP selection", SELECTION),
     ("Shell", SHELL),
     ("Shell selection", SHELL_SELECTION),
+    ("Agent selection", AGENT_SELECTION),
     ("Theme", THEME),
     ("Look", LOOK),
 ];

@@ -113,17 +113,50 @@ fn named_items<'a>(tree: &'a Tree, at: At<'a>, field: &'static str) -> Result<Ve
     Ok(items.iter().map(|node| at.inside(node)).collect())
 }
 
-fn agent<'a>(
-    tree: &'a Tree,
-    at: At<'a>,
-    listed: &BTreeMap<String, String>,
-) -> Result<(String, Found<'a>)> {
-    let found = tree.profile(at)?;
-    let name = listed
+/// One `agents` entry: the profile it names, and the name the writing profile
+/// starts it under. A plain entry shows the profile's own listed name; a
+/// `{profile, name}` record shadows it for that profile alone, as a shell
+/// selection shadows a shell.
+pub(crate) struct Agent<'a> {
+    /// The name the writing profile's model is told and answers by.
+    pub(crate) visible: String,
+    /// The profile that runs: what the entry names, as the file lists it.
+    pub(crate) target: String,
+    pub(crate) found: Found<'a>,
+}
+
+fn agent<'a>(tree: &'a Tree, at: At<'a>, listed: &BTreeMap<String, String>) -> Result<Agent<'a>> {
+    let selection = match scalar(at.node) {
+        Some(_) => None,
+        None => Some(Record::read(tree, at, schema::AGENT_SELECTION)?),
+    };
+    let named = match &selection {
+        Some(selection) => selection.need("profile")?,
+        None => at,
+    };
+    let found = tree.profile(named)?;
+    let target = listed
         .get(&found.id)
         .cloned()
         .unwrap_or_else(|| found.id.clone());
-    Ok((name, found))
+    let written = match &selection {
+        Some(selection) => selection.typed::<String>("name")?,
+        None => None,
+    };
+    let visible = match written {
+        Some(name) if lh_core::conversation::server_named(&name) => name,
+        Some(_) => {
+            let reason = "an agent's visible name is 1 to 64 of A-Z a-z 0-9 _ -";
+            return Err(tree.fail(at, "InvalidAgentName", reason).field("agents"));
+        }
+        None => target.clone(),
+    };
+
+    Ok(Agent {
+        visible,
+        target,
+        found,
+    })
 }
 
 /// Every profile the file lists, a hidden one too, plus their reachable
@@ -153,7 +186,7 @@ pub(crate) fn graph<'a>(
         let mut children = Vec::new();
         if let Some(at) = profile.get("agents") {
             for at in named_items(tree, at, "agents")? {
-                let (_, child) = agent(tree, at, listed)?;
+                let child = agent(tree, at, listed)?.found;
                 children.push(child.id.clone());
                 todo.push(child);
             }
@@ -219,7 +252,7 @@ pub(crate) fn parse(
         let profile = Record::read(tree, found.at, schema::PROFILE)?;
         if let Some(at) = profile.get("agents") {
             for at in named_items(tree, at, "agents")? {
-                let (_, child) = agent(tree, at, &listed)?;
+                let child = agent(tree, at, &listed)?.found;
                 todo.push(Found {
                     at: nodes[&child.id].at,
                     id: child.id.clone(),
@@ -293,15 +326,24 @@ fn resolved(
     let selected = servers(p, &mut paths)?;
     let description = profile_description(p)?;
     let mut agents = Vec::new();
+    let mut agent_targets = BTreeMap::new();
     let mut agent_descriptions = BTreeMap::new();
+    let mut shown = BTreeSet::new();
     if let Some(at) = p.get("agents") {
         for at in named_items(tree, at, "agents")? {
-            let (child_name, child) = agent(tree, at, listed)?;
-            let child_record = Record::read(tree, child.at, schema::PROFILE)?;
-            if let Some(desc) = profile_description(&child_record)? {
-                agent_descriptions.insert(child_name.clone(), desc);
+            let child = agent(tree, at, listed)?;
+            if !shown.insert(child.visible.clone()) {
+                let reason = "duplicate visible agent name";
+                return Err(tree.fail(at, "InvalidConfig", reason).field("agents"));
             }
-            agents.push(child_name);
+            let child_record = Record::read(tree, child.found.at, schema::PROFILE)?;
+            if let Some(desc) = profile_description(&child_record)? {
+                agent_descriptions.insert(child.visible.clone(), desc);
+            }
+            if child.visible != child.target {
+                agent_targets.insert(child.visible.clone(), child.target.clone());
+            }
+            agents.push(child.visible);
         }
     }
     let endpoint: String = tree.typed(provider.need("endpoint")?)?;
@@ -336,6 +378,7 @@ fn resolved(
         description,
         mcp: selected.entries,
         agents,
+        agent_targets,
         agent_descriptions,
         rules: paths.list(p, "rules")?,
         compact: paths.list(p, "compact")?,

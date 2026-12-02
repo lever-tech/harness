@@ -61,9 +61,34 @@ pub struct Layer {
     /// The mounts `load` reads.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub mounts: BTreeSet<String>,
-    /// The profiles a session may start.
+    /// The profiles a session may start, each under the name its parent's
+    /// profile shows it by.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub agents: BTreeSet<String>,
+    /// The `agents` names that shadow another profile: the name, and the
+    /// profile that runs. A name absent here runs the profile of its own name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_targets: BTreeMap<String, String>,
+}
+
+impl Layer {
+    /// The profile the name `name` starts: the one this layer's alias
+    /// shadows, or `name` itself.
+    pub fn target<'a>(&'a self, name: &'a str) -> &'a str {
+        self.agent_targets.get(name).map_or(name, String::as_str)
+    }
+
+    /// Whether this layer lets a session start `profile`, named either as
+    /// its own profile shows it — the name a model is told and calls by —
+    /// or as the profile that name runs, which is how a child asks to be
+    /// carved. A plain name is its own profile, so one list says both.
+    fn starts(&self, profile: &str) -> bool {
+        self.agents.contains(profile)
+            || self
+                .agent_targets
+                .values()
+                .any(|shadowed| shadowed == profile)
+    }
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -135,9 +160,10 @@ impl Grant {
         })
     }
 
-    /// Whether a session of `profile` may be started: every layer names it.
+    /// Whether a session of `profile` may be started: every layer names it,
+    /// itself or shadowed under one of that layer's own names.
     pub fn starts(&self, profile: &str) -> bool {
-        self.every(|layer| layer.agents.contains(profile))
+        self.every(|layer| layer.starts(profile))
     }
 
     /// What the grant holds of the tool `tool` that a conversation may be
@@ -150,9 +176,20 @@ impl Grant {
         }
     }
 
-    /// The profiles that may be started.
+    /// The profiles that may be started, each by the name of the session's
+    /// own layer: a name every other layer reaches too, by that name or by an
+    /// alias of its own for the same profile.
     pub fn profiles(&self) -> Vec<&str> {
-        self.named(|layer| layer.agents.iter())
+        let above = &self.layers[1..];
+        let own = self.own();
+        own.agents
+            .iter()
+            .filter(|name| {
+                let profile = own.target(name);
+                above.iter().all(|layer| layer.starts(profile))
+            })
+            .map(String::as_str)
+            .collect()
     }
 
     /// Whether `server` may be reached, and `tool` of it when one is named:
@@ -451,6 +488,106 @@ mod tests {
             refused.unwrap_err(),
             "profile \"stranger\" cannot be started here; the profiles are dev, ops, review"
         );
+    }
+
+    /// A lead that starts `review` under the name `builder`, and `ops` by
+    /// its own name, as a file that shadows one agent would say.
+    fn shadowing() -> Grant {
+        Grant::root(
+            tree(),
+            layer(json!({
+                "profile": "lead",
+                "agents": ["builder", "ops"],
+                "agent_targets": {"builder": "review"},
+            })),
+        )
+    }
+
+    #[test]
+    fn a_shadowing_layer_starts_the_name_it_shows_and_the_profile_that_runs() {
+        let lead = shadowing();
+
+        // The machine asks about the name its model called, and it is a
+        // name this layer has.
+        assert!(lead.starts("builder"));
+        assert!(lead.starts("ops"));
+
+        // The daemon hands `carve` the profile that name runs.
+        let child = lead.carve(layer(json!({"profile": "review"}))).unwrap();
+        assert_eq!(child.layers.len(), 2);
+        assert!(lead.starts("review"));
+
+        // A profile no name of this layer shows or runs is refused, and
+        // the model is offered the names it can use.
+        assert!(!lead.starts("stranger"));
+        assert_eq!(
+            lead.carve(layer(json!({"profile": "stranger"})))
+                .unwrap_err(),
+            "profile \"stranger\" cannot be started here; the profiles are builder, ops"
+        );
+    }
+
+    #[test]
+    fn a_child_is_offered_the_names_of_its_own_layer() {
+        let lead = shadowing();
+        let reviewer = layer(json!({
+            "profile": "review",
+            "agents": ["worker"],
+            "agent_targets": {"worker": "ops"},
+        }));
+        let child = lead.carve(reviewer).unwrap();
+
+        // `worker` is the child's own name for the `ops` the lead names
+        // too, so it is offered as the child's model reads it.
+        assert_eq!(child.profiles(), ["worker"]);
+        assert!(child.starts("ops"));
+    }
+
+    #[test]
+    fn an_ancestor_that_reaches_no_name_of_a_childs_is_the_end_of_it() {
+        let lead = shadowing();
+        // The child may start `review`, which the lead reaches only under
+        // `builder`, and `dev`, which no layer above it names.
+        let reviewer = layer(json!({
+            "profile": "review",
+            "agents": ["worker", "dev"],
+            "agent_targets": {"worker": "review"},
+        }));
+        let child = lead.carve(reviewer).unwrap();
+
+        assert_eq!(child.profiles(), ["worker"]);
+        assert!(!child.starts("dev"));
+        // The alias is the only way to the lead's `review`.
+        assert_eq!(child.layers[0].target("worker"), "review");
+    }
+
+    #[test]
+    fn a_layer_without_shadowing_is_written_and_read_as_it_was() {
+        // An old session log has no `agent_targets` at all.
+        let plain: Layer = serde_json::from_str(
+            r#"{"profile":"dev","agents":["review"],"policy":{"shell":"allow"}}"#,
+        )
+        .unwrap();
+        assert!(plain.agent_targets.is_empty());
+        assert_eq!(plain.target("review"), "review");
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("agent_targets")
+        );
+
+        // A shadowing layer keeps it, and reads back whole.
+        let shadowed: Layer = serde_json::from_str(
+            r#"{"profile":"lead","agents":["builder"],"agent_targets":{"builder":"review"}}"#,
+        )
+        .unwrap();
+        assert_eq!(shadowed.target("builder"), "review");
+        let line = serde_json::to_string(&shadowed).unwrap();
+        assert!(
+            line.contains(r#""agent_targets":{"builder":"review"}"#),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<Layer>(&line).unwrap(), shadowed);
     }
 
     #[test]
