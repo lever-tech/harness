@@ -431,7 +431,66 @@ fn addressed_agent_load_is_appended_to_the_child_prompt() {
     parent.finish();
 }
 
-/// Both loaded sends and direct registry requests refuse prompts past the same text budget.
+/// A profile that shows an agent under a name of its own starts the profile
+/// that name shadows: the model only ever reads and calls the shadow.
+#[test]
+fn a_shadowed_agent_name_starts_the_profile_it_shadows() {
+    let root = tempdir();
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"builder","prompt":"review it"}),
+        ),
+        agent("wait", json!({"wait":["review"]})),
+        response(&chat(None)),
+    ]);
+    let child = Peer::start(vec![says("child answer")]);
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead(
+                "m",
+                &parent.url,
+                json!([{"profile": "reviewer", "name": "builder"}])
+            ),
+            "reviewer": profile("m", &child.url),
+        }),
+    );
+    wait_completed(&running.prompt());
+    drop(running);
+
+    // The child ran: the profile the shadow named, not the shadow itself.
+    let requests = child.finish();
+    assert_eq!(requests.len(), 1);
+    let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
+    let own = child_records
+        .iter()
+        .find(|record| record["type"] == "grant")
+        .unwrap();
+    assert_eq!(own["layers"][0]["profile"], "reviewer");
+    // Above it sits the parent's own layer, which knows the shadow and
+    // the profile behind it.
+    assert_eq!(own["layers"][1]["profile"], "parent");
+    assert_eq!(own["layers"][1]["agents"], json!(["builder"]));
+    assert_eq!(own["layers"][1]["agent_targets"]["builder"], "reviewer");
+
+    // The parent's own log knows its child only as `builder`: that is the
+    // name its call carried and the name a later send would leave out.
+    let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let told = parent_records
+        .iter()
+        .find(|record| record["type"] == "child")
+        .unwrap();
+    assert_eq!(told["name"], "review");
+    assert_eq!(told["profile"], "builder");
+
+    // What the registry answers with names the child the parent called it,
+    // and the profile that runs it.
+    let requests = parent.finish();
+    assert!(tool_result(&requests[1], "send").contains("review (reviewer) is on it"));
+    assert!(tool_result(&requests[2], "wait").starts_with("review (reviewer): done"));
+}
+
 #[test]
 fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
     use lh_core::{conversation::PROMPT_LIMIT, record::Dispatch};

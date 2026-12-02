@@ -43,7 +43,10 @@ profiles:
 Choose `--profile NAME`, else the root `default`, else the only listed profile.
 An explicit profile can also name an entry outside `profiles`. Listed names omit
 `profiles` components: `crew/profiles/lead` is `crew/lead`. Agent names are entry
-paths or listed short names, counted from the file writing them.
+paths or listed short names, counted from the file writing them. An `agents`
+entry may also be `{profile, name}`: the profile it names, started under a name
+of this profile's own, which is all this profile's model is told, calls, and
+reads back. Another profile naming the same entry starts it by its own name.
 
 A profile may say `hidden: true`: it is left out of the listing, which is what
 `/profile` offers and what the only-listed-profile rule counts, while its name,

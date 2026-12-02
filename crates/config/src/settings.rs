@@ -83,6 +83,10 @@ pub struct Profile {
     pub mcp: Vec<McpEntry>,
     pub description: Option<String>,
     pub agents: Vec<String>,
+    /// The `agents` names that shadow another profile: the name this profile
+    /// starts, and the profile that runs. A name absent here runs the profile
+    /// of its own name.
+    pub agent_targets: BTreeMap<String, String>,
     /// One-line descriptions of profiles this profile may start, by name.
     pub agent_descriptions: BTreeMap<String, String>,
     pub max_running_agents: Int<1, MAX_RUNNING_AGENTS_LIMIT>,

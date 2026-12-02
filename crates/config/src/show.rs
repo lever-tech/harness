@@ -86,6 +86,15 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
             .map(|path| path_value(path))
             .collect::<Vec<_>>()
     });
+    // An aliased agent is written back as the selection that shadows it.
+    let agents: Vec<Value> = profile
+        .agents
+        .iter()
+        .map(|name| match profile.agent_targets.get(name) {
+            Some(target) => json!({"profile": target, "name": name}),
+            None => json!(name),
+        })
+        .collect();
     let values = json!({
         "description": profile.description,
         "effort": profile.effort,
@@ -93,7 +102,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "compact": compact,
         "tool_descriptions": described,
         "mcp": selections,
-        "agents": profile.agents,
+        "agents": agents,
         "mounts": mounts(false),
         "private_mounts": mounts(true),
         "compact_threshold": profile.compact_threshold,

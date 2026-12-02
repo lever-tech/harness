@@ -116,6 +116,7 @@ pub(crate) fn layer(config: &Config) -> Layer {
             .map(|(name, _)| name.clone())
             .collect(),
         agents: config.profile.agents.iter().cloned().collect(),
+        agent_targets: config.profile.agent_targets.clone(),
     }
 }
 

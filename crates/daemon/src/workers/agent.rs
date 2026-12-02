@@ -214,10 +214,13 @@ fn ask(call: &AgentCall, grant: Arc<Grant>) -> std::result::Result<Ask, String> 
             prompt,
             ..
         } => {
-            let profile = profile.as_deref().unwrap_or_default();
+            // The model names the child by whatever its own profile shows it
+            // by; what runs is the profile that name shadows, if any.
+            let profile = grant.own().target(profile.as_deref().unwrap_or_default());
+            let profile = profile.to_owned();
             Ok(Ask::Send {
                 name: name.clone(),
-                profile: profile.into(),
+                profile,
                 prompt: prompt.clone(),
                 directory: call.directory.clone(),
                 dispatch: call.dispatch.clone().ok_or("MissingDispatch")?,
@@ -307,6 +310,70 @@ mod tests {
             dispatch: None,
             directory: std::path::PathBuf::new(),
         }
+    }
+
+    /// A parent whose own layer shadows `reviewer` under `builder`, as the
+    /// config of a profile that lists `{profile: reviewer, name: builder}` says.
+    fn shadowing() -> Arc<Grant> {
+        Arc::new(Grant::root(
+            lh_core::grant::Tree::default(),
+            lh_core::grant::Layer {
+                profile: "lead".into(),
+                agents: ["builder".into()].into_iter().collect(),
+                agent_targets: [("builder".into(), "reviewer".into())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn send_call(id: &str, profile: Option<&str>) -> AgentCall {
+        AgentCall {
+            tool_call_id: id.into(),
+            arguments: lh_core::conversation::AgentArguments {
+                action: AgentAction::Send {
+                    name: "audit".into(),
+                    profile: profile.map(str::to_owned),
+                    prompt: "look at it".into(),
+                    load: None,
+                },
+                store: None,
+            },
+            dispatch: Some(lh_core::record::Dispatch {
+                turn: 1,
+                tool_call_id: id.into(),
+                parent_bytes: 12,
+            }),
+            directory: std::path::PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn a_child_runs_the_profile_the_parents_name_shadows() {
+        let Ask::Send { profile, name, .. } =
+            ask(&send_call("c1", Some("builder")), shadowing()).unwrap()
+        else {
+            panic!("a send stays a send");
+        };
+
+        assert_eq!((name, profile), ("audit".to_owned(), "reviewer".to_owned()));
+
+        // A plain name runs the profile of its own name.
+        let plain = Grant::root(
+            lh_core::grant::Tree::default(),
+            lh_core::grant::Layer {
+                profile: "lead".into(),
+                agents: ["reviewer".into()].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        let Ask::Send { profile, .. } =
+            ask(&send_call("c2", Some("reviewer")), Arc::new(plain)).unwrap()
+        else {
+            panic!("a send stays a send");
+        };
+        assert_eq!(profile, "reviewer");
     }
 
     fn wait_answer() -> Answer {
