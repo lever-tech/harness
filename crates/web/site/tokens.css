@@ -43,14 +43,14 @@
 :root {
   color-scheme: dark light;
 
-  --lv-ground: light-dark(#ffffff, #000000);
-  --lv-surface: light-dark(#f5f5f5, #0b0b0b);
-  --lv-surface-hi: light-dark(#ebebeb, #161616);
-  --lv-rule: light-dark(#e6e6e6, #1d1d1d);
-  --lv-rule-hi: light-dark(#cccccc, #2f2f2f);
+  --lv-ground: light-dark(#fff, #000);
+  --lv-surface: light-dark(#eee, #111);
+  --lv-surface-hi: light-dark(#ddd, #222);
+  --lv-rule: light-dark(#eee, #111);
+  --lv-rule-hi: light-dark(#ddd, #222);
   --lv-rule-control: light-dark(#8c8c8c, #626262);
-  --lv-muted: light-dark(#666666, #858585);
-  --lv-body: light-dark(#262626, #d4d4d4);
+  --lv-muted: light-dark(#666, #888);
+  --lv-body: light-dark(#222, #ddd);
   --lv-ink: light-dark(#000000, #ffffff);
   --lv-invert-ground: light-dark(#000000, #ffffff);
   --lv-invert-ink: light-dark(#ffffff, #000000);

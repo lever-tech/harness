@@ -76,9 +76,10 @@ task("wasm-core", seq(sh(wasm_core), step(1, "sh", wasm_core)))
 task("check", needs("fmt-check", "clippy", "test", "wasm-core"))
 
 -- Slow checks, outside the fast gate.
--- Browser transport and session-audit tests: neither `node` nor `python3`
--- is in the devshell, so these stay out of `check`; run them where installed.
-task("test-js", bin("node")("--test", "crates/web/tests/transport.test.mjs"))
+-- The page's own tests (the carrier, the pace a reply is shown at) and the
+-- session-audit tests: neither `node` nor `python3` is in the devshell, so
+-- these stay out of `check`; run them where installed.
+task("test-js", bin("node")("--test", "crates/web/tests/reveal.test.mjs", "crates/web/tests/transport.test.mjs"))
 task("test-audit", bin("python3")("-B", "scripts/test-audit-sessions.py"))
 task("test-release", cargo("test", "--offline", "--locked", "--release", "--workspace"))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints

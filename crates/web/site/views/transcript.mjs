@@ -4,6 +4,7 @@
 
 import { icon } from '../icons.mjs';
 import { renderMarkdown, MARKUP_MOST } from '../markdown.mjs';
+import { Front } from '../reveal.mjs';
 import { neighbor, WAITING_ATTENTION } from './sidebar.mjs';
 
 export const BLOCK_PREVIEW = 12_000;
@@ -106,6 +107,59 @@ function previewPrompt(text) {
 
 function reducedMotion() {
   return matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** What the renderer puts in a body for itself is not the reply arriving: the
+ *  words of a control are the control's own, and the name of a code block is
+ *  marked hidden from a reader. Neither is shown out nor counted as text.
+ */
+const chrome = 'button, [aria-hidden="true"]';
+
+/** The text under `root`, in reading order, with the renderer's own words left
+ *  out of it. */
+function textUnder(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+
+  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+    if (node.parentElement?.closest(chrome) === null) nodes.push(node);
+  }
+
+  return nodes;
+}
+
+/**
+ * The text a block's body draws, gathered into the boxes it is drawn in, in
+ * reading order: every child of the body is a box — a paragraph, a fenced
+ * block, a rule with no text of its own at all — with the text nodes under it.
+ * Text drawn straight into the body is a box with `el: null`, since there is no
+ * element of its own to put out of the page.
+ *
+ * Every box counts, textless ones included: what the front has not reached has
+ * to leave the page whether or not it has words, or a reply shows the shape of
+ * the answer it has not written yet.
+ */
+function textBoxes(body) {
+  const boxes = [];
+  let loose = null;
+
+  for (const child of body.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      if (loose === null) {
+        loose = { el: null, nodes: [] };
+        boxes.push(loose);
+      }
+
+      loose.nodes.push(child);
+      continue;
+    }
+
+    if (child.nodeType !== Node.ELEMENT_NODE || child.matches(chrome)) continue;
+
+    boxes.push({ el: child, nodes: textUnder(child) });
+  }
+
+  return boxes;
 }
 
 /** A word-labelled control: an item's own action, named for what it does. */
@@ -228,6 +282,10 @@ export class TranscriptView {
     this.spineKey = '';
     this.questionActive = false;
     this.spineFrame = 0;
+    // The answers and thoughts being shown a little at a time, and the one
+    // frame that brings their fronts forward.
+    this.revealing = new Set();
+    this.revealFrame = 0;
     this.zoom = null;
     // What the owner listed and the page shows: a swipe's neighbours come from
     // here, never from a copy of its own.
@@ -506,6 +564,9 @@ export class TranscriptView {
 
   /** Drops every drawn block and spine tick, keeping where the view must land. */
   clearBlocks() {
+    if (this.revealFrame !== 0) cancelAnimationFrame(this.revealFrame);
+    this.revealFrame = 0;
+    this.revealing.clear();
     this.entries.clear();
     this.moving = null;
     this.touched = null;
@@ -549,6 +610,7 @@ export class TranscriptView {
 
     for (const id of PROVISIONAL) {
       if (!this.entries.has(id) || settled.has(id)) continue;
+      this.finishReveal(this.entries.get(id));
       this.entries.get(id)?.li.remove();
       this.entries.delete(id);
     }
@@ -700,6 +762,7 @@ export class TranscriptView {
       let entry = this.entries.get(block.id);
 
       if (!entry || entry.kind !== block.kind || entry.folding !== folding) {
+        this.finishReveal(entry);
         entry?.li.remove();
         entry = this.buildBlock(block);
         this.entries.set(block.id, entry);
@@ -713,6 +776,7 @@ export class TranscriptView {
 
     for (const id of [...this.entries.keys()]) {
       if (keep.has(id)) continue;
+      this.finishReveal(this.entries.get(id));
       this.entries.get(id)?.li.remove();
       this.entries.delete(id);
     }
@@ -792,6 +856,8 @@ export class TranscriptView {
       lastHead: null,
       lastText: null,
       renderedMarkdown: false,
+      // How far of an arriving answer this shows, or null while it is whole.
+      reveal: null,
       // Fold state: what the state last applied, and whether the person has
       // since moved it (`{ open, manual }` per block id).
       details: null,
@@ -1009,6 +1075,130 @@ export class TranscriptView {
     this.moving = next;
   }
 
+  /**
+   * Begin, keep, or end showing an arriving answer a little more of itself as
+   * the stream takes its time: `grown` says its text came further, `arriving`
+   * whether it is still coming and the person wants it to move.
+   *
+   * The page holds the whole of what arrived, and what is past the front is
+   * taken out of the page rather than painted over it: the box it would stand
+   * in goes and the text of it comes out of its nodes, so nothing a person
+   * cannot see can be selected or read out to them, no empty code frame or
+   * list of bullets stands in for a reply not yet written, and the answer
+   * grows into its place instead of keeping room for itself. The pace is the
+   * stream's own, measured from when each part of it arrived — see
+   * `reveal.mjs`. What the copy commands hand out is what has arrived, as it
+   * was before any of this.
+   */
+  revealAnswer(entry, grown, arriving) {
+    if (!arriving) {
+      this.finishReveal(entry);
+      return;
+    }
+
+    const front = entry.reveal ?? new Front();
+
+    entry.reveal = front;
+    // A rewrite means new nodes, and the whole of what they say is read off
+    // them the moment they are drawn; a front is never read out of text this
+    // page already holds back.
+    if (grown) front.collect(textBoxes(entry.body), performance.now());
+
+    this.revealing.add(entry);
+    this.stepReveals(performance.now());
+  }
+
+  /**
+   * One frame of every answer being shown: each takes what is due on the
+   * clock, and the frames stop when none of them has anything left to catch.
+   * `requestAnimationFrame` is the page's only cadence and the display's own,
+   * so a screen at 240Hz shows a unit at a time and one at 30Hz shows as much
+   * of the front as its frames allow.
+   */
+  stepReveals(now) {
+    let going = false;
+
+    for (const entry of [...this.revealing]) {
+      if (entry.reveal.step(now)) {
+        going = true;
+        continue;
+      }
+
+      // Caught up: the answer stands whole until the stream brings more.
+      this.revealing.delete(entry);
+    }
+
+    if (!going) return;
+
+    // The page grew where it ends: one who was at the tail keeps it.
+    this.keepTail();
+    if (this.revealFrame === 0) {
+      this.revealFrame = requestAnimationFrame(() => {
+        this.revealFrame = 0;
+        this.stepReveals(performance.now());
+      });
+    }
+  }
+
+  /** Puts an answer back whole and stops its frames: settled, opened in full,
+   *  left with the block it was drawn in, or no motion on this page. */
+  finishReveal(entry) {
+    const front = entry?.reveal ?? null;
+
+    if (entry) this.revealing.delete(entry);
+    if (front === null) return;
+
+    front.restore();
+    entry.reveal = null;
+  }
+
+  /**
+   * The whole of an arriving answer as the Markdown says it, rewritten only
+   * when the answer grew. How much of it shows is another question: the front
+   * at `entry.reveal` holds the part past it out of the page for as long as
+   * the stream says it should.
+   */
+  paintAnswer(entry, block, readMarkdown) {
+    const full = block.text || block.head;
+
+    entry.lastText = full;
+
+    const truncated = !entry.expanded && full.length > BLOCK_PREVIEW;
+    const shown = truncated ? full.slice(0, BLOCK_PREVIEW) : full;
+
+    entry.more.hidden = !truncated;
+    if (truncated) {
+      setText(entry.more, `show all (${full.length.toLocaleString()} chars)`);
+    }
+
+    const tokens = this.markupCount < MARKUP_MOST ? readMarkdown(shown) : null;
+
+    if (Array.isArray(tokens) && this.markupCount + tokens.length <= MARKUP_MOST) {
+      this.markupCount += tokens.length;
+      // A choice of the growing answer survives the rewrite that grows it.
+      const chosen = readChoice(entry.body);
+
+      entry.body.replaceChildren(
+        renderMarkdown(tokens, (code, btn) => {
+          const fallback = btn.parentElement?.querySelector('pre') ?? null;
+
+          void Promise.resolve(this.handlers.onCopyText(code, fallback)).then((result) => {
+            if (result !== 'copied' && result !== 'selected') return;
+            btn.textContent = result;
+            setTimeout(() => {
+              btn.textContent = 'copy';
+            }, 1200);
+          });
+        }),
+      );
+      restoreChoice(entry.body, chosen);
+      entry.renderedMarkdown = true;
+    } else {
+      setText(entry.body, shown);
+      entry.renderedMarkdown = false;
+    }
+  }
+
   paintBlock(entry, block, readMarkdown, zoomChanged) {
     entry.li.dataset.active = String(block.active === true);
 
@@ -1029,44 +1219,16 @@ export class TranscriptView {
 
     if (block.kind === 'answer') {
       const full = block.text || block.head;
+      const grown = entry.lastText !== full || !entry.renderedMarkdown;
 
-      if (entry.lastText === full && entry.renderedMarkdown) return;
-      entry.lastText = full;
+      if (grown) this.paintAnswer(entry, block, readMarkdown);
 
-      const truncated = !entry.expanded && full.length > BLOCK_PREVIEW;
-      const shown = truncated ? full.slice(0, BLOCK_PREVIEW) : full;
+      // The answer no record holds yet is the one still arriving, which is all
+      // the page knows of it; a settled one, one opened in full, and a page
+      // that wants no motion all stand whole.
+      const arriving = block.id === 'saying' && !entry.expanded && !reducedMotion();
 
-      entry.more.hidden = !truncated;
-      if (truncated) {
-        setText(entry.more, `show all (${full.length.toLocaleString()} chars)`);
-      }
-
-      const tokens = this.markupCount < MARKUP_MOST ? readMarkdown(shown) : null;
-
-      if (Array.isArray(tokens) && this.markupCount + tokens.length <= MARKUP_MOST) {
-        this.markupCount += tokens.length;
-        // A choice of the growing answer survives the rewrite that grows it.
-        const chosen = readChoice(entry.body);
-
-        entry.body.replaceChildren(
-          renderMarkdown(tokens, (code, btn) => {
-            const fallback = btn.parentElement?.querySelector('pre') ?? null;
-
-            void Promise.resolve(this.handlers.onCopyText(code, fallback)).then((result) => {
-              if (result !== 'copied' && result !== 'selected') return;
-              btn.textContent = result;
-              setTimeout(() => {
-                btn.textContent = 'copy';
-              }, 1200);
-            });
-          }),
-        );
-        restoreChoice(entry.body, chosen);
-        entry.renderedMarkdown = true;
-      } else {
-        setText(entry.body, shown);
-        entry.renderedMarkdown = false;
-      }
+      this.revealAnswer(entry, grown, arriving);
       return;
     }
 
@@ -1081,9 +1243,11 @@ export class TranscriptView {
       this.applyFold(entry, block, zoomChanged);
 
       const full = block.text || '';
+      const grown = entry.lastText !== full;
 
       entry.body.hidden = full === '';
-      if (entry.lastText !== full) {
+
+      if (grown) {
         entry.lastText = full;
         const truncated = !entry.expanded && full.length > BLOCK_PREVIEW;
         const shown = truncated ? full.slice(0, BLOCK_PREVIEW) : full;
@@ -1094,6 +1258,14 @@ export class TranscriptView {
           setText(entry.more, `show all (${full.length.toLocaleString()} chars)`);
         }
       }
+
+      // A thought has no record yet either, and a person watching one arrive
+      // watches the session think: it shows out at the same pace the answer
+      // does. Every other folding block says what a call is, which is whole
+      // the moment the log knows it.
+      const arriving = block.id === 'thinking' && !entry.expanded && !reducedMotion();
+
+      this.revealAnswer(entry, grown, arriving);
       return;
     }
 

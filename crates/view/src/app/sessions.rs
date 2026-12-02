@@ -424,14 +424,25 @@ impl App {
         }
     }
 
-    /// The blocks of the session shown: its history.
+    /// The blocks of the session shown: its history, every word of it. The
+    /// screen lays out less than this while a reply is still arriving.
     pub(super) fn blocks(&self) -> Vec<Block<Key>> {
-        page::blocks_at(&self.view.mirror, self.zoom, self.now_ms)
+        let whole = page::Shown::whole(&self.view.mirror);
+
+        page::blocks_at(&self.view.mirror, self.zoom, self.now_ms, &whole)
     }
 
     /// What those blocks say.
     pub(super) fn content(&self) -> Lines<'_> {
         Lines::new(&self.view.mirror, &self.env)
+    }
+
+    /// What those blocks say as far as the screen shows them. What is looked
+    /// for is sought on the screen, so a list of what to jump to is cut from
+    /// the same cloth: a word the front has not reached yet is no row to
+    /// bring into sight, and the stream brings it within a span anyway.
+    pub(super) fn shown(&self) -> Lines<'_> {
+        self.content().showing(self.view.reveal.shown(self.now_ms))
     }
 
     /// The way down to the session shown, as the border says it: a mark

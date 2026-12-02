@@ -442,6 +442,7 @@ fn every_message_down_reads_back_as_it_was() {
                 efforts: Some(vec![Effort::Low, Effort::High]),
                 effort: Some(Effort::High),
                 context_tokens: Some(200_000),
+                shells: vec!["shell".into(), "box".into()],
             },
             Offer::named("luna"),
         ],
@@ -572,7 +573,13 @@ fn every_message_down_reads_back_as_it_was() {
     assert_eq!(
         written[15],
         json!({"type": "profiles", "tag": 3, "profiles": [
-            {"name": "sol", "efforts": ["low", "high"], "effort": "high", "context_tokens": 200000},
+            {
+                "name": "sol",
+                "efforts": ["low", "high"],
+                "effort": "high",
+                "context_tokens": 200000,
+                "shells": ["shell", "box"],
+            },
             {"name": "luna"},
         ]})
     );
@@ -797,7 +804,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 27);
+    assert_eq!(VERSION, 28);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -806,7 +813,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 27})
+        json!({"type": "hello", "version": 28})
     );
 
     let hello_some = Down::Hello {
@@ -815,7 +822,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 27, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 28, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

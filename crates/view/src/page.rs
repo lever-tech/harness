@@ -209,8 +209,38 @@ pub(crate) fn arriving(mirror: &Mirror) -> Vec<Arriving> {
     arriving
 }
 
+/// How much of what has arrived a layout shows. The text is whole until a
+/// client decides to show it as it comes: see [`crate::reveal`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub text: usize,
+    pub reasoning: usize,
+}
+
+impl Shown {
+    /// The whole of what has arrived, as a surface that invents no pace of
+    /// its own shows it.
+    pub fn whole(mirror: &Mirror) -> Self {
+        Self {
+            text: mirror.stream.text.len(),
+            reasoning: mirror.stream.reasoning.len(),
+        }
+    }
+
+    /// The part of arriving reply text this shows.
+    pub fn of_text<'a>(&self, text: &'a str) -> &'a str {
+        crate::reveal::prefix(text, self.text)
+    }
+
+    /// The part of arriving reasoning this shows.
+    pub fn of_reasoning<'a>(&self, reasoning: &'a str) -> &'a str {
+        crate::reveal::prefix(reasoning, self.reasoning)
+    }
+}
+
 /// What the log does not hold yet, as the layout sees it: whether work is
-/// still going, which frame its mark shows, and how much has arrived.
+/// still going, which frame its mark shows, and how much is shown of what
+/// has arrived.
 #[derive(Clone, Copy)]
 struct Fresh {
     /// The owner reports an active phase: what is not a record yet is still coming.
@@ -218,7 +248,7 @@ struct Fresh {
     thinking: bool,
     /// The frame a mark of work still going shows now.
     frame: u64,
-    /// What has arrived of the reasoning, text, and tool call names.
+    /// What is shown of the reasoning, the text, and the tool call names.
     reasoning: u64,
     text: u64,
     calls: u64,
@@ -228,12 +258,13 @@ struct Fresh {
 /// no record yet stands where its record will put it, without a frame of
 /// its mark turning: a surface with a clock asks for those.
 pub fn blocks(mirror: &Mirror, zoom: Zoom) -> Vec<Block<Key>> {
-    blocks_at(mirror, zoom, 0)
+    blocks_at(mirror, zoom, 0, &Shown::whole(mirror))
 }
 
-/// The blocks at `now_ms`: a mark of work still going shows the frame of
-/// then, and every block that shows one is stamped anew at each frame.
-pub fn blocks_at(mirror: &Mirror, zoom: Zoom, now_ms: u64) -> Vec<Block<Key>> {
+/// The blocks at `now_ms`, showing what `shown` shows: a mark of work still
+/// going shows the frame of then, and every block that shows one is stamped
+/// anew at each frame — as is a block whose shown text has grown.
+pub fn blocks_at(mirror: &Mirror, zoom: Zoom, now_ms: u64, shown: &Shown) -> Vec<Block<Key>> {
     let stream = &mirror.stream;
     let mut calls = DefaultHasher::new();
     stream.calls.hash(&mut calls);
@@ -242,8 +273,8 @@ pub fn blocks_at(mirror: &Mirror, zoom: Zoom, now_ms: u64) -> Vec<Block<Key>> {
         running: actions_active(mirror),
         thinking: thought_active(mirror),
         frame: frame(now_ms),
-        reasoning: stream.reasoning.len() as u64,
-        text: stream.text.len() as u64,
+        reasoning: shown.reasoning as u64,
+        text: shown.text as u64,
         calls: calls.finish(),
     };
     let mut blocks = Vec::new();

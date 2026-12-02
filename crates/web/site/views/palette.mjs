@@ -12,10 +12,11 @@ const THEMES = [
 ];
 
 /**
- * The commands that do something with no session on screen: a profile and an
- * effort are what the session the next send makes is to be.
+ * The commands that do something with no session on screen: a profile, an
+ * effort and where its shells run are what the session the next send makes
+ * is to be.
  */
-const GLOBAL = new Set(['before', 'profile', 'effort']);
+const GLOBAL = new Set(['before', 'profile', 'effort', 'shell']);
 
 /** The commands reached for most, in the order the palette lists them first. */
 const FIRST = ['zoom', 'effort', 'profile', 'theme', 'rewind', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
@@ -169,7 +170,9 @@ export class PaletteView {
     this.selected = 0;
     this.scrolledTo = null;
     this.dom.paletteQuery.value = ask?.text ?? '';
-    this.dom.paletteQuery.placeholder = mode === 'commands' ? 'commands' : '';
+    // An ask that offers nothing to choose says what its field takes, until
+    // anything is typed.
+    this.dom.paletteQuery.placeholder = mode === 'commands' ? 'commands' : (ask?.hint ?? '');
     this.paintHeading();
 
     this.dom.draftView.hidden = true;
@@ -292,9 +295,20 @@ export class PaletteView {
     }
 
     if (this.mode === 'settings') {
+      // One row per shell, saying what its commands run through: where a
+      // change staged it will run them from the next request, with `next` for
+      // that. Choosing one opens the ask with the shell already named.
+      const shells = (state?.settings?.shells ?? []).map((shell) =>
+        item(shell.name, () => this.run('shell', `${shell.name} `), {
+          now: shell.next ? 'next' : '',
+          about: shell.next ?? shell.now,
+        }),
+      );
+
       return [
         item('profile', () => this.run('profile', null), { now: state?.settings?.profile?.now ?? '', about: 'the model and its tools' }),
         item('effort', () => this.run('effort', null), { now: state?.settings?.effort?.now ?? '', about: 'how hard the model thinks' }),
+        ...shells,
       ];
     }
 

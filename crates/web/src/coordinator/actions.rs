@@ -109,19 +109,23 @@ impl Coordinator {
         }
     }
 
-    /// A session of the profile chosen for it, in its home: an empty profile
-    /// and directory are the owner's to fill.
+    /// A session of the profile chosen for it, running its shells where the
+    /// person said, in its home: an empty profile and directory are the
+    /// owner's to fill.
     pub(super) fn create(&mut self) {
         if self.creating.is_some() {
             self.notice = Some("a session is already being made".into());
             return;
         }
         let profile = self.fresh.profile.clone().unwrap_or_default();
+        let shells = (self.fresh.shells.iter())
+            .map(|(name, target)| (Some(name.clone()), target.clone()))
+            .collect();
         self.creating = self.tagged("made", |tag| Up::Create {
             tag,
             profile,
             directory: String::new(),
-            shells: Vec::new(),
+            shells,
             auto: false,
         });
         // A fork is tagged under `creating` too: the choices in `fresh` go

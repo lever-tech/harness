@@ -899,6 +899,9 @@ fn read_here(app: &mut App) -> Option<String> {
     })
 }
 
+/// A reply is shown a little of it at a time, at the speed it arrives at.
+mod reveal;
+
 /// The palette and what a command asks for run through the one menu.
 mod menus;
 
