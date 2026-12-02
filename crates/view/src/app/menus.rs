@@ -8,12 +8,13 @@ use crate::{
     command::{Action, Argument, COMMANDS, Command, Focus},
     menu::{Item, Menu},
     page,
+    settings::Change,
 };
 use lh_core::{argv::Shell, model::Effort, policy::Approval, record::Switch};
 use lh_front::keys::{Code, Key};
 use lh_session::{
     history::{Id, Node},
-    protocol::{Launch, Up},
+    protocol::Up,
     record::Seq,
 };
 
@@ -194,14 +195,7 @@ impl App {
             // shells are listed, each with what it runs commands through now
             // and any staged target waiting for the next request.
             (Argument::Text, Action::Shell) => {
-                let effective = self
-                    .view
-                    .mirror
-                    .runtime
-                    .pending
-                    .shells
-                    .as_deref()
-                    .unwrap_or(&glance.shells);
+                let effective = crate::effective_shells(&self.view.mirror);
                 let shell = |shell: &Shell| {
                     let choice = Choice::Shell(shell.name.clone());
                     let next = shell.display();
@@ -708,32 +702,12 @@ impl App {
 
     /// Asks for a shell of the session to run where the rest of `text` says:
     /// the shell `text` begins with the name of, else the first. With nothing
-    /// to read, the shell runs where it did when the session began.
+    /// to read, the shell's own record is run again where it runs now.
     fn launch(&mut self, text: &str, intents: &mut Vec<Intent>) {
-        let shells = self
-            .view
-            .mirror
-            .runtime
-            .pending
-            .shells
-            .as_deref()
-            .unwrap_or(&self.view.mirror.glance.shells);
-        let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-
-        let (shell, word) = match shells.iter().find(|shell| shell.name == first) {
-            Some(shell) => (Some(shell), rest.trim()),
-            None => (shells.first(), text),
-        };
-        let Some(shell) = shell else {
-            return self.tell("the session has no shell".into());
-        };
-
-        let launch = Launch {
-            name: shell.name.clone(),
-            words: Some(word.to_owned())
-                .filter(|word| !word.is_empty())
-                .into_iter()
-                .collect(),
+        let shells = crate::effective_shells(&self.view.mirror);
+        let names = (shells.iter()).map(|shell| shell.name.as_str());
+        let Some(launch) = crate::settings::launch(names, text) else {
+            return self.tell(crate::settings::NO_SHELL.into());
         };
         let change = Change {
             shell: Some(launch),
@@ -745,35 +719,14 @@ impl App {
     /// Asks for the session's settings to change.
     pub(super) fn set(&mut self, change: Change, intents: &mut Vec<Intent>) {
         // Deferred changes asked for while a request or call runs apply at the next request.
-        let deferred = change.effort.is_some()
-            || change.profile.is_some()
-            || change.shell.is_some()
-            || change.switch.is_some();
-        if self.lost.is_none() && deferred && self.view.mirror.runtime.defers_settings {
+        let deferred =
+            self.lost.is_none() && change.deferred() && self.view.mirror.runtime.defers_settings;
+        if deferred {
             self.tell("taken on the next request".into());
         }
 
-        let set = |session, tag| Up::Set {
-            tag,
-            session,
-            name: change.name,
-            effort: change.effort,
-            profile: change.profile,
-            shell: change.shell,
-            switch: change.switch,
-        };
-        self.tagged(set, intents);
+        self.tagged(|session, tag| change.into_up(session, tag), intents);
     }
-}
-
-/// What of a session's settings is to change: the rest stays.
-#[derive(Default)]
-pub(super) struct Change {
-    pub(super) name: Option<String>,
-    pub(super) effort: Option<Effort>,
-    pub(super) profile: Option<String>,
-    pub(super) shell: Option<Launch>,
-    pub(super) switch: Option<Switch>,
 }
 
 /// The one stage between a choice that loses something and taking it.

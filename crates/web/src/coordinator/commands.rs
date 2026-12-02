@@ -13,10 +13,14 @@ use lh_session::{
 use lh_view::{
     command::{Action, COMMANDS, Command},
     roster::label,
+    settings::Change,
 };
 
 /// The bytes of a choice's label: a row of the palette.
 const LABEL_MOST: usize = 100;
+/// What the `shell` command's field takes. Its value is whatever the shell's
+/// record reads it as, which is usually a directory.
+const SHELL_WHERE: &str = "where its commands run, such as a directory";
 
 /// Whether a page offers `command`: what only the terminal does, or only a
 /// key, is the browser's own or not there.
@@ -25,7 +29,6 @@ fn offered(command: &Command) -> bool {
         && !matches!(
             command.action,
             Action::Edit
-                | Action::Shell
                 | Action::Help
                 | Action::Quit
                 | Action::Search
@@ -61,9 +64,14 @@ impl Coordinator {
             self.notice = Some(format!("there is no command {name}"));
             return;
         };
-        // With no session shown, a profile and an effort are what the session
-        // the next send makes is to be.
-        if self.selected.is_none() && matches!(command.action, Action::Profile | Action::Effort) {
+        // With no session shown, a profile, an effort and where its shells
+        // run are what the session the next send makes is to be.
+        if self.selected.is_none()
+            && matches!(
+                command.action,
+                Action::Profile | Action::Effort | Action::Shell
+            )
+        {
             self.choose_fresh(command, arg);
             return;
         }
@@ -105,8 +113,20 @@ impl Coordinator {
                 self.ask(command, Some(text.unwrap_or_default()), Vec::new());
             }
             (Action::Compact, Some(focus)) => self.compact(session, focus),
-            (Action::Name, Some(name)) => self.set(session, Some(name), None, None, None),
-            (Action::Profile, Some(profile)) => self.set(session, None, None, Some(profile), None),
+            (Action::Name, Some(name)) => {
+                let change = Change {
+                    name: Some(name),
+                    ..Change::default()
+                };
+                self.set(session, change);
+            }
+            (Action::Profile, Some(profile)) => {
+                let change = Change {
+                    profile: Some(profile),
+                    ..Change::default()
+                };
+                self.set(session, change);
+            }
 
             (Action::Effort, None) => {
                 let mirror = self.current_mirror();
@@ -135,7 +155,13 @@ impl Coordinator {
                 self.ask(command, None, efforts);
             }
             (Action::Effort, Some(label)) => match Effort::parse(&label) {
-                Some(effort) => self.set(session, None, Some(effort), None, None),
+                Some(effort) => {
+                    let change = Change {
+                        effort: Some(effort),
+                        ..Change::default()
+                    };
+                    self.set(session, change);
+                }
                 None => self.notice = Some(format!("there is no effort {label}")),
             },
 
@@ -191,8 +217,15 @@ impl Coordinator {
                     name,
                     on: !effective_on,
                 };
-                self.set(session, None, None, None, Some(switch));
+                let change = Change {
+                    switch: Some(switch),
+                    ..Change::default()
+                };
+                self.set(session, change);
             }
+
+            (Action::Shell, None) => self.ask_shell(command),
+            (Action::Shell, Some(text)) => self.move_shell(command, &session, &text),
 
             (Action::Load, None) => self.load(command),
             (Action::Load, Some(name)) => self.insert = Some(format!("@{name} ")),
@@ -245,7 +278,6 @@ impl Coordinator {
                 | Action::Newline
                 | Action::Clear
                 | Action::Edit
-                | Action::Shell
                 | Action::Waiting(_)
                 | Action::Palette
                 | Action::Help
@@ -269,10 +301,11 @@ impl Coordinator {
         }
     }
 
-    /// Asks for, or takes, the profile or effort of the session not made yet,
-    /// from what the owner offers: an effort the profile does not allow is
-    /// neither offered nor taken, and one chosen goes when a profile chosen
-    /// after it does not allow it.
+    /// Asks for, or takes, the profile, the effort and the shells of the
+    /// session not made yet, from what the owner offers: an effort the profile
+    /// does not allow is neither offered nor taken, and one chosen goes when a
+    /// profile chosen after it does not allow it — as does a where held for a
+    /// shell the new profile has not got.
     fn choose_fresh(&mut self, command: &'static Command, arg: Option<String>) {
         match (command.action, arg) {
             (Action::Profile, None) => {
@@ -298,6 +331,12 @@ impl Coordinator {
 
                 self.fresh.effort = kept.filter(|&effort| Some(effort) != offer.effort);
                 self.fresh.profile = Some(profile);
+
+                // A shell the new profile has not got runs no command, so a
+                // where held for it is nothing to start a session with.
+                self.fresh
+                    .shells
+                    .retain(|name, _| (offer.shells.iter()).any(|shell| shell == name));
             }
             (Action::Effort, None) => {
                 let Some(offer) = self.fresh_profile() else {
@@ -332,8 +371,50 @@ impl Coordinator {
                 // The profile's own effort is what no choice gives.
                 self.fresh.effort = Some(effort).filter(|&effort| effort != default);
             }
+            (Action::Shell, None) => {
+                if !self.fresh_shells().is_empty() {
+                    self.ask_where(command, String::new());
+                }
+            }
+            (Action::Shell, Some(text)) => {
+                let shells = self.fresh_shells();
+                let names = (shells.iter()).map(String::as_str);
+                // With nothing to name, the notice above already said why.
+                let Some(launch) = lh_view::settings::launch(names, &text) else {
+                    return;
+                };
+                // Nothing after its name is no where asked for: asked again,
+                // with the name kept in the field.
+                let [target] = launch.words.as_slice() else {
+                    let held = format!("{} ", launch.name);
+
+                    return self.ask_where(command, held);
+                };
+
+                self.fresh.shells.insert(launch.name, target.clone());
+                self.notice = Some("the next session starts there".into());
+            }
             _ => {}
         }
+    }
+
+    /// The shells a session not made yet could move: those of the profile it
+    /// would be of. Why there are none to name is said in the notice, since
+    /// nothing held is a change nobody was told of.
+    fn fresh_shells(&mut self) -> Vec<String> {
+        let read = self
+            .fresh_profile()
+            .map(|offer| (offer.name.clone(), offer.shells.clone()));
+        let Some((profile, shells)) = read else {
+            self.notice = Some("not held: the profiles are not read yet".into());
+
+            return Vec::new();
+        };
+        if shells.is_empty() {
+            self.notice = Some(format!("{profile} has no shell"));
+        }
+
+        shells
     }
 
     /// The profile the session not made yet is to be: the one chosen, else
@@ -361,6 +442,7 @@ impl Coordinator {
             name: command.name,
             text,
             choices,
+            hint: None,
         });
     }
 
@@ -406,33 +488,82 @@ impl Coordinator {
         self.recall = prompts;
     }
 
-    /// Changes one setting of `session`.
-    fn set(
-        &mut self,
-        session: String,
-        name: Option<String>,
-        effort: Option<Effort>,
-        profile: Option<String>,
-        switch: Option<Switch>,
-    ) {
-        let deferred = effort.is_some() || profile.is_some() || switch.is_some();
+    /// Changes what `session` is set to, and says where a change has to wait
+    /// for its next request.
+    fn set(&mut self, session: String, change: Change) {
+        let deferred = change.deferred();
         let defers = self.current_mirror().runtime.defers_settings;
         if self
-            .tagged("updated", |tag| Up::Set {
-                tag,
-                session,
-                name,
-                effort,
-                profile,
-                shell: None,
-                switch,
-            })
+            .tagged("updated", |tag| change.into_up(session, tag))
             .is_some()
             && deferred
             && defers
         {
             self.notice = Some("taken on the next request".into());
         }
+    }
+
+    /// Asks where one of the session's shells is to run its commands from.
+    ///
+    /// It offers no rows to choose: the palette runs the row its filter has
+    /// left chosen when return is pressed, which would take the directory the
+    /// person typed away before it reached the command. What to write is the
+    /// command's own words, which the page reads beside the name.
+    fn ask_shell(&mut self, command: &'static Command) {
+        if !self.shown() {
+            return self.not_answered(command);
+        }
+        if lh_view::effective_shells(self.current_mirror()).is_empty() {
+            self.notice = Some(lh_view::settings::NO_SHELL.into());
+            return;
+        }
+
+        self.ask_where(command, String::new());
+    }
+
+    /// The session shown has sent no glance yet, so nothing is known of what
+    /// it runs or where: waiting is the person's, and the ask would open on
+    /// a shell that only looks absent.
+    fn not_answered(&mut self, command: &Command) {
+        self.notice = Some(format!("{}: the session has not answered yet", command.name));
+    }
+
+    /// Asks where a shell is to run, with `held` in the field to begin with:
+    /// its own words say what it takes, because it lists nothing to choose.
+    fn ask_where(&mut self, command: &'static Command, held: String) {
+        self.ask(command, Some(held), Vec::new());
+        if let Some(ask) = self.ask.as_mut() {
+            ask.hint = Some(SHELL_WHERE);
+        }
+    }
+
+    /// Moves one of the session's shells to run where `text` says, in the
+    /// words the terminal's own command takes, which it reads the same way.
+    ///
+    /// A shell named with nothing after it is asked again for, with its name
+    /// kept in the field: a row of the settings chose it, and the field it
+    /// opens should still say which shell it was. The terminal answers the
+    /// same words by running the shell's record again where it runs.
+    fn move_shell(&mut self, command: &'static Command, session: &str, text: &str) {
+        if !self.shown() {
+            return self.not_answered(command);
+        }
+        let shells = lh_view::effective_shells(self.current_mirror());
+        let names = (shells.iter()).map(|shell| shell.name.as_str());
+        let Some(launch) = lh_view::settings::launch(names, text) else {
+            self.notice = Some(lh_view::settings::NO_SHELL.into());
+            return;
+        };
+        if launch.words.is_empty() {
+            let held = format!("{} ", launch.name);
+            return self.ask_where(command, held);
+        }
+
+        let change = Change {
+            shell: Some(launch),
+            ..Change::default()
+        };
+        self.set(session.to_owned(), change);
     }
 
     /// Summarizes the context of `session` now.

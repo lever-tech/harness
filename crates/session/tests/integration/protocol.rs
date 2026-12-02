@@ -442,6 +442,7 @@ fn every_message_down_reads_back_as_it_was() {
                 efforts: Some(vec![Effort::Low, Effort::High]),
                 effort: Some(Effort::High),
                 context_tokens: Some(200_000),
+                shells: vec!["shell".into(), "box".into()],
             },
             Offer::named("luna"),
         ],

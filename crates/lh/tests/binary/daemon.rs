@@ -12,7 +12,8 @@ use lh_session::{
     record::{Outcome, Record},
 };
 use lh_testkit::{
-    HANG, Peer, body, call, chat, default_shell, profile, response, sh, single, tempdir, write,
+    HANG, Peer, body, call, chat, default_shell, profile, response, sh, shell_entry, single,
+    tempdir, write,
 };
 use serde_json::json;
 use std::{
@@ -485,6 +486,7 @@ fn the_owner_offers_each_profile_with_what_a_session_of_it_starts_with() {
     profile["model"]["efforts"] = json!(["low", "high"]);
     profile["effort"] = json!("high");
     profile["compact_threshold"] = json!(8000);
+    profile["shells"] = json!([shell_entry("shell", sh()), shell_entry("box", sh())]);
     write(&root.path().join("config.json"), single(profile));
     let (_owner, mut connection) = Owner::start(root.path());
 
@@ -493,13 +495,15 @@ fn the_owner_offers_each_profile_with_what_a_session_of_it_starts_with() {
         panic!("no profiles");
     };
 
-    // The efforts the profile allows, the one it runs at and the window its
-    // gauge counts against, as its session's runtime states them.
+    // The efforts the profile allows, the one it runs at, the window its
+    // gauge counts against and the shells its session runs through, as its
+    // session's runtime states them.
     let offer = Offer {
         name: "fixture".into(),
         efforts: Some(vec![Effort::Low, Effort::High]),
         effort: Some(Effort::High),
         context_tokens: Some(8000),
+        shells: vec!["shell".into(), "box".into()],
     };
     assert_eq!(profiles, [offer]);
 

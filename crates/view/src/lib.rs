@@ -20,11 +20,12 @@ pub mod outline;
 pub mod page;
 pub mod paint;
 pub mod roster;
+pub mod settings;
 
 /// What a drag over the history selects, and the text it copies.
 mod selection;
 
-use lh_core::{conversation::Message, model::Effort, usage::dollars};
+use lh_core::{argv::Shell, conversation::Message, model::Effort, usage::dollars};
 use lh_front::line::{token_window, tokens};
 use lh_session::{
     client::Mirror,
@@ -178,6 +179,17 @@ pub fn effort_status(mirror: &Mirror) -> Option<String> {
         (Some(now), _) => Some(now.label().to_owned()),
         (None, _) => None,
     }
+}
+
+/// The shells a session runs with, including any a mid-turn change staged
+/// for its next request.
+pub fn effective_shells(mirror: &Mirror) -> &[Shell] {
+    mirror
+        .runtime
+        .pending
+        .shells
+        .as_deref()
+        .unwrap_or(&mirror.glance.shells)
 }
 
 /// Effective on/off state and display label (`"on"`, `"off"`, `"on (next)"`,

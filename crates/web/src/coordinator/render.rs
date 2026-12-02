@@ -13,12 +13,13 @@ use crate::{
     blocks::{name, project},
     state::{
         Answer, AttachmentOut, BlockOut, FileOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row,
-        SettingOut, SettingsOut, State,
+        SettingOut, SettingsOut, ShellOut, State,
     },
 };
-use lh_core::{conversation::Call, model::Effort, status::Phase, value::Load};
+use lh_core::{argv::Shell, conversation::Call, model::Effort, status::Phase, value::Load};
 use lh_session::{
     approvals::relative_child,
+    client::Mirror,
     protocol::UploadedKind,
     record::Seq,
     roster::{self, Attention, Brief},
@@ -303,8 +304,9 @@ impl Coordinator {
     }
 
     /// What the session the next send makes is to be, where none is shown:
-    /// the profile chosen, its effort chosen else the profile's own, and the
-    /// efforts that profile allows.
+    /// the profile chosen, its effort chosen else the profile's own, where
+    /// each of that profile's shells was told to run, and the efforts it
+    /// allows.
     fn fresh_settings(&self) -> Option<SettingsOut> {
         let offer = self.fresh_profile()?;
         let efforts = super::commands::efforts(offer);
@@ -324,12 +326,24 @@ impl Coordinator {
                 next: None,
             },
             efforts: efforts.collect(),
+            // No session has begun, so no shell has a directory of its own
+            // yet: only what the person gave is true of one, and the owner
+            // reads it when it makes the session.
+            shells: (offer.shells.iter())
+                .map(|name| ShellOut {
+                    name: name.clone(),
+                    runs: SettingOut {
+                        now: self.fresh.shells.get(name).cloned(),
+                        next: None,
+                    },
+                })
+                .collect(),
         })
     }
 
-    /// What the session shown is set to, where one is shown: its profile and
-    /// its effort as they are and as a mid-turn change staged them, and every
-    /// effort it can run at.
+    /// What the session shown is set to, where one is shown: its profile, its
+    /// effort and where each of its shells runs, as they are and as a mid-turn
+    /// change staged them, and every effort it can run at.
     fn settings(&self) -> Option<SettingsOut> {
         if self.selected.is_none() {
             return self.fresh_settings();
@@ -374,6 +388,7 @@ impl Coordinator {
                 next: next_effort.map(|effort| effort.label().to_owned()),
             },
             efforts,
+            shells: shell_rows(mirror),
         })
     }
 
@@ -757,4 +772,30 @@ fn token(parts: &[&str]) -> String {
     }
 
     format!("{hash:016x}")
+}
+
+/// Each shell of the session shown, in its own order: what its commands run
+/// through now, and what a change staged for its next request will run them
+/// through where that differs from it. A shell the session has not said of
+/// itself yet is shown by what is staged for it, with nothing to compare.
+fn shell_rows(mirror: &Mirror) -> Vec<ShellOut> {
+    let glance = &mirror.glance;
+    let shells = lh_view::effective_shells(mirror);
+
+    shells
+        .iter()
+        .map(|shell| {
+            let was = (glance.shells.iter()).find(|was| was.name == shell.name);
+            let now = was.map_or_else(|| shell.display(), Shell::display);
+            let next = (now != shell.display()).then(|| shell.display());
+
+            ShellOut {
+                name: shell.name.clone(),
+                runs: SettingOut {
+                    now: Some(now),
+                    next,
+                },
+            }
+        })
+        .collect()
 }

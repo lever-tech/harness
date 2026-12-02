@@ -151,6 +151,10 @@ pub struct Ask {
     pub text: Option<String>,
     /// Each as its label and the value the command runs with.
     pub choices: Vec<(String, String)>,
+    /// What to write, said by an ask whose field begins empty and offers
+    /// nothing to choose from. The page holds it there until something is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<&'static str>,
 }
 
 /// One session of the list.
@@ -237,6 +241,22 @@ pub struct SettingsOut {
     /// Every effort the session can run at, in picker order, each as
     /// [`Effort::parse`](lh_core::model::Effort::parse) takes it.
     pub efforts: Vec<String>,
+    /// Every shell of the session, in its own order: where its commands run
+    /// now, and where a staged change will run them. Empty of a session not
+    /// made yet, whose shells are its profile's and nothing's to change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shells: Vec<ShellOut>,
+}
+
+/// One shell of the session shown: the tool its commands are a call of, and
+/// what they run through now and next, in the same shape as every other
+/// setting. The words are the terminal's: the program, its directory, and
+/// stdin where it reads them there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShellOut {
+    pub name: String,
+    #[serde(flatten)]
+    pub runs: SettingOut,
 }
 
 /// One file the session shown holds for a prompt of the person's.
