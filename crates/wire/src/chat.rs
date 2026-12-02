@@ -179,6 +179,14 @@ impl Decoder {
             return Err(Error::new("InvalidStream"));
         }
         self.count(&chunk)?;
+        // A server asked to report its reading of the prompt says how much
+        // it has read; a report it cannot be read from is no progress.
+        if let Some(read) = present(&chunk, "prompt_progress")
+            .and_then(|progress| progress.get("processed"))
+            .and_then(Value::as_u64)
+        {
+            self.out.read = Some(read);
+        }
         // llama.cpp's server times the request in its last chunk.
         if let Some(timings) = present(&chunk, "timings") {
             self.speed = Speed::timings(timings);

@@ -33,6 +33,11 @@ pub const LIMIT: usize = 1024 * 1024;
 /// limits, and sleep detection; this bound only governs a peer that keeps
 /// TCP alive while prefilling, thinking, or buffering tool calls.
 pub const IDLE_TIMEOUT_S: u32 = 300;
+/// The longest a provider may hold a reply open without progress once it has
+/// made some (read the prompt, reasoned, written or named a call), in
+/// seconds. Before any, `IDLE_TIMEOUT_S` bounds it from the request's start.
+/// Keepalives are no progress: a server sends them while it waits too.
+pub const STALL_S: u32 = 60;
 /// The `mcp` tool's call limit when neither the call nor the server names
 /// one, in seconds.
 pub const MCP_TIMEOUT_S: u32 = 60;

@@ -13,7 +13,8 @@ use std::ops::Range;
 /// sleep cut, and those of the provider: an empty reply, its errors, and
 /// tool calls that cannot be answered. Malformed data, authorization, and a
 /// reply the provider ended itself are final: the same request gets the
-/// same answer.
+/// same answer. So is a reply held open without progress (`Stalled`): its
+/// provider is failing, and the person hears of it at once.
 pub const NETWORK: [&str; 7] = [
     Error::LOOKUP_FAILED,
     Error::CONNECT_FAILED,
@@ -216,6 +217,9 @@ mod tests {
         assert!(!transient(&Error::new("HttpStatus"), 400));
         assert!(!transient(&Error::new("HttpStatus"), 401));
         assert!(!transient(&Error::new("ResponseLimit"), 200));
+        // A provider that held a reply open without progress is failing,
+        // and the person hears of it now rather than after a repeat.
+        assert!(!transient(&Error::new(Error::STALLED), 200));
         assert!(network_fault(&Error::new("Suspended")));
         assert!(!network_fault(&Error::new(Error::EMPTY_RESPONSE)));
     }

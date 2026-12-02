@@ -2,6 +2,7 @@
 use lh_core::{
     argv::Argv,
     conversation::Role,
+    error::Fact,
     policy::Action,
     record::{InputOrigin, Purpose},
     status::Phase,
@@ -297,6 +298,124 @@ fn mid_stream_silence_obeys_idle_timeout_and_preserves_reasoning() {
             assert!(exchange.answer_ms.is_none());
         }
 
+        peer.finish();
+    }
+}
+
+/// A reply held open by keepalives alone fails `STALL_S` after the provider's
+/// last progress, or `IDLE_TIMEOUT_S` from the start before any; progress
+/// keeps it alive past both. A step the worker does not answer is followed by
+/// one it does, so the clock never runs ahead of what it has read.
+#[test]
+fn a_reply_held_open_without_progress_stalls() {
+    let stall = u64::from(lh_config::settings::STALL_S);
+    let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    let keepalive = ": ping\n\n".to_owned();
+    let thought =
+        |text: &str| events(&[json!({"choices":[{"index":0,"delta":{"reasoning":text}}]})]);
+    let end = chat(Some(json!([lh_testkit::call(0, "c", "printf ok")])));
+
+    // Each step advances the clock by its seconds, then sends its bytes and
+    // sees what the worker says, if it says anything.
+    enum Then {
+        Nothing,
+        Thought(&'static str),
+        Replied,
+        Stalled(&'static str),
+    }
+    let scenarios = [
+        // Keepalives alone, from the start.
+        vec![
+            (0, format!("{head}{keepalive}"), Then::Nothing),
+            (idle - 1, keepalive.clone(), Then::Nothing),
+            (1, keepalive.clone(), Then::Stalled("300s and no progress")),
+        ],
+        // Keepalives alone, after the provider made progress.
+        vec![
+            (0, format!("{head}{}", thought("a")), Then::Thought("a")),
+            (stall - 1, keepalive.clone(), Then::Nothing),
+            (1, keepalive.clone(), Then::Stalled("60s since")),
+        ],
+        // Reasoning, each within `STALL_S` of the last, past `IDLE_TIMEOUT_S`.
+        std::iter::once((0, format!("{head}{}", thought("a")), Then::Thought("a")))
+            .chain((0..idle / (stall - 1)).map(|_| {
+                let more = format!("{keepalive}{}", thought("b"));
+                (stall - 1, more, Then::Thought("b"))
+            }))
+            .chain([(stall - 1, format!("{keepalive}{end}"), Then::Replied)])
+            .collect(),
+    ];
+
+    for steps in scenarios {
+        let (send, sent) = mpsc::channel::<Option<String>>();
+        let (connect, connected) = mpsc::channel();
+        let peer = Peer::serve(1, move |_, stream| {
+            connect.send(()).unwrap();
+            while let Some(bytes) = sent.recv_timeout(lh_testkit::HANG).unwrap() {
+                stream.write_all(bytes.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let mut session = Session::new(&peer.url);
+        session.request(1);
+        // The request has begun, and its time with it, before the clock moves.
+        connected.recv_timeout(lh_testkit::HANG).unwrap();
+
+        for (seconds, bytes, then) in steps {
+            session.clock.advance(Duration::from_secs(seconds));
+            send.send(Some(bytes)).unwrap();
+            // A reply ends when its connection does.
+            if matches!(then, Then::Replied) {
+                send.send(None).unwrap();
+            }
+
+            if matches!(then, Then::Nothing) {
+                continue;
+            }
+            // What a reply's end streams first is not what this test is about.
+            let mail = loop {
+                match session.receive() {
+                    Mail::Input(Input::Delta {
+                        delta: Delta::Call(_),
+                        ..
+                    }) => {}
+                    mail => break mail,
+                }
+            };
+            match (then, mail) {
+                (
+                    Then::Thought(expected),
+                    Mail::Input(Input::Delta {
+                        delta: Delta::Reasoning(text),
+                        ..
+                    }),
+                ) => assert_eq!(text, expected),
+                (Then::Replied, Mail::Input(Input::Replied { exchange, .. })) => {
+                    exchange.result.unwrap();
+                }
+                (Then::Stalled(waited), Mail::Input(Input::Replied { exchange, .. })) => {
+                    let error = exchange.result.unwrap_err();
+                    let said = error.facts().iter().find_map(|fact| match fact {
+                        Fact::Detail("waited", said) => Some(said.clone()),
+                        _ => None,
+                    });
+
+                    assert_eq!(error.name(), "Stalled");
+                    assert!(
+                        said.as_ref().is_some_and(|said| said.contains(waited)),
+                        "{said:?}"
+                    );
+                    assert_eq!(exchange.status, 200);
+                }
+                (_, Mail::Input(Input::Replied { exchange, .. })) => {
+                    panic!("replied {:?}", exchange.result.map(|_| ()))
+                }
+                _ => panic!("unexpected worker input"),
+            }
+        }
+
+        let _ = send.send(None);
         peer.finish();
     }
 }

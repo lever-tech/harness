@@ -262,6 +262,7 @@ impl Error {
     pub(crate) const RUNTIME_AMBIGUOUS: &'static str = "RuntimeAmbiguous";
     pub(crate) const RUNTIME_DISCONNECTED: &'static str = "RuntimeDisconnected";
     pub(crate) const RUNTIME_PROTOCOL: &'static str = "RuntimeProtocol";
+    pub const STALLED: &'static str = "Stalled";
     pub const SUSPENDED: &'static str = "Suspended";
     pub const TOOL_LIMIT: &'static str = "ToolLimit";
     pub const TRANSPORT_FAILED: &'static str = "TransportFailed";
