@@ -1,7 +1,7 @@
 //! One call at a time through plan, freeze, gate, decide, run and result.
 use super::common::*;
 use lh_core::{
-    conversation::{Call, Message, PROMPT_LIMIT, Role, Skip, Status, ToolResult},
+    conversation::{Call, Message, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, Status, ToolResult},
     media::{Kind as MediaKind, Media},
     policy::{Action, Approval},
     value::{Id, Kind, Load, Ref},
@@ -915,4 +915,59 @@ fn entering_freeze_and_consult_updates_phase_and_call_label_after_approval() {
             why: Some("no".into()),
         }),
     });
+}
+
+/// The target's answer: its program did not start.
+fn not_started(session: &mut Session, call: &str) {
+    let result = ToolResult {
+        error: Some(SPAWN_FAILED.into()),
+        ..ToolResult::new(Status::Failed)
+    };
+    let message = Message::tool(call.into(), result, "/gone: no such directory".into());
+
+    session.feed(Input::Ran {
+        call: call.into(),
+        ran: Ok(Box::new(message)),
+    });
+}
+
+#[test]
+fn a_turn_fails_after_three_calls_in_a_row_could_not_start() {
+    let ended = |session: &Session| {
+        let mut records = session.log.iter();
+
+        records.any(|record| matches!(record, Record::Done(_)))
+    };
+    let mut session = Session::new(auto());
+    session.prompt("go");
+
+    // A call that starts breaks the row.
+    for (id, started) in [
+        ("a", false),
+        ("b", false),
+        ("c", true),
+        ("d", false),
+        ("e", false),
+    ] {
+        reply(&mut session, vec![call(id, json!({"command": "true"}))]);
+        match started {
+            true => exited(&mut session, id, None),
+            false => not_started(&mut session, id),
+        }
+        assert!(!ended(&session), "the turn goes on after {id}");
+    }
+
+    reply(&mut session, vec![call("f", json!({"command": "true"}))]);
+    not_started(&mut session, "f");
+
+    assert_eq!(outcome(&session), Outcome::Failed);
+    let done = (session.log.iter().rev())
+        .find_map(|record| match record {
+            Record::Done(done) => Some(format!("{:?}", done.failure)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(done.contains(SPAWN_FAILED), "{done}");
+    assert!(done.contains("no such directory"), "{done}");
+    assert!(State::replay(&session.log).is_ok());
 }

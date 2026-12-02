@@ -367,6 +367,16 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
     assert_eq!(result.status, Status::Failed);
     assert!(text.contains("/nonexistent/bash"), "{text}");
     assert!(text.contains("(the program that runs this tool's commands)"), "{text}");
+    // A shell that is there, in a directory that is gone, names the directory.
+    let gone = ShellCall {
+        cwd: Some("/nonexistent/worktree".into()),
+        ..shell_call("/bin/sh")
+    };
+    let gone = run(&gone);
+    assert_eq!(gone.error, Some(SPAWN_FAILED));
+    let (_, text) = gone.report((None, 1), 0, None);
+    assert!(text.contains("/nonexistent/worktree: no such directory"), "{text}");
+    assert!(!text.contains("/bin/sh"), "{text}");
     // A shell that is there runs, in `/` whatever lh's own directory.
     let there = run(&shell_call("/bin/sh"));
     assert_eq!(there.error, None);

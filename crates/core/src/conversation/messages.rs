@@ -578,13 +578,13 @@ pub fn shell_schema(
 
     let load = match input {
         crate::argv::InputMode::Arg => {
-            "A stored output's name or number, an attachment's name, or MOUNT/PATH; \
+            "A stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
              a directory is its list, and `/` the list of all of these. \
              With command: stdin; without command: return its content. \
              An earlier call in the reply may store it."
         }
         crate::argv::InputMode::Stdin => {
-            "A stored output's name or number, an attachment's name, or MOUNT/PATH; \
+            "A stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
              a directory is its list, and `/` the list of all of these. \
              Without command only: return its content (commands use stdin). \
              An earlier call in the reply may store it."
@@ -685,7 +685,7 @@ pub fn mcp_schema(text: &str, timeout: u32) -> Value {
         "server":{"type":"string","description":"Server name."},
         "tool":{"type":"string","description":"Tool name."},
         "arguments":{"type":"object","description":"Tool arguments; {} for none."},
-        "load":{"type":"string","description":"`arguments` from a stored output or MOUNT/PATH."},
+        "load":{"type":"string","description":"`arguments` from a stored output or a mount's file, as `notes/plan.md` for plan.md in the mount notes."},
     });
     shared(
         &mut properties,
@@ -705,11 +705,11 @@ pub fn agent_schema(text: &str, cap: u32, shell: Option<&str>) -> Value {
     let description = format!("{} At most {cap} run at once.", text.trim_end());
     let load = match shell {
         Some(shell) => format!("Appended to the prompt; as {shell}'s `load`."),
-        None => "Appended to the prompt: a stored output or MOUNT/PATH.".into(),
+        None => "Appended to the prompt: a stored output or a mount's file, as `notes/plan.md` for plan.md in the mount notes.".into(),
     };
     let mut properties = json!({
         "name":{"type":"string","maxLength":64,"description":"Child name: a new one starts a child, a known one gets the message."},
-        "profile":{"type":"string","description":"Profile for a new child."},
+        "profile":{"type":"string","description":"Profile for a new child; may be left out when one is allowed."},
         "prompt":{"type":"string","description":"Message to the child, complete enough to need no questions."},
         "load":{"type":"string","description":load},
         "wait":{"type":"array","items":{"type":"string"},"description":"Children to wait for, [] for all."},

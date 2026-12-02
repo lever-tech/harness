@@ -13,8 +13,10 @@ use crate::{
     record::{Outcome, Record},
 };
 use lh_core::{
-    conversation::{Call, Message, PROMPT_LIMIT, Skip, ToolResult, listed, mounted},
-    error::{Error, Result},
+    conversation::{
+        Call, Message, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, Status, ToolResult, listed, mounted,
+    },
+    error::{Error, Fact, Result},
     grant::Gate,
     policy::{self, Action, Approval},
     record::PolicyRecord,
@@ -23,6 +25,10 @@ use lh_core::{
     value::{LOADED_LIMIT, LOADS_LIMIT, Load, Ref, valid_loads},
 };
 use std::collections::BTreeSet;
+
+/// Calls in a row that could not start, the last included, after which the
+/// turn fails: a shell that cannot start does not start on a retry.
+const START_FAILURES: usize = 3;
 
 pub(super) struct Calls {
     calls: Vec<Call>,
@@ -554,6 +560,10 @@ impl Machine {
                 if let Some(stop) = stop {
                     reply.halt.get_or_insert(stop);
                 }
+
+                if let Some(stop) = self.start_failures(&message) {
+                    reply.halt.get_or_insert(stop);
+                }
                 *message
             }
             Err(why) => invalid(call.to_owned(), &why),
@@ -561,6 +571,36 @@ impl Machine {
 
         self.conclude(&mut reply, message)?;
         self.take(reply, now)
+    }
+
+    /// Why the turn stops after `message`, when it ends [`START_FAILURES`]
+    /// calls in a row that could not start. The model's own messages between
+    /// them do not break the row; a person's do.
+    fn start_failures(&self, message: &Message) -> Option<Error> {
+        if !could_not_start(message) {
+            return None;
+        }
+
+        let earlier = (self.state.context().iter().rev())
+            .map(|slot| &slot.message)
+            .filter(|message| message.role != Role::Assistant)
+            .take_while(|message| could_not_start(message))
+            .count();
+
+        if earlier + 1 < START_FAILURES {
+            return None;
+        }
+
+        let last = message.content.as_deref().unwrap_or_default();
+        let last = text::prefix(last.lines().next().unwrap_or_default(), 200);
+        let stop = Error::new(SPAWN_FAILED)
+            .with(Fact::Detail(
+                "calls",
+                format!("{START_FAILURES} in a row could not start"),
+            ))
+            .with(Fact::Detail("last", last.into()));
+
+        Some(stop)
     }
 
     /// Writes the result of the call being taken and moves to the next.
@@ -629,6 +669,15 @@ fn policy_record(taken: &Taken) -> PolicyRecord {
         approval: decided.approval,
         loads: taken.loads.clone(),
     }
+}
+
+/// Whether `message` is the result of a call whose program never started.
+fn could_not_start(message: &Message) -> bool {
+    let result = message.result.as_ref();
+
+    result.is_some_and(|result| {
+        result.status == Status::Failed && result.error.as_deref() == Some(SPAWN_FAILED)
+    })
 }
 
 /// Answers a call that cannot run, without a target.
