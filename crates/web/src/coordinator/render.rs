@@ -13,12 +13,13 @@ use crate::{
     blocks::{name, project},
     state::{
         Answer, AttachmentOut, BlockOut, FileOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row,
-        SettingOut, SettingsOut, State,
+        SettingOut, SettingsOut, ShellOut, State,
     },
 };
-use lh_core::{conversation::Call, model::Effort, status::Phase, value::Load};
+use lh_core::{argv::Shell, conversation::Call, model::Effort, status::Phase, value::Load};
 use lh_session::{
     approvals::relative_child,
+    client::Mirror,
     protocol::UploadedKind,
     record::Seq,
     roster::{self, Attention, Brief},
@@ -324,12 +325,13 @@ impl Coordinator {
                 next: None,
             },
             efforts: efforts.collect(),
+            shells: Vec::new(),
         })
     }
 
-    /// What the session shown is set to, where one is shown: its profile and
-    /// its effort as they are and as a mid-turn change staged them, and every
-    /// effort it can run at.
+    /// What the session shown is set to, where one is shown: its profile, its
+    /// effort and where each of its shells runs, as they are and as a mid-turn
+    /// change staged them, and every effort it can run at.
     fn settings(&self) -> Option<SettingsOut> {
         if self.selected.is_none() {
             return self.fresh_settings();
@@ -374,6 +376,7 @@ impl Coordinator {
                 next: next_effort.map(|effort| effort.label().to_owned()),
             },
             efforts,
+            shells: shell_rows(mirror),
         })
     }
 
@@ -757,4 +760,30 @@ fn token(parts: &[&str]) -> String {
     }
 
     format!("{hash:016x}")
+}
+
+/// Each shell of the session shown, in its own order: what its commands run
+/// through now, and what a change staged for its next request will run them
+/// through where that differs from it. A shell the session has not said of
+/// itself yet is shown by what is staged for it, with nothing to compare.
+fn shell_rows(mirror: &Mirror) -> Vec<ShellOut> {
+    let glance = &mirror.glance;
+    let shells = lh_view::effective_shells(mirror);
+
+    shells
+        .iter()
+        .map(|shell| {
+            let was = (glance.shells.iter()).find(|was| was.name == shell.name);
+            let now = was.map_or_else(|| shell.display(), Shell::display);
+            let next = (now != shell.display()).then(|| shell.display());
+
+            ShellOut {
+                name: shell.name.clone(),
+                runs: SettingOut {
+                    now: Some(now),
+                    next,
+                },
+            }
+        })
+        .collect()
 }
