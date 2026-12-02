@@ -523,6 +523,13 @@ pub trait Decode {
         let out = self.out();
         (out.content.len() + out.arguments, out.reasoning.len())
     }
+    /// What shows the provider at work: the bytes streamed, the calls named
+    /// and the prompt tokens it reports read. Any change is progress; a
+    /// keepalive, or an event that changes none of them, is not.
+    fn progress(&self) -> ((usize, usize), usize, Option<u64>) {
+        let out = self.out();
+        (self.streamed(), out.calls.len(), out.read)
+    }
     /// An observed semantic rejection, or a reply only after the end marker.
     /// The caller still validates transport framing before accepting a reply.
     fn result(&self) -> Result<ModelResult>;
@@ -539,6 +546,9 @@ pub struct Streamed {
     /// Tool call names decoded so far, in stream order, bounded by
     /// `conversation::CALL_LIMIT`.
     pub calls: Vec<String>,
+    /// Prompt tokens a server reports it has read, where it reports its
+    /// reading before the first token.
+    read: Option<u64>,
     failure: Option<crate::diagnostic::Provider>,
 }
 

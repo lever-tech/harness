@@ -60,6 +60,9 @@ pub trait Reply: std::io::Read {
     fn calling(&mut self, _name: Option<&str>) -> Result<()> {
         Ok(())
     }
+    /// The provider made progress (see `Decode::progress`) at `now`: what
+    /// bounds a reply that is kept open without any.
+    fn progressed(&mut self, _now: Moment) {}
 }
 
 /// Reconciles one framed provider response and returns its evidence.
@@ -74,6 +77,7 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
     let mut accounted = false;
     let mut calling = false;
     let mut seen_calls = 0;
+    let mut progress = decoder.progress();
     let result = match (head.status, head.event_stream) {
         (200, true) => {
             // Reading and observing borrow one response, never the engine or owner.
@@ -86,6 +90,10 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
                 timed.saw(decoder.streamed(), now);
                 if first && timed.any.is_some() {
                     reply.observe(Event::Generating)?;
+                }
+                if decoder.progress() != progress {
+                    progress = decoder.progress();
+                    reply.progressed(now);
                 }
 
                 let calls = &decoder.out().calls;
@@ -272,6 +280,7 @@ mod tests {
         head: Head,
         secret: Option<&'a str>,
         calls: Vec<Option<String>>,
+        progressed: usize,
     }
 
     impl<'a> FakeReply<'a> {
@@ -282,6 +291,7 @@ mod tests {
                 head,
                 secret: None,
                 calls: Vec::new(),
+                progressed: 0,
             }
         }
     }
@@ -320,6 +330,10 @@ mod tests {
         fn calling(&mut self, name: Option<&str>) -> Result<()> {
             self.calls.push(name.map(str::to_owned));
             Ok(())
+        }
+
+        fn progressed(&mut self, _now: Moment) {
+            self.progressed += 1;
         }
     }
 
@@ -480,5 +494,43 @@ mod tests {
         );
         exchange.result.unwrap();
         assert_eq!(reply.calls, [None, Some("shell".into())]);
+    }
+
+    #[test]
+    fn progress_is_the_prompt_read_reasoning_text_or_a_call_and_not_a_keepalive() {
+        let chunk = |delta: serde_json::Value| json!({"choices":[{"index":0,"delta":delta}]});
+        let read = |tokens: u64| {
+            let mut chunk = chunk(json!({}));
+            chunk["prompt_progress"] = json!({"total": 8192, "processed": tokens});
+            chunk
+        };
+        let call = json!({"index": 0, "id": "c", "type": "function",
+                          "function": {"name": "shell", "arguments": "{}"}});
+        // Four are progress: the first report of the prompt read, a report
+        // that it read more, reasoning and a call. A role, an empty delta, a
+        // report that repeats the last, and the keepalive before each are not.
+        let chunks = [
+            chunk(json!({"role": "assistant"})),
+            read(0),
+            read(0),
+            read(4096),
+            chunk(json!({})),
+            chunk(json!({"reasoning": "r"})),
+            chunk(json!({"tool_calls": [call]})),
+        ];
+        let body: String = chunks
+            .iter()
+            .map(|chunk| format!(": keepalive\n\ndata: {chunk}\n\n"))
+            .collect();
+        let head = Head {
+            status: 200,
+            event_stream: true,
+            ..Head::default()
+        };
+
+        let mut reply = FakeReply::new(head, body.as_bytes());
+        decode(chat::Decoder::default(), &mut reply, Moment::from_millis(0));
+
+        assert_eq!(reply.progressed, 4);
     }
 }

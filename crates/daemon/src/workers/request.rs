@@ -197,6 +197,7 @@ fn perform(
         id,
         back,
         started,
+        progress: None,
         shown: evidence,
     };
     let decoded = match request.frame.wire {
@@ -335,12 +336,17 @@ struct Response<'a, 'http> {
     id: u64,
     back: &'a Handle,
     started: lh_core::time::Moment,
+    /// When the provider last made progress, if it has.
+    progress: Option<lh_core::time::Moment>,
     shown: &'a mut Exchange,
 }
 
 impl Read for Response<'_, '_> {
-    /// Reads within the HTTP leaf's idle, byte and cancellation bounds.
+    /// Reads within the HTTP leaf's idle, byte and cancellation bounds, and
+    /// within the progress bound: checked before each wait, so bytes that
+    /// end a wait are decoded, and count if they are progress, first.
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.alive()?;
         let read = self.response.read(bytes);
         self.shown.bytes = self.response.bytes;
         read
@@ -368,6 +374,9 @@ impl Reply for Response<'_, '_> {
     /// Reports the response head without payloads or credentials.
     fn head(&self) -> Head {
         self.head.clone()
+    }
+    fn progressed(&mut self, now: lh_core::time::Moment) {
+        self.progress = Some(now);
     }
     /// Reports transport bytes actually read, not decoded text length.
     fn bytes(&self) -> usize {
@@ -406,6 +415,31 @@ impl Reply for Response<'_, '_> {
 }
 
 impl Response<'_, '_> {
+    /// Fails a reply held open without progress: `STALL_S` after its last,
+    /// or `IDLE_TIMEOUT_S` from the start before any. A server that only
+    /// sends keepalives is waiting on something, and says nothing of what.
+    fn alive(&self) -> Result<()> {
+        let (since, limit_s, how) = match self.progress {
+            Some(at) => (
+                at,
+                lh_config::settings::STALL_S,
+                "since the provider's last progress",
+            ),
+            None => (
+                self.started,
+                lh_config::settings::IDLE_TIMEOUT_S,
+                "and no progress",
+            ),
+        };
+        let quiet_ms = self.clock.moment().since(since);
+
+        if quiet_ms < u64::from(limit_s) * 1000 {
+            return Ok(());
+        }
+        let quiet = format!("{}s {how}", quiet_ms / 1000);
+
+        Err(Error::new(Error::STALLED).with(Fact::Detail("waited", quiet)))
+    }
     /// Keeps observed timing if the decoder unwinds before returning its evidence.
     fn timing(&mut self, answer: bool) {
         let ms = self.clock.moment().since(self.started);
