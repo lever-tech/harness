@@ -205,6 +205,10 @@ fn an_agent_call_sends_waits_or_stops() {
     };
     assert_eq!(wait, (action, "wait for a, b".into()));
     assert_eq!(agent(r#"{"wait":[]}"#).unwrap().1, "wait for all");
+    // `name` beside `wait` is one more child to wait for.
+    assert_eq!(agent(r#"{"name":"a","wait":["a"]}"#).unwrap().1, "wait for a");
+    assert_eq!(agent(r#"{"name":"b","wait":["a"]}"#).unwrap().1, "wait for a, b");
+    assert_eq!(agent(r#"{"name":"a","wait":[]}"#).unwrap().1, "wait for all");
     let stop = agent(r#"{"name":"a","stop":true}"#).unwrap().0;
     assert_eq!(stop, AgentAction::Stop { name: "a".into() });
     for (arguments, why) in cases(
@@ -238,7 +242,7 @@ fn an_agent_call_sends_waits_or_stops() {
     );
     assert_eq!(
         load(None)["description"],
-        "Appended to the prompt: a stored output or MOUNT/PATH."
+        "Appended to the prompt: a stored output or a mount's file, as `notes/plan.md` for plan.md in the mount notes."
     );
     assert_eq!(schema["parameters"]["properties"]["timeout"]["minimum"], 0);
     assert_eq!(schema["parameters"]["required"], json!([]));
@@ -304,8 +308,10 @@ fn an_mcp_call_lists_describes_or_calls() {
 #[test]
 fn the_tool_texts_are_the_built_in_bytes() {
     const RULES: &str = "Read `load` directly without a command, or run a command: get its exit status, then stdout, then \
-            what it wrote to stderr under `[stderr]`. Each call is a new process: cd, variables and background \
-            jobs end with it. Calls in a reply run in order; make each step its own \
+            what it wrote to stderr under `[stderr]`. Each call is a new process that starts in the shell's \
+            directory; variables and background jobs end with it. Run a long command, such as a build or \
+            a test suite, in the foreground with a long enough `timeout`: a sleep to poll a background \
+            job waits its full length. Calls in a reply run in order; make each step its own \
             call, chaining with && only a step that needs the one before. No \
             terminal, and stdin is empty unless `load` is set: avoid prompts and \
             pagers. Long output is cut in the middle and stored under the ID in the cut marker; \

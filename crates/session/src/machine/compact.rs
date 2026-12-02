@@ -12,6 +12,7 @@ use lh_core::{
 const INSTRUCTION: &str = concat!(
     "Summarize the conversation for continuation. Preserve the user's goal, ",
     "instructions, decisions, important facts, work completed, failures and next steps. ",
+    "Mark which next steps the user asked for and which were only your own ideas. ",
     "Be concise and concrete; do not continue the task.",
 );
 

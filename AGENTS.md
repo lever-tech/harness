@@ -26,3 +26,8 @@
 ## Style
 
 - Code reads top to bottom: blank lines between logical steps, one thing per line, a long chain broken over lines. No dense one-liners.
+
+## Working here
+
+- The flake reads only git-tracked files: `git add -N` every new file before a `nix build` or `nix run`, or the build the owner runs (`nix run .# -- serve`) fails while yours passed.
+- Search with `rg`: it skips `target/` and what `.gitignore` names, where `grep -r` walks every build artifact.

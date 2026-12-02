@@ -269,7 +269,12 @@ impl Machine {
                 match &mut arguments.action {
                     AgentAction::Send { name, profile, .. } => {
                         let known = self.state.child(name);
-                        let resolved = Self::child_profile(name, profile.as_deref(), known)?;
+                        let profiles = self.state.has("agent").unwrap_or_default();
+                        let sole = match profiles.as_slice() {
+                            [only] => Some(*only),
+                            _ => None,
+                        };
+                        let resolved = Self::child_profile(name, profile.as_deref(), known, sole)?;
 
                         let off = self.state.off("agent", &resolved);
 
@@ -326,18 +331,22 @@ impl Machine {
         }
     }
 
-    /// Keeps a child's first profile authoritative, allowing later sends to omit it.
+    /// Keeps a child's first profile authoritative, allowing later sends to
+    /// omit it; a new child may omit it too when `sole` is the one allowed.
     fn child_profile(
         name: &str,
         given: Option<&str>,
         known: Option<&str>,
+        sole: Option<&str>,
     ) -> std::result::Result<String, String> {
-        match (given, known) {
-            (Some(given), Some(known)) if given != known => {
+        match (given, known, sole) {
+            (Some(given), Some(known), _) if given != known => {
                 Err(format!("{name} runs profile {known:?}: leave profile out"))
             }
-            (Some(profile), _) | (None, Some(profile)) => Ok(profile.into()),
-            (None, None) => Err(format!("{name} is a new child: give its profile")),
+            (Some(profile), _, _) | (None, Some(profile), _) | (None, None, Some(profile)) => {
+                Ok(profile.into())
+            }
+            (None, None, None) => Err(format!("{name} is a new child: give its profile")),
         }
     }
 

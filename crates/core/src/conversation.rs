@@ -192,8 +192,9 @@ impl Call {
             store: store(take("store"))?,
         })
     }
-    /// The `agent` arguments, or why the call cannot run: `wait` waits,
-    /// `stop` stops, else it sends `prompt` to the child `name`.
+    /// The `agent` arguments, or why the call cannot run: `wait` waits (on
+    /// `name` too, when given), `stop` stops, else it sends `prompt` to the
+    /// child `name`.
     fn agent(&self) -> std::result::Result<AgentArguments, String> {
         let mut fields = self.fields(&AGENT_ARGUMENTS)?;
         let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
@@ -220,7 +221,6 @@ impl Call {
             alone(
                 "wait",
                 &[
-                    ("name", &name),
                     ("profile", &profile),
                     ("prompt", &prompt),
                     ("load", &load),
@@ -236,9 +236,19 @@ impl Call {
                     ));
                 }
             };
-            let names = (names.into_iter())
+            let mut names = (names.into_iter())
                 .map(|name| child(Some(name)))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            // `name` beside `wait` is one more child to wait for; [] already
+            // holds every child.
+            if name.is_some() {
+                let name = child(name)?;
+
+                if !names.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
             let timeout = match timeout {
                 None => None,
                 Some(value) => match value.as_f64().filter(|s| s.fract() == 0.0) {

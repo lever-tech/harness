@@ -153,14 +153,21 @@ fn shell_execute(
     let timeout = Duration::from_secs(call.timeout.into());
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
     // The system's reason names no program, so a shell it could not start is
-    // named here as what runs the tool's commands.
+    // named here as what runs the tool's commands. A directory that is gone
+    // fails the start with the same reason as a missing program: it is named
+    // instead, or the model retries a shell that is there.
     if run.error == Some(SPAWN_FAILED) {
         let program = &call.shell.program;
-        let shell = |reason: String| {
-            format!(
+        let gone = (call.cwd.as_deref()).filter(|cwd| !cwd.is_dir());
+        let shell = |reason: String| match gone {
+            Some(cwd) => format!(
+                "{}: no such directory (the directory this tool's commands run in)",
+                cwd.display()
+            ),
+            None => format!(
                 "{}: {reason} (the program that runs this tool's commands)",
                 program.display()
-            )
+            ),
         };
         run.spawn_error = run.spawn_error.map(shell);
     }

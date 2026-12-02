@@ -429,6 +429,25 @@ fn known_names_keep_their_profile_and_new_names_require_one() {
 }
 
 #[test]
+fn a_new_child_takes_the_one_allowed_profile_when_none_is_given() {
+    let mut cfg = unasked(offered(json!({})));
+    cfg.grant.layers[0].agents.remove("other");
+    let mut session = parent(cfg);
+    session.prompt("delegate");
+    batch(
+        &mut session,
+        vec![call("new", "agent", json!({"name": "new", "prompt": "go"}))],
+    );
+
+    let ToolRequest::Agent(request) = running(&session, "new") else {
+        panic!("agent request")
+    };
+    assert!(
+        matches!(&request.arguments.action, AgentAction::Send { profile: Some(profile), .. } if profile == "coder")
+    );
+}
+
+#[test]
 fn later_sends_resolve_profiles_only_after_the_earlier_send_returns() {
     let mut session = Session::new(offered(json!({"agent": {"coder": "allow"}})));
     session.prompt("delegate twice");
