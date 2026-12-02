@@ -9,6 +9,7 @@ use crate::{
     error_words,
     outline::Outline,
     page::{self, Key},
+    reveal::Reveal,
     withdrawn_own,
 };
 use lh_core::argv::Shell;
@@ -60,6 +61,8 @@ pub(super) struct View {
     /// The rows the history had on the last screen: what a page of
     /// scrolling is.
     pub(super) rows: usize,
+    /// How far this client has shown of what the session is saying now.
+    pub(super) reveal: Reveal,
     /// Why the person wants to see further back than the window goes.
     pub(super) fetch: Fetch,
     /// When the person last left it, as the app counts its leavings.
@@ -83,6 +86,7 @@ impl View {
             withdrawing: BTreeSet::new(),
             stopped_run: None,
             rows: 0,
+            reveal: Reveal::default(),
             fetch: Fetch::None,
             left: 0,
             resting: false,
@@ -166,6 +170,10 @@ impl View {
             }
             EventOutcome::Applied { .. } => {}
         }
+
+        // What the client has just learned of an arriving reply is what it
+        // begins to show, at the pace the stream itself sets.
+        self.reveal.observe(now_ms, &self.mirror.stream);
 
         let queue = &self.mirror.glance.queue;
         self.withdrawing

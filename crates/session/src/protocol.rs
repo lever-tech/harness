@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -565,8 +565,9 @@ pub enum Down {
 }
 
 /// A profile a new session can be of, and what a session of it starts
-/// with: the same efforts and context window its `Runtime` will state, so a
-/// client can offer them before the session exists.
+/// with: the same efforts, context window and shells its `Runtime` and its
+/// first records will state, so a client can offer them before the session
+/// exists.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Offer {
@@ -582,6 +583,12 @@ pub struct Offer {
     /// What its context gauge counts against, as `Runtime::context_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// The names of the shells a session of it runs its commands through, in
+    /// the profile's order: what a `shell` command names, before there is a
+    /// session whose shells to name. Empty where the profile has none, or is
+    /// not read now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shells: Vec<String>,
 }
 
 impl Offer {
@@ -592,6 +599,7 @@ impl Offer {
             efforts: None,
             effort: None,
             context_tokens: None,
+            shells: Vec::new(),
         }
     }
 }

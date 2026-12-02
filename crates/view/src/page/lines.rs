@@ -8,7 +8,7 @@ mod table;
 
 pub(super) use calls::going as call_going;
 
-use super::{Arriving, Key, actions_active, arriving, thought_active};
+use super::{Arriving, Key, Shown, actions_active, arriving, thought_active};
 use crate::outline::Content;
 use crate::spinner;
 use lh_core::conversation::Message;
@@ -36,6 +36,9 @@ pub struct Lines<'a> {
     env: &'a Env,
     /// The client's time, which a mark of work still going shows a frame of.
     now_ms: u64,
+    /// How much of what is arriving these lines show: whole, until a client
+    /// that shows text as it comes says otherwise.
+    shown: Shown,
     nodes: BTreeMap<Id, index::Entry<'a>>,
     between: BTreeMap<Id, index::Counts>,
     queued: BTreeMap<u64, &'a str>,
@@ -71,6 +74,7 @@ impl<'a> Lines<'a> {
             mirror,
             env,
             now_ms: 0,
+            shown: Shown::whole(mirror),
             nodes: index.nodes,
             between: index.between,
             queued: mirror
@@ -86,6 +90,12 @@ impl<'a> Lines<'a> {
     /// frame of then. Without a time it shows the first frame, still.
     pub fn at(mut self, now_ms: u64) -> Self {
         self.now_ms = now_ms;
+        self
+    }
+
+    /// The same lines showing only what `shown` shows of what is arriving.
+    pub fn showing(mut self, shown: Shown) -> Self {
+        self.shown = shown;
         self
     }
 
@@ -117,17 +127,28 @@ impl<'a> Lines<'a> {
     }
 
     /// Returns recorded text without wrapping, clipping, markdown rendering or display facts.
+    ///
+    /// Of the two parts that can still be arriving, these lines say as much
+    /// as they are showing — which is all of it unless a client that shows
+    /// text as it comes has set a front. What is searched, joined, or gone
+    /// to through these lines is therefore what is on the screen; what a
+    /// person copies is taken from lines that show all of it.
     pub fn source(&self, key: &Key) -> String {
         let id = match key {
-            Key::Thinking => return self.mirror.stream.reasoning.clone(),
+            Key::Thinking => {
+                return self
+                    .shown
+                    .of_reasoning(&self.mirror.stream.reasoning)
+                    .to_owned();
+            }
             Key::Calling => return String::new(),
-            Key::Saying => return self.mirror.stream.text.clone(),
+            Key::Saying => return self.shown.of_text(&self.mirror.stream.text).to_owned(),
             Key::Queued(id) => return self.queued.get(id).copied().unwrap_or_default().into(),
             // A list is copied as what is in it.
             Key::Between(_) => return String::new(),
             Key::Footer(_) => {
                 return self
-                    .shown(key, 200)
+                    .words(key, 200)
                     .into_iter()
                     .chain(self.body(key, 200))
                     .map(|line| line.text())
@@ -268,7 +289,7 @@ impl<'a> Lines<'a> {
 
     /// A block's words, before any mark of work still going is put to them.
     /// Every row it holds is named here, in reading order.
-    fn shown(&self, key: &Key, width: usize) -> Vec<Line> {
+    fn words(&self, key: &Key, width: usize) -> Vec<Line> {
         let mut next = 0;
         match key {
             Key::Node(id) => self.node(id, width, &mut next),
@@ -278,7 +299,7 @@ impl<'a> Lines<'a> {
             },
             Key::Thinking => thought(
                 self.thinking_label(),
-                &self.mirror.stream.reasoning,
+                self.shown.of_reasoning(&self.mirror.stream.reasoning),
                 width,
                 &mut next,
             ),
@@ -286,7 +307,11 @@ impl<'a> Lines<'a> {
                 let line = Line::new(Style::Muted, &calling(&self.mirror.stream.calls)).clip(width);
                 vec![line.own(format::take(&mut next))]
             }
-            Key::Saying => format::markdown(&self.mirror.stream.text, width, &mut next),
+            Key::Saying => format::markdown(
+                self.shown.of_text(&self.mirror.stream.text),
+                width,
+                &mut next,
+            ),
             Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
                 format::text(&format!("queued · {text}"), Style::Muted, width, &mut next)
             }),
@@ -460,7 +485,7 @@ impl Content<Key> for Lines<'_> {
     /// A block's visible text, clipped or wrapped to the outline's content
     /// width, with the mark of work still going where the block shows it.
     fn head(&self, key: &Key, width: usize) -> Vec<Line> {
-        let mut lines = self.shown(key, width);
+        let mut lines = self.words(key, width);
 
         if self.active(key) {
             marked(&mut lines, width, spinner::frame(self.now_ms));
@@ -473,7 +498,7 @@ impl Content<Key> for Lines<'_> {
         let mut next = 0;
         if *key == Key::Thinking {
             return format::text(
-                &self.mirror.stream.reasoning,
+                self.shown.of_reasoning(&self.mirror.stream.reasoning),
                 Style::Muted,
                 width,
                 &mut next,

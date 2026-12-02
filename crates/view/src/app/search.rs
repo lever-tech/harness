@@ -70,7 +70,7 @@ impl App {
     /// first: what is looked for is most often what was just there.
     fn lines(&self) -> Vec<Item<Choice>> {
         let blocks = self.blocks();
-        let content = self.content();
+        let content = self.shown();
         let mut items = Vec::new();
 
         for block in blocks.iter().rev() {
@@ -95,7 +95,7 @@ impl App {
     /// The line `at` of the block `key`, as the search listed it: its text,
     /// trimmed, or none where the record no longer holds it.
     pub(super) fn source_line(&self, key: page::Key, at: usize) -> Option<String> {
-        let source = self.content().source(&key);
+        let source = self.shown().source(&key);
         let line = source.lines().nth(at)?.trim().to_owned();
 
         Some(line)

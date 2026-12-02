@@ -61,6 +61,11 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/markdown.mjs"),
     ),
     (
+        "/reveal.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/reveal.mjs"),
+    ),
+    (
         "/views/sidebar.mjs",
         "text/javascript; charset=utf-8",
         include_bytes!("../../../../web/site/views/sidebar.mjs"),

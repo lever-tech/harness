@@ -135,7 +135,9 @@
               src = pkgs.lib.fileset.toSource {
                 root = ./.;
                 fileset = pkgs.lib.fileset.unions [
+                  ./crates/web/site/reveal.mjs
                   ./crates/web/site/transport.mjs
+                  ./crates/web/tests/reveal.test.mjs
                   ./crates/web/tests/transport.test.mjs
                 ];
               };
@@ -143,7 +145,9 @@
             pkgs.runCommand "lh-web-js-check" {
               nativeBuildInputs = [ pkgs.nodejs ];
             } ''
-              node --test ${src}/crates/web/tests/transport.test.mjs
+              node --test \
+                ${src}/crates/web/tests/reveal.test.mjs \
+                ${src}/crates/web/tests/transport.test.mjs
               touch $out
             '';
         });

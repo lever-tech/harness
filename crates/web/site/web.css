@@ -20,7 +20,7 @@ html, body { height: 100%; }
 body {
   background: var(--pane);
   color: var(--lv-body);
-  font: 400 16px/1.65 var(--lv-font-sans);
+  font: 400 14px/1.5 var(--lv-font-sans);
   letter-spacing: -0.011em;
   font-feature-settings: "cv05", "cv08";
   -webkit-font-smoothing: antialiased;

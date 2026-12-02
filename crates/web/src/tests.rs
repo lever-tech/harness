@@ -7,6 +7,7 @@
 //! types, so that a fixture cannot drift from what `lh serve` writes.
 use crate::abi::{Engine, ROOM_MOST};
 use lh_core::{
+    argv::{Argv, InputMode, Shell},
     model::Effort,
     status::{Phase, Status},
     usage::UsageTotal,
@@ -19,7 +20,7 @@ use lh_session::{
     roster::Brief,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// The name this page has, for the life of the document.
 const CLIENT: &str = "0123456789abcdef";
@@ -239,6 +240,18 @@ fn asked(call: &str) -> Down {
 
 fn record_of(value: Value) -> Record {
     serde_json::from_value(value).expect("a record of the log")
+}
+
+/// One shell of the session shown: its tool's name, what its commands run
+/// through, and the directory they run in.
+fn shell(name: &str, directory: &str) -> Shell {
+    Shell {
+        name: name.into(),
+        launcher: Argv::read("/bin/sh\n-c").expect("a shell reads its argument"),
+        cwd: Some(directory.into()),
+        input: InputMode::Arg,
+        env: BTreeMap::new(),
+    }
 }
 
 /// The session's first record, which every window of a log begins with.
@@ -2203,7 +2216,10 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     assert_eq!(none["state"]["notice"], "warm: no session is open");
     page = Page::new();
 
-    let mut glance = Glance::default();
+    let mut glance = Glance {
+        shells: vec![shell("shell", "/home")],
+        ..Glance::default()
+    };
     glance.queue.push(accepted(CLIENT, 7, "queued"));
     glance.held.insert("mcp".into(), vec!["slack".into()]);
     glance.off.insert("mcp".into(), ["slack".to_owned()].into());
@@ -2238,6 +2254,11 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             "mcp",
             Some("slack"),
             json!({"type": "set", "switch": switch}),
+        ),
+        (
+            "shell",
+            Some("/srv/my work"),
+            json!({"type": "set", "shell": {"name": "shell", "words": ["/srv/my work"]}}),
         ),
         (
             "archive",
@@ -2324,6 +2345,7 @@ fn a_command_that_needs_something_asks_for_it() {
 
     let name = json!({"name": "name", "text": "old", "choices": []});
     assert_eq!(ask("name", None), name);
+    // What the field already holds needs no saying: only an empty ask hints.
     assert_eq!(ask("compact", None)["text"], "");
     assert_eq!(ask("effort", None)["choices"][5], json!(["high", "high"]));
     // As many choices as are kept.
@@ -2348,6 +2370,334 @@ fn a_command_that_needs_something_asks_for_it() {
     assert_eq!(
         nothing["state"]["notice"],
         "load: there is nothing to choose"
+    );
+}
+
+#[test]
+fn a_shell_runs_where_the_page_typed() {
+    let glance = Glance {
+        shells: vec![shell("shell", "/home")],
+        ..Glance::default()
+    };
+
+    let mut page = Page::new();
+    reach_head(&mut page, glance, None);
+
+    // The ask is one text, said what it takes, and no rows to choose: return
+    // runs the row its filter leaves chosen, which would take a typed
+    // directory away before the command saw it.
+    let asked = run(&mut page, "shell", None);
+    assert_eq!(
+        asked["ask"],
+        json!({
+            "name": "shell",
+            "text": "",
+            "choices": [],
+            "hint": "where its commands run, such as a directory",
+        })
+    );
+
+    // The one shell needs no naming, and its words go to the owner as one
+    // word: a directory with a space in its name is one directory.
+    let moved = run(&mut page, "shell", Some("/srv/my work"));
+    assert_eq!(
+        sent(&moved, "set")[0]["shell"],
+        json!({"name": "shell", "words": ["/srv/my work"]})
+    );
+
+    // The whole of what was typed can name the shell and say where too.
+    let named = run(&mut page, "shell", Some("shell /srv"));
+    assert_eq!(
+        sent(&named, "set")[0]["shell"],
+        json!({"name": "shell", "words": ["/srv"]})
+    );
+
+    // Nothing after the name asks again for a where, keeping the name in the
+    // field and saying nothing else: no change was asked for, so none is sent.
+    let empty = run(&mut page, "shell", Some("shell  "));
+    assert!(lines(&empty).is_empty());
+    assert_eq!(
+        empty["ask"],
+        json!({
+            "name": "shell",
+            "text": "shell ",
+            "choices": [],
+            "hint": "where its commands run, such as a directory",
+        })
+    );
+}
+
+#[test]
+fn a_shell_move_names_its_shell_and_waits_its_turn() {
+    let glance = Glance {
+        shells: vec![shell("shell", "/home"), shell("db", "/srv")],
+        ..Glance::default()
+    };
+
+    let mut page = Page::new();
+    reach_head(&mut page, glance.clone(), None);
+
+    let moved = run(&mut page, "shell", Some("db /var/lib"));
+    assert_eq!(
+        sent(&moved, "set")[0]["shell"],
+        json!({"name": "db", "words": ["/var/lib"]})
+    );
+
+    // A word that names no shell is the where of the first one, as the
+    // terminal's own command reads it.
+    let first = run(&mut page, "shell", Some("/var/lib"));
+    assert_eq!(
+        sent(&first, "set")[0]["shell"],
+        json!({"name": "shell", "words": ["/var/lib"]})
+    );
+
+    // While a request or a call runs, the owner takes it at the next one.
+    let runtime = lh_session::protocol::Runtime {
+        defers_settings: true,
+        ..Default::default()
+    };
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(glance),
+        status: None,
+        runtime,
+        catchup: Vec::new(),
+    };
+    page.down(&event(SESSION, head));
+    let staged = run(&mut page, "shell", Some("db /var/lib"));
+    assert_eq!(sent(&staged, "set").len(), 1);
+    assert_eq!(
+        staged["state"]["notice"],
+        "taken on the next request".to_owned()
+    );
+}
+
+/// A profile a page is offered for a session not made yet, with the shells a
+/// session of it runs its commands through.
+fn offer(name: &str, shells: &[&str]) -> Offer {
+    Offer {
+        shells: (shells.iter()).map(|shell| (*shell).to_owned()).collect(),
+        name: name.into(),
+        efforts: None,
+        effort: None,
+        context_tokens: None,
+    }
+}
+
+/// A page online, with `offers` answered: the state a person holds a new
+/// session's settings in.
+fn offered(offers: Vec<Offer>) -> Page {
+    let mut page = Page::new();
+    let read = [
+        page.act(json!({"type": "connect", "client": CLIENT})),
+        page.down(&hello()),
+        page.down(&briefs(vec![brief(SESSION)])),
+    ];
+    let asked: Vec<_> = read
+        .iter()
+        .flat_map(|answer| sent(answer, "profiles"))
+        .collect();
+    let read = &asked[0];
+    assert_eq!(asked.len(), 1, "the profiles are read once");
+    let tag = read["tag"].as_u64().unwrap();
+
+    page.down(&Down::Profiles {
+        tag,
+        profiles: offers,
+    });
+    page
+}
+
+#[test]
+fn a_new_session_runs_where_the_page_said_its_shells_run() {
+    let mut page = offered(vec![
+        offer("main", &["shell", "db"]),
+        offer("thin", &["shell"]),
+    ]);
+
+    // With no session shown the same command asks the same question.
+    let asked = run(&mut page, "shell", None);
+    assert_eq!(
+        asked["ask"],
+        json!({
+            "name": "shell",
+            "text": "",
+            "choices": [],
+            "hint": "where its commands run, such as a directory",
+        })
+    );
+
+    // A where is held, not sent: there is no session to take it. The whole
+    // of what was typed is the where, spaces and all.
+    let held = run(&mut page, "shell", Some("/srv/my work"));
+    assert!(lines(&held).is_empty(), "nothing is sent to no session");
+    assert_eq!(held["state"]["notice"], "the next session starts there");
+    assert_eq!(
+        held["state"]["settings"]["shells"],
+        json!([{"name": "shell", "now": "/srv/my work"}, {"name": "db"}])
+    );
+
+    // A word that names a shell holds that one's where.
+    let named = run(&mut page, "shell", Some("db /var/lib"));
+    assert_eq!(named["state"]["settings"]["shells"][1]["now"], "/var/lib");
+
+    // The session the next send makes takes both, each named, as
+    // `--shell NAME=VALUE` gives them; from then on its shells are its own
+    // to say.
+    let made = page.act(json!({"type": "create"}));
+    let create = &sent(&made, "create")[0];
+    assert_eq!(
+        create["shells"],
+        json!([["db", "/var/lib"], ["shell", "/srv/my work"]])
+    );
+    let made_session = page.down(&Down::Created {
+        tag: create["tag"].as_u64().unwrap(),
+        session: "made".into(),
+    });
+    assert_eq!(made_session["state"]["selected"], "made");
+    assert_eq!(made_session["state"]["settings"]["shells"], Value::Null);
+
+    // Until its own glance comes the page waits, rather than saying of a
+    // session with shells that it has none.
+    let early = run(&mut page, "shell", Some("/srv"));
+    assert!(lines(&early).is_empty());
+    assert_eq!(
+        early["state"]["notice"],
+        "shell: the session has not answered yet"
+    );
+
+    // The glance says what it runs through and where, and the same words
+    // move it as move a session that has already run.
+    let glance = Glance {
+        profile: "main".into(),
+        shells: vec![shell("shell", "/home")],
+        ..Glance::default()
+    };
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(glance),
+        status: None,
+        runtime: Default::default(),
+        catchup: Vec::new(),
+    };
+    page.down(&event("made", head));
+    let moved = run(&mut page, "shell", Some("/srv"));
+    assert_eq!(sent(&moved, "set")[0]["session"], "made");
+    assert_eq!(
+        sent(&moved, "set")[0]["shell"],
+        json!({"name": "shell", "words": ["/srv"]})
+    );
+
+    // A page back to no session held starts again from the profile's own.
+    let clean = page.act(json!({"type": "select", "session": null}));
+    assert_eq!(
+        clean["state"]["settings"]["shells"],
+        json!([{"name": "shell"}, {"name": "db"}])
+    );
+}
+
+#[test]
+fn a_held_shell_where_goes_with_a_profile_that_has_not_got_it() {
+    let mut page = offered(vec![
+        offer("main", &["shell", "db"]),
+        offer("thin", &["shell"]),
+    ]);
+
+    run(&mut page, "shell", Some("/srv/my work"));
+    run(&mut page, "shell", Some("db /var/lib"));
+
+    // A shell the new profile has not got runs no command, so its where is
+    // nothing to start a session with, as an effort it disallows is.
+    let other = run(&mut page, "profile", Some("thin"));
+    assert_eq!(
+        other["state"]["settings"]["shells"],
+        json!([{"name": "shell", "now": "/srv/my work"}])
+    );
+
+    // Coming back to the profile that has the shell does not bring the
+    // where back: it was said of a session that is not being made.
+    let back = run(&mut page, "profile", Some("main"));
+    assert_eq!(
+        back["state"]["settings"]["shells"],
+        json!([{"name": "shell", "now": "/srv/my work"}, {"name": "db"}])
+    );
+}
+
+#[test]
+fn a_shell_held_before_the_profiles_are_read_says_so() {
+    let mut page = Page::new();
+    reach_online(&mut page);
+
+    // The page is online but the owner has not said what a session can be:
+    // there is nothing to name, and the person hears that rather than
+    // nothing at all.
+    for arg in [None, Some("/srv")] {
+        let held = run(&mut page, "shell", arg);
+        assert!(lines(&held).is_empty(), "{arg:?}");
+        assert_eq!(
+            held["state"]["notice"],
+            "not held: the profiles are not read yet"
+        );
+    }
+}
+
+#[test]
+fn a_session_without_a_shell_says_so() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    for arg in [None, Some("/srv")] {
+        let answer = run(&mut page, "shell", arg);
+        assert!(lines(&answer).is_empty(), "{arg:?}");
+        assert_eq!(answer["state"]["notice"], "the session has no shell");
+    }
+}
+
+#[test]
+fn the_settings_say_where_each_shell_runs() {
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let glance = Glance {
+        shells: vec![shell("shell", "/home"), shell("db", "/srv")],
+        ..Glance::default()
+    };
+
+    let mut page = Page::new();
+    let answer = reach_head(&mut page, glance.clone(), None);
+    assert_eq!(
+        answer["state"]["settings"]["shells"],
+        json!([
+            {"name": "shell", "now": "/bin/sh -c (cwd: /home)"},
+            {"name": "db", "now": "/bin/sh -c (cwd: /srv)"},
+        ])
+    );
+
+    // A change the owner staged for the next request shows beside the one in
+    // force, and only for the shell it moved.
+    let staged = Event::Head {
+        next: 0,
+        glance: Box::new(glance),
+        status: None,
+        runtime: Runtime {
+            pending: PendingGlance {
+                shells: Some(vec![shell("shell", "/work"), shell("db", "/srv")]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        catchup: Vec::new(),
+    };
+    let answer = page.down(&event(SESSION, staged));
+    assert_eq!(
+        answer["state"]["settings"]["shells"],
+        json!([
+            {
+                "name": "shell",
+                "now": "/bin/sh -c (cwd: /home)",
+                "next": "/bin/sh -c (cwd: /work)",
+            },
+            {"name": "db", "now": "/bin/sh -c (cwd: /srv)"},
+        ])
     );
 }
 
@@ -3943,12 +4293,14 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     // owner's default, which it lists first, at its own effort, offering
     // only the efforts it allows, with the window its session will have.
     let main = Offer {
+        shells: vec!["shell".into()],
         name: "main".into(),
         efforts: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
         effort: Some(Effort::Medium),
         context_tokens: Some(200_000),
     };
     let fast = Offer {
+        shells: vec!["shell".into()],
         name: "fast".into(),
         efforts: Some(vec![Effort::Minimal, Effort::High]),
         effort: None,
@@ -3961,6 +4313,9 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     let state = &answer["state"];
     assert_eq!(state["settings"]["profile"]["now"], "main");
     assert_eq!(state["settings"]["effort"]["now"], "medium");
+    // A session not made has shells to name, and no directory of its own:
+    // the owner reads the profile's own where when it makes one.
+    assert_eq!(state["settings"]["shells"], json!([{"name": "shell"}]));
     assert_eq!(
         state["settings"]["efforts"],
         json!(["low", "medium", "high"])

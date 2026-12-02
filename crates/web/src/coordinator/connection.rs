@@ -14,6 +14,7 @@ use lh_session::{
 use lh_view::{
     error_words,
     roster::{label, news},
+    settings::Change,
 };
 use std::collections::BTreeMap;
 
@@ -310,15 +311,11 @@ impl Coordinator {
             false => Fresh::default(),
         };
         if let Some(effort) = fresh.effort {
-            self.tagged("updated", |tag| Up::Set {
-                tag,
-                session: session.clone(),
-                name: None,
+            let change = Change {
                 effort: Some(effort),
-                profile: None,
-                shell: None,
-                switch: None,
-            });
+                ..Change::default()
+            };
+            self.tagged("updated", |tag| change.into_up(session.clone(), tag));
         }
 
         // Created is the authority for a new draft or fork. It need not be in

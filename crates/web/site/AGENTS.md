@@ -21,6 +21,11 @@ palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
    - `transport.mjs`: the byte stream down, serialized writes up, the
      reconnect ladder. No DOM and no JSON. Tested by
      `node --test crates/web/tests/transport.test.mjs`.
+   - `reveal.mjs`: how far of a reply that is arriving the page shows, paced
+     by the gaps the stream itself left — no frame rate, no invented speed. No
+     DOM (a node is anything with a writable `data`) and no clock of its own:
+     the page hands it its nodes and the frame's time. Tested by
+     `node --test crates/web/tests/reveal.test.mjs`.
    - `bridge.mjs`: the Wasm C-ABI (`lh_room`, `lh_take`, `lh_commands`,
      `lh_markdown` and the limits), bounded both ways.
    - `drafts.mjs`: drafts per session, the new session's under `NEW_SESSION`,
@@ -59,8 +64,15 @@ palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
   over a selected or hovered row. Planes (composer, palette, bubbles, code)
   are flat fills without borders.
 - **Motion only on the last work in flight**, and none under
-  `prefers-reduced-motion`. Nothing in the sidebar moves: a session's state
-  is a word (asks, failed, working, new, draft).
+  `prefers-reduced-motion`. The one motion is an arriving answer or thought
+  showing a little more of itself as the stream takes its time (`reveal.mjs`),
+  driven by `requestAnimationFrame` and stopped once nothing is left to catch;
+  a settled reply, one opened in full, and a page with no motion all stand
+  whole. What the front has not reached is out of the page entirely — the box
+  it would stand in, an empty code frame or a rule, goes with it — so nothing
+  unseen can be selected, read out, or mistaken for the reply. Nothing in the
+  sidebar moves: a session's state is a word (asks, failed, working, new,
+  draft).
 - **No perpetual teaching.** No hint, tip or placeholder that repeats how to
   operate the page. Operation lives in the palette. State and consequence may
   appear unasked.

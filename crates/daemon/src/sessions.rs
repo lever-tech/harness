@@ -95,6 +95,9 @@ impl Host {
             .unwrap_or_else(|| profile.wire.efforts().to_vec());
 
         Offer {
+            shells: (profile.shells.iter())
+                .map(|spec| spec.name.clone())
+                .collect(),
             name,
             efforts: Some(efforts),
             effort: profile.effort,

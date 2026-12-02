@@ -126,12 +126,16 @@ struct Asking {
     out: QuestionOut,
 }
 
-/// What a session not made yet is to be: its profile and effort, each the
-/// owner's default while it is `None`.
+/// What a session not made yet is to be: its profile, its effort and where
+/// its shells run, each the owner's own while it holds nothing. What the next
+/// send makes takes all three.
 #[derive(Default)]
 struct Fresh {
     profile: Option<String>,
     effort: Option<Effort>,
+    /// Where each shell runs, under its name, as `lh --shell NAME=VALUE`
+    /// gives it: the `Create` carries these.
+    shells: BTreeMap<String, String>,
 }
 
 /// One page's coordinator.
@@ -483,10 +487,14 @@ impl Coordinator {
     /// The session shown has said where its records begin: it could take a
     /// draft now. Not a transport flag.
     fn ready(&self) -> bool {
-        self.connection == Connection::Online
-            && self
-                .current()
-                .is_some_and(|hot| hot.mirror.head().is_some())
+        self.connection == Connection::Online && self.shown()
+    }
+
+    /// The session shown has sent its own glance. Until it does, the empty
+    /// mirror stands in and says of a session with shells that it has none.
+    fn shown(&self) -> bool {
+        self.current()
+            .is_some_and(|hot| hot.mirror.head().is_some())
     }
 
     /// There are records before the window shown.

@@ -639,10 +639,15 @@ impl App {
             self.view.outline.unfold();
         }
 
-        let blocks = self.blocks();
+        // What is arriving shows as far as this client has shown it, and a
+        // block that has grown since the last frame is stamped anew for it.
+        let shown = self.view.reveal.shown(self.now_ms);
+        let blocks = page::blocks_at(&self.view.mirror, self.zoom, self.now_ms, &shown);
         // The block kinds and what they say are borrowed from the mirror
         // and the environment, so that the outline beneath is alone.
-        let content = Lines::new(&self.view.mirror, &self.env).at(self.now_ms);
+        let content = Lines::new(&self.view.mirror, &self.env)
+            .at(self.now_ms)
+            .showing(shown);
         let width = usize::from(self.width);
         let banner = self.banner(width);
 
@@ -743,14 +748,21 @@ impl App {
 
     /// When the screen next changes with nothing happening, if it does.
     pub fn due(&self, now_ms: u64) -> Option<u64> {
-        let phase = self
-            .menus
-            .is_empty()
-            .then(|| Live::new(&self.view.mirror, self.view.mirror.status_ms()).due(now_ms));
+        // What is arriving is what the transcript shows: neither the mark of
+        // work still going nor the front of the answer being shown out is a
+        // reason to wake while a menu covers the transcript. The front is
+        // where the clock says it is when the menu goes away, so nothing is
+        // lost by then — only the frames no person was offered are spared.
+        let moving = self.menus.is_empty().then(|| {
+            let live = Live::new(&self.view.mirror, self.view.mirror.status_ms()).due(now_ms);
 
-        phase
-            .flatten()
+            [live, self.view.reveal.due(now_ms)]
+        });
+
+        moving
             .into_iter()
+            .flatten()
+            .flatten()
             .chain(self.notice_until)
             .chain(self.again)
             .chain(self.view.mirror.seen_due())

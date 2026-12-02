@@ -428,9 +428,11 @@ fn the_arguments_of_a_call_that_is_no_record_yet_stand_for_themselves() {
     );
 }
 
-/// The stamp of the block `key` at `now_ms`.
+/// The stamp of the block `key` at `now_ms`, with every arrived word shown.
 fn stamp_at(mirror: &Mirror, key: Key, now_ms: u64) -> Option<u64> {
-    (page::blocks_at(mirror, Zoom::Steps, now_ms).iter())
+    let whole = page::Shown::whole(mirror);
+
+    (page::blocks_at(mirror, Zoom::Steps, now_ms, &whole).iter())
         .find(|block| block.key == key)
         .map(|block| block.stamp)
 }
@@ -814,7 +816,9 @@ fn arriving_steps_fold_counts_and_spinners_after_work_and_edit() {
     assert_eq!(words(lines.head(&between, 40)), ["1 call · 1 compaction ⠋"]);
 
     let story_stamp = |now_ms| {
-        page::blocks_at(&after_edit, Zoom::Story, now_ms)
+        let whole = page::Shown::whole(&after_edit);
+
+        page::blocks_at(&after_edit, Zoom::Story, now_ms, &whole)
             .into_iter()
             .find(|block| block.key == between)
             .map(|block| block.stamp)

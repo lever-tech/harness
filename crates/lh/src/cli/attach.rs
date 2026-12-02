@@ -350,9 +350,19 @@ fn open(
         }
 
         let at = now();
+        let began = clock.now();
         let screen = app.screen(at);
         terminal.title(&screen.title)?;
         terminal.paint(&screen.lines, screen.caret)?;
+
+        // A draw is the shortest wait worth having. A reply being shown out
+        // asks to be drawn as often as its front moves, which on a long answer
+        // is more often than this terminal can draw: waiting no less than the
+        // last draw took keeps the drawing from eating the answers to the
+        // keyboard, and a front that is looked at late has more of it to show
+        // rather than one lost. The bound is what the machine says, so a draw
+        // that costs nothing is bound by nothing and no pace is chosen here.
+        let drew = clock.now().saturating_duration_since(began).as_millis() as u64;
 
         // On a clock that stands, a time due never comes: waiting for it
         // would return at once, for ever. A time the view names is how long
@@ -361,7 +371,7 @@ fn open(
         let named: Option<Duration> = app
             .due(at)
             .filter(|_| clock.runs())
-            .map(|due| Duration::from_millis(due.saturating_sub(at)));
+            .map(|due| Duration::from_millis(due.max(at + drew).saturating_sub(at)));
         // A reconnect away is heard on a tick that runs even where the view's
         // clock stands: a key, a redraw and a quit are never held up by an
         // owner slow to answer.
