@@ -157,3 +157,110 @@ test('a base without its last slash is a directory all the same', async () => {
   assert.equal(link.url('api/preferences').href, 'https://h.example/workspace/api/preferences');
   assert.equal(link.url('/absolute').href, 'https://h.example/absolute');
 });
+
+/** A `fetch` that answers one pairing with `token`, and says what it was asked. */
+function pairing(token, { ok = true, status = 200 } = {}) {
+  const calls = [];
+
+  return {
+    calls,
+    fetch: async (input, init) => {
+      calls.push({ url: String(input), init });
+
+      return { ok, status, json: async () => (token === null ? {} : { token, server_url: '/k/', label: 'app' }) };
+    },
+  };
+}
+
+test('a code an app was opened with is spent for a bearer the next page keeps', async () => {
+  const world = place('https://lh.example.com/?server=https%3A%2F%2Fother.example%2Fk%2F&pair=CODE');
+  const app = pairing('id.secret');
+  const link = Link.boot({ storage: world.storage, fetch: app.fetch });
+
+  // The page the app bundles is no server of its own, and it holds no token
+  // yet: the code is the whole of what it was given.
+  assert.equal(link.sameOrigin(), false);
+  assert.equal(link.token, null);
+  assert.equal(link.pending, 'CODE');
+  assert.equal(world.navigated[0], '/', 'the code is not left in the address bar');
+
+  await link.pair();
+
+  assert.equal(app.calls.length, 1);
+  assert.equal(app.calls[0].url, 'https://other.example/k/pair/CODE');
+  assert.equal(app.calls[0].init.headers.accept, 'application/json', 'an app asks for JSON, a browser for a page');
+  assert.equal(app.calls[0].init.credentials, 'omit', 'a code is spent with no cookie');
+  assert.equal(app.calls[0].init.redirect, 'error');
+
+  assert.equal(link.token, 'id.secret');
+  assert.equal(link.pending, null, 'one code is one trade');
+
+  // Kept for that address and no other, so the next page asks with the bearer
+  // already, and pairing again is what a person does on purpose.
+  assert.equal(world.storage.get('lh.link.v1:https://other.example'), 'id.secret');
+
+  const next = Link.boot({
+    href: 'https://lh.example.com/?server=https%3A%2F%2Fother.example%2Fk%2F',
+    storage: world.storage,
+    fetch: app.fetch,
+  });
+
+  assert.equal(next.base.href, 'https://other.example/k/');
+  assert.equal(next.token, 'id.secret', 'the token outlives the page it was paired in');
+  assert.equal(next.pending, null);
+
+  // Every request after carries it, and no cookie: one server never asks with
+  // the credential of another.
+  await next.request(next.url('down/abc'), {});
+
+  assert.equal(app.calls.length, 2);
+  assert.equal(app.calls[1].init.credentials, 'omit');
+  assert.equal(app.calls[1].init.headers.get('authorization'), 'bearer id.secret');
+});
+
+test('a pairing that is refused says so once and keeps no token', async () => {
+  const world = place('https://lh.example.com/?server=https%3A%2F%2Fother.example%2F&pair=SPENT');
+  const app = pairing(null, { ok: false, status: 404 });
+  const link = Link.boot({ storage: world.storage, fetch: app.fetch });
+
+  await assert.rejects(() => link.pair(), /pairing refused \(404\)/);
+
+  assert.equal(app.calls.length, 1, 'a spent code is not worth another request');
+  assert.equal(link.token, null);
+  assert.equal(link.pending, null);
+  assert.equal(world.storage.get('lh.link.v1:https://other.example'), null);
+
+  // And a page opened with no code at all has nothing to spend.
+  const bare = Link.boot({ href: 'https://lh.example.com/', storage: world.storage, fetch: app.fetch });
+
+  await assert.rejects(() => bare.pair(), /no pair code/);
+  assert.equal(app.calls.length, 1);
+});
+
+test('a token is kept for the address it was paired with, and no other', async () => {
+  const world = place('https://lh.example.com/');
+  const app = pairing('id.one');
+  const one = new Link({ base: address('https://one.example/'), storage: world.storage, fetch: app.fetch });
+  const two = new Link({ base: address('https://two.example/'), storage: world.storage, fetch: app.fetch });
+
+  one.keep('id.one');
+
+  assert.equal(world.storage.get('lh.link.v1:https://one.example'), 'id.one');
+  assert.equal(world.storage.get('lh.link.v1:https://two.example'), null);
+  assert.equal(two.token, null);
+  assert.throws(() => two.request('https://two.example/down/a', {}), /no token/);
+});
+
+test('a credential that cannot be written down says so rather than looking kept', () => {
+  place('https://lh.example.com/');
+  const refusing = {
+    get: () => null,
+    set: () => {
+      throw new Error('QuotaExceededError');
+    },
+    remove: () => {},
+  };
+  const link = new Link({ base: address('https://other.example/'), storage: refusing, fetch: async () => ({}) });
+
+  assert.throws(() => link.keep('id.secret'), /nowhere to keep the credential/);
+});

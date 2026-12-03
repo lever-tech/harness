@@ -16,8 +16,8 @@ pub(super) struct Request {
     /// The path asked for, without what follows a `?`.
     pub(super) path: String,
     pub(super) body: Vec<u8>,
-    /// A page of another site made the browser send it: see `foreign`.
-    pub(super) foreign: bool,
+    /// Whose page made it, as the browser says: see [`whose`].
+    pub(super) site: Site,
     /// The session an upload is for, as `x-lh-session`.
     pub(super) session: Option<String>,
     /// The name an upload was given, percent-encoded, as `x-lh-name`.
@@ -56,17 +56,105 @@ pub(super) fn too_long(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<TooLong>())
 }
 
-/// Whether a request is one a page of another site had the browser make.
-/// A browser sends such a request with whatever lets its person in (a
-/// cookie, a network they are on), so being let in says nothing of who
-/// asks. The browser's own word on where the request is from is taken
-/// where it gives it; else the origin it names is the host it asks, or the
-/// request is of another site. A program that names neither is no page.
-fn foreign(site: Option<&str>, origin: Option<&str>, host: Option<&str>) -> bool {
-    match (site, origin) {
-        (Some(site), _) => !["same-origin", "none"].contains(&site),
-        (None, Some(origin)) => origin.split_once("://").map(|(_, at)| at) != host,
-        (None, None) => false,
+/// The origins an app loads the bundled page from: the desktop and mobile
+/// webviews' own scheme, and the `http` one Windows and Android use, which a
+/// window told `useHttpsScheme` moves to `https`. That page is this server's
+/// own client at another origin, and the one page whose requests a browser
+/// wants an `access-control` answer for. A page opened over the network at the
+/// server's own address is loaded from that address and is no origin at all
+/// here — it is this server's own page.
+pub(super) const APP: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+
+/// What a preflight is answered with over and above the origin: the methods a
+/// page of this server uses, and the heads of its own that are not the
+/// browser's. A preflight carries no credential by the browser's own rule, so
+/// this answer admits nothing and is said without one.
+const PREFLIGHT: &str = concat!(
+    "access-control-allow-methods: GET, HEAD, POST, PUT\r\n",
+    "access-control-allow-headers: authorization, content-type, x-lh-session, x-lh-name, x-lh-tag\r\n",
+    "access-control-max-age: 600\r\n",
+);
+
+/// Whose page a request is from, as the browser says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Site {
+    /// This server's own page, or a program that names no site at all.
+    Own,
+    /// The app's bundle, at the origin it is loaded from.
+    App(&'static str),
+    /// A page of another site.
+    Another,
+}
+
+impl Site {
+    /// Whether a page of another site had the browser make this request.
+    pub(super) fn foreign(self) -> bool {
+        matches!(self, Self::Another)
+    }
+
+    /// What an answer to this request says of itself for the browser's sake.
+    /// An app's page is another origin than the server it asks, and a browser
+    /// shows it nothing of an answer without this line. What lets that page in
+    /// is the bearer in its requests, so no answer of this server's ever says
+    /// `access-control-allow-credentials`: an answer a page may read is never
+    /// one a cookie of this server's was sent on.
+    pub(super) fn allow(self) -> String {
+        match self {
+            Self::App(origin) => {
+                format!("access-control-allow-origin: {origin}\r\nvary: origin\r\n")
+            }
+            Self::Own | Self::Another => String::new(),
+        }
+    }
+
+    /// Whether this is the app's own page, which may preflight first.
+    pub(super) fn app(self) -> bool {
+        matches!(self, Self::App(_))
+    }
+
+    /// What a preflight this page asks is answered with.
+    pub(super) fn preflight(self) -> String {
+        match self {
+            Self::App(_) => format!("{}{PREFLIGHT}", self.allow()),
+            Self::Own | Self::Another => String::new(),
+        }
+    }
+}
+
+/// Whose page made a request. The origin is looked for among the app's own
+/// first, and before the browser's own word on where the request is from: a
+/// bundle is loaded from a scheme no page of another site has, and a webview
+/// may call its own bundle's request one of another site's.
+///
+/// A browser sends a request it made for a page of another site with whatever
+/// lets its person in (a cookie, a network they are on), so being let in says
+/// nothing of who asks. Elsewhere the browser's word is taken where it gives
+/// it; else the origin it names is the host it asks, or the request is of
+/// another site. A program that names neither is no page.
+fn whose(site: Option<&str>, origin: Option<&str>, host: Option<&str>) -> Site {
+    let app = origin.and_then(|origin| {
+        APP.iter()
+            .copied()
+            .find(|app| origin.eq_ignore_ascii_case(app))
+    });
+
+    if let Some(app) = app {
+        return Site::App(app);
+    }
+
+    let own = match (site, origin) {
+        (Some(site), _) => ["same-origin", "none"].contains(&site),
+        (None, Some(origin)) => origin.split_once("://").map(|(_, at)| at) == host,
+        (None, None) => true,
+    };
+
+    match own {
+        true => Site::Own,
+        false => Site::Another,
     }
 }
 
@@ -207,7 +295,7 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
         method: method.to_owned(),
         path: path.to_owned(),
         body,
-        foreign: foreign(site.as_deref(), origin.as_deref(), host.as_deref()),
+        site: whose(site.as_deref(), origin.as_deref(), host.as_deref()),
         session: upload_session,
         name: upload_name,
         tag: upload_tag,
@@ -224,36 +312,30 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
 const ALWAYS: &str = "cache-control: no-store\r\nx-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\n";
 
 /// Answers with `body`, whole; the connection stays for the next request.
+/// `extra` is what this request's answer says of itself besides what every
+/// answer does: where a browser goes next, the cookie that lets it in there,
+/// and the origin an app's page may read the answer from.
 pub(super) fn answer(
-    out: &mut impl Write,
-    status: &str,
-    kind: &str,
-    body: &[u8],
-) -> io::Result<()> {
-    counted(out, status, kind, "", body)
-}
-
-/// Answers with `body` and headers of the answer's own, such as where a
-/// browser goes next and the cookie that lets it in there.
-pub(super) fn answer_with(
     out: &mut impl Write,
     status: &str,
     kind: &str,
     extra: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    counted(out, status, kind, extra, body)
+    head_written(out, status, kind, extra, body.len())?;
+    out.write_all(body)?;
+    out.flush()
 }
 
 /// Temporarily redirects to `location`, keeping the connection open.
-pub(super) fn redirect(out: &mut impl Write, location: &str) -> io::Result<()> {
-    let extra = format!("location: {location}\r\n");
+pub(super) fn redirect(out: &mut impl Write, location: &str, extra: &str) -> io::Result<()> {
+    let head = format!("location: {location}\r\n{extra}");
 
-    counted(
+    answer(
         out,
         "307 Temporary Redirect",
         "text/plain; charset=utf-8",
-        &extra,
+        &head,
         b"",
     )
 }
@@ -271,7 +353,10 @@ const BUSY: &[u8] = concat!(
 )
 .as_bytes();
 
-/// Turns a peer away when there is no room for another connection, in one write.
+/// Turns a peer away when there is no room for another connection, in one
+/// write. Nothing of a request has been read here, so the answer says nothing of
+/// an origin: a page that is turned away this early sees a connection that
+/// failed, which is what happened.
 pub(super) fn busy(out: &mut impl Write) -> io::Result<()> {
     out.write_all(BUSY)?;
     out.flush()
@@ -280,28 +365,17 @@ pub(super) fn busy(out: &mut impl Write) -> io::Result<()> {
 /// The bundled content can load only this origin's scripts, styles, fonts
 /// and connections. It cannot run inline JavaScript or be embedded by a
 /// page.
-pub(super) fn asset(out: &mut impl Write, kind: &str, body: &[u8]) -> io::Result<()> {
-    let policy = concat!(
+pub(super) fn asset(out: &mut impl Write, kind: &str, extra: &str, body: &[u8]) -> io::Result<()> {
+    let allowed = concat!(
         "content-security-policy: default-src 'none'; ",
         "img-src data:; ",
         "font-src 'self'; ",
         "script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; ",
         "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
     );
+    let head = format!("{allowed}{extra}");
 
-    counted(out, "200 OK", kind, policy, body)
-}
-
-fn counted(
-    out: &mut impl Write,
-    status: &str,
-    kind: &str,
-    extra: &str,
-    body: &[u8],
-) -> io::Result<()> {
-    head_written(out, status, kind, extra, body.len())?;
-    out.write_all(body)?;
-    out.flush()
+    answer(out, "200 OK", kind, &head, body)
 }
 
 /// Writes one answer's head: its status, what it is, how long its body is,
@@ -390,10 +464,10 @@ fn ended_at(head: &[u8]) -> Option<usize> {
 
 /// Begins an answer of events that ends when its connection does. A proxy
 /// is told not to hold any of it back.
-pub(super) fn events(out: &mut impl Write) -> io::Result<()> {
+pub(super) fn events(out: &mut impl Write, extra: &str) -> io::Result<()> {
     write!(
         out,
-        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\nx-accel-buffering: no\r\n{ALWAYS}\r\n"
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\nx-accel-buffering: no\r\n{ALWAYS}{extra}\r\n"
     )?;
     out.flush()
 }
@@ -434,13 +508,14 @@ mod tests {
 
     #[test]
     fn a_request_another_sites_page_made_is_known_by_the_browsers_word_or_its_origin() {
-        let foreign = |headers: &str| {
+        let site = |headers: &str| {
             let read = requests(&format!(
                 "POST /up/a HTTP/1.1\r\nHost: lh.example\r\n{headers}\r\n"
             ));
 
-            read.unwrap()[0].foreign
+            read.unwrap()[0].site
         };
+        let foreign = |headers: &str| site(headers).foreign();
 
         // The page's own requests, and a program's.
         assert!(!foreign(
@@ -456,6 +531,41 @@ mod tests {
         ));
         assert!(foreign("Origin: https://evil.example\r\n"));
         assert!(foreign("Origin: null\r\n"));
+
+        // The app's own bundle is loaded from an origin of its own, and a
+        // webview calls its own request one of another site's: the origin is
+        // read before that word, and the answer says which one it was.
+        for app in APP {
+            assert_eq!(site(&format!("Origin: {app}\r\n")), Site::App(app), "{app}");
+            assert_eq!(
+                site(&format!("Sec-Fetch-Site: cross-site\r\nOrigin: {app}\r\n")),
+                Site::App(app),
+                "{app}"
+            );
+            assert_eq!(
+                Site::App(app).allow(),
+                format!("access-control-allow-origin: {app}\r\nvary: origin\r\n")
+            );
+            assert!(
+                Site::App(app)
+                    .preflight()
+                    .contains("access-control-allow-headers: authorization")
+            );
+        }
+
+        // Nothing else is the app, and no other site is let in by its origin.
+        assert!(foreign("Origin: tauri://evil\r\n"));
+        assert!(foreign("Origin: https://tauri.localhost.evil.example\r\n"));
+        assert_eq!(
+            Site::Own.allow(),
+            "",
+            "the page's own answer says nothing extra"
+        );
+        assert_eq!(
+            Site::Another.preflight(),
+            "",
+            "another site is shown nothing"
+        );
     }
 
     #[test]
@@ -516,12 +626,12 @@ mod tests {
     fn a_head_answer_is_the_head_of_its_get_answer_and_no_body_bytes() {
         let body = b"<!doctype html><p>the page</p>".as_slice();
         let mut got = Vec::new();
-        asset(&mut got, "text/html; charset=utf-8", body).unwrap();
+        asset(&mut got, "text/html; charset=utf-8", "", body).unwrap();
 
         let mut head = Vec::new();
         {
             let mut only = HeadOnly::new(&mut head);
-            asset(&mut only, "text/html; charset=utf-8", body).unwrap();
+            asset(&mut only, "text/html; charset=utf-8", "", body).unwrap();
             only.done().unwrap();
         }
         let end = ended_at(&got).expect("a head");
@@ -544,12 +654,12 @@ mod tests {
 
         for (status, body) in words {
             let mut got = Vec::new();
-            answer(&mut got, status, "text/plain; charset=utf-8", body).unwrap();
+            answer(&mut got, status, "text/plain; charset=utf-8", "", body).unwrap();
 
             let mut head = Vec::new();
             {
                 let mut only = HeadOnly::new(&mut head);
-                answer(&mut only, status, "text/plain; charset=utf-8", body).unwrap();
+                answer(&mut only, status, "text/plain; charset=utf-8", "", body).unwrap();
                 only.done().unwrap();
             }
             let end = ended_at(&got).expect("a head");
@@ -578,10 +688,35 @@ mod tests {
         assert!(out.is_empty(), "no answer past its bound");
     }
 
+    /// The stream is the rest of a connection, and the app's page reads it from
+    /// another origin: an answer of events without the origin it may be read
+    /// from leaves that page with no stream at all.
+    #[test]
+    fn the_answer_of_events_says_which_origin_may_read_it() {
+        let allow = Site::App("tauri://localhost").allow();
+        let mut out = Vec::new();
+
+        events(&mut out, &allow).unwrap();
+
+        let head = String::from_utf8(out).unwrap();
+
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(
+            head.contains("content-type: text/event-stream\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("x-accel-buffering: no\r\n"), "{head}");
+        assert!(
+            head.contains("access-control-allow-origin: tauri://localhost\r\n"),
+            "{head}"
+        );
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+    }
+
     #[test]
     fn redirect_and_busy_carry_expected_status_and_headers() {
         let mut out = Vec::new();
-        redirect(&mut out, "/abc/").unwrap();
+        redirect(&mut out, "/abc/", "").unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"));
         assert!(text.contains("location: /abc/\r\n"));

@@ -129,9 +129,16 @@ pub(super) const BUNDLED: &[Asset] = &[
     ),
 ];
 
-pub(super) fn answer(out: &mut impl Write, path: &str, assets: &[Asset]) -> io::Result<()> {
+/// What `path` is among `assets`, with what this request's answer says besides
+/// the asset's own type and policy.
+pub(super) fn answer(
+    out: &mut impl Write,
+    path: &str,
+    assets: &[Asset],
+    extra: &str,
+) -> io::Result<()> {
     if let Some((_, kind, body)) = assets.iter().find(|&&(name, _, _)| name == path) {
-        return http::asset(out, kind, body);
+        return http::asset(out, kind, extra, body);
     }
 
     let text = "text/plain; charset=utf-8";
@@ -140,7 +147,7 @@ pub(super) fn answer(out: &mut impl Write, path: &str, assets: &[Asset]) -> io::
         _ => b"nothing here".as_slice(),
     };
 
-    http::answer(out, "404 Not Found", text, body)
+    http::answer(out, "404 Not Found", text, extra, body)
 }
 
 #[cfg(test)]
@@ -155,7 +162,7 @@ mod tests {
 
     fn response(path: &str, assets: &[Asset]) -> String {
         let mut bytes = Vec::new();
-        answer(&mut bytes, path, assets).unwrap();
+        answer(&mut bytes, path, assets, "").unwrap();
         String::from_utf8(bytes).unwrap()
     }
 
@@ -245,6 +252,58 @@ mod tests {
         assert!(
             links.windows(2).all(|pair| pair[0] < pair[1]),
             "the sheets load tokens, shell, app, each over the last"
+        );
+    }
+
+    /// A phone's notch, status bar and home indicator are the screen's, and the
+    /// page asks to be drawn under them: the frame then keeps the room each edge
+    /// asks for. One without the other is a head under a notch, so the two are
+    /// asked together.
+    #[cfg(feature = "web")]
+    #[test]
+    fn the_page_under_the_screens_cut_outs_keeps_the_room_they_ask_for() {
+        let bundle = |wanted: &str| {
+            let (_, _, body) = BUNDLED
+                .iter()
+                .find(|(name, _, _)| *name == wanted)
+                .unwrap_or_else(|| panic!("{wanted} is bundled"));
+            String::from_utf8(body.to_vec()).unwrap_or_else(|_| panic!("{wanted} is text"))
+        };
+        let page = bundle("/");
+        let frame = bundle("/shell.css");
+
+        assert!(
+            page.contains("viewport-fit=cover"),
+            "the page asks to be drawn under what the screen cut out"
+        );
+
+        // Both frames answer it: the compact one a phone uses, where the panes
+        // are one ground edge to edge, and the islands frame, which stands its
+        // panes in a margin that is that much more of an edge.
+        for edge in ["top", "right", "bottom", "left"] {
+            let inset = format!("env(safe-area-inset-{edge})");
+
+            assert_eq!(
+                frame.matches(&inset).count(),
+                2,
+                "both frames keep the {edge} of what the screen cut out"
+            );
+        }
+
+        // The frame is the one sheet that answers it: a pane, the dock or the
+        // phone's nav row padding itself would be a second answer to a question
+        // already answered around it.
+        let readers: Vec<&str> = BUNDLED
+            .iter()
+            .filter(|(name, _, _)| name.ends_with(".css"))
+            .filter(|(_, _, body)| String::from_utf8_lossy(body).contains("safe-area-inset"))
+            .map(|(name, _, _)| *name)
+            .collect();
+
+        assert_eq!(
+            readers,
+            ["/shell.css"],
+            "one sheet answers what the screen cut out, and it is the frame"
         );
     }
 

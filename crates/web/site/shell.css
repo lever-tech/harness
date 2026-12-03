@@ -83,6 +83,19 @@ code, pre {
   height: 100dvh;
 }
 
+/* What the screen has cut out of the page is still the page's: the page asks to
+   be drawn under the notch, the status bar and the home indicator
+   (`viewport-fit=cover` in index.html), and a window an app filled edge to edge
+   does the same, so the frame keeps the room each edge asks for and moves the
+   panes inside it. `env()` is the screen's one word on that room, and it is 0
+   on a desk, on a phone with no cut-out, and where nothing fills the window
+   edge to edge: the frame there is the edge-to-edge ground it was. What is left
+   of the screen shows the ground, which under `data-ground="clear"` is the
+   host's own wallpaper, so the cut-out never gets a colour of its own. */
+#app {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
 #app[data-fold="folded"] { grid-template-columns: 0 minmax(0, 1fr); }
 #app[data-fold="folded"] #sidebar { display: none; }
 
@@ -208,8 +221,16 @@ main {
    app.css's `(max-width: 720px)` block — the pair to this number — where the
    frame is one column edge to edge and there is nothing left to island. */
 @media (min-width: 721px) {
+  /* The islands' frame margin is the gap on every edge, and the screen's own
+     cut-outs are that much more of an edge where it has them: a pane still
+     stands `--lv-island-gap` inside the part of the screen this page may draw
+     on. */
   :root[data-layout="islands"] #app {
-    padding: var(--lv-island-gap);
+    padding:
+      calc(var(--lv-island-gap) + env(safe-area-inset-top))
+      calc(var(--lv-island-gap) + env(safe-area-inset-right))
+      calc(var(--lv-island-gap) + env(safe-area-inset-bottom))
+      calc(var(--lv-island-gap) + env(safe-area-inset-left));
     gap: var(--lv-island-gap);
   }
 
