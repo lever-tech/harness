@@ -321,7 +321,7 @@ fn a_hidden_profile_is_checked_as_any_other() {
 }
 
 #[test]
-fn a_shell_reading_its_command_from_stdin_keeps_load_for_bare_reads() {
+fn a_shell_reading_its_command_from_stdin_keeps_read_for_bare_reads() {
     let cfg = parsed(
         "{db: {command: [psql], input: stdin}, sh: {command: [sh, -c]}}",
         "[shells/db, shells/sh]",
@@ -330,12 +330,15 @@ fn a_shell_reading_its_command_from_stdin_keeps_load_for_bare_reads() {
     let stdin = properties(&cfg, 0);
     let arg = properties(&cfg, 1);
 
-    let stdin_load = stdin["load"]["description"].as_str().unwrap();
-    let arg_load = arg["load"]["description"].as_str().unwrap();
-    assert!(stdin_load.contains("Without command only"), "{stdin_load}");
-    assert!(!stdin_load.contains("With command: stdin"), "{stdin_load}");
-    assert!(arg_load.contains("With command: stdin"), "{arg_load}");
-    for field in ["command", "load", "store", "timeout"] {
+    let stdin_read = stdin["read"]["description"].as_str().unwrap();
+    let arg_read = arg["read"]["description"].as_str().unwrap();
+    assert!(stdin_read.contains("Without command only"), "{stdin_read}");
+    assert!(!stdin_read.contains("With command: stdin"), "{stdin_read}");
+    assert!(
+        arg_read.contains("With command: that command's stdin"),
+        "{arg_read}"
+    );
+    for field in ["command", "read", "store", "timeout"] {
         assert!(stdin.get(field).is_some(), "{field}: {stdin}");
     }
 }
@@ -420,7 +423,7 @@ fn a_stdin_only_shell_carries_mounts_uses_stdin_prompt_and_agent_points_to_it() 
     );
     let mut cfg = load(Some("a"), source).unwrap();
     cfg.prompts.mounts =
-        "Mounts for `load` as MOUNT/PATH: docs.\nSkills:\n- docs/s/SKILL.md: S.".into();
+        "Mounts for `read` as MOUNT/PATH: docs.\nSkills:\n- docs/s/SKILL.md: S.".into();
 
     let frame = crate::settings::frame(&cfg, &[]);
     assert_eq!(frame.tools.len(), 2);
@@ -429,22 +432,25 @@ fn a_stdin_only_shell_carries_mounts_uses_stdin_prompt_and_agent_points_to_it() 
 
     let db_desc = db["description"].as_str().unwrap();
     assert!(
-        db_desc.contains("Mounts for `load` as MOUNT/PATH: docs."),
+        db_desc.contains("Mounts for `read` as MOUNT/PATH: docs."),
         "{db_desc}"
     );
     assert!(db_desc.contains("SKILL.md"), "{db_desc}");
     assert!(db_desc.contains(crate::prompts::READABLE), "{db_desc}");
     assert!(
-        !db_desc.contains("stdin is empty unless `load` is set"),
+        !db_desc.contains("stdin is empty unless `read` is set"),
         "{db_desc}"
     );
     assert!(
-        db_desc.contains("do not combine `command` with `load`"),
+        db_desc.contains("do not combine `command` with `read`"),
         "{db_desc}"
     );
 
-    let agent_load = agent["parameters"]["properties"]["load"]["description"]
+    let agent_attach = agent["parameters"]["properties"]["attach"]["description"]
         .as_str()
         .unwrap();
-    assert_eq!(agent_load, "Appended to the prompt; as db's `load`.");
+    assert_eq!(
+        agent_attach,
+        "For send: Appended to the prompt; as db's `read`."
+    );
 }

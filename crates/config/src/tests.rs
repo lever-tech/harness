@@ -182,8 +182,12 @@ fn invalid_profile_fields_name_their_error() {
             claude(extra(json!({"system": []}))), claude(extra(json!({"output_config": {}}))),
             claude(extra(json!({"cache_control": {}}))),
         ],
+        "InvalidEffort": [
+            {"default_effort": "max", "efforts": ["low"]},
+            {"default_effort": "low", "efforts": []},
+        ],
         "InvalidConfig": [
-            {"effort": "extreme"}, cost(json!({"unknown": 1})),
+            {"effort": ["extreme"]}, cost(json!({"unknown": 1})),
             cost(above(json!({"tokens": 0}))), cost(above(json!({"tokens": 1_000_000_001}))),
             cost(above(json!({"tokens": -1}))), cost(above(json!({"tokens": 1.5}))),
             cost(above(json!({"above": {"tokens": 1}}))),
@@ -193,13 +197,11 @@ fn invalid_profile_fields_name_their_error() {
             {"context_tokens": 0}, {"context_tokens": 1_000_000_001u64},
             {"media": ["audio/wav"]}, {"cache_ttl": "2h"},
             {"efforts": ["low", "low"]},
-            {"effort": "max", "efforts": ["low"]},
-            {"effort": "low", "efforts": []},
             cost(json!({"input_usd_per_million": -1.0})),
             cost(json!({"cache_read_usd_per_million": -0.1})),
             cost(above(json!({"input_usd_per_million": -1.0}))),
             {"id": ""}, {"media": ["image/png", "image/png"]},
-            claude(json!({"max_tokens": null})), claude(json!({"effort": "none"})),
+            claude(json!({"max_tokens": null})),
             claude(json!({"efforts": ["minimal"]})),
         ],
         "InvalidCredentialSource": [{"api_key_command": ""}, {"api_key_command": "a\0b"}],
@@ -218,7 +220,11 @@ fn invalid_profile_fields_name_their_error() {
     for (name, field, fields) in [
         ("InvalidConfig", "id", json!({"id": ""})),
         ("InvalidConfig", "id", json!({"id": "MODEL"})),
-        ("InvalidConfig", "effort", claude(json!({"effort": "none"}))),
+        (
+            "InvalidEffort",
+            "default_effort",
+            claude(json!({"default_effort": "none"})),
+        ),
         (
             "InvalidConfig",
             "efforts",
@@ -228,11 +234,6 @@ fn invalid_profile_fields_name_their_error() {
             "InvalidConfig",
             "efforts",
             json!({"efforts": ["low", "low"]}),
-        ),
-        (
-            "InvalidConfig",
-            "efforts",
-            json!({"effort": "low", "efforts": ["high"]}),
         ),
         (
             "InvalidExtraBody",
@@ -265,6 +266,8 @@ fn effort_is_typed_and_optional() {
         assert_eq!(Effort::parse(text), Some(effort));
         let cfg = ok(json!({"effort": text}));
         assert_eq!(cfg.profile.effort, Some(effort));
+        let listed = ok(json!({"effort": [text]}));
+        assert_eq!(listed.profile.effort, Some(effort));
     }
     assert_eq!(Effort::parse("extreme"), None);
     assert_eq!(ok(json!({})).profile.effort, None);
@@ -472,6 +475,60 @@ fn notify_and_keys_are_root_fields_and_are_checked() {
 }
 
 #[test]
+fn root_keys_are_the_ones_lh_reads_or_a_namespace_a_name_reaches() {
+    let checked = |files: &[(&str, &str)]| {
+        let tree = closed::files(files).unwrap();
+
+        crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
+            Ok(Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap()
+    };
+    let profile =
+        "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid/x}}\n";
+    let clean = |extra: &str| {
+        let source = format!("{profile}{extra}");
+        let check = checked(&[("/home/config.yaml", &source)]);
+        assert_eq!(check.errors.len(), 0, "{extra}: {}", check.report(false));
+    };
+
+    // A namespace a name reaches, by an entry or as a whole.
+    clean("servers: {slack: {command: [mcp-slack]}}\n");
+    clean("themes: {night: {code: green}}\ntheme: themes/night\n");
+    // A map nothing names is a namespace too: an anchor source is one, and
+    // a record nothing reads cannot be told from it.
+    clean("base: &base {rules: [r.md]}\n");
+    clean("not_a_key: {whatever: 1}\n");
+    let source = format!("{profile}crew: {{include: crew.yaml}}\n");
+    let crew = checked(&[
+        ("/home/config.yaml", &source),
+        ("/home/crew.yaml", "profiles: {}\n"),
+    ]);
+    assert_eq!(crew.errors.len(), 0, "{}", crew.report(false));
+
+    // A root key off by a letter lh reads, and a value where entries belong.
+    for (extra, reason) in [
+        ("profile:\n  - oops\n", "did you mean `profiles`"),
+        ("profile: {a: {}}\n", "did you mean `profiles`"),
+        ("modles: {m: {id: x}}\n", "did you mean `models`"),
+        ("mounts: [skills]\n", "unknown root key"),
+    ] {
+        let source = format!("{profile}{extra}");
+        let check = checked(&[("/home/config.yaml", &source)]);
+        let report = check.report(false);
+
+        assert_eq!(check.errors.len(), 1, "{extra}: {report}");
+        assert!(
+            report.contains("InvalidKey") && report.contains(reason),
+            "{extra}: {report}"
+        );
+    }
+}
+
+#[test]
 fn a_value_of_the_wrong_shape_names_the_field_it_was_written_under() {
     for (fields, field) in [
         (json!({"agents": "b"}), "agents"),
@@ -491,6 +548,147 @@ fn a_value_of_the_wrong_shape_names_the_field_it_was_written_under() {
             "{report}"
         );
     }
+}
+
+#[test]
+fn a_role_prefers_efforts_and_the_model_carries_the_one_it_takes() {
+    // The first effort the model offers wins; one the model lacks is skipped
+    // rather than refused, which is what makes a role valid against any model.
+    let cfg = ok(json!({
+        "effort": ["xhigh", "medium", "low"],
+        "efforts": ["low", "medium", "high"],
+    }));
+    assert_eq!(cfg.profile.effort, Some(Effort::Medium));
+    assert_eq!(cfg.effort(), Some(Effort::Medium));
+    assert_eq!(cfg.efforts(), &[Effort::Low, Effort::Medium, Effort::High]);
+
+    // A model that offers nothing a role prefers keeps its own effort.
+    let cfg = ok(json!({
+        "effort": ["max"],
+        "default_effort": "low",
+        "efforts": ["low", "high"],
+    }));
+    assert_eq!(cfg.profile.effort, Some(Effort::Low));
+    // A role with no preference takes the model's.
+    assert_eq!(
+        ok(json!({"default_effort": "high"})).profile.effort,
+        Some(Effort::High)
+    );
+    // A model's own effort is what the wire must take, and is refused if not.
+    refused(
+        profile(json!({
+            "default_effort": "minimal",
+            "wire": "anthropic_messages",
+            "max_tokens": 1000,
+        })),
+        "InvalidEffort",
+        "field `default_effort`",
+    );
+    // A preference names each effort once.
+    refused(
+        profile(json!({"effort": ["low", "low"]})),
+        "InvalidConfig",
+        "an effort is named once",
+    );
+    // A model carries the threshold and the role keeps the reserve.
+    let cfg = ok(json!({
+        "compact_threshold": 32000,
+        "compact_reserve": 8000,
+        "context_tokens": 100000,
+    }));
+    assert_eq!(cfg.profile.compact_threshold, Some(Int(32000)));
+    let cfg = ok(json!({"context_tokens": 100000, "compact_reserve": 8000}));
+    assert_eq!(cfg.profile.compact_threshold, Some(Int(92000)));
+    // A profile that still writes the threshold is told where it moved.
+    let stale = json!({"profiles": {"a": {
+        "model": {"id": "m", "provider": {"endpoint": "https://provider.invalid/x"}},
+        "compact_threshold": 32000,
+    }}});
+    let error = config(stale).err().unwrap();
+    assert_eq!(error.name(), "InvalidConfig");
+    assert!(
+        error
+            .report(false)
+            .contains("write `compact_threshold` under `model`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_profile_takes_the_model_the_default_names() {
+    let file = |body: &str| {
+        let tree = closed::files(&[("/home/config.yaml", body)]).unwrap();
+        let prompts = Prompts {
+            instructions: INSTRUCTIONS.to_owned(),
+            compact: "Summarize.".to_owned(),
+            ..Default::default()
+        };
+
+        Config::parse(Path::new("/home/config.yaml"), &tree, None, |_| {
+            Ok(prompts.clone())
+        })
+    };
+    // A role names no model: the default's is the one it runs on.
+    let cfg = file(
+        "default: {profile: governor, model: models/small}\n\
+         models:\n  small: {id: small-id, provider: {endpoint: https://provider.invalid/x}, default_effort: low}\n\
+         profiles:\n  governor: {effort: [high, low]}\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.name, "governor");
+    assert_eq!(cfg.profile.id, "small-id");
+    // The role's preference is weighed against what the model offers.
+    assert_eq!(cfg.profile.effort, Some(Effort::High));
+
+    // A preference the model offers nothing of leaves the model's own.
+    let cfg = file(
+        "default: {profile: governor, model: models/small}\n\
+         models:\n  small: {id: small-id, efforts: [low], default_effort: low, provider: {endpoint: https://provider.invalid/x}}\n\
+         profiles:\n  governor: {effort: [max]}\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.profile.effort, Some(Effort::Low));
+
+    // A role's own pin wins over the default's.
+    let cfg = file(
+        "default: {profile: governor, model: models/small}\n\
+         models:\n  small: {id: small-id, provider: {endpoint: https://provider.invalid/x}}\n\
+         profiles:\n  governor: {model: {id: pinned, provider: {endpoint: https://provider.invalid/x}}}\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.profile.id, "pinned");
+
+    // Neither: the file says which of the two to write.
+    let error = file(
+        "models:\n  small: {id: small-id, provider: {endpoint: https://provider.invalid/x}}\n\
+         profiles:\n  governor: {}\n",
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.name(), "InvalidConfig");
+    assert!(error.report(false).contains("names no model"), "{error}");
+
+    // The default's record is closed, like any other.
+    let error = file(
+        "default: {profile: governor, modle: small}\n\
+         profiles:\n  governor: {model: {id: m, provider: {endpoint: https://provider.invalid/x}}}\n",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error
+            .report(false)
+            .contains("allowed fields: profile, model"),
+        "{error}"
+    );
+
+    // A plain name still names the profile alone.
+    let cfg = file(
+        "default: governor\n\
+         profiles:\n  governor: {model: {id: m, provider: {endpoint: https://provider.invalid/x}}}\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.name, "governor");
 }
 
 #[test]
@@ -653,10 +851,10 @@ fn validation_errors_locate_exact_field_line_and_with_origin() {
             4,
         ),
         (
-            "profiles:\n  a:\n    model:\n      id: m\n      max_tokens: 1000\n      provider:\n        endpoint: https://provider.invalid/x\n        wire: anthropic_messages\n    effort: none\n",
-            "InvalidConfig",
-            "effort",
-            9,
+            "profiles:\n  a:\n    model:\n      id: m\n      max_tokens: 1000\n      default_effort: none\n      provider:\n        endpoint: https://provider.invalid/x\n        wire: anthropic_messages\n",
+            "InvalidEffort",
+            "default_effort",
+            6,
         ),
         (
             "profiles:\n  a:\n    model:\n      id: m\n      efforts: [low, low]\n      provider:\n        endpoint: https://provider.invalid/x\n",
@@ -697,7 +895,7 @@ fn validation_errors_locate_exact_field_line_and_with_origin() {
     let error = parse_files(&[
         (
             "/home/config.yaml",
-            "default: sub/a\nsub:\n  include: sub\n  with:\n    bad_effort: none\n",
+            "default: sub/a\nsub:\n  include: sub\n  with:\n    bad_effort: extreme\n",
         ),
         (
             "/home/sub/config.yaml",
@@ -708,8 +906,11 @@ fn validation_errors_locate_exact_field_line_and_with_origin() {
     .unwrap();
     let report = error.report(false);
     assert_eq!(error.name(), "InvalidConfig", "{report}");
+    // The value is the root file's line, where `with` wrote it.
     assert!(
-        report.contains("field `effort` of /home/config.yaml") && report.contains("line: 5"),
+        report.contains("field `effort`")
+            && report.contains("path: /home/config.yaml")
+            && report.contains("line: 5"),
         "{report}"
     );
 }

@@ -51,7 +51,11 @@ fn records_are_closed_and_missing_and_unknown_fields_keep_their_lines() {
             3,
             "allowed fields: model, description, effort",
         ),
-        ("profiles:\n  a: {}\n", 2, "missing required field `model`"),
+        (
+            "profiles:\n  a: {}\n",
+            2,
+            "this profile names no model, and `default` names none either",
+        ),
         (
             "profiles:\n  a:\n    model:\n      id: m\n",
             4,
@@ -161,14 +165,14 @@ fn shells_are_tools_by_their_names_in_the_order_written() {
         r#"{"bash": "allow", "db": "deny"}"#
     );
 
-    // What `load` reads is said by the first shell, and `agent` names it.
+    // What `read` names is said by the first shell, and `agent` names it.
     let mut mounted = cfg.clone();
-    mounted.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.".into();
+    mounted.prompts.mounts = "Mounts for `read` as MOUNT/PATH: docs.".into();
     let frame = crate::settings::frame(&mounted, &[]);
     let says = |tool: usize, text: &str| frame.tools[tool].to_string().contains(text);
 
-    assert!(says(0, "Mounts for `load`") && !says(1, "Mounts for `load`"));
-    assert!(says(2, "as zsh's `load`"));
+    assert!(says(0, "Mounts for `read`") && !says(1, "Mounts for `read`"));
+    assert!(says(2, "as zsh's `read`"));
 
     let many: Vec<String> = (0..17)
         .map(|n| format!("{{shell: shells/zsh, name: s{n}}}"))
@@ -215,13 +219,13 @@ fn a_profile_without_a_shell_says_what_load_reads_on_the_tool_that_has_it() {
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let mut cfg = parse(&tree, Some("a")).unwrap();
 
-    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.\nSkills (load the file before a task it covers; paths inside one are relative to its directory):\n- docs/a/SKILL.md: Does a.".into();
+    cfg.prompts.mounts = "Mounts for `read` as MOUNT/PATH: docs.\nSkills (read the file before a task it covers; paths inside one are relative to its directory):\n- docs/a/SKILL.md: Does a.".into();
 
     let frame = crate::settings::frame(&cfg, &[]);
     let names: Vec<_> = (frame.tools.iter())
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    let says = |at: usize| frame.tools[at].to_string().contains("Mounts for `load`");
+    let says = |at: usize| frame.tools[at].to_string().contains("Mounts for `read`");
 
     assert_eq!(names, ["mcp", "agent"]);
     assert!(says(0) && !says(1), "{}", frame.tools[0]);
@@ -239,13 +243,13 @@ fn a_profile_without_a_shell_says_what_load_reads_on_the_tool_that_has_it() {
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let mut cfg = parse(&tree, Some("a")).unwrap();
 
-    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.\nSkills (load the file before a task it covers; paths inside one are relative to its directory):\n- docs/a/SKILL.md: Does a.".into();
+    cfg.prompts.mounts = "Mounts for `read` as MOUNT/PATH: docs.\nSkills (read the file before a task it covers; paths inside one are relative to its directory):\n- docs/a/SKILL.md: Does a.".into();
 
     let frame = crate::settings::frame(&cfg, &[]);
 
     assert_eq!(frame.tools.len(), 1);
     let agent_text = frame.tools[0].to_string();
-    assert!(agent_text.contains("Mounts for `load`"), "{agent_text}");
+    assert!(agent_text.contains("Mounts for `read`"), "{agent_text}");
     assert!(
         !agent_text.contains(crate::prompts::READABLE),
         "{agent_text}"
@@ -274,12 +278,12 @@ fn the_mounts_a_description_names_are_followed_by_what_this_session_may_read() {
             .contains(crate::prompts::READABLE)
     );
 
-    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.".into();
+    cfg.prompts.mounts = "Mounts for `read` as MOUNT/PATH: docs.".into();
     let frame = crate::settings::frame(&cfg, &[]);
     let text = frame.tools[0]["description"].as_str().unwrap();
 
     assert!(
-        text.contains("Mounts for `load` as MOUNT/PATH: docs."),
+        text.contains("Mounts for `read` as MOUNT/PATH: docs."),
         "{text}"
     );
     assert!(text.contains(crate::prompts::READABLE), "{text}");

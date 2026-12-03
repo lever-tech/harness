@@ -346,7 +346,7 @@ fn what_some_layer_does_not_offer_is_not_there() {
             (
                 "ops",
                 "agent",
-                json!({"name": "helper", "profile": "ops", "prompt": "go"}),
+                json!({"action": "send", "name": "helper", "profile": "ops", "prompt": "go"}),
             ),
             (
                 "read",

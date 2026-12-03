@@ -608,20 +608,21 @@ fn review_formats_shell_newlines_pretty_mcp_json_and_raw_fallback() {
     assert!(screen.contains("{not valid json"), "{screen}");
 }
 
-/// `calls::review()` formats agent send/wait/stop (including full prompt and
-/// wait timeout), shell load-only calls, and escapes control/ANSI/bidi bytes.
+/// `calls::review()` formats each agent action (including full prompt and
+/// wait timeout), a shell's read-alone call, and escapes control/ANSI/bidi bytes.
 #[test]
-fn review_formats_agent_load_only_and_escapes_control_sequences() {
-    // Agent Send with profile, load, store, and a >200-char multiline prompt
+fn review_formats_agent_read_only_and_escapes_control_sequences() {
+    // Agent Send with profile, attach, and a >200-char multiline prompt
     // shows the whole prompt without truncation.
     let mut app = wide();
     let long_tail = "z".repeat(220);
     let prompt = format!("line one\n{long_tail}");
     let args = serde_json::json!({
+        "action": "send",
         "name": "worker",
         "profile": "fast",
         "prompt": prompt,
-        "load": "brief.md",
+        "attach": "brief.md",
     })
     .to_string();
     ask_tool(&mut app, "c1", "agent", &args, "delegates work");
@@ -642,22 +643,20 @@ fn review_formats_agent_load_only_and_escapes_control_sequences() {
     // Agent Wait preserves timeout (both 0s and 30s) and store.
     let mut app = wide();
     let args = serde_json::json!({
-        "wait": ["worker"],
-        "timeout": 0,
+        "action": "status",
+        "names": ["worker"],
         "store": "res",
     })
     .to_string();
     ask_tool(&mut app, "c2", "agent", &args, "polls worker");
     press(&mut app, reading());
     let screen = text(&mut app);
-    assert!(
-        screen.contains("wait for worker → \"res\" · timeout 0s"),
-        "{screen}"
-    );
+    assert!(screen.contains("status of worker → \"res\""), "{screen}");
 
     let mut app = wide();
     let args = serde_json::json!({
-        "wait": ["worker"],
+        "action": "wait",
+        "names": ["worker"],
         "timeout": 30,
     })
     .to_string();
@@ -669,8 +668,8 @@ fn review_formats_agent_load_only_and_escapes_control_sequences() {
     // Agent Stop formats cleanly.
     let mut app = wide();
     let args = serde_json::json!({
+        "action": "stop",
         "name": "worker",
-        "stop": true,
     })
     .to_string();
     ask_tool(&mut app, "c4", "agent", &args, "stops worker");
@@ -678,16 +677,16 @@ fn review_formats_agent_load_only_and_escapes_control_sequences() {
     let screen = text(&mut app);
     assert!(screen.contains("stop worker"), "{screen}");
 
-    // Shell load-only call (`command: None`) shows `load "notes.md"`.
+    // A shell read alone (`command: None`) shows `read "notes.md"`.
     let mut app = wide();
     let args = serde_json::json!({
-        "load": "notes.md",
+        "read": "notes.md",
     })
     .to_string();
     ask_tool(&mut app, "c5", "shell", &args, "reads mount");
     press(&mut app, reading());
     let screen = text(&mut app);
-    assert!(screen.contains("load \"notes.md\""), "{screen}");
+    assert!(screen.contains("read \"notes.md\""), "{screen}");
 
     // Control chars, ANSI escapes, and bidi overrides are escaped in review.
     let mut app = wide();

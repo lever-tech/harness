@@ -16,7 +16,7 @@ use lh_core::{
     argv::{self, Argv, InputMode},
     error::{Error, Fact, Result},
     json::Int,
-    model::{Dialect, Wire},
+    model::{Dialect, Effort, Wire},
     policy::Policy,
 };
 use std::{
@@ -24,10 +24,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A profile's record. `compact_threshold` moved to the model, and a file
+/// that still writes it here is told where it went, not that it is unknown.
+pub(crate) fn profile<'a>(tree: &'a Tree, at: At<'a>) -> Result<Record<'a>> {
+    let at = schema::resolve(tree, at)?;
+    if let Ok(members) = tree.members(at)
+        && let Some((_, moved)) = members
+            .into_iter()
+            .find(|(key, _)| scalar(key) == Some("compact_threshold"))
+    {
+        let reason = "how full the window may be before compaction is the model's: \
+                      write `compact_threshold` under `model`";
+
+        return Err(tree
+            .fail(moved, "InvalidConfig", reason)
+            .field("compact_threshold"));
+    }
+
+    Record::read(tree, at, schema::PROFILE)
+}
+
 /// Whether a profile asks to stay out of the listing. A record that does
 /// not read as one is not hidden here: `check` says what is wrong with it.
 pub(crate) fn hidden(tree: &Tree, at: At<'_>) -> bool {
-    let Ok(profile) = Record::read(tree, at, schema::PROFILE) else {
+    let Ok(profile) = profile(tree, at) else {
         return false;
     };
     let hidden = profile.typed::<bool>("hidden");
@@ -50,10 +70,7 @@ pub(crate) fn listed(tree: &Tree) -> Result<Vec<(String, Found<'_>)>> {
 
 pub(crate) fn select<'a>(tree: &'a Tree, requested: Option<&str>) -> Result<(String, Found<'a>)> {
     let profiles = tree.profiles()?;
-    let default = tree
-        .find("default")?
-        .map(|found| tree.typed::<String>(found.at))
-        .transpose()?;
+    let default = default_name(tree, "profile")?;
     let name = requested.or(default.as_deref());
     if let Some(name) = name {
         if let Some((name, found)) = profiles.iter().find(|(short, _)| short == name) {
@@ -100,6 +117,76 @@ pub(crate) fn select<'a>(tree: &'a Tree, requested: Option<&str>) -> Result<(Str
         "MissingProfile"
     });
     Err(error.with(Fact::Detail("profiles", names)))
+}
+
+/// What `default` says, by key: `default: NAME` names the profile alone, and
+/// `default: {profile, model}` names both.
+pub(crate) fn default_name(tree: &Tree, key: &'static str) -> Result<Option<String>> {
+    let Some(found) = tree.find("default")? else {
+        return Ok(None);
+    };
+    let at = tree.input(found.at)?;
+    let record = match scalar(at.node) {
+        Some(_) if key == "profile" => return Ok(scalar(at.node).map(str::to_owned)),
+        Some(_) => return Ok(None),
+        None => Record::read(tree, at, schema::DEFAULT)?,
+    };
+
+    record.typed::<String>(key)
+}
+
+/// The model a profile runs on: its own, else the one `default` names.
+pub(crate) fn model_record<'a>(tree: &'a Tree, p: &Record<'a>) -> Result<Record<'a>> {
+    let at = match p.get("model") {
+        Some(at) => at,
+        None => {
+            let name = default_name(tree, "model")?.ok_or_else(|| {
+                p.tree.fail(
+                    p.at,
+                    "InvalidConfig",
+                    "this profile names no model, and `default` names none either: \
+                     give `model:` here, or `default: {profile: NAME, model: MODEL}`",
+                )
+            })?;
+            let found = tree.find(&name)?.ok_or_else(|| {
+                let reason =
+                    format!("`{name}` is neither a key of this file nor one of its inputs");
+                p.tree.fail(p.at, "UnknownName", &reason)
+            })?;
+
+            found.at
+        }
+    };
+
+    Record::read(tree, at, schema::MODEL).map_err(model_name)
+}
+
+/// The efforts a role prefers, in order: a list, or the one a scalar names.
+fn preferences(tree: &Tree, p: &Record<'_>) -> Result<Vec<Effort>> {
+    let Some(at) = p.get("effort") else {
+        return Ok(Vec::new());
+    };
+    let at = tree.input(at)?;
+    let efforts = match &at.node.value {
+        lh_yaml::Value::List(_) => tree.typed::<Vec<Effort>>(at),
+        _ => tree.typed::<Effort>(at).map(|effort| vec![effort]),
+    }
+    .map_err(|error| error.field("effort"))?;
+    if efforts
+        .iter()
+        .enumerate()
+        .any(|(i, effort)| efforts[..i].contains(effort))
+    {
+        return Err(tree
+            .fail(
+                at,
+                "InvalidConfig",
+                "an effort is named once: drop the repeat",
+            )
+            .field("effort"));
+    }
+
+    Ok(efforts)
 }
 
 /// Record names must be resolved before input substitution erases the name
@@ -182,7 +269,7 @@ pub(crate) fn graph<'a>(
         if nodes.contains_key(&found.id) {
             continue;
         }
-        let profile = Record::read(tree, found.at, schema::PROFILE)?;
+        let profile = profile(tree, found.at)?;
         let mut children = Vec::new();
         if let Some(at) = profile.get("agents") {
             for at in named_items(tree, at, "agents")? {
@@ -249,7 +336,7 @@ pub(crate) fn parse(
         if !read.insert(found.id.clone()) {
             continue;
         }
-        let profile = Record::read(tree, found.at, schema::PROFILE)?;
+        let profile = profile(tree, found.at)?;
         if let Some(at) = profile.get("agents") {
             for at in named_items(tree, at, "agents")? {
                 let child = agent(tree, at, &listed)?.found;
@@ -276,7 +363,7 @@ pub(crate) fn inspect(
     listed: &BTreeMap<String, String>,
     prompts: &impl Fn(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
-    let profile = Record::read(tree, at, schema::PROFILE)?;
+    let profile = profile(tree, at)?;
     let mut prompts = |file: &Profile| prompts(file);
     resolved(path, tree, name, &profile, listed, &mut prompts)
 }
@@ -313,13 +400,20 @@ fn resolved(
     listed: &BTreeMap<String, String>,
     prompts: &mut impl FnMut(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
-    let m = Record::read(tree, p.need("model")?, schema::MODEL).map_err(model_name)?;
+    let m = model_record(tree, p)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
     let context_tokens: Option<Int<1, 1_000_000_000>> = m.typed("context_tokens")?;
     let compact_reserve: Int<1, 1_000_000_000> = p
         .typed("compact_reserve")?
         .unwrap_or(Int(COMPACT_RESERVE_DEFAULT));
     let room = context_tokens.map(|window| Int(window.0.saturating_sub(compact_reserve.0).max(1)));
+    if let Some(at) = p.get("compact_threshold") {
+        let reason = "how full the window may be before compaction is the model's: \
+                      write `compact_threshold` under `model`";
+        return Err(tree
+            .fail(at, "InvalidConfig", reason)
+            .field("compact_threshold"));
+    }
     let model: String = tree.typed(m.need("id")?)?;
     let mut paths = Paths::default();
     let shells = shells(p, &mut paths)?;
@@ -336,7 +430,7 @@ fn resolved(
                 let reason = "duplicate visible agent name";
                 return Err(tree.fail(at, "InvalidConfig", reason).field("agents"));
             }
-            let child_record = Record::read(tree, child.found.at, schema::PROFILE)?;
+            let child_record = profile(tree, child.found.at)?;
             if let Some(desc) = profile_description(&child_record)? {
                 agent_descriptions.insert(child.visible.clone(), desc);
             }
@@ -351,6 +445,27 @@ fn resolved(
     let dialect: Dialect = provider
         .typed("dialect")?
         .unwrap_or_else(|| Dialect::detect(wire, &endpoint));
+    // The role's preference first, then the model's own: a preference that
+    // this model offers nothing of leaves the model's standing.
+    let offered = m
+        .typed::<Vec<Effort>>("efforts")?
+        .unwrap_or_else(|| wire.efforts().to_vec());
+    // A role's preference is total: an effort this model does not offer is
+    // simply not the one it takes. A model's own default is not: it says
+    // what the model is, so the wire must take it.
+    let own = m.typed::<Effort>("default_effort")?;
+    if let Some(effort) = own
+        && !offered.contains(&effort)
+    {
+        let reason = "the default effort must be one the model offers";
+        return Err(m
+            .locate(tree.fail(m.need("default_effort")?, "InvalidEffort", reason))
+            .field("default_effort"));
+    }
+    let preferred = preferences(tree, p)?
+        .into_iter()
+        .find(|effort| offered.contains(effort));
+    let effort = preferred.or(own);
     let profile = Profile {
         endpoint,
         configured_model: model.clone(),
@@ -365,8 +480,8 @@ fn resolved(
         cache_ttl: m.typed("cache_ttl")?,
         extra_body: m.typed("extra_body")?,
         efforts: m.typed("efforts")?,
-        effort: p.typed("effort")?,
-        compact_threshold: p.typed("compact_threshold")?.or(room),
+        effort,
+        compact_threshold: m.typed("compact_threshold")?.or(room),
         compact_reserve,
         compaction: p.typed("compaction")?.unwrap_or_default(),
         max_running_agents: p
@@ -427,8 +542,8 @@ pub(crate) fn authentication(
     confined: impl FnOnce(&[(PathBuf, PathBuf)]) -> Result<()>,
 ) -> Result<(Option<PathBuf>, bool)> {
     let (_, selected) = select(tree, None)?;
-    let p = Record::read(tree, selected.at, schema::PROFILE)?;
-    let model = Record::read(tree, p.need("model")?, schema::MODEL).map_err(model_name)?;
+    let p = profile(tree, selected.at)?;
+    let model = model_record(tree, &p)?;
     let _: String = tree.typed(model.need("id")?)?;
     let provider = Record::read(tree, model.need("provider")?, schema::PROVIDER)?;
     let _: String = tree.typed(provider.need("endpoint")?)?;

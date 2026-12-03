@@ -106,11 +106,12 @@ impl Fixture {
             server: value["server"].as_str().unwrap_or("fake").into(),
             tool: value["tool"].as_str().map(str::to_owned),
             arguments: value["arguments"].as_object().cloned(),
-            load: value["load"].as_str().map(str::to_owned),
+            from: value["from"].as_str().map(str::to_owned),
+            schema: false,
             store: value["store"].as_str().map(str::to_owned),
             timeout: value["timeout"].as_u64().map(|n| n as u32),
         };
-        let load_name = arguments.load.clone();
+        let load_name = arguments.from.clone();
         let call = Job {
             grant: self.actor.machine().state().grant().unwrap().clone(),
             request: ToolRequest::Mcp(McpCall {
@@ -250,7 +251,7 @@ fn frozen_load_store_and_capture_limits() {
     )
     .unwrap();
     let id = fixture.start(
-        json!({"tool":"echo","load":"args","store":"saved"}),
+        json!({"tool":"echo","from":"args","store":"saved"}),
         Some("tool-90.bin"),
     );
     let message = fixture.finish(&id).unwrap();
@@ -271,7 +272,7 @@ fn frozen_load_store_and_capture_limits() {
         r#"{"loaded":[1]}"#
     );
     file::create_file(&fixture.root.path().join("bad.bin"), br#"{"a":1,"a":2}"#).unwrap();
-    let id = fixture.start(json!({"tool":"echo","load":"bad"}), Some("bad.bin"));
+    let id = fixture.start(json!({"tool":"echo","from":"bad"}), Some("bad.bin"));
     assert!(
         fixture
             .finish(&id)
@@ -493,7 +494,8 @@ fn failing_stdio_server_is_not_spawned_twice_on_tool_call() {
                 server: "broken".into(),
                 tool: Some("echo".into()),
                 arguments: Some(serde_json::Map::new()),
-                load: None,
+                from: None,
+                schema: false,
                 store: None,
                 timeout: None,
             }),
@@ -566,7 +568,8 @@ fn stdio_server_rejecting_initialize_with_jsonrpc_error_is_not_spawned_twice() {
                 server: "broken".into(),
                 tool: Some("echo".into()),
                 arguments: Some(serde_json::Map::new()),
-                load: None,
+                from: None,
+                schema: false,
                 store: None,
                 timeout: None,
             }),

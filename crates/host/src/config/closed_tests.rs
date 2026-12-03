@@ -236,7 +236,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
         }
         count += 1;
     }
-    assert_eq!(count, 11);
+    assert_eq!(count, 10);
     let source = DEFAULT.replace(
         "  claude: {model: models/claude}\n",
         &format!("  claude:\n    model: models/claude\n{profile}"),

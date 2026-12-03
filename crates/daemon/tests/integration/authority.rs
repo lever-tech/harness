@@ -38,13 +38,13 @@ fn child_authority() {
             0,
             "send",
             "agent",
-            json!({"name":"child","profile":"child","prompt":"work"})
+            json!({"action": "send", "name":"child","profile":"child","prompt":"work"})
         )])))),
         response(&chat(Some(json!([tool_call(
             0,
             "wait",
             "agent",
-            json!({"wait":["child"]})
+            json!({"action": "wait", "names": ["child"]})
         )])))),
         response(&chat(None)),
     ]);
@@ -373,7 +373,7 @@ fn unreadable_mount_never_freezes() {
     let mut message = Message::text(Role::Assistant, String::new());
     message.tool_calls.push(Call::shell(
         "read".into(),
-        json!({"load": "hidden/file"}).to_string(),
+        json!({"read": "hidden/file"}).to_string(),
     ));
     effects.extend(machine.handle(
         Input::Replied {

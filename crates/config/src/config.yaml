@@ -4,10 +4,12 @@
 #
 # A profile is what you start: `lh --profile NAME`, or `default` below. It
 # names a model, and a model names its provider. A name is a path in this
-# file: models/claude is the key `claude` under `models`. The keys
-# `providers`, `models`, `servers` and `shells` are yours to name and
-# arrange; only `default`, `profiles`, `theme`, `border`, `notify`, `keys`
-# and `inputs` belong to lh.
+# file: models/claude is the key `claude` under `models`. A root key is one
+# lh reads (`lh config help` lists them), a file it brings in, or a map of
+# entries, as `servers: {slack: ...}` for a profile that says
+# `mcp: [servers/slack]`. `lh config check` names a value where a map
+# belongs, and a key that is a letter off one lh reads, which is how a
+# `profile:` for `profiles:` stops being silent.
 default: claude
 providers:
   anthropic:
@@ -48,6 +50,10 @@ models:
   #   # How long the provider keeps a prompt: it says when a session is cold.
   #   cache_ttl: 1h
   #   media: [image/png, image/jpeg, image/webp, image/gif, application/pdf]
+# A profile is a role; it names the model it runs on, or leaves it out and
+# takes the one `default` names: `default: {profile: claude, model: models/claude}`.
+# `efforts` and `compact_threshold` are the model's, and a profile's `effort`
+# is a preference, in order: [high, low] takes the first the model offers.
 profiles:
   claude: {model: models/claude}
   openrouter: {model: models/openrouter}
@@ -65,8 +71,7 @@ profiles:
 #   crew: {include: ../crew, with: {strong: models/claude}}
 # A record holds what is written in it: nothing is inherited. To write shared
 # fields once, anchor a map and take its fields with `<<`:
-#   base: &base {rules: [instructions.md], policy: {shell: {'rm .*': ask}}}
-#   profiles: {claude: {<<: *base, model: models/claude}}
+#   profiles: {base: &base {model: models/claude, rules: [instructions.md], policy: {shell: {'rm .*': ask}}}, claude: {<<: *base}}
 # What the border of the draft says of the session, at its right; at its left
 # it always names the session with what it and its agents have cost and how
 # full the model's context is. A part with nothing to say is left out;

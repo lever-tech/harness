@@ -230,9 +230,14 @@ fn a_hidden_profile_is_reached_by_an_agent_that_names_it() {
                 0,
                 "send",
                 "agent",
-                json!({"name": "w", "profile": "quiet", "prompt": "look"})
+                json!({"action": "send", "name": "w", "profile": "quiet", "prompt": "look"})
             ),
-            tool_call(1, "wait", "agent", json!({"wait": ["w"]})),
+            tool_call(
+                1,
+                "wait",
+                "agent",
+                json!({"action": "wait", "names": ["w"]})
+            ),
         ])))),
         response(&chat(None)),
     ]);
@@ -376,7 +381,7 @@ fn unnamed_shell_on_existing_session_updates_profiles_first_shell_and_rejects_mu
 fn a_stdin_shell_reads_bare_load_directly_without_spawning() {
     let calls = json!([{
         "index": 0, "id": "one", "type": "function",
-        "function": {"name": "sh", "arguments": json!({"load": "docs/note.txt"}).to_string()}
+        "function": {"name": "sh", "arguments": json!({"read": "docs/note.txt"}).to_string()}
     }]);
     let provider = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let root = tempdir();
@@ -444,7 +449,7 @@ fn a_shell_less_profile_omits_skills_and_root_and_advertises_agent_descriptions(
     let req = body(&requests[0]);
     let tools = req["tools"].to_string();
     assert!(
-        tools.contains("Mounts for `load` as MOUNT/PATH: docs."),
+        tools.contains("Mounts for `read` as MOUNT/PATH: docs."),
         "{tools}"
     );
     assert!(!tools.contains("SKILL.md"), "{tools}");

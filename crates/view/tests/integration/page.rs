@@ -549,14 +549,17 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
         (
             call(
                 "agent",
-                json!({"name": "review", "profile": "fast", "prompt": long_prompt, "load": "notes.md"}),
+                json!({"action": "send", "name": "review", "profile": "fast", "prompt": long_prompt, "attach": "notes.md"}),
             ),
             Some(tool_result(
                 json!({"status": "exited", "exit_code": 1, "elapsed_ms": 200}),
             )),
         ),
         (
-            call("agent", json!({"wait": ["review"], "timeout": 30})),
+            call(
+                "agent",
+                json!({"action": "wait", "names": ["review"], "timeout": 30}),
+            ),
             Some(tool_result(
                 json!({"status": "exited", "exit_code": 0, "elapsed_ms": 400}),
             )),
@@ -606,7 +609,10 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
     // and unfold the full untruncated prompt.
     let agent_mirror = mirror(vec![
         started(1),
-        call("agent", json!({"name": "review", "prompt": long_prompt})),
+        call(
+            "agent",
+            json!({"action": "send", "name": "review", "prompt": long_prompt}),
+        ),
         tool_result(json!({"status": "exited", "exit_code": 1, "elapsed_ms": 200})),
     ]);
     let agent_lines = Lines::new(&agent_mirror, &env);
@@ -627,7 +633,10 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
     // AgentAction::Wait includes its timeout in the single-row head.
     let wait_mirror = mirror(vec![
         started(1),
-        call("agent", json!({"wait": ["review"], "timeout": 30})),
+        call(
+            "agent",
+            json!({"action": "wait", "names": ["review"], "timeout": 30}),
+        ),
         tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
     ]);
     let wait_head = words(Lines::new(&wait_mirror, &env).head(&key, 40));

@@ -317,27 +317,42 @@ impl ToolResult {
 pub struct Arguments {
     pub command: Option<String>,
     pub timeout: Option<u32>,
-    /// What stdin reads whole: a stored output, an attachment, or a mounted
-    /// file.
-    pub load: Option<String>,
+    /// What this call reads: a stored output, an attachment or a mounted
+    /// file. With `command` it is that command's stdin; alone it is the
+    /// call's result.
+    pub read: Option<String>,
     /// The name the whole output is stored under, instead of being read.
     pub store: Option<String>,
     /// Stdout is a file to look at.
     pub view: bool,
 }
-/// The `mcp` call's arguments: `server` alone lists its tools, with `tool`
-/// it describes one, and with `arguments`, or `load` holding them, it calls
-/// it.
+/// The `mcp` call's arguments: `server` alone lists its tools, `tool` calls
+/// one with `arguments` or `from` holding them, and `schema` describes one
+/// instead of calling it.
 #[derive(Debug)]
 pub struct McpArguments {
     pub server: String,
     pub tool: Option<String>,
     pub arguments: Option<Map<String, Value>>,
-    pub load: Option<String>,
+    /// The arguments as one stored value or mounted file.
+    pub from: Option<String>,
+    /// Return the tool's arguments schema instead of calling it.
+    pub schema: bool,
     pub timeout: Option<u32>,
     pub store: Option<String>,
 }
-/// `SERVER TOOL ARGUMENTS`, or `SERVER TOOL < "NAME"` when `load` holds the
+impl McpArguments {
+    /// Whether the call only asks what the server offers: a list or a
+    /// describe runs unasked unless a rule matches, and starts nothing.
+    pub fn discovery(&self) -> bool {
+        self.tool.is_none() || self.schema
+    }
+    /// The arguments the tool is called with: none named is `{}`.
+    pub fn called(&self) -> Map<String, Value> {
+        self.arguments.clone().unwrap_or_default()
+    }
+}
+/// `SERVER TOOL ARGUMENTS`, or `SERVER TOOL < "NAME"` when `from` holds the
 /// arguments.
 pub fn mcp_line(
     server: &str,
@@ -357,7 +372,9 @@ pub fn mcp_line(
     }
     text
 }
-const MCP_ARGUMENTS: [&str; 6] = ["server", "tool", "arguments", "load", "timeout", "store"];
+const MCP_ARGUMENTS: [&str; 8] = [
+    "server", "tool", "arguments", "from", "load", "schema", "timeout", "store",
+];
 /// The `agent` call's arguments: what it does, and as other calls, the name
 /// its result is stored under.
 #[derive(Clone, Debug)]
@@ -368,21 +385,25 @@ pub struct AgentArguments {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentAction {
     /// Start the child `name` with `profile`, or send it the next message.
-    /// `load` is added to the prompt.
+    /// `attach` is added to the prompt.
     Send {
         name: String,
         profile: Option<String>,
         prompt: String,
-        load: Option<String>,
+        attach: Option<String>,
     },
     /// Wait until these children are idle, all of them when none are named,
-    /// for at most `timeout`; 0 reads how they stand.
+    /// for at most `timeout`.
     Wait {
         names: Vec<String>,
         timeout: Option<u32>,
     },
     /// Stop the child's current turn.
     Stop { name: String },
+    /// Say how the children stand now, all of them when none are named.
+    Status {
+        names: Vec<String>,
+    },
 }
 /// An `agent` call in one line, for people.
 pub fn agent_text(action: &AgentAction) -> String {
@@ -401,10 +422,20 @@ pub fn agent_text(action: &AgentAction) -> String {
         AgentAction::Wait { names, .. } if names.is_empty() => "wait for all".into(),
         AgentAction::Wait { names, .. } => format!("wait for {}", names.join(", ")),
         AgentAction::Stop { name } => format!("stop {name}"),
+        AgentAction::Status { names } if names.is_empty() => "status of all".into(),
+        AgentAction::Status { names } => format!("status of {}", names.join(", ")),
     }
 }
-const AGENT_ARGUMENTS: [&str; 8] = [
-    "name", "profile", "prompt", "load", "wait", "timeout", "stop", "store",
+/// What `agent` does, and what each action takes besides its `action`.
+const ACTIONS: [&str; 4] = ["send", "wait", "stop", "status"];
+const ACTIONS_FIELDS: [(&str, &[&str]); 4] = [
+    ("send", &["name", "profile", "prompt", "attach"]),
+    ("wait", &["names", "timeout", "store"]),
+    ("stop", &["name"]),
+    ("status", &["names", "store"]),
+];
+const AGENT_ARGUMENTS: [&str; 9] = [
+    "action", "name", "names", "profile", "prompt", "attach", "load", "timeout", "store",
 ];
 /// A call's arguments, by its tool.
 #[derive(Debug)]
@@ -414,7 +445,7 @@ pub enum Tool {
     Agent(AgentArguments),
 }
 /// `view` last: it is offered only to models that take files.
-const ARGUMENTS: [&str; 5] = ["command", "timeout", "load", "store", "view"];
+const ARGUMENTS: [&str; 6] = ["command", "timeout", "read", "load", "store", "view"];
 
 pub fn validate_calls(calls: &[Call]) -> Result<()> {
     if calls.len() > CALL_LIMIT {
@@ -553,7 +584,7 @@ impl Transcript {
         Ok(())
     }
 }
-/// The shell tool `name`: `text`, then `mounted`, what `load` reads under the
+/// The shell tool `name`: `text`, then `mounted`, what `read` names under the
 /// mounts, then what the user sees of each call and how many calls run in
 /// one reply.
 /// `timeout` is the default time limit, in seconds, that a call's own
@@ -576,23 +607,23 @@ pub fn shell_schema(
         mounted => format!("{}\n\n{mounted}\n\n{seen}", text.trim_end()),
     };
 
-    let load = match input {
+    let read = match input {
         crate::argv::InputMode::Arg => {
             "A stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
              a directory is its list, and `/` the list of all of these. \
-             With command: stdin; without command: return its content. \
+             With command: that command's stdin; without command: the call's result. \
              An earlier call in the reply may store it."
         }
         crate::argv::InputMode::Stdin => {
             "A stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
              a directory is its list, and `/` the list of all of these. \
-             Without command only: return its content (commands use stdin). \
+             Without command only: the call's result (commands use stdin). \
              An earlier call in the reply may store it."
         }
     };
     let mut properties = json!({
         "command":{"type":"string","description":"Shell code for one step."},
-        "load":{"type":"string","description":load},
+        "read":{"type":"string","description":read},
     });
     shared(&mut properties, Some(&format!("; default {timeout}.")));
     if let Some(first) = media.first() {
@@ -669,7 +700,8 @@ pub fn told(name: &str, before: Option<&str>, now: &str) -> String {
 /// timeout's description, saying what leaving it out means, which differs by
 /// tool; `None` leaves the field to the tool that states its own.
 fn shared(properties: &mut Value, default: Option<&str>) {
-    let store = "Store the whole output under this name for `load`; you get only its size.";
+    let store = "Store the whole output under this name for `read`; you get only its size. \
+                 Not with `view`.";
     if let Some(default) = default {
         let timeout = format!("Seconds before the call is stopped{default}");
         properties["timeout"] =
@@ -683,9 +715,10 @@ pub fn mcp_schema(text: &str, timeout: u32) -> Value {
     let description = text.trim_end();
     let mut properties = json!({
         "server":{"type":"string","description":"Server name."},
-        "tool":{"type":"string","description":"Tool name."},
-        "arguments":{"type":"object","description":"Tool arguments; {} for none."},
-        "load":{"type":"string","description":"`arguments` from a stored output or a mount's file, as `notes/plan.md` for plan.md in the mount notes."},
+        "tool":{"type":"string","description":"Tool to call; with `server` alone, its tools are listed."},
+        "arguments":{"type":"object","description":"The tool's own arguments; leave it out for none."},
+        "from":{"type":"string","description":"The arguments as one stored value or mount's file instead of `arguments`, as `notes/args.json`."},
+        "schema":{"type":"boolean","description":"true: return the tool's arguments schema instead of calling it."},
     });
     shared(
         &mut properties,
@@ -699,27 +732,29 @@ pub fn mcp_schema(text: &str, timeout: u32) -> Value {
 }
 /// The `agent` tool: `text`, then how many sessions of its whole tree may
 /// be in a turn at once, `cap`. Which profiles a child may run with is the
-/// conversation's to say (`told`). `shell` is the tool whose `load` it
+/// conversation's to say (`told`). `shell` is the tool whose `read` it
 /// reads as: the profile's first, when it has one.
 pub fn agent_schema(text: &str, cap: u32, shell: Option<&str>) -> Value {
     let description = format!("{} At most {cap} run at once.", text.trim_end());
-    let load = match shell {
-        Some(shell) => format!("Appended to the prompt; as {shell}'s `load`."),
+    let attach = match shell {
+        Some(shell) => format!("Appended to the prompt; as {shell}'s `read`."),
         None => "Appended to the prompt: a stored output or a mount's file, as `notes/plan.md` for plan.md in the mount notes.".into(),
     };
+    let action = "send: start or continue a child. wait: block until one is idle. \
+                  stop: end its turn. status: report now.";
     let mut properties = json!({
-        "name":{"type":"string","maxLength":64,"description":"Child name: a new one starts a child, a known one gets the message."},
-        "profile":{"type":"string","description":"Profile for a new child; may be left out when one is allowed."},
-        "prompt":{"type":"string","description":"Message to the child, complete enough to need no questions."},
-        "load":{"type":"string","description":load},
-        "wait":{"type":"array","items":{"type":"string"},"description":"Children to wait for, [] for all."},
-        "stop":{"type":"boolean","description":"Stop the child's current turn."},
+        "action":{"type":"string","enum":["send","wait","stop","status"],"description":action},
+        "name":{"type":"string","maxLength":64,"description":"For send and stop: the child. A new name starts one."},
+        "profile":{"type":"string","description":"For send: a profile this session may start; needed for a new name."},
+        "prompt":{"type":"string","description":"For send: the message, complete enough to need no questions."},
+        "attach":{"type":"string","description":format!("For send: {attach}")},
+        "names":{"type":"array","items":{"type":"string"},"description":"For wait and status: the children; [] for all of them."},
     });
     shared(&mut properties, None);
-    properties["timeout"] = json!({"type":"integer","minimum":0,"maximum":TIMEOUT_LIMIT,"description":"With `wait`: max seconds; 0 only reports status. Default: until idle."});
+    properties["timeout"] = json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":"For wait: seconds; default until a child is idle."});
 
     json!({"name":"agent","description":description,"parameters":{
-        "type":"object","properties":properties,"required":[],"additionalProperties":false
+        "type":"object","properties":properties,"required":["action"],"additionalProperties":false
     }})
 }
 /// Whether `messages` call `tool`: then it stays declared, as providers may

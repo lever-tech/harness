@@ -1104,7 +1104,8 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
         call
     };
     let mut asks = Message::text(Role::Assistant, String::new());
-    let helper = serde_json::json!({"name": "helper", "profile": "ops", "prompt": "go"});
+    let helper =
+        serde_json::json!({"action": "send", "name": "helper", "profile": "ops", "prompt": "go"});
     asks.tool_calls = vec![
         call("slack", "mcp", serde_json::json!({"server": "slack"})),
         call("ops", "agent", helper),

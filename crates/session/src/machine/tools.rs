@@ -21,10 +21,12 @@ impl ToolRequest {
     pub(super) fn loads(&self) -> Vec<(&'static str, &str)> {
         let load = match self {
             Self::Shell(call) => call.load.as_deref().map(|name| ("stdin", name)),
-            Self::Mcp(call) => (call.arguments.load.as_deref()).map(|name| ("arguments", name)),
+            Self::Mcp(call) => (call.arguments.from.as_deref()).map(|name| ("arguments", name)),
             Self::Agent(call) => match &call.arguments.action {
-                AgentAction::Send { load, .. } => load.as_deref().map(|name| ("prompt", name)),
-                AgentAction::Wait { .. } | AgentAction::Stop { .. } => None,
+                AgentAction::Send { attach, .. } => attach.as_deref().map(|name| ("prompt", name)),
+                AgentAction::Wait { .. }
+                | AgentAction::Stop { .. }
+                | AgentAction::Status { .. } => None,
             },
         };
 
@@ -46,7 +48,7 @@ impl ToolRequest {
     pub(super) fn label(&self) -> String {
         match self {
             Self::Shell(call) => {
-                let text = call.command.as_deref().unwrap_or("load");
+                let text = call.command.as_deref().unwrap_or("read");
 
                 match call.name == lh_core::argv::SHELL_NAME {
                     true => text.into(),
@@ -77,7 +79,7 @@ impl ToolRequest {
             Self::Mcp(call) => {
                 let args = &call.arguments;
                 let tool = args.tool.as_deref();
-                let load = args.load.as_deref();
+                let load = args.from.as_deref();
                 let text = mcp_line(&args.server, tool, None, load);
 
                 Some(("mcp", text))
@@ -88,7 +90,9 @@ impl ToolRequest {
 
                     Some(("agent", profile))
                 }
-                AgentAction::Wait { .. } | AgentAction::Stop { .. } => None,
+                AgentAction::Wait { .. }
+                | AgentAction::Stop { .. }
+                | AgentAction::Status { .. } => None,
             },
         }
     }
@@ -96,13 +100,7 @@ impl ToolRequest {
     /// Leaves MCP listing and describing unasked unless a rule explicitly matches.
     pub(super) fn discovery(&self) -> bool {
         match self {
-            Self::Mcp(call) => {
-                let args = &call.arguments;
-                let calls =
-                    args.tool.is_some() && (args.arguments.is_some() || args.load.is_some());
-
-                !calls
-            }
+            Self::Mcp(call) => call.arguments.discovery(),
             Self::Shell(_) | Self::Agent(_) => false,
         }
     }
@@ -139,9 +137,8 @@ impl ToolRequest {
             Self::Mcp(call) => {
                 let args = &call.arguments;
 
-                if args.load.is_none() {
-                    let arguments = args.arguments.clone().unwrap_or_default();
-                    input["arguments"] = json!(arguments);
+                if args.from.is_none() {
+                    input["arguments"] = json!(args.called());
                 }
             }
             Self::Agent(call) => {
@@ -165,7 +162,7 @@ impl ToolRequest {
                     server: args.server.clone(),
                     tool: args.tool.clone(),
                     arguments: args.arguments.clone(),
-                    load: args.load.clone(),
+                    load: args.from.clone(),
                 };
 
                 (None, Some(record), None)
@@ -173,7 +170,9 @@ impl ToolRequest {
             Self::Agent(call) => {
                 let profile = match &call.arguments.action {
                     AgentAction::Send { profile, .. } => profile.clone(),
-                    AgentAction::Wait { .. } | AgentAction::Stop { .. } => None,
+                    AgentAction::Wait { .. }
+                    | AgentAction::Stop { .. }
+                    | AgentAction::Status { .. } => None,
                 };
 
                 (None, None, profile)
@@ -214,7 +213,7 @@ impl Machine {
                 // A shell that reads its command on its stdin has no room
                 // there for what `load` would put; bare `load` without a
                 // command never spawns the shell.
-                if args.command.is_some() && args.load.is_some() && shell.input == InputMode::Stdin
+                if args.command.is_some() && args.read.is_some() && shell.input == InputMode::Stdin
                 {
                     return Err(format!(
                         "the tool {name:?} reads its command on its stdin: \
@@ -233,7 +232,7 @@ impl Machine {
                     env: shell.env.clone(),
                     timeout: args.timeout.unwrap_or(limits.timeout_s),
                     view: args.view,
-                    load: args.load,
+                    load: args.read,
                     store: args.store,
                     output_bytes: limits.output_bytes,
                 };
@@ -297,11 +296,14 @@ impl Machine {
 
                         *profile = Some(resolved);
                     }
-                    AgentAction::Wait { names, .. } => {
+                    AgentAction::Wait { names, .. } | AgentAction::Status { names } => {
                         if self.state.children().is_empty() {
-                            return Err(
-                                "no child has been started: there is nothing to wait for".into()
-                            );
+                            let nothing = match &arguments.action {
+                                AgentAction::Status { .. } => "no child has been started",
+                                _ => "no child has been started: there is nothing to wait for",
+                            };
+
+                            return Err(nothing.into());
                         }
 
                         for name in names.iter() {
