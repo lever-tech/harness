@@ -256,6 +256,70 @@ async function checkShell(page) {
     "the shell carries no fill of its own: the page's ground shows through it");
 }
 
+// The frame the person chose: compact is one ground edge to edge, and islands
+// stands the same two panes in that ground, each on its own edge, with the air
+// the token declares -- and never on the phone, where the sheet stops at 721px.
+async function checkIslands(page) {
+  const frame = () => page.js(`(() => {
+    const root = document.documentElement;
+    const app = document.getElementById('app');
+    const sidebar = document.getElementById('sidebar');
+    const pane = document.getElementById('conversation-pane');
+    const box = node => { const b = node.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height), right: Math.round(b.right)}; };
+    return {
+      layout: root.dataset.layout ?? 'compact',
+      gap: getComputedStyle(app).gap,
+      padding: getComputedStyle(app).paddingTop,
+      edge: getComputedStyle(sidebar).borderTopWidth,
+      corner: getComputedStyle(sidebar).borderTopLeftRadius,
+      seam: getComputedStyle(sidebar, '::after').content,
+      side: box(sidebar),
+      pane: box(pane),
+      view: innerHeight,
+    };
+  })()`);
+
+  const compact = await frame();
+
+  assert.equal(compact.layout, 'compact', 'a window with no frame chosen is compact');
+  assert.deepEqual([compact.gap, compact.padding, compact.edge, compact.seam], ['normal', '0px', '0px', '""'],
+    'compact is one ground: no gap, no margin, no edge on a pane, and the seam line is the resize affordance');
+  assert.equal(compact.pane.x, compact.side.right, 'and the panes meet at that line');
+
+  const islands = await page.js(`(() => {
+    document.documentElement.dataset.layout = 'islands';
+    const app = document.getElementById('app');
+    const sidebar = document.getElementById('sidebar');
+    const pane = document.getElementById('conversation-pane');
+    const box = node => { const b = node.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height), right: Math.round(b.right)}; };
+    const now = {
+      gap: getComputedStyle(app).gap,
+      padding: getComputedStyle(app).paddingTop,
+      edge: getComputedStyle(sidebar).borderTopWidth,
+      corner: getComputedStyle(sidebar).borderTopLeftRadius,
+      seam: getComputedStyle(sidebar, '::after').content,
+      side: box(sidebar),
+      pane: box(pane),
+      view: innerHeight,
+    };
+    delete document.documentElement.dataset.layout;
+    return now;
+  })()`);
+
+  const gap = Number.parseFloat(islands.gap);
+
+  assert.ok(gap > 0, `islands keeps the frame's air between the panes: ${islands.gap}`);
+  assert.deepEqual([islands.padding, islands.edge, islands.corner, islands.seam], [islands.gap, '1px', '8px', 'none'],
+    'each pane takes the frame margin as padding, its own 1px edge and the brand inner corner, and the seam line is gone');
+  assert.deepEqual([islands.pane.y, islands.side.y], [gap, gap], 'both panes stand the same air down from the top edge');
+  assert.equal(islands.pane.x, islands.side.right + gap, 'and the gap between them is the token, not an accident of the grid');
+  assert.deepEqual([islands.side.h, islands.pane.h], [islands.view - 2 * gap, islands.view - 2 * gap],
+    'the panes fill the frame the padding leaves: neither needs a height of its own');
+  assert.equal(await frame().then(now => now.layout), 'compact', 'and the frame it had comes back when the choice does');
+  assert.equal(await page.js(`matchMedia('(max-width: 720px)').matches`), false,
+    'this check is the desktop frame; the phone has one column and nothing to island');
+}
+
 // Folded, the pane's corner holds the two controls the sidebar's head held, the
 // way back and a new session under it, and the new session is the one marked.
 async function checkCorner(page) {
@@ -441,10 +505,13 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await checkViewport(desktop);
   await checkRosterScroll(desktop);
   await checkShell(desktop);
+  await checkIslands(desktop);
   await checkCorner(desktop);
   await checkRail(desktop);
   await checkViewport(desktop);
   assert.equal(await desktop.js(`document.querySelectorAll(${JSON.stringify(roster)}).length`), 0);
+  assert.equal(await desktop.js(`document.getElementById('session-stepper').hidden`), true,
+    'one session has no neighbour, so the pane draws no step to one');
   await fill(desktop, 'draft', 'A single handheld prompt');
   await desktop.wait(enable('send'));
   await desktop.click('#send');
@@ -1434,6 +1501,18 @@ try {
   })()`).then(pair => pair.now === pair.next), true, 'Alt+] opens the session after this one');
   await wide.press('[', 1, 'BracketLeft');
   await wide.wait(`${active}?.dataset.session === ${JSON.stringify(before)}`);
+  assert.deepEqual(await wide.js(`(() => {
+    const pair = document.getElementById('session-stepper');
+    const box = pair.getBoundingClientRect();
+    const pane = document.getElementById('conversation-pane').getBoundingClientRect();
+    return {
+      drawn: !pair.hidden && pair.checkVisibility(),
+      inside: box.left >= pane.left && box.right <= pane.right && box.top >= pane.top && box.bottom <= pane.bottom,
+      named: document.getElementById('session-prev').title !== '' && document.getElementById('session-next').title !== '',
+      sizes: [Math.round(box.width), Math.round(box.height)],
+    };
+  })()`), {drawn:true, inside:true, named:true, sizes:[68, 34]},
+  'the pane draws the step either side inside it, both named, on the pointer target');
 
   await wide.press('/', 0, 'Slash');
   assert.equal(await wide.js('document.activeElement.id'), 'draft', 'a bare slash puts the caret in the prompt');

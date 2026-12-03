@@ -1,8 +1,8 @@
 
-// The saved theme and ground, before the first paint: a choice that differs
-// from the defaults would otherwise show one frame of the wrong one. Classic
-// and blocking, so it runs while the head is parsed; inline is refused by
-// `script-src 'self'`. The keys and the values are `web.mjs`'s, and the two
+// The saved theme, ground and frame, before the first paint: a choice that
+// differs from the defaults would otherwise show one frame of the wrong one.
+// Classic and blocking, so it runs while the head is parsed; inline is refused
+// by `script-src 'self'`. The keys and the values are `web.mjs`'s, and the three
 // are the page's cache of what the server keeps: a device's copy of a
 // preference, not the preference itself.
 
@@ -22,4 +22,14 @@ try {
   }
 } catch {
   // Storage restricted: the painted ground, as with nothing saved.
+}
+
+try {
+  // The frame: the compact one is what the sheet draws with no attribute, so
+  // only the other one is written, and the first frame already has it.
+  if (localStorage.getItem('lh.layout.v1') === 'islands') {
+    document.documentElement.dataset.layout = 'islands';
+  }
+} catch {
+  // Storage restricted: the compact frame, as with nothing saved.
 }

@@ -15,7 +15,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-/// The most the file is read as: three settings, and a person's own edit.
+/// The most the file is read as: four settings, and a person's own edit.
 pub(super) const LIMIT: usize = 4 * 1024;
 
 /// The most a request changing them is.
@@ -49,6 +49,12 @@ pub(super) const SCHEMA: &[Setting] = &[
         about: "whether panes are painted or only ruled",
         values: &["solid", "clear"],
         default: "solid",
+    },
+    Setting {
+        key: "layout",
+        about: "whether the panes are islands or one ground",
+        values: &["compact", "islands"],
+        default: "compact",
     },
 ];
 
@@ -415,6 +421,7 @@ mod tests {
         assert_eq!(value(&document, "title"), "name");
         assert_eq!(value(&document, "theme"), "system");
         assert_eq!(value(&document, "ground"), "solid");
+        assert_eq!(value(&document, "layout"), "compact");
         assert!(read.get("broken").is_none());
 
         let schema = read["schema"].as_array().unwrap();
@@ -429,10 +436,13 @@ mod tests {
     fn a_change_is_written_down_and_read_again_by_another_server() {
         let dir = tempdir();
         let prefs = Prefs::in_state(dir.path());
-        let saved = body_of(prefs.change(br#"{"set":{"ground":"clear","title":"opening"}}"#));
+        let saved = body_of(
+            prefs.change(br#"{"set":{"ground":"clear","title":"opening","layout":"islands"}}"#),
+        );
 
         assert_eq!(value(&saved, "ground"), "clear");
         assert_eq!(value(&saved, "title"), "opening");
+        assert_eq!(value(&saved, "layout"), "islands");
 
         // The revision moved, and the file holds what differs and nothing
         // more.
@@ -445,12 +455,14 @@ mod tests {
 
         assert_eq!(kept["rev"], 1);
         assert_eq!(kept["values"]["ground"], "clear");
+        assert_eq!(kept["values"]["layout"], "islands");
         assert!(kept["values"].get("theme").is_none(), "{text}");
 
         // Another server of the same directory, and a page that asks again.
         let again = Prefs::in_state(dir.path());
 
         assert_eq!(value(&again.document(), "ground"), "clear");
+        assert_eq!(value(&again.document(), "layout"), "islands");
     }
 
     #[test]
@@ -477,7 +489,7 @@ mod tests {
         assert_eq!(status, "400 Bad Request");
         assert_eq!(
             why,
-            "unknown field `theme_x`; allowed fields: title, theme, ground"
+            "unknown field `theme_x`; allowed fields: title, theme, ground, layout"
         );
 
         let (status, why) = refused(prefs.change(br#"{"set":{"theme":"sepia"}}"#));
@@ -489,7 +501,7 @@ mod tests {
 
         assert_eq!(status, "400 Bad Request");
         assert!(
-            why.contains("allowed fields: title, theme, ground"),
+            why.contains("allowed fields: title, theme, ground, layout"),
             "{why}"
         );
 

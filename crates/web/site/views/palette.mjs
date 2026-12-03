@@ -402,7 +402,7 @@ export class PaletteView {
       .map(([name, about]) => item(name, () => this.run(name, null), { now: now[name] ?? '', about }));
     const named = new Set(rows.map((row) => row.name));
     const own = [
-      item('appearance', () => this.open(null, 'appearance'), { now: this.handlers.themeNow(), about: 'how a session is titled, the colours, the ground' }),
+      item('appearance', () => this.open(null, 'appearance'), { now: this.handlers.themeNow(), about: 'how a session is titled, the colours, the ground, the frame' }),
       item('go to session', () => this.open(null, 'sessions'), { about: 'every session, in the order it is listed' }),
       item('new session', () => this.handlers.onNewSession(), { about: 'a session of the default profile' }),
       item('next session', () => this.handlers.onStepSession('next'), { about: 'the session below this one', key: 'alt+]' }),

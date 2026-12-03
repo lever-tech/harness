@@ -56,9 +56,11 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      own, by cookie, or another one an app named, by the bearer it paired for.
      No DOM, no JSON, so Node tests it as it is.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
-     the views, plus history, the settings the server keeps, and zoom.
-   - `theme.js`: the saved theme and ground, applied by a blocking script
-     before the stylesheets so the first paint is already the person's choice.
+     the views, plus history, the settings the server keeps — declared in
+     `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, frame — and zoom.
+   - `theme.js`: the saved theme, ground and frame, applied by a blocking
+     script before the stylesheets so the first paint is already the person's
+     choice.
 
 ## Styling: three sheets, one direction
 
@@ -66,10 +68,12 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
    hex, the faces, the radii and the `--lv-*` roles live here and nowhere else:
    the ground and its rule ladder, the paint roles (`--lv-pane`, `--lv-plane`,
    `--lv-plane-hover`), the layout rulers (`--lv-measure`, `--lv-hang`,
-   `--lv-gutter`, `--lv-head`, `--lv-rail`) and the two targets
-   (`--lv-target`, `--lv-target-sm`). `--rail` is the one width written by the
-   page: `views/sidebar.mjs` sets the px the person dragged on `#app`, and
-   `--lv-rail` stands under it as the default the sheet declares.
+   `--lv-gutter`, `--lv-island-gap`, `--lv-head`, `--lv-rail`) and the two
+   targets (`--lv-target`, `--lv-target-sm`). `--lv-island-gap` is the air an
+   island stands in — the frame's margin on every outer edge and between two
+   panes — and only the islands frame reads it. `--rail` is the one width
+   written by the page: `views/sidebar.mjs` sets the px the person dragged on
+   `#app`, and `--lv-rail` stands under it as the default the sheet declares.
 2. `shell.css` — the frame, and nothing of what this app puts inside it: the
    reset and base type, the ground (with the one clear-ground opt-in), the
    `#app` grid and its rail, the panes and their heads, the dock, a plane's
@@ -114,11 +118,23 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   transparent, a surface keeps 88% of itself, and the `--lv-rule*` hairlines
   stay whole — a rule is a line, never a wash. It is the only place the page is
   see-through, and nothing changes until someone asks for it.
-- **Edge to edge.** No gaps or margins between the panes, which are one ground.
-  The sidebar's 1px edge line (`--lv-rule-hi`) is a resize affordance rather than
-  a seam: invisible until its strip is hovered, focused or dragging, and the rail
-  width is the person's own, in `lh.rail.v1`. Folded, the pane's corner carries
-  unfold then new session, and the column reserves their height. A plane
+- **One ground, edge to edge — or islands, where the frame says so.** Compact
+  is the default and the only frame a phone has: no gap or margin between the
+  panes, which are one ground, and the sidebar's 1px edge line (`--lv-rule-hi`)
+  is a resize affordance rather than a seam — invisible until its strip is
+  hovered, focused or dragging. The rail width is the person's own, in
+  `lh.rail.v1`. Folded, the pane's corner carries unfold then new session, and
+  the column reserves their height. With `layout = islands` (`prefs.rs`,
+  `data-layout="islands"` on the root) the same geometry is drawn as panes
+  standing *in* that ground, from 721px up: `--lv-island-gap` on every outer
+  edge and between the panes, each pane on its own `--lv-rule` edge and
+  `--lv-r-inner` corner, the seam line gone (`#sidebar::after { content: none }`)
+  so no second line sits a pixel inside the first, and the resize response moved
+  onto the edge itself (`border-right-color: --lv-rule-hi`). What shows in the
+  gaps is the page's own ground — the host's wallpaper under
+  `data-ground="clear"`, where the borders carry the whole separation. The mode
+  is additive and inert below 721px, which is `app.css`'s own breakpoint: there
+  the frame is one column edge to edge and there is nothing to island. A plane
   (composer, palette) is bounded by a 1px edge on the brand's inner corner
   (`--lv-rule`, `--lv-r-inner`) rather than by a fill: the shell says no
   background of its own, so a plane is the ground with a line round it, and two
@@ -140,6 +156,15 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   to face what it opens in the frame it is opened, and no session row, state
   word or edge line moves at all — a session's state is a word (asks, failed,
   working, new, draft).
+- **A session's neighbours are one step, taken three ways.** `alt+[` and
+  `alt+]` step through the list in the order the roster keeps it, the palette's
+  `previous session` / `next session` do the same, and the pane's top-right pair
+  of chevrons is the pointer's way to it. The pair is drawn only where there is
+  another session to go to, on the pane's own ground so no word stands under it,
+  and only while a pointer is on the pane or one of them holds the caret — the
+  phone has no pair, because a swipe is that way there. All three call one
+  function, so the URL (pushed, so back returns), the selection and the caret
+  behave the same whichever way the step was taken, open or folded.
 - **No perpetual teaching.** No hint, tip or placeholder that repeats how to
   operate the page. Operation lives in the palette. State and consequence may
   appear unasked.
@@ -162,6 +187,12 @@ prevented`.
 - `tokens.css` `--lv-ask` | brand `#8f6520` light | 4.35:1 on
   `--lv-surface-hi` (`#ebebeb`) fails AA for the 12px state word; raised to
   `#7c5518`, 5.56:1 there and 6.63:1 on white.
+- `shell.css` `#sidebar::after` | WCAG 2.1 1.4.11 needs 3:1 for a control's
+  boundary | the resize line is `--lv-rule-hi` — 1.32:1 on the dark ground and
+  1.36:1 on the light — and 1:1 at rest by construction, since it is drawn only
+  while the person aims at it. The strip takes a `--lv-muted` focus ring, the
+  edge answers a drag, and the islands frame moves the same response onto the
+  pane's own border.
 - `shell.css` `.shell` | brand `GUARDRAILS.md` accessibility floor: an
   interactive boundary is `>= 3:1` | a plane's resting edge is the ground's own
   line (`--lv-rule`), 1.16:1 on the light ground and 1.11:1 on the dark — the

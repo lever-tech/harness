@@ -89,6 +89,10 @@
   --lv-measure: 720px;
   --lv-hang: 16px;
   --lv-gutter: calc(2 * var(--lv-hang));
+  /* The air an island stands in: the margin the frame keeps on every outer edge
+     and the gap between two panes. Only the islands frame reads it — the
+     compact frame is one ground, edge to edge, and never asks. */
+  --lv-island-gap: 8px;
   --lv-head: 36px;
   --lv-rail: 264px;
   --lv-target: 34px;
