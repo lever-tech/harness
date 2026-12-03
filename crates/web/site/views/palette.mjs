@@ -70,7 +70,10 @@ export class PaletteView {
     this.back.className = 'path-back';
     this.back.textContent = 'commands ›';
     this.back.hidden = true;
-    this.back.addEventListener('click', () => this.open(null, 'commands'));
+    this.back.addEventListener('click', () => {
+      if (this.setting !== null) this.openSetting(null);
+      else this.open(null, 'commands');
+    });
     this.dom.paletteHeading.before(this.back);
 
     this.dom.sidebarCommands.addEventListener('click', () => this.open());
@@ -264,7 +267,13 @@ export class PaletteView {
     const name = this.heading();
 
     setText(this.dom.paletteHeading, name);
-    this.back.hidden = !(this.backTo === 'commands' && name !== '');
+    if (this.setting !== null) {
+      setText(this.back, 'appearance ›');
+      this.back.hidden = false;
+    } else {
+      setText(this.back, 'commands ›');
+      this.back.hidden = !(this.backTo === 'commands' && name !== '');
+    }
   }
 
   /** Keeps Tab inside the palette: the page behind it is not what is open. */
@@ -563,7 +572,10 @@ export class PaletteView {
     if (entry === null) return;
 
     const fromCommands = this.mode === 'commands';
-    const opensList = fromCommands && (entry.name === 'appearance' || entry.name === 'go to session');
+    const opensSetting = this.mode === 'appearance' && this.setting === null && this.handlers.preferences() != null;
+    const opensList =
+      (fromCommands && (entry.name === 'appearance' || entry.name === 'go to session')) ||
+      opensSetting;
 
     if (!opensList) this.close();
     // Whatever this row opens is reached from the commands, where that is
