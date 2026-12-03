@@ -1,6 +1,6 @@
 //! The draft's border: at its left where the person is, then what the
-//! session has spent and how full its context is; at its right what sending
-//! or the next key does, or else what the session runs on.
+//! session has spent and how full its context is; at its right what the
+//! session runs on, and in the last slot what the next key does.
 use super::App;
 use crate::{
     command::{Action, Focus},
@@ -15,12 +15,12 @@ use lh_front::{
 };
 
 impl App {
-    /// What stands on the border, in the order the columns go: what the
-    /// next key does comes before where the person is, and that before what
-    /// the session runs on, the left's cost and context, and its counts.
-    /// Every piece of the left is said whole or not at all; the first
-    /// answer stands even cut, and an identity too long for the width keeps
-    /// its mark.
+    /// What stands on the border, in the order the columns go: where the
+    /// person is, then the left's cost, context and counts, and at the right
+    /// what the session runs on before the one slot that says what the next
+    /// key does. Every piece of the left is said whole or not at all; the
+    /// first answer stands even cut, and an identity too long for the width
+    /// keeps its mark.
     pub(super) fn badges(&self, waiting: usize) -> (Line, Line) {
         let width = usize::from(self.width);
         let identity = self.identity();
@@ -32,62 +32,57 @@ impl App {
         )
     }
 
-    /// What the border says at its right: the answers or draft state where
-    /// there are any, followed by phase and profile details in muted style
-    /// when width allows.
+    /// What the border says at its right: phase and what the session runs on
+    /// in muted style, then the answers or the draft state, which hold the
+    /// rightmost slot so that their place never moves.
     fn right(&self, identity: &Line, width: usize) -> Line {
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
         let phase = live.phase(self.now_ms);
         let room = width.saturating_sub(columns(&identity.text()) + 1);
 
-        let mut muted: Vec<(Style, String)> = phase
-            .iter()
-            .cloned()
-            .map(|text| (Style::Muted, text))
-            .collect();
-        muted.extend(self.runs().into_iter().map(|text| (Style::Muted, text)));
+        // The action is what the person reads to answer, so it is placed
+        // before anything beside it gives way: the rest of the right is
+        // built in front of the columns it keeps, and never over them.
+        let (style, words) = self.does().unwrap_or((Style::Muted, Vec::new()));
+        let mut action: Vec<(Style, String)> =
+            words.into_iter().map(|word| (style, word)).collect();
+        let kept = fitting(&action, width).max(1);
 
-        // The answers take priority over identity: they are what the person is
-        // to do next, and muted phase/runs follow when space allows.
-        if let Some((style, does)) = self.does() {
-            let mut parts: Vec<(Style, String)> =
-                does.into_iter().map(|text| (style, text)).collect();
-            let does_len = parts.len();
-            let does_fit = fitting(&parts, width).max(1);
+        action.truncate(kept);
+        let held = columns(&badge(&action).text());
+        let join = usize::from(!action.is_empty());
+        let mut head: Vec<(Style, String)> = Vec::new();
 
-            if does_fit < does_len {
-                return badge(&parts[..does_fit]);
-            }
+        // Phase takes what the action leaves of the whole width, and stands
+        // even when nothing else does: it is the one word that says the
+        // session is alive.
+        let phase_fits = match phase {
+            None => true,
+            Some(phase) => {
+                head.push((Style::Muted, phase));
+                let fits = join == 0 || columns(&badge(&head).text()) + join + held <= width;
 
-            // Phase may use remaining full width; profile details only use room
-            // left beside identity so the session name is not pushed out.
-            let mut rest = muted.into_iter();
-            if phase.is_some()
-                && let Some(phase_part) = rest.next()
-            {
-                parts.push(phase_part);
-                if columns(&badge(&parts).text()) > width {
-                    parts.pop();
-                    return badge(&parts);
+                if !fits {
+                    head.pop();
                 }
+                fits
             }
+        };
 
-            for part in rest {
-                parts.push(part);
-                if columns(&badge(&parts).text()) > room {
-                    parts.pop();
+        // What the session runs on keeps out of the identity's way, and is
+        // said only where the phase beside it is.
+        if phase_fits {
+            for part in self.runs() {
+                head.push((Style::Muted, part));
+                if columns(&badge(&head).text()) + join + held > room {
+                    head.pop();
                     break;
                 }
             }
-
-            return badge(&parts);
         }
 
-        // Work already appears in history. Its phase takes precedence over
-        // profile details, which keep their usual space when they fit.
-        let has_phase = usize::from(phase.is_some());
-
-        badge(&muted[..fitting(&muted, room).max(has_phase)])
+        head.extend(action);
+        badge(&head)
     }
 
     /// What the next key or sending the draft does, where that is not
@@ -196,29 +191,20 @@ fn fitting(parts: &[(Style, String)], width: usize) -> usize {
         .count()
 }
 
-/// The parts as they stand on the border, and nothing for none.
+/// The parts as they stand on the border, one space between, and nothing for
+/// none. A change of style is a boundary of its own, so no cell is spent on
+/// naming one.
 fn badge(parts: &[(Style, String)]) -> Line {
-    if parts.is_empty() {
-        return Line::default();
-    }
-
     let mut line = Line::default();
-    let mut style = parts[0].0;
-    let mut text = format!(" {}", safe(&parts[0].1));
 
-    for (next_style, part) in &parts[1..] {
-        let part = safe(part);
+    for (index, (style, part)) in parts.iter().enumerate() {
+        let text = match index {
+            0 => safe(part),
+            _ => format!(" {}", safe(part)),
+        };
 
-        if *next_style == style {
-            text.push_str(" · ");
-            text.push_str(&part);
-        } else {
-            line = line.and(style, text);
-            style = *next_style;
-            text = format!(" · {part}");
-        }
+        line = line.and(*style, text);
     }
 
-    text.push(' ');
-    line.and(style, text).and(Style::Chrome, "─".into())
+    line
 }

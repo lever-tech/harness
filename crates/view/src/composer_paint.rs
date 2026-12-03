@@ -81,7 +81,8 @@ pub(crate) fn left_room(width: usize, right: &Line) -> usize {
 }
 
 /// What the draft's border says of the rows it keeps out of sight, above
-/// and below: what was lost, and nothing where all of them show.
+/// and below: what was lost, and nothing where all of them show. The count
+/// stands against the fill that frames it, and each number against its mark.
 fn counts(laid: &Laid, rows: u16) -> Option<Line> {
     let shown = laid.lines.len().min(usize::from(rows));
     let above = laid.scroll;
@@ -89,9 +90,9 @@ fn counts(laid: &Laid, rows: u16) -> Option<Line> {
 
     let text = match (above, below) {
         (0, 0) => return None,
-        (0, below) => format!("↓ {below}"),
-        (above, 0) => format!("↑ {above}"),
-        (above, below) => format!("↑ {above} ↓ {below}"),
+        (0, below) => format!("↓{below}"),
+        (above, 0) => format!("↑{above}"),
+        (above, below) => format!("↑{above} ↓{below}"),
     };
 
     Some(Line::new(Style::Muted, &text))
@@ -122,19 +123,15 @@ fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Li
     let gap = width.saturating_sub(badge + right_width);
     // A count the row cannot hold whole is not drawn, and neither is one
     // that would leave no rule around it: a rule on each side is two cells
-    // beside the spaces and the count itself.
-    let counts = counts.filter(|counts| columns(&counts.text()) + 4 <= gap);
-    let taken = counts
-        .as_ref()
-        .map_or(0, |counts| columns(&counts.text()) + 2);
+    // beside the count itself, and the fill is already the frame.
+    let counts = counts.filter(|counts| columns(&counts.text()) + 2 <= gap);
+    let taken = counts.as_ref().map_or(0, |counts| columns(&counts.text()));
     let before = gap.saturating_sub(taken) / 2;
     let after = gap.saturating_sub(taken) - before;
 
     left = left.and(Style::Chrome, "─".repeat(before));
     if let Some(counts) = counts {
-        left = left.and(Style::Chrome, " ".into());
         left.spans.extend(counts.spans.iter().cloned());
-        left = left.and(Style::Chrome, " ".into());
     }
     left = left.and(Style::Chrome, "─".repeat(after));
     left.spans.extend(right.spans);

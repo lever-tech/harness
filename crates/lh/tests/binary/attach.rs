@@ -23,7 +23,7 @@ use std::{
 };
 
 const LEAVE: &[u8] = b"\x1b[?1049l";
-const ANSWERS: &str = "y allow · n deny · esc later";
+const ANSWERS: &str = "y allow n deny esc later";
 
 fn fixture(provider: &Peer) -> TempDir {
     let root = tempdir();
@@ -381,11 +381,13 @@ impl Pty {
     fn session(&mut self, state: &Path) -> String {
         let mut session = None;
         self.until("session border", |pty| {
+            // The border begins with where the person is, and the fill that
+            // runs to its right says the rest of the row is a rule.
             session = pty
                 .screen
                 .rows
                 .iter()
-                .filter_map(|line| line.strip_prefix("─ "))
+                .filter_map(|line| line.split('─').next())
                 .find_map(|border| whole(state, border));
             session.is_some()
         });
@@ -503,7 +505,7 @@ fn what_the_command_line_asks_for_is_done_in_the_session_it_opens() {
     let mut tty = Pty::command(root.path(), &owner.state, "attach", &asked, &[]);
 
     // The session is known by its name, and the prompt needed no key.
-    tty.shown("─ errand ");
+    tty.shown("errand ─");
     tty.shown("said on the way in");
     tty.shown("finished");
 

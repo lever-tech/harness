@@ -1,0 +1,121 @@
+//! The border spends its cells on what it says, not on saying it.
+//!
+//! Where one piece ends and the next begins is a space and a change of
+//! style; the rule that fills the row says the rest of it is a rule, so no
+//! mark stands between parts and none closes the row at either end. What is
+//! left is a count of glyphs, which a test holds without locking the words.
+use super::sessions::{at, brief, known};
+use super::*;
+use lh_core::usage::UsageTotal;
+use lh_session::protocol::Runtime;
+use std::collections::BTreeSet;
+
+/// The glyphs of `row` that no word or number carries: what a border spends
+/// on saying where one thing ends and the next begins. A value names its own
+/// notation in `$1.24` and `48k/200k`, so that is no such glyph.
+fn glyphs(row: &str) -> BTreeSet<char> {
+    row.chars()
+        .filter(|ch| !ch.is_alphanumeric() && !ch.is_whitespace() && !"$./".contains(*ch))
+        .collect()
+}
+
+/// Whether `row` holds a frame of the animation the transcript spends.
+fn animated(row: &str) -> bool {
+    row.chars().any(|ch| "⠋⠙⠹⠸⠼⠴⠦⠧".contains(ch))
+}
+
+/// The border as it stands: the draft is empty, so it is the one row under
+/// the border, and a row that fills its width exactly leaves no rule to find
+/// it by.
+fn edge(app: &mut App) -> String {
+    let lines = app.screen(0).lines;
+    let rows: Vec<String> = lines.iter().map(Line::text).collect();
+    let at = rows.len() - 2;
+
+    assert_eq!(rows.last().map(String::as_str), Some(""), "an empty draft");
+
+    rows[at].trim_end().to_owned()
+}
+
+/// A brief that spent `usd` on priced responses.
+fn paid(id: &str, usd: f64) -> Brief {
+    Brief {
+        usage: UsageTotal {
+            cost_usd: usd,
+            priced: true,
+            ..UsageTotal::default()
+        },
+        ..brief(id, 1)
+    }
+}
+
+/// A session with every piece the left can say: what its tree spent, how full
+/// its context is, an agent of its own at work, another session waiting on
+/// the person and a third one running.
+fn spent() -> App {
+    let mut app = app();
+    let glance = Glance {
+        profile: "fake".into(),
+        effort: Some(Effort::Max),
+        ..Glance::default()
+    };
+
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime: Runtime {
+                context_used: Some(48_000),
+                context_tokens: Some(200_000),
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    known(
+        &mut app,
+        vec![
+            paid("root", 1.24),
+            at(brief("root/dev", 1), Phase::Thinking),
+            at(brief("asks", 2), Phase::Approval),
+            at(brief("works", 9), Phase::Tool),
+        ],
+        0,
+    );
+
+    app
+}
+
+#[test]
+fn the_border_names_no_separator_and_spends_two_glyphs_at_most() {
+    // Narrow to wide, at the three states a session is in: idle, at work, and
+    // asking the person something.
+    for width in [12, 24, 40, 60, 80, 120] {
+        let mut app = spent();
+
+        for phase in [None, Some(Phase::Tool), Some(Phase::Approval)] {
+            match phase {
+                None => {}
+                Some(Phase::Approval) => ask_to_run(&mut app, "ls"),
+                Some(phase) => status(&mut app, phase, None),
+            }
+
+            app.handle(Occurrence::Resize { width, height: 18 }, 0);
+            let row = edge(&mut app);
+
+            // No mark stands between two parts, and none closes the row.
+            assert!(!row.contains('·'), "{width} {phase:?}: {row}");
+
+            // Nor is a cell spent on an animation: the phase is its word.
+            assert!(!animated(&row), "{width} {phase:?}: {row}");
+
+            // The fill is the frame, and the whole of what a row with
+            // nothing cut and nothing hidden needs.
+            let spent = glyphs(&row);
+            assert!(spent.len() <= 2, "{width} {phase:?}: {spent:?} in {row}");
+        }
+    }
+}

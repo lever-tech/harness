@@ -43,18 +43,20 @@ fn text(lines: Vec<Line>) -> String {
 
 #[test]
 fn compact_phases_stay_on_the_border() {
+    // The border says the word alone: the frames are the transcript's, and
+    // an animation there spends no cell here.
     let cases = [
         (Phase::Queued, Some("queued")),
-        (Phase::Requested, Some("⠋ request")),
-        (Phase::Thinking, Some("⠋ thinking")),
-        (Phase::Generating, Some("⠋ writing")),
-        (Phase::Tool, Some("⠋ tool")),
-        (Phase::Agents, Some("⠋ agents")),
+        (Phase::Requested, Some("request")),
+        (Phase::Thinking, Some("thinking")),
+        (Phase::Generating, Some("writing")),
+        (Phase::Tool, Some("tool")),
+        (Phase::Agents, Some("agents")),
         (Phase::Approval, None),
         (Phase::Retrying, Some("retry 2 in 2s")),
         (Phase::Offline, Some("offline")),
-        (Phase::Compacting, Some("⠋ compacting")),
-        (Phase::Stopping, Some("⠋ stopping")),
+        (Phase::Compacting, Some("compacting")),
+        (Phase::Stopping, Some("stopping")),
     ];
 
     for (phase, expected) in cases {
@@ -144,7 +146,8 @@ fn faults_and_questions() {
     }
 }
 
-/// Status animation schedules a repaint only at the next distinct frame.
+/// A live phase schedules the transcript's next frame, and a waiting one
+/// schedules nothing; the border's word is the same on either frame.
 #[test]
 fn animated_phases_schedule_and_waiting_phases_do_not() {
     let mut mirror = mirror(Vec::new());
@@ -160,14 +163,14 @@ fn animated_phases_schedule_and_waiting_phases_do_not() {
         let live = Live::new(&mirror, 1000);
         let current = live.phase(1030);
 
-        assert_eq!(current, live.phase(1124));
+        // The border is still on both frames: nothing animates it.
+        assert_eq!(current, live.phase(1125));
+        assert_eq!(current, live.phase(9000));
         if matches!(phase, Phase::Requested | Phase::Thinking) {
             assert_eq!(live.due(1030), Some(1125));
-            assert_ne!(current, live.phase(1125));
             assert_eq!(live.due(u64::MAX), None);
         } else {
             assert_eq!(live.due(1030), None);
-            assert_eq!(current, live.phase(9000));
         }
     }
 }
@@ -201,7 +204,7 @@ fn a_status_call_label_does_not_repeat_the_transcript() {
     mirror.status = Some(owner);
     let tool = Live::new(&mirror, 1000);
 
-    assert_eq!(tool.phase(2000).as_deref(), Some("⠋ tool"));
+    assert_eq!(tool.phase(2000).as_deref(), Some("tool"));
     assert!(lines(&tool, 40).is_empty());
 }
 
