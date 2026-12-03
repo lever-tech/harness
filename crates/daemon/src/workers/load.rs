@@ -107,7 +107,7 @@ pub(super) fn along(
         let root = (settings.config.profile.mounts.get(mount))
             .ok_or_else(|| unknown(format!("no mount is named {mount:?}")))?;
 
-        let reason = || Fact::Reason(format!("load {name:?} cannot be read"));
+        let reason = || Fact::Reason(format!("cannot read {name:?}"));
         let unreadable = |error: std::io::Error| Error::from(error).with(reason());
 
         let mut input =

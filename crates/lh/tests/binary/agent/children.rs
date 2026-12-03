@@ -36,10 +36,10 @@ fn agent(index: usize, id: &str, arguments: Value) -> Value {
 }
 /// The lead's reply that starts child `w` as call `send` and waits for it.
 fn delegate() -> Vec<u8> {
-    let start = json!({"name":"w","profile":"worker","prompt":"look"});
+    let start = json!({"action": "send", "name": "w", "profile": "worker", "prompt": "look"});
     let calls = json!([
         agent(0, "send", start),
-        agent(1, "wait", json!({"wait":["w"]}))
+        agent(1, "wait", json!({"action": "wait", "names": ["w"]}))
     ]);
     response(&chat(Some(calls)))
 }
@@ -80,14 +80,14 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let others = json!([
-        agent(0, "W", json!({"name":"W","profile":"worker","prompt":"x"})),
+        agent(0, "W", json!({"action": "send", "name": "W", "profile": "worker", "prompt": "x"})),
         agent(
             1,
             "wrong",
-            json!({"name":"w","profile":"lead","prompt":"x"})
+            json!({"action": "send", "name": "w", "profile": "lead", "prompt": "x"})
         ),
-        agent(2, "again", json!({"name":"w","prompt":"again"})),
-        agent(3, "wait2", json!({"wait":["w"]})),
+        agent(2, "again", json!({"action": "send", "name": "w", "prompt": "again"})),
+        agent(3, "wait2", json!({"action": "wait", "names": ["w"]})),
     ]);
     let replies = vec![
         delegate(),
@@ -148,16 +148,16 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
         agent(
             0,
             "start-a",
-            json!({"name":"a","profile":"a","prompt":"look"})
+            json!({"action": "send", "name": "a", "profile": "a", "prompt": "look"})
         ),
         agent(
             1,
             "start-b",
-            json!({"name":"b","profile":"b","prompt":"look too"})
+            json!({"action": "send", "name": "b", "profile": "b", "prompt": "look too"})
         ),
-        agent(2, "wait", json!({"wait":["a","b"]})),
+        agent(2, "wait", json!({"action": "wait", "names": ["a","b"]})),
     ]);
-    let stop = json!([agent(0, "stop-b", json!({"name":"b","stop":true}))]);
+    let stop = json!([agent(0, "stop-b", json!({"action": "stop", "name": "b"}))]);
     let lead = Peer::start(vec![
         response(&chat(Some(calls))),
         // What the model does with the answer: it acts on `a` and stops `b`.
@@ -210,19 +210,19 @@ fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
     let dir = tmp.path();
     let started = dir.join("started");
     let command = format!("sh -c 'touch {}; exec sleep 60'", started.display());
-    let first = json!({"name":"a","profile":"worker","prompt":"look"});
-    let second = json!({"name":"b","profile":"worker","prompt":"look too"});
+    let first = json!({"action": "send", "name": "a", "profile": "worker", "prompt": "look"});
+    let second = json!({"action": "send", "name": "b", "profile": "worker", "prompt": "look too"});
     let replies = [
         chat(Some(json!([
             agent(0, "a", first),
             agent(1, "b", second),
-            agent(2, "status", json!({"wait":["a"],"timeout":0})),
+            agent(2, "status", json!({"action": "status", "names": ["a"]})),
         ]))),
         chat(Some(json!([
-            agent(0, "stop", json!({"name":"a","stop":true})),
-            agent(1, "wait-stopped", json!({"wait":["a"]})),
-            agent(2, "again", json!({"name":"a","stop":true})),
-            agent(3, "after", json!({"wait":[],"timeout":0})),
+            agent(0, "stop", json!({"action": "stop", "name": "a"})),
+            agent(1, "wait-stopped", json!({"action": "wait", "names": ["a"]})),
+            agent(2, "again", json!({"action": "stop", "name": "a"})),
+            agent(3, "after", json!({"action": "status"})),
         ]))),
         chat(None),
     ];

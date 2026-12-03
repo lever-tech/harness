@@ -140,7 +140,7 @@ fn shell() {
             json!({"command": "select 1\nfrom t"}),
             "db select 1         0.2s",
         ),
-        (json!({"load": "out"}), "db load \"out\"       0.2s"),
+        (json!({"read": "out"}), "db read \"out\"       0.2s"),
     ] {
         let named = mirror(vec![
             started(1),
@@ -213,7 +213,10 @@ fn agent() {
     let rows = head(
         vec![
             started(1),
-            call("agent", json!({"name": "review", "prompt": "check this"})),
+            call(
+                "agent",
+                json!({"action": "send", "name": "review", "prompt": "check this"}),
+            ),
         ],
         node(1, Part::Call(0)),
     );
@@ -226,7 +229,10 @@ fn agent() {
 fn an_agent_call_is_its_own_kind() {
     let mirror = mirror(vec![
         started(1),
-        call("agent", json!({"name": "review", "prompt": "check this"})),
+        call(
+            "agent",
+            json!({"action": "send", "name": "review", "prompt": "check this"}),
+        ),
         call("shell", json!({"command": "ls"})),
     ]);
     let env = Env::default();
@@ -641,18 +647,18 @@ mod calls {
 
     /// A shell that runs no command names the value it reads, not only that it reads one.
     #[test]
-    fn a_load_alone_names_the_value_it_reads() {
+    fn a_read_alone_names_the_value_it_reads() {
         let (head, source) = shown(
             vec![
                 started(1),
-                call("shell", json!({"load": "out"})),
+                call("shell", json!({"read": "out"})),
                 tool_result(json!({"status": "exited", "exit_code": 0})),
             ],
             40,
         );
 
-        assert_eq!(head, ["load \"out\""]);
-        assert_eq!(source, "load \"out\"\nmodel saw this");
+        assert_eq!(head, ["read \"out\""]);
+        assert_eq!(source, "read \"out\"\nmodel saw this");
     }
 
     /// A command that reads a value says so; the copy keeps the command whole.
@@ -663,7 +669,7 @@ mod calls {
                 started(1),
                 call(
                     "shell",
-                    json!({"command": "printf first\nprintf second", "load": "out"}),
+                    json!({"command": "printf first\nprintf second", "read": "out"}),
                 ),
                 tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
             ],
@@ -691,8 +697,8 @@ mod calls {
                 "sleep 60 · timeout 30s",
             ),
             (
-                json!({"load": "out", "store": "copy"}),
-                "load \"out\" → \"copy\"",
+                json!({"read": "out", "store": "copy"}),
+                "read \"out\" → \"copy\"",
             ),
         ] {
             let (head, source) = shown(
@@ -711,7 +717,7 @@ mod calls {
 
     /// An MCP call shows the arguments it sent, or the value it reads them from.
     #[test]
-    fn an_mcp_call_shows_its_arguments_and_its_load() {
+    fn an_mcp_call_shows_its_arguments_and_the_value_it_reads_them_from() {
         let (head, source) = shown(
             vec![
                 started(1),
@@ -731,7 +737,7 @@ mod calls {
                 started(1),
                 call(
                     "mcp",
-                    json!({"server": "docs", "tool": "find", "load": "args.json",
+                    json!({"server": "docs", "tool": "find", "from": "args.json",
                            "store": "res", "timeout": 45}),
                 ),
                 tool_result(json!({"status": "exited", "exit_code": 0})),
@@ -749,7 +755,7 @@ mod calls {
                 started(1),
                 call(
                     "agent",
-                    json!({"name": "review", "prompt": "check this", "load": "notes.md"}),
+                    json!({"action": "send", "name": "review", "prompt": "check this", "attach": "notes.md"}),
                 ),
                 tool_result(json!({"status": "skipped", "reason": "not_run"})),
             ],
@@ -764,14 +770,14 @@ mod calls {
     /// A call still waiting for its result says what it asked for, and nothing it never got.
     #[test]
     fn a_requested_call_shows_its_request_before_any_result() {
-        let mirror = mirror(vec![started(1), call("shell", json!({"load": "out"}))]);
+        let mirror = mirror(vec![started(1), call("shell", json!({"read": "out"}))]);
         let env = Env::default();
         let lines = Lines::new(&mirror, &env);
         let key = node(1, Part::Call(0));
 
-        assert_eq!(words(lines.head(&key, 40)), ["load \"out\""]);
-        assert_eq!(words(lines.body(&key, 40)), ["request · load \"out\""]);
-        assert_eq!(lines.source(&key), "load \"out\"");
+        assert_eq!(words(lines.head(&key, 40)), ["read \"out\""]);
+        assert_eq!(words(lines.body(&key, 40)), ["request · read \"out\""]);
+        assert_eq!(lines.source(&key), "read \"out\"");
     }
 
     /// A call no tool could read keeps the arguments the reply sent, shown unfolded.
@@ -1092,7 +1098,10 @@ fn a_closed_list_says_what_did_not_run_and_what_was_compacted() {
 fn an_agent_call_says_it_failed_in_words_of_its_own() {
     let mirror = mirror(vec![
         started(1),
-        call("agent", json!({"name": "review", "prompt": "check this"})),
+        call(
+            "agent",
+            json!({"action": "send", "name": "review", "prompt": "check this"}),
+        ),
         tool_result(json!({"status": "exited", "exit_code": 1, "elapsed_ms": 200})),
     ]);
     let env = Env::default();
@@ -1330,16 +1339,17 @@ fn call_header_clipping_is_monotonic_and_preserves_wide_leading_graphemes() {
 }
 
 #[test]
-fn open_multiline_agent_send_keeps_load_and_store_on_the_header_line() {
+fn open_multiline_agent_send_keeps_attach_and_store_on_the_header_line() {
     let mirror = mirror(vec![
         started(1),
         call(
             "agent",
             json!({
+                "action": "send",
                 "name": "review",
                 "profile": "fast",
                 "prompt": "first line\nsecond line",
-                "load": "diff"
+                "attach": "diff"
             }),
         ),
         tool_result(json!({"status": "exited", "exit_code": 0})),

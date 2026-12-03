@@ -145,8 +145,8 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     put(&path, &file);
     let cfg = Config::load(&path, None).unwrap();
     assert_eq!(cfg.profile.mounts["skills"].dir, root);
-    let mounted = "Mounts for `load` as MOUNT/PATH: notes, skills.\n\
-            Skills (load the file before a task it covers; paths inside one are relative to its directory):\n\
+    let mounted = "Mounts for `read` as MOUNT/PATH: notes, skills.\n\
+            Skills (read the file before a task it covers; paths inside one are relative to its directory):\n\
             - skills/a-plan/SKILL.md: Plans.\n\
             - skills/b-review/SKILL.md: Reviews a diff for bugs.\n\
             - skills/c-flat.md: Flat skill.";
@@ -230,7 +230,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     put(&path, &boundary);
     assert_eq!(
         Config::load(&path, None).unwrap().prompts.mounts,
-        "Mounts for `load` as MOUNT/PATH: many."
+        "Mounts for `read` as MOUNT/PATH: many."
     );
     std::fs::File::create(many.join("overflow")).unwrap();
     refused(json!({"many": "many"}), "MountLimit", "many");
@@ -258,7 +258,7 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
     }
     assert_eq!(
         Config::load(&path, None).unwrap().prompts.mounts,
-        "Mounts for `load` as MOUNT/PATH: skills."
+        "Mounts for `read` as MOUNT/PATH: skills."
     );
     std::fs::create_dir(root.join("strict")).unwrap();
     for text in [
@@ -619,7 +619,7 @@ fn a_shell_less_profile_skips_skill_scanning_and_only_lists_mounts() {
     .unwrap();
 
     let cfg = Config::load(&path, None).unwrap();
-    assert_eq!(cfg.prompts.mounts, "Mounts for `load` as MOUNT/PATH: docs.");
+    assert_eq!(cfg.prompts.mounts, "Mounts for `read` as MOUNT/PATH: docs.");
 }
 
 #[test]

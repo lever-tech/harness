@@ -80,5 +80,5 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
 }
 
 fn unreadable(name: &str, error: Error) -> Error {
-    error.with(Fact::Reason(format!("load {name:?} cannot be read")))
+    error.with(Fact::Reason(format!("cannot read {name:?}")))
 }

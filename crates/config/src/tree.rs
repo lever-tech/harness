@@ -72,6 +72,32 @@ pub struct Found<'a> {
     pub id: String,
 }
 
+/// A key of the person's own file: its name, where it was written, and what
+/// it holds, or `None` when a file is what it brings.
+pub struct Root<'a> {
+    pub name: &'a str,
+    pub mark: Mark,
+    pub at: Option<At<'a>>,
+}
+impl Root<'_> {
+    /// Whether the key brings a file in, rather than holding entries.
+    pub fn include(&self) -> bool {
+        self.at.is_none()
+    }
+}
+
+/// Every string `node` holds, in written order.
+fn strings<'a>(node: &'a Node, out: &mut Vec<&'a str>) {
+    match &node.value {
+        Value::Scalar { text, .. } => out.push(text),
+        Value::List(items) => items.iter().for_each(|item| strings(item, out)),
+        Value::Map(members) => members
+            .iter()
+            .flat_map(|(key, value)| [key, value])
+            .for_each(|node| strings(node, out)),
+    }
+}
+
 struct Includer {
     scope: usize,
     prefix: String,
@@ -431,6 +457,46 @@ impl Tree {
         }
 
         Err(Error::new("NameCycle"))
+    }
+
+    /// The person's own file's root keys, in written order: what lh reads, a
+    /// file it brings in, or a namespace a name reaches.
+    pub fn roots(&self) -> Vec<Root<'_>> {
+        let instance = &self.instances[0];
+
+        instance
+            .slots
+            .iter()
+            .map(|(name, mark, slot)| match slot {
+                Slot::Value(node) => Root {
+                    name,
+                    mark: node.mark,
+                    at: Some(At { node, scope: 0 }),
+                },
+                Slot::Include(_) => Root {
+                    name,
+                    mark: *mark,
+                    at: None,
+                },
+            })
+            .collect()
+    }
+
+    /// Every string the person's own file writes, includes aside: what a
+    /// root key's name is written as.
+    pub fn written(&self) -> Vec<&str> {
+        let instance = &self.instances[0];
+        let mut written = Vec::new();
+        for (_, _, slot) in &instance.slots {
+            if let Slot::Value(node) = slot {
+                strings(node, &mut written);
+            }
+        }
+        for (_, node) in instance.with.iter().chain(&instance.replace) {
+            strings(node, &mut written);
+        }
+
+        written
     }
 
     /// Every profile a person can start: the members of each file's

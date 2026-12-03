@@ -685,7 +685,8 @@ fn missing_mcp_config_is_refused_without_starting() {
             server: "server".into(),
             tool: None,
             arguments: None,
-            load: None,
+            from: None,
+            schema: false,
             timeout: None,
             store: None,
         }),
@@ -767,7 +768,7 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
     let large = fs::File::create(root.path().join("large")).unwrap();
     large.set_len(VALUE_LIMIT + 1).unwrap();
     for (source, expected) in [
-        (Outside::Mounted("docs/missing".into()), "cannot be read"),
+        (Outside::Mounted("docs/missing".into()), "cannot read"),
         (Outside::Mounted("missing/path".into()), "no mount is named"),
         (Outside::Mounted("docs/key".into()), "PathEscapes"),
         (Outside::Mounted("docs/large".into()), "ValueLimit"),
@@ -933,7 +934,7 @@ fn a_prompt_ends_with_the_files_a_person_sends_along() {
     assert_eq!(prompt, "see @own/fix.md\n\nFix it.\n\nmounted\n");
 
     for (name, expected) in [
-        ("own/missing", "cannot be read"),
+        ("own/missing", "cannot read"),
         ("other/fix.md", "no mount is named \"other\""),
         ("own/../secret", "is not MOUNT/PATH"),
         ("own/leak", "PathEscapes"),

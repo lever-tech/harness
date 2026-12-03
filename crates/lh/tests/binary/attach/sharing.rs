@@ -155,9 +155,14 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
             0,
             "send",
             "agent",
-            json!({"name": "w", "profile": "worker", "prompt": prompt})
+            json!({"action": "send", "name": "w", "profile": "worker", "prompt": prompt})
         ),
-        lh_testkit::tool_call(1, "wait", "agent", json!({"wait": ["w"]})),
+        lh_testkit::tool_call(
+            1,
+            "wait",
+            "agent",
+            json!({"action": "wait", "names": ["w"]})
+        ),
     ]);
     let lead = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let (started, arrived) = mpsc::channel();
@@ -235,16 +240,26 @@ fn child_approvals_are_queued_and_answered_from_the_root_session() {
             0,
             "send-a",
             "agent",
-            json!({"name": "a", "profile": "worker-a", "prompt": "run a"})
+            json!({"action": "send", "name": "a", "profile": "worker-a", "prompt": "run a"})
         ),
         lh_testkit::tool_call(
             1,
             "send-b",
             "agent",
-            json!({"name": "b", "profile": "worker-b", "prompt": "run b"})
+            json!({"action": "send", "name": "b", "profile": "worker-b", "prompt": "run b"})
         ),
-        lh_testkit::tool_call(2, "wait-a", "agent", json!({"wait": ["a"]})),
-        lh_testkit::tool_call(3, "wait-b", "agent", json!({"wait": ["b"]})),
+        lh_testkit::tool_call(
+            2,
+            "wait-a",
+            "agent",
+            json!({"action": "wait", "names": ["a"]})
+        ),
+        lh_testkit::tool_call(
+            3,
+            "wait-b",
+            "agent",
+            json!({"action": "wait", "names": ["b"]})
+        ),
     ]);
     let lead = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let worker_a = Peer::start(vec![

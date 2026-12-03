@@ -19,9 +19,9 @@ macro_rules! fields {
 }
 
 fields!(PROFILE {
-    model: "MODEL name or record" => "Required model, with its provider.",
+    model: "MODEL name or record" => "The model this profile runs on; unset takes the one `default` names.",
     description: "text" => "One-line summary shown to a parent profile that may start this one; at most 1024 characters.",
-    effort: "EFFORT" => "Default effort; must be offered by the model and wire.",
+    effort: "[EFFORT...]" => "The efforts this role prefers, in order: the first the model offers wins, and one effort is one preference. Unset takes the model's own.",
     rules: "[PATH...]" => "System prompt files joined byte for byte; unset uses the built-in prompt.",
     compact: "[PATH...]" => "Compaction prompt files; unset uses the built-in prompt.",
     hidden: "boolean" => "Default false: leaves the profile out of the listing; by name, and as an agent, it is still reachable.",
@@ -32,7 +32,6 @@ fields!(PROFILE {
     shells: "[SHELL or {shell, name, target}...]" => "The shells, at most 16, each a tool of its name, in the order written. Default: one, `shell`; `[]` for none.",
     mounts: "{NAME: PATH...}" => "Named host directories: the model reads them, you send their files.",
     private_mounts: "{NAME: PATH...}" => "Named host directories only you send files of; a name is in one of the two.",
-    compact_threshold: "1 to 1000000000" => "Compact after a batch at this many tokens; default window less reserve.",
     compact_reserve: "1 to 1000000000" => "Tokens kept free at compaction; default 32000.",
     compaction: "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}" => "Whole-atom compaction policy; summaries run no tools.",
     max_running_agents: "1 to 1024" => "Agents of one session's whole tree that run at once; default 32.",
@@ -48,6 +47,12 @@ fields!(MODEL {
     cache_ttl: "5m | 1h" => "How long the provider keeps a prompt it has seen: Claude is asked for it, default 1h; elsewhere it is your word, and says when a session has gone cold.",
     extra_body: "JSON map" => "Extra request fields, at most 4096 bytes, excluding wire-owned keys.",
     efforts: "[EFFORT...]" => "Allowed efforts in picker order, no repeats; unset offers the wire's set.",
+    default_effort: "EFFORT" => "The effort a role that asks for none runs at; must be one the model offers.",
+    compact_threshold: "1 to 1000000000" => "Compact after a batch at this many tokens; default window less reserve.",
+});
+fields!(DEFAULT {
+    profile: "PROFILE name" => "The profile a command starts when it names none.",
+    model: "MODEL name" => "The model that profile runs on, for one that names none of its own.",
 });
 fields!(PROVIDER {
     endpoint: "URL" => "Required endpoint; plain HTTP requires loopback or allow_http.",
@@ -130,8 +135,25 @@ fields!(LOOK {
     reverse: "boolean" => "The two colors swapped; default false.",
 });
 
+fields!(ROOT {
+    profiles: "map of NAME: Profile" => "The entries a person starts; `default` names one, a short name leaves `profiles` out.",
+    models: "map of NAME: Model" => "The model axis: provider, id, window, efforts and the effort it carries when a role asks for none.",
+    providers: "map of NAME: Provider" => "Where models are reached.",
+    policies: "map of NAME: Policy" => "What a call needs before it runs.",
+    shells: "map of NAME: Shell" => "What a profile's commands run through.",
+    servers: "map of NAME: Server" => "The MCP servers a profile may select.",
+    theme: "LOOK name or Theme" => "How the terminal client looks.",
+    themes: "map of NAME: Theme" => "Where a theme record waits to be named.",
+    border: "[PART...]" => "What the border of the draft says of a session, at its right.",
+    notify: "boolean" => "Whether the terminal client tells you when a session you are not looking at needs you; default true.",
+    keys: "text map" => "Key sequences, each bound to a command of the terminal client.",
+    default: "PROFILE name or {profile, model}" => "What a command starts when it names no profile: the profile, and the model it runs on.",
+});
+
 pub(crate) const RECORDS: &[(&str, &[Field])] = &[
+    ("Root", ROOT),
     ("Profile", PROFILE),
+    ("Default", DEFAULT),
     ("Model", MODEL),
     ("Provider", PROVIDER),
     ("Server", SERVER),

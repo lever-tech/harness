@@ -21,7 +21,7 @@
   },
   "replies": [
     {
-      "raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"send-1\",\"type\":\"function\",\"function\":{\"name\":\"agent\",\"arguments\":\"{\\\"name\\\":\\\"w\\\",\\\"profile\\\":\\\"worker\\\",\\\"prompt\\\":\\\"do the part\\\"}\"}},{\"index\":1,\"id\":\"wait-1\",\"type\":\"function\",\"function\":{\"name\":\"agent\",\"arguments\":\"{\\\"wait\\\":[\\\"w\\\"]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+      "raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"send-1\",\"type\":\"function\",\"function\":{\"name\":\"agent\",\"arguments\":\"{\\\"action\\\":\\\"send\\\",\\\"name\\\":\\\"w\\\",\\\"profile\\\":\\\"worker\\\",\\\"prompt\\\":\\\"do the part\\\"}\"}},{\"index\":1,\"id\":\"wait-1\",\"type\":\"function\",\"function\":{\"name\":\"agent\",\"arguments\":\"{\\\"action\\\":\\\"wait\\\",\\\"names\\\":[\\\"w\\\"]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
     },
     {},
     {}

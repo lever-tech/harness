@@ -310,7 +310,7 @@ fn a_view_of_a_loaded_value_needs_no_command() {
                 "shell",
                 json!({"command":"cat shot.png","store":"picture"})
             ),
-            tool_call(1, "look", "shell", json!({"load":"picture","view":true})),
+            tool_call(1, "look", "shell", json!({"read":"picture","view":true})),
         ]);
         let (tmp, peer) = fixture(
             vec![

@@ -16,7 +16,7 @@ use lh_front::{
 use lh_session::history::Called;
 
 /// The word a call goes by when it runs no command: it reads one value.
-const LOAD: &str = "load";
+const READ: &str = "read";
 
 /// The gate the log recorded for the call: what policy said of it, and what
 /// the person answered. A call nothing decided yet has none.
@@ -72,14 +72,14 @@ fn request(tool: &Tool) -> (String, String) {
 /// The command a shell runs, or the word for reading one value whole, then
 /// what the command reads and where its output goes.
 fn shell(args: &Arguments) -> (String, String) {
-    let what = args.command.clone().unwrap_or_else(|| LOAD.into());
+    let what = args.command.clone().unwrap_or_else(|| READ.into());
     let mut asks = String::new();
 
     // With a command the named value is its stdin; alone, the call is that
     // read, so the name follows the word instead of a redirect.
-    match (&args.command, &args.load) {
-        (Some(_), Some(load)) => asks = format!(" < {load:?}"),
-        (None, Some(load)) => asks = format!(" {load:?}"),
+    match (&args.command, &args.read) {
+        (Some(_), Some(read)) => asks = format!(" < {read:?}"),
+        (None, Some(read)) => asks = format!(" {read:?}"),
         (Some(_), None) | (None, None) => {}
     }
     asks += &output(args.store.as_deref(), args.view, args.timeout);
@@ -94,7 +94,7 @@ fn mcp(args: &McpArguments) -> (String, String) {
         &args.server,
         args.tool.as_deref(),
         args.arguments.as_ref(),
-        args.load.as_deref(),
+        args.from.as_deref(),
     );
 
     (what, output(args.store.as_deref(), false, args.timeout))
@@ -104,14 +104,14 @@ fn mcp(args: &McpArguments) -> (String, String) {
 fn agent_extra(args: &AgentArguments) -> String {
     let mut asks = String::new();
     let timeout = match &args.action {
-        AgentAction::Send { load, .. } => {
-            if let Some(load) = load {
-                asks = format!(" < {load:?}");
+        AgentAction::Send { attach, .. } => {
+            if let Some(attach) = attach {
+                asks = format!(" < {attach:?}");
             }
             None
         }
         AgentAction::Wait { timeout, .. } => *timeout,
-        AgentAction::Stop { .. } => None,
+        AgentAction::Stop { .. } | AgentAction::Status { .. } => None,
     };
 
     asks += &output(args.store.as_deref(), false, timeout);
@@ -433,7 +433,7 @@ fn pieces(called: &Called) -> Vec<String> {
         Ok(tool) => {
             let (what, extra) = request(&tool);
             let arguments =
-                matches!(&tool, Tool::Mcp(args) if args.arguments.is_some() || args.load.is_some());
+                matches!(&tool, Tool::Mcp(args) if args.arguments.is_some() || args.from.is_some());
 
             (!extra.is_empty() || what.contains('\n') || arguments).then(|| what + &extra)
         }
@@ -497,8 +497,8 @@ pub(super) fn review_call(call: &Call) -> String {
             if let Some(tool) = args.tool {
                 head = head + " " + &tool;
             }
-            if let Some(load) = args.load {
-                head += &format!(" < {load:?}");
+            if let Some(from) = args.from {
+                head += &format!(" < {from:?}");
             }
             head += &output(args.store.as_deref(), false, args.timeout);
 
@@ -519,21 +519,23 @@ pub(super) fn review_call(call: &Call) -> String {
                 name,
                 profile,
                 prompt,
-                load,
+                attach,
             } => {
                 let mut head = match profile {
                     Some(profile) => format!("{name} ({profile})"),
                     None => name,
                 };
 
-                if let Some(load) = load {
-                    head += &format!(" < {load:?}");
+                if let Some(attach) = attach {
+                    head += &format!(" < {attach:?}");
                 }
                 head += &output(args.store.as_deref(), false, None);
 
                 format!("{head}\n{prompt}")
             }
-            action @ (AgentAction::Wait { .. } | AgentAction::Stop { .. }) => {
+            action @ (AgentAction::Wait { .. }
+            | AgentAction::Stop { .. }
+            | AgentAction::Status { .. }) => {
                 let (what, asks) = agent(&AgentArguments {
                     action,
                     store: args.store,

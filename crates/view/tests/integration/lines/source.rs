@@ -38,7 +38,7 @@ fn tool_sources_use_complete_labels_and_only_recorded_result_content() {
         ),
         (
             "agent",
-            json!({"name": "review", "prompt": "first\nsecond"}),
+            json!({"action": "send", "name": "review", "prompt": "first\nsecond"}),
             "review: first\nsecond",
         ),
         (

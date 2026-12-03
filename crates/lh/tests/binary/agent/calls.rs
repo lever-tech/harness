@@ -122,7 +122,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         );
         assert_eq!(
             result("fields"),
-            r#"not run: unknown argument "dir"; the arguments are ["command", "timeout", "load", "store"]"#
+            r#"not run: unknown argument "dir"; the arguments are ["command", "timeout", "read", "load", "store"]"#
         );
         assert_eq!(result("slow"), "timed out", "{wire}");
         assert_eq!(result("extra-15"), "exit 0", "{wire}");
@@ -151,21 +151,21 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
             "save",
             json!({"command":"sh -c 'echo b; echo a'","store":"list"})
         ),
-        shell(1, "read", json!({"command":"cat","load":"list"})),
-        shell(2, "missing", json!({"command":"cat","load":"nope"})),
+        shell(1, "read", json!({"command":"cat","read":"list"})),
+        shell(2, "missing", json!({"command":"cat","read":"nope"})),
         // A call that does not run still takes the name.
         shell(
             3,
             "invalid",
             json!({"command":"true","store":"list","timeout":0})
         ),
-        shell(4, "gone", json!({"command":"cat","load":"list"})),
-        shell(5, "number", json!({"command":"cat","load":"0"})),
+        shell(4, "gone", json!({"command":"cat","read":"list"})),
+        shell(5, "number", json!({"command":"cat","read":"0"})),
         shell(6, "digits", json!({"command":"true","store":"12"})),
         shell(7, "kept", json!({"command":"printf kept","store":"kept"})),
-        shell(8, "listed", json!({"load":"/"})),
+        shell(8, "listed", json!({"read":"/"})),
     ]);
-    let second = json!([shell(0, "resumed", json!({"command":"cat","load":"kept"}))]);
+    let second = json!([shell(0, "resumed", json!({"command":"cat","read":"kept"}))]);
     let replies = [Some(first), None, Some(second), None];
     let (tmp, peer) = fixture(
         replies.map(|calls| response(&chat(calls))).into(),
@@ -200,8 +200,8 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
     // "list" was refused by the invalid call above, so it is omitted.
     let listed = [
         r#"0  4 bytes, 2 lines  shell {"command":"sh -c 'echo b; echo a'","store":"list"}"#,
-        r#"1  4 bytes, 2 lines  shell {"command":"cat","load":"list"}"#,
-        r#"5  4 bytes, 2 lines  shell {"command":"cat","load":"0"}"#,
+        r#"1  4 bytes, 2 lines  shell {"command":"cat","read":"list"}"#,
+        r#"5  4 bytes, 2 lines  shell {"command":"cat","read":"0"}"#,
         r#"7  4 bytes, 0 lines  shell {"command":"printf kept","store":"kept"}"#,
         "kept  4 bytes, 0 lines",
     ];
@@ -220,7 +220,7 @@ fn a_rule_sees_stdin_as_a_redirect() {
             json!({"command":"printf x","store":"list"})
         ),
         tool_call(1, "plain", "shell", json!({"command":"cat"})),
-        tool_call(2, "fed", "shell", json!({"command":"cat","load":"list"})),
+        tool_call(2, "fed", "shell", json!({"command":"cat","read":"list"})),
     ]);
     let safe = "(printf|cat)( [^;&|<>$`()\\n]*)?";
     let (tmp, peer) = fixture(
@@ -245,25 +245,25 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
     fs::write(dir.join("skills/greet/SKILL.md"), skill).unwrap();
     fs::write(dir.join("skills/args.json"), r#"{"text":"from a file"}"#).unwrap();
     fs::write(dir.join("skills/big.json"), vec![b' '; (16 << 20) + 1]).unwrap();
-    let echo = |load: &str| json!({"server":"fake","tool":"echo","load":load});
+    let echo = |load: &str| json!({"server":"fake","tool":"echo","from":load});
     let calls = json!([
         tool_call(
             0,
             "skill",
             "shell",
-            json!({"command":"cat","load":"skills/greet/SKILL.md"})
+            json!({"command":"cat","read":"skills/greet/SKILL.md"})
         ),
         tool_call(
             1,
             "unmounted",
             "shell",
-            json!({"command":"cat","load":"other/x"})
+            json!({"command":"cat","read":"other/x"})
         ),
         tool_call(
             2,
             "absent",
             "shell",
-            json!({"command":"cat","load":"skills/none"})
+            json!({"command":"cat","read":"skills/none"})
         ),
         tool_call(
             3,
@@ -275,13 +275,13 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
         mcp(5, "mounted", echo("skills/args.json")),
         mcp(6, "text", echo("skills/greet/SKILL.md")),
         mcp(7, "big", echo("skills/big.json")),
-        tool_call(8, "mount", "shell", json!({"load":"skills/"})),
-        tool_call(9, "directory", "shell", json!({"load":"skills/greet"})),
+        tool_call(8, "mount", "shell", json!({"read":"skills/"})),
+        tool_call(9, "directory", "shell", json!({"read":"skills/greet"})),
         tool_call(
             10,
             "counted",
             "shell",
-            json!({"command":"grep -v ^[0-9]","load":"/"})
+            json!({"command":"grep -v ^[0-9]","read":"/"})
         ),
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
@@ -322,7 +322,7 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
     let absent = result("absent");
     assert!(
         absent.starts_with("not run: FileNotFound: ")
-            && absent.contains(r#"load "skills/none" cannot be read"#)
+            && absent.contains(r#"cannot read "skills/none""#)
             && absent.contains("path: ~/skills/none"),
         "{absent}"
     );
@@ -336,12 +336,12 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
     }
     assert_eq!(
         result("text"),
-        r#"not run: InvalidArguments: load "skills/greet/SKILL.md" must hold the arguments as one JSON object"#
+        r#"not run: InvalidArguments: "skills/greet/SKILL.md" must hold the arguments as one JSON object"#
     );
     // Arguments are read whole, so at most an output's 16 MiB.
     assert_eq!(
         result("big"),
-        r#"not run: ValueLimit: load "skills/big.json" cannot be read"#
+        r#"not run: ValueLimit: cannot read "skills/big.json""#
     );
 
     let logged = logged(dir);

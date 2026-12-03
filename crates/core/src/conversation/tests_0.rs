@@ -28,14 +28,14 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
     assert!(args(&long).is_ok());
     for (arguments, error) in cases(
         r#"
-            {} => give command or load
-            {"cwd":"."} => unknown argument "cwd"; the arguments are ["command", "timeout", "load", "store"]
+            {} => give command to run, or read to return a value
+            {"cwd":"."} => unknown argument "cwd"; the arguments are ["command", "timeout", "read", "load", "store"]
             {"command":["ls","-la"]} => command must be one string of shell code, such as "ls -la", not an array
             {"command":""} => command must be 1 to 61440 bytes, without NUL
             {"command":"ls","timeout":"60s"} => timeout must be a whole number from 1 to 1800, not "60s"
             {"command":"ls","timeout":0} => timeout must be a whole number from 1 to 1800, not 0
             {"command":"ls","timeout":1801} => timeout must be a whole number from 1 to 1800, not 1801
-            {"command":"ls","dir":"."} => unknown argument "dir"; the arguments are ["command", "timeout", "load", "store"]
+            {"command":"ls","dir":"."} => unknown argument "dir"; the arguments are ["command", "timeout", "read", "load", "store"]
             "#,
     ) {
         assert_eq!(args(arguments).unwrap_err(), error, "{arguments}");
@@ -53,43 +53,55 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
     assert!(!text.contains("description"), "{text}");
 }
 #[test]
-fn a_direct_read_needs_load_and_refuses_a_process_timeout() {
-    let direct = args(r#"{"load":"skills/read.md"}"#, false).unwrap();
+fn a_direct_read_needs_read_and_takes_a_timeout_of_its_own() {
+    let direct = args(r#"{"read":"skills/read.md"}"#, false).unwrap();
     assert!(direct.command.is_none());
-    assert_eq!(direct.load.as_deref(), Some("skills/read.md"));
-    assert!(args(r#"{"command":null,"load":"0","timeout":null}"#, false).is_ok());
-    assert_eq!(args(r#"{}"#, false).unwrap_err(), "give command or load");
+    assert_eq!(direct.read.as_deref(), Some("skills/read.md"));
+    assert!(args(r#"{"command":null,"read":"0","timeout":null}"#, false).is_ok());
     assert_eq!(
-        args(r#"{"load":"0","timeout":1}"#, false).unwrap_err(),
-        "timeout needs command"
+        args(r#"{}"#, false).unwrap_err(),
+        "give command to run, or read to return a value"
+    );
+    // A read of a large value is as bounded as a command: `timeout` stands
+    // beside it.
+    assert_eq!(
+        args(r#"{"read":"0","timeout":1}"#, false).unwrap().timeout,
+        Some(1)
     );
     assert_eq!(
-        args(r#"{"load":"0","command":""}"#, false).unwrap_err(),
+        args(r#"{"read":"0","command":""}"#, false).unwrap_err(),
         "command must be 1 to 61440 bytes, without NUL"
     );
     assert!(
-        args(r#"{"load":"photo.png","view":true}"#, true)
+        args(r#"{"read":"photo.png","view":true}"#, true)
             .unwrap()
             .view
+    );
+    // `load` is the name `read` had: a call recorded then still runs, once.
+    let legacy = args(r#"{"load":"skills/read.md"}"#, false).unwrap();
+    assert_eq!(legacy.read.as_deref(), Some("skills/read.md"));
+    assert_eq!(
+        args(r#"{"read":"a","load":"a"}"#, false).unwrap_err(),
+        "load is the name read had: give it as read"
     );
 }
 
 #[test]
-fn store_is_a_name_and_load_a_name_number_or_mounted_path() {
+fn store_is_a_name_and_read_a_name_number_or_mounted_path() {
     let call = |arguments: &str| call("shell", arguments);
-    let args = |arguments: &str| args(arguments, true).map(|a| (a.load, a.store));
+    let args = |arguments: &str| args(arguments, true).map(|a| (a.read, a.store));
     let long = "n".repeat(NAME_LIMIT);
-    let named = format!(r#"{{"command":"wc","load":"3","store":"{long}"}}"#);
+    let named = format!(r#"{{"command":"wc","read":"3","store":"{long}"}}"#);
     assert_eq!(args(&named), Ok((Some("3".into()), Some(long.clone()))));
     assert_eq!(call(&named).store(), Some(long));
-    let unnamed = args(r#"{"command":"wc","load":"a-1.b_C","store":null}"#);
+    let unnamed = args(r#"{"command":"wc","read":"a-1.b_C","store":null}"#);
     assert_eq!(unnamed, Ok((Some("a-1.b_C".into()), None)));
-    let skill = args(r#"{"command":"cat","load":"skills/x/SKILL.md"}"#);
+    let skill = args(r#"{"command":"cat","read":"skills/x/SKILL.md"}"#);
     assert_eq!(skill, Ok((Some("skills/x/SKILL.md".into()), None)));
 
     // A list is asked for by a name too: a directory's, or everything's.
     for list in ["/", "s/", "s/x/"] {
-        let arguments = json!({"load": list}).to_string();
+        let arguments = json!({"read": list}).to_string();
         assert_eq!(args(&arguments), Ok((Some(list.into()), None)), "{list}");
     }
 
@@ -113,14 +125,14 @@ fn store_is_a_name_and_load_a_name_number_or_mounted_path() {
     for name in [
         "../x", "s/../x", "s/./x", "s//x", "s/x//", "//", "/x", "a b/x", "s/x\n",
     ] {
-        let arguments = json!({"command": "ls", "load": name}).to_string();
+        let arguments = json!({"command": "ls", "read": name}).to_string();
         assert_eq!(
             args(&arguments),
             Err(bad(&json!(name).to_string())),
             "{name}"
         );
     }
-    assert_eq!(args(r#"{"command":"ls","load":3}"#), Err(bad("3")));
+    assert_eq!(args(r#"{"command":"ls","read":3}"#), Err(bad("3")));
     let deep = format!("s/{}", "a".repeat(PATH_LIMIT - 1));
     assert!(mounted(&deep).is_none() && mounted(&deep[..PATH_LIMIT]).is_some());
 
@@ -131,7 +143,7 @@ fn store_is_a_name_and_load_a_name_number_or_mounted_path() {
     // A name is a name even when the rest is wrong; a number never is.
     assert_eq!(call(r#"{"store":"a"}"#).store(), Some("a".into()));
     assert_eq!(call(r#"{"command":"ls","store":"7"}"#).store(), None);
-    assert!(args(r#"{"command":"cat a.png","view":true,"load":"a"}"#).is_ok());
+    assert!(args(r#"{"command":"cat a.png","view":true,"read":"a"}"#).is_ok());
 }
 #[test]
 fn view_is_an_argument_only_where_it_was_offered() {
@@ -148,12 +160,12 @@ fn view_is_an_argument_only_where_it_was_offered() {
         (
             r#"{"command":"ls","cwd":"."}"#,
             true,
-            r#"unknown argument "cwd"; the arguments are ["command", "timeout", "load", "store", "view"]"#,
+            r#"unknown argument "cwd"; the arguments are ["command", "timeout", "read", "load", "store", "view"]"#,
         ),
         (
             r#"{"command":"cat a.png","view":true}"#,
             false,
-            r#"unknown argument "view"; the arguments are ["command", "timeout", "load", "store"]"#,
+            r#"unknown argument "view"; the arguments are ["command", "timeout", "read", "load", "store"]"#,
         ),
     ] {
         assert_eq!(args(arguments, view).unwrap_err(), error, "{arguments}");
@@ -168,60 +180,63 @@ fn view_is_an_argument_only_where_it_was_offered() {
     assert!(pdf.contains("stdout is one PDF or PNG file for you to see, e.g. `cat chart.png`"));
     assert!(pdf.contains("pages") && pdf.contains("pixels"));
     let text = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg).to_string();
-    assert!(!text.contains("view") && !text.contains("PNG"), "{text}");
+    assert!(!text.contains("\"view\"") && !text.contains("PNG"), "{text}");
 }
 #[test]
-fn an_agent_call_sends_waits_or_stops() {
+fn an_agent_call_does_one_thing_by_its_action() {
     let agent = |arguments: &str| match call("agent", arguments).tool(false) {
         Ok(Tool::Agent(args)) => Ok((args.action.clone(), agent_text(&args.action))),
         Ok(_) => panic!("not agent"),
         Err(why) => Err(why),
     };
-    for arguments in [
-        r#"{"name":"a","prompt":"work","store":"answer"}"#,
-        r#"{"name":"a","stop":true,"store":"answer"}"#,
-        r#"{"wait":[],"store":"answer"}"#,
-        r#"{"wait":["a","b"],"store":"answer"}"#,
-    ] {
-        assert_eq!(
-            agent(arguments).unwrap_err(),
-            r#"store needs a wait on one child: {"wait": ["NAME"], "store": "…"}"#
-        );
-    }
-    assert!(agent(r#"{"wait":["a"],"store":"answer"}"#).is_ok());
-    let send = agent(r#"{"name":"rev-1","profile":"cheap","prompt":"look","load":"3"}"#);
+    let send = agent(r#"{"action":"send","name":"rev-1","profile":"cheap","prompt":"look","attach":"3"}"#);
     let action = AgentAction::Send {
         name: "rev-1".into(),
         profile: Some("cheap".into()),
         prompt: "look".into(),
-        load: Some("3".into()),
+        attach: Some("3".into()),
     };
     assert_eq!(send.unwrap(), (action, "rev-1 (cheap): look".into()));
-    let wait = agent(r#"{"wait":["a","b"],"timeout":0}"#).unwrap();
-    let names = vec!["a".into(), "b".into()];
+    let wait = agent(r#"{"action":"wait","names":["a","b"],"timeout":5}"#).unwrap();
     let action = AgentAction::Wait {
-        names,
-        timeout: Some(0),
+        names: vec!["a".into(), "b".into()],
+        timeout: Some(5),
     };
     assert_eq!(wait, (action, "wait for a, b".into()));
-    assert_eq!(agent(r#"{"wait":[]}"#).unwrap().1, "wait for all");
-    // `name` beside `wait` is one more child to wait for.
-    assert_eq!(agent(r#"{"name":"a","wait":["a"]}"#).unwrap().1, "wait for a");
-    assert_eq!(agent(r#"{"name":"b","wait":["a"]}"#).unwrap().1, "wait for a, b");
-    assert_eq!(agent(r#"{"name":"a","wait":[]}"#).unwrap().1, "wait for all");
-    let stop = agent(r#"{"name":"a","stop":true}"#).unwrap().0;
-    assert_eq!(stop, AgentAction::Stop { name: "a".into() });
+    assert_eq!(agent(r#"{"action":"wait"}"#).unwrap().1, "wait for all");
+    assert_eq!(
+        agent(r#"{"action":"status"}"#).unwrap().0,
+        AgentAction::Status { names: vec![] }
+    );
+    assert_eq!(
+        agent(r#"{"action":"status","names":["a"]}"#).unwrap().1,
+        "status of a"
+    );
+    assert_eq!(
+        agent(r#"{"action":"stop","name":"a"}"#).unwrap().0,
+        AgentAction::Stop { name: "a".into() }
+    );
+    // `store` keeps a wait's answer, or a status's report.
+    assert!(agent(r#"{"action":"wait","names":["a"],"store":"answer"}"#).is_ok());
+    assert!(agent(r#"{"action":"status","names":["a"],"store":"answer"}"#).is_ok());
     for (arguments, why) in cases(
         r#"
-            {} => name is missing: give the child's name
-            {"name":"a"} => prompt is missing: give the message to the child, or wait or stop
-            {"name":"a/b","prompt":"x"} => name must be 1 to 64 of A-Z a-z 0-9 _ -, not "a/b"
-            {"wait":["a"],"prompt":"x"} => wait and prompt do not go together
-            {"wait":"a"} => wait must be an array of children's names, [] for all, not a string
-            {"wait":[],"timeout":1801} => timeout must be a whole number from 0 to 1800, not 1801
-            {"name":"a","stop":false} => stop must be true
-            {"name":"a","prompt":"x","timeout":5} => prompt and timeout do not go together
-            {"name":"a","prompt":""} => prompt must be 1 to 256 KiB, without NUL
+            {} => action is missing: give one of send, wait, stop, status
+            {"action":"run","name":"a"} => action must be one of send, wait, stop, status, not "run"
+            {"action":7} => action must be one of send, wait, stop, status, not a number
+            {"action":"send","prompt":"x"} => name is missing: give the child's name
+            {"action":"send","name":"a"} => prompt is missing: give the message to the child
+            {"action":"send","name":"a/b","prompt":"x"} => name must be 1 to 64 of A-Z a-z 0-9 _ -, not "a/b"
+            {"action":"send","name":"a","prompt":"x","timeout":5} => send takes name, profile, prompt, attach; it does not take timeout
+            {"action":"wait","names":"a"} => names must be an array of children's names, [] for all, not a string
+            {"action":"wait","timeout":1801} => timeout must be a whole number from 1 to 1800, not 1801
+            {"action":"wait","name":"a"} => wait takes names, timeout, store; it does not take name
+            {"action":"stop","name":"a","store":"x"} => stop takes name; it does not take store
+            {"action":"send","name":"a","prompt":""} => prompt must be 1 to 256 KiB, without NUL
+            {"action":"send","name":"a","prompt":"x","store":"y"} => send takes name, profile, prompt, attach; it does not take store
+            {"action":"send","name":"a","prompt":"x","load":"y","attach":"y"} => load is the name attach had: give it as attach
+            {"action":"send","name":"a","prompt":"x","wait":[]} => unknown argument "wait"; the arguments are ["action", "name", "names", "profile", "prompt", "attach", "load", "timeout", "store"]
+            {"action":"send","name":"a","prompt":"x","stop":true} => unknown argument "stop"; the arguments are ["action", "name", "names", "profile", "prompt", "attach", "load", "timeout", "store"]
             "#,
     ) {
         assert_eq!(
@@ -230,67 +245,89 @@ fn an_agent_call_sends_waits_or_stops() {
             "{arguments}"
         );
     }
-    // Its schema names no profile: the conversation says which there are.
+
+    // Its schema names one action and no profile: the conversation says
+    // which profiles there are.
     let schema = agent_schema("Start.", 4, Some("bash"));
     assert_eq!(schema["description"], "Start. At most 4 run at once.");
+    let parameters = &schema["parameters"];
+    assert_eq!(parameters["required"], json!(["action"]));
+    assert_eq!(parameters["properties"]["action"]["enum"], json!(["send", "wait", "stop", "status"]));
+    assert!(parameters["properties"].get("wait").is_none());
+    assert!(parameters["properties"].get("stop").is_none());
+    assert_eq!(parameters["properties"]["timeout"]["minimum"], 1);
 
-    // With no shell to read as, its `load` says what it reads itself.
-    let load = |shell| agent_schema("", 1, shell)["parameters"]["properties"]["load"].clone();
+    // With no shell to read as, its `attach` says what it reads itself.
+    let attach = |shell| agent_schema("", 1, shell)["parameters"]["properties"]["attach"].clone();
     assert_eq!(
-        load(Some("bash"))["description"],
-        "Appended to the prompt; as bash's `load`."
+        attach(Some("bash"))["description"],
+        "For send: Appended to the prompt; as bash's `read`."
     );
-    assert_eq!(
-        load(None)["description"],
-        "Appended to the prompt: a stored output or a mount's file, as `notes/plan.md` for plan.md in the mount notes."
-    );
-    assert_eq!(schema["parameters"]["properties"]["timeout"]["minimum"], 0);
-    assert_eq!(schema["parameters"]["required"], json!([]));
+    assert!(attach(None)["description"]
+        .as_str()
+        .unwrap()
+        .starts_with("For send: Appended to the prompt: a stored output"));
 }
 #[test]
 fn an_mcp_call_lists_describes_or_calls() {
     let tool = |name: &str, arguments: &str| call(name, arguments).tool(false);
     let mcp = |arguments: &str| match tool("mcp", arguments) {
-        Ok(Tool::Mcp(args)) => Ok(mcp_line(
-            &args.server,
-            args.tool.as_deref(),
-            args.arguments.as_ref(),
-            args.load.as_deref(),
+        Ok(Tool::Mcp(args)) => Ok((
+            mcp_line(
+                &args.server,
+                args.tool.as_deref(),
+                args.arguments.as_ref(),
+                args.from.as_deref(),
+            ),
+            args.discovery(),
         )),
         Ok(Tool::Shell(_) | Tool::Agent(_)) => panic!("not mcp"),
         Err(why) => Err(why),
     };
-    for (arguments, text) in cases(
-        r#"
-            {"server":"git"} => git
-            {"server":"git","tool":"log.v2"} => git log.v2
-            {"server":"git","tool":"log","arguments":{"n":1},"timeout":5,"store":"l"} => git log {"n":1}
-            {"server":"git","tool":"log","load":"args"} => git log < "args"
-            {"server":"git","tool":"log","load":"skills/a/b.json"} => git log < "skills/a/b.json"
-            {"server":"git","tool":null} => git
-            "#,
-    ) {
-        assert_eq!(mcp(arguments).unwrap(), text, "{arguments}");
+    // A call is what a `tool` names, unless `schema` asks to describe it:
+    // a call that forgot its arguments calls with `{}` and the server says so.
+    for (arguments, text, discovery) in [
+        (r#"{"server":"git"}"#, "git", true),
+        (r#"{"server":"git","tool":"log.v2"}"#, "git log.v2", false),
+        (r#"{"server":"git","tool":"log","arguments":{"n":1},"timeout":5,"store":"l"}"#, r#"git log {"n":1}"#, false),
+        (r#"{"server":"git","tool":"log","from":"args"}"#, r#"git log < "args""#, false),
+        (r#"{"server":"git","tool":"log","from":"skills/a/b.json"}"#, r#"git log < "skills/a/b.json""#, false),
+        (r#"{"server":"git","tool":"log","schema":true}"#, "git log", true),
+        (r#"{"server":"git","tool":null}"#, "git", true),
+        // `load` is the name `from` had: a recorded call still runs.
+        (r#"{"server":"git","tool":"log","load":"args"}"#, r#"git log < "args""#, false),
+    ] {
+        assert_eq!(mcp(arguments).unwrap(), (text.into(), discovery), "{arguments}");
     }
+    let called = match tool("mcp", r#"{"server":"git","tool":"log"}"#) {
+        Ok(Tool::Mcp(args)) => args,
+        _ => panic!("not mcp"),
+    };
+    assert!(called.called().is_empty(), "no arguments is {{}}");
     for (arguments, why) in cases(
         r#"
             {} => server is missing: give the name of an MCP server
             {"server":"a b"} => server must be a server's name, not "a b"
             {"server":"git","tool":7} => tool must be a tool's name, not 7
             {"server":"git","tool":"t","arguments":[]} => arguments must be an object, {} for none, not an array
-            {"server":"git","arguments":{}} => arguments need a tool to call: give tool too
-            {"server":"git","load":"a"} => load holds a tool's arguments here: give tool too. To read a stored output, give load alone to a tool that takes command
-            {"server":"git","tool":"t","arguments":{},"load":"a"} => load and arguments do not go together: load holds the arguments
-            {"server":"git","command":"ls"} => unknown argument "command"; the arguments are ["server", "tool", "arguments", "load", "timeout", "store"]
+            {"server":"git","arguments":{}} => arguments and from name a tool's own: give tool too
+            {"server":"git","from":"a"} => arguments and from name a tool's own: give tool too
+            {"server":"git","tool":"t","arguments":{},"from":"a"} => from and arguments do not go together: from holds the arguments
+            {"server":"git","tool":"t","schema":true,"arguments":{}} => schema describes a tool instead of calling it: give arguments or from without it
+            {"server":"git","tool":"t","schema":"yes"} => schema must be true or false
+            {"server":"git","command":"ls"} => unknown argument "command"; the arguments are ["server", "tool", "arguments", "from", "load", "schema", "timeout", "store"]
             {"server":"git","timeout":0} => timeout must be a whole number from 1 to 1800, not 0
             "#,
     ) {
-        assert_eq!(mcp(arguments), Err(why.into()), "{arguments}");
+        assert_eq!(mcp(arguments).map(|(text, _)| text), Err(why.into()), "{arguments}");
     }
     // A tool of any other name is a shell: which names there are is the
     // frame's to say.
     assert!(matches!(tool("bash", r#"{"command":"ls"}"#), Ok(Tool::Shell(_))));
-    assert_eq!(tool("web", "{}").unwrap_err(), "give command or load");
+    assert_eq!(
+        tool("web", "{}").unwrap_err(),
+        "give command to run, or read to return a value"
+    );
     // Its schema names no server: the conversation says which there are.
     // See the_tool_texts_are_the_built_in_bytes for its description.
     let schema = mcp_schema(MCP, 60);
@@ -307,28 +344,28 @@ fn an_mcp_call_lists_describes_or_calls() {
 
 #[test]
 fn the_tool_texts_are_the_built_in_bytes() {
-    const RULES: &str = "Read `load` directly without a command, or run a command: get its exit status, then stdout, then \
-            what it wrote to stderr under `[stderr]`. Each call is a new process that starts in the shell's \
-            directory; variables and background jobs end with it. Run a long command, such as a build or \
-            a test suite, in the foreground with a long enough `timeout`: a sleep to poll a background \
-            job waits its full length. Calls in a reply run in order; make each step its own \
-            call, chaining with && only a step that needs the one before. No \
-            terminal, and stdin is empty unless `load` is set: avoid prompts and \
-            pagers. Long output is cut in the middle and stored under the ID in the cut marker; \
-            bare `load` cuts large outputs again, so slice them via stdin with `load` + `command` \
-            (e.g. `sed -n 'A,Bp'`, `grep -n`, `wc -l`).";
+    // The tool's description is its file, then what the user sees.
     let literal = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg);
-    let seen = " The user sees each command and how it ended, not its output. \
+    let seen = "The user sees each command and how it ended, not its output. \
             At most 16 calls per reply.";
-    assert_eq!(literal["description"], format!("{RULES}{seen}"));
-    const TOOLS: &str = "Use an MCP server's tools: `server` alone lists them; \
-            with `tool`, describes one; with `arguments` or `load`, calls it. Calls \
-            in a reply run in order.";
+    assert_eq!(
+        literal["description"],
+        format!("{} {seen}", SHELL.trim_end())
+    );
     let listed = mcp_schema(MCP, 60);
-    assert_eq!(listed["description"], TOOLS);
+    assert_eq!(listed["description"], MCP.trim_end());
+    // A read is what this tool's own field is called, and one name says it.
+    let properties = &literal["parameters"]["properties"];
+    assert!(properties.get("read").is_some() && properties.get("load").is_none());
+    assert!(
+        properties["store"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Not with `view`")
+    );
     assert_eq!(
         listed["parameters"]["properties"]["arguments"]["description"],
-        "Tool arguments; {} for none."
+        "The tool's own arguments; leave it out for none."
     );
     // Leaving `timeout` out means the server's default for mcp, and the
     // file's for a command.
@@ -346,9 +383,10 @@ fn the_tool_texts_are_the_built_in_bytes() {
 
 #[test]
 fn the_mcp_declaration_stays_small() {
-    // Every request of a profile with servers carries it: 866 bytes once
-    // its texts held only what the model needs. Growth needs a reason.
-    const BOUND: usize = 900;
+    // Every request of a profile with servers carries it: 1.1 KiB once its
+    // texts held only what the model needs (`from` and `schema` bought the
+    // call that describes by accident). Growth needs a reason.
+    const BOUND: usize = 1150;
     let now = mcp_schema(MCP, 60).to_string().len();
     assert!(now <= BOUND, "{now} bytes, past {BOUND}");
 }
@@ -437,11 +475,11 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
         "[`sh`: commands run on stdin of `sh (cwd: /tmp/a (stdin) b) (env: FOO)`]"
     );
     let stdin = shell_schema("db", "Run.", 60, &[], "", crate::argv::InputMode::Stdin);
-    let load = stdin["parameters"]["properties"]["load"]["description"]
+    let read = stdin["parameters"]["properties"]["read"]["description"]
         .as_str()
         .unwrap();
-    assert!(load.contains("Without command only"), "{load}");
-    assert!(!load.contains("With command: stdin"), "{load}");
+    assert!(read.contains("Without command only"), "{read}");
+    assert!(!read.contains("With command: stdin"), "{read}");
 }
 
 #[test]

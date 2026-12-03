@@ -28,15 +28,23 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
 - A **record** is a map lh reads by a closed list of fields: a profile, a model, a provider, a
   server, a policy. What kind it is comes from the field that uses it, never from where it sits.
 - An **entry** is a record with a path: `models/strong`, `profiles/home`.
-- Every root key other than `default`, `profiles` and `inputs` is the person's own: an entry, or a
-  map on the way to entries, named as they like. A key on the way is a plain name: not empty, not
-  `.`, `..` or `include`, and without `/`.
+- A root key is one lh reads (`default`, `profiles`, `models`, `providers`, `policies`, `shells`,
+  `servers`, `theme`, `themes`, `border`, `notify`, `keys`), a file an include brings in, or a
+  namespace of entries, as `servers: {slack: ...}` served by `mcp: [servers/slack]`, or the map an
+  anchor's fields wait in to be taken with `<<`. `lh config check` refuses a key that is neither,
+  and one that holds a value where entries belong: a `profile:` for `profiles:` would otherwise
+  hide every entry under it. A key on the way is a plain name: not empty, not `.`, `..` or
+  `include`, and without `/`. `inputs` belongs to a file that an include brings in, never to the
+  person's root file.
 
 ## Rules
 
 1. **The profile** is what a person or an agent starts. Its fields are a closed list; an unknown
    field is an error at its line; a field left out has the schema's constant default, never a
-   value from another entry.
+   value from another entry. A profile is a role; a model is what it runs on. A profile that names
+   no `model` runs on the one `default: {profile, model}` names, its `effort` is an ordered
+   preference the model's offer is weighed against, and `efforts`, `default_effort` and
+   `compact_threshold` are the model's own: stated once, for every role that runs on it.
 2. **Names.** Where a field takes a record, the value is the record written in place, or a
    string: the path of an entry, keys joined by `/`, counted from the root of the file the string
    is written in. A name that is neither a key of that file nor one of its inputs is an error at

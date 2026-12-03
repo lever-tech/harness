@@ -31,7 +31,7 @@ pub struct Prompts {
     pub shells: BTreeMap<String, String>,
     pub mcp: String,
     pub agent: String,
-    /// What the description of the first tool that `load`s adds of the mounts:
+    /// What the description of the first tool that `read`s adds of the mounts:
     /// their names and each skill's file and description, read with the rest;
     /// empty without mounts.
     pub mounts: String,
@@ -125,15 +125,15 @@ pub fn description(head: &[u8]) -> Result<Option<String>> {
 }
 
 /// What the mounts add to a tool's description: their names, then each
-/// skill's `SKILL.md`, as `load` spells it, and its description. Empty
+/// skill's `SKILL.md`, as `read` spells it, and its description. Empty
 /// without mounts.
 pub fn mounted(names: &[&str], skills: &[(String, String)]) -> Result<String> {
     if names.is_empty() {
         return Ok(String::new());
     }
-    let mut text = format!("Mounts for `load` as MOUNT/PATH: {}.", names.join(", "));
+    let mut text = format!("Mounts for `read` as MOUNT/PATH: {}.", names.join(", "));
     if !skills.is_empty() {
-        text += "\nSkills (load the file before a task it covers; paths inside one are relative to its directory):";
+        text += "\nSkills (read the file before a task it covers; paths inside one are relative to its directory):";
 
         for (path, description) in skills {
             text += &format!("\n- {path}: {description}");
@@ -146,11 +146,11 @@ pub fn mounted(names: &[&str], skills: &[(String, String)]) -> Result<String> {
     Ok(text)
 }
 
-/// What `load` with `/` lists: the names this session may read, which can be
+/// What `read` with `/` lists: the names this session may read, which can be
 /// fewer than the mounts its profile names.
-pub(crate) const READABLE: &str = "`load` with `/` lists what this session may read.";
+pub(crate) const READABLE: &str = "`read` with `/` lists what this session may read.";
 
-/// The mounts a tool's description names, then the note that `load` with `/`
+/// The mounts a tool's description names, then the note that `read` with `/`
 /// lists what this session may read: a session's grant can be narrower than
 /// its profile's mounts, so the names are not a promise that this one may
 /// read them all.
@@ -162,7 +162,7 @@ pub(crate) fn readable(mounted: &str) -> String {
 }
 
 /// What `mounted` carries for a profile without a shell: the mount names
-/// alone, without skills or the `/` listing that only a shell's bare `load`
+/// alone, without skills or the `/` listing that only a shell's bare `read`
 /// can read.
 pub(crate) fn mounts_only(mounted: &str) -> &str {
     mounted.lines().next().unwrap_or("").trim_end()
@@ -202,13 +202,13 @@ mod tests {
     fn readable_names_the_session_list_after_the_mounts() {
         assert_eq!(readable(""), "");
         assert_eq!(
-            readable("Mounts for `load` as MOUNT/PATH: docs.\n"),
-            format!("Mounts for `load` as MOUNT/PATH: docs.\n\n{READABLE}")
+            readable("Mounts for `read` as MOUNT/PATH: docs.\n"),
+            format!("Mounts for `read` as MOUNT/PATH: docs.\n\n{READABLE}")
         );
         assert_eq!(mounts_only(""), "");
         assert_eq!(
-            mounts_only("Mounts for `load` as MOUNT/PATH: docs.\nSkills:\n- docs/a/SKILL.md: A."),
-            "Mounts for `load` as MOUNT/PATH: docs."
+            mounts_only("Mounts for `read` as MOUNT/PATH: docs.\nSkills:\n- docs/a/SKILL.md: A."),
+            "Mounts for `read` as MOUNT/PATH: docs."
         );
     }
 

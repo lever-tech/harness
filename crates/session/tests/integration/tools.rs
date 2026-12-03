@@ -195,7 +195,7 @@ fn a_denied_mcp_call_never_runs() {
 fn mcp_discovery_is_allowed_without_a_match_but_obeys_explicit_rules() {
     for arguments in [
         json!({"server": "server"}),
-        json!({"server": "server", "tool": "lookup"}),
+        json!({"server": "server", "tool": "lookup", "schema": true}),
     ] {
         let mut session = Session::new(offered(json!({})));
         session.prompt("discover");
@@ -234,7 +234,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
         ),
         (
             "agent",
-            json!({"name": "new", "profile": "coder", "prompt": "go"}),
+            json!({"action": "send", "name": "new", "profile": "coder", "prompt": "go"}),
         ),
         ("bash", json!({"command": "true"})),
     ] {
@@ -256,7 +256,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
         (
             auto(),
             "agent",
-            json!({"name": "new", "profile": "coder", "prompt": "go"}),
+            json!({"action": "send", "name": "new", "profile": "coder", "prompt": "go"}),
         ),
         (
             offered(json!({})),
@@ -266,7 +266,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
         (
             offered(json!({})),
             "agent",
-            json!({"wait": [], "timeout": 3601}),
+            json!({"action": "wait", "timeout": 3601}),
         ),
         (
             offered(json!({})),
@@ -296,7 +296,7 @@ fn a_send_records_its_child_and_dispatch_before_running() {
             "a1",
             "agent",
             json!({
-                "name": "worker", "profile": "coder", "prompt": "implement", "load": "notes"
+                "action": "send", "name": "worker", "profile": "coder", "prompt": "implement", "attach": "notes"
             }),
         )],
     );
@@ -329,7 +329,7 @@ fn a_send_records_its_child_and_dispatch_before_running() {
     // A send has no value to store; only a wait on one child does (contract 3.1).
     assert_eq!(request.arguments.store, None);
     assert!(matches!(&request.arguments.action,
-        AgentAction::Send { profile: Some(profile), load: Some(load), .. }
+        AgentAction::Send { profile: Some(profile), attach: Some(load), .. }
             if profile == "coder" && load == "notes"
     ));
     let policy = session.machine.state().decision("a1").unwrap();
@@ -396,10 +396,18 @@ fn known_names_keep_their_profile_and_new_names_require_one() {
             call(
                 "wrong",
                 "agent",
-                json!({"name": "worker", "profile": "other", "prompt": "go"}),
+                json!({"action": "send", "name": "worker", "profile": "other", "prompt": "go"}),
             ),
-            call("missing", "agent", json!({"name": "new", "prompt": "go"})),
-            call("right", "agent", json!({"name": "worker", "prompt": "go"})),
+            call(
+                "missing",
+                "agent",
+                json!({"action": "send", "name": "new", "prompt": "go"}),
+            ),
+            call(
+                "right",
+                "agent",
+                json!({"action": "send", "name": "worker", "prompt": "go"}),
+            ),
         ],
     );
 
@@ -436,7 +444,11 @@ fn a_new_child_takes_the_one_allowed_profile_when_none_is_given() {
     session.prompt("delegate");
     batch(
         &mut session,
-        vec![call("new", "agent", json!({"name": "new", "prompt": "go"}))],
+        vec![call(
+            "new",
+            "agent",
+            json!({"action": "send", "name": "new", "prompt": "go"}),
+        )],
     );
 
     let ToolRequest::Agent(request) = running(&session, "new") else {
@@ -457,12 +469,12 @@ fn later_sends_resolve_profiles_only_after_the_earlier_send_returns() {
             call(
                 "first",
                 "agent",
-                json!({"name": "worker", "profile": "coder", "prompt": "one"}),
+                json!({"action": "send", "name": "worker", "profile": "coder", "prompt": "one"}),
             ),
             call(
                 "second",
                 "agent",
-                json!({"name": "worker", "prompt": "two"}),
+                json!({"action": "send", "name": "worker", "prompt": "two"}),
             ),
         ],
     );
@@ -499,7 +511,7 @@ fn waits_and_stops_bypass_rules_and_stopping_a_wait_only_kills_the_wait() {
     session.prompt("wait");
     batch(
         &mut session,
-        vec![call("wait", "agent", json!({"wait": [], "timeout": 0}))],
+        vec![call("wait", "agent", json!({"action": "status"}))],
     );
     assert_eq!(session.phase(), Some(Phase::Agents));
     let ToolRequest::Agent(request) = running(&session, "wait") else {
@@ -507,7 +519,7 @@ fn waits_and_stops_bypass_rules_and_stopping_a_wait_only_kills_the_wait() {
     };
     assert!(request.dispatch.is_none());
     assert!(
-        matches!(&request.arguments.action, AgentAction::Wait { names, timeout: Some(0) } if names == &["worker"])
+        matches!(&request.arguments.action, AgentAction::Status { names } if names == &["worker"])
     );
     assert!(
         session
@@ -540,7 +552,7 @@ fn waits_and_stops_bypass_rules_and_stopping_a_wait_only_kills_the_wait() {
         vec![call(
             "stop",
             "agent",
-            json!({"name": "worker", "stop": true}),
+            json!({"action": "stop", "name": "worker"}),
         )],
     );
     assert!(stopped.runs("stop"));
@@ -552,7 +564,11 @@ fn mixed_batches_stay_in_tool_until_the_last_non_agent_result() {
         let mut session = parent(unasked(offered(json!({}))));
         session.prompt("work and wait");
         let shell = call("shell", "shell", json!({"command": "true"}));
-        let wait = call("wait", "agent", json!({"wait": ["worker"]}));
+        let wait = call(
+            "wait",
+            "agent",
+            json!({"action": "wait", "names": ["worker"]}),
+        );
         let calls = if agent_first {
             vec![wait, shell]
         } else {
@@ -581,7 +597,7 @@ fn all_tool_kinds_recover_a_cut_log_to_sendable_context() {
             call(
                 "send",
                 "agent",
-                json!({"name": "worker", "profile": "coder", "prompt": "go"}),
+                json!({"action": "send", "name": "worker", "profile": "coder", "prompt": "go"}),
             ),
             call(
                 "mcp",
@@ -622,7 +638,7 @@ fn mcp_and_agent_share_approval_program_and_stop_paths() {
         ),
         (
             "agent",
-            json!({"name": "worker", "profile": "coder", "prompt": "go"}),
+            json!({"action": "send", "name": "worker", "profile": "coder", "prompt": "go"}),
         ),
     ] {
         let mut session = Session::new(offered(json!({})));
@@ -680,7 +696,7 @@ fn policy_program_inputs_keep_mcp_loads_and_child_profiles() {
     for (tool, arguments, text, extra) in [
         (
             "mcp",
-            json!({"server": "server", "tool": "lookup", "load": "args"}),
+            json!({"server": "server", "tool": "lookup", "from": "args"}),
             "server lookup < \"args\"",
             json!({"loads": [{"slot": "arguments", "name": "args", "value": {"id": "ab".repeat(32), "kind": "bytes", "bytes": 1}}]}),
         ),
@@ -692,7 +708,7 @@ fn policy_program_inputs_keep_mcp_loads_and_child_profiles() {
         ),
         (
             "agent",
-            json!({"name": "worker", "prompt": "go"}),
+            json!({"action": "send", "name": "worker", "prompt": "go"}),
             "coder",
             json!({"name": "worker", "prompt": "go"}),
         ),
@@ -993,7 +1009,7 @@ fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
         vec![call(
             "feed",
             "raw",
-            json!({"command": "echo hi", "load": "notes"}),
+            json!({"command": "echo hi", "read": "notes"}),
         )],
     );
 
@@ -1030,7 +1046,7 @@ fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
     session.prompt("read");
     batch(
         &mut session,
-        vec![call("read", "raw", json!({"load": "/"}))],
+        vec![call("read", "raw", json!({"read": "/"}))],
     );
     assert!(session.has(|effect| matches!(effect, Effect::Freeze { call, .. } if call == "read")));
 }
@@ -1038,13 +1054,13 @@ fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
 #[test]
 fn invalid_sends_and_unknown_child_actions_never_schedule_a_worker() {
     for args in [
-        json!({"name": "worker", "profile": "other", "prompt": "go"}),
-        json!({"name": "new", "prompt": "go"}),
-        // Contract 3.1: sends have no value, so store is invalid at planning.
-        json!({"name": "worker", "profile": "coder", "prompt": "go", "store": "answer"}),
-        json!({"name": "WORKER", "profile": "coder", "prompt": "go"}),
-        json!({"wait": ["missing"]}),
-        json!({"name": "missing", "stop": true}),
+        json!({"action": "send", "name": "worker", "profile": "other", "prompt": "go"}),
+        json!({"action": "send", "name": "new", "prompt": "go"}),
+        // A send has no value to keep: `store` is a wait's alone.
+        json!({"action": "send", "name": "worker", "profile": "coder", "prompt": "go", "store": "answer"}),
+        json!({"action": "send", "name": "WORKER", "profile": "coder", "prompt": "go"}),
+        json!({"action": "wait", "names": ["missing"]}),
+        json!({"action": "stop", "name": "missing"}),
     ] {
         let mut session = parent(unasked(offered(json!({}))));
         let children = session
@@ -1079,7 +1095,7 @@ fn auto_keeps_denies_and_promotes_asks_for_all_tools_with_view_offered() {
         ),
         (
             "agent",
-            json!({"name": "worker", "profile": "coder", "prompt": "go"}),
+            json!({"action": "send", "name": "worker", "profile": "coder", "prompt": "go"}),
         ),
         ("shell", json!({"command": "true", "view": true})),
     ] {
@@ -1138,9 +1154,9 @@ fn a_wait_in_the_same_batch_sees_the_child_created_by_its_send() {
             call(
                 "send",
                 "agent",
-                json!({"name": "worker", "profile": "coder", "prompt": "go"}),
+                json!({"action": "send", "name": "worker", "profile": "coder", "prompt": "go"}),
             ),
-            call("wait", "agent", json!({"wait": []})),
+            call("wait", "agent", json!({"action": "wait"})),
         ],
     );
     assert!(!session.runs("wait"));
@@ -1159,7 +1175,11 @@ fn duplicate_wait_names_are_deduplicated_in_order() {
     session.prompt("wait");
     batch(
         &mut session,
-        vec![call("wait", "agent", json!({"wait": ["worker", "worker"]}))],
+        vec![call(
+            "wait",
+            "agent",
+            json!({"action": "wait", "names": ["worker", "worker"]}),
+        )],
     );
     let ToolRequest::Agent(request) = running(&session, "wait") else {
         panic!("agent request")
