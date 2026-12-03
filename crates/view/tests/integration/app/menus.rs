@@ -557,7 +557,7 @@ fn a_shell_is_asked_for_by_name_with_where_it_runs() {
 #[test]
 fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() {
     let names = |names: [&str; 2]| names.map(str::to_owned);
-    let mut app = settled(Glance {
+    let glance = Glance {
         profile: "p".into(),
         model: "m".into(),
         held: [
@@ -567,7 +567,26 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
         .into(),
         off: [("mcp".to_owned(), ["slack".to_owned()].into())].into(),
         ..Glance::default()
-    });
+    };
+    // What the session holds is said beside the mark, which stands for a
+    // program that names itself.
+    let origin = Origin {
+        program: "lever harness v1".into(),
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 60, 18).unwrap();
+
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
     let switch = |key: u64, name: &str, on| {
         vec![Intent::Send(Up::Set {
             tag: key + 2,

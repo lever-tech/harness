@@ -1,6 +1,6 @@
-//! The top banner of a conversation: the program's mark beside up to three
-//! lines — name and version, shells, and MCP servers. It sits at the top of
-//! the scrollable history and stays there as the conversation grows.
+//! The top banner of a conversation: the program's mark beside three lines —
+//! name and version, shells, and MCP servers. It sits at the top of the
+//! scrollable history and stays there as the conversation grows.
 use super::App;
 use lh_core::argv::Shell;
 use lh_front::{
@@ -29,30 +29,29 @@ const PAD_X: usize = 2;
 
 impl App {
     /// The top banner for a conversation laid out at `width`: empty until the
-    /// start of the session is loaded, or when nothing is named to show.
+    /// start of the session is loaded, or when the program has no name to
+    /// stand its mark by.
     pub(super) fn banner(&self, width: usize) -> Vec<Line> {
         let mirror = &self.view.mirror;
-        if width == 0 || mirror.head().is_none() || mirror.history().first() != 0 {
+        if width == 0
+            || mirror.head().is_none()
+            || mirror.history().first() != 0
+            || self.origin.program.is_empty()
+        {
             return Vec::new();
         }
 
-        let mut lines = Vec::with_capacity(MARK.len());
-
-        if !self.origin.program.is_empty() {
-            lines.push(Line::new(Style::Heading, &self.origin.program));
-        }
-        if let Some(shells) = shells(&mirror.glance.shells) {
-            lines.push(Line::new(Style::Muted, &shells));
-        }
-        if let Some(mcp) = mcp(&mirror.glance) {
-            lines.push(Line::new(Style::Muted, &mcp));
-        }
-        if lines.is_empty() {
-            return Vec::new();
-        }
+        // The mark stands in three rows, and so does what is beside it: the
+        // program, the shells it runs through, and the servers it holds, the
+        // last two said even when the session has none of them.
+        let lines = [
+            Line::new(Style::Heading, &self.origin.program),
+            Line::new(Style::Muted, &shells(&mirror.glance.shells)),
+            Line::new(Style::Muted, &mcp(&mirror.glance)),
+        ];
 
         let inner = width.saturating_sub(PAD_X * 2);
-        let marked = !self.origin.program.is_empty() && inner >= MARK_WIDTH + BESIDE;
+        let marked = inner >= MARK_WIDTH + BESIDE;
 
         if !marked {
             return lines.into_iter().map(|line| clip(line, width)).collect();
@@ -65,18 +64,13 @@ impl App {
         for _ in 0..PAD_TOP {
             out.push(Line::default());
         }
-        for (row, mark) in MARK.iter().enumerate() {
-            let mut line = lines
-                .get(row)
-                .cloned()
-                .map_or_else(Line::default, |line| clip(line, room));
-            let prefix = if line.spans.is_empty() {
-                format!("{pad}{mark}")
-            } else {
-                format!("{pad}{mark:<MARK_WIDTH$}")
-            };
+        for (mark, line) in MARK.iter().zip(lines) {
+            let mut line = clip(line, room);
 
-            line.spans.insert(0, Span::of(Style::Text, prefix));
+            line.spans.insert(
+                0,
+                Span::of(Style::Text, format!("{pad}{mark:<MARK_WIDTH$}")),
+            );
             out.push(line);
         }
 
@@ -84,10 +78,11 @@ impl App {
     }
 }
 
-/// Every shell of the session on one line, with its launcher and parameters.
-fn shells(shells: &[Shell]) -> Option<String> {
+/// Every shell of the session on one line, with its launcher and parameters,
+/// or that it has none.
+fn shells(shells: &[Shell]) -> String {
     if shells.is_empty() {
-        return None;
+        return "shells: none".into();
     }
 
     let parts: Vec<String> = shells
@@ -95,11 +90,12 @@ fn shells(shells: &[Shell]) -> Option<String> {
         .map(|shell| format!("{}: {}", shell.name, shell.display()))
         .collect();
 
-    Some(parts.join(" · "))
+    parts.join(" · ")
 }
 
-/// The MCP servers the conversation holds, and those turned off.
-fn mcp(glance: &Glance) -> Option<String> {
+/// The MCP servers the conversation holds, and those turned off, or that it
+/// has none.
+fn mcp(glance: &Glance) -> String {
     let held = glance
         .held
         .get("mcp")
@@ -107,7 +103,7 @@ fn mcp(glance: &Glance) -> Option<String> {
         .unwrap_or_default();
 
     if held.is_empty() {
-        return None;
+        return "mcp servers: none".into();
     }
 
     let is_off = |name: &&String| glance.off.get("mcp").is_some_and(|off| off.contains(*name));
@@ -126,7 +122,7 @@ fn mcp(glance: &Glance) -> Option<String> {
         has += &format!(" · off: {}", names(off));
     }
 
-    Some(has)
+    has
 }
 
 /// Fits `line` into `width` columns on one row, ending in `…` if cut.

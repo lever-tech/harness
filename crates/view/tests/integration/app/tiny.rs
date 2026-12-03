@@ -165,6 +165,45 @@ fn the_banner_aligns_three_lines_with_the_mark_and_clips_on_narrow_screens() {
 }
 
 #[test]
+fn a_session_with_no_shells_and_no_servers_says_so_beside_the_mark() {
+    let origin = Origin {
+        program: "lever harness v1".into(),
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 80, 18).unwrap();
+    let glance = Glance {
+        model: "m".into(),
+        ..Glance::default()
+    };
+
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    // All three rows beside the 3-row mark are said, the last two as none.
+    let screen = rows(&mut app, 80, 18);
+
+    assert_eq!(
+        screen[0..5],
+        [
+            "",
+            "      ▄█    ▄█  lever harness v1",
+            "    ▄███  ▄███  shells: none",
+            "  ▄█████▄█████  mcp servers: none",
+            "",
+        ]
+    );
+}
+
+#[test]
 fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
     let origin = Origin {
         program: "lever harness v1".into(),
@@ -190,7 +229,8 @@ fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
     app.open();
     app.handle(event(head), 0);
 
-    // Before any message: banner at top, row 3 has mark alone when there are no MCP servers.
+    // Before any message: banner at top, every row beside the mark said,
+    // the third one saying there are no MCP servers.
     let before = rows(&mut app, 80, 12);
     assert_eq!(
         before[0..4],
@@ -198,7 +238,7 @@ fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
             "",
             "      ▄█    ▄█  lever harness v1",
             "    ▄███  ▄███  shell: sh -c (cwd: /work)",
-            "  ▄█████▄█████",
+            "  ▄█████▄█████  mcp servers: none",
         ]
     );
 
@@ -238,7 +278,11 @@ fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
 #[test]
 fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_an_agent_may_start()
 {
-    let mut app = app();
+    let origin = Origin {
+        program: "lever harness v1".into(),
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 60, 12).unwrap();
     let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
     let glance = Glance {
         profile: "p".into(),
@@ -263,6 +307,7 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
 
     let screen = rows(&mut app, 60, 12).join("\n");
 
+    assert!(screen.contains("shells: none"), "{screen}");
     assert!(screen.contains("mcp servers: github"), "{screen}");
     assert!(!screen.contains("lead"), "{screen}");
 }
