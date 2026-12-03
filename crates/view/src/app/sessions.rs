@@ -322,6 +322,7 @@ impl App {
             directory: self.origin.directory.clone(),
             shells: self.origin.shells.clone(),
             auto: self.origin.auto,
+            model: None,
         }));
     }
 

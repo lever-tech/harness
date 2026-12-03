@@ -32,7 +32,7 @@ fn profile_grant_precedes_the_first_credential_or_remote_effect() {
                 "profiles": {"fixture": profile("m", "https://provider.invalid")},
             }),
         );
-        let mut config = Config::load(&path, None).unwrap();
+        let mut config = Config::load(&path, None, None).unwrap();
         config.variables = Arc::new(Variables::new(vec![(
             "XDG_STATE_HOME".into(),
             root.path().join("state").into_os_string(),

@@ -199,3 +199,6 @@ prevented`.
   value is the owner's choice, not a token short of the contrast; the
   mitigation is the focused edge, which takes `--lv-rule-control`, measured
   3.36:1 light and 3.44:1 dark.
+- `tokens.css` dark rungs | the brand's dark elevation ladder | capped at three,
+  `#000` ground to `#111` surface to `#222`, by the owner's settled decision: a
+  fourth step is not to be added.

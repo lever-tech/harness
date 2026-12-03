@@ -105,6 +105,7 @@ impl Running {
                 profile: "parent".into(),
                 shells,
                 reply: reply.into(),
+                model: None,
             })
             .unwrap();
         assert_eq!(
@@ -1187,7 +1188,8 @@ impl Running {
 /// Launch-time `--model`, `--effort` and `--shell` overrides and an
 /// in-session `/effort` survive edits of what the session does not use
 /// (theme, keys, another profile: no new frame) and repeated edits of its
-/// rules.
+/// rules. The model named is a record of the file: the session's requests
+/// carry that record's id, not the one its profile names.
 #[test]
 fn overrides_survive_repeated_config_refreshes() {
     let root = tempdir();
@@ -1200,7 +1202,9 @@ fn overrides_survive_repeated_config_refreshes() {
         fs::write(&rules, rules_text).unwrap();
         write(
             &config,
-            json!({"theme": theme, "keys": keys, "profiles": {
+            json!({"theme": theme, "keys": keys, "models": {
+                "override": {"id": "override-model", "provider": {"endpoint": &peer.url}},
+            }, "profiles": {
                 "parent": prof("default-model", &peer.url, json!({
                     "effort": "low",
                     "shells": default_shell(sh()),
@@ -1213,7 +1217,7 @@ fn overrides_survive_repeated_config_refreshes() {
     edit("dark", json!({}), "other-v1", "rules v1");
 
     let options = Options {
-        model: Some("override-model".into()),
+        model: Some("override".into()),
         effort: Some(lh_core::model::Effort::High),
         auto: true,
         ..Options::default()

@@ -230,6 +230,7 @@ impl Stage {
             profile,
             shells: Vec::new(),
             reply: sender.into(),
+            model: None,
         });
 
         stage.root = made.recv().unwrap().unwrap();
@@ -343,6 +344,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
             profile: "default".into(),
             shells: Vec::new(),
             reply: sender.into(),
+            model: None,
         });
         assert_eq!(made.recv().unwrap().unwrap(), "named");
     }
@@ -356,6 +358,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
         profile: "default".into(),
         shells: Vec::new(),
         reply: sender.into(),
+        model: None,
     });
     assert!(made.recv().unwrap().is_err());
 }
@@ -890,6 +893,7 @@ fn a_parent_sends_and_waits_while_every_idle_session_retires() {
             profile,
             shells: Vec::new(),
             reply: sender.into(),
+            model: None,
         })
         .ok()
         .unwrap();
@@ -1185,6 +1189,7 @@ fn waiting_on_wrong_case_cold_child_reports_not_started_without_learning_duplica
                 profile: "default".into(),
                 shells: Vec::new(),
                 reply: sender.into(),
+                model: None,
             })
             .ok()
             .unwrap();

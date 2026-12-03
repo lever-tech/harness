@@ -45,6 +45,7 @@ fn usages_are_the_grammar() {
                 ]
             ),
             (false, false, one("profile", Some("NAME"))),
+            (false, false, one("model", Some("NAME"))),
             (false, false, one("auto", None)),
             (false, false, one("name", Some("NAME"))),
             (false, false, one("effort", Some("EFFORT"))),
@@ -68,6 +69,9 @@ fn usages_are_the_grammar() {
         "fork ab",
         "fork --host reach ab",
         "fork --profile p --name n --effort high ab",
+        "fork --model big ab",
+        "run --session new --prompt x --model big",
+        "--model models/big --session ab",
         "fork --shell box=/srv ab",
         "sessions --host reach --watch",
         "sessions --archived",
@@ -183,6 +187,33 @@ fn a_listing_of_the_shelf_is_printed_once_and_not_followed() {
 }
 
 #[test]
+fn a_model_named_for_one_run_is_the_word_the_owner_reads() {
+    // The four commands that make or change a session take it, written as
+    // the file writes the model or by the key it has there.
+    for (line, expected) in [
+        ("--model big", Some("big")),
+        ("attach --model models/big", Some("models/big")),
+        ("run --session new --prompt x --model big", Some("big")),
+        ("fork --model big ab", Some("big")),
+        ("--session ab", None),
+    ] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+        let wanted = resolve::Wanted::read(&invocation).unwrap();
+
+        assert_eq!(wanted.model.as_deref(), expected, "{line}");
+    }
+    // A model is a word: an option with none after it, and an empty one, are
+    // both refused.
+    for words in [
+        vec!["--model".to_owned()],
+        vec!["--model".to_owned(), String::new()],
+    ] {
+        assert!(parse(&words).is_err(), "{words:?}");
+    }
+}
+
+#[test]
 fn removed_commands_and_options_are_rejected() {
     for line in [
         "serve --host reach",
@@ -191,8 +222,8 @@ fn removed_commands_and_options_are_rejected() {
         "cancel",
         "__runtime --root state",
         "--json",
-        "--model m",
-        "run --session new --prompt x --model m",
+        "sessions --model m",
+        "config show --model m",
         "--prompt x --prompt-file task",
         "run --no-config --session x --prompt x",
         "run --session ./path --prompt x",
@@ -404,7 +435,8 @@ fn help_is_generated_from_the_reduced_commands() {
     }
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(flat.contains("--session ID|new"));
-    for removed in ["lh status", "lh send", "lh cancel", "--model"] {
+    assert!(flat.contains("--model NAME"));
+    for removed in ["lh status", "lh send", "lh cancel"] {
         assert!(!text.contains(removed), "{removed}");
     }
 }

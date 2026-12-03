@@ -102,7 +102,7 @@ fn credential_executable_paths_keep_the_declaring_files_base() {
             })
         })
         .unwrap();
-        let cfg = crate::settings::Config::parse(path, &tree, None, |_| {
+        let cfg = crate::settings::Config::parse(path, &tree, None, None, |_| {
             Ok(crate::prompts::Prompts {
                 compact: "Summarize.".into(),
                 ..Default::default()

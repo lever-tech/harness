@@ -127,6 +127,7 @@ impl Coordinator {
             directory: String::new(),
             shells,
             auto: false,
+            model: None,
         });
         // A fork is tagged under `creating` too: the choices in `fresh` go
         // to the session this tag makes, never to a fork.

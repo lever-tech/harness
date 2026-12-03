@@ -131,11 +131,12 @@ impl DerefMut for Config {
 }
 impl Config {
     /// The tree at `path`, with `profile` or else the one the file
-    /// picks; any error names the file.
-    pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
+    /// picks, and the model `model` names for this run or else the one the
+    /// profile names; any error names the file.
+    pub fn load(path: &Path, profile: Option<&str>, model: Option<&str>) -> Result<Self> {
         let path = absolute(path)?;
         let (tree, files) = tree(&path)?;
-        Self::parse(&path, profile, &tree, files)
+        Self::parse(&path, profile, model, &tree, files)
     }
 
     /// The configuration and prompt files read to build this configuration.
@@ -147,12 +148,14 @@ impl Config {
     fn parse(
         path: &Path,
         profile: Option<&str>,
+        model: Option<&str>,
         tree: &Tree,
         mut files: LoadedFiles,
     ) -> Result<Self> {
-        let settings =
-            settings::Config::parse(path, tree, profile, |file| read_prompts(file, &mut files))
-                .map_err(|error| root_place(error, path))?;
+        let settings = settings::Config::parse(path, tree, profile, model, |file| {
+            read_prompts(file, &mut files)
+        })
+        .map_err(|error| root_place(error, path))?;
         Ok(Self {
             settings,
             variables: Arc::new(Variables::new(std::env::vars_os().collect())),
@@ -174,7 +177,7 @@ impl Config {
         let names = settings::Config::names(&tree).map_err(|error| root_place(error, &path))?;
         names
             .iter()
-            .map(|name| Self::parse(&path, Some(name), &tree, files.clone()))
+            .map(|name| Self::parse(&path, Some(name), None, &tree, files.clone()))
             .collect()
     }
 
@@ -246,7 +249,7 @@ impl Config {
     pub fn show(path: &Path, profile: Option<&str>) -> Result<String> {
         let path = absolute(path)?;
         let (tree, files) = tree(&path)?;
-        let cfg = Self::parse(&path, profile, &tree, files)?;
+        let cfg = Self::parse(&path, profile, None, &tree, files)?;
         lh_config::show::show(&cfg, &tree, crate::error::home)
     }
 }

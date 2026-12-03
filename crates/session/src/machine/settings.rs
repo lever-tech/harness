@@ -21,6 +21,9 @@ use std::collections::BTreeMap;
 pub struct SettingsChange {
     pub name: Option<Option<String>>,
     pub profile: Option<String>,
+    /// The model the session runs on, by the name the configuration gives
+    /// it: empty is the one its profile names.
+    pub model: Option<String>,
     pub effort: Option<Option<Effort>>,
     pub shell: Option<(String, Vec<String>)>,
     pub shells: Option<Vec<Shell>>,
@@ -50,6 +53,7 @@ impl PendingSettings {
     fn empty(&self) -> bool {
         self.change.name.is_none()
             && self.change.profile.is_none()
+            && self.change.model.is_none()
             && self.change.effort.is_none()
             && self.change.shell.is_none()
             && self.change.shells.is_none()
@@ -83,6 +87,10 @@ impl PendingSettings {
 
         if next.profile.is_some() {
             self.change.profile = next.profile;
+        }
+
+        if next.model.is_some() {
+            self.change.model = next.model;
         }
 
         if next.effort.is_some() {
@@ -253,7 +261,11 @@ impl Machine {
             return Err(Error::new("InvalidSettings"));
         }
 
-        if change.profile.is_some() && (change.frame.is_none() || change.config.is_none()) {
+        // A profile and a model are read by the host before they come here:
+        // what it resolved for them is the frame and the configuration.
+        if (change.profile.is_some() || change.model.is_some())
+            && (change.frame.is_none() || change.config.is_none())
+        {
             return Err(Error::new("InvalidSettings"));
         }
 

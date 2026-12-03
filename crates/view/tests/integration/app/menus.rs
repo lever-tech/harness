@@ -11,6 +11,7 @@ fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
         profile: None,
         shell: None,
         switch: None,
+        model: None,
     })]
 }
 
@@ -429,6 +430,7 @@ fn change(key: u64, profile: Option<&str>, shell: Option<(&str, &str)>) -> Vec<I
         profile: profile.map(str::to_owned),
         shell: shell.map(launch),
         switch: None,
+        model: None,
     })]
 }
 
@@ -595,11 +597,12 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
             effort: None,
             profile: None,
             shell: None,
-            switch: Some(lh_core::record::Switch {
+            switch: Some(Box::new(lh_core::record::Switch {
                 tool: "mcp".into(),
                 name: name.into(),
                 on,
-            }),
+            })),
+            model: None,
         })]
     };
     let asked = |app: &mut App| {
@@ -890,14 +893,19 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
 
     // Selecting `docs` (committed on, staged off) toggles against effective off -> sends on: true!
     let sent = enter(&mut app);
-    assert!(
-        matches!(
-            sent.as_slice(),
-            [Intent::Send(Up::Set {
-                switch: Some(Switch { tool, name, on: true }),
-                ..
-            })] if tool == "mcp" && name == "docs"
-        ),
+    let [Intent::Send(Up::Set { switch, .. })] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    let Some(switch) = switch.as_deref() else {
+        panic!("no switch in {sent:?}");
+    };
+    assert_eq!(
+        *switch,
+        Switch {
+            tool: "mcp".into(),
+            name: "docs".into(),
+            on: true,
+        },
         "{sent:?}"
     );
     press(&mut app, Key::new(Code::Esc));

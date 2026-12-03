@@ -39,7 +39,7 @@ fn from_source(path: &Path, profile: Option<&str>, source: &str) -> Result<Confi
         agent: AGENT.to_owned(),
         mounts: String::new(),
     };
-    Config::parse(path, &tree, profile, |_| Ok(prompts.clone()))
+    Config::parse(path, &tree, profile, None, |_| Ok(prompts.clone()))
 }
 fn failure(value: Value) -> Error {
     config(value).err().unwrap()
@@ -624,7 +624,7 @@ fn a_profile_takes_the_model_the_default_names() {
             ..Default::default()
         };
 
-        Config::parse(Path::new("/home/config.yaml"), &tree, None, |_| {
+        Config::parse(Path::new("/home/config.yaml"), &tree, None, None, |_| {
             Ok(prompts.clone())
         })
     };
@@ -689,6 +689,97 @@ fn a_profile_takes_the_model_the_default_names() {
     )
     .unwrap();
     assert_eq!(cfg.name, "governor");
+}
+
+#[test]
+fn a_model_named_for_one_run_replaces_the_profiles() {
+    let source = "models:\n  small: {id: small-id, provider: {endpoint: https://provider.invalid/small}, context_tokens: 100000, efforts: [low], default_effort: low}\n  big: {id: big-id, provider: {endpoint: https://provider.invalid/big}, context_tokens: 200000, efforts: [low, high], default_effort: high, compact_threshold: 1234, cost: {input_usd_per_million: 3.0, output_usd_per_million: 4.0}}\nprofiles:\n  role: {model: models/small}\n";
+    let tree = closed::files(&[("/home/config.yaml", source)]).unwrap();
+    let prompts = Prompts {
+        instructions: INSTRUCTIONS.to_owned(),
+        compact: "Summarize.".to_owned(),
+        ..Default::default()
+    };
+    let parse = |model: Option<&str>| {
+        Config::parse(
+            Path::new("/home/config.yaml"),
+            &tree,
+            Some("role"),
+            model,
+            |_| Ok(prompts.clone()),
+        )
+    };
+    // As written, the role runs the model it names.
+    let plain = parse(None).unwrap();
+    assert_eq!(plain.profile.id, "small-id");
+    assert_eq!(plain.profile.endpoint, "https://provider.invalid/small");
+    assert_eq!(plain.profile.compact_threshold, Some(Int(68000)));
+
+    // Named for one run, the other model's whole record is the one it runs
+    // on: provider, window, threshold, efforts and rates.
+    let paired = parse(Some("big")).unwrap();
+    assert_eq!(paired.profile.id, "big-id");
+    assert_eq!(paired.profile.endpoint, "https://provider.invalid/big");
+    assert_eq!(paired.profile.context_tokens, Some(Int(200000)));
+    assert_eq!(paired.profile.compact_threshold, Some(Int(1234)));
+    assert_eq!(
+        paired.profile.efforts,
+        Some(vec![Effort::Low, Effort::High])
+    );
+    assert_eq!(paired.profile.effort, Some(Effort::High));
+    let rates = paired.profile.rates("big-id").unwrap();
+    assert_eq!(rates.input_usd_per_million, 3.0);
+    assert!(paired.profile.rates("small-id").is_none());
+
+    // The whole name the file writes, and the key under `models`, are one.
+    let qualified = parse(Some("models/big")).unwrap();
+    assert_eq!(qualified.profile.id, paired.profile.id);
+    assert_eq!(qualified.profile.endpoint, paired.profile.endpoint);
+}
+
+#[test]
+fn a_model_named_for_one_run_is_refused_by_name() {
+    let source = "models:\n  small: {id: small-id, provider: {endpoint: https://provider.invalid/x}}\nprofiles:\n  role: {model: models/small}\n";
+    let tree = closed::files(&[("/home/config.yaml", source)]).unwrap();
+    let prompts = Prompts {
+        instructions: INSTRUCTIONS.to_owned(),
+        compact: "Summarize.".to_owned(),
+        ..Default::default()
+    };
+    let unknown = |model: &'static str| {
+        Config::parse(
+            Path::new("/home/config.yaml"),
+            &tree,
+            Some("role"),
+            Some(model),
+            |_| Ok(prompts.clone()),
+        )
+        .err()
+        .unwrap()
+    };
+    let error = unknown("nope");
+    assert_eq!(error.name(), "UnknownModel");
+    let report = error.report(false);
+    assert!(report.contains("names no model of this file"), "{report}");
+    assert!(report.contains("models: small"), "{report}");
+
+    // A file with no models at all says so, and names none.
+    let tree = closed::files(&[(
+        "/home/config.yaml",
+        "profiles:\n  role: {model: {id: m, provider: {endpoint: https://provider.invalid/x}}}\n",
+    )])
+    .unwrap();
+    let error = Config::parse(
+        Path::new("/home/config.yaml"),
+        &tree,
+        Some("role"),
+        Some("nope"),
+        |_| Ok(prompts.clone()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.name(), "UnknownModel");
+    assert!(error.report(false).contains("holds no `models`"), "{error}");
 }
 
 #[test]
@@ -835,7 +926,7 @@ fn schema_docs_and_limits_agree_with_shared_constants() {
 fn validation_errors_locate_exact_field_line_and_with_origin() {
     let parse_files = |files: &[(&str, &str)]| {
         let tree = closed::files(files).unwrap();
-        Config::parse(Path::new("/home/config.yaml"), &tree, None, |_| {
+        Config::parse(Path::new("/home/config.yaml"), &tree, None, None, |_| {
             Ok(Prompts {
                 compact: "Summarize.".into(),
                 ..Default::default()
@@ -950,7 +1041,7 @@ fn prompt_check_errors_name_and_locate_their_config_fields() {
             5,
         ),
     ] {
-        let error = Config::parse(Path::new("/home/config.yaml"), &tree, None, |_| {
+        let error = Config::parse(Path::new("/home/config.yaml"), &tree, None, None, |_| {
             Ok(prompts.clone())
         })
         .err()
@@ -977,7 +1068,7 @@ fn show_prints_effective_compact_reserve_and_claude_cache_ttl() {
             })
         })
         .unwrap();
-        let cfg = Config::parse(root, &tree, None, |_| {
+        let cfg = Config::parse(root, &tree, None, None, |_| {
             Ok(Prompts {
                 compact: "Summarize.".into(),
                 ..Default::default()

@@ -530,7 +530,7 @@ mod tests {
             &path,
             lh_testkit::single(lh_testkit::profile("gpt-5", endpoint)),
         );
-        let config = lh_host::config::Config::load(&path, None).unwrap();
+        let config = lh_host::config::Config::load(&path, None, None).unwrap();
         let clock = Clock::test(None);
         let born: Record = serde_json::from_value(json!({"type": "session", "version": VERSION,
             "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
@@ -572,7 +572,7 @@ mod tests {
 
         use crate::actor::Workers as _;
         let state = lh_session::fold::State::replay(&opening).unwrap();
-        host.remake("", &state).unwrap();
+        host.remake("", None, &state).unwrap();
         host.accept_remake(true);
         host.adopt();
         assert_eq!(*host.settings.affinity.lock().unwrap(), None);

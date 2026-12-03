@@ -106,6 +106,10 @@ pub struct Birth {
     /// start: the target of the shell it names, or of the profile's first
     /// shell when it names none. A child has none of its own.
     pub shells: Vec<(Option<String>, String)>,
+    /// The model it runs on, as the person named one with the session's
+    /// start: a model of the owner's configuration, instead of the one its
+    /// profile names. A child runs on the model its own profile names.
+    pub model: Option<String>,
 }
 
 pub enum Post {
@@ -128,6 +132,8 @@ pub enum Post {
         directory: Option<PathBuf>,
         /// Where each shell runs, as `Up::Create` carries it.
         shells: Vec<(Option<String>, String)>,
+        /// The model it runs on, as `Up::Create` carries it.
+        model: Option<String>,
         reply: Sink<Result<String>>,
     },
     /// Which profiles a new session can be of.
@@ -425,9 +431,10 @@ impl<H: Host> Registry<H> {
                 tree,
                 directory,
                 shells,
+                model,
                 mut reply,
             } => {
-                let _ = reply.send(self.create(id, profile, tree, directory, shells));
+                let _ = reply.send(self.create(id, profile, tree, directory, shells, model));
             }
 
             Post::Profiles(mut reply) => {
@@ -675,6 +682,7 @@ impl<H: Host> Registry<H> {
         tree: Option<(bool, bool)>,
         directory: Option<PathBuf>,
         shells: Vec<(Option<String>, String)>,
+        model: Option<String>,
     ) -> Result<String> {
         let id = match id {
             Some(id) if id::valid_id(&id) && !id.contains('/') => id,
@@ -689,6 +697,7 @@ impl<H: Host> Registry<H> {
             tree,
             directory,
             shells,
+            model,
         };
         self.wake(&id, Some(&birth))?;
         Ok(id)

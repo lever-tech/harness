@@ -181,7 +181,7 @@ mod tests {
         let mut profile = lh_testkit::profile("fixture", "https://fixture.invalid/model");
         profile["model"]["media"] = json!(["application/pdf"]);
         lh_testkit::write(&config_path, lh_testkit::single(profile));
-        let config = Config::load(&config_path, None).unwrap();
+        let config = Config::load(&config_path, None, None).unwrap();
         let clock = Clock::test(None);
         Settings {
             servers: std::sync::Arc::new(Servers::configured(clock.clone(), &config)),

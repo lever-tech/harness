@@ -77,7 +77,7 @@ impl Fixture {
                 "profiles": {"fixture": p},
             }),
         );
-        let mut config = Config::load(&path, None).unwrap();
+        let mut config = Config::load(&path, None, None).unwrap();
         let mut variables: Vec<_> = std::env::vars_os().collect();
         variables.extend(
             env.iter()
@@ -479,7 +479,7 @@ fn failing_stdio_server_is_not_spawned_twice_on_tool_call() {
         }),
     );
 
-    let config = Config::load(&path, None).unwrap();
+    let config = Config::load(&path, None, None).unwrap();
     let clock = Clock::test(None);
     let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
     let workers = Host::new(config, root.path(), &opening[0], clock);
@@ -553,7 +553,7 @@ fn stdio_server_rejecting_initialize_with_jsonrpc_error_is_not_spawned_twice() {
         }),
     );
 
-    let config = Config::load(&path, None).unwrap();
+    let config = Config::load(&path, None, None).unwrap();
     let clock = Clock::test(None);
     let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
     let workers = Host::new(config, root.path(), &opening[0], clock);

@@ -64,6 +64,7 @@ fn set(session: &str, key: u64, profile: Option<&str>, word: Option<&str>) -> Up
         profile: profile.map(str::to_owned),
         shell,
         switch: None,
+        model: None,
     }
 }
 
@@ -226,6 +227,89 @@ fn a_command_line_changes_the_session_before_its_prompt_or_sends_nothing() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["model"], "n");
     assert_eq!(requests[0]["reasoning_effort"], "low");
+}
+
+/// A model named on the command line is the record the session runs on: a
+/// new session is made on it, one that names it after the fact changes to
+/// it, and a name the file has no model of is refused before a prompt goes.
+#[test]
+fn a_model_named_on_the_command_line_is_the_one_the_session_runs_on() {
+    let provider = Peer::start(vec![
+        response(&chat(None)),
+        response(&chat(None)),
+        response(&chat(None)),
+        response(&chat(None)),
+    ]);
+    let root = tempdir();
+    write(
+        &root.path().join("config.json"),
+        json!({
+            "default": "fixture",
+            "models": {
+                "own": {"id": "own-id", "provider": {"endpoint": &provider.url}},
+                "big": {"id": "big-id", "provider": {"endpoint": &provider.url}},
+            },
+            "profiles": {"fixture": {"model": "models/own", "shells": default_shell(sh())}},
+        }),
+    );
+    let (owner, client) = Owner::start(root.path());
+    drop(client);
+
+    let run = |session: &str, words: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lh"));
+        command.args([
+            "run",
+            "--state-dir",
+            owner.state.to_str().unwrap(),
+            "--session",
+            session,
+        ]);
+        command.args(["--prompt", "go"]).args(words);
+
+        command.output().unwrap()
+    };
+    let made = |output: &std::process::Output| {
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .find_map(|line| line.strip_prefix("session ").map(str::to_owned))
+            .expect("session id on stderr")
+    };
+
+    // A name the file has no model of is refused, loudly, and no prompt goes.
+    let refused = run("new", &["--model", "nope"]);
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{said}");
+    assert!(said.contains("UnknownModel"), "{said}");
+    let offered = (said.lines())
+        .find_map(|line| line.trim().strip_prefix("models: "))
+        .unwrap_or_default();
+    assert!(offered.contains("own") && offered.contains("big"), "{said}");
+
+    // A new session is made on the model named, and one that names none
+    // runs the model its profile names.
+    let paired = run("new", &["--model", "big"]);
+    lh_testkit::succeeded(&paired);
+    let session = made(&paired);
+    let plain = run("new", &[]);
+    lh_testkit::succeeded(&plain);
+
+    // A session that names it after the fact runs it from the next prompt,
+    // by the whole name the file writes it as.
+    let changed = run(&session, &["--model", "models/big"]);
+    lh_testkit::succeeded(&changed);
+
+    // A model named for one run does not outlast another profile: the same
+    // profile again is back to the model it names.
+    let back = run(&session, &["--profile", "fixture"]);
+    lh_testkit::succeeded(&back);
+
+    drop(owner);
+    let requests: Vec<Value> = provider.finish().iter().map(body).collect();
+    let models: Vec<&str> = requests
+        .iter()
+        .map(|request| request["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(models, ["big-id", "own-id", "big-id", "own-id"]);
 }
 
 #[test]

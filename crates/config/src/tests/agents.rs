@@ -26,12 +26,18 @@ fn listed(profiles: &str) -> Tree {
 
 /// The profiles of `tree`, with the built-in prompts.
 fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
-    Config::parse(Path::new("/home/config.yaml"), tree, requested, |_| {
-        Ok(Prompts {
-            compact: "Summarize.".into(),
-            ..Default::default()
-        })
-    })
+    Config::parse(
+        Path::new("/home/config.yaml"),
+        tree,
+        requested,
+        None,
+        |_| {
+            Ok(Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
+        },
+    )
 }
 
 /// The tree's `home` profile.

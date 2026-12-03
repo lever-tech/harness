@@ -181,6 +181,7 @@ fn created(inbox: &Sender<Post>, id: Option<&str>) -> String {
         profile: "default".into(),
         shells: Vec::new(),
         reply: sender.into(),
+        model: None,
     };
     inbox.send(create).ok().unwrap();
 

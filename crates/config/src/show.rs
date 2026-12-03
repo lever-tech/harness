@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, path::Path};
 pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result<String> {
     let (_, selected) = read::select(tree, Some(&cfg.name))?;
     let p = read::profile(tree, selected.at)?;
-    let m = read::model_record(tree, &p)?;
+    let m = read::model_record(tree, &p, None)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
     let root = home(&cfg.path);
     let prefix = root.rfind('/').map_or("", |end| &root[..=end]);

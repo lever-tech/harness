@@ -97,7 +97,7 @@ fn run() -> Result<()> {
         Some(path) => path,
         None => Paths::discover()?.config,
     };
-    let cfg = Config::load(&path, profile_name.as_deref())?;
+    let cfg = Config::load(&path, profile_name.as_deref(), None)?;
     let clock = Clock::from_env();
     let flag = Flag::new(false);
     let messages = vec![

@@ -291,7 +291,7 @@ mod tests {
         let config_path = path.join("config.yaml");
         let profile = lh_testkit::profile("fixture", "https://fixture.invalid/model");
         lh_testkit::write(&config_path, lh_testkit::single(profile));
-        let config = lh_host::config::Config::load(&config_path, None).unwrap();
+        let config = lh_host::config::Config::load(&config_path, None, None).unwrap();
         let clock = lh_host::clock::Clock::test(None);
         Arc::new(Settings {
             servers: Arc::new(lh_host::mcp::Servers::configured(clock.clone(), &config)),

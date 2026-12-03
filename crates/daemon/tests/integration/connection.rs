@@ -106,6 +106,7 @@ impl Stage {
             profile: "test".into(),
             directory: String::new(),
             shells: Vec::new(),
+            model: None,
         });
         let Down::Created { tag: 1, session } = self.down.try_recv().unwrap() else {
             panic!("created")
@@ -158,6 +159,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
             profile: "ignored".into(),
             directory: String::new(),
             shells: Vec::new(),
+            model: None,
         });
         assert!(stage.registry.host().started.is_empty());
     }
@@ -516,6 +518,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         profile: None,
         shell: None,
         switch: None,
+        model: None,
     });
     stage.take(Up::Set {
         tag: 11,
@@ -525,6 +528,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         profile: None,
         shell: None,
         switch: None,
+        model: None,
     });
     let inputs: Vec<_> = stage.registry.host().mail[&session]
         .try_iter()
@@ -576,7 +580,8 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
             name: "shell".into(),
             words: words.iter().map(|word| (*word).to_owned()).collect(),
         }),
-        switch: Some(off.clone()),
+        switch: Some(Box::new(off.clone())),
+        model: None,
     };
     stage.take(moved(12, &["/srv"]));
     stage.take(moved(13, &["a\0b"]));
@@ -679,6 +684,7 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
         profile: "no".into(),
         directory: String::new(),
         shells: Vec::new(),
+        model: None,
     });
     let Post::Create {
         id: None,
@@ -768,6 +774,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         profile: "default".into(),
         directory: String::new(),
         shells: Vec::new(),
+        model: None,
     });
     let Down::Created { session, .. } = heard(&down) else {
         panic!("created")
@@ -858,6 +865,7 @@ fn a_new_session_carries_its_directory_and_where_each_shell_runs() {
             (Some("box".to_owned()), "/tmp".into()),
         ],
         auto: false,
+        model: None,
     });
 
     let Post::Create {
@@ -903,6 +911,7 @@ fn attendance(attended: bool) {
         directory: String::new(),
         shells: Vec::new(),
         auto: false,
+        model: None,
     });
     assert!(matches!(
         posts.try_recv().unwrap(),
@@ -1315,6 +1324,7 @@ fn fork_and_restore_deliver_briefs_strictly_before_reply() {
         directory: String::new(),
         shells: Vec::new(),
         auto: false,
+        model: None,
     });
     let root = loop {
         if let Down::Created { tag: 1, session } = heard(&down) {
