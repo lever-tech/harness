@@ -372,6 +372,115 @@ test('an outage is retried eight times, the person asked, then slowly for half a
   transport.close();
 });
 
+test('a loss the page is told of is one attempt: a reconnect asked for then waits for the retry', async () => {
+  const clock = fakeClock();
+  const lost = [];
+  let opens = 0;
+  let asks = 0;
+
+  const transport = new Transport({
+    base: new URL('http://127.0.0.1:10804/k/'),
+    lineLimit: 64,
+    // A browser refuses a call made on the wrong receiver in the turn it is
+    // made: no promise, no stream, and the loss is known at once.
+    fetch: () => {
+      opens += 1;
+
+      throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+    },
+    timers: clock.timers,
+    random: () => 'r',
+    hooks: {
+      onLost: ({ kind, attempt }) => {
+        lost.push([kind, attempt]);
+
+        // The coordinator's `reconnect`, which the page acts on for every
+        // answer it renders while offline. Bounded here so an unbounded
+        // transport fails this test instead of hanging it.
+        if (asks < 3) {
+          asks += 1;
+          transport.reconnect();
+        }
+      },
+    },
+  });
+
+  transport.start();
+  await clock.settle();
+
+  assert.equal(opens, 1, 'one attempt per loss, whatever the page asks for while it is told');
+  assert.deepEqual(lost, [['broken', 0]], 'the page hears of the loss once');
+  assert.equal(clock.nextDelay(), 500, 'the retry is the transport\'s, at its own backoff');
+
+  await clock.advance(500);
+
+  assert.equal(opens, 2, 'the scheduled retry is the next attempt, and nothing else is');
+
+  transport.reconnect({ manual: true });
+
+  assert.equal(opens, 3, 'a person\'s reconnect opens at once');
+
+  transport.close();
+});
+
+test('a ladder that is spent is a person\'s to restart, never a page\'s to spin', async () => {
+  const clock = fakeClock();
+  let opens = 0;
+  let asks = 0;
+
+  const transport = new Transport({
+    base: new URL('http://127.0.0.1:10804/k/'),
+    lineLimit: 64,
+    fetch: () => {
+      opens += 1;
+
+      throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+    },
+    timers: clock.timers,
+    random: () => 'r',
+    hooks: {
+      onLost: () => {
+        // The page answers a loss by asking for a connection again, bounded
+        // here so that a ladder walked past fails this test instead of
+        // hanging it.
+        if (asks < 2) {
+          asks += 1;
+          transport.reconnect();
+        }
+      },
+    },
+  });
+
+  transport.start();
+  await clock.settle();
+
+  // Every attempt the ladder has: the burst, then the slow ones, and one
+  // more timer for each, until it arms none.
+  const bound = RETRY_LIMIT + 60 + 1;
+
+  for (let step = 0; step < bound && clock.nextDelay() !== null; step += 1) {
+    await clock.advance(clock.nextDelay());
+  }
+
+  assert.equal(clock.pending(), 0, 'the ladder is spent');
+  assert.equal(opens, 1 + RETRY_LIMIT + 60, 'every attempt of it was made');
+
+  const spent = opens;
+
+  asks = 0;
+  transport.reconnect();
+  await clock.settle();
+
+  assert.equal(opens, spent, 'no attempt follows a spent ladder, however often the page asks');
+
+  transport.reconnect({ manual: true });
+  await clock.settle();
+
+  assert.equal(opens, spent + 1, 'a person\'s reconnect opens all the same');
+
+  transport.close();
+});
+
 test('only a coordinator that says online resets the outage burst', async () => {
   const clock = fakeClock();
   const delays = [];

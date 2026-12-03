@@ -135,8 +135,10 @@
               src = pkgs.lib.fileset.toSource {
                 root = ./.;
                 fileset = pkgs.lib.fileset.unions [
+                  ./crates/web/site/link.mjs
                   ./crates/web/site/reveal.mjs
                   ./crates/web/site/transport.mjs
+                  ./crates/web/tests/link.test.mjs
                   ./crates/web/tests/reveal.test.mjs
                   ./crates/web/tests/transport.test.mjs
                 ];
@@ -146,6 +148,7 @@
               nativeBuildInputs = [ pkgs.nodejs ];
             } ''
               node --test \
+                ${src}/crates/web/tests/link.test.mjs \
                 ${src}/crates/web/tests/reveal.test.mjs \
                 ${src}/crates/web/tests/transport.test.mjs
               touch $out
