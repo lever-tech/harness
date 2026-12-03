@@ -149,6 +149,27 @@ summary .head,
 .unfold .n { color: var(--lv-ask); }
 #new-session-corner:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
 
+/* ---- a step to the session either side ----
+   The pair stands in the pane's top corner, against `.latest` in its bottom one,
+   and is the pointer's way to the step the hotkeys and the palette already take:
+   two chevrons on the pane's own ground, so no word of the transcript stands
+   under them. They are drawn while a pointer is on the pane or one of them holds
+   the caret — nothing of them appears at rest — and the phone has no pair: there
+   a swipe is that way. */
+.stepper {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  z-index: 2;
+  display: flex;
+  background: var(--lv-pane);
+  opacity: 0;
+}
+
+.stepper .icon { pointer-events: none; }
+main:hover .stepper, .stepper:focus-within { opacity: 1; }
+main:hover .stepper .icon, .stepper:focus-within .icon { pointer-events: auto; }
+
 /* A session with nothing said: the mark in the middle of the page. */
 .empty { display: none; flex: 1; align-items: center; justify-content: center; color: var(--lv-rule-control); }
 .empty .mark { width: 128px; height: 128px; }
@@ -710,6 +731,7 @@ summary:hover,
   .copy-button { opacity: 1; pointer-events: auto; }
   .dock { padding: 0; }
   .spine { display: none !important; }
+  .stepper { display: none; }
   .pick li { column-gap: 16px; }
   .pick .key { display: none; }
 

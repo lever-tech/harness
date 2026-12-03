@@ -12,6 +12,7 @@ import { PaletteView } from './views/palette.mjs';
 const DRAFTS_KEY = `lh.drafts.v1:${location.pathname}`;
 const THEME_KEY = 'lh.theme.v1';
 const GROUND_KEY = 'lh.ground.v1';
+const LAYOUT_KEY = 'lh.layout.v1';
 const RAIL_KEY = 'lh.rail.v1';
 const SIGHT_FLOOR_MS = 200;
 const SIGHT_CEILING_MS = 1000;
@@ -105,6 +106,9 @@ const dom = {
   unfold: byId('unfold'),
   unfoldAsks: byId('unfold-asks'),
   newSessionCorner: byId('new-session-corner'),
+  stepper: byId('session-stepper'),
+  stepPrev: byId('session-prev'),
+  stepNext: byId('session-next'),
   railStrip: byId('rail-strip'),
   viewportWrap: byId('viewport-wrap'),
   transcript: byId('transcript'),
@@ -345,6 +349,27 @@ function applyGround(mode) {
 }
 
 /**
+ * Sets the frame: the compact one, where the panes are one ground edge to edge,
+ * or islands, where each pane carries its own edge and the frame keeps the gap
+ * between them. The sheet draws it; this is the one place the attribute is
+ * written, and its cache is why the first frame is right.
+ */
+function applyLayout(mode) {
+  const islands = mode === 'islands';
+
+  if (islands) document.documentElement.dataset.layout = 'islands';
+  else delete document.documentElement.dataset.layout;
+
+  try {
+    if (islands) localStorage.setItem(LAYOUT_KEY, 'islands');
+    else localStorage.removeItem(LAYOUT_KEY);
+  } catch {
+    // As for the theme: the frame holds for this page, and the server keeps the
+    // choice.
+  }
+}
+
+/**
  * What the server says the page's settings are, or null where it did not say:
  * a page that cannot read them is drawn as its device's copy has it, which is
  * the same page, one choice behind.
@@ -370,9 +395,10 @@ async function readPreferences() {
 }
 
 /**
- * The settings as the server has them, drawn: the theme and the ground on the
- * root, and the title mode in the list. The server's answer wins over this
- * device's copy, which is only what the page is painted with before it comes.
+ * The settings as the server has them, drawn: the theme, the ground and the
+ * frame on the root, and the title mode in the list. The server's answer wins
+ * over this device's copy, which is only what the page is painted with before
+ * it comes.
  */
 function applyPreferences(settings) {
   preferences = settings;
@@ -383,6 +409,7 @@ function applyPreferences(settings) {
 
   applyTheme(values.theme ?? 'system');
   applyGround(values.ground ?? 'solid');
+  applyLayout(values.layout ?? 'compact');
   sidebarView.setTitleMode(values.title ?? 'name');
 }
 
@@ -599,11 +626,7 @@ const paletteView = new PaletteView(dom, {
   onRunCommand: (name, arg) => dispatch({ type: 'run', name, arg }),
   onSelectSession: (id) => selectSession(id),
   onNewSession: () => startNewSession(),
-  onStepSession: (way) => {
-    const next = neighbor(state?.sessions, state?.selected, way);
-
-    if (next !== null) selectSession(next.id);
-  },
+  onStepSession: (way) => stepSession(way),
   onNextPrompt: () => transcriptView.jumpPrompt('next'),
   onPreviousPrompt: () => transcriptView.jumpPrompt('prev'),
   onFoldAll: () => transcriptView.setAllFolds(false),
@@ -710,6 +733,29 @@ function selectSession(id) {
   }
   dispatch({ type: 'select', session: id });
   focusConversation();
+}
+
+/**
+ * The one step to the session beside this one, in the order the list keeps it:
+ * what the hotkeys, the palette's two rows and the pane's own pair all take.
+ * False where there is no other session to go to.
+ */
+function stepSession(way) {
+  const next = neighbor(state?.sessions, state?.selected, way);
+
+  if (next === null) return false;
+  selectSession(next.id);
+  return true;
+}
+
+/**
+ * What a step's control says under a pointer: where it goes, and the key that
+ * goes there.
+ */
+function nameStep(node, target, key) {
+  const title = target ? `${target.name || target.id} (${key})` : '';
+
+  if (node.title !== title) node.title = title;
 }
 
 /**
@@ -1138,6 +1184,15 @@ function draw() {
 
   sidebarView.render(state, refusals, drafts);
   paletteView.render(state);
+
+  // The step either side, named on its own control: the pair is drawn only
+  // where there is another session to go to.
+  const stepBack = neighbor(state?.sessions, state?.selected, 'prev');
+  const stepOn = neighbor(state?.sessions, state?.selected, 'next');
+
+  dom.stepper.hidden = stepBack === null || stepOn === null;
+  nameStep(dom.stepPrev, stepBack, 'alt+[');
+  nameStep(dom.stepNext, stepOn, 'alt+]');
   transcriptView.render(state, readMarkdown);
 
   const selected = state?.selected ?? null;
@@ -1169,6 +1224,8 @@ function reconnectNow() {
 
 dom.reconnect.addEventListener('click', reconnectNow);
 dom.navReconnect.addEventListener('click', reconnectNow);
+dom.stepPrev.addEventListener('click', () => stepSession('prev'));
+dom.stepNext.addEventListener('click', () => stepSession('next'));
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) transport?.resume();
@@ -1262,11 +1319,8 @@ document.addEventListener('keydown', (event) => {
   // Alt+[ and Alt+] step through the sessions.
   if (event.altKey && !event.ctrlKey && !event.metaKey && !typing) {
     if (event.key === ']' || event.key === '[') {
-      const next = neighbor(state?.sessions, state?.selected, event.key === ']' ? 'next' : 'prev');
-
-      if (next === null) return;
+      if (!stepSession(event.key === ']' ? 'next' : 'prev')) return;
       event.preventDefault();
-      selectSession(next.id);
       return;
     }
   }

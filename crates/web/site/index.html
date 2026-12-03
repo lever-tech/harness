@@ -69,6 +69,18 @@
       </button>
     </div>
 
+    <!-- The session either side of this one, in the order the list keeps it:
+         the pointer's way to the step the hotkeys and the palette already take.
+         Off the phone, where a swipe is that way. -->
+    <div class="stepper" id="session-stepper" hidden>
+      <button class="icon" id="session-prev" type="button" aria-label="previous session">
+        <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M8.5 3.5L5 7l3.5 3.5"/></svg>
+      </button>
+      <button class="icon" id="session-next" type="button" aria-label="next session">
+        <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M5.5 3.5L9 7l-3.5 3.5"/></svg>
+      </button>
+    </div>
+
     <!-- Nothing said yet: the mark, and the composer where it will stay. -->
     <div class="empty" id="empty">
       <svg class="mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/></svg>

@@ -193,6 +193,47 @@ main {
    drawn outside it would be clipped away, so the caret's is drawn inside. */
 #rail-strip:focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
 
+/* ---- layout mode: islands ----
+   The compact frame above is one ground, edge to edge, and the line at the
+   sidebar's edge is the resize affordance alone. With `data-layout="islands"`
+   on the root the same geometry is drawn as panes standing in that ground: the
+   frame keeps `--lv-island-gap` on every outer edge and between the two panes,
+   and each pane carries its own 1px edge, so a seam is owned by the box it
+   belongs to and nothing is drawn as an orphan hairline.
+   What shows through the gaps is the ground: `#app` paints nothing, so it is
+   `body`'s `--lv-pane` — and under `data-ground="clear"`, the host's wallpaper,
+   with the borders carrying the whole separation.
+   The mode is additive: a window that never sets the attribute runs the compact
+   frame above, untouched. It stops at the phone's breakpoint, which is
+   app.css's `(max-width: 720px)` block — the pair to this number — where the
+   frame is one column edge to edge and there is nothing left to island. */
+@media (min-width: 721px) {
+  :root[data-layout="islands"] #app {
+    padding: var(--lv-island-gap);
+    gap: var(--lv-island-gap);
+  }
+
+  /* Folded, the rail's track is 0 wide and a gap is still placed beside it: the
+     gap goes, and the pane keeps the frame's margin on all four sides. */
+  :root[data-layout="islands"] #app[data-fold="folded"] { gap: 0; }
+
+  :root[data-layout="islands"] #sidebar,
+  :root[data-layout="islands"] main {
+    border: 1px solid var(--lv-rule);
+    border-radius: var(--lv-r-inner);
+  }
+
+  /* The pane's edge is its own border now, so the affordance's hairline has no
+     work left: it would draw a second line one pixel inside the first. */
+  :root[data-layout="islands"] #sidebar::after { content: none; }
+
+  /* Reaching for the edge says so on the edge the person is pulling. */
+  :root[data-layout="islands"] #sidebar:has(#rail-strip:is(:hover, :focus-visible)),
+  :root[data-layout="islands"] #app[data-resizing="true"] #sidebar {
+    border-right-color: var(--lv-rule-hi);
+  }
+}
+
 /* ---- the dock ----
    The dock stands over the pane's bottom edge rather than under the transcript:
    the transcript keeps the pane's whole height, so its scrollbar runs top to
