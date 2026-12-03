@@ -58,7 +58,7 @@ fn arguments(
     args: &lh_core::conversation::McpArguments,
     loads: &[Load],
 ) -> Result<Option<Map<String, Value>>> {
-    let Some(name) = args.load.as_deref() else {
+    let Some(name) = args.from.as_deref() else {
         return Ok(args.arguments.clone());
     };
     let input = output::input(settings, loads, "arguments")?.ok_or(Error::new("MissingLoad"))?;
@@ -66,7 +66,7 @@ fn arguments(
     match lh_core::json::strict(&bytes) {
         Ok(Value::Object(arguments)) => Ok(Some(arguments)),
         _ => Err(Error::new("InvalidArguments").with(Fact::Reason(format!(
-            "load {name:?} must hold the arguments as one JSON object"
+            "{name:?} must hold the arguments as one JSON object"
         )))),
     }
 }

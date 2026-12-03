@@ -104,7 +104,7 @@ fn a_compacted_summary_does_not_send_its_thinking_back() {
         response(&thought("three", text("second"))),
         response(&chat(None)),
     ];
-    let (tmp, peer) = fixture(replies, json!({"compact_threshold":10000}));
+    let (tmp, peer) = fixture(replies, json!({"model":{"compact_threshold":10000}}));
     lh_testkit::succeeded(&run_in(tmp.path()));
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);

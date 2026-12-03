@@ -485,7 +485,7 @@ fn the_owner_offers_each_profile_with_what_a_session_of_it_starts_with() {
     let mut profile = profile("m", &provider.url);
     profile["model"]["efforts"] = json!(["low", "high"]);
     profile["effort"] = json!("high");
-    profile["compact_threshold"] = json!(8000);
+    profile["model"]["compact_threshold"] = json!(8000);
     profile["shells"] = json!([shell_entry("shell", sh()), shell_entry("box", sh())]);
     write(&root.path().join("config.json"), single(profile));
     let (_owner, mut connection) = Owner::start(root.path());

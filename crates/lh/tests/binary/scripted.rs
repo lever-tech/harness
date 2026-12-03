@@ -385,7 +385,7 @@ pub(super) fn configure(root: &Path, endpoint: &str) {
     // window: 1.1k of 8k here, a reply this fixture never
     // reaches, so no compaction runs; the compaction tests set
     // their own.
-    profile["compact_threshold"] = json!(8000);
+    profile["model"]["compact_threshold"] = json!(8000);
     write(&dir.join("config.yaml"), lh_testkit::single(profile));
 }
 /// A rule for the commands these tests send: a plain command with plain
