@@ -31,6 +31,15 @@ is refused at its key's line; required fields are refused at the record's line.
 lh inherits and merges nothing: a record is complete as written.
 Omitted fields use constants, not the starter.
 
+A root key is one lh reads (the tables below), a file an include brings
+in, or a namespace of entries, which a name in this file reaches or does
+not: `servers: {slack: ...}` is read because a profile says
+`mcp: [servers/slack]`, and a map nothing names is where an anchor's fields
+wait to be taken with `<<`. A key that is neither, or that holds a value
+where entries belong, is refused at its line with the key it was probably
+meant to be: a `profile:` for `profiles:` would otherwise quietly hide every
+entry under it.
+
 ```yaml
 providers:
   local: {endpoint: http://127.0.0.1:8080/v1/chat/completions}
@@ -42,7 +51,27 @@ profiles:
 
 Choose `--profile NAME`, else the root `default`, else the only listed profile.
 An explicit profile can also name an entry outside `profiles`. Listed names omit
-`profiles` components: `crew/profiles/lead` is `crew/lead`. Agent names are entry
+`profiles` components: `crew/profiles/lead` is `crew/lead`.
+
+A profile is a role; a model is what it runs on, and the two are written apart.
+A profile that names no `model` runs on the one `default` names, so one file
+holds the roles and the models they take:
+
+```yaml
+default: {profile: builder, model: models/strong}
+models:
+  strong: {id: gpt-6.1, provider: providers/openai, efforts: [low, high], default_effort: high}
+  cheap: {id: gpt-6.1-mini, provider: providers/openai, efforts: [low, high], default_effort: low}
+profiles:
+  builder: {effort: [high, low]}
+```
+
+`effort` on a profile is a preference, in order: the session takes the first
+effort the model offers, so a role is valid against every model. A profile that
+prefers none takes the model's `default_effort`, and a model that names none
+leaves the effort to the wire. How full a window may be before compaction, and
+`efforts` itself, are the model's: one model states them once, for every role
+that runs on it. Agent names are entry
 paths or listed short names, counted from the file writing them. An `agents`
 entry may also be `{profile, name}`: the profile it names, started under a name
 of this profile's own, which is all this profile's model is told, calls, and

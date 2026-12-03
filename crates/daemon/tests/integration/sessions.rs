@@ -231,15 +231,15 @@ fn delegate(
     answer: &str,
     wait: Value,
     command: &str,
-    load: &str,
+    read: &str,
 ) -> (Captured, Vec<Value>) {
     let parent = Peer::start(vec![
         agent(
             "send",
-            json!({"name":"review","profile":"reviewer","prompt":"review it"}),
+            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
         ),
         agent("wait", wait),
-        reply("loaded", "shell", json!({"command":command,"load":load})),
+        reply("loaded", "shell", json!({"command":command,"read":read})),
         response(&chat(None)),
     ]);
     let child = Peer::start(vec![says(answer)]);
@@ -276,7 +276,7 @@ fn object(root: &Path, value: &Value) -> String {
 #[test]
 fn send_and_wait_put_child_answer_in_parent_context() {
     let root = tempdir();
-    let wait = json!({"wait":["review"],"store":"answer"});
+    let wait = json!({"action": "wait", "names": ["review"],"store":"answer"});
     let (last, parent_records) = delegate(root.path(), "child answer", wait, "cat", "answer");
 
     let wait_content = tool_result(&last, "wait");
@@ -324,9 +324,9 @@ fn stop_parent_releases_agent_wait_without_waiting_for_child() {
     let parent = Peer::start(vec![
         agent(
             "send",
-            json!({"name":"review","profile":"reviewer","prompt":"review"}),
+            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review"}),
         ),
-        agent("wait", json!({"wait":["review"]})),
+        agent("wait", json!({"action": "wait", "names": ["review"]})),
     ]);
     let (started, connected) = mpsc::channel();
     let (release, held) = mpsc::channel();
@@ -368,7 +368,7 @@ fn denied_profile_is_a_tool_error() {
     let parent = Peer::start(vec![
         agent(
             "send",
-            json!({"name":"review","profile":"blocked","prompt":"review"}),
+            json!({"action": "send", "name":"review","profile":"blocked","prompt":"review"}),
         ),
         response(&chat(None)),
     ]);
@@ -404,9 +404,14 @@ fn addressed_agent_load_is_appended_to_the_child_prompt() {
             1,
             "send",
             "agent",
-            json!({"name":"review","profile":"reviewer","prompt":"review it","load":"notes"})
+            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it","attach":"notes"})
         ),
-        tool_call(2, "wait", "agent", json!({"wait":["review"]})),
+        tool_call(
+            2,
+            "wait",
+            "agent",
+            json!({"action": "wait", "names": ["review"]})
+        ),
     ]);
     let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let child = Peer::start(vec![response(&chat(None))]);
@@ -439,9 +444,9 @@ fn a_shadowed_agent_name_starts_the_profile_it_shadows() {
     let parent = Peer::start(vec![
         agent(
             "send",
-            json!({"name":"review","profile":"builder","prompt":"review it"}),
+            json!({"action": "send", "name":"review","profile":"builder","prompt":"review it"}),
         ),
-        agent("wait", json!({"wait":["review"]})),
+        agent("wait", json!({"action": "wait", "names": ["review"]})),
         response(&chat(None)),
     ]);
     let child = Peer::start(vec![says("child answer")]);
@@ -509,7 +514,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
             1,
             "send",
             "agent",
-            json!({"name":"review","profile":"reviewer","prompt":"review","load":"notes"})
+            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review","attach":"notes"})
         ),
     ]);
     let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
@@ -665,7 +670,7 @@ fn a_shell_moves_from_where_it_runs_and_back_to_where_it_ran() {
 fn oversized_unstored_child_answer_is_cut_and_loadable_by_number() {
     let root = tempdir();
     let big = big("MARK");
-    let wait = json!({"wait":["review"]});
+    let wait = json!({"action": "wait", "names": ["review"]});
     let (last, records) = delegate(root.path(), &big, wait, "grep -c MARK_MIDDLE", "1");
 
     let wait_content = tool_result(&last, "wait");
@@ -688,7 +693,7 @@ fn oversized_unstored_child_answer_is_cut_and_loadable_by_number() {
 fn wait_store_on_oversized_child_answer_shows_cut_guidance_and_stores_exact_bytes() {
     let root = tempdir();
     let big = big("MARK");
-    let wait = json!({"wait":["review"],"store":"big"});
+    let wait = json!({"action": "wait", "names": ["review"],"store":"big"});
     let (last, records) = delegate(root.path(), &big, wait, "grep -c MARK_END", "big");
 
     let wait_content = tool_result(&last, "wait");
@@ -717,25 +722,31 @@ fn multi_child_wait_exposes_parts_and_respects_known_given() {
     let replies = [
         agent(
             "send_a",
-            json!({"name":"alpha","profile":"a_prof","prompt":"check alpha"}),
+            json!({"action": "send", "name":"alpha","profile":"a_prof","prompt":"check alpha"}),
         ),
         agent(
             "send_b",
-            json!({"name":"beta","profile":"b_prof","prompt":"check beta"}),
+            json!({"action": "send", "name":"beta","profile":"b_prof","prompt":"check beta"}),
         ),
-        agent("wait_both", json!({"wait":["alpha","beta"]})),
+        agent(
+            "wait_both",
+            json!({"action": "wait", "names": ["alpha","beta"]}),
+        ),
         reply(
             "load_a",
             "shell",
-            json!({"command": "cat", "load": "2/alpha"}),
+            json!({"command": "cat", "read": "2/alpha"}),
         ),
         reply(
             "load_b",
             "shell",
-            json!({"command": "grep -c BETA_END", "load": "2/beta"}),
+            json!({"command": "grep -c BETA_END", "read": "2/beta"}),
         ),
-        agent("wait_again", json!({"wait":["alpha","beta"]})),
-        agent("stop_idle", json!({"name":"alpha","stop":true})),
+        agent(
+            "wait_again",
+            json!({"action": "wait", "names": ["alpha","beta"]}),
+        ),
+        agent("stop_idle", json!({"action": "stop", "name": "alpha"})),
         response(&chat(None)),
     ];
     let parent = Peer::serve(replies.len(), move |n, stream| {
@@ -826,11 +837,11 @@ fn wait_store_without_value_leaves_name_unbound_and_refuses_later_load() {
         let _ = stream.write_all(&child_reply);
     });
 
-    let wait = json!({"wait": ["review"], "timeout": 0, "store": "pending"});
+    let wait = json!({"action": "status", "names": ["review"], "store": "pending"});
     let parent = Peer::start(vec![
         agent(
             "send",
-            json!({"name":"review","profile":"reviewer","prompt":"work"}),
+            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"work"}),
         ),
         response(&chat(Some(json!([
             tool_call(0, "wait_now", "agent", wait),
@@ -838,10 +849,10 @@ fn wait_store_without_value_leaves_name_unbound_and_refuses_later_load() {
                 1,
                 "load_pending",
                 "shell",
-                json!({"command": "cat", "load": "pending"})
+                json!({"command": "cat", "read": "pending"})
             ),
         ])))),
-        agent("stop_child", json!({"name":"review","stop":true})),
+        agent("stop_child", json!({"action": "stop", "name": "review"})),
         response(&chat(None)),
     ]);
     let running = configured(
@@ -900,19 +911,22 @@ fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
     let replies = [
         agent(
             "send_a",
-            json!({"name":"alpha","profile":"a_prof","prompt":"go alpha"}),
+            json!({"action": "send", "name":"alpha","profile":"a_prof","prompt":"go alpha"}),
         ),
         agent(
             "send_b",
-            json!({"name":"beta","profile":"b_prof","prompt":"go beta"}),
+            json!({"action": "send", "name":"beta","profile":"b_prof","prompt":"go beta"}),
         ),
-        agent("wait_one", json!({"wait":["alpha","beta"]})),
+        agent(
+            "wait_one",
+            json!({"action": "wait", "names": ["alpha","beta"]}),
+        ),
         reply(
             "load_a",
             "shell",
-            json!({"command": "cat", "load": "2/alpha"}),
+            json!({"command": "cat", "read": "2/alpha"}),
         ),
-        agent("stop_b", json!({"name":"beta","stop":true})),
+        agent("stop_b", json!({"action": "stop", "name": "beta"})),
         response(&chat(None)),
     ];
     let parent = Peer::serve(replies.len(), move |n, stream| {
@@ -1047,15 +1061,15 @@ fn editing_config_does_not_affect_child_sessions() {
     let parent_peer = Peer::start(vec![
         agent(
             "send_1",
-            json!({"name": "review", "profile": "reviewer", "prompt": "first review"}),
+            json!({"action": "send", "name": "review", "profile": "reviewer", "prompt": "first review"}),
         ),
-        agent("wait_1", json!({"wait": ["review"]})),
+        agent("wait_1", json!({"action": "wait", "names": ["review"]})),
         response(&chat(None)),
         agent(
             "send_2",
-            json!({"name": "review", "prompt": "second review"}),
+            json!({"action": "send", "name": "review", "prompt": "second review"}),
         ),
-        agent("wait_2", json!({"wait": ["review"]})),
+        agent("wait_2", json!({"action": "wait", "names": ["review"]})),
         response(&chat(None)),
     ]);
     let child_peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);

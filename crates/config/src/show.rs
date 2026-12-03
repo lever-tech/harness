@@ -14,8 +14,8 @@ use std::{collections::BTreeMap, path::Path};
 /// constants say `default`; unset and empty defaults are omitted.
 pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result<String> {
     let (_, selected) = read::select(tree, Some(&cfg.name))?;
-    let p = Record::read(tree, selected.at, schema::PROFILE)?;
-    let m = Record::read(tree, p.need("model")?, schema::MODEL)?;
+    let p = read::profile(tree, selected.at)?;
+    let m = read::model_record(tree, &p)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
     let root = home(&cfg.path);
     let prefix = root.rfind('/').map_or("", |end| &root[..=end]);
@@ -97,7 +97,6 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         .collect();
     let values = json!({
         "description": profile.description,
-        "effort": profile.effort,
         "rules": rules,
         "compact": compact,
         "tool_descriptions": described,
@@ -105,7 +104,6 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "agents": agents,
         "mounts": mounts(false),
         "private_mounts": mounts(true),
-        "compact_threshold": profile.compact_threshold,
         "compact_reserve": profile.compact_reserve,
         "compaction": profile.compaction,
         "hidden": profile.hidden,
@@ -123,6 +121,8 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "cache_ttl": profile.effective_cache_ttl(),
         "extra_body": profile.extra_body,
         "efforts": profile.efforts,
+        "default_effort": profile.effort,
+        "compact_threshold": profile.compact_threshold,
     });
     rows(
         &mut out,
@@ -133,6 +133,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         &["provider"],
         prefix,
     );
+
     out += "  provider:\n";
     let dialect = (!profile.dialect.is_standard() || provider.get("dialect").is_some())
         .then_some(profile.dialect);
@@ -163,6 +164,17 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         &["model", "policy", "shells"],
         prefix,
     );
+    // What the preference came to, when the role wrote one: the model's own
+    // effort is a line of the model above.
+    if p.get("effort").is_some()
+        && let Some(effort) = profile.effort
+    {
+        out += &format!(
+            "effort: {}  # {}\n",
+            json!(effort),
+            origin(&p, "effort", prefix)
+        );
+    }
     for server in &profile.absent_servers {
         out += &format!("# {server}: absent\n");
     }

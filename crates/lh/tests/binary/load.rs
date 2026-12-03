@@ -57,7 +57,7 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
             assert!(
                 error
                     .display_detail()
-                    .contains("load \"own/missing.md\" cannot be read"),
+                    .contains("cannot read \"own/missing.md\""),
                 "{error}"
             );
             break;

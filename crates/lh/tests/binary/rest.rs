@@ -59,7 +59,7 @@ fn resting_run(stopped: bool) {
         let reply = match n {
             0 => chat(Some(agent(
                 "send",
-                json!({"name":"w","profile":"worker","prompt":"inspect"}),
+                json!({"action":"send","name":"w","profile":"worker","prompt":"inspect"}),
             ))),
             1 => {
                 at_answer.send(()).unwrap();
@@ -69,7 +69,7 @@ fn resting_run(stopped: bool) {
             2 => {
                 at_notice.send(()).unwrap();
                 lead_now.recv_timeout(HANG).unwrap();
-                chat(Some(agent("wait", json!({"wait":["w"]}))))
+                chat(Some(agent("wait", json!({"action":"wait","names":["w"]}))))
             }
             _ => chat(None).replace("finished", LAST),
         };

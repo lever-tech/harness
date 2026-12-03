@@ -1,0 +1,186 @@
+# Migration example for ~/.config/lh/config.yaml under the model axis
+# (wave3/config-tools). NOT applied to the live file: copy over only after
+# `lh config check` accepts it.
+#
+# What moved:
+#   - `compact_threshold` and `effort` are the model's: `default_effort` says
+#     what a role that asks for none runs at, `compact_threshold` how full its
+#     window may be. A profile that still writes `compact_threshold` is told
+#     where it went.
+#   - `effort` on a profile is an ordered *preference*: the first effort the
+#     model offers wins, so one role is valid against every model.
+#   - `default:` may name the model too: `{profile, model}`.
+#
+# Still to come (not in this tree): `--model NAME` on the CLI and
+# `children:` on a model, which replace the pinned one-line twins below.
+
+default: {profile: qwen, model: models/qwen3_8_flash_next}
+
+providers:
+  opencode:
+    endpoint: https://opencode.ai/zen/go/v1/chat/completions
+    api_key_command: systemd-creds --no-ask-password --user decrypt --name=opencode-go "$HOME/.local/state/harness/credentials/opencode-go.cred" -
+  strix:
+    # Plaintext HTTP over encrypted Nebula mesh (10.10.0.4); Gufo takes no API key.
+    endpoint: http://10.10.0.4:8080/v1/chat/completions
+    allow_http: true
+
+# One effort, one threshold per model: the roles below state neither.
+models:
+  deepseek_v4_1:
+    provider: providers/opencode
+    id: deepseek-v4.1-flash
+    context_tokens: 1000000
+    efforts: [default, low, high, max]
+    default_effort: max
+    compact_threshold: 393216
+    media: [image/png, image/jpeg, image/webp, image/gif]
+    cost:
+      input_usd_per_million: 0.15
+      output_usd_per_million: 0.6
+      cache_read_usd_per_million: 0.003
+  qwen3_8_flash_next:
+    provider: providers/strix
+    id: qwen3.8-flash-next
+    context_tokens: 262144
+    # Qwen 3.8's own chat template knows only these three (xhigh is its
+    # default); the engine folds the other names into them.
+    efforts: [low, medium, xhigh]
+    default_effort: medium
+    compact_threshold: 196608
+    media: [image/png, image/jpeg, image/webp, image/gif]
+    extra_body: {return_progress: true}
+  inkling_2_mini:
+    provider: providers/strix
+    id: inkling-2-mini
+    context_tokens: 262144
+    efforts: [default, minimal, low, medium, high, max]
+    default_effort: high
+    compact_threshold: 229376
+    media: [image/png, image/jpeg, image/webp, image/gif]
+    extra_body: {return_progress: true}
+  deepseek_v4_1_local:
+    provider: providers/strix
+    id: deepseek-v4.1-flash
+    context_tokens: 1048576
+    efforts: [default, low, high, max]
+    default_effort: max
+    compact_threshold: 393216
+    media: [image/png, image/jpeg, image/webp, image/gif]
+    extra_body: {return_progress: true}
+
+policies:
+  main:
+    shell: allow
+    agent: allow
+    mcp: allow
+  # Zero-noise guardrails for headless mutating workers: allow normal work,
+  # deny privileged, destructive-git, or external publish/push commands.
+  worker:
+    shell:
+      "(?s).*": allow
+      "(?s)(^|.*[;&|\\n])[ \\t]*(sudo|doas|nixos-rebuild|darwin-rebuild)([ \\t].*|$)": deny
+      "(?s)(^|.*[;&|\\n])[ \\t]*git[ \\t]+(-[^ \\t]+[ \\t]+([^ \\t]+[ \\t]+)?)*push([ \\t].*|$)": deny
+      "(?s)(^|.*[;&|\\n])[ \\t]*git[ \\t]+(-[^ \\t]+[ \\t]+([^ \\t]+[ \\t]+)?)*(reset[ \\t]+--hard|clean[ \\t]+-[a-zA-Z]*f)([ \\t].*|$)": deny
+      "(?s)(^|.*[;&|\\n])[ \\t]*(cargo|npm|pnpm|yarn)[ \\t]+publish([ \\t].*|$)": deny
+    agent: deny
+    mcp: deny
+  # Read-only worker guardrail: permits read-only analysis, `git clone` into
+  # `/tmp`, isolated `mktemp -d` probes, and `git checkout` inside temp repos,
+  # while denying repo commits/pushes/history rewrites and in-place edits.
+  readonly:
+    shell:
+      "(?s).*": allow
+      "(?s)(^|.*[;&|\\n])[ \\t]*(sudo|doas|nixos-rebuild|darwin-rebuild)([ \\t].*|$)": deny
+      "(?s)(^|.*[;&|\\n])[ \\t]*git[ \\t]+(-[^ \\t]+[ \\t]+([^ \\t]+[ \\t]+)?)*(add|commit|push|rebase|merge|cherry-pick|stash|apply)([ \\t].*|$)": deny
+      "(?s)(^|.*[;&|\\n])[ \\t]*git[ \\t]+(-[^ \\t]+[ \\t]+([^ \\t]+[ \\t]+)?)*(reset[ \\t]+--hard|clean[ \\t]+-[a-zA-Z]*f)([ \\t].*|$)": deny
+      "(?s)(^|.*[;&|\\n])[ \\t]*(sed|perl)[ \\t]+[^;&|\\n]*-i([ \\t]|[^a-zA-Z]|$)": deny
+      "(?s)(^|.*[;&|\\n])[ \\t]*(cargo|npm|pnpm|yarn)[ \\t]+publish([ \\t].*|$)": deny
+    agent: deny
+    mcp: deny
+
+# `long` was never selected, and `local` is the shell of every default, so
+# only the wide one is a record.
+shells:
+  wide: {command: [/bin/sh, -c], cwd: $target, target: $PWD, timeout_s: 900, output_bytes: 65536}
+
+# A shared base is a namespace nothing names: `lh config check` allows a map
+# at the root, and `<<` takes its fields where a record writes none of its own.
+governor_base: &governor
+  rules: [prompts/00-core.md, prompts/05-communication.md, prompts/20-governor.md]
+  mounts: {skills: skills}
+  private_mounts: {prompts: prompts}
+  policy: policies/main
+  shells: [{shell: shells/wide, name: shell}]
+  max_running_agents: 5
+
+profiles:
+  # The four frames as they were; the effort and the threshold are the
+  # model's now, so each is a model and a set of agents.
+  ds:
+    <<: *governor
+    model: models/deepseek_v4_1
+    agents:
+      - profiles/scout-deepseek
+      - profiles/builder-deepseek
+      - profiles/auditor
+  qwen:
+    <<: *governor
+    model: models/qwen3_8_flash_next
+    agents:
+      - profiles/scout
+      - profiles/builder
+      - profiles/auditor
+  inkling:
+    <<: *governor
+    model: models/inkling_2_mini
+    agents:
+      - profiles/scout-deepseek
+      - profiles/builder-deepseek
+      - profiles/auditor-deepseek
+  ds-local:
+    <<: *governor
+    model: models/deepseek_v4_1_local
+    agents:
+      - profiles/scout-deepseek
+      - profiles/builder-deepseek
+      - profiles/auditor-deepseek
+
+  # Roles: a preference the model's offer is weighed against, no model of
+  # their own, and no threshold (that is the model's).
+  scout: &scout
+    hidden: true
+    description: "Read-only empirical discovery; returns structured facts, file:line evidence, and unknowns."
+    effort: [low]
+    rules: [prompts/00-core.md, prompts/05-communication.md, prompts/20-scout.md]
+    policy: policies/readonly
+    shells: [{shell: shells/wide, name: shell}]
+
+  builder: &builder
+    hidden: true
+    description: "Implementation worker; executes bounded edits and assigned falsifiable checks."
+    effort: [medium, low]
+    rules: [prompts/00-core.md, prompts/05-communication.md, prompts/10-engineering.md, prompts/11-worker-loop.md]
+    policy: policies/worker
+    shells: [{shell: shells/wide, name: shell}]
+
+  auditor: &auditor
+    hidden: true
+    description: "Adversarial read-only verifier; audits diffs and checks against the brief and engineering invariants."
+    effort: [xhigh, high]
+    rules: [prompts/00-core.md, prompts/05-communication.md, prompts/10-engineering.md, prompts/20-auditor.md]
+    policy: policies/readonly
+    shells: [{shell: shells/wide, name: shell}]
+
+  # A role a frame needs on another model is one line: the role, and the model
+  # it names. `--model` replaces these when it lands.
+  scout-deepseek: {<<: *scout, model: models/deepseek_v4_1}
+  builder-deepseek: {<<: *builder, model: models/deepseek_v4_1}
+  auditor-deepseek: {<<: *auditor, model: models/deepseek_v4_1}
+
+  # Backward-compatible alias for external agy (`lh-executor` skill).
+  executor: {<<: *builder}
+
+# The old colors.background: text's background, which other roles inherit.
+theme:
+  text: {bg: '#000000'}

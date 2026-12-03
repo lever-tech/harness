@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 /// Calls a reply may hold; a reply with more is not answered.
 pub const CALL_LIMIT: usize = 16;
@@ -97,6 +97,8 @@ impl Call {
     /// model. `view` is an argument only where the model was offered it.
     pub(crate) fn arguments(&self, view: bool) -> std::result::Result<Arguments, String> {
         let mut fields = self.fields(&ARGUMENTS[..ARGUMENTS.len() - usize::from(!view)])?;
+        // `load` is what `read` was called: a call recorded then still runs.
+        let read = renamed(&mut fields, ["read", "load"])?;
         // Null is the same as leaving an argument out.
         let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
         let command = match take("command") {
@@ -115,13 +117,12 @@ impl Call {
             }
         };
         let timeout = timeout(take("timeout"))?;
-        let load = load(take("load"))?;
-        if command.is_none() && load.is_none() {
-            return Err("give command or load".into());
+        let read = read.map(|read| load(Some(read))).transpose()?.flatten();
+        if command.is_none() && read.is_none() {
+            return Err("give command to run, or read to return a value".into());
         }
-        if command.is_none() && timeout.is_some() {
-            return Err("timeout needs command".into());
-        }
+        // A read of a large value is bounded as a command is: a `timeout`
+        // beside `read` alone is the time the read may take.
         let store = store(take("store"))?;
         let view = match take("view") {
             None => false,
@@ -134,14 +135,17 @@ impl Call {
         Ok(Arguments {
             command,
             timeout,
-            load,
+            read,
             store,
             view,
         })
     }
-    /// The `mcp` arguments, or why the call cannot run.
+    /// The `mcp` arguments, or why the call cannot run: `server` alone
+    /// lists its tools, `tool` calls one, and `schema` describes it instead.
     fn mcp(&self) -> std::result::Result<McpArguments, String> {
         let mut fields = self.fields(&MCP_ARGUMENTS)?;
+        // `load` is what `from` was called: a call recorded then still runs.
+        let from = renamed(&mut fields, ["from", "load"])?;
         let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
         let server = match take("server") {
             Some(Value::String(server)) if server_named(&server) => server,
@@ -173,153 +177,119 @@ impl Call {
                 ));
             }
         };
-        if arguments.is_some() && tool.is_none() {
-            return Err("arguments need a tool to call: give tool too".into());
+        let from = from.map(|from| load(Some(from))).transpose()?.flatten();
+        let schema = match take("schema") {
+            None => false,
+            Some(Value::Bool(schema)) => schema,
+            Some(_) => return Err("schema must be true or false".into()),
+        };
+        if schema && (arguments.is_some() || from.is_some()) {
+            return Err("schema describes a tool instead of calling it: \
+                        give arguments or from without it"
+                .into());
         }
-        let load = load(take("load"))?;
-        if load.is_some() && arguments.is_some() {
-            return Err("load and arguments do not go together: load holds the arguments".into());
+        if (arguments.is_some() || from.is_some()) && tool.is_none() {
+            return Err("arguments and from name a tool's own: give tool too".into());
         }
-        if load.is_some() && tool.is_none() {
-            return Err("load holds a tool's arguments here: give tool too. To read a stored output, give load alone to a tool that takes command".into());
+        if from.is_some() && arguments.is_some() {
+            return Err("from and arguments do not go together: from holds the arguments".into());
         }
         Ok(McpArguments {
             server,
             tool,
             arguments,
-            load,
+            from,
+            schema,
             timeout: timeout(take("timeout"))?,
             store: store(take("store"))?,
         })
     }
-    /// The `agent` arguments, or why the call cannot run: `wait` waits (on
-    /// `name` too, when given), `stop` stops, else it sends `prompt` to the
-    /// child `name`.
+    /// The `agent` arguments, or why the call cannot run. One `action`
+    /// says what the call does, and each action takes its own fields: no
+    /// other combination of fields means anything.
     fn agent(&self) -> std::result::Result<AgentArguments, String> {
         let mut fields = self.fields(&AGENT_ARGUMENTS)?;
+        // `load` is what `attach` was called: a call recorded then still runs.
+        let attach = renamed(&mut fields, ["attach", "load"])?;
         let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
-        let (wait, stop, timeout) = (take("wait"), take("stop"), take("timeout"));
-        let (name, profile, prompt, load) =
-            (take("name"), take("profile"), take("prompt"), take("load"));
-        let store = store(take("store"))?;
-        let child = |name: Option<Value>| match name {
-            Some(Value::String(name)) if child_named(&name) => Ok(name),
-            None => Err("name is missing: give the child's name".to_string()),
-            Some(other) => Err(format!(
-                "name must be 1 to 64 of A-Z a-z 0-9 _ -, not {}",
-                text::prefix(&other.to_string(), 80)
-            )),
+        let action = match take("action") {
+            Some(Value::String(action)) => action,
+            None => {
+                return Err(format!(
+                    "action is missing: give one of {}",
+                    ACTIONS.join(", ")
+                ));
+            }
+            Some(other) => {
+                return Err(format!(
+                    "action must be one of {}, not {}",
+                    ACTIONS.join(", "),
+                    kind(&other)
+                ));
+            }
         };
-        let alone = |field: &str, others: &[(&str, &Option<Value>)]| match others
+        let takes = ACTIONS_FIELDS
             .iter()
-            .find(|(_, value)| value.is_some())
+            .find(|(name, _)| *name == action)
+            .map(|(_, takes)| *takes)
+            .ok_or_else(|| {
+                format!(
+                    "action must be one of {}, not \"{action}\"",
+                    ACTIONS.join(", ")
+                )
+            })?;
+        let given = [
+            ("name", take("name")),
+            ("names", take("names")),
+            ("profile", take("profile")),
+            ("prompt", take("prompt")),
+            ("attach", attach.clone()),
+            ("timeout", take("timeout")),
+            ("store", take("store")),
+        ];
+        if let Some((field, _)) = given
+            .iter()
+            .find(|(field, value)| value.is_some() && !takes.contains(field))
         {
-            Some((other, _)) => Err(format!("{field} and {other} do not go together")),
-            None => Ok(()),
-        };
-        let action = if let Some(wait) = wait {
-            alone(
-                "wait",
-                &[
-                    ("profile", &profile),
-                    ("prompt", &prompt),
-                    ("load", &load),
-                    ("stop", &stop),
-                ],
-            )?;
-            let names = match wait {
-                Value::Array(names) => names,
-                other => {
-                    return Err(format!(
-                        "wait must be an array of children's names, [] for all, not {}",
-                        kind(&other)
-                    ));
-                }
-            };
-            let mut names = (names.into_iter())
-                .map(|name| child(Some(name)))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-
-            // `name` beside `wait` is one more child to wait for; [] already
-            // holds every child.
-            if name.is_some() {
-                let name = child(name)?;
-
-                if !names.is_empty() && !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            let timeout = match timeout {
-                None => None,
-                Some(value) => match value.as_f64().filter(|s| s.fract() == 0.0) {
-                    Some(s) if (0.0..=TIMEOUT_LIMIT.into()).contains(&s) => Some(s as u32),
-                    _ => {
-                        return Err(format!(
-                            "timeout must be a whole number from 0 to {TIMEOUT_LIMIT}, not {}",
-                            text::prefix(&value.to_string(), 64)
-                        ));
-                    }
-                },
-            };
-            AgentAction::Wait { names, timeout }
-        } else if let Some(stop) = stop {
-            alone(
-                "stop",
-                &[
-                    ("profile", &profile),
-                    ("prompt", &prompt),
-                    ("load", &load),
-                    ("timeout", &timeout),
-                ],
-            )?;
-            if stop != Value::Bool(true) {
-                return Err("stop must be true".into());
-            }
-            AgentAction::Stop { name: child(name)? }
-        } else {
-            alone("prompt", &[("timeout", &timeout)])?;
-            let name = child(name)?;
-            let profile = match profile {
-                None => None,
-                Some(Value::String(profile)) if text::valid_label(&profile) => Some(profile),
-                Some(other) => {
-                    return Err(format!(
-                        "profile must be a profile's name, not {}",
-                        text::prefix(&other.to_string(), 80)
-                    ));
-                }
-            };
-            let prompt = match prompt {
-                Some(Value::String(prompt)) if text::valid(&prompt, PROMPT_LIMIT) => prompt,
-                Some(Value::String(_)) => {
-                    return Err(format!(
-                        "prompt must be 1 to {} KiB, without NUL",
-                        PROMPT_LIMIT / 1024
-                    ));
-                }
-                None => {
-                    return Err("prompt is missing: give the message to the child, \
-                                or wait or stop"
-                        .into());
-                }
-                Some(other) => {
-                    return Err(format!("prompt must be a string, not {}", kind(&other)));
-                }
-            };
-            AgentAction::Send {
-                name,
-                profile,
-                prompt,
-                load: self::load(load)?,
-            }
-        };
-        if store.is_some()
-            && !matches!(&action, AgentAction::Wait { names, .. } if names.len() == 1)
-        {
-            return Err(
-                r#"store needs a wait on one child: {"wait": ["NAME"], "store": "…"}"#.into(),
-            );
+            return Err(format!(
+                "{action} takes {}; it does not take {field}",
+                takes.join(", ")
+            ));
         }
+        let mut given: BTreeMap<&str, Value> = given
+            .into_iter()
+            .filter_map(|(field, value)| value.map(|value| (field, value)))
+            .collect();
+        let mut field = |name: &str| given.remove(name);
+        let action = match action.as_str() {
+            "send" => {
+                let name = child(field("name"))?;
+                let profile = profile(field("profile"))?;
+                let prompt = prompt(field("prompt"))?;
+                let attach = attach
+                    .map(|attach| load(Some(attach)))
+                    .transpose()?
+                    .flatten();
+
+                AgentAction::Send {
+                    name,
+                    profile,
+                    prompt,
+                    attach,
+                }
+            }
+            "wait" => AgentAction::Wait {
+                names: names(field("names"))?,
+                timeout: timeout(field("timeout"))?,
+            },
+            "stop" => AgentAction::Stop {
+                name: child(field("name"))?,
+            },
+            _ => AgentAction::Status {
+                names: names(field("names"))?,
+            },
+        };
+        let store = store(field("store"))?;
         Ok(AgentArguments { action, store })
     }
     fn fields(&self, known: &[&str]) -> std::result::Result<Map<String, Value>, String> {
@@ -423,6 +393,75 @@ fn store(value: Option<Value>) -> std::result::Result<Option<String>, String> {
             "store must be 1 to {NAME_LIMIT} of A-Z a-z 0-9 _ . -, not {}",
             text::prefix(&other.to_string(), 80)
         )),
+    }
+}
+/// A field that had another name, which a recorded call may still use:
+/// `names[0]` is what the tool takes, `names[1]` what it was called.
+fn renamed(
+    fields: &mut Map<String, Value>,
+    [now, before]: [&str; 2],
+) -> std::result::Result<Option<Value>, String> {
+    let value = fields.remove(now).filter(|value| !value.is_null());
+    let old = fields.remove(before).filter(|value| !value.is_null());
+    match (value, old) {
+        (Some(_), Some(_)) => Err(format!("{before} is the name {now} had: give it as {now}")),
+        (Some(value), None) | (None, Some(value)) => Ok(Some(value)),
+        (None, None) => Ok(None),
+    }
+}
+/// A child's name, or why it is not one.
+fn child(value: Option<Value>) -> std::result::Result<String, String> {
+    match value {
+        Some(Value::String(name)) if child_named(&name) => Ok(name),
+        None => Err("name is missing: give the child's name".into()),
+        Some(other) => Err(format!(
+            "name must be 1 to 64 of A-Z a-z 0-9 _ -, not {}",
+            text::prefix(&other.to_string(), 80)
+        )),
+    }
+}
+/// A list of children's names, empty for all of them.
+fn names(value: Option<Value>) -> std::result::Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(items) = value else {
+        return Err(format!(
+            "names must be an array of children's names, [] for all, not {}",
+            kind(&value)
+        ));
+    };
+    let mut names = Vec::new();
+    for item in items {
+        let name = child(Some(item))?;
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    Ok(names)
+}
+/// A profile a new child runs, by a name this session may start.
+fn profile(value: Option<Value>) -> std::result::Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(profile)) if text::valid_label(&profile) => Ok(Some(profile)),
+        Some(other) => Err(format!(
+            "profile must be a profile's name, not {}",
+            text::prefix(&other.to_string(), 80)
+        )),
+    }
+}
+/// What a child is told to do.
+fn prompt(value: Option<Value>) -> std::result::Result<String, String> {
+    match value {
+        Some(Value::String(prompt)) if text::valid(&prompt, PROMPT_LIMIT) => Ok(prompt),
+        Some(Value::String(_)) => Err(format!(
+            "prompt must be 1 to {} KiB, without NUL",
+            PROMPT_LIMIT / 1024
+        )),
+        None => Err("prompt is missing: give the message to the child".into()),
+        Some(other) => Err(format!("prompt must be a string, not {}", kind(&other))),
     }
 }
 fn load(value: Option<Value>) -> std::result::Result<Option<String>, String> {

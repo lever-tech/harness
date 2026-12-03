@@ -200,8 +200,8 @@ fn named_shells_run_through_their_own_launchers_and_share_what_is_stored() {
             "one",
             json!({"command": "printf stored", "store": "out"})
         ),
-        tool_call(1, "fed", "two", json!({"command": "probe", "load": "out"})),
-        tool_call(2, "read", "two", json!({"load": "out"})),
+        tool_call(1, "fed", "two", json!({"command": "probe", "read": "out"})),
+        tool_call(2, "read", "two", json!({"read": "out"})),
         tool_call(3, "none", "shell", json!({"command": "true"})),
         tool_call(4, "denied", "two", json!({"command": "printf stored"})),
     ]);

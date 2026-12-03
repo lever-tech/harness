@@ -101,7 +101,7 @@ pub struct Profile {
     pub absent_servers: Vec<String>,
     /// File-valued paths and the foreign directories confining them.
     pub confined: Vec<(PathBuf, PathBuf)>,
-    /// The directories `load` reads as `NAME/PATH`, each name 1 to 64 of
+    /// The directories `read` reads as `NAME/PATH`, each name 1 to 64 of
     /// A-Z a-z 0-9 _ -.
     pub mounts: BTreeMap<String, crate::layer::Mount>,
     pub policy: Policy,
@@ -374,7 +374,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
         lh_core::conversation::used(messages, "agent"),
     )
 }
-/// `text`, a tool's description, with what `load` reads after it, as
+/// `text`, a tool's description, with what `read` names after it, as
 /// `shell_schema` carries it: the schemas of `mcp` and of `agent` say nothing
 /// of the mounts, and a profile with no shell has no other tool to say them.
 fn with_mounts(text: &str, mounted: &str) -> String {
@@ -387,9 +387,9 @@ fn with_mounts(text: &str, mounted: &str) -> String {
 /// conversation into a view. Edits reset those facts in the sole History.
 pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
     let profile = &cfg.profile;
-    // What `load` reads is said once, by the first tool that reads it: the
+    // What `read` names is said once, by the first tool that reads it: the
     // first shell, else `mcp`, else `agent`. Without a shell, neither `/` nor
-    // skills can be bare-loaded, so only the mount names are advertised.
+    // skills can be bare-read, so only the mount names are advertised.
     let mut mounted = if profile.shells.is_empty() {
         crate::prompts::mounts_only(&cfg.prompts.mounts).to_owned()
     } else {

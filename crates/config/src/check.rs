@@ -167,12 +167,91 @@ pub fn check(
         record(error);
     }
 
+    check_root_keys(tree, &mut record);
+
     Ok(Check {
         errors,
         keys,
         checked: visited.len(),
         listed: shown,
     })
+}
+
+/// The root keys a person wrote: one lh reads, a file an include brings in,
+/// or a namespace of entries, which a name in this file reaches or does not.
+/// What is a mistake is a value where entries belong, and the name everybody
+/// gets one letter wrong: a `profile:` for `profiles:` would otherwise quietly
+/// turn every entry under it into nothing.
+fn check_root_keys(tree: &Tree, record: &mut impl FnMut(Error)) {
+    let names = schema::ROOT
+        .iter()
+        .map(|field| field.name)
+        .collect::<Vec<_>>();
+    let written = tree.written();
+
+    for root in tree.roots() {
+        if names.contains(&root.name) || root.include() {
+            continue;
+        }
+        let Some(at) = root.at else {
+            continue;
+        };
+        let namespace = matches!(&at.node.value, lh_yaml::Value::Map(_));
+        let near = names
+            .iter()
+            .copied()
+            .find(|name| distance(root.name, name) <= 1);
+        let reason = match near {
+            Some(one) if !reached(&written, root.name) => format!(
+                "unknown root key `{}`; did you mean `{one}`? The root keys lh reads are {}",
+                root.name,
+                names.join(", ")
+            ),
+            _ if !namespace => format!(
+                "unknown root key `{}`: a root key lh does not read holds entries, or a file \
+                 as `{{include: PATH}}`; the root keys lh reads are {}",
+                root.name,
+                names.join(", ")
+            ),
+            _ => continue,
+        };
+
+        record(tree.fail(at, "InvalidKey", &reason));
+    }
+}
+
+/// Whether a name written in the file reaches `name` or an entry of it.
+fn reached(written: &[&str], name: &str) -> bool {
+    (written.iter()).any(|written| {
+        *written == name
+            || written
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Whether `a` and `b` differ by one insertion, removal, substitution or two
+/// letters swapped: the ways a name is mistyped.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut two = vec![0; b.len() + 1];
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0; b.len() + 1];
+    for (i, left) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, right) in b.iter().enumerate() {
+            let substitute = previous[j] + usize::from(left != right);
+            let mut least = substitute.min(previous[j + 1] + 1).min(current[j] + 1);
+            if i > 0 && j > 0 && *left == b[j - 1] && a[i - 1] == *right {
+                least = least.min(two[j - 1] + 1);
+            }
+            current[j + 1] = least;
+        }
+        std::mem::swap(&mut two, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
+    }
+
+    previous[b.len()]
 }
 
 /// Flags policy tool keys that match neither `"mcp"`, `"agent"`, nor any shell

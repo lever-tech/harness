@@ -232,6 +232,12 @@ fn ask(call: &AgentCall, grant: Arc<Grant>) -> std::result::Result<Ask, String> 
             timeout_s: *timeout,
         }),
         AgentAction::Stop { name } => Ok(Ask::Stop { name: name.clone() }),
+        // A status is a wait that does not wait: what runs is idle or not,
+        // and the answer says so now.
+        AgentAction::Status { names } => Ok(Ask::Wait {
+            names: names.clone(),
+            timeout_s: Some(0),
+        }),
     }
 }
 
@@ -243,7 +249,7 @@ fn loaded(
 ) -> std::result::Result<(), String> {
     let AgentAction::Send {
         prompt,
-        load: Some(load),
+        attach: Some(attach),
         ..
     } = &mut call.arguments.action
     else {
@@ -254,7 +260,7 @@ fn loaded(
         .map_err(|error| error.report(false))?
         .ok_or("MissingLoad")?;
 
-    super::load::append(prompt, input, load)
+    super::load::append(prompt, input, attach)
 }
 
 #[cfg(test)]
@@ -336,7 +342,7 @@ mod tests {
                     name: "audit".into(),
                     profile: profile.map(str::to_owned),
                     prompt: "look at it".into(),
-                    load: None,
+                    attach: None,
                 },
                 store: None,
             },

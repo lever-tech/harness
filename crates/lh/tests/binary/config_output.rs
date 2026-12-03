@@ -158,7 +158,7 @@ fn one_record_reports_every_unknown_field_with_its_position() {
         error(&shown),
         concat!(
             "lh: InvalidConfig: unknown field `first` at line 3, column 5; unknown field `second` at line 4, column 5; allowed fields: ",
-            "model, description, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, mounts, private_mounts, compact_threshold, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
+            "model, description, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, mounts, private_mounts, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
             "  path: ~/config.yaml\n  line: 3, column 5\n"
         )
     );
@@ -181,7 +181,7 @@ fn included_errors_name_only_the_file_that_wrote_the_field() {
     let typed = concat!(
         "lh: InvalidConfig: unknown variant `lowest`, expected one of `default`, `none`, ",
         "`minimal`, `low`, `medium`, `high`, `xhigh`, `max`\n",
-        "  path: ~/crew/config.yaml\n  line: 4, column 13\n"
+        "  path: ~/crew/config.yaml\n  in: field `effort`\n  line: 4, column 13\n"
     )
     .to_owned();
     let missing = format!(
