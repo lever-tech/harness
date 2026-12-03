@@ -43,6 +43,13 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/web.mjs"),
     ),
     (
+        // Which server the page talks to, and with what: its own, by cookie,
+        // or an app's, by the bearer it paired for.
+        "/link.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/link.mjs"),
+    ),
+    (
         "/transport.mjs",
         "text/javascript; charset=utf-8",
         include_bytes!("../../../../web/site/transport.mjs"),

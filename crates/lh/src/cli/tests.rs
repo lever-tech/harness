@@ -77,6 +77,8 @@ fn usages_are_the_grammar() {
         "pipe --state-dir state --config c",
         "serve",
         "serve --state-dir state --config c --listen 127.0.0.1:1",
+        "serve --public-url https://lh.example.com",
+        "serve --listen /run/lh/web.sock --public-url https://host/workspace/",
         "restore ab",
         "daemon --state-dir state --config c",
         "policy check --profile p shell ls",

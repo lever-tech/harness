@@ -1,6 +1,7 @@
 // Lever Harness web client spine: connects Wasm coordinator, Transport, and focused DOM views.
 
 import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
+import { Link } from './link.mjs';
 import { Bridge } from './bridge.mjs';
 import { DraftStore, NEW_SESSION } from './drafts.mjs';
 import { SidebarView, neighbor, RAIL_DEFAULT, RAIL_MIN, RAIL_MAX } from './views/sidebar.mjs';
@@ -10,6 +11,7 @@ import { PaletteView } from './views/palette.mjs';
 
 const DRAFTS_KEY = `lh.drafts.v1:${location.pathname}`;
 const THEME_KEY = 'lh.theme.v1';
+const GROUND_KEY = 'lh.ground.v1';
 const RAIL_KEY = 'lh.rail.v1';
 const SIGHT_FLOOR_MS = 200;
 const SIGHT_CEILING_MS = 1000;
@@ -264,6 +266,21 @@ async function copyText(text, fallbackNode) {
   }
 }
 
+/**
+ * Where this page talks to, and with what: its own server and the cookie it
+ * was paired with, or another one an app named and the bearer it holds. The
+ * page never reads `document.baseURI` for data of its own: the module it runs
+ * from is the page's, and the server it asks is the link's.
+ */
+let link = null;
+
+/**
+ * What the server says the page's settings are: its schema, the values in
+ * force, and the writing of them a change is made against. Null until it has
+ * answered, and after an answer that was not one.
+ */
+let preferences = null;
+
 /** The theme chosen: `light` or `dark` always, or `system` to follow it. */
 function themeNow() {
   const theme = document.documentElement.dataset.theme;
@@ -288,7 +305,12 @@ function syncThemeColor() {
   }
 }
 
-function setTheme(mode) {
+/**
+ * Sets the theme this page is drawn with, and keeps it as this device's copy:
+ * the theme is the server's to state and the page's to paint before it has an
+ * answer, and a cache is what that takes. Nothing here tells the server.
+ */
+function applyTheme(mode) {
   if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
   else delete document.documentElement.dataset.theme;
 
@@ -296,9 +318,112 @@ function setTheme(mode) {
     if (mode === 'light' || mode === 'dark') localStorage.setItem(THEME_KEY, mode);
     else localStorage.removeItem(THEME_KEY);
   } catch {
-    flashStatus('The theme holds for this page only: storage is restricted.');
+    // A device that keeps nothing is drawn as the server says, for as long as
+    // it is open: the choice itself is not lost, since the server has it.
   }
   syncThemeColor();
+}
+
+/**
+ * Sets the ground: the painted one, or the clear one a desktop host draws its
+ * own wallpaper behind. The sheet does the rest; this is the one place the
+ * attribute is written, and its cache is why the first frame is right.
+ */
+function applyGround(mode) {
+  const clear = mode === 'clear';
+
+  if (clear) document.documentElement.dataset.ground = 'clear';
+  else delete document.documentElement.dataset.ground;
+
+  try {
+    if (clear) localStorage.setItem(GROUND_KEY, 'clear');
+    else localStorage.removeItem(GROUND_KEY);
+  } catch {
+    // As for the theme: the ground holds for this page, and the server keeps
+    // the choice.
+  }
+}
+
+/**
+ * What the server says the page's settings are, or null where it did not say:
+ * a page that cannot read them is drawn as its device's copy has it, which is
+ * the same page, one choice behind.
+ */
+async function readPreferences() {
+  if (!link) return null;
+
+  try {
+    const response = await link.request(link.url('api/preferences'), {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+      credentials: 'same-origin',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+
+    if (!response.ok) return null;
+
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The settings as the server has them, drawn: the theme and the ground on the
+ * root, and the title mode in the list. The server's answer wins over this
+ * device's copy, which is only what the page is painted with before it comes.
+ */
+function applyPreferences(settings) {
+  preferences = settings;
+
+  if (!settings) return;
+
+  const values = settings.values ?? {};
+
+  applyTheme(values.theme ?? 'system');
+  applyGround(values.ground ?? 'solid');
+  sidebarView.setTitleMode(values.title ?? 'name');
+}
+
+/** One setting changed, as the server then has it: null where it refused. */
+async function writePreference(key, value) {
+  if (!link) return null;
+
+  try {
+    const response = await link.request(link.url('api/preferences'), {
+      method: 'PUT',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ rev: preferences?.rev ?? 0, set: { [key]: value } }),
+      cache: 'no-store',
+      credentials: 'same-origin',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+
+    if (!response.ok) return null;
+
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Changes one setting and draws what the server says the settings are after
+ * it. A change the server did not take says so, and the page keeps the
+ * setting it had: nothing is drawn that was not written down.
+ */
+async function changePreference(key, value) {
+  const saved = await writePreference(key, value);
+
+  if (saved === null) {
+    flashStatus('the setting was not saved', 'the server did not take it');
+    return;
+  }
+
+  applyPreferences(saved);
+  schedule();
 }
 
 /** What `setRailWidth` writes, and the only thing read back as a width: `Number`
@@ -491,7 +616,8 @@ const paletteView = new PaletteView(dom, {
   },
   hasQueued: () => transcriptView.hasQueued(),
   themeNow,
-  onTheme: (mode) => setTheme(mode),
+  preferences: () => preferences,
+  onPreference: (key, value) => void changePreference(key, value),
 });
 
 function flashStatus(text, detail = '') {
@@ -1197,6 +1323,10 @@ async function boot() {
   syncThemeColor();
   schedule();
 
+  // Where the page talks to, before anything talks: an app's own bundle names
+  // its server in the address bar, and a page a server served is its own.
+  link = await Link.boot();
+
   try {
     bridge = await Bridge.open(new URL('web.wasm', document.baseURI));
   } catch (error) {
@@ -1216,9 +1346,11 @@ async function boot() {
   }
 
   transport = new Transport({
-    base: new URL('./', document.baseURI),
+    // The module is always this page's own asset; the data goes where the link
+    // says, which is another server for an app.
+    base: link.base,
     lineLimit: bridge.limit,
-    fetch: (input, init) => globalThis.fetch(input, init),
+    fetch: link.request.bind(link),
     hooks: {
       onAttempt: ({ attempt }) => {
         if (attempt === 0) flashStatus('');
@@ -1252,6 +1384,11 @@ async function boot() {
   });
 
   transport.start();
+  schedule();
+
+  // What the server says the page's settings are, drawn over this device's
+  // copy of them: one frame of a choice made elsewhere, at worst.
+  applyPreferences(await readPreferences());
   schedule();
 
   if (malformedLink) {

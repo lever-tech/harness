@@ -472,8 +472,8 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
     'the sessions page offers the command palette where it is the page');
   await mobile.click('#sidebar-commands');
   await mobile.wait(paletteOpen);
-  assert.equal(await mobile.js(`document.getElementById('palette-list').textContent.includes('theme')`), true,
-    'the palette the sessions page opens lists the theme command');
+  assert.equal(await mobile.js(`document.getElementById('palette-list').textContent.includes('appearance')`), true,
+    'the palette the sessions page opens lists the appearance command');
   await checkViewport(mobile);
   await mobile.click('#palette-close');
   await mobile.wait(`!(${paletteOpen}) && ${view('roster')} && ${visible('sidebar')}`);

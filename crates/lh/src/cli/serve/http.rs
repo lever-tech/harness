@@ -24,6 +24,18 @@ pub(super) struct Request {
     pub(super) name: Option<String>,
     /// The client's own number for the upload, as `x-lh-tag`.
     pub(super) tag: Option<String>,
+    /// What the request says it reads, as `accept`: an app asks for JSON in
+    /// as many words, where a browser's camera asks for a page.
+    pub(super) accept: Option<String>,
+    /// What the body is, as `content-type`: a change to the page's settings
+    /// is one, and another site cannot send one without asking first.
+    pub(super) content_type: Option<String>,
+    /// What the request carries as a credential, as `authorization`: a
+    /// paired app's `bearer id.secret`, and nothing for a browser.
+    pub(super) authorization: Option<String>,
+    /// What a browser keeps for this server, as `cookie`: the devices it has
+    /// already paired, and nothing for a program.
+    pub(super) cookie: Option<String>,
 }
 
 /// A request whose body is past [`BODY_LIMIT`]. None of it is read: the
@@ -128,6 +140,8 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     let mut length: Option<usize> = None;
     let (mut site, mut origin, mut host) = (None, None, None);
     let (mut upload_session, mut upload_name, mut upload_tag) = (None, None, None);
+    let (mut accept, mut content_type, mut authorization) = (None, None, None);
+    let mut cookie: Option<String> = None;
 
     loop {
         let header = line(reader, &mut left)?.ok_or_else(|| invalid("a head that is cut"))?;
@@ -148,6 +162,21 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
             "x-lh-session" => upload_session = Some(value.to_owned()),
             "x-lh-name" => upload_name = Some(value.to_owned()),
             "x-lh-tag" => upload_tag = Some(value.to_owned()),
+            "accept" => accept = Some(value.to_owned()),
+            "content-type" => content_type = Some(value.to_owned()),
+            "authorization" => authorization = Some(value.to_owned()),
+            // A browser may send its cookies in more than one head, and one
+            // that is dropped would be a device that stops being paired.
+            "cookie" => match cookie {
+                Some(kept) => {
+                    let mut joined = kept;
+
+                    joined.push_str("; ");
+                    joined.push_str(value);
+                    cookie = Some(joined);
+                }
+                None => cookie = Some(value.to_owned()),
+            },
             _ => {}
         }
 
@@ -182,6 +211,10 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
         session: upload_session,
         name: upload_name,
         tag: upload_tag,
+        accept,
+        content_type,
+        authorization,
+        cookie,
     }))
 }
 
@@ -198,6 +231,18 @@ pub(super) fn answer(
     body: &[u8],
 ) -> io::Result<()> {
     counted(out, status, kind, "", body)
+}
+
+/// Answers with `body` and headers of the answer's own, such as where a
+/// browser goes next and the cookie that lets it in there.
+pub(super) fn answer_with(
+    out: &mut impl Write,
+    status: &str,
+    kind: &str,
+    extra: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    counted(out, status, kind, extra, body)
 }
 
 /// Temporarily redirects to `location`, keeping the connection open.
