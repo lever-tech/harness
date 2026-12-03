@@ -116,9 +116,9 @@ const dom = {
   swipeName: byId('swipe-name'),
   swipeAbout: byId('swipe-about'),
   latest: byId('latest'),
+  pane: byId('conversation-pane'),
+  dock: byId('dock'),
   composerShell: byId('composer-shell'),
-  contextBar: byId('context-bar'),
-  contextFill: byId('context-fill'),
   draftView: byId('draft-view'),
   pending: byId('pending'),
   pendingText: byId('pending-text'),
@@ -1173,6 +1173,25 @@ function anchorTail() {
 
 window.addEventListener('resize', anchorTail);
 window.visualViewport?.addEventListener('resize', anchorTail);
+
+// The dock stands over the pane's bottom edge instead of under the transcript, so
+// the transcript keeps the pane's whole height and its scrollbar runs edge to
+// edge. What the column leaves under its last words is the dock's own height,
+// measured here: the sheet's `--dock-h` is the dock at rest, for the frames
+// before this first runs. A pane the page is not drawing measures nothing, and
+// the height it last had stands.
+let dockHeight = 0;
+
+const dockWatch = new ResizeObserver(() => {
+  const height = Math.round(dom.dock.offsetHeight);
+
+  if (height === 0 || height === dockHeight) return;
+
+  dockHeight = height;
+  dom.pane.style.setProperty('--dock-h', `${height}px`);
+});
+
+dockWatch.observe(dom.dock);
 
 async function boot() {
   syncThemeColor();

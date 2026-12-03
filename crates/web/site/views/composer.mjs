@@ -1,6 +1,6 @@
 // The composer: the draft, what is about it (a prompt in flight, one refused,
 // files, an approval), and one row under it of what the session runs on and
-// the one action that fits now. The context bar is its top edge.
+// the one action that fits now.
 
 import { utf8Length, wellFormed, MAX_VISITED } from '../drafts.mjs';
 
@@ -643,20 +643,13 @@ export class ComposerView {
   }
 
   /**
-   * The bar on the composer's edge and its numbers in the row under it: the
-   * share and the count the coordinator reports, never read out of `meta`.
-   * With no session shown they are the window the next send's session will
-   * have, empty.
+   * The count in the row under the draft: what the coordinator states the window
+   * holds, with `meta` on the readout's own title and nowhere in the number.
+   * With no session shown it is the window the next send's session will have,
+   * empty.
    */
   renderContext(state, selected, question) {
-    const pct = typeof state?.context_percent === 'number'
-      ? Math.max(0, Math.min(100, state.context_percent))
-      : null;
     const context = state?.context ?? '';
-
-    this.dom.contextBar.hidden = pct === null && question === null;
-    this.dom.contextFill.style.width = `${pct ?? 0}%`;
-    this.dom.app.dataset.asking = String(question !== null);
 
     setText(this.dom.context, context);
     this.dom.context.hidden = context === '';

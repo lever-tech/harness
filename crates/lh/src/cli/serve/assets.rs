@@ -20,9 +20,16 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/tokens.css"),
     ),
     (
-        "/web.css",
+        // The shell's frame, and the one app drawn on it: two sheets over the
+        // tokens, in the order index.html links them.
+        "/shell.css",
         "text/css; charset=utf-8",
-        include_bytes!("../../../../web/site/web.css"),
+        include_bytes!("../../../../web/site/shell.css"),
+    ),
+    (
+        "/app.css",
+        "text/css; charset=utf-8",
+        include_bytes!("../../../../web/site/app.css"),
     ),
     (
         // The saved theme, applied before the first paint by a blocking script.
@@ -192,6 +199,45 @@ mod tests {
         assert!(
             script < sheet,
             "the saved theme is set before the first stylesheet"
+        );
+    }
+
+    /// The page's styling is three layers over one another, and it loads them in
+    /// that order: the tokens every app reads, the reusable shell, and the one
+    /// app's own sheet. The sheet those last two replaced is served no more.
+    #[cfg(feature = "web")]
+    #[test]
+    fn the_page_links_its_three_sheets_in_order() {
+        let sheets: Vec<&str> = BUNDLED
+            .iter()
+            .filter(|(name, kind, _)| name.ends_with(".css") && *kind == "text/css; charset=utf-8")
+            .map(|(name, _, _)| *name)
+            .collect();
+
+        assert_eq!(sheets, ["/tokens.css", "/shell.css", "/app.css"]);
+        assert!(
+            BUNDLED.iter().all(|(name, _, _)| *name != "/web.css"),
+            "the frame and the app's contents are two sheets now"
+        );
+
+        let (_, _, page) = BUNDLED
+            .iter()
+            .find(|(name, _, _)| *name == "/")
+            .expect("the page");
+        let page = String::from_utf8(page.to_vec()).expect("the page is UTF-8");
+        let links: Vec<usize> = sheets
+            .iter()
+            .map(|name| {
+                let href = format!("<link rel=\"stylesheet\" href=\"{}\">", &name[1..]);
+
+                page.find(&href)
+                    .unwrap_or_else(|| panic!("the page links {name}"))
+            })
+            .collect();
+
+        assert!(
+            links.windows(2).all(|pair| pair[0] < pair[1]),
+            "the sheets load tokens, shell, app, each over the last"
         );
     }
 

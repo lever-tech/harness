@@ -1,5 +1,10 @@
 /* lever design tokens — single source of truth for lh web
-   (adapted from lever/brand/tokens/palette.css; AA contrast deviation recorded in AGENTS.md) */
+   (adapted from lever/brand/tokens/palette.css; AA contrast deviation recorded in AGENTS.md)
+
+   The page loads three sheets, and each one reads this one: tokens.css states
+   the brand's values and the rulers every app shell shares, shell.css draws the
+   frame out of them, and the app's own sheet draws its contents on that frame.
+   No hex, face or radius is written outside this file. */
 
 /* Bundled faces, served from this origin (CSP is `font-src 'self'`).
    `font-display: block` holds the first paint for the swap window instead of
@@ -44,8 +49,14 @@
   color-scheme: dark light;
 
   --lv-ground: light-dark(#fff, #000);
-  --lv-surface: light-dark(#eee, #111);
-  --lv-surface-hi: light-dark(#ddd, #222);
+  /* A surface is one of the brand's two greys on an opaque ground. The grey is
+     written once, in `--lv-surface-solid`; `--lv-surface` is what paints it, so
+     the one clear ground below can make a surface see-through without a second
+     copy of the value. */
+  --lv-surface-solid: light-dark(#eee, #111);
+  --lv-surface-solid-hi: light-dark(#ddd, #222);
+  --lv-surface: var(--lv-surface-solid);
+  --lv-surface-hi: var(--lv-surface-solid-hi);
   --lv-rule: light-dark(#eee, #111);
   --lv-rule-hi: light-dark(#ddd, #222);
   --lv-rule-control: light-dark(#8c8c8c, #626262);
@@ -59,6 +70,29 @@
   --lv-ask: light-dark(#7c5518, #ddbb88);
   --lv-ok: light-dark(#256e5c, #77bbaa);
   --lv-info: light-dark(#2b6285, #77aacc);
+
+  /* ---- paint roles ----
+     The pane is the ground itself, edge to edge. The plane is the raised surface
+     a thing sits on when it is the one in hand, and a hover is the step under it,
+     one notch short of the plane. */
+  --lv-pane: var(--lv-ground);
+  --lv-plane: var(--lv-surface-hi);
+  --lv-plane-hover: var(--lv-rule);
+
+  /* ---- shell layout ----
+     The rulers every app shell draws with. `--lv-measure` is the column the
+     words are set to, `--lv-hang` how far a fill hangs past them and
+     `--lv-gutter` the two hangs the column pads itself by. `--lv-head` is a
+     pane's head, `--lv-rail` the sidebar's width before the person sets one,
+     and a control is one of two targets: the one a pointer lands on, and the
+     one a row holds inside a plane. */
+  --lv-measure: 720px;
+  --lv-hang: 16px;
+  --lv-gutter: calc(2 * var(--lv-hang));
+  --lv-head: 36px;
+  --lv-rail: 264px;
+  --lv-target: 34px;
+  --lv-target-sm: 28px;
 
   --lv-font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --lv-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;

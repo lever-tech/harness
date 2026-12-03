@@ -59,6 +59,15 @@ async function checkComposer(page) {
       draft.height >= 20 && send.height >= target && send.width >= target &&
       draft.top >= frame.top && Math.max(draft.bottom, send.bottom) <= Math.min(frame.bottom, innerHeight);
   })()`), true, 'the composer is visible in the dock below the transcript, its one action a full target');
+
+  // The count is the whole readout: the bar that used to ride the plane's top
+  // edge is gone, and what a person reads is the number itself.
+  assert.equal(await page.js(`(() => {
+    const context = document.getElementById('context');
+    return document.getElementById('context-bar') === null &&
+      document.getElementById('context-fill') === null &&
+      /^\\d[\\d.]*k?(\\/\\d[\\d.]*[kM])?$/.test(context.textContent);
+  })()`), true, 'the context readout is its count alone, with no bar on the plane');
 }
 
 // The dock holds the draft and what is running while a person reads back, and
@@ -78,14 +87,15 @@ async function checkPinned(page) {
     return {
       away: transcript.scrollTop + transcript.clientHeight < transcript.scrollHeight,
       outside: !transcript.contains(document.getElementById('dock')) &&
-        !transcript.contains(document.getElementById('draft')) && dock.top >= frame.bottom - 1,
+        !transcript.contains(document.getElementById('draft')) &&
+        dock.top < frame.bottom && Math.abs(dock.bottom - frame.bottom) <= 1,
       draft: shown('draft'), stop: shown('stop'), send: shown('send'),
       phase: shown('phase'), latest: shown('latest'),
     };
   })()`);
 
   assert.equal(pinned.away, true, 'the reading position is away from the tail');
-  assert.equal(pinned.outside, true, 'the dock stands outside and below the transcript');
+  assert.equal(pinned.outside, true, "the dock stands outside the transcript, over the pane's bottom edge");
   assert.equal(pinned.draft, true, 'the draft stays in reach away from the tail');
   assert.equal(pinned.stop, true, 'Stop, the one action of a running turn, stays in reach away from the tail');
   assert.equal(pinned.send, false, 'and Send shares its place, so it is not drawn beside it');
@@ -111,6 +121,97 @@ async function checkPinned(page) {
   assert.deepEqual(await page.js(`${slot}.map(button => button.id)`), ['send'],
     'once a running turn has a draft, its one action is to send it, to wait behind the turn');
   await fill(page, 'draft', '');
+}
+
+// The dock stands over the pane's bottom edge rather than under the transcript,
+// so the transcript keeps the pane's whole height and its scrollbar runs from the
+// first row to the last. What the column leaves under its last words is the
+// height the dock publishes, which is the height the dock has.
+async function checkDock(page) {
+  const dock = await page.js(`(() => {
+    const pane = document.getElementById('conversation-pane');
+    const transcript = document.getElementById('transcript');
+    const box = document.getElementById('dock');
+    const frame = box.getBoundingClientRect();
+    const edge = transcript.getBoundingClientRect();
+    return {
+      whole: transcript.clientHeight === pane.clientHeight,
+      over: frame.top < edge.bottom && Math.abs(frame.bottom - edge.bottom) <= 1,
+      published: pane.style.getPropertyValue('--dock-h'),
+      measured: box.offsetHeight,
+      page: document.documentElement.scrollHeight === innerHeight,
+    };
+  })()`);
+
+  assert.equal(dock.whole, true, "the transcript spans the pane's whole height, so its scrollbar runs edge to edge");
+  assert.equal(dock.over, true, "and the dock stands over the pane's bottom edge, not under the transcript");
+  assert.equal(dock.published, `${dock.measured}px`, 'the dock publishes the height it has, for the column to end above');
+  assert.equal(dock.page, true, 'and the page itself does not scroll');
+
+  const tail = await page.js(`(async () => {
+    const transcript = document.getElementById('transcript');
+    transcript.scrollTop = transcript.scrollHeight;
+    transcript.dispatchEvent(new Event('scroll'));
+    await new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)));
+    const blocks = document.querySelectorAll('#blocks .block');
+    if (blocks.length === 0) return {read: false, clean: false};
+    const last = blocks[blocks.length - 1].getBoundingClientRect();
+    const dock = document.getElementById('dock').getBoundingClientRect();
+    return {read: true, clean: last.bottom <= dock.top - 8 && last.bottom >= dock.top - 64};
+  })()`);
+
+  assert.equal(tail.read, true, 'the conversation holds something to read at its end');
+  assert.equal(tail.clean, true, 'scrolled to the bottom, the last of the turn ends clear of the dock');
+}
+
+// The roster scrolls with no scrollbar of its own: a thumb would stand in the
+// strip the pane's edge is pulled by.
+async function checkRosterScroll(page) {
+  assert.deepEqual(await page.js(`(() => {
+    const css = getComputedStyle(document.getElementById('roster'));
+    return {bar: css.scrollbarWidth, scrolls: css.overflowY};
+  })()`), {bar: 'none', scrolls: 'auto'},
+  'the roster scrolls with no scrollbar, so nothing sits in the strip the edge is pulled by');
+}
+
+// The ground is opaque until a host asks for a clear one: the theme is strict by
+// default, and the opt-in is the only place the page is see-through.
+async function checkGround(page) {
+  const plain = await page.js(`(() => {
+    const bubble = document.querySelector('.bubble');
+    return {
+      pane: getComputedStyle(document.body).backgroundColor,
+      ground: getComputedStyle(document.documentElement).getPropertyValue('--lv-ground').trim(),
+      surface: bubble === null ? null : getComputedStyle(bubble).backgroundColor,
+    };
+  })()`);
+
+  assert.equal(/^rgb\(/.test(plain.pane), true, 'the ground the page paints is one opaque colour');
+  assert.notEqual(plain.ground, 'transparent', 'and the token under it is a ground, not a hole');
+  assert.equal(/^rgb\(/.test(plain.surface), true, 'a bubble standing on it is opaque too');
+
+  const clear = await page.js(`(() => {
+    const root = document.documentElement;
+    root.dataset.ground = 'clear';
+    const now = {
+      ground: getComputedStyle(root).getPropertyValue('--lv-ground').trim(),
+      pane: getComputedStyle(document.body).backgroundColor,
+      surface: getComputedStyle(document.querySelector('.bubble')).backgroundColor,
+      rule: getComputedStyle(root).getPropertyValue('--lv-rule-hi').trim(),
+      hairline: getComputedStyle(document.querySelector('#blocks .md td')).borderBottomColor,
+    };
+    delete root.dataset.ground;
+    return {...now, restored: getComputedStyle(document.body).backgroundColor};
+  })()`);
+
+  assert.equal(clear.ground, 'transparent', 'a desktop host that asks for a clear ground gets one');
+  assert.equal(clear.pane, 'rgba(0, 0, 0, 0)', 'the pane goes with it');
+  const alpha = Number((/[,\/]\s*([\d.]+)\s*\)$/.exec(clear.surface) ?? [])[1]);
+  assert.ok(Math.abs(alpha - 0.88) < 0.005,
+    `a surface keeps 88% of itself over the host: ${clear.surface}`);
+  assert.equal(/^rgb\(/.test(clear.hairline), true, 'and a hairline stays whole: a rule is a line, never a wash');
+  assert.equal(/color-mix/.test(clear.rule), false, 'the rule tokens are not mixed');
+  assert.equal(clear.restored, plain.pane, 'and the ground comes back whole');
 }
 
 async function checkMarkdown(page) {
@@ -338,6 +439,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await createSession(desktop);
   assert.equal(await desktop.js(visible('sidebar')), true);
   await checkViewport(desktop);
+  await checkRosterScroll(desktop);
   await checkShell(desktop);
   await checkCorner(desktop);
   await checkRail(desktop);
@@ -349,6 +451,8 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await desktop.wait(contains('blocks', 'First fixture chunk.'));
   await checkComposer(desktop);
   await checkMarkdown(desktop);
+  await checkDock(desktop);
+  await checkGround(desktop);
   assert.equal(await desktop.js(`(() => {
     const reasoning = document.querySelector('.block[data-kind="thought"] details');
     return !reasoning.open && reasoning.querySelector('summary').textContent === 'thought · First reasoning line.' &&
@@ -385,6 +489,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   const first = await mobile.js(active + '.dataset.session');
   await mobile.wait(contains('blocks', 'First fixture chunk.'));
   await checkPinned(mobile);
+  await checkDock(mobile);
   assert.equal(requests(),1);
   await drop();
   await mobile.wait(online);
@@ -907,6 +1012,20 @@ try {
   const bytes = await wasm.arrayBuffer();
   assert.equal(new Uint8Array(bytes)[1], 97);
   assert.equal((await bounded(fetch(new URL('/web.wasm', address)))).status, 404);
+
+  // The page is styled in three layers, and the two sheets over the tokens are
+  // served as sheets: the shell names nothing of this app's contents, and the
+  // sheet they replaced is gone.
+  const shell = await bounded(fetch(new URL('shell.css', address)));
+  const app = await bounded(fetch(new URL('app.css', address)));
+  assert.equal(shell.headers.get('content-type'), 'text/css; charset=utf-8');
+  assert.equal(app.headers.get('content-type'), 'text/css; charset=utf-8');
+  const shellText = await shell.text();
+  assert.ok(shellText.length > 0 && (await app.text()).length > 0, 'both sheets have a body');
+  assert.equal(/data-kind|\.block|#roster/.test(shellText), false,
+    'the shell is a frame: it names no block, no roster row and no transcript');
+  assert.equal((await bounded(fetch(new URL('web.css', address)))).status, 404,
+    'the sheet the two replaced is served no more');
 
   const browser = run(resolve(chromium), [
     '--headless','--no-sandbox','--disable-renderer-backgrounding','--disable-background-timer-throttling','--disable-background-networking','--disable-component-update',
