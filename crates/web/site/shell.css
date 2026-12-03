@@ -1,0 +1,330 @@
+/* The app shell: the frame a page of this client stands in, and nothing of what
+   one page puts inside it. Read down the three sheets and each one answers one
+   question — tokens.css says what the brand's values and rulers are, this file
+   draws the frame out of them, and an app's own sheet draws its contents on that
+   frame. An island, a compact mode or a second app layers on this file alone.
+   One ground, edge to edge: the panes are one ground, and a plane stands on it
+   with a 1px line round it instead of a fill. */
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body { height: 100%; }
+
+body {
+  background: var(--lv-pane);
+  color: var(--lv-body);
+  font: 400 14px/1.5 var(--lv-font-sans);
+  letter-spacing: -0.011em;
+  font-feature-settings: "cv05", "cv08";
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button, input, textarea { font: inherit; letter-spacing: inherit; color: inherit; background: none; border: 0; border-radius: 0; outline: 0; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+[hidden] { display: none !important; }
+
+:focus-visible { outline: 1px solid var(--lv-rule-control); outline-offset: 2px; }
+
+/* Scrollbars are the page's own rules: a thin thumb in the rule colour on no track. */
+html { scrollbar-color: var(--lv-rule-hi) transparent; }
+* { scrollbar-width: thin; }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.ic {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: var(--lv-stroke);
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+  flex: none;
+}
+
+.mark { flex: none; }
+.grow { flex: 1; }
+
+/* Code reads as typed. */
+code, pre {
+  font-variant-ligatures: none;
+  font-feature-settings: "calt" 0, "liga" 0;
+}
+
+/* ---- the ground, and its one opt-in ----
+   The theme is strict: the ground is `--lv-ground` and it is opaque. A desktop
+   host that draws the page over its own wallpaper asks for the clear ground with
+   `data-ground="clear"` on the root, and then the panes go, the surfaces keep
+   88% of themselves, and the hairlines stay whole — a rule is a line, never a
+   wash, so it is the one thing that does not become see-through. */
+:root[data-ground="clear"] {
+  --lv-ground: transparent;
+  --lv-surface: color-mix(in srgb, var(--lv-surface-solid) 88%, transparent);
+  --lv-surface-hi: color-mix(in srgb, var(--lv-surface-solid-hi) 88%, transparent);
+  /* The plane roles are painted, not ruled: the hover step comes off a rule's
+     value, so it is mixed here rather than left whole. */
+  --lv-plane-hover: color-mix(in srgb, var(--lv-rule) 88%, transparent);
+}
+
+/* ---- frame: an edge-to-edge ground with one rail in it ---- */
+
+#app {
+  display: grid;
+  grid-template-columns: var(--rail, var(--lv-rail)) minmax(0, 1fr);
+  height: 100dvh;
+}
+
+#app[data-fold="folded"] { grid-template-columns: 0 minmax(0, 1fr); }
+#app[data-fold="folded"] #sidebar { display: none; }
+
+/* While a drag holds the rail, the whole page is the drag: nothing takes a
+   caret, and whatever the pointer crosses says ew-resize and not what it
+   usually means. The width itself is one property, written on #app so the
+   default the sheet declares stays underneath it. */
+#app[data-resizing="true"], #app[data-resizing="true"] * { cursor: ew-resize; user-select: none; }
+
+/* ---- panes ---- */
+
+#sidebar {
+  grid-column: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  background: var(--lv-pane);
+  overflow: hidden;
+}
+
+main {
+  grid-column: 2;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--lv-pane);
+  overflow: hidden;
+  /* The dock's height, as the page measures it (web.mjs watches the dock and
+     writes the real one here). Until the first measure, this is the dock at
+     rest: a one-line draft, its row, its own padding and the plane's edge. */
+  --dock-h: 118px;
+}
+
+/* A pane's head holds the mark, the wordmark and the pane's own controls, and
+   its height is the ruler the rail's strip starts under. The mark's pixels
+   stand 12 wide and 6 tall in its 16px box: a 36px head leaves as much above
+   them as beside them, and the wordmark starts where a session title does. */
+#sidebar > .head {
+  display: flex;
+  align-items: center;
+  height: var(--lv-head);
+  padding: 0 2px 0 12px;
+  flex: none;
+  color: var(--lv-ink);
+}
+
+#sidebar > .head .mark { width: 16px; height: 16px; margin-right: 4px; }
+.wordmark { font: 400 var(--lv-pixel-size)/1 var(--lv-font-pixel); letter-spacing: 0; white-space: nowrap; }
+
+/* A plain control: one target square, its icon centred, the ink under the
+   pointer. What a control fills, and how its word is set, belongs to the sheet
+   that owns the control. */
+.icon {
+  display: grid;
+  place-items: center;
+  width: var(--lv-target);
+  height: var(--lv-target);
+  color: var(--lv-muted);
+}
+
+.icon:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
+
+/* ---- the rail: the pane's edge, and the strip that pulls it ----
+   The hairline at the sidebar's edge is drawn over its rows, so the current row
+   and a hovered one end at it as every other row does. It is the resize
+   affordance's own line: the two panes are one ground until the person reaches
+   for the edge, so it stands only while they are aiming at it, tabbed to it, or
+   pulling it. It appears and goes in the same frame as nothing here moves. The
+   edge is the pane's whole height, whatever the strip below the head reaches. */
+#sidebar::after {
+  content: "";
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 1px;
+  background: transparent;
+  pointer-events: none;
+}
+
+#sidebar:has(#rail-strip:is(:hover, :focus-visible))::after,
+#app[data-resizing="true"] #sidebar::after { background: var(--lv-rule-hi); }
+
+/* Six pixels of the right padding the rows keep empty, and it starts under the
+   head: the head's own controls are the mark, the commands and the fold, and
+   none of them is the width of the pane. Below the head the strip lies over
+   whatever the pane scrolls, and that overlap is taken rather than move the
+   list off the edge, which would pull every row's fill off the pane's edge.
+   The strip is what takes the pointer; the hairline above it never does. */
+#rail-strip {
+  position: absolute;
+  z-index: 4;
+  top: var(--lv-head);
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+/* The pane clips its own overflow and the strip stands on that clip: a frame
+   drawn outside it would be clipped away, so the caret's is drawn inside. */
+#rail-strip:focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
+
+/* ---- the dock ----
+   The dock stands over the pane's bottom edge rather than under the transcript:
+   the transcript keeps the pane's whole height, so its scrollbar runs top to
+   bottom, and the column ends above the dock by the height the page measures.
+   It takes no pointer of its own — everything under it is the transcript's to
+   scroll and to select — and the plane inside it takes the pointers that are
+   its own. */
+.dock {
+  position: absolute;
+  z-index: 3;
+  inset: auto 0 0 0;
+  width: 100%;
+  max-width: calc(var(--lv-measure) + var(--lv-gutter));
+  margin: 0 auto;
+  padding: 8px 0 20px;
+  pointer-events: none;
+}
+
+.dock > * { pointer-events: auto; }
+
+/* ---- a plane ----
+   A plane is the page's own ground with a 1px edge round it: the edge is the
+   brand's inner corner, clipped so nothing inside ends past it. That edge is
+   the ground meeting itself — `--lv-rule`, the brand's own line — which is
+   deliberately far under the 3:1 a control boundary must reach: it says where a
+   plane ends, not what a person can act on. What a control boundary must reach
+   is `--lv-rule-control`, and that is what this edge becomes while the plane
+   holds focus. */
+.shell {
+  position: relative;
+  border: 1px solid var(--lv-rule);
+  border-radius: var(--lv-r-inner);
+  overflow: hidden;
+}
+
+.shell:focus-within { border-color: var(--lv-rule-control); }
+
+/* ---- prose: the markdown one renderer draws, for every app that shows a reply ---- */
+
+.md { overflow-wrap: break-word; }
+.md > * + * { margin-top: 16px; }
+.md p, .md li { text-wrap: pretty; }
+
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+  margin-top: 36px;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.014em;
+  color: var(--lv-ink);
+  text-wrap: balance;
+}
+
+.md h1 { font-size: 22px; }
+.md h2 { font-size: 19px; }
+.md h3 { font-size: 17px; }
+.md h5, .md h6 { font-size: 15px; }
+.md h6 { color: var(--lv-muted); }
+.md > :first-child { margin-top: 0; }
+.md :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 8px; }
+.md strong { color: var(--lv-ink); font-weight: 600; }
+.md a { color: var(--lv-ink); text-decoration: underline; text-decoration-color: var(--lv-rule-control); text-underline-offset: 3px; }
+.md a:hover { text-decoration-color: var(--lv-ink); }
+.md [data-link="off"] { color: var(--lv-ink); text-decoration: underline dotted var(--lv-rule-control); text-underline-offset: 3px; }
+.md hr { height: 1px; border: 0; background: var(--lv-rule-hi); }
+
+.md ol, .md ul { padding-left: 24px; }
+.md li + li, .md li > ul, .md li > ol { margin-top: 6px; }
+.md li::marker { color: var(--lv-muted); font-variant-numeric: tabular-nums; }
+
+.md blockquote { padding-left: 14px; box-shadow: inset 1px 0 var(--lv-rule-hi); color: var(--lv-muted); }
+
+.md code {
+  padding: 1px 5px;
+  background: var(--lv-plane);
+  color: var(--lv-ink);
+  font: 400 14px/1 var(--lv-font-mono);
+  letter-spacing: 0;
+}
+
+.code-block {
+  position: relative;
+  margin-left: calc(-1 * var(--lv-hang));
+  margin-right: calc(-1 * var(--lv-hang));
+  background: var(--lv-surface);
+}
+
+/* The language and the copy button ride the top of the block, so the code starts
+   below them; the other three sides keep the plain hang. */
+.code-block pre { padding: 28px var(--lv-hang) 14px; overflow-x: auto; }
+.code-block pre code { padding: 0; background: none; letter-spacing: 0; font-size: 13px; line-height: 1.6; color: var(--lv-body); }
+.code-lang { position: absolute; top: 4px; left: var(--lv-hang); font-size: 12px; color: var(--lv-muted); }
+
+.copy-button {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--lv-muted);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.code-block:hover .copy-button, .copy-button:focus-visible { opacity: 1; pointer-events: auto; }
+
+.diff-add { color: var(--lv-ok); }
+.diff-del { color: var(--lv-fault); }
+.diff-hdr { color: var(--lv-info); }
+
+/* A table scrolled sideways keeps its own box: the frame moves, not the page. */
+.table-scroll { overflow-x: auto; }
+
+.md table { border-collapse: collapse; width: max-content; min-width: 100%; font-size: 14px; letter-spacing: -0.006em; font-variant-numeric: tabular-nums; }
+.md th { text-align: left; font-weight: 500; color: var(--lv-muted); font-size: 13px; }
+.md th, .md td { padding: 8px 14px; border-bottom: 1px solid var(--lv-rule); vertical-align: top; }
+.md th + th, .md td + td { border-left: 1px solid var(--lv-rule); }
+/* A table keeps only the rules inside it: the last row closes on nothing.
+   The renderer appends rows to the table itself, so a last row is one of the
+   table or of a body, and a head with no body is the last row there is. */
+.md table > tr:last-child > td,
+.md table > tbody > tr:last-child > td,
+.md table > thead:last-child > tr:last-child > th { border-bottom: 0; }
+.md th:first-child, .md td:first-child { padding-left: 0; }
+.md [data-align="center"] { text-align: center; }
+.md [data-align="right"] { text-align: right; }
+
+.more-btn { margin-top: 8px; color: var(--lv-muted); }
+
+/* A drag that runs out of content stops where it is: no pull-to-refresh, no
+   scroll handed on to the page behind. The app's own scrollers say it for
+   themselves. */
+html, body, .md pre, .md .table-scroll {
+  overscroll-behavior-y: contain;
+}

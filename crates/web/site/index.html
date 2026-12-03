@@ -11,7 +11,8 @@
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20shape-rendering='crispEdges'%3E%3Crect%20width='16'%20height='16'%20fill='%23000'/%3E%3Cpath%20fill='%23fff'%20d='M7%205h1v1H7zM13%205h1v1h-1zM6%206h2v1H6zM12%206h2v1h-2zM5%207h3v1H5zM11%207h3v1h-3zM4%208h4v1H4zM10%208h4v1h-4zM3%209h5v1H3zM9%209h5v1H9zM2%2010h12v1H2z'/%3E%3C/svg%3E">
 <script src="theme.js"></script>
 <link rel="stylesheet" href="tokens.css">
-<link rel="stylesheet" href="web.css">
+<link rel="stylesheet" href="shell.css">
+<link rel="stylesheet" href="app.css">
 <script type="module" src="web.mjs"></script>
 </head>
 <body>
@@ -103,8 +104,6 @@
 
     <footer class="dock" id="dock">
       <div class="shell" id="composer-shell">
-        <div class="context" id="context-bar" hidden><i id="context-fill"></i></div>
-
         <!-- The draft and what is about it. Hidden while the palette is open,
              and back as it was when the palette closes. -->
         <div class="draft-view" id="draft-view">

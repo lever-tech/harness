@@ -1,72 +1,10 @@
-/* lh web. One ground, edge to edge: the two panes are one ground until the
-   person reaches for the sidebar's edge, where a 1px line stands to be pulled,
-   and nothing has a gap or a margin. A plane stands on that ground with a 1px
-   rounded edge round it instead of a fill.
-   Motion is only on work in progress, and never in the sidebar. */
+/* lh web: the one app this page is. The roster, the transcript and its blocks,
+   the work folds and the one motion, a turn's own line, the spine, the composer
+   and the palette — everything shell.css has no business knowing, and the
+   phone's own overrides at the end. The frame, the plane and the prose under all
+   of it are the shell's; the values are the tokens'. */
 
-* { box-sizing: border-box; margin: 0; padding: 0; }
-
-html, body { height: 100%; }
-
-:root {
-  /* The plane is the raised surface a thing sits on when it is the one in hand.
-     A hover is the step under it, one notch short of the plane. */
-  --plane: var(--lv-surface-hi);
-  --plane-hover: var(--lv-rule);
-  --pane: var(--lv-ground);
-  --measure: 720px;
-  --hang: 16px;
-  /* The head's height, which is also where the strip that resizes the rail
-     begins: what the head holds is the pane's contents, not its width. */
-  --head: 36px;
-  /* What the rail is before the person says otherwise: the same width an
-     edge double-clicked goes back to, in views/sidebar.mjs. */
-  --rail: 264px;
-  --target: 34px;
-}
-
-body {
-  background: var(--pane);
-  color: var(--lv-body);
-  font: 400 14px/1.5 var(--lv-font-sans);
-  letter-spacing: -0.011em;
-  font-feature-settings: "cv05", "cv08";
-  -webkit-font-smoothing: antialiased;
-  overflow: hidden;
-}
-
-button, input, textarea { font: inherit; letter-spacing: inherit; color: inherit; background: none; border: 0; border-radius: 0; outline: 0; }
-button { cursor: pointer; }
-button:disabled { cursor: default; }
-[hidden] { display: none !important; }
-
-:focus-visible { outline: 1px solid var(--lv-rule-control); outline-offset: 2px; }
-
-/* Scrollbars are the page's own rules: a thin thumb in the rule colour on no track. */
-html { scrollbar-color: var(--lv-rule-hi) transparent; }
-* { scrollbar-width: thin; }
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-.ic {
-  width: 14px;
-  height: 14px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: var(--lv-stroke);
-  stroke-linecap: square;
-  stroke-linejoin: miter;
-  flex: none;
-}
-
-.mark { flex: none; }
+/* ---- the app's small registers ---- */
 
 .toolbar, .tele, .acts, .ask-head, .pick, .nav, .unfold, .note, .attachments, .mentions,
 .window-head, .recovery, .swipe-peek, .block-details, .more-btn {
@@ -74,8 +12,9 @@ html { scrollbar-color: var(--lv-rule-hi) transparent; }
   letter-spacing: -0.003em;
 }
 
-/* Code reads as typed. */
-code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
+/* What a call ran, what it gave back, and the two panes of an ask read as
+   typed, as the shell's `code` and `pre` do. */
+.ask-cmd, .ask-loads, .tele-detail, .pick .key {
   font-variant-ligatures: none;
   font-feature-settings: "calt" 0, "liga" 0;
 }
@@ -114,109 +53,7 @@ summary .head,
   white-space: nowrap;
 }
 
-/* ---- frame ---- */
-
-#app {
-  display: grid;
-  grid-template-columns: var(--rail) minmax(0, 1fr);
-  height: 100dvh;
-}
-
-#app[data-fold="folded"] { grid-template-columns: 0 minmax(0, 1fr); }
-#app[data-fold="folded"] #sidebar { display: none; }
-
-/* While a drag holds the rail, the whole page is the drag: nothing takes a
-   caret, and whatever the pointer crosses says ew-resize and not what it
-   usually means. The width itself is one property, written on #app so the
-   default the sheet declares stays underneath it. */
-#app[data-resizing="true"], #app[data-resizing="true"] * { cursor: ew-resize; user-select: none; }
-
-/* ---- sidebar: an icon column at 12-26px, a text column at 32px ---- */
-
-#sidebar {
-  grid-column: 1;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  position: relative;
-  background: var(--pane);
-  overflow: hidden;
-}
-
-/* The hairline at the sidebar's edge is drawn over its rows, so the current
-   row and a hovered one end at it as every other row does. It is the resize
-   affordance's own line: the two panes are one ground until the person reaches
-   for the edge, so it stands only while they are aiming at it, tabbed to it, or
-   pulling it. It appears and goes in the same frame as nothing here moves. The
-   edge is the pane's whole height, whatever the strip below the head reaches. */
-#sidebar::after {
-  content: "";
-  position: absolute;
-  z-index: 3;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 1px;
-  background: transparent;
-  pointer-events: none;
-}
-
-#sidebar:has(#rail-strip:is(:hover, :focus-visible))::after,
-#app[data-resizing="true"] #sidebar::after { background: var(--lv-rule-hi); }
-
-/* Five pixels of the right padding the rows keep empty, and it starts under the
-   head: the head's own controls are the mark, the commands and the fold, and
-   none of them is the width of the pane. Below the head the strip lies over the
-   roster's scrollbar as well, and that overlap is taken rather than move the
-   list off the edge, which would pull every row's fill off the pane's edge.
-   The strip is what takes the pointer; the hairline above it never does. */
-#rail-strip {
-  position: absolute;
-  z-index: 4;
-  top: var(--head);
-  right: 0;
-  bottom: 0;
-  width: 5px;
-  cursor: ew-resize;
-  touch-action: none;
-  user-select: none;
-}
-
-/* The pane clips its own overflow and the strip stands on that clip: a frame
-   drawn outside it would be clipped away, so the caret's is drawn inside. */
-#rail-strip:focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
-
-/* The mark's pixels stand 12 wide and 6 tall in its 16px box: a 36px row
-   leaves as much above them as beside them, and the wordmark starts where
-   the session titles do. */
-#sidebar > .head {
-  display: flex;
-  align-items: center;
-  height: var(--head);
-  padding: 0 2px 0 12px;
-  flex: none;
-  color: var(--lv-ink);
-}
-
-#sidebar > .head .mark { width: 16px; height: 16px; margin-right: 4px; }
-#sidebar > .head .icon { width: 32px; height: 32px; }
-.wordmark { font: 400 var(--lv-pixel-size)/1 var(--lv-font-pixel); letter-spacing: 0; white-space: nowrap; }
-.grow { flex: 1; }
-
-.icon {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  color: var(--lv-muted);
-}
-
-/* Every plain control answers a hover the same way — icon, square, chip, an attachment's cross. */
-.icon:hover,
-.sq:hover,
-.chip:hover,
-.attachment-x:hover { color: var(--lv-ink); background: var(--plane-hover); }
+/* ---- the roster: an icon column at 12-26px, a text column at 32px ---- */
 
 #sidebar .new,
 .sessions .row {
@@ -224,7 +61,7 @@ summary .head,
   display: flex;
   align-items: center;
   width: 100%;
-  height: var(--target);
+  height: var(--lv-target);
   padding: 0 14px 0 32px;
   text-align: left;
   font-size: 14px;
@@ -246,20 +83,23 @@ summary .head,
 #sidebar [aria-current="true"],
 #sidebar [aria-current="true"]:hover,
 #new-session-corner[aria-current="true"],
-#new-session-corner[aria-current="true"]:hover { background: var(--plane); color: var(--lv-ink); }
+#new-session-corner[aria-current="true"]:hover { background: var(--lv-plane); color: var(--lv-ink); }
 
 /* The roster clips whatever a row draws outside itself, so the ring is drawn
    just inside the edge, where it reads as one box and not two rules. */
 #sidebar :is(.row, .new, .twist):focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
 
-.sessions { flex: 0 1 auto; min-height: 0; list-style: none; overflow-y: auto; padding: 0 0 8px; }
+/* The roster scrolls, and shows nothing doing it: the thumb would stand in the
+   strip the pane's edge is pulled by. A wheel, a touch and the keyboard all
+   still reach the rows. */
+.sessions { flex: 0 1 auto; min-height: 0; list-style: none; overflow-y: auto; padding: 0 0 8px; scrollbar-width: none; }
+.sessions::-webkit-scrollbar { display: none; }
 .sessions li { position: relative; }
 .sessions .title,
 #sidebar .new .title { flex: 1; }
 
-/* Nesting is the calls list's: a chevron in the icon column, a tree out of
-   it. The depth the owner states is the row's `--d`, and every x that depth
-   decides is one column of twenty pixels further in. */
+/* Nesting is the calls list's: a chevron in the icon column, and every depth the
+   owner states as the row's `--d` one column of twenty pixels further in. */
 .sessions .row { padding-left: calc(32px + var(--d, 0) * 20px); }
 
 .sessions .twist {
@@ -270,32 +110,9 @@ summary .head,
   display: grid;
   place-items: center;
   width: 26px;
-  height: var(--target);
+  height: var(--lv-target);
   color: var(--lv-muted);
 }
-
-.kids > li { position: relative; }
-
-.kids > li::before,
-.kids > li::after {
-  content: "";
-  position: absolute;
-  z-index: 1;
-  background: var(--lv-rule-hi);
-}
-
-/* A stem hangs off the parent's chevron and the branch meets the child's row
-   where rows grow with the page's target; the last child's stem ends at its
-   own branch, the only child's runs from its parent's row. */
-.kids > li::before { left: calc(-1px + var(--d, 0) * 20px); top: calc(var(--target) / 2); width: 26px; height: 1px; }
-.kids > li::after { left: calc(-1px + var(--d, 0) * 20px); top: 0; bottom: 0; width: 1px; }
-.kids > li:first-child::after { top: -8px; }
-.kids > li:last-child::after { bottom: auto; height: calc(var(--target) / 2 + 1px); }
-.kids > li:first-child:last-child::after { height: calc(var(--target) / 2 + 9px); }
-
-/* A child that has children of its own puts its chevron where the branch
-   would end: the branch stops before the glyph instead of crossing it. */
-.kids > li:has(> .twist:not([hidden]))::before { width: 12px; }
 
 /* A word at the row's end: what the session wants, and nothing moves. */
 .word-state { margin-left: 10px; font-size: 12px; color: var(--lv-muted); white-space: nowrap; }
@@ -320,34 +137,24 @@ summary .head,
 }
 .held-actions { display: flex; gap: 16px; padding-top: 2px; color: var(--lv-muted); }
 
-/* ---- the pane ---- */
+/* ---- the pane's corner, while the sidebar is folded ---- */
 
-main {
-  grid-column: 2;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  background: var(--pane);
-  overflow: hidden;
-}
-
-/* The pane's corner when the sidebar is folded: the way back to it, and under
-   that a new session. One column, because the two are the two things the
-   sidebar's head offered, and the transcript reserves their height rather than
-   standing under them. */
+/* The way back to the sidebar, and under that a new session: one column, because
+   the two are the two things the sidebar's head offered, and the transcript
+   reserves their height rather than standing under them. */
 .corner { display: none; position: absolute; top: 8px; left: 8px; z-index: 2; flex-direction: column; align-items: flex-start; gap: 4px; }
 #app[data-fold="folded"] .corner { display: flex; }
 .unfold { display: flex; align-items: center; gap: 2px; }
-.unfold:hover .icon { color: var(--lv-ink); background: var(--plane-hover); }
+.unfold:hover .icon { color: var(--lv-ink); background: var(--lv-plane-hover); }
 .unfold .n { color: var(--lv-ask); }
-#new-session-corner:hover { color: var(--lv-ink); background: var(--plane-hover); }
+#new-session-corner:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
 
 /* A session with nothing said: the mark in the middle of the page. */
 .empty { display: none; flex: 1; align-items: center; justify-content: center; color: var(--lv-rule-control); }
 .empty .mark { width: 128px; height: 128px; }
 #app[data-empty="true"] .empty { display: flex; }
+
+/* ---- the transcript ---- */
 
 .viewport { position: relative; flex: 1; display: flex; min-height: 0; }
 
@@ -355,18 +162,20 @@ main {
    and down stay the browser's. A scroller that pans sideways keeps its own. */
 #transcript { flex: 1; min-width: 0; overflow-y: auto; overflow-anchor: none; touch-action: pan-y; scrollbar-gutter: stable both-edges; }
 #transcript :is(pre, .table-scroll) { touch-action: auto; }
-
-/* A drag that runs out of content stops where it is: no pull-to-refresh, no
-   scroll handed on to the page behind. */
-html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
-  overscroll-behavior-y: contain;
-}
 #transcript:focus-visible { outline: 0; }
 
+/* The shell holds the ground still; these are the scrollers this app puts on
+   it, and each one stops where its content does. */
+#transcript, .sessions, .pick, #draft {
+  overscroll-behavior-y: contain;
+}
+
+/* The column is the measure, its air either side, and under it the whole dock and
+   its own step: what the pane's bottom edge holds is never the last words. */
 .column {
-  max-width: calc(var(--measure) + 2 * 32px);
+  max-width: calc(var(--lv-measure) + var(--lv-gutter));
   margin: 0 auto;
-  padding: 48px 32px 32px;
+  padding: 48px var(--lv-gutter) calc(var(--dock-h) + 32px);
 }
 
 /* Two 36px boxes and their gap stand 8px down the folded pane: the column's
@@ -377,13 +186,14 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 
 .window-head { display: flex; gap: 16px; margin-bottom: 24px; color: var(--lv-muted); }
 
-/* None of the page's lists is bulleted: the calls' tree, the held prompts, the blocks, a group's children. */
+/* None of the page's lists is bulleted: the held prompts, the blocks, a group's
+   children. */
 .sessions ul, #recovery-items, #blocks, .group-children { list-style: none; }
 
 /* ---- prompts ---- */
 
 .block[data-kind="you"],
-.block[data-kind="queued"] { margin: 0 calc(-1 * var(--hang)) 28px 0; }
+.block[data-kind="queued"] { margin: 0 calc(-1 * var(--lv-hang)) 28px 0; }
 /* A prompt jumped to lands where the column begins, not on its edge. */
 .block[data-kind="you"] { scroll-margin-top: 48px; }
 #blocks > .block[data-kind="you"]:not(:first-child) { margin-top: 48px; }
@@ -392,8 +202,8 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 
 .bubble {
   max-width: 85%;
-  padding: 10px var(--hang);
-  background: var(--plane);
+  padding: 10px var(--lv-hang);
+  background: var(--lv-plane);
   color: var(--lv-ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -410,7 +220,7 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 .acts {
   position: absolute;
   top: 100%;
-  right: var(--hang);
+  right: var(--lv-hang);
   display: flex;
   gap: 16px;
   padding-top: 4px;
@@ -422,101 +232,13 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 .block:hover .acts, .block[data-touched] .acts, .acts:focus-within { opacity: 1; }
 .block:hover .acts button, .block[data-touched] .acts button, .acts:focus-within button { pointer-events: auto; }
 
-/* ---- reply prose ---- */
+/* ---- a reply ---- */
 
 .block[data-kind="answer"] { position: relative; margin-bottom: 20px; }
 .block[data-kind="answer"] > .acts { right: 0; }
 .block[data-kind="answer"]:has(+ .block[data-kind="footer"]) > .acts { display: none; }
 
-.md { overflow-wrap: break-word; }
-.md > * + * { margin-top: 16px; }
-.md p, .md li { text-wrap: pretty; }
-
-.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
-  margin-top: 36px;
-  font-size: 16px;
-  font-weight: 600;
-  line-height: 1.35;
-  letter-spacing: -0.014em;
-  color: var(--lv-ink);
-  text-wrap: balance;
-}
-
-.md h1 { font-size: 22px; }
-.md h2 { font-size: 19px; }
-.md h3 { font-size: 17px; }
-.md h5, .md h6 { font-size: 15px; }
-.md h6 { color: var(--lv-muted); }
-.md > :first-child { margin-top: 0; }
-.md :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 8px; }
-.md strong { color: var(--lv-ink); font-weight: 600; }
-.md a { color: var(--lv-ink); text-decoration: underline; text-decoration-color: var(--lv-rule-control); text-underline-offset: 3px; }
-.md a:hover { text-decoration-color: var(--lv-ink); }
-.md [data-link="off"] { color: var(--lv-ink); text-decoration: underline dotted var(--lv-rule-control); text-underline-offset: 3px; }
-.md hr { height: 1px; border: 0; background: var(--lv-rule-hi); }
-
-.md ol, .md ul { padding-left: 24px; }
-.md li + li, .md li > ul, .md li > ol { margin-top: 6px; }
-.md li::marker { color: var(--lv-muted); font-variant-numeric: tabular-nums; }
-
-.md blockquote { padding-left: 14px; box-shadow: inset 1px 0 var(--lv-rule-hi); color: var(--lv-muted); }
-
-.md code {
-  padding: 1px 5px;
-  background: var(--plane);
-  color: var(--lv-ink);
-  font: 400 14px/1 var(--lv-font-mono);
-  letter-spacing: 0;
-}
-
-.code-block {
-  position: relative;
-  margin-left: calc(-1 * var(--hang));
-  margin-right: calc(-1 * var(--hang));
-  background: var(--lv-surface);
-}
-
-/* The language and the copy button ride the top of the block, so the code starts
-   below them; the other three sides keep the plain hang. */
-.code-block pre { padding: 28px var(--hang) 14px; overflow-x: auto; }
-.code-block pre code { padding: 0; background: none; letter-spacing: 0; font-size: 13px; line-height: 1.6; color: var(--lv-body); }
-.code-lang { position: absolute; top: 4px; left: var(--hang); font-size: 12px; color: var(--lv-muted); }
-
-.copy-button {
-  position: absolute;
-  top: 4px;
-  right: 8px;
-  padding: 0 6px;
-  font-size: 12px;
-  color: var(--lv-muted);
-  opacity: 0;
-  pointer-events: none;
-}
-
-.code-block:hover .copy-button, .copy-button:focus-visible { opacity: 1; pointer-events: auto; }
-
-.diff-add { color: var(--lv-ok); }
-.diff-del { color: var(--lv-fault); }
-.diff-hdr { color: var(--lv-info); }
-
-.table-scroll { overflow-x: auto; }
-.md table { border-collapse: collapse; width: max-content; min-width: 100%; font-size: 14px; letter-spacing: -0.006em; font-variant-numeric: tabular-nums; }
-.md th { text-align: left; font-weight: 500; color: var(--lv-muted); font-size: 13px; }
-.md th, .md td { padding: 8px 14px; border-bottom: 1px solid var(--lv-rule); vertical-align: top; }
-.md th + th, .md td + td { border-left: 1px solid var(--lv-rule); }
-/* A table keeps only the rules inside it: the last row closes on nothing.
-   The renderer appends rows to the table itself, so a last row is one of the
-   table or of a body, and a head with no body is the last row there is. */
-.md table > tr:last-child > td,
-.md table > tbody > tr:last-child > td,
-.md table > thead:last-child > tr:last-child > th { border-bottom: 0; }
-.md th:first-child, .md td:first-child { padding-left: 0; }
-.md [data-align="center"] { text-align: center; }
-.md [data-align="right"] { text-align: right; }
-
-.more-btn { margin-top: 8px; color: var(--lv-muted); }
-
-/* ---- work: a tree of folds, a chevron at each ---- */
+/* ---- work: a fold with a chevron at its head, and what it holds ---- */
 
 .block[data-kind="work"], .block[data-kind="group"], .block[data-kind="thought"],
 .block[data-kind="call"], .block[data-kind="agent"], .block[data-kind="failed"],
@@ -532,7 +254,7 @@ summary {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
+  min-height: var(--lv-target-sm);
   list-style: none;
   cursor: pointer;
   color: var(--lv-muted);
@@ -555,8 +277,11 @@ summary > .head { user-select: text; }
 .block:is([data-kind="call"], [data-kind="agent"])[data-tone="fault"] > details > summary .head { color: var(--lv-fault); }
 .block:is([data-kind="call"], [data-kind="agent"])[data-tone="ask"] > details > summary .head { color: var(--lv-ask); }
 
+/* What a fold holds stands at the column's edge, under the words it belongs to:
+   only the summary row is inset, by its own chevron. Long prose and long output
+   are read from the same edge as the reply above them. */
 .block-body-pre {
-  margin: 2px 0 8px 22px;
+  margin: 2px 0 8px;
   padding: 10px 14px;
   background: var(--lv-surface);
   white-space: pre-wrap;
@@ -564,34 +289,22 @@ summary > .head { user-select: text; }
   color: var(--lv-body);
 }
 
-/* A thought is prose under its fold, set in from the chevron as a call's output is: no rule of its own beside the tree's. */
+/* A thought is prose under its fold, at the same edge as a call's output: no rule of its own beside it. */
 .block[data-kind="thought"] .block-body-pre { font: 400 14px/1.6 var(--lv-font-sans); letter-spacing: -0.006em; color: var(--lv-muted); background: none; padding: 2px 0 4px; }
-.block-details > .more-btn { margin: 0 0 8px 22px; }
+.block-details > .more-btn { margin: 0 0 8px; }
 
 .block-line { color: var(--lv-muted); padding: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A thought or a call still arriving sits where its fold will: settling
    moves no words of it. */
 .block[data-kind="thinking"] .block-line,
-.block[data-kind="calling"] .block-line { padding-left: 22px; font-size: 13px; letter-spacing: -0.003em; }
+.block[data-kind="calling"] .block-line { font-size: 13px; letter-spacing: -0.003em; }
 .block[data-kind="failed"] .block-line { color: var(--lv-fault); }
 
-/* The tree: a stem out of the parent's chevron, a branch to each child's. */
+/* What a fold holds keeps the fold's chevron column and no line of its own: the
+   depth is the indent, drawn once. A child's last margin stays inside its row,
+   so the air between groups is the space between them and nothing else. */
 .group-children { padding-left: 22px; }
-/* A flow root: a child's last margin stays inside it, so the stem runs on unbroken. */
-.group-children > li { position: relative; display: flow-root; }
-
-.group-children > li::before,
-.group-children > li::after {
-  content: "";
-  position: absolute;
-  background: var(--lv-rule-hi);
-}
-
-.group-children > li::before { left: -15px; top: 14px; width: 12px; height: 1px; }
-.group-children > li::after { left: -15px; top: 0; bottom: 0; width: 1px; }
-.group-children > li:first-child::after { top: -9px; }
-.group-children > li:last-child::after { bottom: auto; height: 15px; }
-.group-children > li:first-child:last-child::after { height: 24px; }
+.group-children > li { display: flow-root; }
 
 /* ---- motion: only the work in progress, and only one place of it ---- */
 
@@ -668,12 +381,15 @@ summary > .head { user-select: text; }
    ink. Pointing at the spine, or tabbing into it, opens it into a panel that
    names every prompt on its own row, so a person reads where to go rather
    than guessing at marks. The rows keep their pitch open or closed: the one
-   under the pointer stays under it. More prompts than fit scroll inside. */
+   under the pointer stays under it. More prompts than fit scroll inside.
+   The marks are centred on what the person can see: the dock stands over the
+   pane's bottom edge, so the middle of the words is that much above the
+   middle of the pane. */
 
 .spine {
   position: absolute;
   right: 12px;
-  top: 50%;
+  top: calc(50% - var(--dock-h) / 2);
   transform: translateY(-50%);
   z-index: 4;
   display: flex;
@@ -685,7 +401,7 @@ summary > .head { user-select: text; }
   scrollbar-width: none;
 }
 
-.spine:hover, .spine:focus-within { width: 300px; background: var(--plane); }
+.spine:hover, .spine:focus-within { width: 300px; background: var(--lv-plane); }
 
 .spine-tick { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 12px; height: 20px; padding-right: 8px; text-align: left; }
 .spine-bar { flex: none; width: 10px; height: 1px; background: var(--lv-rule-control); }
@@ -694,7 +410,7 @@ summary > .head { user-select: text; }
 .spine-tip { display: none; flex: 1; padding-left: 12px; font-size: 13px; line-height: 20px; color: var(--lv-muted); }
 .spine:hover .spine-tip, .spine:focus-within .spine-tip { display: block; }
 .spine-tick[data-active="true"] .spine-tip, .spine-tick:hover .spine-tip, .spine-tick:focus-visible .spine-tip { color: var(--lv-ink); }
-.spine-tick:hover, .spine-tick:focus-visible { background: var(--plane-hover); outline: 0; }
+.spine-tick:hover, .spine-tick:focus-visible { background: var(--lv-plane-hover); outline: 0; }
 
 /* ---- a swipe's destination, named at its edge ---- */
 
@@ -706,7 +422,7 @@ summary > .head { user-select: text; }
   max-width: 60%;
   padding: 8px 12px;
   transform: translateY(-50%);
-  background: var(--plane);
+  background: var(--lv-plane);
   color: var(--lv-ink);
   pointer-events: none;
 }
@@ -716,57 +432,25 @@ summary > .head { user-select: text; }
 .swipe-name { white-space: nowrap; }
 .swipe-about { color: var(--lv-ask); }
 
-/* ---- composer, which is also the palette ---- */
+/* ---- the composer, which is also the palette ---- */
 
-.dock {
-  position: relative;
-  width: 100%;
-  max-width: calc(var(--measure) + 2 * var(--hang));
-  margin: 0 auto;
-  padding: 8px 0 20px;
-  flex: none;
-}
-
-/* The composer and the palette are the page's own ground with a plane's edge
-   round them: 1px, on the brand's inner corner, clipped so the context bar ends
-   at the corner instead of running past it. That edge is the ground meeting
-   itself — `--lv-rule`, the brand's own line — which is deliberately far under
-   the 3:1 a control boundary must reach: it says where a plane ends, not what a
-   person can act on. What a control boundary must reach is `--lv-rule-control`,
-   and that is what this edge becomes while the plane holds focus. */
-.shell {
-  position: relative;
-  border: 1px solid var(--lv-rule);
-  border-radius: var(--lv-r-inner);
-  overflow: hidden;
-}
-
-.shell:focus-within { border-color: var(--lv-rule-control); }
-
-.context { position: absolute; top: 0; left: 0; right: 0; height: 2px; }
-.context i { display: block; height: 100%; width: 0; background: var(--lv-rule-control); }
-/* While a call waits the bar is the ask's, even with no share measured: its
-   fill is 0 wide, so the track is what shows. */
-#app[data-asking="true"] .context { background: var(--lv-ask); }
-#app[data-asking="true"] .context i { background: var(--lv-ask); }
-
-.note { padding: 12px var(--hang) 0; color: var(--lv-muted); }
+.note { padding: 12px var(--lv-hang) 0; color: var(--lv-muted); }
 .note pre { max-height: 8em; overflow: auto; font: inherit; color: var(--lv-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .note-row { display: flex; gap: 16px; }
 .note-row button { color: var(--lv-ink); }
 
-.ask-head { display: flex; align-items: baseline; gap: 8px; padding: 14px var(--hang) 0; color: var(--lv-muted); }
+.ask-head { display: flex; align-items: baseline; gap: 8px; padding: 14px var(--lv-hang) 0; color: var(--lv-muted); }
 .ask-head .tool { color: var(--lv-ask); white-space: nowrap; }
 
 /* What sits inside a plane takes the plane's fill: on the page's ground a
    lighter box is what reads as set into the plane, and these four said so by
    taking the ground while the plane itself was the lighter thing. */
 .ask-cmd, .ask-loads {
-  margin: 8px var(--hang) 0;
+  margin: 8px var(--lv-hang) 0;
   padding: 10px 12px;
   max-height: 40vh;
   overflow: auto;
-  background: var(--plane);
+  background: var(--lv-plane);
   color: var(--lv-ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -774,21 +458,21 @@ summary > .head { user-select: text; }
 
 .ask-loads { color: var(--lv-body); }
 
-.attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px var(--hang) 0; list-style: none; }
-.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: 28px; padding-left: 10px; background: var(--plane); }
+.attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px var(--lv-hang) 0; list-style: none; }
+.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: var(--lv-target-sm); padding-left: 10px; background: var(--lv-plane); }
 /* One long name must not lay the chip out on two lines: it ends in an
    ellipsis, and the size and the detach keep their own room beside it. */
 .attachment-name { max-width: 26ch; }
 .attachment-size, .attachment-waiting { color: var(--lv-muted); }
 .attachment-size { flex: none; white-space: nowrap; }
 .attachment-waiting { padding-right: 10px; }
-.attachment-x { display: grid; place-items: center; width: 28px; height: 28px; flex: none; color: var(--lv-muted); }
+.attachment-x { display: grid; place-items: center; width: var(--lv-target-sm); height: var(--lv-target-sm); flex: none; color: var(--lv-muted); }
 
 .mentions { list-style: none; padding: 8px 0 0; }
-.mention-item { display: flex; gap: 16px; padding: 4px var(--hang); cursor: pointer; white-space: nowrap; }
+.mention-item { display: flex; gap: 16px; padding: 4px var(--lv-hang); cursor: pointer; white-space: nowrap; }
 .mention-name { color: var(--lv-body); }
 .mention-about { min-width: 0; color: var(--lv-muted); }
-.mention-item[aria-selected="true"] { background: var(--plane); }
+.mention-item[aria-selected="true"] { background: var(--lv-plane); }
 .mention-item[aria-selected="true"] .mention-name { color: var(--lv-ink); }
 /* The row that answers `@` where no file can: it is said, not chosen. */
 .mention-empty { cursor: default; color: var(--lv-muted); }
@@ -798,7 +482,7 @@ summary > .head { user-select: text; }
   display: block;
   width: 100%;
   min-height: 46px;
-  padding: 13px var(--hang) 2px;
+  padding: 13px var(--lv-hang) 2px;
   resize: none;
   color: var(--lv-ink);
 }
@@ -823,7 +507,7 @@ summary > .head { user-select: text; }
 .sep { color: var(--lv-muted); padding: 0 6px; }
 .sep.tight { padding: 0 6px 0 0; margin-left: -2px; }
 
-.chip { display: flex; align-items: center; max-width: 40vw; height: var(--target); padding: 0 8px; overflow: hidden; white-space: nowrap; }
+.chip { display: flex; align-items: center; max-width: 40vw; height: var(--lv-target); padding: 0 8px; overflow: hidden; white-space: nowrap; }
 /* A long profile is cut with an ellipsis; what it is set to stays whole. */
 .chip #chip-profile { min-width: 0; }
 .chip #chip-effort, .chip .sep { flex: none; }
@@ -843,30 +527,31 @@ summary > .head { user-select: text; }
 #transport { color: var(--lv-muted); }
 .link { color: var(--lv-ink); text-decoration: underline; text-underline-offset: 3px; }
 .queue { font-variant-numeric: tabular-nums; }
-.queue .sq { width: 28px; }
+.queue .sq { width: var(--lv-target-sm); }
 
 .slot { display: flex; gap: 6px; flex: none; }
 
-.sq { display: grid; place-items: center; width: var(--target); height: var(--target); flex: none; color: var(--lv-muted); }
+.sq { display: grid; place-items: center; width: var(--lv-target); height: var(--lv-target); flex: none; color: var(--lv-muted); }
 .sq:disabled, .sq:disabled:hover { color: var(--lv-rule-control); background: none; }
-#send:disabled, #send:disabled:hover { background: var(--plane-hover); }
+#send:disabled, #send:disabled:hover { background: var(--lv-plane-hover); }
 .sq.primary, .sq.primary:hover { background: var(--lv-invert-ground); color: var(--lv-invert-ink); }
-.sq.quiet { background: var(--plane-hover); color: var(--lv-ink); }
-.word { height: var(--target); padding: 0 14px; background: var(--lv-invert-ground); color: var(--lv-invert-ink); white-space: nowrap; }
-.word.quiet { background: var(--plane-hover); color: var(--lv-ink); }
+.sq.quiet { background: var(--lv-plane-hover); color: var(--lv-ink); }
+.word { height: var(--lv-target); padding: 0 14px; background: var(--lv-invert-ground); color: var(--lv-invert-ink); white-space: nowrap; }
+.word.quiet { background: var(--lv-plane-hover); color: var(--lv-ink); }
+.chip:hover, .sq:hover, .attachment-x:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
 
-/* Back to the latest: the pane's own bottom corner, above the composer and
-   past the measure, where the spine ends and no words sit under it. */
+/* Back to the latest: the pane's own bottom corner, standing on the dock's
+   top edge, where the spine ends and no words sit under it. */
 .latest {
   position: absolute;
   right: 12px;
-  bottom: 12px;
+  bottom: calc(12px + var(--dock-h));
   z-index: 1;
   display: grid;
   place-items: center;
-  width: var(--target);
-  height: var(--target);
-  background: var(--plane);
+  width: var(--lv-target);
+  height: var(--lv-target);
+  background: var(--lv-plane);
   color: var(--lv-ink);
 }
 
@@ -887,8 +572,8 @@ summary > .head { user-select: text; }
   grid-template-columns: subgrid;
   align-items: center;
   column-gap: 24px;
-  height: var(--target);
-  padding: 0 var(--hang);
+  height: var(--lv-target);
+  padding: 0 var(--lv-hang);
   white-space: nowrap;
   color: var(--lv-muted);
   cursor: pointer;
@@ -897,8 +582,8 @@ summary > .head { user-select: text; }
 .pick .name { color: var(--lv-body); font-size: 14px; letter-spacing: -0.006em; }
 .pick .now { color: var(--lv-body); }
 .pick .key { font: 400 12px var(--lv-font-mono); letter-spacing: 0; }
-.pick li:hover { background: var(--plane-hover); }
-.pick li[aria-selected="true"] { background: var(--plane); }
+.pick li:hover { background: var(--lv-plane-hover); }
+.pick li[aria-selected="true"] { background: var(--lv-plane); }
 .pick li[aria-selected="true"] .name { color: var(--lv-ink); }
 .pick .palette-empty { cursor: default; }
 .pick .palette-empty:hover { background: none; }
@@ -906,10 +591,10 @@ summary > .head { user-select: text; }
 .pick li[data-state="failed"] .now { color: var(--lv-fault); }
 
 .filter-row { display: flex; align-items: center; padding-right: 8px; color: var(--lv-muted); font-size: 13px; white-space: nowrap; }
-.path { display: flex; align-items: center; gap: 6px; padding: 0 0 0 var(--hang); color: var(--lv-muted); white-space: nowrap; }
+.path { display: flex; align-items: center; gap: 6px; padding: 0 0 0 var(--lv-hang); color: var(--lv-muted); white-space: nowrap; }
 .path:empty { display: none; }
 /* The way back to the commands, before the name of the list that was reached. */
-.path-back { padding: 0 0 0 var(--hang); color: var(--lv-muted); }
+.path-back { padding: 0 0 0 var(--lv-hang); color: var(--lv-muted); }
 /* A word resting muted that takes ink under the pointer, and nothing else: the
    chevron's, a fold's, and the small controls at the ends of rows. Every rule
    that could answer one of these says its colour earlier in the sheet or outranks
@@ -925,7 +610,7 @@ summary:hover,
 .tele button:hover,
 .path-back:hover { color: var(--lv-ink); }
 .path-back:not([hidden]) + .path { padding-left: 6px; }
-.filter-row .filter { flex: 1; min-width: 0; font-size: 16px; padding: 13px 8px 13px var(--hang); }
+.filter-row .filter { flex: 1; min-width: 0; font-size: 16px; padding: 13px 8px 13px var(--lv-hang); }
 .path:not(:empty) + .filter { padding-left: 8px; }
 .kept { padding: 0 8px; }
 
@@ -937,7 +622,7 @@ summary:hover,
 @media (max-width: 720px) {
 /* ---- phone: the transcript's own controls are a thumb's ---- */
   .block[data-kind="you"] { scroll-margin-top: 20px; }
-  .acts button, .copy-button, .tele [data-act="copy"], summary { min-height: var(--target); }
+  .acts button, .copy-button, .tele [data-act="copy"], summary { min-height: var(--lv-target); }
 
   /* A target grown downward leaves its word where it was. */
   .acts button, .copy-button, .tele [data-act="copy"] { display: flex; align-items: flex-start; }
@@ -948,18 +633,13 @@ summary:hover,
   .block[data-kind="you"] .acts { right: 0; }
   .tele [data-act="copy"] { margin-left: auto; }
 
-  /* A fold is a row for a thumb: the tree's branch still meets its chevron. */
-  .group-children > li::before { top: 22px; }
-  .group-children > li:last-child::after { height: 23px; }
-  .group-children > li:first-child:last-child::after { height: 32px; }
-
 /* Phone: the toolbar keeps the chip and the slot, and every control a thumb
    lands on is a target. */
   .ctx, #context-sep { display: none; }
-  .attachment { height: var(--target); }
-  .attachment-x { width: var(--target); height: var(--target); }
-  .queue .sq { width: var(--target); }
-  .mention-item { min-height: var(--target); align-items: center; }
+  .attachment { height: var(--lv-target); }
+  .attachment-x { width: var(--lv-target); height: var(--lv-target); }
+  .queue .sq { width: var(--lv-target); }
+  .mention-item { min-height: var(--lv-target); align-items: center; }
 
   #app { grid-template-rows: minmax(0, 1fr) auto; }
   #sidebar, main { grid-row: 1; }
@@ -976,13 +656,16 @@ summary:hover,
   .net .link { flex: none; }
 
 /* ---- phone: the pane is the screen ---- */
-  /* A head is the row its controls stand in, never one target tall: the 36px
-     head above leaves 2px above and below its 32px icon, and the head's own
-     icon here is a full target, so this is that target with room over it and
-     under. `--target` is already 44px by here, so `--head: var(--target)` would
-     resolve — to 44px, which measures as the icon flat against the head's edges
-     and the roster taking the 8px the head gives up. */
-  :root { --target: 44px; --head: 52px; }
+  /* A head is the row its controls stand in, never one target tall: the head
+     above leaves a pixel over and under its icon, and a thumb needs the whole
+     target, so the head is that target with room over it and under.
+     `--lv-target` is already 44px by here, so `--lv-head: var(--lv-target)`
+     would resolve — to 44px, which measures as the icon flat against the
+     head's edges and the roster taking the 8px the head gives up. The dock's
+     default height is its own on a phone: the dock holds no air here, and its
+     row is a thumb's target. */
+  :root { --lv-target: 44px; --lv-head: 52px; }
+  main { --dock-h: 100px; }
 
   #app, #app[data-fold="folded"] { grid-template-columns: minmax(0, 1fr); }
   #sidebar { display: none; grid-column: 1; }
@@ -992,11 +675,10 @@ summary:hover,
   main { grid-column: 1; }
   #app[data-view="roster"] main { display: none; }
   #sidebar > .head .fold, .corner { display: none !important; }
-  #sidebar > .head .icon { width: var(--target); height: var(--target); }
 
   /* The sessions pane reads from the bottom: newest nearest the thumb, then
      new session, then the mark and commands. Only the top level turns over:
-     a row stands above its own children, wherever its tree stands. */
+     a row stands above its own children, wherever its indent stands. */
   #app[data-view="roster"] #sidebar { display: flex; flex-direction: column-reverse; }
   .sessions { flex: 1 1 auto; display: flex; flex-direction: column-reverse; padding: 8px 0; }
   .sessions .kids { display: flex; flex-direction: column; }
@@ -1007,20 +689,22 @@ summary:hover,
 
   /* Three held actions share a phone's row: each one a full target. */
   .held-actions { flex-wrap: wrap; gap: 0; }
-  .held-actions button { min-height: var(--target); padding: 0 12px; margin-right: 4px; }
+  .held-actions button { min-height: var(--lv-target); padding: 0 12px; margin-right: 4px; }
 
   /* The palette asked for from the sessions pane opens where it lives. */
   #app[data-view="roster"][data-palette="open"] #sidebar { display: none; }
   #app[data-view="roster"][data-palette="open"] main { display: flex; }
 
   .empty .mark { width: 80px; height: 80px; }
-  /* The corner is off the phone's pane, so it reserves nothing. The folded rule
-   above outranks the plain one under this, so the column's padding has to be
-   put back here: a sidebar folded on a wider window must not leave a gap. */
-  #app[data-fold="folded"] .column { padding: 20px var(--hang) 24px; }
+  /* The corner is off the phone's pane, so it reserves nothing, and the dock
+     still holds the bottom: the column ends above it, by a phone's own step.
+     The folded rule above outranks the plain one under this, so the column's
+     padding has to be put back here: a sidebar folded on a wider window must
+     not leave a gap. */
+  #app[data-fold="folded"] .column { padding: 20px var(--lv-hang) calc(var(--dock-h) + 24px); }
   /* The code frame hangs into this padding by the pull of `.code-block` above:
      the two are one measure, so one cannot move without the other. */
-  .column { padding: 20px var(--hang) 24px; }
+  .column { padding: 20px var(--lv-hang) calc(var(--dock-h) + 24px); }
   .block[data-kind="you"], .block[data-kind="queued"] { margin-right: 0; }
   .md ol, .md ul { padding-left: 20px; }
   .copy-button { opacity: 1; pointer-events: auto; }
@@ -1029,8 +713,8 @@ summary:hover,
   .pick li { column-gap: 16px; }
   .pick .key { display: none; }
 
-  .nav { display: flex; align-items: center; height: var(--target); padding: 0 6px; color: var(--lv-muted); }
-  .nav button { display: flex; align-items: center; gap: 8px; height: var(--target); padding: 0 10px; }
+  .nav { display: flex; align-items: center; height: var(--lv-target); padding: 0 6px; color: var(--lv-muted); }
+  .nav button { display: flex; align-items: center; gap: 8px; height: var(--lv-target); padding: 0 10px; }
   .nav button:hover { color: var(--lv-ink); }
   .nav .n { color: var(--lv-ask); }
   #app[data-palette="open"] .nav { display: none; }

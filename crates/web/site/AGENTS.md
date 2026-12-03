@@ -1,14 +1,17 @@
 # Web client
 
 The page `lh serve` hands out. It draws what the `lh-web` Wasm coordinator
-(`crates/web/src/`) states and carries its lines through `transport.mjs`. The
-palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
+(`crates/web/src/`) states and carries its lines through `transport.mjs`. Its
+styling is three sheets over one another, `tokens.css` -> `shell.css` ->
+`app.css`. The palette and faces come from
+[lever/brand](../../../../brand/AGENTS.md).
 
 ## Architecture
 
 1. **No framework, no build step.** Plain ES modules, bundled into `lh` by
    `crates/lh/src/cli/serve/assets.rs`. A new file under `site/` is served
-   only once it is added to `BUNDLED` there. A JS or CSS change reaches a
+   only once it is added to `BUNDLED` there, and a stylesheet is also linked in
+   `index.html`, in the layer it belongs to. A JS or CSS change reaches a
    running page only through a rebuild of `lh` with the `web` feature.
 2. **Rust owns the truth, JS owns the DOM.** JS never parses the daemon's
    wire, orders sessions, or invents a phase, a clock or a history. Every
@@ -43,8 +46,8 @@ palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
      prose, work as a tree of folds, one telemetry line per turn, the prompt
      spine, and earlier history on demand. Blocks are reconciled in place, so
      a focused fold and a selection survive streaming.
-   - `views/composer.mjs`: the draft and the plane around it: the context
-     bar, the profile and effort chip, attachments, the approval (command,
+   - `views/composer.mjs`: the draft and the plane around it: the count in the
+     row, the profile and effort chip, attachments, the approval (command,
      note, deny/allow, paging), and the one action slot. Also the
      `@`-mention picker.
    - `views/palette.mjs`: the commands and their asks in columns, in the
@@ -54,12 +57,60 @@ palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
    - `theme.js`: the saved theme, applied by a blocking script before the
      stylesheets so the first paint is already the person's choice.
 
+## Styling: three sheets, one direction
+
+1. `tokens.css` — the brand's values and the rulers every app shell shares. The
+   hex, the faces, the radii and the `--lv-*` roles live here and nowhere else:
+   the ground and its rule ladder, the paint roles (`--lv-pane`, `--lv-plane`,
+   `--lv-plane-hover`), the layout rulers (`--lv-measure`, `--lv-hang`,
+   `--lv-gutter`, `--lv-head`, `--lv-rail`) and the two targets
+   (`--lv-target`, `--lv-target-sm`). `--rail` is the one width written by the
+   page: `views/sidebar.mjs` sets the px the person dragged on `#app`, and
+   `--lv-rail` stands under it as the default the sheet declares.
+2. `shell.css` — the frame, and nothing of what this app puts inside it: the
+   reset and base type, the ground (with the one clear-ground opt-in), the
+   `#app` grid and its rail, the panes and their heads, the dock, a plane's
+   edge, and the prose and tables `markdown.mjs` draws. An island, a compact
+   mode or a second app layers on this sheet alone; it never names a roster
+   row, a block or the composer.
+3. `app.css` — everything this app is: the roster, the transcript and its
+   blocks, the work folds and their one motion, a turn's line, the spine, the
+   composer, the palette, and the phone's overrides at the end.
+
+The order is the cascade, and a rule in a later sheet wins at equal
+specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
+
 ## Visual rules
 
-- **Tokens only.** No hex colour, font stack or radius in `web.css`. Use the
-  custom properties in `tokens.css` and the page roles at the top of `web.css`
-  (`--plane`, `--plane-hover`, `--pane`, `--measure`, `--hang`, `--head`,
-  `--rail`, `--target`).
+- **Tokens only.** No hex colour, font stack or radius outside `tokens.css`.
+  Draw with the roles there and the brand ladder under them, and give a control
+  one of the two targets: the one a pointer lands on, or the compact one a row
+  inside a plane holds.
+- **The dock stands over the pane's bottom edge.** `main` is the positioned
+  pane and the dock is absolute on its bottom edge, so `#transcript` keeps the
+  pane's whole height and its scrollbar runs top to bottom. One
+  `ResizeObserver` measures the dock and publishes `--dock-h` on the pane; the
+  column then ends `--dock-h` and its own step above its content's end,
+  `.latest` stands on `12px + --dock-h`, and the spine centres on what the dock
+  leaves visible. The dock takes no pointer of its own — what it covers is the
+  transcript's to scroll and to select — and the plane inside it takes the
+  pointers that are its own.
+- **No tree lines.** Indentation says what a row belongs to (`--d` in the
+  roster, `.group-children`'s padding in the transcript) and a chevron says
+  whether it is open. Nothing draws a stem or a branch beside a row.
+- **A fold's words end at the column's edge.** Only the summary row is inset,
+  by its own chevron: a fold's body, its `more`, and a provisional thought or
+  call start where the reply above them starts. A 22px gutter down the side of
+  long prose was the one thing that made them read as a different column.
+- **The roster scrolls without a scrollbar** (`scrollbar-width: none`): its
+  thumb would stand in the strip the pane's edge is pulled by. A wheel, a touch
+  and the keyboard still reach every row.
+- **The ground is opaque unless it is asked not to be.** `:root` paints
+  `--lv-ground` whole. A desktop host that draws this page over its own
+  wallpaper opts in with `data-ground="clear"` on the root: the ground goes
+  transparent, a surface keeps 88% of itself, and the `--lv-rule*` hairlines
+  stay whole — a rule is a line, never a wash. It is the only place the page is
+  see-through, and nothing changes until someone asks for it.
 - **Edge to edge.** No gaps or margins between the panes, which are one ground.
   The sidebar's 1px edge line (`--lv-rule-hi`) is a resize affordance rather than
   a seam: invisible until its strip is hovered, focused or dragging, and the rail
@@ -108,7 +159,7 @@ prevented`.
 - `tokens.css` `--lv-ask` | brand `#8f6520` light | 4.35:1 on
   `--lv-surface-hi` (`#ebebeb`) fails AA for the 12px state word; raised to
   `#7c5518`, 5.56:1 there and 6.63:1 on white.
-- `web.css` `.shell` | brand `GUARDRAILS.md` accessibility floor: an
+- `shell.css` `.shell` | brand `GUARDRAILS.md` accessibility floor: an
   interactive boundary is `>= 3:1` | a plane's resting edge is the ground's own
   line (`--lv-rule`), 1.16:1 on the light ground and 1.11:1 on the dark — the
   value is the owner's choice, not a token short of the contrast; the
