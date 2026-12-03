@@ -21,7 +21,7 @@ mod qr;
 use super::{Invocation, grammar, launch, state_dir};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::Launch;
-use lh_host::file;
+use lh_host::{clock::Clock, file};
 use lh_session::protocol::Up;
 use serde_json::json;
 use std::{
@@ -39,7 +39,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Where it listens when not told: a port of this machine only.
@@ -774,14 +774,14 @@ impl Served {
     fn mint_code(&self) -> Option<String> {
         let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
 
-        codes.mint(Instant::now())
+        codes.mint(Clock::from_env().now())
     }
 
     /// The code `asked` for, spent by taking it: whether it was one.
     fn spend(&self, asked: &str) -> bool {
         let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
 
-        codes.take(asked, Instant::now())
+        codes.take(asked, Clock::from_env().now())
     }
 
     /// What a person needs of this server, said on the terminal they started
