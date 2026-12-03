@@ -69,6 +69,11 @@
      pixel and any run is an even number of pixels wide. */
   --lv-pixel-size: 12px;
 
+  /* The brand's inner corner, from lever/brand/tokens/palette.css under the
+     brand's own name, so a corner here is the same corner there: the shell's
+     edge. The ladder's other two rungs are the brand's, and no edge here draws
+     them. */
+  --lv-r-inner: 8px;
   --lv-stroke: 1.5px;
 }
 

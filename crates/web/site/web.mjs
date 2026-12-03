@@ -3,13 +3,14 @@
 import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Bridge } from './bridge.mjs';
 import { DraftStore, NEW_SESSION } from './drafts.mjs';
-import { SidebarView, neighbor } from './views/sidebar.mjs';
+import { SidebarView, neighbor, RAIL_DEFAULT, RAIL_MIN, RAIL_MAX } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
 import { PaletteView } from './views/palette.mjs';
 
 const DRAFTS_KEY = `lh.drafts.v1:${location.pathname}`;
 const THEME_KEY = 'lh.theme.v1';
+const RAIL_KEY = 'lh.rail.v1';
 const SIGHT_FLOOR_MS = 200;
 const SIGHT_CEILING_MS = 1000;
 const FLASH_MS = 12_000;
@@ -101,6 +102,8 @@ const dom = {
   recoveryItems: byId('recovery-items'),
   unfold: byId('unfold'),
   unfoldAsks: byId('unfold-asks'),
+  newSessionCorner: byId('new-session-corner'),
+  railStrip: byId('rail-strip'),
   viewportWrap: byId('viewport-wrap'),
   transcript: byId('transcript'),
   windowHead: byId('window-head'),
@@ -298,9 +301,44 @@ function setTheme(mode) {
   syncThemeColor();
 }
 
+/** What `setRailWidth` writes, and the only thing read back as a width: `Number`
+    would take `0x10c`, `460px` or ` 460 ` for one too, and none of them came
+    from here. */
+const RAIL_SAVED = /^[0-9]+$/;
+
+/**
+ * The width the person left the rail at. Storage restricted, nothing saved, or
+ * a value that is not a plain whole number of pixels within the rail's bounds
+ * all mean the same thing: the page opens on the width the sheet declares.
+ */
+function savedRailWidth() {
+  let saved = '';
+
+  try {
+    saved = localStorage.getItem(RAIL_KEY) ?? '';
+  } catch {
+    return RAIL_DEFAULT;
+  }
+
+  if (!RAIL_SAVED.test(saved)) return RAIL_DEFAULT;
+
+  const px = Number(saved);
+
+  return px >= RAIL_MIN && px <= RAIL_MAX ? px : RAIL_DEFAULT;
+}
+
+function setRailWidth(px) {
+  try {
+    localStorage.setItem(RAIL_KEY, String(px));
+  } catch {
+    flashStatus('The rail width holds for this page only: storage is restricted.');
+  }
+}
+
 const sidebarView = new SidebarView(dom, {
   onSelect: (id) => selectSession(id),
   onNewSession: () => startNewSession(),
+  onRailWidth: (px) => setRailWidth(px),
   onBack: () => {
     // `display: none` resets scrollTop: keep the reading position first.
     snapshotCurrentSession();
@@ -339,6 +377,12 @@ const sidebarView = new SidebarView(dom, {
     schedule();
   },
 });
+
+// The rail opens at the width saved for it. The width lives in the sheet until
+// this runs, so the page may paint one frame of the default 264px: reading it
+// from a blocking script would mean a second script in the head, and the page's
+// CSP and its asset test pin what is already there.
+sidebarView.applyRail(savedRailWidth());
 
 const transcriptView = new TranscriptView(dom, {
   onEarlier: () => {

@@ -1,8 +1,27 @@
-// The sidebar: a new-session row, the sessions as a tree, and the text held
-// for sessions that left it. Nothing in it moves: a session's state is a word.
+// The sidebar: a new-session row, the sessions as a tree, the text held for
+// sessions that left it, and the rail the person drags to a width of their own.
+// Nothing in it moves: a session's state is a word.
 
 import { NEW_SESSION } from '../drafts.mjs';
 import { icon } from '../icons.mjs';
+
+/**
+ * The rail's own bounds. The floor keeps a row's title worth reading, the
+ * ceiling is as wide a roster as anyone wants to scan, and the window keeps
+ * this much pane however wide the rail is dragged.
+ */
+export const RAIL_MIN = 200;
+export const RAIL_MAX = 480;
+export const RAIL_DEFAULT = 264;
+const RAIL_ROOM = 320;
+
+/** One arrow on the separator: a step you can see, not a hair you cannot. */
+const RAIL_STEP = 16;
+
+/** The widest the rail may be in a window this wide. */
+function railLimit(viewport) {
+  return Math.max(RAIL_MIN, Math.min(RAIL_MAX, viewport - RAIL_ROOM));
+}
 
 /** The attention words that mean the session wants the person. */
 export const WAITING_ATTENTION = new Set(['asking', 'failed', 'unseen']);
@@ -78,17 +97,151 @@ export class SidebarView {
     this.unfolded = new Map();
     // The list the owner last sent: an exchange that leaves it out keeps it.
     this.sessions = null;
+    // The selection this view last mirrored, so a fold can mirror it again.
+    this.current = null;
     this.recoveryKey = null;
     // Where the roster was left: the phone hides it, and `display:none`
     // collapses its scroll.
     this.rosterScroll = 0;
 
+    // The rail's width as drawn, the width the person chose, and the pointer
+    // holding it, if one is. The choice is theirs — in `lh.rail.v1`, or in the
+    // step they just took — and the draw is as much of it as this window leaves
+    // the pane: a window that narrows takes the rail in without rewriting the
+    // choice, and a wider one draws it again.
+    this.preferredRail = RAIL_DEFAULT;
+    this.railDrag = null;
+    this.applyRail(RAIL_DEFAULT);
+
     this.dom.sidebarFold.addEventListener('click', () => this.toggleSidebar());
     this.dom.unfold.addEventListener('click', () => this.toggleSidebar());
     this.dom.newSessionOpen.addEventListener('click', () => this.handlers.onNewSession());
+    this.dom.newSessionCorner.addEventListener('click', () => this.handlers.onNewSession());
     this.dom.back.addEventListener('click', () => this.handlers.onBack());
     this.dom.roster.addEventListener('keydown', (event) => this.moveFocus(event));
     this.dom.newSessionOpen.addEventListener('keydown', (event) => this.moveFocus(event));
+
+    // The strip holds the pointer from the moment it is taken, so a drag that
+    // runs off the edge, across the pane, or out of the window still ends here
+    // and still saves the width it landed on.
+    const strip = this.dom.railStrip;
+
+    strip.addEventListener('pointerdown', (event) => this.grabRail(event));
+    strip.addEventListener('pointermove', (event) => this.dragRail(event));
+    strip.addEventListener('pointerup', (event) => this.dropRail(event));
+    strip.addEventListener('pointercancel', (event) => this.dropRail(event));
+    // The capture can go without the pointer being lifted — a fold takes the
+    // strip off the page under the drag — and the drag ends here all the same:
+    // one exit, so the page never keeps the drag's cursor or the pointer.
+    strip.addEventListener('lostpointercapture', (event) => this.dropRail(event));
+    strip.addEventListener('dblclick', () => this.resetRail());
+    strip.addEventListener('keydown', (event) => this.nudgeRail(event));
+
+    // A narrower window takes the rail in with it, and a wider one draws the
+    // width the person chose again: the choice stands under both. On the phone,
+    // where the pane is the whole screen and the strip is off it, the width is
+    // left alone.
+    window.addEventListener('resize', () => {
+      if (strip.checkVisibility()) this.drawRail();
+    });
+  }
+
+  /**
+   * The rail `px` wide, as the person asks for it: their choice, whole, inside
+   * the rail's own bounds, and as much of it drawn as the window leaves the
+   * pane. What they chose outlives the window that could not show all of it.
+   */
+  applyRail(px) {
+    this.preferredRail = Math.max(RAIL_MIN, Math.min(px, RAIL_MAX));
+
+    return this.drawRail();
+  }
+
+  /**
+   * The rail drawn again at the width the person chose: the width is written on
+   * `#app` for the grid to read, over the default the sheet declares rather
+   * than instead of it, and the separator says the same number it stands at and
+   * the same bounds the window allows. A window and a fold change how much of
+   * the choice fits, and never the choice: widening the window draws the width
+   * the person set, without a reload.
+   */
+  drawRail() {
+    const limit = railLimit(window.innerWidth);
+
+    this.rail = Math.min(this.preferredRail, limit);
+    this.dom.app.style.setProperty('--rail', `${this.rail}px`);
+    this.dom.railStrip.setAttribute('aria-valuenow', String(this.rail));
+    this.dom.railStrip.setAttribute('aria-valuemin', String(RAIL_MIN));
+    this.dom.railStrip.setAttribute('aria-valuemax', String(limit));
+
+    return this.rail;
+  }
+
+  grabRail(event) {
+    // The left button of one pointer, and nothing else: a right-press would put
+    // the page into the drag's cursor and take the caret away from whatever the
+    // person meant to select, and the menu over it swallows the release.
+    if (!event.isPrimary || event.button !== 0) return;
+
+    // Not `preventDefault`: a click on the edge still puts the caret on it, and
+    // the drag takes the pointer for itself either way.
+    this.dom.railStrip.setPointerCapture(event.pointerId);
+    // Where in the strip the pointer landed, not just the width: grabbing it 4px
+    // inside the edge must not jump the rail by 4px.
+    this.railDrag = { pointerId: event.pointerId, from: event.clientX, width: this.rail };
+    this.dom.app.dataset.resizing = 'true';
+  }
+
+  dragRail(event) {
+    if (event.pointerId !== this.railDrag?.pointerId) return;
+
+    this.applyRail(this.railDrag.width + (event.clientX - this.railDrag.from));
+  }
+
+  dropRail(event) {
+    if (event.pointerId !== this.railDrag?.pointerId) return;
+
+    const grabbed = this.railDrag.width;
+
+    // Dropped before the capture is let go, so the `lostpointercapture` that
+    // release raises finds nothing left to drop: every way in ends here once.
+    this.railDrag = null;
+    delete this.dom.app.dataset.resizing;
+
+    if (this.dom.railStrip.hasPointerCapture(event.pointerId)) {
+      this.dom.railStrip.releasePointerCapture(event.pointerId);
+    }
+
+    // Letting go is the choice; the moves on the way there were only looking.
+    // And a click that moved nothing saves nothing: a narrow window has already
+    // taken the saved width in, and writing the clamped one back would throw
+    // away the wider choice the person actually made.
+    if (this.rail !== grabbed) this.handlers.onRailWidth(this.preferredRail);
+  }
+
+  /** The arrows walk the edge, so the width is a thing the keyboard can set. */
+  nudgeRail(event) {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+
+    event.preventDefault();
+
+    const step = event.key === 'ArrowLeft' ? -RAIL_STEP : RAIL_STEP;
+    // The rail's own bounds are taken first: a step from 472 is the 480 width
+    // the rail can be, and not the 488 it cannot, so the end is a width the
+    // person can save and not a step that saved nothing.
+    const wanted = Math.max(RAIL_MIN, Math.min(RAIL_MAX, this.rail + step));
+    const prev = this.rail;
+
+    // The window's own limit, as a drag takes it: a nudge in a window too
+    // narrow for the step draws the clamped width and saves nothing, because
+    // the width saved is the person's wider one.
+    if (this.applyRail(wanted) === wanted && wanted !== prev) this.handlers.onRailWidth(wanted);
+  }
+
+  /** Two clicks: back to the width the page opens on, and saved as such. */
+  resetRail() {
+    this.applyRail(RAIL_DEFAULT);
+    this.handlers.onRailWidth(this.preferredRail);
   }
 
   folded() {
@@ -99,10 +252,20 @@ export class SidebarView {
     const fold = this.folded() ? 'open' : 'folded';
 
     this.dom.app.dataset.fold = fold;
+    // Drawn again, the pane is drawn at the width this window allows: a resize
+    // that happened while it was folded found no strip to answer it, and the
+    // separator must not go on advertising bounds the edge no longer stands at.
+    // On a phone the strip is off the pane at every fold, so nothing is written
+    // there: one column is the screen whatever the rail says.
+    if (this.dom.railStrip.checkVisibility()) this.drawRail();
     // The control that was pressed is gone with the pane it sat in: the caret
     // goes to the one that undoes it.
     if (fold === 'folded') this.dom.unfold.focus({ preventScroll: true });
     else this.dom.sidebarFold.focus({ preventScroll: true });
+    // The fold is what decides whether the corner is on screen, and a fold
+    // asks nothing of the owner: the mirror runs again here, or a pane folded
+    // at the new session would unfold its corner unmarked.
+    this.renderCurrent(this.current);
   }
 
   showRoster(focus = false) {
@@ -387,9 +550,23 @@ export class SidebarView {
 
   /** The row of what is on screen; the new-session row when nothing is. */
   renderCurrent(selected) {
+    this.current = selected;
+
     for (const [id, entry] of this.rows) {
       if (id === selected) entry.row.setAttribute('aria-current', 'true');
       else entry.row.removeAttribute('aria-current');
+    }
+
+    // The row and the folded pane's corner start the same thing: whichever of
+    // them is on screen carries the mark, and only one of them ever is. The
+    // corner is on screen only while the pane is folded (and never on a phone),
+    // so it is marked only then; the row keeps the mark through a fold and
+    // through the phone's pane being off the screen, since it is where the
+    // selection lands when the pane comes back.
+    if (selected === null && this.dom.newSessionCorner.checkVisibility()) {
+      this.dom.newSessionCorner.setAttribute('aria-current', 'true');
+    } else {
+      this.dom.newSessionCorner.removeAttribute('aria-current');
     }
 
     if (selected === null) this.dom.newSessionOpen.setAttribute('aria-current', 'true');

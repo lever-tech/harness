@@ -38,7 +38,7 @@ palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
      joins.
    - `views/sidebar.mjs`: the head, the `new session` row, the sessions as a
      tree reconciled in place (title plus one state word), the held texts,
-     and the fold.
+     the fold, and the rail dragged to width.
    - `views/transcript.mjs`: prompts as bubbles on the right, replies as
      prose, work as a tree of folds, one telemetry line per turn, the prompt
      spine, and earlier history on demand. Blocks are reconciled in place, so
@@ -57,12 +57,23 @@ palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
 ## Visual rules
 
 - **Tokens only.** No hex colour, font stack or radius in `web.css`. Use the
-  custom properties in `tokens.css` and the few page roles at the top of
-  `web.css` (`--plane`, `--measure`, `--target`).
-- **Edge to edge.** No gaps, margins or rounded corners between panes. Panes
-  meet at 1px inset hairlines (`--lv-rule-hi`), and a hairline stays visible
-  over a selected or hovered row. Planes (composer, palette, bubbles, code)
-  are flat fills without borders.
+  custom properties in `tokens.css` and the page roles at the top of `web.css`
+  (`--plane`, `--plane-hover`, `--pane`, `--measure`, `--hang`, `--head`,
+  `--rail`, `--target`).
+- **Edge to edge.** No gaps or margins between the panes, which are one ground.
+  The sidebar's 1px edge line (`--lv-rule-hi`) is a resize affordance rather than
+  a seam: invisible until its strip is hovered, focused or dragging, and the rail
+  width is the person's own, in `lh.rail.v1`. Folded, the pane's corner carries
+  unfold then new session, and the column reserves their height. A plane
+  (composer, palette) is bounded by a 1px edge on the brand's inner corner
+  (`--lv-rule`, `--lv-r-inner`) rather than by a fill: the shell says no
+  background of its own, so a plane is the ground with a line round it, and two
+  families live inside that. A chip or a control that must read as raised takes
+  the plane fill — an attachment, an ask's payload, the row that is selected.
+  What runs the plane's whole width instead — its field, its notes, its rows —
+  takes no fill at all, so it sits under that line as the ground. A bubble, a
+  run of code, `.latest`, the spine and a swipe's peek keep a flat fill, because
+  each of them stands over words that scroll beneath it.
 - **Motion only on the last work in flight**, and none under
   `prefers-reduced-motion`. The one motion is an arriving answer or thought
   showing a little more of itself as the stream takes its time (`reveal.mjs`),
@@ -71,8 +82,10 @@ palette and faces come from [lever/brand](../../../../brand/AGENTS.md).
   whole. What the front has not reached is out of the page entirely — the box
   it would stand in, an empty code frame or a rule, goes with it — so nothing
   unseen can be selected, read out, or mistaken for the reply. Nothing in the
-  sidebar moves: a session's state is a word (asks, failed, working, new,
-  draft).
+  sidebar travels: a fold's chevron is the one thing that changes there, turning
+  to face what it opens in the frame it is opened, and no session row, state
+  word or edge line moves at all — a session's state is a word (asks, failed,
+  working, new, draft).
 - **No perpetual teaching.** No hint, tip or placeholder that repeats how to
   operate the page. Operation lives in the palette. State and consequence may
   appear unasked.
@@ -95,3 +108,9 @@ prevented`.
 - `tokens.css` `--lv-ask` | brand `#8f6520` light | 4.35:1 on
   `--lv-surface-hi` (`#ebebeb`) fails AA for the 12px state word; raised to
   `#7c5518`, 5.56:1 there and 6.63:1 on white.
+- `web.css` `.shell` | brand `GUARDRAILS.md` accessibility floor: an
+  interactive boundary is `>= 3:1` | a plane's resting edge is the ground's own
+  line (`--lv-rule`), 1.16:1 on the light ground and 1.11:1 on the dark — the
+  value is the owner's choice, not a token short of the contrast; the
+  mitigation is the focused edge, which takes `--lv-rule-control`, measured
+  3.36:1 light and 3.44:1 dark.

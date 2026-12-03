@@ -134,6 +134,195 @@ async function checkMarkdown(page) {
   })()`), true, 'Markdown uses native structure and never executes or loads transcript markup');
 }
 
+// The composer is the page's own ground with a plane's edge round it: a 1px
+// line and the brand's inner corner, and no fill of its own.
+async function checkShell(page) {
+  const shell = await page.js(`(() => {
+    const style = getComputedStyle(document.querySelector('.shell'));
+    return {
+      ground: getComputedStyle(document.body).backgroundColor,
+      background: style.backgroundColor,
+      sides: [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth],
+      line: style.borderTopStyle,
+      radius: style.borderTopLeftRadius,
+    };
+  })()`);
+
+  assert.deepEqual(shell.sides, ['1px', '1px', '1px', '1px'], 'the composer stands on a 1px edge, on all four sides');
+  assert.equal(shell.line, 'solid', 'the edge is a line, not a shadow');
+  assert.ok(parseFloat(shell.radius) > 0, "the edge takes the brand's inner corner");
+  assert.ok(shell.background === 'rgba(0, 0, 0, 0)' || shell.background === shell.ground,
+    "the shell carries no fill of its own: the page's ground shows through it");
+}
+
+// Folded, the pane's corner holds the two controls the sidebar's head held, the
+// way back and a new session under it, and the new session is the one marked.
+async function checkCorner(page) {
+  const corner = () => page.js(`(() => {
+    const box = document.querySelector('.corner');
+    const layer = box.getBoundingClientRect();
+    const back = document.getElementById('unfold').getBoundingClientRect();
+    const fresh = document.getElementById('new-session-corner');
+    const under = fresh.getBoundingClientRect();
+    return {
+      fold: document.getElementById('app').dataset.fold,
+      drawn: box.checkVisibility(),
+      fresh: fresh.checkVisibility(),
+      under: box.checkVisibility() && under.top >= back.bottom - 1 && under.left >= layer.left - 1,
+      mark: fresh.getAttribute('aria-current'),
+      row: document.getElementById('new-session-open').getAttribute('aria-current'),
+    };
+  })()`);
+
+  assert.deepEqual(await corner(), {fold:'open', drawn:false, fresh:false, under:false, mark:null, row:'true'},
+    'the open pane draws no corner, and the new-session row carries the mark');
+
+  await page.click('#sidebar-fold');
+  await page.wait(`document.getElementById('app').dataset.fold === 'folded'`);
+  assert.deepEqual(await corner(), {fold:'folded', drawn:true, fresh:true, under:true, mark:'true', row:'true'},
+    'folded, the pane draws the way back with a new session under it, and the new session is the one marked');
+  const mark = await page.js(`(() => {
+    const fresh = getComputedStyle(document.getElementById('new-session-corner'));
+    return {fill: fresh.backgroundColor, row: getComputedStyle(document.getElementById('new-session-open')).backgroundColor};
+  })()`);
+  assert.notEqual(mark.row, 'rgba(0, 0, 0, 0)', 'the marked row of the roster is filled');
+  assert.equal(mark.fill, mark.row, 'and the marked corner takes the same fill: the mark is one fill wherever it is drawn');
+
+  await page.click('#unfold');
+  await page.wait(`document.getElementById('app').dataset.fold === 'open'`);
+  assert.deepEqual(await corner(), {fold:'open', drawn:false, fresh:false, under:false, mark:null, row:'true'},
+    'unfolded, the mark is the row\'s again and the corner is off the pane');
+}
+
+// The rail: the width the person drags, the width that is saved for it, the
+// width a narrow window takes in, and the width a wider one draws again. The
+// drag is a thumb's, since the strip captures the pointer and only touch keeps
+// that capture: an injected mouse move goes to whatever stands under it.
+async function checkRail(page) {
+  const edge = () => page.js(`(() => {
+    const box = document.getElementById('rail-strip').getBoundingClientRect();
+    return {x: Math.round(box.left + 1), y: Math.round(box.top + 40)};
+  })()`);
+  const rail = () => page.js(`(() => {
+    const app = document.getElementById('app');
+    const strip = document.getElementById('rail-strip');
+    return {
+      drawn: app.style.getPropertyValue('--rail'),
+      shown: strip.checkVisibility(),
+      column: strip.checkVisibility() ? Math.round(document.getElementById('sidebar').getBoundingClientRect().width) : null,
+      now: strip.getAttribute('aria-valuenow'),
+      max: Number(strip.getAttribute('aria-valuemax')),
+      saved: localStorage.getItem('lh.rail.v1'),
+      dragging: app.dataset.resizing ?? null,
+      cursor: getComputedStyle(app).cursor,
+    };
+  })()`);
+
+  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:480, saved:null, dragging:null, cursor:'auto'},
+    'the rail opens on the width the sheet declares, with nothing saved for it');
+
+  await page.emulate(true);
+
+  // A drag: the strip takes the pointer, the width follows it, and the let-go
+  // is the choice — the moves on the way there were only looking.
+  const grab = await edge();
+  await page.touch({type:'touchStart', x:grab.x, y:grab.y});
+  await page.touch({type:'touchMove', x:grab.x + 80, y:grab.y});
+  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:480, saved:null, dragging:'true', cursor:'ew-resize'},
+    'the width follows the pointer, and the page is the drag until it is let go');
+  await page.touch({type:'touchEnd'});
+  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:480, saved:'344', dragging:null, cursor:'auto'},
+    'letting go saves the width it landed on');
+
+  // Dragged past what the window holds, the rail stops at its own ceiling.
+  const far = await edge();
+  await page.touch({type:'touchStart', x:far.x, y:far.y});
+  await page.touch({type:'touchMove', x:far.x + 400, y:far.y});
+  await page.touch({type:'touchEnd'});
+  assert.deepEqual(await rail(), {drawn:'480px', shown:true, column:480, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
+    'a drag past the ceiling stops at it, and the width it stopped on is the width saved');
+
+  // A narrow window draws as much of the chosen width as it leaves the pane,
+  // and saves nothing: the wider choice stands under it, and a wider window
+  // draws it again with no reload.
+  await page.resize(730, 900);
+  assert.deepEqual(await rail(), {drawn:'410px', shown:true, column:410, now:'410', max:410, saved:'480', dragging:null, cursor:'auto'},
+    'a narrow window takes the rail in, and the width saved is still the person\'s');
+  await page.resize(1200, 900);
+  assert.deepEqual(await rail(), {drawn:'480px', shown:true, column:480, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
+    'widening the window draws the width the person chose again');
+
+  // The arrows walk the edge a step, and a step that lands on the ceiling is
+  // the ceiling: drawn, and saved as what it drew.
+  await page.js(`document.getElementById('rail-strip').focus()`);
+  await page.press('ArrowLeft', 0, 'ArrowLeft');
+  assert.deepEqual(await rail(), {drawn:'464px', shown:true, column:464, now:'464', max:480, saved:'464', dragging:null, cursor:'auto'},
+    'an arrow walks the edge a step, and the step is saved');
+  const near = await edge();
+  await page.touch({type:'touchStart', x:near.x, y:near.y});
+  await page.touch({type:'touchMove', x:near.x + 8, y:near.y});
+  await page.touch({type:'touchEnd'});
+  assert.equal((await rail()).drawn, '472px', 'the drag leaves the edge a step short of its ceiling');
+  await page.js(`document.getElementById('rail-strip').focus()`);
+  await page.press('ArrowRight', 0, 'ArrowRight');
+  assert.deepEqual(await rail(), {drawn:'480px', shown:true, column:480, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
+    'a step from 472 lands on the 480 ceiling, and the width saved is the ceiling it drew');
+
+  // A capture that goes without the pointer being lifted ends the drag at its
+  // one exit: the page keeps neither the drag nor its cursor, and the width it
+  // landed on is the width saved. The capture here is let go by the strip
+  // itself, which is what any loss of it looks like from the page — a pointer
+  // lifted outside the strip is the same thing with the pointer gone.
+  await page.js(`(() => {
+    globalThis.railPointer = null;
+    document.getElementById('rail-strip')
+      .addEventListener('pointerdown', event => { globalThis.railPointer = event.pointerId; }, {once:true, capture:true});
+  })()`);
+  const lost = await edge();
+  await page.touch({type:'touchStart', x:lost.x, y:lost.y});
+  await page.touch({type:'touchMove', x:lost.x - 40, y:lost.y});
+  assert.equal((await rail()).dragging, 'true', 'the edge is held');
+  await page.js(`document.getElementById('rail-strip').releasePointerCapture(globalThis.railPointer)`);
+  assert.equal(await page.js(`document.getElementById('rail-strip').hasPointerCapture(globalThis.railPointer)`), false,
+    'the strip has let the pointer go, with the drag still under way');
+  // The browser raises the loss at the pointer's next move, which is the pane's
+  // now: nothing after this one belongs to the strip.
+  await page.touch({type:'touchMove', x:lost.x - 60, y:lost.y});
+  await page.wait('document.getElementById("app").dataset.resizing === undefined');
+  assert.deepEqual(await rail(), {drawn:'440px', shown:true, column:440, now:'440', max:480, saved:'440', dragging:null, cursor:'auto'},
+    'a capture lost mid-drag ends the drag there, and the width it landed on is saved');
+  await page.touch({type:'touchEnd'});
+  assert.deepEqual(await rail(), {drawn:'440px', shown:true, column:440, now:'440', max:480, saved:'440', dragging:null, cursor:'auto'},
+    'and the pointer that lifted after it moves nothing');
+
+  // The fold takes the strip off the page under a drag: the drag is the
+  // pointer's until it is lifted, and the width it landed on is saved then.
+  const folded = await edge();
+  await page.touch({type:'touchStart', x:folded.x, y:folded.y});
+  await page.touch({type:'touchMove', x:folded.x + 40, y:folded.y});
+  await page.press('b', 2, 'KeyB');
+  await page.wait(`document.getElementById('app').dataset.fold === 'folded'`);
+  await page.touch({type:'touchEnd'});
+  await page.wait('document.getElementById("app").dataset.resizing === undefined');
+  assert.deepEqual(await rail(), {drawn:'480px', shown:false, column:null, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
+    'the fold takes the edge off the page mid-drag, and lifting the pointer saves the width it landed on');
+  await page.press('b', 2, 'KeyB');
+  await page.wait(`document.getElementById('app').dataset.fold === 'open'`);
+  assert.deepEqual(await rail(), {drawn:'480px', shown:true, column:480, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
+    'and the rail comes back at that width, with no drag under it');
+
+  await page.emulate(false);
+
+  // Two clicks on the edge: back to the width the page opens on, saved as such.
+  const reset = await edge();
+  for (const clickCount of [1, 2]) {
+    await page.pointer('mousePressed', reset.x, reset.y, {button:'left', clickCount, buttons:1});
+    await page.pointer('mouseReleased', reset.x, reset.y, {button:'left', clickCount});
+  }
+  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:480, saved:'264', dragging:null, cursor:'auto'},
+    'a double-click on the edge goes back to the width the page opens on, and saves it');
+}
+
 async function exercise({direct, viaProxy, drop, finish, finishCall, requests, owner}) {
   const desktop = await direct();
   await desktop.wait(online);
@@ -148,6 +337,10 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
     'and counts against the window its session will have');
   await createSession(desktop);
   assert.equal(await desktop.js(visible('sidebar')), true);
+  await checkViewport(desktop);
+  await checkShell(desktop);
+  await checkCorner(desktop);
+  await checkRail(desktop);
   await checkViewport(desktop);
   assert.equal(await desktop.js(`document.querySelectorAll(${JSON.stringify(roster)}).length`), 0);
   await fill(desktop, 'draft', 'A single handheld prompt');
@@ -168,6 +361,8 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait(online);
   await mobile.wait(`document.querySelector(${JSON.stringify(roster)})`);
   assert.equal(await mobile.js(visible('sidebar')), true);
+  assert.equal(await mobile.js(visible('rail-strip')), false,
+    'the phone is one column, so there is no edge to pull and no strip on it');
   assert.equal(await mobile.js(visible('conversation-pane')), false);
   assert.equal(await mobile.js(visible('sidebar-commands')), true,
     'the sessions page offers the command palette where it is the page');
@@ -286,7 +481,10 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
       at: mark !== null && (mark === call || mark.contains(call)),
       motion: mark?.dataset.motion ?? null,
       animated: rail !== null && rail.animationName !== 'none',
-      still: [...document.querySelectorAll('#sidebar *')].every(node => getComputedStyle(node).animationName === 'none'),
+      still: [...document.querySelectorAll('#sidebar *')].every(node => {
+        const css = getComputedStyle(node);
+        return css.animationName === 'none' && css.transitionDuration === '0s';
+      }),
     };
   })()`), {one: 1, at: true, motion: 'rail', animated: true, still: true},
   'the call in flight is the one thing that moves, and nothing in the sidebar does');
@@ -799,7 +997,19 @@ try {
       await call('Input.dispatchKeyEvent',{type:'keyDown',key,code,modifiers},sessionId);
       await call('Input.dispatchKeyEvent',{type:'keyUp',key,code,modifiers},sessionId);
     };
-    return {js,wait,click,press,touch,sessionId,type:text=>call('Input.insertText',{text},sessionId),close:()=>call('Target.closeTarget',{targetId})};
+    // A real pointer for the rail: the strip captures it, so a drag is the
+    // browser's own press, moves and release, and its capture is the browser's.
+    const pointer = (type, x, y, extra = {}) =>
+      call('Input.dispatchMouseEvent',{type,x,y,...extra},sessionId);
+    // A thumb, for the strip that captures the pointer: the drag it holds is
+    // the browser's own touch, and its capture the browser's too.
+    const emulate = enabled => call('Emulation.setTouchEmulationEnabled',{enabled,maxTouchPoints:5},sessionId);
+    // The window is the emulated one, so a resize is the device's own metrics.
+    const resize = async (width, height) => {
+      await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile},sessionId);
+      await js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
+    };
+    return {js,wait,click,press,touch,pointer,resize,emulate,sessionId,type:text=>call('Input.insertText',{text},sessionId),close:()=>call('Target.closeTarget',{targetId})};
   };
   const {first} = await exercise({
     direct:() => page(address,false), viaProxy:() => page(`http://127.0.0.1:${proxy}/workspace/`,true),
