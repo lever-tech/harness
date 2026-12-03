@@ -87,7 +87,7 @@ fn the_bottom_takes_a_third_of_the_screen_at_most() {
     // caret comes with it. What stays out of sight above is counted.
     editor.set("one\ntwo\nthree\nfour\nfive".into()).unwrap();
     let frame = bottom(&mut editor, 20, 6, &empty, &empty);
-    assert_eq!(words(&frame), ["─────── ↑ 3 ────────", "four", "five"]);
+    assert_eq!(words(&frame), ["─────────↑3─────────", "four", "five"]);
     assert_eq!(frame.cursor, Some((2, 4)));
 }
 
@@ -101,12 +101,12 @@ fn a_clipped_draft_counts_what_it_hides_and_what_fits_says_nothing() {
 
     // The caret is at the end: three rows stand above what shows.
     let frame = bottom(&mut editor, 20, 6, &empty, &empty);
-    assert_eq!(words(&frame), ["─────── ↑ 3 ────────", "four", "five"]);
+    assert_eq!(words(&frame), ["─────────↑3─────────", "four", "five"]);
 
     // One row back, and the row below is counted too.
     assert!(editor.scroll(false));
     let frame = bottom(&mut editor, 20, 6, &empty, &empty);
-    assert_eq!(words(&frame), ["───── ↑ 2 ↓ 1 ──────", "three", "four"]);
+    assert_eq!(words(&frame), ["───────↑2 ↓1────────", "three", "four"]);
 
     // The caret stays where it was: the window moved, not the draft.
     assert_eq!(frame.cursor, None);
@@ -114,10 +114,10 @@ fn a_clipped_draft_counts_what_it_hides_and_what_fits_says_nothing() {
     // Two rows back, the whole draft is below.
     assert!(editor.scroll(false));
     let frame = bottom(&mut editor, 20, 6, &empty, &empty);
-    assert_eq!(words(&frame), ["───── ↑ 1 ↓ 2 ──────", "two", "three"]);
+    assert_eq!(words(&frame), ["───────↑1 ↓2────────", "two", "three"]);
     assert!(editor.scroll(false));
     let frame = bottom(&mut editor, 20, 6, &empty, &empty);
-    assert_eq!(words(&frame), ["─────── ↓ 3 ────────", "one", "two"]);
+    assert_eq!(words(&frame), ["─────────↓3─────────", "one", "two"]);
 
     // What fits whole has nothing to count.
     editor.set("one\ntwo".into()).unwrap();
@@ -132,7 +132,7 @@ fn empty_and_zero_geometry() {
     let empty = Line::default();
     for (width, rows, expected, cursor) in [
         (4, 2, vec!["────", "", ""], Some((1, 0))),
-        (4, 0, vec!["────"], None),
+        (4, 0, vec!["─↓1─"], None),
         (0, 2, vec!["", "", ""], None),
         (0, 0, vec![""], None),
     ] {

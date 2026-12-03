@@ -272,13 +272,21 @@ fn text(app: &mut App) -> String {
     lines.join("\n")
 }
 
-/// The row of a menu's border: the last one, the query standing under it.
+/// The row a block closes on, as an index into `rows`: the last one the
+/// border's rule is drawn on. A menu's border leads with it, and the draft's
+/// border is the fill that runs to its right.
+fn closes(rows: &[&str]) -> usize {
+    rows.iter()
+        .rposition(|row| row.contains('─'))
+        .expect("a border runs")
+}
+
+/// That row: the border of a menu, or of the draft when no menu stands.
 fn border(app: &mut App) -> String {
     let screen = text(app);
     let rows: Vec<&str> = screen.lines().collect();
-    let at = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
 
-    rows[at].trim_end().to_owned()
+    rows[closes(&rows)].trim_end().to_owned()
 }
 
 /// What a menu lists: the rows over its border, without the empty ones.
@@ -516,7 +524,7 @@ fn a_new_question_takes_the_keys_and_none_typed_before_it() {
 
     assert_eq!(ask(&mut app, "c1"), [Intent::DiscardInput]);
     assert_eq!(app.focus(), Focus::Question);
-    assert!(text(&mut app).contains("y allow · n deny · esc later"));
+    assert!(text(&mut app).contains("y allow n deny esc later"));
 
     // The same question told again is not a new one.
     assert!(ask(&mut app, "c1").is_empty());
@@ -807,7 +815,7 @@ fn the_border_counts_the_agents_at_work_and_the_history_names_none_of_them() {
     // The border counts those at work; nothing of them is a block of the
     // history.
     let shown = text(&mut app);
-    assert!(shown.contains("─ root · 1 agent at work ─"));
+    assert!(border(&mut app).starts_with("root 1 agent at work "));
     assert!(!shown.contains("agents:"));
     assert!(!shown.contains("dev"));
     assert!(!shown.contains("other"));
@@ -971,3 +979,9 @@ mod withdrawing;
 
 /// Descendant approvals surface in every ancestor's approval queue.
 mod approvals;
+
+/// The border says where things are with space, not with marks.
+mod border;
+
+/// The screen stands on the terminal's own ground, with no slab behind it.
+mod grounds;

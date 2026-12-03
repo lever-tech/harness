@@ -118,16 +118,15 @@ fn in_the_list_the_session_under_the_cursor_goes_and_the_list_stays() {
     assert_eq!(app.focus(), Focus::Menu);
 
     press(&mut app, Key::new(Code::Esc));
-    assert!(text(&mut app).contains("─ other "), "{}", text(&mut app));
+    assert!(border(&mut app).starts_with("other "), "{}", text(&mut app));
 }
 
 /// The row of the notice the menu's border stands under.
 fn over_border(app: &mut App) -> String {
     let screen = text(app);
     let rows: Vec<&str> = screen.lines().collect();
-    let border = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
 
-    rows[border - 1].to_owned()
+    rows[closes(&rows) - 1].to_owned()
 }
 
 #[test]
