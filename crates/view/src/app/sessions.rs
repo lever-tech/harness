@@ -411,7 +411,8 @@ impl App {
     }
 
     /// What a session is called: see `roster::label`. Of the one on screen
-    /// the view knows it before the list does.
+    /// the view knows it before the list does. The title and what a person is
+    /// told of a session are said by this; the border says `border_label`.
     pub(super) fn label(&self, session: &str) -> String {
         let glance = &self.view.mirror.glance;
         let shown = session == self.view.session;
@@ -421,6 +422,28 @@ impl App {
             (true, Some(name), _) => name.clone(),
             (true, None, Some(opening)) => opening.clone(),
             _ => roster::label(&self.briefs, session),
+        }
+    }
+
+    /// What the border calls a session: the name it was given, or the part of
+    /// its id that tells it from the others. Never the opening of its first
+    /// prompt, which is what it said and not what it is called.
+    fn border_label(&self, session: &str) -> String {
+        let glance = &self.view.mirror.glance;
+
+        if session == self.view.session
+            && let Some(name) = &glance.name
+        {
+            return name.clone();
+        }
+
+        match self
+            .briefs
+            .get(session)
+            .and_then(|brief| brief.name.as_deref())
+        {
+            Some(name) => name.to_owned(),
+            None => roster::short(&self.briefs, session).to_owned(),
         }
     }
 
@@ -457,7 +480,7 @@ impl App {
             false => "",
         };
 
-        (further, Some((parent, self.label(parent))))
+        (further, Some((parent, self.border_label(parent))))
     }
 
     /// The session above the one shown, where the border names it at
@@ -483,7 +506,7 @@ impl App {
             crumbs.push_str(name);
             crumbs.push_str(" › ");
         }
-        crumbs.push_str(&self.label(&self.view.session));
+        crumbs.push_str(&self.border_label(&self.view.session));
 
         let mut line = Line::new(Style::Chrome, LEAD);
         line.spans

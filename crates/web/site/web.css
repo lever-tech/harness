@@ -504,6 +504,12 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 .md th { text-align: left; font-weight: 500; color: var(--lv-muted); font-size: 13px; }
 .md th, .md td { padding: 8px 14px; border-bottom: 1px solid var(--lv-rule); vertical-align: top; }
 .md th + th, .md td + td { border-left: 1px solid var(--lv-rule); }
+/* A table keeps only the rules inside it: the last row closes on nothing.
+   The renderer appends rows to the table itself, so a last row is one of the
+   table or of a body, and a head with no body is the last row there is. */
+.md table > tr:last-child > td,
+.md table > tbody > tr:last-child > td,
+.md table > thead:last-child > tr:last-child > th { border-bottom: 0; }
 .md th:first-child, .md td:first-child { padding-left: 0; }
 .md [data-align="center"] { text-align: center; }
 .md [data-align="right"] { text-align: right; }

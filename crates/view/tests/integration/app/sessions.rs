@@ -556,11 +556,67 @@ fn the_border_names_the_parent_and_only_says_there_are_more_above() {
 
     assert!(text(&mut app).contains("─ … › middle › leaf "));
 
+    // A parent is called by the part of its id that tells it apart, never by
+    // the opening of its first prompt.
+    let mut spoke = brief("top/middle", 1);
+    spoke.opening = Some("read the whole tree".into());
+    known(&mut app, vec![spoke], 0);
+
+    assert!(text(&mut app).contains("─ … › middle › leaf "));
+    assert!(!text(&mut app).contains("read the whole tree"));
+
     let mut named = brief("top/middle", 1);
     named.name = Some("the reviewer".into());
     known(&mut app, vec![named], 0);
 
     assert!(text(&mut app).contains("─ … › the reviewer › leaf "));
+}
+
+#[test]
+fn the_border_calls_an_unnamed_session_by_its_short_id_and_not_by_its_first_prompt() {
+    let session = "abcdefghij".to_owned();
+    let mut app = App::new(session, ME.into(), origin(), Env::default(), 60, 18).unwrap();
+    let opening = "rewrite the parser so that it reads the whole file at once".to_owned();
+    let unnamed = Brief {
+        opening: Some(opening.clone()),
+        ..brief("abcdefghij", 1)
+    };
+
+    known(&mut app, vec![unnamed.clone()], 0);
+
+    // What it said is still how the title and the list call it.
+    assert!(app.screen(0).title.starts_with(&opening));
+    let briefs = [unnamed.clone()]
+        .map(|brief| (brief.id.clone(), brief))
+        .into();
+    assert_eq!(lh_view::roster::label(&briefs, "abcdefghij"), opening);
+
+    // The border says the part of its id that tells it apart, not its prompt.
+    let screen = text(&mut app);
+    let border = screen
+        .lines()
+        .find(|line| line.starts_with("─ "))
+        .unwrap()
+        .trim_end();
+
+    assert!(border.starts_with("─ abcdef "), "{border}");
+    assert!(!border.contains(&opening), "{border}");
+
+    // A name it was given is what the border says.
+    let named = Brief {
+        name: Some("fix-login".into()),
+        ..unnamed
+    };
+    known(&mut app, vec![named], 1);
+
+    let screen = text(&mut app);
+    let border = screen
+        .lines()
+        .find(|line| line.starts_with("─ "))
+        .unwrap()
+        .trim_end();
+
+    assert!(border.starts_with("─ fix-login "), "{border}");
 }
 
 #[test]
