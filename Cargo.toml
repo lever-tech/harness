@@ -56,6 +56,24 @@ opt-level = 3
 [profile.dev.package.lh-front]
 opt-level = 3
 
+# Build-time-only crates: their output is rustc's input, never the binary.
+# The wildcard above would otherwise compile them at O3 while they sit at the
+# head of the graph, where their cost delays every crate behind them. A
+# specific package entry overrides the wildcard; `[profile.dev.build-override]`
+# does not win here and is not a substitute.
+[profile.dev.package.syn]
+opt-level = 0
+[profile.dev.package.proc-macro2]
+opt-level = 0
+[profile.dev.package.quote]
+opt-level = 0
+[profile.dev.package.serde_derive]
+opt-level = 0
+[profile.dev.package.thiserror-impl]
+opt-level = 0
+[profile.dev.package.cc]
+opt-level = 0
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

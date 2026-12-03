@@ -87,6 +87,12 @@ task("test-release", cargo("test", "--offline", "--locked", "--release", "--work
 task("fuzz", with_env({ LH_RUNS = "20" }, cargo("test", "--offline", "--locked", "--workspace", "--lib", "--test", "binary")))
 -- Native distribution; no browser artifact is embedded.
 task("build", cargo("build", "--offline", "--locked", "--release", "-p", "lh", "--bin", "lh"))
+-- Local release iteration: four codegen units parallelize codegen (46.7 s
+-- against 85.7 s measured) for a binary about 15 % larger. `mk build` keeps the
+-- manifest's `codegen-units = 1` for the shipped artifact. The same override
+-- works by hand: `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 mk build`.
+task("build-fast", with_env({ CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "4" },
+  cargo("build", "--offline", "--locked", "--release", "-p", "lh", "--bin", "lh")))
 -- Web distribution: build the module explicitly, then embed it in lh.
 local wasm = target .. "/wasm32-unknown-unknown/release/lh_web.wasm"
 task("build-web", seq(
