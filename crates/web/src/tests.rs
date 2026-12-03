@@ -560,6 +560,13 @@ fn a_page_is_online_only_once_the_owner_greeted_it_and_sent_the_list() {
     };
     let answer = page.down(&briefs(vec![prompted]));
     assert_eq!(answer["state"]["sessions"][0]["name"], "fix the retry loop");
+    // And the page is told how it begins beside what it is called: which of
+    // the two a row shows is the page's setting, not the runtime's.
+    assert_eq!(
+        answer["state"]["sessions"][0]["opening"],
+        "fix the retry loop"
+    );
+    assert_eq!(answer["state"]["sessions"][0]["id"], SESSION);
 }
 
 #[test]

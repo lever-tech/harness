@@ -14,16 +14,20 @@
 //! let in there are the carrier's: a proxy, a tunnel, `ssh -L`.
 mod assets;
 mod http;
+mod pair;
+mod prefs;
+mod qr;
 
-use super::{Invocation, launch, state_dir};
+use super::{Invocation, grammar, launch, state_dir};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::Launch;
 use lh_host::file;
 use lh_session::protocol::Up;
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, BufRead, BufReader, ErrorKind, Read, Write},
+    io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::{
         fs::{FileTypeExt, PermissionsExt},
@@ -35,7 +39,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Where it listens when not told: a port of this machine only.
@@ -74,13 +78,57 @@ struct Way {
 }
 
 struct Served {
-    /// What every path begins with: the key on a port, nothing on a file.
+    /// What every path of the key's begins with: the key on a port, nothing
+    /// on a file.
     prefix: String,
+    /// Where the page stands for a device that paired, where a phone was told
+    /// an address to reach: nothing at all on a socket, or where none was
+    /// given, and then nobody pairs.
+    public: Option<Public>,
+    /// The page's settings, which any admitted device may read and change.
+    prefs: prefs::Prefs,
+    /// The devices that paired, and the file that holds them.
+    grants: pair::Grants,
+    /// The codes that have not been spent. They are never written down: one
+    /// outlives the terminal it was drawn on by nothing.
+    codes: Mutex<pair::Codes>,
     state: PathBuf,
     launch: Launch,
     /// The way up of each open stream, by the name its client gave it.
     streams: Streams,
     peers: AtomicUsize,
+}
+
+/// The address a phone reaches this server at, when `--public-url` said one:
+/// what a pairing code is made for, and what its cookie is good for.
+struct Public {
+    /// `https://lh.example.com`: what a code's address begins with.
+    origin: String,
+    /// "" where the page is the host's root, else "/workspace".
+    path: String,
+    /// A cookie is only sent back over https, so it says so where the address
+    /// is one — and says nothing where it is not, or a phone on a mesh would
+    /// be told to send a cookie no browser accepts over `http`.
+    secure: bool,
+}
+
+impl Public {
+    /// What a code is worth as an address: a URL, and nothing else, so a
+    /// camera opens it and an app parses the same string.
+    fn pair_url(&self, code: &str) -> String {
+        format!("{}{}/pair/{code}", self.origin, self.path)
+    }
+
+    /// Where the page stands, with the slash its paths begin with.
+    fn root(&self) -> String {
+        format!("{}/", self.path)
+    }
+
+    /// The path a cookie is good for: the page's, and not the key's, which is
+    /// what pairing exists to save a person from.
+    fn cookie_path(&self) -> String {
+        self.root()
+    }
 }
 
 enum Listener {
@@ -175,18 +223,37 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     // now.
     drop(super::setup::socket(&state, &launch)?);
 
+    let public = match invocation.get("public-url") {
+        Some(given) => Some(public_url(given).map_err(|why| {
+            let wrong = format!("{given} is not {why}");
+
+            grammar::invalid(&wrong, Some(invocation.spec))
+        })?),
+        None => None,
+    };
+
     let (listener, prefix, address) = listen(invocation.get("listen").unwrap_or(LISTEN), &state)?;
 
     let served = Arc::new(Served {
         prefix,
+        public,
+        prefs: prefs::Prefs::in_state(&state),
+        grants: pair::Grants::in_state(&state),
+        codes: Mutex::default(),
         state,
         launch,
         streams: Mutex::default(),
         peers: AtomicUsize::new(0),
     });
 
+    // One line of this server's own, and the only one: three things parse it.
     writeln!(out, "{address}")?;
     out.flush()?;
+
+    // What a person needs of this server is beside it, and on the terminal
+    // they are looking at: a code a phone can scan, where the page is, and
+    // anything of theirs that this server could not read.
+    served.announce(&address);
 
     loop {
         let accepted = match listener.accept() {
@@ -258,6 +325,52 @@ fn listen(address: &str, state: &Path) -> Result<(Listener, String, String)> {
     ))
 }
 
+/// The address a phone reaches this server at, as `--public-url` gives it: a
+/// scheme, a host with a port where it has one, and the path a proxy mounts
+/// this server under. `Err` for what is not that, naming what it is not.
+fn public_url(given: &str) -> std::result::Result<Public, String> {
+    let (scheme, rest) = given
+        .split_once("://")
+        .ok_or("a URL: it begins with http:// or https://")?;
+
+    let secure = match scheme.to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" => false,
+        _ => return Err("a URL of http or https".into()),
+    };
+
+    let (host, path) = match rest.find('/') {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+
+    if host.is_empty() {
+        return Err("a URL with a host in it".into());
+    }
+
+    if host.contains('@') || host.contains('?') || host.contains('#') || host.contains(' ') {
+        return Err("a URL of a host and nothing else before its path".into());
+    }
+
+    // A path is what a proxy mounts this server under, and the query and the
+    // fragment are never part of one.
+    if path.contains('?') || path.contains('#') || path.contains(' ') {
+        return Err("a URL with no query in it".into());
+    }
+
+    let path = path.trim_end_matches('/');
+
+    if path.contains("//") {
+        return Err("a URL with one path".into());
+    }
+
+    Ok(Public {
+        origin: format!("{}://{host}", scheme.to_ascii_lowercase()),
+        path: path.to_owned(),
+        secure,
+    })
+}
+
 /// The key in this state directory's address: made once, so an address a
 /// person kept goes on working. Removing the file makes another.
 fn key(state: &Path) -> Result<String> {
@@ -314,8 +427,8 @@ fn way(streams: &Streams, name: &str) -> Option<Arc<Way>> {
 }
 
 impl Served {
-    /// Answers a peer's requests, one after another, until it leaves or
-    /// asks for a stream, which is the rest of its connection.
+    /// Answers a peer's requests, one after another, until it leaves or asks
+    /// for a stream, which is the rest of its connection.
     fn peer(&self, reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Send>) {
         let mut reader = BufReader::new(reader);
 
@@ -335,22 +448,53 @@ impl Served {
                 Ok(None) | Err(_) => return,
             };
 
-            if !self.prefix.is_empty()
-                && request.path == self.prefix
-                && matches!(request.method.as_str(), "GET" | "HEAD")
-            {
-                let location = format!("{}/", self.prefix);
+            // A HEAD asks what a GET would answer, and is sent that answer's
+            // head alone.
+            let only = request.method == "HEAD";
 
+            // Either mount, asked for without its last slash, is sent to the
+            // one with it.
+            let asks = matches!(request.method.as_str(), "GET" | "HEAD");
+
+            if let Some(location) = self.bare(&request.path).filter(|_| asks) {
                 if http::redirect(&mut writer, &location).is_err() {
                     return;
                 }
                 continue;
             }
 
-            let path = request.path.strip_prefix(&self.prefix).unwrap_or("");
+            // A code is answered before any mount is asked for: a browser that
+            // scanned one holds nothing else, and this is the one request it
+            // can make.
+            let inside = self.inside(&request.path);
 
-            // Refuse another site before opening a stream, sending on one,
-            // or storing what it uploads.
+            if let Some(code) = inside.and_then(|path| path.strip_prefix("/pair/")) {
+                if self.pair(&request, code, &mut writer).is_err() {
+                    return;
+                }
+                continue;
+            }
+
+            // Everything else is admitted first: the key in the path, an app's
+            // bearer, or the cookie of a device that paired.
+            let Some(path) = self.admit(&request) else {
+                // Nothing was admitted. A request another site had the browser
+                // make is said to be that, which is what its credential was
+                // refused for.
+                let answered = match request.foreign {
+                    true => Answered::Plain("403 Forbidden", b"not from this page"),
+                    false => Answered::Plain("401 Unauthorized", NOT_PAIRED),
+                };
+
+                if answering(&mut writer, only, &answered).is_err() {
+                    return;
+                }
+                continue;
+            };
+
+            // Refuse another site before opening a stream, sending on one, or
+            // storing what it uploads. A cookie is already refused on one, and
+            // the key in the path is an address another page can name.
             let streams = path.starts_with("/down/")
                 || path.starts_with("/up/")
                 || path.starts_with("/upload/");
@@ -364,16 +508,18 @@ impl Served {
                 return self.stream(&path[6..], writer);
             }
 
-            // A HEAD asks what a GET would answer, and is sent that answer's
-            // head alone.
-            let only = request.method == "HEAD";
-
             let answered = match (request.method.as_str(), path) {
                 _ if foreign => answering(
                     &mut writer,
                     only,
                     &Answered::Plain("403 Forbidden", b"not from this page"),
                 ),
+
+                ("GET" | "HEAD", PREFERENCES) => {
+                    answering(&mut writer, only, &Answered::Json(self.prefs.document()))
+                }
+
+                ("PUT", PREFERENCES) => answering(&mut writer, only, &self.preferences(&request)),
 
                 ("POST", path) if path.strip_prefix("/up/").is_some_and(named) => {
                     match self.up(&path[4..], &request.body) {
@@ -418,6 +564,264 @@ impl Served {
             if answered.is_err() {
                 return;
             }
+        }
+    }
+
+    /// The path inside this server `request` asks for, and nothing where it
+    /// asks without a credential. The order is the security property: the key
+    /// in the path, then a program's bearer, which is never ambient, then a
+    /// device's cookie, which is, and so is refused on a request another site
+    /// had the browser make.
+    fn admit<'a>(&self, request: &'a http::Request) -> Option<&'a str> {
+        // A socket is keyless as it always was: the proxy in front of it is
+        // the admission, and this server adds none.
+        if self.prefix.is_empty() {
+            return Some(self.inside_any(&request.path));
+        }
+
+        if let Some(rest) = request.path.strip_prefix(&self.prefix) {
+            return Some(rest);
+        }
+
+        // Nobody pairs without an address a phone can reach, and then a path
+        // outside the key is simply not there, as it always was.
+        if self.pairing().is_none() {
+            return Some("");
+        }
+
+        // A bearer that is present and does not verify is never tried again as
+        // a cookie: one request carrying two credentials is how one of them
+        // comes to be bypassed.
+        if let Some(head) = request.authorization.as_deref() {
+            let token = pair::bearer(head)?;
+
+            return self
+                .inside(&request.path)
+                .filter(|_| self.grants.holds(token));
+        }
+
+        if request.foreign {
+            return None;
+        }
+
+        let token = pair::cookie(request.cookie.as_deref()?)?;
+
+        self.inside(&request.path)
+            .filter(|_| self.grants.holds(token))
+    }
+
+    /// `GET {public}pair/{code}`: what a code is traded for. It is answered
+    /// before any mount is asked for because a browser holding nothing has no
+    /// other way in. One route, two answers: a browser is given a cookie and
+    /// sent to the page; an app that says in as many words that it reads JSON
+    /// is given the same grant as text, and carries it as a bearer.
+    fn pair<W: Write>(
+        &self,
+        request: &http::Request,
+        code: &str,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let only = request.method == "HEAD";
+        let nothing = || Answered::Plain("404 Not Found", b"nothing here");
+
+        let Some(public) = self.pairing() else {
+            return answering(writer, only, &nothing());
+        };
+
+        if !matches!(request.method.as_str(), "GET" | "HEAD") {
+            return answering(writer, only, &nothing());
+        }
+
+        // A browser that already paired is sent to the page: a reload, a back
+        // button and a second scan of the same code are then one harmless
+        // thing, and none of them spends a code.
+        if self.admit(request).is_some() {
+            return answering(
+                writer,
+                only,
+                &Answered::Moved {
+                    location: public.root(),
+                    cookie: None,
+                },
+            );
+        }
+
+        // Another site's request spends no code: one a page caused is not one
+        // a person scanned.
+        if request.foreign {
+            return answering(
+                writer,
+                only,
+                &Answered::Plain("403 Forbidden", b"not from this page"),
+            );
+        }
+
+        // A code that was never made and one already spent are answered the
+        // same way, so a code cannot be found by asking for one.
+        if !self.spend(code) {
+            return answering(writer, only, &nothing());
+        }
+
+        let app = reads_json(request);
+        let label = match app {
+            true => "app",
+            false => "browser",
+        };
+
+        let (token, gone) = match self.grants.mint(label) {
+            Ok(minted) => minted,
+
+            // The grant could not be written down: nothing was paired, and
+            // saying so is the whole of what can be done about it.
+            Err(error) => {
+                let why = error.report(false);
+
+                return answering(
+                    writer,
+                    only,
+                    &Answered::Told("500 Internal Server Error", why),
+                );
+            }
+        };
+
+        if let Some(gone) = gone {
+            let said = format!("{GRANTS} devices were already paired: {gone} is forgotten");
+
+            let _ = writeln!(io::stderr(), "{BANNER}: {said}");
+        }
+
+        if app {
+            let body = json!({ "token": token, "server_url": public.root(), "label": label });
+
+            return answering(writer, only, &Answered::Json(body.to_string()));
+        }
+
+        let cookie = pair::set_cookie(&token, &public.cookie_path(), public.secure);
+
+        answering(
+            writer,
+            only,
+            &Answered::Moved {
+                location: public.root(),
+                cookie: Some(cookie),
+            },
+        )
+    }
+
+    /// `PUT {public}/api/preferences`: the page's settings after what a
+    /// device asks for. Three guards, and another site's request is refused
+    /// before this: a body that is not JSON is refused here, since a page
+    /// cannot send one cross-origin without asking first; and a change
+    /// carries the writing of the settings it was made against, so two
+    /// devices changing at once is visible rather than lost.
+    fn preferences<'a>(&'a self, request: &'a http::Request) -> Answered<'a> {
+        let json = request
+            .content_type
+            .as_deref()
+            .is_some_and(|kind| kind.to_ascii_lowercase().starts_with("application/json"));
+
+        if !json {
+            return Answered::Plain("400 Bad Request", b"a change is application/json");
+        }
+
+        if request.body.len() > prefs::BODY_LIMIT {
+            let said = format!("a change is at most {} bytes", prefs::BODY_LIMIT);
+
+            return Answered::Told("413 Payload Too Large", said);
+        }
+
+        match self.prefs.change(&request.body) {
+            prefs::Reply::Saved(body) => Answered::Json(body),
+            prefs::Reply::Refused(status, why) => Answered::Told(status, why),
+        }
+    }
+
+    /// The path inside the server a public one asks for: what a proxy passes
+    /// on, and what is under it.
+    fn inside<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix(self.public.as_ref()?.path.as_str())
+    }
+
+    /// The same where a proxy may pass the public mount on or strip it: both
+    /// are the page, and neither is a path this server does not serve.
+    fn inside_any<'a>(&self, path: &'a str) -> &'a str {
+        self.inside(path).unwrap_or(path)
+    }
+
+    /// Where either mount is asked for without its last slash: the keyed
+    /// address and the public one alike, and nothing else.
+    fn bare(&self, path: &str) -> Option<String> {
+        let keyed = &self.prefix;
+        let public = self.public.as_ref().map(|public| &public.path);
+
+        let asked = [Some(keyed), public]
+            .into_iter()
+            .flatten()
+            .any(|mount| !mount.is_empty() && path == mount);
+
+        asked.then(|| format!("{path}/"))
+    }
+
+    /// The address a device pairs at: a port a phone reaches, on a server that
+    /// was told what a phone reaches it as. A socket is admitted by the proxy
+    /// in front of it, and a port with no public address is this machine's
+    /// own, where nobody has to pair.
+    fn pairing(&self) -> Option<&Public> {
+        self.public.as_ref().filter(|_| !self.prefix.is_empty())
+    }
+
+    /// A new code, for a terminal that can show one.
+    fn mint_code(&self) -> Option<String> {
+        let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
+
+        codes.mint(Instant::now())
+    }
+
+    /// The code `asked` for, spent by taking it: whether it was one.
+    fn spend(&self, asked: &str) -> bool {
+        let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
+
+        codes.take(asked, Instant::now())
+    }
+
+    /// What a person needs of this server, said on the terminal they started
+    /// it from: a code a phone scans, where the page is, and anything of
+    /// theirs this server could not read. Never on the one line a client
+    /// parses, and never where nobody is looking at a terminal.
+    fn announce(&self, address: &str) {
+        let mut said = io::stderr();
+
+        if let Some(why) = self.prefs.trouble() {
+            let _ = writeln!(said, "{BANNER}: {why}");
+        }
+
+        let Some(public) = self.public.as_ref() else {
+            return;
+        };
+
+        let url = match self.pairing() {
+            Some(pairing) => match self.mint_code() {
+                Some(code) => pairing.pair_url(&code),
+                None => return,
+            },
+
+            None => public.root(),
+        };
+
+        let drawing = io::stderr().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+
+        if let Some(room) = drawing.then(qr::Room::measure).flatten() {
+            let _ = writeln!(said, "\npair this browser or app within a minute:\n");
+            let _ = qr::draw(&mut said, &url, &room);
+        }
+
+        let _ = writeln!(said, "\n{url}");
+
+        // The keyed address is this machine's way in. A socket path is the
+        // proxy's, and names nothing a person can open.
+        if address.starts_with("http") {
+            let _ = writeln!(said, "{address} opens it on this machine");
         }
     }
 
@@ -529,6 +933,33 @@ impl Served {
 /// What every answer of this server's own words says it is.
 const TEXT: &str = "text/plain; charset=utf-8";
 
+/// What a document of the server's is, such as the page's settings.
+const JSON: &str = "application/json; charset=utf-8";
+
+/// Where the page's settings are, under the public mount as under the key's.
+const PREFERENCES: &str = "/api/preferences";
+
+/// What a request with no credential is told: that nothing of this server's
+/// is its, and both ways in.
+const NOT_PAIRED: &[u8] =
+    b"this server has not paired this browser: open the address lh printed, or scan its code";
+
+/// How every line this server says on a terminal begins.
+const BANNER: &str = "lh serve";
+
+/// How many devices one server pairs with before the oldest is forgotten.
+const GRANTS: usize = pair::GRANTS;
+
+/// Whether a request says in as many words that it reads JSON: an app's
+/// `fetch` must, since a browser's camera asks for a page and would otherwise
+/// be given a document to display.
+fn reads_json(request: &http::Request) -> bool {
+    request
+        .accept
+        .as_deref()
+        .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"))
+}
+
 /// What one request is answered with, whichever writer it goes to: the
 /// answer a `HEAD` sends the head of is the answer its `GET` sends whole.
 enum Answered<'a> {
@@ -536,13 +967,37 @@ enum Answered<'a> {
     Plain(&'a str, &'a [u8]),
     /// The bundled client's own answer for `path`.
     Asset(&'a str),
+    /// A document of this server's, made for this request.
+    Json(String),
+    /// Words of this server's that were made for this request.
+    Told(&'a str, String),
+    /// A `302` for a browser: where it goes next, with the cookie that lets it
+    /// in there where it has just paired.
+    Moved {
+        location: String,
+        cookie: Option<String>,
+    },
 }
 
 impl Answered<'_> {
     fn write<W: Write>(&self, out: &mut W) -> io::Result<()> {
-        match *self {
+        match self {
             Self::Plain(status, body) => http::answer(out, status, TEXT, body),
             Self::Asset(path) => assets::answer(out, path, assets::BUNDLED),
+            Self::Json(body) => http::answer(out, "200 OK", JSON, body.as_bytes()),
+            Self::Told(status, body) => http::answer(out, status, TEXT, body.as_bytes()),
+            Self::Moved { location, cookie } => {
+                // The answer never carries its own address anywhere but the
+                // `location`: `referrer-policy: no-referrer` and
+                // `cache-control: no-store` ride along on every answer, which
+                // is what keeps a code out of the next request's history.
+                let extra = match cookie {
+                    Some(cookie) => format!("location: {location}\r\n{cookie}"),
+                    None => format!("location: {location}\r\n"),
+                };
+
+                http::answer_with(out, "302 Found", TEXT, &extra, b"")
+            }
         }
     }
 }
@@ -644,6 +1099,7 @@ fn relayed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lh_testkit::tempdir;
     use std::{collections::VecDeque, io::Cursor};
 
     /// A peer's side of one connection, kept where a test can read it.
@@ -664,12 +1120,16 @@ mod tests {
         }
     }
 
-    /// A server of `prefix` that serves nothing of its own, and what it
-    /// answered the `requests` one peer sent, in the order it wrote them.
-    fn answered(prefix: &str, requests: &str) -> Vec<u8> {
-        let served = Arc::new(Served {
+    /// A server of `prefix` over the state directory `state`, which pairs
+    /// with nobody until a test says what a phone reaches it at.
+    fn server(prefix: &str, state: &Path) -> Served {
+        Served {
             prefix: prefix.into(),
-            state: PathBuf::new(),
+            public: None,
+            prefs: prefs::Prefs::in_state(state),
+            grants: pair::Grants::in_state(state),
+            codes: Mutex::default(),
+            state: state.to_path_buf(),
             launch: Launch {
                 program: PathBuf::new(),
                 config: None,
@@ -680,7 +1140,12 @@ mod tests {
             },
             streams: Mutex::default(),
             peers: AtomicUsize::new(0),
-        });
+        }
+    }
+
+    /// What `served` answered the `requests` one peer sent, in the order it
+    /// wrote them.
+    fn ask(served: &Served, requests: &str) -> Vec<u8> {
         let wrote = Echo::default();
         let reader: Box<dyn Read + Send> = Box::new(Cursor::new(requests.as_bytes().to_vec()));
 
@@ -691,23 +1156,49 @@ mod tests {
         bytes.clone()
     }
 
+    /// A server of `prefix` that serves nothing of its own, and what it
+    /// answered the `requests` one peer sent.
+    fn answered(prefix: &str, requests: &str) -> Vec<u8> {
+        let state = tempdir();
+        let served = server(prefix, state.path());
+
+        ask(&served, requests)
+    }
+
+    /// What `served` answered, as text, for the tests that read it as a
+    /// person would.
+    fn told(served: &Served, requests: &str) -> String {
+        String::from_utf8(ask(served, requests)).unwrap()
+    }
+
+    /// The one line a code is traded for: its token, as a browser would keep
+    /// it in its jar.
+    fn cookie_of(answer: &str) -> String {
+        let line = answer
+            .lines()
+            .find_map(|line| line.strip_prefix("set-cookie: lh_device="))
+            .unwrap_or_else(|| panic!("no cookie in {answer}"));
+
+        line.split(';').next().unwrap().to_owned()
+    }
+
+    /// A server of `prefix` that a phone can reach at `url`, and the state
+    /// directory it keeps its grants in: the directory outlives the server,
+    /// since it is where a grant is written.
+    fn paired(prefix: &str, url: &str) -> (lh_testkit::TempDir, Served) {
+        let state = tempdir();
+        let mut served = server(prefix, state.path());
+
+        served.public = Some(public_url(url).unwrap());
+
+        (state, served)
+    }
+
     /// A server of no prefix with its stream `a` open to `owner`'s end, and
     /// what it answered `requests` and sent the owner.
     fn uploaded(requests: &str, open: bool) -> (String, String) {
-        let served = Arc::new(Served {
-            prefix: String::new(),
-            state: PathBuf::new(),
-            launch: Launch {
-                program: PathBuf::new(),
-                config: None,
-                wait: Duration::ZERO,
-                attended: false,
-                client: None,
-                build: String::new(),
-            },
-            streams: Mutex::default(),
-            peers: AtomicUsize::new(0),
-        });
+        let state = tempdir();
+        let served = Arc::new(server("", state.path()));
         let (up, mut owner) = UnixStream::pair().unwrap();
         if open {
             let way = Arc::new(Way {
@@ -1172,21 +1663,403 @@ mod tests {
     }
 
     #[test]
+    fn a_code_is_traded_for_a_cookie_that_opens_the_page_and_is_spent_by_it() {
+        let (_state, served) = paired("/k", "https://lh.example.com");
+        let code = served.mint_code().expect("a code");
+        let answer = told(
+            &served,
+            &format!(
+                "GET /pair/{code} HTTP/1.1\r\nHost: lh.example.com\r\nAccept: text/html\r\n\r\n"
+            ),
+        );
+
+        assert!(answer.starts_with("HTTP/1.1 302 Found\r\n"), "{answer}");
+        assert!(answer.contains("location: /\r\n"), "{answer}");
+        assert!(
+            answer.contains("; Path=/; HttpOnly; SameSite=Strict; Max-Age=15552000; Secure\r\n"),
+            "{answer}"
+        );
+        // The answer a browser is redirected with keeps the headers that stop
+        // the next request carrying where this one came from.
+        assert!(answer.contains("cache-control: no-store\r\n"), "{answer}");
+        assert!(
+            answer.contains("referrer-policy: no-referrer\r\n"),
+            "{answer}"
+        );
+
+        let cookie = cookie_of(&answer);
+        let paired = |head: &str| {
+            told(&served, &format!("GET / HTTP/1.1\r\nHost: h\r\n{head}\r\n"))
+                .starts_with("HTTP/1.1 401 ")
+        };
+
+        // The code is spent: the same address again is nothing at all, and
+        // the cookie it was traded for is the page from then on.
+        assert!(
+            told(
+                &served,
+                &format!("GET /pair/{code} HTTP/1.1\r\nHost: h\r\n\r\n")
+            )
+            .starts_with("HTTP/1.1 404 Not Found\r\n")
+        );
+        assert!(paired(""));
+        assert!(!paired(&format!("Cookie: lh_device={cookie}\r\n")));
+        assert!(!paired(&format!("Cookie: other=1; lh_device={cookie}\r\n")));
+        assert!(paired("Cookie: lh_device=nonsense\r\n"));
+    }
+
+    #[test]
+    fn a_spent_code_a_wrong_one_and_a_foreign_request_are_answered_without_an_oracle() {
+        let (_state, served) = paired("/k", "https://lh.example.com");
+        let code = served.mint_code().expect("a code");
+        let get = |path: &str, head: &str| {
+            told(
+                &served,
+                &format!("GET {path} HTTP/1.1\r\nHost: h\r\n{head}\r\n"),
+            )
+        };
+
+        // Another site's request spends nothing, and is refused on its own
+        // terms.
+        let foreign = get(&format!("/pair/{code}"), "Sec-Fetch-Site: cross-site\r\n");
+
+        assert!(
+            foreign.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{foreign}"
+        );
+        assert!(foreign.ends_with("\r\n\r\nnot from this page"), "{foreign}");
+
+        // The code is still worth what it was.
+        assert!(get(&format!("/pair/{code}"), "").starts_with("HTTP/1.1 302 "));
+
+        // A code that was spent and one that never was say the same thing,
+        // byte for byte.
+        let spent = get(&format!("/pair/{code}"), "");
+        let never = get("/pair/never-was-one", "");
+
+        assert!(spent.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert_eq!(spent, never);
+
+        // A code is a GET, and nothing else.
+        let post = told(
+            &served,
+            &format!("POST /pair/{code} HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"),
+        );
+
+        assert!(post.starts_with("HTTP/1.1 404 "), "{post}");
+    }
+
+    #[test]
+    fn an_app_that_says_it_reads_json_is_given_a_bearer_rather_than_a_cookie() {
+        let (_state, served) = paired("/k", "https://lh.example.com/workspace/");
+        let code = served.mint_code().expect("a code");
+        let answer = told(
+            &served,
+            &format!(
+                "GET /workspace/pair/{code} HTTP/1.1\r\nHost: h\r\nAccept: application/json\r\n\r\n"
+            ),
+        );
+
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(
+            answer.contains("content-type: application/json; charset=utf-8\r\n"),
+            "{answer}"
+        );
+        assert!(!answer.contains("set-cookie"), "{answer}");
+
+        let body = answer.split("\r\n\r\n").nth(1).unwrap();
+        let read: serde_json::Value = serde_json::from_str(body).unwrap();
+        let token = read["token"].as_str().unwrap();
+
+        assert_eq!(read["server_url"], "/workspace/");
+        assert_eq!(read["label"], "app");
+        // The page, for an app that paired: the bearer is the whole of what it
+        // carries, and the public mount is what its paths are under.
+        assert!(
+            !told(
+                &served,
+                &format!(
+                    "GET /workspace/ HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+            )
+            .starts_with("HTTP/1.1 401 ")
+        );
+        // Out of that mount is not this server's, whatever the bearer says.
+        assert!(
+            told(
+                &served,
+                &format!(
+                    "GET /tokens.css HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+            )
+            .starts_with("HTTP/1.1 401 ")
+        );
+        // A browser's `*/*` is the browser's answer: a mis-set `Accept` fails
+        // loudly rather than showing a document as a page.
+        let browser = told(
+            &served,
+            &format!(
+                "GET /workspace/pair/{} HTTP/1.1\r\nHost: h\r\nAccept: */*\r\n\r\n",
+                served.mint_code().unwrap()
+            ),
+        );
+
+        assert!(browser.starts_with("HTTP/1.1 302 "), "{browser}");
+        assert_eq!(cookie_of(&browser).len(), 55);
+    }
+
+    #[test]
+    fn a_cookie_is_never_sent_by_another_site_and_a_bearer_is_never_asked_to_be() {
+        let (_state, served) = paired("/k", "https://lh.example.com");
+        let code = served.mint_code().expect("a code");
+        let answer = told(
+            &served,
+            &format!("GET /pair/{code} HTTP/1.1\r\nHost: h\r\n\r\n"),
+        );
+        let cookie = cookie_of(&answer);
+        let app = told(
+            &served,
+            &format!(
+                "GET /pair/{} HTTP/1.1\r\nHost: h\r\nAccept: application/json\r\n\r\n",
+                served.mint_code().unwrap()
+            ),
+        );
+        let body = app.split("\r\n\r\n").nth(1).unwrap();
+        let token = serde_json::from_str::<serde_json::Value>(body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let change = "{\"set\":{\"theme\":\"dark\"}}";
+        let put = |head: &str| {
+            told(
+                &served,
+                &format!(
+                    "PUT /api/preferences HTTP/1.1\r\nHost: lh.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{head}\r\n{change}",
+                    change.len()
+                ),
+            )
+        };
+
+        // A page of another site cannot make the browser send the cookie, and
+        // this server would refuse it if it did.
+        assert!(
+            put(&format!(
+                "Cookie: lh_device={cookie}\r\nOrigin: https://evil.example\r\n"
+            ))
+            .starts_with("HTTP/1.1 403 ")
+        );
+        // The same request with the same cookie, from this page: the page's.
+        assert!(
+            put(&format!(
+                "Cookie: lh_device={cookie}\r\nOrigin: https://lh.example.com\r\n"
+            ))
+            .starts_with("HTTP/1.1 200 ")
+        );
+        // A bearer is not ambient: an app's request is admitted whatever it
+        // says it is from, since no page can set that header for it.
+        assert!(
+            put(&format!(
+                "Authorization: Bearer {token}\r\nOrigin: https://evil.example\r\n"
+            ))
+            .starts_with("HTTP/1.1 200 ")
+        );
+        // A bearer that does not verify is never tried again as a cookie, so
+        // a wrong one beside a good one admits nothing at all.
+        assert!(
+            put(&format!(
+                "Authorization: Bearer nope\r\nCookie: lh_device={cookie}\r\n"
+            ))
+            .starts_with("HTTP/1.1 401 ")
+        );
+        assert!(
+            put(&format!(
+                "Authorization: Basic {token}\r\nCookie: lh_device={cookie}\r\n"
+            ))
+            .starts_with("HTTP/1.1 401 ")
+        );
+        // And nothing at all is told where to get in.
+        let bare = put("");
+
+        assert!(bare.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{bare}");
+        assert!(!bare.contains("www-authenticate"), "{bare}");
+        assert!(bare.ends_with("\r\n\r\nthis server has not paired this browser: open the address lh printed, or scan its code"), "{bare}");
+    }
+
+    #[test]
+    fn the_page_settings_are_read_and_changed_under_either_mount() {
+        let (_state, served) = paired("/k", "https://lh.example.com");
+        let cookie = cookie_of(&told(
+            &served,
+            &format!(
+                "GET /pair/{} HTTP/1.1\r\nHost: h\r\n\r\n",
+                served.mint_code().unwrap()
+            ),
+        ));
+        let get = |path: &str| {
+            told(
+                &served,
+                &format!("GET {path} HTTP/1.1\r\nHost: h\r\nCookie: lh_device={cookie}\r\n\r\n"),
+            )
+        };
+
+        for path in ["/api/preferences", "/k/api/preferences"] {
+            let answer = get(path);
+
+            assert!(
+                answer.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{path}: {answer}"
+            );
+            assert!(answer.contains("\"title\":\"name\""), "{path}: {answer}");
+            assert!(answer.contains("\"values\""), "{path}: {answer}");
+        }
+
+        let put = |head: &str, body: &str| {
+            told(
+                &served,
+                &format!(
+                    "PUT /api/preferences HTTP/1.1\r\nHost: h\r\nCookie: lh_device={cookie}\r\n{head}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+
+        // A change is a document of a kind another site cannot send without
+        // asking first.
+        assert!(put("", "{}").starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(put("Content-Type: text/plain\r\n", "{}").starts_with("HTTP/1.1 400 "));
+
+        let saved = put(
+            "Content-Type: application/json\r\n",
+            "{\"set\":{\"ground\":\"clear\"}}",
+        );
+
+        assert!(saved.starts_with("HTTP/1.1 200 OK\r\n"), "{saved}");
+        assert!(saved.contains("\"ground\":\"clear\""), "{saved}");
+        assert!(get("/api/preferences").contains("\"ground\":\"clear\""));
+
+        // A change made against another writing of the settings is refused
+        // with the one there is.
+        let stale = put(
+            "Content-Type: application/json\r\n",
+            "{\"rev\":0,\"set\":{\"theme\":\"dark\"}}",
+        );
+
+        assert!(stale.starts_with("HTTP/1.1 409 Conflict\r\n"), "{stale}");
+        // A field that is not one, and a body that is not a document.
+        assert!(
+            put(
+                "Content-Type: application/json\r\n",
+                "{\"set\":{\"rail\":300}}"
+            )
+            .starts_with("HTTP/1.1 400 ")
+        );
+        assert!(put("Content-Type: application/json\r\n", "nonsense").starts_with("HTTP/1.1 400 "));
+
+        // A change is at most the size of one, never a file's.
+        let large = "x".repeat(prefs::BODY_LIMIT + 1);
+        let refused = put("Content-Type: application/json\r\n", &large);
+
+        assert!(
+            refused.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_head_of_a_code_is_the_head_of_its_get_and_no_body() {
+        let (_state, served) = paired("/k", "https://lh.example.com");
+        let code = served.mint_code().expect("a code");
+        let get = told(
+            &served,
+            &format!("GET /pair/{code} HTTP/1.1\r\nHost: h\r\n\r\n"),
+        );
+
+        // The same code cannot be spent twice, so the head is asked of a
+        // second one and compared as a shape.
+        let code = served.mint_code().expect("a code");
+        let head = told(
+            &served,
+            &format!("HEAD /pair/{code} HTTP/1.1\r\nHost: h\r\n\r\n"),
+        );
+
+        assert!(head.starts_with("HTTP/1.1 302 Found\r\n"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "no body: {head}");
+        assert!(get.starts_with("HTTP/1.1 302 Found\r\n"), "{get}");
+    }
+
+    #[test]
+    fn a_socket_pairs_nobody_and_a_bare_mount_goes_to_the_one_with_its_slash() {
+        let state = tempdir();
+        let mut socket = server("", state.path());
+
+        socket.public = Some(public_url("https://lh.example.com/workspace/").unwrap());
+
+        // A socket is keyless: the proxy in front is the admission, and the
+        // page is served to whatever it passes on, in either shape.
+        for path in ["/", "/workspace/"] {
+            let answer = told(&socket, &format!("GET {path} HTTP/1.1\r\nHost: h\r\n\r\n"));
+
+            assert!(!answer.starts_with("HTTP/1.1 401 "), "{path}: {answer}");
+        }
+
+        let bare = told(&socket, "GET /workspace HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        assert!(
+            bare.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"),
+            "{bare}"
+        );
+        assert!(bare.contains("location: /workspace/\r\n"), "{bare}");
+
+        // And a socket shows no code, since nobody can pair with one.
+        assert!(socket.pairing().is_none());
+    }
+
+    #[test]
+    fn an_address_a_phone_reaches_is_a_scheme_a_host_and_where_it_is_mounted() {
+        let read = |given: &str| {
+            let public = public_url(given).unwrap();
+
+            (public.pair_url("CODE"), public.cookie_path(), public.secure)
+        };
+
+        assert_eq!(
+            read("https://lh.example.com"),
+            ("https://lh.example.com/pair/CODE".into(), "/".into(), true)
+        );
+        assert_eq!(
+            read("https://host/workspace/"),
+            (
+                "https://host/workspace/pair/CODE".into(),
+                "/workspace/".into(),
+                true
+            )
+        );
+        assert_eq!(
+            read("http://host.example:10804"),
+            (
+                "http://host.example:10804/pair/CODE".into(),
+                "/".into(),
+                false
+            )
+        );
+
+        for wrong in [
+            "",
+            "lh.example.com",
+            "ftp://lh.example.com",
+            "https://",
+            "https://host/path?query",
+            "https://user@host",
+            "https://host//two",
+        ] {
+            assert!(public_url(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn peer_slot_enforces_bound_and_releases_on_panic() {
-        let served = Arc::new(Served {
-            prefix: String::new(),
-            state: PathBuf::new(),
-            launch: Launch {
-                program: PathBuf::new(),
-                config: None,
-                wait: Duration::ZERO,
-                attended: false,
-                client: None,
-                build: String::new(),
-            },
-            streams: Mutex::default(),
-            peers: AtomicUsize::new(0),
-        });
+        let state = tempdir();
+        let served = Arc::new(server("", state.path()));
 
         let slots: Vec<PeerSlot> = (0..PEERS)
             .map(|_| PeerSlot::acquire(&served).expect("slot within PEERS"))

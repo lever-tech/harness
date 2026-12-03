@@ -52,10 +52,13 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      `@`-mention picker.
    - `views/palette.mjs`: the commands and their asks in columns, in the
      composer's place.
+   - `link.mjs`: which server the page talks to and with what credential — its
+     own, by cookie, or another one an app named, by the bearer it paired for.
+     No DOM, no JSON, so Node tests it as it is.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
-     the views, plus history, theme and zoom.
-   - `theme.js`: the saved theme, applied by a blocking script before the
-     stylesheets so the first paint is already the person's choice.
+     the views, plus history, the settings the server keeps, and zoom.
+   - `theme.js`: the saved theme and ground, applied by a blocking script
+     before the stylesheets so the first paint is already the person's choice.
 
 ## Styling: three sheets, one direction
 
