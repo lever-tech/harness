@@ -164,6 +164,10 @@ pub struct Row {
     pub id: String,
     /// What it is called, or as much of its id as tells it from the others.
     pub name: String,
+    /// How its first prompt begins, which a page may call it by instead: empty
+    /// until there is one, and as bounded as the roster's own label.
+    #[serde(default)]
+    pub opening: String,
     /// How far beneath its root it stands.
     pub depth: usize,
     /// Why it is where it is: `asking`, `failed`, `unseen`, `running`, `idle`.

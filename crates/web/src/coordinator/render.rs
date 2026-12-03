@@ -498,6 +498,7 @@ impl Coordinator {
             .map(|(depth, brief)| Row {
                 id: brief.id.clone(),
                 name: label(&self.briefs, &brief.id),
+                opening: brief.opening.clone().unwrap_or_default(),
                 depth,
                 attention: attention(brief),
                 summary: news(brief),
