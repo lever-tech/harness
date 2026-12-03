@@ -42,13 +42,31 @@
       <h2 class="recovery-title">held here</h2>
       <ul id="recovery-items" role="list"></ul>
     </section>
+
+    <!-- The pane's width is the person's to set: this strip is what they pull.
+         It stands inside the sidebar under its head, over the right padding the
+         rows keep empty, so the head's controls stay the head's. Below the head
+         it lies over the roster's scrollbar too: that overlap is taken rather
+         than move the list off the edge, which would pull the row fills off
+         the pane's edge.
+         The hairline at the edge is the pane's line, not a target. -->
+    <div id="rail-strip" role="separator" aria-orientation="vertical" tabindex="0"
+         aria-label="resize the sidebar"></div>
   </aside>
 
   <main id="conversation-pane">
-    <button class="unfold" id="unfold" type="button" aria-label="unfold the sidebar" title="unfold the sidebar (ctrl+b)">
-      <span class="icon"><svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5h9v9h-9zM5.5 2.5v9"/></svg></span>
-      <span class="n" id="unfold-asks" hidden></span>
-    </button>
+    <!-- The pane's corner while the sidebar is folded: one column of the two
+         things the sidebar's head held, so the transcript starts below them. -->
+    <div class="corner">
+      <button class="unfold" id="unfold" type="button" aria-label="unfold the sidebar" title="unfold the sidebar (ctrl+b)">
+        <span class="icon"><svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5h9v9h-9zM5.5 2.5v9"/></svg></span>
+        <span class="n" id="unfold-asks" hidden></span>
+      </button>
+
+      <button class="icon" id="new-session-corner" type="button" aria-label="new session" title="new session">
+        <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9"/></svg>
+      </button>
+    </div>
 
     <!-- Nothing said yet: the mark, and the composer where it will stay. -->
     <div class="empty" id="empty">

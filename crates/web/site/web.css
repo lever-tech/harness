@@ -1,5 +1,7 @@
-/* lh web. One ground, edge to edge: the sidebar meets the pane at a 1px
-   inset hairline, and nothing has a gap, a margin or a rounded corner.
+/* lh web. One ground, edge to edge: the two panes are one ground until the
+   person reaches for the sidebar's edge, where a 1px line stands to be pulled,
+   and nothing has a gap or a margin. A plane stands on that ground with a 1px
+   rounded edge round it instead of a fill.
    Motion is only on work in progress, and never in the sidebar. */
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -7,12 +9,18 @@
 html, body { height: 100%; }
 
 :root {
+  /* The plane is the raised surface a thing sits on when it is the one in hand.
+     A hover is the step under it, one notch short of the plane. */
   --plane: var(--lv-surface-hi);
   --plane-hover: var(--lv-rule);
   --pane: var(--lv-ground);
-  --current: var(--lv-surface-hi);
   --measure: 720px;
   --hang: 16px;
+  /* The head's height, which is also where the strip that resizes the rail
+     begins: what the head holds is the pane's contents, not its width. */
+  --head: 36px;
+  /* What the rail is before the person says otherwise: the same width an
+     edge double-clicked goes back to, in views/sidebar.mjs. */
   --rail: 264px;
   --target: 34px;
 }
@@ -72,6 +80,40 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   font-feature-settings: "calt" 0, "liga" 0;
 }
 
+/* ---- one line, cut short ----
+   `text-overflow: ellipsis` does nothing the box does not clip, so the cut is
+   always two declarations and always the same two; they are said once, above
+   every rule that styles the elements they reach. Below that line a site still
+   says them where these do not reach: the phone's nav row under 720px, which
+   answers a thumb and not a desktop. The other two are not one thing:
+   `min-width: 0` is a flex or grid child's own room to be shrunk below its
+   words, and `white-space: nowrap` already reaches the composer's rows by
+   inheritance, so a site states those for itself and keeps them where it
+   states them. */
+.held-session,
+.tele-line,
+.swipe-name,
+.mention-about,
+.chip #chip-profile,
+.doing > span,
+.pick .name,
+.pick .about {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sessions .title,
+#sidebar .new .title,
+summary .head,
+.spine-tip,
+.ask-head .why,
+.attachment-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---- frame ---- */
 
 #app {
@@ -82,6 +124,12 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
 
 #app[data-fold="folded"] { grid-template-columns: 0 minmax(0, 1fr); }
 #app[data-fold="folded"] #sidebar { display: none; }
+
+/* While a drag holds the rail, the whole page is the drag: nothing takes a
+   caret, and whatever the pointer crosses says ew-resize and not what it
+   usually means. The width itself is one property, written on #app so the
+   default the sheet declares stays underneath it. */
+#app[data-resizing="true"], #app[data-resizing="true"] * { cursor: ew-resize; user-select: none; }
 
 /* ---- sidebar: an icon column at 12-26px, a text column at 32px ---- */
 
@@ -97,7 +145,11 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
 }
 
 /* The hairline at the sidebar's edge is drawn over its rows, so the current
-   row and a hovered one end at it as every other row does. */
+   row and a hovered one end at it as every other row does. It is the resize
+   affordance's own line: the two panes are one ground until the person reaches
+   for the edge, so it stands only while they are aiming at it, tabbed to it, or
+   pulling it. It appears and goes in the same frame as nothing here moves. The
+   edge is the pane's whole height, whatever the strip below the head reaches. */
 #sidebar::after {
   content: "";
   position: absolute;
@@ -106,9 +158,34 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   right: 0;
   bottom: 0;
   width: 1px;
-  background: var(--lv-rule-hi);
+  background: transparent;
   pointer-events: none;
 }
+
+#sidebar:has(#rail-strip:is(:hover, :focus-visible))::after,
+#app[data-resizing="true"] #sidebar::after { background: var(--lv-rule-hi); }
+
+/* Five pixels of the right padding the rows keep empty, and it starts under the
+   head: the head's own controls are the mark, the commands and the fold, and
+   none of them is the width of the pane. Below the head the strip lies over the
+   roster's scrollbar as well, and that overlap is taken rather than move the
+   list off the edge, which would pull every row's fill off the pane's edge.
+   The strip is what takes the pointer; the hairline above it never does. */
+#rail-strip {
+  position: absolute;
+  z-index: 4;
+  top: var(--head);
+  right: 0;
+  bottom: 0;
+  width: 5px;
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+/* The pane clips its own overflow and the strip stands on that clip: a frame
+   drawn outside it would be clipped away, so the caret's is drawn inside. */
+#rail-strip:focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
 
 /* The mark's pixels stand 12 wide and 6 tall in its 16px box: a 36px row
    leaves as much above them as beside them, and the wordmark starts where
@@ -116,7 +193,7 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
 #sidebar > .head {
   display: flex;
   align-items: center;
-  height: 36px;
+  height: var(--head);
   padding: 0 2px 0 12px;
   flex: none;
   color: var(--lv-ink);
@@ -135,7 +212,11 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   color: var(--lv-muted);
 }
 
-.icon:hover { color: var(--lv-ink); background: var(--plane-hover); }
+/* Every plain control answers a hover the same way — icon, square, chip, an attachment's cross. */
+.icon:hover,
+.sq:hover,
+.chip:hover,
+.attachment-x:hover { color: var(--lv-ink); background: var(--plane-hover); }
 
 #sidebar .new,
 .sessions .row {
@@ -159,18 +240,22 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
 #sidebar .new:hover,
 .sessions .row:hover { background: var(--lv-surface); color: var(--lv-body); }
 
+/* The mark says what the person is on, and it is the same fill wherever it is
+   drawn: in the roster, and on the folded pane's corner, which stands outside
+   `#sidebar` and is named here for it. */
 #sidebar [aria-current="true"],
-#sidebar [aria-current="true"]:hover { background: var(--current); color: var(--lv-ink); }
+#sidebar [aria-current="true"]:hover,
+#new-session-corner[aria-current="true"],
+#new-session-corner[aria-current="true"]:hover { background: var(--plane); color: var(--lv-ink); }
 
 /* The roster clips whatever a row draws outside itself, so the ring is drawn
    just inside the edge, where it reads as one box and not two rules. */
 #sidebar :is(.row, .new, .twist):focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
 
 .sessions { flex: 0 1 auto; min-height: 0; list-style: none; overflow-y: auto; padding: 0 0 8px; }
-.sessions ul { list-style: none; }
 .sessions li { position: relative; }
 .sessions .title,
-#sidebar .new .title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#sidebar .new .title { flex: 1; }
 
 /* Nesting is the calls list's: a chevron in the icon column, a tree out of
    it. The depth the owner states is the row's `--d`, and every x that depth
@@ -189,8 +274,6 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   color: var(--lv-muted);
 }
 
-.sessions .twist:hover { color: var(--lv-ink); }
-.sessions .twist[aria-expanded="true"] .twisty { transform: rotate(90deg); }
 .kids > li { position: relative; }
 
 .kids > li::before,
@@ -222,9 +305,8 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
 
 .recovery { flex: none; padding: 8px 0 12px; box-shadow: inset 0 1px var(--lv-rule-hi); }
 .recovery-title { padding: 4px 14px 4px 32px; font: inherit; color: var(--lv-muted); }
-#recovery-items { list-style: none; }
 .held-item { padding: 6px 14px 6px 32px; }
-.held-session { color: var(--lv-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.held-session { color: var(--lv-muted); white-space: nowrap; }
 /* Three whole lines, the third ending where the clamp draws its ellipsis: a
    max-height cut the third line in half and showed nothing of the rest. */
 .held-text {
@@ -237,7 +319,6 @@ code, pre, .ask-cmd, .ask-loads, .tele-detail, .pick .key {
   overflow-wrap: anywhere;
 }
 .held-actions { display: flex; gap: 16px; padding-top: 2px; color: var(--lv-muted); }
-.held-actions button:hover { color: var(--lv-ink); }
 
 /* ---- the pane ---- */
 
@@ -252,11 +333,16 @@ main {
   overflow: hidden;
 }
 
-/* The way back to the sidebar, in the pane's corner, when it is folded. */
-.unfold { display: none; position: absolute; top: 8px; left: 8px; z-index: 2; align-items: center; gap: 2px; }
+/* The pane's corner when the sidebar is folded: the way back to it, and under
+   that a new session. One column, because the two are the two things the
+   sidebar's head offered, and the transcript reserves their height rather than
+   standing under them. */
+.corner { display: none; position: absolute; top: 8px; left: 8px; z-index: 2; flex-direction: column; align-items: flex-start; gap: 4px; }
+#app[data-fold="folded"] .corner { display: flex; }
+.unfold { display: flex; align-items: center; gap: 2px; }
 .unfold:hover .icon { color: var(--lv-ink); background: var(--plane-hover); }
 .unfold .n { color: var(--lv-ask); }
-#app[data-fold="folded"] .unfold { display: flex; }
+#new-session-corner:hover { color: var(--lv-ink); background: var(--plane-hover); }
 
 /* A session with nothing said: the mark in the middle of the page. */
 .empty { display: none; flex: 1; align-items: center; justify-content: center; color: var(--lv-rule-control); }
@@ -283,10 +369,16 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
   padding: 48px 32px 32px;
 }
 
-.window-head { display: flex; gap: 16px; margin-bottom: 24px; color: var(--lv-muted); }
-.window-head button:hover:not(:disabled) { color: var(--lv-ink); }
+/* Two 36px boxes and their gap stand 8px down the folded pane: the column's
+   first row — the way to load earlier — opens under both, so a control is never
+   behind a button. A transcript scrolled up runs under them the way it already
+   ran under the one unfold, over the pane's own ground. */
+#app[data-fold="folded"] .column { padding-top: 88px; }
 
-#blocks, .group-children { list-style: none; }
+.window-head { display: flex; gap: 16px; margin-bottom: 24px; color: var(--lv-muted); }
+
+/* None of the page's lists is bulleted: the calls' tree, the held prompts, the blocks, a group's children. */
+.sessions ul, #recovery-items, #blocks, .group-children { list-style: none; }
 
 /* ---- prompts ---- */
 
@@ -327,7 +419,6 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 }
 
 .acts button { pointer-events: none; }
-.acts button:hover { color: var(--lv-ink); }
 .block:hover .acts, .block[data-touched] .acts, .acts:focus-within { opacity: 1; }
 .block:hover .acts button, .block[data-touched] .acts button, .acts:focus-within button { pointer-events: auto; }
 
@@ -385,10 +476,11 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
   background: var(--lv-surface);
 }
 
-.code-block pre { padding: 14px var(--hang); overflow-x: auto; }
+/* The language and the copy button ride the top of the block, so the code starts
+   below them; the other three sides keep the plain hang. */
+.code-block pre { padding: 28px var(--hang) 14px; overflow-x: auto; }
 .code-block pre code { padding: 0; background: none; letter-spacing: 0; font-size: 13px; line-height: 1.6; color: var(--lv-body); }
 .code-lang { position: absolute; top: 4px; left: var(--hang); font-size: 12px; color: var(--lv-muted); }
-.code-block pre { padding-top: 28px; }
 
 .copy-button {
   position: absolute;
@@ -401,7 +493,6 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
   pointer-events: none;
 }
 
-.copy-button:hover { color: var(--lv-ink); }
 .code-block:hover .copy-button, .copy-button:focus-visible { opacity: 1; pointer-events: auto; }
 
 .diff-add { color: var(--lv-ok); }
@@ -418,7 +509,6 @@ html, body, #transcript, .sessions, .md pre, .md .table-scroll, .pick, #draft {
 .md [data-align="right"] { text-align: right; }
 
 .more-btn { margin-top: 8px; color: var(--lv-muted); }
-.more-btn:hover { color: var(--lv-ink); }
 
 /* ---- work: a tree of folds, a chevron at each ---- */
 
@@ -443,14 +533,18 @@ summary {
 }
 
 summary::-webkit-details-marker { display: none; }
-summary:hover { color: var(--lv-ink); }
+/* Both trees answer open the same way: the chevron turns a quarter to point at what it shows. */
+.sessions .twist[aria-expanded="true"] .twisty,
 details[open] > summary > .twisty { transform: rotate(90deg); }
-summary .head { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* What a call ran and what it gave is a work log's to copy: the words of a
    fold are selectable, while the row itself still does not drag. */
 summary > .head { user-select: text; }
 .block:is([data-kind="call"], [data-kind="agent"]) > details > summary { color: var(--lv-body); }
-.block[data-kind="call"] > details > summary .head { font: 400 13px/1.6 var(--lv-font-mono); letter-spacing: 0; }
+/* One mono register, in one place: what a call ran, what it gave back, and the
+   two panes of an ask. Nothing else of theirs — measure, fill, colour — is shared. */
+.block[data-kind="call"] > details > summary .head,
+.block-body-pre,
+.ask-cmd, .ask-loads { font: 400 13px/1.6 var(--lv-font-mono); letter-spacing: 0; }
 .block[data-kind="failed"], .block[data-kind="failed"] > details > summary { color: var(--lv-fault); }
 .block:is([data-kind="call"], [data-kind="agent"])[data-tone="fault"] > details > summary .head { color: var(--lv-fault); }
 .block:is([data-kind="call"], [data-kind="agent"])[data-tone="ask"] > details > summary .head { color: var(--lv-ask); }
@@ -459,8 +553,6 @@ summary > .head { user-select: text; }
   margin: 2px 0 8px 22px;
   padding: 10px 14px;
   background: var(--lv-surface);
-  font: 400 13px/1.6 var(--lv-font-mono);
-  letter-spacing: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--lv-body);
@@ -548,8 +640,7 @@ summary > .head { user-select: text; }
 
 .block[data-kind="footer"] { position: relative; margin: -4px 0 0; }
 .tele { display: flex; gap: 16px; min-width: 0; color: var(--lv-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.tele-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
-.tele button:hover { color: var(--lv-ink); }
+.tele-line { min-width: 0; text-align: left; }
 .tele [data-act="copy"] { opacity: 0; pointer-events: none; }
 .block[data-kind="footer"]:hover .tele [data-act="copy"], .block[data-touched] .tele [data-act="copy"], .tele [data-act="copy"]:focus-visible { opacity: 1; pointer-events: auto; }
 /* A turn that ended failed says so in its own line's colour, not only in
@@ -594,7 +685,7 @@ summary > .head { user-select: text; }
 .spine-bar { flex: none; width: 10px; height: 1px; background: var(--lv-rule-control); }
 .spine-tick[data-active="true"] .spine-bar, .spine-tick:hover .spine-bar { width: 16px; background: var(--lv-ink); }
 
-.spine-tip { display: none; flex: 1; min-width: 0; padding-left: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 20px; color: var(--lv-muted); }
+.spine-tip { display: none; flex: 1; padding-left: 12px; font-size: 13px; line-height: 20px; color: var(--lv-muted); }
 .spine:hover .spine-tip, .spine:focus-within .spine-tip { display: block; }
 .spine-tick[data-active="true"] .spine-tip, .spine-tick:hover .spine-tip, .spine-tick:focus-visible .spine-tip { color: var(--lv-ink); }
 .spine-tick:hover, .spine-tick:focus-visible { background: var(--plane-hover); outline: 0; }
@@ -616,7 +707,7 @@ summary > .head { user-select: text; }
 
 .swipe-peek[data-side="right"] { right: 0; text-align: right; }
 .swipe-peek[data-side="left"] { left: 0; }
-.swipe-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.swipe-name { white-space: nowrap; }
 .swipe-about { color: var(--lv-ask); }
 
 /* ---- composer, which is also the palette ---- */
@@ -630,7 +721,21 @@ summary > .head { user-select: text; }
   flex: none;
 }
 
-.shell { position: relative; background: var(--plane); }
+/* The composer and the palette are the page's own ground with a plane's edge
+   round them: 1px, on the brand's inner corner, clipped so the context bar ends
+   at the corner instead of running past it. That edge is the ground meeting
+   itself — `--lv-rule`, the brand's own line — which is deliberately far under
+   the 3:1 a control boundary must reach: it says where a plane ends, not what a
+   person can act on. What a control boundary must reach is `--lv-rule-control`,
+   and that is what this edge becomes while the plane holds focus. */
+.shell {
+  position: relative;
+  border: 1px solid var(--lv-rule);
+  border-radius: var(--lv-r-inner);
+  overflow: hidden;
+}
+
+.shell:focus-within { border-color: var(--lv-rule-control); }
 
 .context { position: absolute; top: 0; left: 0; right: 0; height: 2px; }
 .context i { display: block; height: 100%; width: 0; background: var(--lv-rule-control); }
@@ -646,16 +751,16 @@ summary > .head { user-select: text; }
 
 .ask-head { display: flex; align-items: baseline; gap: 8px; padding: 14px var(--hang) 0; color: var(--lv-muted); }
 .ask-head .tool { color: var(--lv-ask); white-space: nowrap; }
-.ask-head .why { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
+/* What sits inside a plane takes the plane's fill: on the page's ground a
+   lighter box is what reads as set into the plane, and these four said so by
+   taking the ground while the plane itself was the lighter thing. */
 .ask-cmd, .ask-loads {
   margin: 8px var(--hang) 0;
   padding: 10px 12px;
   max-height: 40vh;
   overflow: auto;
-  background: var(--pane);
-  font: 400 13px/1.6 var(--lv-font-mono);
-  letter-spacing: 0;
+  background: var(--plane);
   color: var(--lv-ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -664,21 +769,20 @@ summary > .head { user-select: text; }
 .ask-loads { color: var(--lv-body); }
 
 .attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px var(--hang) 0; list-style: none; }
-.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: 28px; padding-left: 10px; background: var(--pane); }
+.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: 28px; padding-left: 10px; background: var(--plane); }
 /* One long name must not lay the chip out on two lines: it ends in an
    ellipsis, and the size and the detach keep their own room beside it. */
-.attachment-name { min-width: 0; max-width: 26ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.attachment-name { max-width: 26ch; }
 .attachment-size, .attachment-waiting { color: var(--lv-muted); }
 .attachment-size { flex: none; white-space: nowrap; }
 .attachment-waiting { padding-right: 10px; }
 .attachment-x { display: grid; place-items: center; width: 28px; height: 28px; flex: none; color: var(--lv-muted); }
-.attachment-x:hover { color: var(--lv-ink); background: var(--plane-hover); }
 
 .mentions { list-style: none; padding: 8px 0 0; }
 .mention-item { display: flex; gap: 16px; padding: 4px var(--hang); cursor: pointer; white-space: nowrap; }
 .mention-name { color: var(--lv-body); }
-.mention-about { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--lv-muted); }
-.mention-item[aria-selected="true"] { background: var(--pane); }
+.mention-about { min-width: 0; color: var(--lv-muted); }
+.mention-item[aria-selected="true"] { background: var(--plane); }
 .mention-item[aria-selected="true"] .mention-name { color: var(--lv-ink); }
 /* The row that answers `@` where no file can: it is said, not chosen. */
 .mention-empty { cursor: default; color: var(--lv-muted); }
@@ -715,13 +819,12 @@ summary > .head { user-select: text; }
 
 .chip { display: flex; align-items: center; max-width: 40vw; height: var(--target); padding: 0 8px; overflow: hidden; white-space: nowrap; }
 /* A long profile is cut with an ellipsis; what it is set to stays whole. */
-.chip #chip-profile { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chip #chip-profile { min-width: 0; }
 .chip #chip-effort, .chip .sep { flex: none; }
-.chip:hover { color: var(--lv-ink); background: var(--plane-hover); }
 
 .ctx { font-variant-numeric: tabular-nums; }
 .doing { display: flex; gap: 8px; min-width: 0; overflow: hidden; padding: 0 12px; color: var(--lv-body); }
-.doing > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.doing > span { min-width: 0; }
 .doing > span:empty { display: none; }
 /* The state word and the way back are read whole; only the detail gives way. */
 .doing > #connection { flex: none; min-width: auto; overflow: visible; }
@@ -739,7 +842,6 @@ summary > .head { user-select: text; }
 .slot { display: flex; gap: 6px; flex: none; }
 
 .sq { display: grid; place-items: center; width: var(--target); height: var(--target); flex: none; color: var(--lv-muted); }
-.sq:hover { color: var(--lv-ink); background: var(--plane-hover); }
 .sq:disabled, .sq:disabled:hover { color: var(--lv-rule-control); background: none; }
 #send:disabled, #send:disabled:hover { background: var(--plane-hover); }
 .sq.primary, .sq.primary:hover { background: var(--lv-invert-ground); color: var(--lv-invert-ink); }
@@ -762,27 +864,6 @@ summary > .head { user-select: text; }
   color: var(--lv-ink);
 }
 
-/* ---- phone: the transcript's own controls are a thumb's ---- */
-
-@media (max-width: 720px) {
-  .block[data-kind="you"] { scroll-margin-top: 20px; }
-  .acts button, .copy-button, .tele [data-act="copy"], summary { min-height: var(--target); }
-
-  /* A target grown downward leaves its word where it was. */
-  .acts button, .copy-button, .tele [data-act="copy"] { display: flex; align-items: flex-start; }
-  .tele { align-items: flex-start; }
-
-  /* A phone's bubble ends flush with the column, so its words end there too,
-     and a turn's copy always ends at the column's own right edge. */
-  .block[data-kind="you"] .acts { right: 0; }
-  .tele [data-act="copy"] { margin-left: auto; }
-
-  /* A fold is a row for a thumb: the tree's branch still meets its chevron. */
-  .group-children > li::before { top: 22px; }
-  .group-children > li:last-child::after { height: 23px; }
-  .group-children > li:first-child:last-child::after { height: 32px; }
-}
-
 /* The palette: rows over the filter, best match nearest it, in columns. */
 .pick {
   display: grid;
@@ -800,19 +881,18 @@ summary > .head { user-select: text; }
   grid-template-columns: subgrid;
   align-items: center;
   column-gap: 24px;
-  height: 34px;
+  height: var(--target);
   padding: 0 var(--hang);
   white-space: nowrap;
   color: var(--lv-muted);
   cursor: pointer;
 }
 
-.pick .name { color: var(--lv-body); font-size: 14px; letter-spacing: -0.006em; overflow: hidden; text-overflow: ellipsis; }
+.pick .name { color: var(--lv-body); font-size: 14px; letter-spacing: -0.006em; }
 .pick .now { color: var(--lv-body); }
-.pick .about { overflow: hidden; text-overflow: ellipsis; }
 .pick .key { font: 400 12px var(--lv-font-mono); letter-spacing: 0; }
 .pick li:hover { background: var(--plane-hover); }
-.pick li[aria-selected="true"] { background: var(--pane); }
+.pick li[aria-selected="true"] { background: var(--plane); }
 .pick li[aria-selected="true"] .name { color: var(--lv-ink); }
 .pick .palette-empty { cursor: default; }
 .pick .palette-empty:hover { background: none; }
@@ -824,21 +904,24 @@ summary > .head { user-select: text; }
 .path:empty { display: none; }
 /* The way back to the commands, before the name of the list that was reached. */
 .path-back { padding: 0 0 0 var(--hang); color: var(--lv-muted); }
+/* A word resting muted that takes ink under the pointer, and nothing else: the
+   chevron's, a fold's, and the small controls at the ends of rows. Every rule
+   that could answer one of these says its colour earlier in the sheet or outranks
+   a hover outright, so this one place decides none of them by order.
+   The phone's nav hover stays in that block: it is said only under 720px. */
+.sessions .twist:hover,
+.held-actions button:hover,
+.window-head button:hover:not(:disabled),
+.acts button:hover,
+.copy-button:hover,
+.more-btn:hover,
+summary:hover,
+.tele button:hover,
 .path-back:hover { color: var(--lv-ink); }
 .path-back:not([hidden]) + .path { padding-left: 6px; }
 .filter-row .filter { flex: 1; min-width: 0; font-size: 16px; padding: 13px 8px 13px var(--hang); }
 .path:not(:empty) + .filter { padding-left: 8px; }
 .kept { padding: 0 8px; }
-
-/* Phone: the toolbar keeps the chip and the slot, and every control a thumb
-   lands on is a target. */
-@media (max-width: 720px) {
-  .ctx, #context-sep { display: none; }
-  .attachment { height: var(--target); }
-  .attachment-x { width: var(--target); height: var(--target); }
-  .queue .sq { width: var(--target); }
-  .mention-item { min-height: var(--target); align-items: center; }
-}
 
 /* Phone only: the connection when there is none, the sessions, and the
    commands, under the thumb. The row sits outside the pane, so the roster
@@ -846,6 +929,32 @@ summary > .head { user-select: text; }
 .nav { display: none; }
 
 @media (max-width: 720px) {
+/* ---- phone: the transcript's own controls are a thumb's ---- */
+  .block[data-kind="you"] { scroll-margin-top: 20px; }
+  .acts button, .copy-button, .tele [data-act="copy"], summary { min-height: var(--target); }
+
+  /* A target grown downward leaves its word where it was. */
+  .acts button, .copy-button, .tele [data-act="copy"] { display: flex; align-items: flex-start; }
+  .tele { align-items: flex-start; }
+
+  /* A phone's bubble ends flush with the column, so its words end there too,
+     and a turn's copy always ends at the column's own right edge. */
+  .block[data-kind="you"] .acts { right: 0; }
+  .tele [data-act="copy"] { margin-left: auto; }
+
+  /* A fold is a row for a thumb: the tree's branch still meets its chevron. */
+  .group-children > li::before { top: 22px; }
+  .group-children > li:last-child::after { height: 23px; }
+  .group-children > li:first-child:last-child::after { height: 32px; }
+
+/* Phone: the toolbar keeps the chip and the slot, and every control a thumb
+   lands on is a target. */
+  .ctx, #context-sep { display: none; }
+  .attachment { height: var(--target); }
+  .attachment-x { width: var(--target); height: var(--target); }
+  .queue .sq { width: var(--target); }
+  .mention-item { min-height: var(--target); align-items: center; }
+
   #app { grid-template-rows: minmax(0, 1fr) auto; }
   #sidebar, main { grid-row: 1; }
   .nav { grid-column: 1; grid-row: 2; }
@@ -859,20 +968,24 @@ summary > .head { user-select: text; }
   #app[data-view="roster"]:not([data-connection="online"]):not([data-palette="open"]) .net { display: flex; }
   .net #nav-connection { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .net .link { flex: none; }
-}
 
 /* ---- phone: the pane is the screen ---- */
-
-@media (max-width: 720px) {
-  :root { --target: 44px; }
+  /* A head is the row its controls stand in, never one target tall: the 36px
+     head above leaves 2px above and below its 32px icon, and the head's own
+     icon here is a full target, so this is that target with room over it and
+     under. `--target` is already 44px by here, so `--head: var(--target)` would
+     resolve — to 44px, which measures as the icon flat against the head's edges
+     and the roster taking the 8px the head gives up. */
+  :root { --target: 44px; --head: 52px; }
 
   #app, #app[data-fold="folded"] { grid-template-columns: minmax(0, 1fr); }
   #sidebar { display: none; grid-column: 1; }
   #sidebar::after { display: none; }
+  /* One column is the whole screen: there is no edge to pull. */
+  #rail-strip { display: none; }
   main { grid-column: 1; }
   #app[data-view="roster"] main { display: none; }
-  #sidebar > .head .fold, .unfold { display: none !important; }
-  #sidebar > .head { height: 52px; }
+  #sidebar > .head .fold, .corner { display: none !important; }
   #sidebar > .head .icon { width: var(--target); height: var(--target); }
 
   /* The sessions pane reads from the bottom: newest nearest the thumb, then
@@ -895,20 +1008,24 @@ summary > .head { user-select: text; }
   #app[data-view="roster"][data-palette="open"] main { display: flex; }
 
   .empty .mark { width: 80px; height: 80px; }
-  .column { padding: 20px 16px 24px; }
+  /* The corner is off the phone's pane, so it reserves nothing. The folded rule
+   above outranks the plain one under this, so the column's padding has to be
+   put back here: a sidebar folded on a wider window must not leave a gap. */
+  #app[data-fold="folded"] .column { padding: 20px var(--hang) 24px; }
+  /* The code frame hangs into this padding by the pull of `.code-block` above:
+     the two are one measure, so one cannot move without the other. */
+  .column { padding: 20px var(--hang) 24px; }
   .block[data-kind="you"], .block[data-kind="queued"] { margin-right: 0; }
   .md ol, .md ul { padding-left: 20px; }
-  .code-block { margin-left: -16px; margin-right: -16px; }
   .copy-button { opacity: 1; pointer-events: auto; }
   .dock { padding: 0; }
   .spine { display: none !important; }
-  .pick li { height: 44px; column-gap: 16px; }
+  .pick li { column-gap: 16px; }
   .pick .key { display: none; }
 
-  .nav { display: flex; align-items: center; height: 44px; padding: 0 6px; color: var(--lv-muted); }
-  .nav button { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 10px; }
+  .nav { display: flex; align-items: center; height: var(--target); padding: 0 6px; color: var(--lv-muted); }
+  .nav button { display: flex; align-items: center; gap: 8px; height: var(--target); padding: 0 10px; }
   .nav button:hover { color: var(--lv-ink); }
   .nav .n { color: var(--lv-ask); }
   #app[data-palette="open"] .nav { display: none; }
-  .toolbar:has(#phase[data-active="true"]) :is(.ctx, #context-sep) { display: none; }
 }
