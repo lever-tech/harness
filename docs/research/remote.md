@@ -146,6 +146,8 @@ sequence and acceptance checks.
    attachment in a real WebView. On desktop, opening a running `lh serve`
    address is the smaller step; `lh pipe` is a possible local host path,
    not part of the old spike. On mobile use a remote host. Keep the app
-   toolchain outside the main workspace.
+   toolchain outside the main workspace. The page's side of that shell — the
+   origins it is loaded from and asks, the preflight, the safe-area insets, and
+   the bearer pairing kept per server — is [prepared and written down](../tauri-prep.md).
 4. **Manual.** Document qualified carriers and the unattended-host recipe
    with `lh serve` and daemon `--rest 0`.

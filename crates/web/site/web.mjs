@@ -1381,6 +1381,18 @@ async function boot() {
   // its server in the address bar, and a page a server served is its own.
   link = await Link.boot();
 
+  // A link that carried a code is traded for a bearer before the stream is
+  // opened: the code is spent once, and every request after carries the token
+  // it came to. A refusal is the last word on it, and the page says so.
+  if (link.pending !== null) {
+    try {
+      await link.pair();
+    } catch (error) {
+      fail(error);
+      return;
+    }
+  }
+
   try {
     bridge = await Bridge.open(new URL('web.wasm', document.baseURI));
   } catch (error) {

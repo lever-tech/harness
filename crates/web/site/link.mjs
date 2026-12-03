@@ -5,7 +5,8 @@
 // changes for it. A page an app loads from its own bundle is not, and has no
 // cookie to carry: it is given a bearer by the code it paired with, and every
 // request is one that no other page could have made, since a header is not
-// ambient.
+// ambient. One app holds many servers, each under its own address, so the
+// token of one is never sent to another.
 //
 // No DOM, no JSON: this module is testable in plain Node.
 
@@ -14,7 +15,8 @@
 const SERVER = 'server';
 const PAIR = 'pair';
 
-/** Where the token of a server is kept, per origin: one app, many servers. */
+/** Where the token of a server is kept, per origin: one app, many servers, and
+ *  a token that outlives the page it was paired in. */
 const TOKEN_KEY = 'lh.link.v1:';
 
 /** Whether a string is an address a page may be pointed at: `http` or `https`
@@ -49,11 +51,15 @@ export class Link {
   /**
    * `base` is the address every request is made against, and `token` the
    * credential an app holds for it: null for a page that is paired by a
-   * cookie, and null for one that has not paired yet.
+   * cookie, and null for one that has not paired yet. `pending` is the code
+   * the page was opened with, before `pair` spends it, and `storage` is where
+   * a token is kept for the next page.
    */
-  constructor({ base, token = null, fetch = globalThis.fetch }) {
+  constructor({ base, token = null, pending = null, storage = safeStorage(), fetch = globalThis.fetch }) {
     this.base = directory(base);
     this.token = token;
+    this.pending = pending;
+    this.storage = storage;
     // `fetch` belongs to the global it was read from, and a call made as a
     // method of this link is another receiver: a browser refuses it as an
     // illegal invocation, and a page that retried the refusal opened no
@@ -107,7 +113,8 @@ export class Link {
    * The link a page boots on, in the order a page is told where its server is:
    * a token kept for the address in its URL; the `?server=` an app or a chat
    * link opened it with, honoured once and then erased; and otherwise this
-   * document's own base.
+   * document's own base. The `?pair=` code the same link carries is kept as
+   * `pending` and erased with it, for `pair` to spend.
    *
    * A `?server=` that is not an http address is refused and the page stays
    * where it is: the address bar is the one place a person can type something
@@ -116,6 +123,7 @@ export class Link {
   static boot({ fetch = globalThis.fetch, storage = safeStorage(), href = globalThis.location?.href } = {}) {
     const here = href === undefined ? null : address(href);
     const asked = here === null ? null : new URL(href).searchParams.get(SERVER);
+    const pending = here === null ? null : new URL(href).searchParams.get(PAIR);
 
     if (asked !== null) {
       const wanted = address(asked);
@@ -125,7 +133,7 @@ export class Link {
 
         erase(SERVER, PAIR, href);
 
-        return new Link({ base: wanted, token, fetch });
+        return new Link({ base: wanted, token, pending, storage, fetch });
       }
       erase(SERVER);
     }
@@ -133,13 +141,58 @@ export class Link {
     const base = here ?? new URL('http://localhost/');
     const token = storage.get(`${TOKEN_KEY}${base.origin}`);
 
-    return new Link({ base, token, fetch });
+    return new Link({ base, token, pending, storage, fetch });
   }
 
-  /** Keeps `token` for `server`, as an app does once it has paired: the pair
-   *  code is spent, and the bearer is what is left of it. */
+  /**
+   * Trades the code this page was opened with for a bearer, and keeps it: an
+   * app pairs once and holds the token from then on, so the next page it opens
+   * on that server asks with the bearer already. The request says it reads
+   * JSON, which is what tells a code handed to an app from one handed to a
+   * browser — a browser's camera is given a page and a cookie instead.
+   */
+  async pair() {
+    if (this.pending === null) throw new Error('no pair code');
+
+    const code = this.pending;
+
+    // One code is one trade, whatever the answer: a refused one is not worth
+    // another request.
+    this.pending = null;
+
+    const response = await this.fetch(this.url(`pair/${encodeURIComponent(code)}`), {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+
+    if (!response.ok) throw new Error(`pairing refused (${response.status})`);
+
+    // A carrier in front of the server can answer with anything: what is read
+    // here is one document with one token in it, and nothing else is a pairing.
+    const answer = await response.json().catch(() => null);
+    const token = answer?.token;
+
+    if (typeof token !== 'string' || token === '') throw new Error('pairing answered no token');
+
+    return this.keep(token);
+  }
+
+  /**
+   * Keeps `token` for this server, as an app does once it has paired: the pair
+   * code is spent, the bearer is what is left of it, and it is written down for
+   * this address alone — another server is another entry.
+   */
   keep(token) {
     this.token = token;
+
+    try {
+      this.storage.set(`${TOKEN_KEY}${this.origin}`, token);
+    } catch {
+      throw new Error('this page has nowhere to keep the credential it paired for');
+    }
 
     return this;
   }

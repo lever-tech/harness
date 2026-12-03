@@ -441,7 +441,9 @@ impl Served {
                 Err(error) if http::too_long(&error) => {
                     let said = b"body is too long";
 
-                    let _ = http::answer(&mut writer, "413 Payload Too Large", TEXT, said);
+                    // The head was refused as a request, so whose page made it
+                    // was never read: the answer says nothing of an origin.
+                    let _ = http::answer(&mut writer, "413 Payload Too Large", TEXT, "", said);
                     return;
                 }
 
@@ -452,12 +454,32 @@ impl Served {
             // head alone.
             let only = request.method == "HEAD";
 
+            // What every answer to this request says besides its own words: an
+            // app's page reads the answer from another origin, and nothing else
+            // needs telling.
+            let allow = request.site.allow();
+
+            // A page the app bundled asks whether it may make the request at
+            // all, before it makes one. A preflight carries no credential by
+            // the browser's own rule, so it is answered from the origin alone
+            // and admits nothing: what admits a page is still its bearer. Any
+            // other `OPTIONS` is no request of this server's and is answered as
+            // such, where it is admitted or not.
+            if request.method == "OPTIONS" && request.site.app() {
+                let said = Answered::Plain("200 OK", b"");
+
+                if answering(&mut writer, false, &said, &request.site.preflight()).is_err() {
+                    return;
+                }
+                continue;
+            }
+
             // Either mount, asked for without its last slash, is sent to the
             // one with it.
             let asks = matches!(request.method.as_str(), "GET" | "HEAD");
 
             if let Some(location) = self.bare(&request.path).filter(|_| asks) {
-                if http::redirect(&mut writer, &location).is_err() {
+                if http::redirect(&mut writer, &location, &allow).is_err() {
                     return;
                 }
                 continue;
@@ -481,12 +503,12 @@ impl Served {
                 // Nothing was admitted. A request another site had the browser
                 // make is said to be that, which is what its credential was
                 // refused for.
-                let answered = match request.foreign {
+                let answered = match request.site.foreign() {
                     true => Answered::Plain("403 Forbidden", b"not from this page"),
                     false => Answered::Plain("401 Unauthorized", NOT_PAIRED),
                 };
 
-                if answering(&mut writer, only, &answered).is_err() {
+                if answering(&mut writer, only, &answered, &allow).is_err() {
                     return;
                 }
                 continue;
@@ -498,14 +520,14 @@ impl Served {
             let streams = path.starts_with("/down/")
                 || path.starts_with("/up/")
                 || path.starts_with("/upload/");
-            let foreign = streams && request.foreign;
+            let foreign = streams && request.site.foreign();
 
             // A stream is the rest of this connection: nothing of it is
             // counted, and another site's request never opens one.
             let opens = request.method == "GET" && path.strip_prefix("/down/").is_some_and(named);
 
             if opens && !foreign {
-                return self.stream(&path[6..], writer);
+                return self.stream(&path[6..], writer, request.site);
             }
 
             let answered = match (request.method.as_str(), path) {
@@ -513,23 +535,33 @@ impl Served {
                     &mut writer,
                     only,
                     &Answered::Plain("403 Forbidden", b"not from this page"),
+                    &allow,
                 ),
 
-                ("GET" | "HEAD", PREFERENCES) => {
-                    answering(&mut writer, only, &Answered::Json(self.prefs.document()))
-                }
+                ("GET" | "HEAD", PREFERENCES) => answering(
+                    &mut writer,
+                    only,
+                    &Answered::Json(self.prefs.document()),
+                    &allow,
+                ),
 
-                ("PUT", PREFERENCES) => answering(&mut writer, only, &self.preferences(&request)),
+                ("PUT", PREFERENCES) => {
+                    answering(&mut writer, only, &self.preferences(&request), &allow)
+                }
 
                 ("POST", path) if path.strip_prefix("/up/").is_some_and(named) => {
                     match self.up(&path[4..], &request.body) {
-                        true => {
-                            answering(&mut writer, only, &Answered::Plain("204 No Content", b""))
-                        }
+                        true => answering(
+                            &mut writer,
+                            only,
+                            &Answered::Plain("204 No Content", b""),
+                            &allow,
+                        ),
                         false => answering(
                             &mut writer,
                             only,
                             &Answered::Plain("410 Gone", b"no such stream"),
+                            &allow,
                         ),
                     }
                 }
@@ -549,15 +581,18 @@ impl Served {
                         None => Answered::Plain("400 Bad Request", b"not an upload"),
                     };
 
-                    answering(&mut writer, only, &answered)
+                    answering(&mut writer, only, &answered, &allow)
                 }
 
-                ("GET" | "HEAD", path) => answering(&mut writer, only, &Answered::Asset(path)),
+                ("GET" | "HEAD", path) => {
+                    answering(&mut writer, only, &Answered::Asset(path), &allow)
+                }
 
                 _ => answering(
                     &mut writer,
                     only,
                     &Answered::Plain("404 Not Found", b"nothing here"),
+                    &allow,
                 ),
             };
 
@@ -600,7 +635,11 @@ impl Served {
                 .filter(|_| self.grants.holds(token));
         }
 
-        if request.foreign {
+        // A cookie is ambient: the browser sends it with whatever page asks.
+        // It is honoured on this server's own page alone — never on one of
+        // another site's, and never on the app's bundle, which carries a bearer
+        // it was given when it paired.
+        if !matches!(request.site, http::Site::Own) {
             return None;
         }
 
@@ -622,14 +661,15 @@ impl Served {
         writer: &mut W,
     ) -> io::Result<()> {
         let only = request.method == "HEAD";
+        let allow = request.site.allow();
         let nothing = || Answered::Plain("404 Not Found", b"nothing here");
 
         let Some(public) = self.pairing() else {
-            return answering(writer, only, &nothing());
+            return answering(writer, only, &nothing(), &allow);
         };
 
         if !matches!(request.method.as_str(), "GET" | "HEAD") {
-            return answering(writer, only, &nothing());
+            return answering(writer, only, &nothing(), &allow);
         }
 
         // A browser that already paired is sent to the page: a reload, a back
@@ -643,23 +683,26 @@ impl Served {
                     location: public.root(),
                     cookie: None,
                 },
+                &allow,
             );
         }
 
         // Another site's request spends no code: one a page caused is not one
-        // a person scanned.
-        if request.foreign {
+        // a person scanned. The app's own page is no other site, and is the
+        // one that says it reads JSON.
+        if request.site.foreign() {
             return answering(
                 writer,
                 only,
                 &Answered::Plain("403 Forbidden", b"not from this page"),
+                &allow,
             );
         }
 
         // A code that was never made and one already spent are answered the
         // same way, so a code cannot be found by asking for one.
         if !self.spend(code) {
-            return answering(writer, only, &nothing());
+            return answering(writer, only, &nothing(), &allow);
         }
 
         let app = reads_json(request);
@@ -680,6 +723,7 @@ impl Served {
                     writer,
                     only,
                     &Answered::Told("500 Internal Server Error", why),
+                    &allow,
                 );
             }
         };
@@ -693,7 +737,7 @@ impl Served {
         if app {
             let body = json!({ "token": token, "server_url": public.root(), "label": label });
 
-            return answering(writer, only, &Answered::Json(body.to_string()));
+            return answering(writer, only, &Answered::Json(body.to_string()), &allow);
         }
 
         let cookie = pair::set_cookie(&token, &public.cookie_path(), public.secure);
@@ -705,6 +749,7 @@ impl Served {
                 location: public.root(),
                 cookie: Some(cookie),
             },
+            &allow,
         )
     }
 
@@ -885,7 +930,9 @@ impl Served {
 
     /// The stream `name`: a connection to the owner, each of its lines an
     /// event, until either end is gone.
-    fn stream(&self, name: &str, mut writer: Box<dyn Write + Send>) {
+    fn stream(&self, name: &str, mut writer: Box<dyn Write + Send>, site: http::Site) {
+        let allow = site.allow();
+
         let owner = super::setup::socket(&self.state, &self.launch).and_then(|owner| {
             owner.set_read_timeout(Some(QUIET))?;
 
@@ -905,6 +952,7 @@ impl Served {
                     &mut writer,
                     "503 Service Unavailable",
                     "text/plain; charset=utf-8",
+                    &allow,
                     why.as_bytes(),
                 );
                 return;
@@ -921,7 +969,7 @@ impl Served {
             let _ = before.socket.shutdown(Shutdown::Both);
         }
 
-        let _ = http::events(&mut writer).and_then(|()| relay(&down, &mut writer));
+        let _ = http::events(&mut writer, &allow).and_then(|()| relay(&down, &mut writer));
 
         // This stream's entry is its own to take back: one that took the
         // name after it is another's.
@@ -980,23 +1028,25 @@ enum Answered<'a> {
 }
 
 impl Answered<'_> {
-    fn write<W: Write>(&self, out: &mut W) -> io::Result<()> {
+    /// `extra` is what this request's answer says of itself besides what every
+    /// answer of this server's does.
+    fn write<W: Write>(&self, out: &mut W, extra: &str) -> io::Result<()> {
         match self {
-            Self::Plain(status, body) => http::answer(out, status, TEXT, body),
-            Self::Asset(path) => assets::answer(out, path, assets::BUNDLED),
-            Self::Json(body) => http::answer(out, "200 OK", JSON, body.as_bytes()),
-            Self::Told(status, body) => http::answer(out, status, TEXT, body.as_bytes()),
+            Self::Plain(status, body) => http::answer(out, status, TEXT, extra, body),
+            Self::Asset(path) => assets::answer(out, path, assets::BUNDLED, extra),
+            Self::Json(body) => http::answer(out, "200 OK", JSON, extra, body.as_bytes()),
+            Self::Told(status, body) => http::answer(out, status, TEXT, extra, body.as_bytes()),
             Self::Moved { location, cookie } => {
                 // The answer never carries its own address anywhere but the
                 // `location`: `referrer-policy: no-referrer` and
                 // `cache-control: no-store` ride along on every answer, which
                 // is what keeps a code out of the next request's history.
-                let extra = match cookie {
-                    Some(cookie) => format!("location: {location}\r\n{cookie}"),
-                    None => format!("location: {location}\r\n"),
+                let head = match cookie {
+                    Some(cookie) => format!("location: {location}\r\n{extra}{cookie}"),
+                    None => format!("location: {location}\r\n{extra}"),
                 };
 
-                http::answer_with(out, "302 Found", TEXT, &extra, b"")
+                http::answer(out, "302 Found", TEXT, &head, b"")
             }
         }
     }
@@ -1005,14 +1055,19 @@ impl Answered<'_> {
 /// `answered`, as the request asks for it: a `HEAD` is sent the head of the
 /// answer its `GET` would be sent, and none of the body, so that a proxy
 /// counts what it was not given and the connection stays in step.
-fn answering<W: Write>(out: &mut W, head: bool, answered: &Answered<'_>) -> io::Result<()> {
+fn answering<W: Write>(
+    out: &mut W,
+    head: bool,
+    answered: &Answered<'_>,
+    extra: &str,
+) -> io::Result<()> {
     if !head {
-        return answered.write(out);
+        return answered.write(out, extra);
     }
 
     let mut only = http::HeadOnly::new(out);
 
-    answered.write(&mut only)?;
+    answered.write(&mut only, extra)?;
     only.done()
 }
 
@@ -1165,10 +1220,16 @@ mod tests {
         ask(&served, requests)
     }
 
+    /// An answer as the words of it: a head is always text, and so is the body
+    /// of every answer that a test reads this way.
+    fn words(answer: &[u8]) -> &str {
+        std::str::from_utf8(answer).expect("an answer of words")
+    }
+
     /// What `served` answered, as text, for the tests that read it as a
     /// person would.
     fn told(served: &Served, requests: &str) -> String {
-        String::from_utf8(ask(served, requests)).unwrap()
+        words(&ask(served, requests)).to_owned()
     }
 
     /// The one line a code is traded for: its token, as a browser would keep
@@ -1196,7 +1257,7 @@ mod tests {
 
     /// A server of no prefix with its stream `a` open to `owner`'s end, and
     /// what it answered `requests` and sent the owner.
-    fn uploaded(requests: &str, open: bool) -> (String, String) {
+    fn uploaded(requests: &str, open: bool) -> (Vec<u8>, String) {
         let state = tempdir();
         let served = Arc::new(server("", state.path()));
         let (up, mut owner) = UnixStream::pair().unwrap();
@@ -1224,7 +1285,7 @@ mod tests {
         }
         let answered = wrote.0.lock().unwrap_or_else(PoisonError::into_inner);
 
-        (String::from_utf8(answered.clone()).unwrap(), sent)
+        (answered.clone(), sent)
     }
 
     /// One `POST /upload/a` with `headers` before its body.
@@ -1509,6 +1570,8 @@ mod tests {
             true,
         );
 
+        let answered = words(&answered);
+
         assert!(
             answered.starts_with("HTTP/1.1 204 No Content\r\n"),
             "{answered}"
@@ -1536,6 +1599,8 @@ mod tests {
             true,
         );
 
+        let answered = words(&answered);
+
         assert!(
             answered.starts_with("HTTP/1.1 403 Forbidden\r\n"),
             "{answered}"
@@ -1553,6 +1618,8 @@ mod tests {
                 ),
                 true,
             );
+
+            let answered = words(&answered);
 
             assert!(
                 answered.starts_with("HTTP/1.1 400 Bad Request\r\n"),
@@ -1582,6 +1649,8 @@ mod tests {
             true,
         );
 
+        let answered = words(&answered);
+
         assert!(
             answered.starts_with("HTTP/1.1 204 No Content\r\n"),
             "{answered}"
@@ -1602,6 +1671,7 @@ mod tests {
             "x-lh-session: s1\r\nx-lh-tag: seven\r\nx-lh-name: shot.png\r\n",
         ] {
             let (answered, _) = uploaded(&post(headers, "abc"), true);
+            let answered = words(&answered);
 
             assert!(
                 answered.starts_with("HTTP/1.1 400 Bad Request\r\n"),
@@ -1620,6 +1690,8 @@ mod tests {
             false,
         );
 
+        let answered = words(&answered);
+
         assert!(answered.starts_with("HTTP/1.1 410 Gone\r\n"), "{answered}");
         assert!(answered.ends_with("\r\n\r\nno such stream"), "{answered}");
     }
@@ -1631,6 +1703,7 @@ mod tests {
             http::BODY_LIMIT + 1
         );
         let (answered, sent) = uploaded(&asked, true);
+        let answered = words(&answered);
 
         assert!(
             answered.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
@@ -1653,13 +1726,18 @@ mod tests {
 
         let (answered, _) = uploaded("GET /fonts/Inter.woff2 HTTP/1.1\r\nHost: h\r\n\r\n", false);
 
+        // A head is words and a body is bytes: the font is read as the bytes it
+        // was served from, and never handed to anything that expects text.
+        let (head, body) = split(&answered);
+        let head = words(head);
+
         assert!(
-            answered.starts_with("HTTP/1.1 200 OK\r\ncontent-type: font/woff2\r\n"),
-            "{}",
-            &answered[..answered.len().min(200)]
+            head.starts_with("HTTP/1.1 200 OK\r\ncontent-type: font/woff2\r\n"),
+            "{head}"
         );
-        assert!(answered.contains("font-src 'self';"), "{answered}");
-        assert!(answered.contains(&format!("content-length: {}\r\n", bytes.len())));
+        assert!(head.contains("font-src 'self';"), "{head}");
+        assert!(head.contains(&format!("content-length: {}\r\n", bytes.len())));
+        assert_eq!(body, *bytes, "every byte of the font, as the file has them");
     }
 
     #[test]
@@ -1806,6 +1884,166 @@ mod tests {
 
         assert!(browser.starts_with("HTTP/1.1 302 "), "{browser}");
         assert_eq!(cookie_of(&browser).len(), 55);
+    }
+
+    /// The app is a shell on this page: it loads the bundle from an origin of
+    /// its own and asks a server at another one, so a browser needs the origin
+    /// of the page it shows said back to it, and its preflight answered before
+    /// any request that carries the bearer.
+    #[test]
+    fn the_apps_own_page_is_told_what_it_may_read_and_pairs_from_its_own_origin() {
+        let (_state, served) = paired("/k", "https://lh.example.com/workspace/");
+        let app = "tauri://localhost";
+        let ask = |request: &str| told(&served, &format!("{request}Origin: {app}\r\n\r\n"));
+
+        // A preflight carries no credential by the browser's own rule, and is
+        // answered out of the origin list alone: it admits nothing.
+        let preflight = ask(
+            "OPTIONS /workspace/api/preferences HTTP/1.1\r\nHost: lh.example.com\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: authorization,content-type\r\n",
+        );
+
+        assert!(preflight.starts_with("HTTP/1.1 200 OK\r\n"), "{preflight}");
+        assert!(
+            preflight.contains(&format!("access-control-allow-origin: {app}\r\n")),
+            "{preflight}"
+        );
+        assert!(preflight.contains("vary: origin\r\n"), "{preflight}");
+        assert!(
+            preflight.contains(
+                "access-control-allow-headers: authorization, content-type, x-lh-session, x-lh-name, x-lh-tag\r\n"
+            ),
+            "{preflight}"
+        );
+        assert!(
+            preflight.contains("access-control-allow-methods: GET, HEAD, POST, PUT\r\n"),
+            "{preflight}"
+        );
+        // What lets a page in is its bearer, so no answer of this server's ever
+        // lets a page send its cookie instead.
+        assert!(
+            !preflight.contains("access-control-allow-credentials"),
+            "{preflight}"
+        );
+
+        // The app pairs as an app, from that origin: the code is spent, and the
+        // token it is given is the whole of what it carries from then on.
+        let paired = ask(&format!(
+            "GET /workspace/pair/{} HTTP/1.1\r\nHost: lh.example.com\r\nAccept: application/json\r\n",
+            served.mint_code().unwrap()
+        ));
+
+        assert!(paired.starts_with("HTTP/1.1 200 OK\r\n"), "{paired}");
+        assert!(
+            paired.contains(&format!("access-control-allow-origin: {app}\r\n")),
+            "{paired}"
+        );
+        let body = paired.split("\r\n\r\n").nth(1).unwrap();
+        let token = serde_json::from_str::<serde_json::Value>(body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // A webview calls its own bundle's request one of another site's, which
+        // is what the browser's own word on the request says and not what it
+        // is: the origin is read first, and a bearer is no ambient credential
+        // either way.
+        for site in ["", "Sec-Fetch-Site: cross-site\r\n"] {
+            let read = told(
+                &served,
+                &format!(
+                    "GET /workspace/api/preferences HTTP/1.1\r\nHost: lh.example.com\r\n{site}Authorization: Bearer {token}\r\nOrigin: {app}\r\n\r\n"
+                ),
+            );
+
+            assert!(read.starts_with("HTTP/1.1 200 OK\r\n"), "{site}: {read}");
+            assert!(
+                read.contains(&format!("access-control-allow-origin: {app}\r\n")),
+                "{site}: {read}"
+            );
+        }
+
+        // A cookie is ambient: this server's own page carries one, and the
+        // app's page carries the bearer it paired for and nothing else.
+        let cookie = cookie_of(&told(
+            &served,
+            &format!(
+                "GET /workspace/pair/{} HTTP/1.1\r\nHost: lh.example.com\r\n\r\n",
+                served.mint_code().unwrap()
+            ),
+        ));
+        let ambient = ask(&format!(
+            "GET /workspace/api/preferences HTTP/1.1\r\nHost: lh.example.com\r\nCookie: lh_device={cookie}\r\n"
+        ));
+
+        assert!(
+            ambient.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{ambient}"
+        );
+    }
+
+    /// One origin is the app's own. Every other is told nothing, and a page of
+    /// another site is still refused before it reaches anything.
+    #[test]
+    fn only_an_origin_the_page_is_loaded_from_is_told_what_it_may_read() {
+        let (_state, served) = paired("/k", "https://lh.example.com");
+        let ask = |origin: &str| {
+            told(
+                &served,
+                &format!(
+                    "OPTIONS /api/preferences HTTP/1.1\r\nHost: lh.example.com\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: GET\r\n\r\n"
+                ),
+            )
+        };
+
+        // The three origins the v2 webviews load a bundle from. A list that
+        // lost one leaves every app on that platform unable to pair.
+        assert_eq!(
+            http::APP,
+            [
+                "tauri://localhost",
+                "http://tauri.localhost",
+                "https://tauri.localhost"
+            ]
+        );
+
+        for app in http::APP {
+            let answer = ask(app);
+
+            assert!(
+                answer.contains(&format!("access-control-allow-origin: {app}\r\n")),
+                "{app}: {answer}"
+            );
+        }
+
+        for other in [
+            "https://evil.example",
+            "null",
+            "http://tauri.localhost.evil.example",
+            "https://lh.example.com",
+        ] {
+            let answer = ask(other);
+
+            assert!(
+                !answer.contains("access-control-allow-origin"),
+                "{other}: {answer}"
+            );
+        }
+
+        // Another site's page is no more the app's for asking on the same
+        // connection, and its requests are still refused as another site's.
+        let foreign = told(
+            &served,
+            "GET /api/preferences HTTP/1.1\r\nHost: lh.example.com\r\nOrigin: https://evil.example\r\n\r\n",
+        );
+
+        assert!(
+            foreign.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{foreign}"
+        );
+        assert!(
+            !foreign.contains("access-control-allow-origin"),
+            "{foreign}"
+        );
     }
 
     #[test]

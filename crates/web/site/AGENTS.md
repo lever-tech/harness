@@ -53,8 +53,10 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
    - `views/palette.mjs`: the commands and their asks in columns, in the
      composer's place.
    - `link.mjs`: which server the page talks to and with what credential — its
-     own, by cookie, or another one an app named, by the bearer it paired for.
-     No DOM, no JSON, so Node tests it as it is.
+     own, by cookie, or another one an app named, by the bearer it paired for,
+     kept per address so one app holds many servers. No DOM, and no JSON of the
+     wire: the one document it reads is the pairing answer, which is a
+     credential and not a line of the protocol. Node tests it as it is.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
      the views, plus history, the settings the server keeps — declared in
      `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, frame — and zoom.
@@ -112,6 +114,16 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
 - **The roster scrolls without a scrollbar** (`scrollbar-width: none`): its
   thumb would stand in the strip the pane's edge is pulled by. A wheel, a touch
   and the keyboard still reach every row.
+- **The screen's cut-outs are not the page's to draw under.** The page asks to
+  be drawn under the notch, the status bar and the home indicator
+  (`viewport-fit=cover`), and a window an app filled edge to edge does the same,
+  so `#app` keeps the room each edge asks for in `env(safe-area-inset-*)` — the
+  islands frame margin is that much more of an edge — and the panes move inside
+  it. `env()` is 0 where the screen has cut nothing out, so a frame on a desk is
+  untouched; what is left of the screen shows the ground, which under
+  `data-ground="clear"` is the host's own wallpaper. No sheet below `shell.css` reads an inset: a pane,
+  the dock or the phone's nav row that padded itself would be a second answer to
+  the same question.
 - **The ground is opaque unless it is asked not to be.** `:root` paints
   `--lv-ground` whole. A desktop host that draws this page over its own
   wallpaper opts in with `data-ground="clear"` on the root: the ground goes
