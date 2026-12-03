@@ -5,6 +5,11 @@ use crate::common::attempt;
 use lh_core::usage::UsageTotal;
 use serde_json::json;
 
+/// The rule the border is drawn with, `columns` wide.
+fn rule(columns: usize) -> String {
+    "─".repeat(columns)
+}
+
 /// The border row at `width` columns, without what trails.
 fn border(app: &mut App, width: u16) -> String {
     app.handle(Occurrence::Resize { width, height: 6 }, 0);
@@ -78,33 +83,41 @@ fn the_border_gives_way_in_the_order_it_says_things() {
 
     // What the session spent, how full its context is and how many agents
     // work come after where the person is; at its right, what it runs on.
-    assert_eq!(
-        border(&mut app, 80),
-        "─ root · $1.50 · 42k/1M · 1 agent at work ───────────────────────── fake · max ─"
-    );
+    let spent = "root $1.50 42k/1M 1 agent at work ";
+
+    assert_eq!(border(&mut app, 80), format!("{spent}{}fake max", rule(38)));
 
     // The counts give way first, then the context, then the cost: what the
     // session runs on is the last to go.
-    assert_eq!(
-        border(&mut app, 50),
-        "─ root · $1.50 · 42k/1M ───────────── fake · max ─"
-    );
+    assert_eq!(border(&mut app, 50), format!("{spent}{}fake max", rule(8)));
     assert_eq!(
         border(&mut app, 40),
-        "─ root · $1.50 · 42k/1M ─── fake · max ─"
+        format!("root $1.50 42k/1M {}fake max", rule(14))
     );
-    assert_eq!(border(&mut app, 30), "─ root · $1.50 ── fake · max ─");
+    assert_eq!(
+        border(&mut app, 30),
+        format!("root $1.50 42k/1M {}fake max", rule(4))
+    );
 
     // The cost fits in the columns left exactly.
-    assert_eq!(border(&mut app, 29), "─ root · $1.50 ─ fake · max ─");
-    assert_eq!(border(&mut app, 24), "─ root ──── fake · max ─");
+    assert_eq!(
+        border(&mut app, 29),
+        format!("root $1.50 42k/1M {}fake max", rule(3))
+    );
+    assert_eq!(
+        border(&mut app, 24),
+        format!("root $1.50 {}fake max", rule(5))
+    );
 
     // The effort goes before the profile, and the identity is cut last.
-    assert_eq!(border(&mut app, 20), "─ root ────── fake ─");
-    assert_eq!(border(&mut app, 12), "─ root ─────");
+    assert_eq!(
+        border(&mut app, 20),
+        format!("root $1.50 {}fake max", rule(1))
+    );
+    assert_eq!(border(&mut app, 12), format!("root {}fake", rule(3)));
 
-    // The answers take the whole width: the left keeps what their room
-    // holds whole.
+    // The answers hold the rightmost slot, and the left keeps what their
+    // room holds whole.
     ask_to_run(&mut app, "ls");
     app.handle(
         event(Event::Status {
@@ -121,16 +134,23 @@ fn the_border_gives_way_in_the_order_it_says_things() {
         }),
         0,
     );
+    let answers = "y allow n deny esc later";
+
     assert_eq!(
         border(&mut app, 80),
-        "─ root · $1.50 · 42k/1M ──────────── y allow · n deny · esc later · fake · max ─"
+        format!("{spent}{}fake max {answers}", rule(13))
     );
     assert_eq!(
         border(&mut app, 96),
-        "─ root · $1.50 · 42k/1M · 1 agent at work ────────── y allow · n deny · esc later · fake · max ─"
+        format!("{spent}{}fake max {answers}", rule(29))
     );
-    assert_eq!(border(&mut app, 30), "─ root ──── y allow · n deny ─");
-    assert_eq!(border(&mut app, 12), "── y allow ─");
+
+    // Too little for both: what it runs on gives way, the answers stay.
+    assert_eq!(
+        border(&mut app, 30),
+        format!("root {}y allow n deny esc later", rule(1))
+    );
+    assert_eq!(border(&mut app, 12), format!("roo…{}y allow", rule(1)));
 }
 
 #[test]
@@ -154,13 +174,13 @@ fn the_cost_is_what_the_tree_of_the_session_spent() {
 
     // The root counts every agent beneath it, and no other session.
     let line = tree("root", Vec::new());
-    assert!(line.contains("· $2.50 "), "{line}");
+    assert!(line.contains("$2.50 "), "{line}");
 
     // Shown as the child, it counts its own tree and no parent or sibling,
     // and the root above it runs.
     let line = tree("root/kid", vec![at(paid("root", 1.2), Phase::Thinking)]);
-    assert!(line.contains("· $0.40 "), "{line}");
-    assert!(line.contains("· 1 running "), "{line}");
+    assert!(line.contains("$0.40 "), "{line}");
+    assert!(line.contains("1 running "), "{line}");
 }
 
 #[test]
@@ -181,14 +201,14 @@ fn the_cost_is_said_once_a_response_had_a_price() {
     known(&mut app, vec![brief("root", 0), paid("root/kid", 0.25)], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· $0.25 "), "{line}");
+    assert!(line.contains("$0.25 "), "{line}");
 
     // A priced response beside one that had no price: the known sum, with
     // no mark for what the other may have spent.
     known(&mut app, vec![paid("root", 1.0), brief("root/kid", 0)], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· $1.00 "), "{line}");
+    assert!(line.contains("$1.00 "), "{line}");
     assert!(!line.contains('\u{2265}'), "{line}");
 
     // A priced response of nothing is a cost known to be nothing.
@@ -202,7 +222,7 @@ fn the_cost_is_said_once_a_response_had_a_price() {
     known(&mut app, vec![free], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· $0.00 "), "{line}");
+    assert!(line.contains("$0.00 "), "{line}");
 }
 
 #[test]
@@ -231,7 +251,7 @@ fn a_question_put_off_keeps_the_cost_and_the_context() {
 
     let line = border(&mut app, 80);
     assert!(
-        line.starts_with("─ root · $1.50 · 42k/1M · 1 agent at work "),
+        line.starts_with("root $1.50 42k/1M 1 agent at work "),
         "{line}"
     );
     assert!(line.contains("approval deferred"), "{line}");
@@ -280,7 +300,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     known(&mut app, vec![gauge(paid("root", 1.2), 42_400, 200_000)], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· 42k/200k "), "{line}");
+    assert!(line.contains("42k/200k "), "{line}");
 
     // A profile switch writes a frame: what the old model was asked is no
     // longer what this one is.
@@ -304,7 +324,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     // The next provider count can stand alone until the owner reports
     // current input and the threshold on the new model.
     app.handle(recorded(1, recounted), 0);
-    assert!(border(&mut app, 100).contains("· 41k "));
+    assert!(border(&mut app, 100).contains("41k "));
     app.handle(
         event(Event::Status {
             status: None,
@@ -318,7 +338,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     );
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· 41k/200k "), "{line}");
+    assert!(line.contains("41k/200k "), "{line}");
 }
 
 #[test]
@@ -351,14 +371,14 @@ fn the_cost_before_the_brief_comes_is_what_the_view_holds() {
     known(&mut app, vec![paid("root/kid", 0.25)], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· $1.75 "), "{line}");
+    assert!(line.contains("$1.75 "), "{line}");
 
     // Its brief comes: that is what it spent, not the view and the brief
     // both.
     known(&mut app, vec![paid("root", 1.2)], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· $1.45 "), "{line}");
+    assert!(line.contains("$1.45 "), "{line}");
 }
 
 #[test]
@@ -387,7 +407,7 @@ fn the_compaction_gauge_uses_both_numbers_from_the_brief() {
     known(&mut app, vec![paid("root", 1.2)], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· 42k "), "{line}");
+    assert!(line.contains("42k "), "{line}");
 
     // The owner counts additions made after the last provider measurement.
     app.handle(
@@ -403,5 +423,5 @@ fn the_compaction_gauge_uses_both_numbers_from_the_brief() {
     );
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· 80k/160k "), "{line}");
+    assert!(line.contains("80k/160k "), "{line}");
 }

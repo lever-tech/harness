@@ -35,7 +35,7 @@ fn a_question_is_whole_before_the_history_and_what_else_stands() {
             "/tmp/lh-nothing-here",
             "",
             "",
-            "─ y allow · n deny ─",
+            "root ─y allow n deny",
             "",
         ]
     );
@@ -144,7 +144,7 @@ fn the_banner_aligns_three_lines_with_the_mark_and_clips_on_narrow_screens() {
     );
     assert!(screen[0..4].iter().all(|line| columns(line) <= 78));
     // The draft stays at the bottom, with its border one row above it.
-    assert!(screen[16].starts_with('─'), "{screen:#?}");
+    assert!(screen[16].starts_with("root ─"), "{screen:#?}");
 
     // Short screens still show the banner in the scrollable history (no height cap).
     let short = rows(&mut app, 80, 8);
@@ -326,10 +326,8 @@ fn feedback_wraps_above_the_phase_on_the_border() {
 
     let lines = rows(&mut app, 20, 9);
     assert_eq!(&lines[..2], ["cannot do that here,", "it is too far"]);
-    assert!(
-        lines[7].starts_with('─') && lines[7].contains("⠋ thinking"),
-        "{lines:?}"
-    );
+    // The phase is the word alone: the frames are the transcript's.
+    assert_eq!(lines[7], "root ───────thinking", "{lines:?}");
 }
 
 #[test]
@@ -354,18 +352,31 @@ fn the_border_says_a_part_whole_or_not_at_all() {
     );
 
     let border = |app: &mut App, width| rows(app, width, 6)[4].clone();
+    let rule = |columns: usize| "─".repeat(columns);
 
-    assert_eq!(border(&mut app, 30), "─ root ─── fake · fake-model ─");
+    assert_eq!(
+        border(&mut app, 30),
+        format!("root {}fake fake-model", rule(10))
+    );
 
-    // Where the person is comes before what the session runs on.
-    assert_eq!(border(&mut app, 20), "─ root ────── fake ─");
-    assert_eq!(border(&mut app, 12), "─ root ─────");
+    // Where the person is comes before what the session runs on, which is
+    // said whole or not at all.
+    assert_eq!(border(&mut app, 20), format!("root {}fake", rule(11)));
+    assert_eq!(border(&mut app, 12), format!("root {}fake", rule(3)));
 
-    // The keys that answer come before both.
+    // The keys that answer hold the last slot, after both.
     ask_to_run(&mut app, "ls");
-    assert_eq!(border(&mut app, 31), " y allow · n deny · esc later ─");
-    assert_eq!(border(&mut app, 30), "─ root ──── y allow · n deny ─");
-    assert_eq!(border(&mut app, 12), "── y allow ─");
+    assert_eq!(
+        border(&mut app, 31),
+        format!("root {}y allow n deny esc later", rule(2))
+    );
+    assert_eq!(
+        border(&mut app, 30),
+        format!("root {}y allow n deny esc later", rule(1))
+    );
+
+    // What no width holds whole is cut to what names it.
+    assert_eq!(border(&mut app, 12), format!("roo…{}y allow", rule(1)));
 }
 
 #[test]
@@ -412,9 +423,12 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     // What the session spent and how full its context is stand after where
     // the person is, and for how long the provider still has the context
     // after what it runs on: the minute's end is when it changes.
+    let spent = "root $1.50 42k ";
+    let rule = |columns: usize| "─".repeat(columns);
+
     assert_eq!(
         border(&mut app, 0),
-        "─ root · $1.50 · 42k ─────── fake · m · warm 43m ─"
+        format!("{spent}{}fake m warm 43m", rule(20))
     );
     assert_eq!(app.due(0), Some(60_000));
 
@@ -425,7 +439,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     assert!(border(&mut app, 43 * minute - 1).contains("warm 1m"));
     assert_eq!(
         border(&mut app, 43 * minute),
-        "─ root · $1.50 · 42k ───── fake · m · cold $0.34 ─"
+        format!("{spent}{}fake m cold $0.34", rule(18))
     );
     assert_eq!(app.due(43 * minute), None);
 
@@ -436,26 +450,29 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
         ..glance.clone()
     };
     app.handle(head(&unpriced), 43 * minute);
-    assert!(border(&mut app, 43 * minute).contains("fake · m · cold"));
+    assert!(border(&mut app, 43 * minute).contains("fake m cold"));
 
     let unstated = Glance {
         cache_ttl: None,
         ..glance.clone()
     };
     app.handle(head(&unstated), 0);
-    assert!(border(&mut app, 0).ends_with("fake · m ─"));
+    assert!(border(&mut app, 0).ends_with("fake m"));
 
     // A turn at work keeps the context there: nothing is said of it.
     app.handle(head(&glance), 0);
     status(&mut app, Phase::Thinking, None);
-    assert!(border(&mut app, 0).ends_with("fake · m ─"));
+    assert!(border(&mut app, 0).ends_with("thinking fake m"));
 
     // A file lists the parts of the right and their order, and may list
     // none: the cost and the context stand at the left either way.
     for (parts, said) in [
-        (vec![Part::Profile], " fake ─"),
-        (vec![Part::Model, Part::Profile], " m · fake ─"),
-        (Vec::new(), "─ root · $1.50 · 42k "),
+        (vec![Part::Profile], format!("{spent}{}fake", rule(31))),
+        (
+            vec![Part::Model, Part::Profile],
+            format!("{spent}{}m fake", rule(29)),
+        ),
+        (Vec::new(), format!("{spent}{}", rule(35))),
     ] {
         let origin = Origin {
             border: parts,
@@ -465,7 +482,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
 
         app.open();
         app.handle(head(&glance), 0);
-        assert!(border(&mut app, 0).contains(said), "{said}");
+        assert_eq!(border(&mut app, 0), said);
     }
 }
 
@@ -527,14 +544,14 @@ fn the_default_border_says_the_effort_the_profile_chose() {
     app.handle(head(Some(Effort::Max)), 0);
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.contains("fake · max"), "{border}");
+    assert!(border.ends_with("fake max"), "{border}");
 
     // No effort was chosen: the border says no more than the profile.
     app.handle(head(None), 0);
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.contains("fake"), "{border}");
-    assert!(!border.contains("fake ·"), "{border}");
+    assert!(border.ends_with("fake"), "{border}");
+    assert!(!border.contains("fake "), "{border}");
 
     // What the session spent stands after its name, whatever the right
     // lists.
@@ -552,7 +569,7 @@ fn the_default_border_says_the_effort_the_profile_chose() {
     );
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.contains("─ root · $1.50 "), "{border}");
+    assert!(border.starts_with("root $1.50 "), "{border}");
 }
 
 #[test]

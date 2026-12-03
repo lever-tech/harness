@@ -306,8 +306,9 @@ fn a_papered_row_states_its_ground_across_the_width() {
     assert!(!text.contains("\x1b[K"), "{text:?}");
 }
 
-/// Without colors a paper row is reversed, so a selection on it is underlined
-/// instead: the two attributes never cancel.
+/// Without colors the paper names no ground, so nothing reverses the row
+/// under a selection: the selection keeps its own reverse, and the underline
+/// that keeps it visible where a file sets a paper apart with a background.
 #[test]
 fn a_selection_on_a_paper_row_stays_visible_without_colors() {
     let theme = Env::new(Some(std::ffi::OsStr::new("1")), None).theme(&Theme::default());
@@ -323,10 +324,10 @@ fn a_selection_on_a_paper_row_stays_visible_without_colors() {
     let frame = Frame::new((6, 1), &lines, None, &theme).unwrap();
     let text = String::from_utf8(frame.diff(None)).unwrap();
 
-    // The paper ground is painted on the row's remainder, and the selection
-    // carries an attribute of its own over the text.
-    assert!(text.contains("\x1b[0mab\x1b[0;4mcd\x1b[0mef"), "{text:?}");
-    assert!(text.contains("\x1b[0;7m"), "{text:?}");
+    // The paper ground is painted on the row's remainder and sets nothing
+    // apart, and the selection carries the attributes it states over the text.
+    assert!(text.contains("\x1b[0mab\x1b[0;4;7mcd\x1b[0mef"), "{text:?}");
+    assert!(!text.contains("\x1b[0;7m"), "{text:?}");
 }
 
 #[test]
@@ -374,14 +375,13 @@ fn painter_applies_sgr_dim_to_dimmed_rows_and_preserves_undimmed_rows() {
     let text = String::from_utf8(frame.diff(None)).unwrap();
 
     assert!(text.contains("\x1b[1;1H\x1b[0;2mquiet"), "{text:?}");
-    assert!(
-        text.contains("\x1b[2;1H\x1b[0;38;5;15;48;5;236mloud"),
-        "{text:?}"
-    );
-    assert!(
-        text.contains("\x1b[3;1H\x1b[0;38;5;15;48;5;236;2mfaint"),
-        "{text:?}"
-    );
+    assert!(text.contains("\x1b[2;1H\x1b[0;1mloud"), "{text:?}");
+    assert!(text.contains("\x1b[3;1H\x1b[0;1;2mfaint"), "{text:?}");
+
+    // The ground the rows stand on names no color at all: a frame of this
+    // theme holds no background, on any row.
+    assert!(!text.contains("48;5;"), "{text:?}");
+    assert!(!text.contains("48;2;"), "{text:?}");
 }
 
 struct Pty {
