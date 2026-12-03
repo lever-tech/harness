@@ -387,6 +387,7 @@ fn create(tag: u64, profile: &str) -> Intent {
         directory: "/work".into(),
         shells: Vec::new(),
         auto: false,
+        model: None,
     })
 }
 

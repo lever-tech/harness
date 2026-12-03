@@ -41,7 +41,8 @@ impl Change {
             effort: self.effort,
             profile: self.profile,
             shell: self.shell,
-            switch: self.switch,
+            switch: self.switch.map(Box::new),
+            model: None,
         }
     }
 }

@@ -44,7 +44,7 @@ use std::{
 /// `[A]` optional; after `--` all are values. A `TEXT` value is free text: the
 /// next word is its value even when it begins with `--`.
 /// Usage shared by bare `lh` and `lh attach`.
-const ATTACH_USAGE: &str = "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--prompt TEXT | --prompt-file FILE]";
+const ATTACH_USAGE: &str = "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--model NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--prompt TEXT | --prompt-file FILE]";
 
 const SPECS: &[Spec] = &[
     (
@@ -55,7 +55,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "run",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--timeout SECONDS] [--archive] [--json]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--model NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--timeout SECONDS] [--archive] [--json]",
         "print one reply, stopping at approval; --session new creates a session",
         run::run,
     ),
@@ -115,7 +115,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "fork",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--profile NAME] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE] SESSION",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--profile NAME] [--model NAME] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE] SESSION",
         "copy a session and its agents as a new session, and print its id",
         sessions::fork,
     ),
@@ -395,7 +395,7 @@ fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
     let cfg = missing(
-        Config::load(&path, invocation.get("profile")),
+        Config::load(&path, invocation.get("profile"), None),
         &path,
         invocation,
     )?;

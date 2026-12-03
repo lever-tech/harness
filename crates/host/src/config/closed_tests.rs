@@ -25,7 +25,7 @@ fn closed_includes_follow_symlinks_use_canonical_identity_and_read_reachable_pro
         "crew":{"include":"linked","with":{"m":"models/strong","rules":"mine.md"}}
     });
     std::fs::write(&path, source.to_string()).unwrap();
-    let cfg = Config::load(&path, Some("crew/lead")).unwrap();
+    let cfg = Config::load(&path, Some("crew/lead"), None).unwrap();
     assert_eq!(cfg.prompts.instructions, "From crew.From home.");
     assert!(
         Config::check(&path)
@@ -39,7 +39,7 @@ fn closed_includes_follow_symlinks_use_canonical_identity_and_read_reachable_pro
             .contains("config.yaml:1")
     );
     std::fs::remove_file(root.join("mine.md")).unwrap();
-    let error = Config::load(&path, Some("home")).err().unwrap();
+    let error = Config::load(&path, Some("home"), None).err().unwrap();
     assert_eq!(error.name(), "FileNotFound");
     assert!(error.report(false).contains("mine.md"));
     // No launcher, key command, or server was run by any of these reads.
@@ -51,7 +51,7 @@ fn canonical_symlink_include_cycles_are_detected_before_schema_reading() {
     let path = tmp.path().join("config.yaml");
     std::os::unix::fs::symlink("config.yaml", tmp.path().join("again.yaml")).unwrap();
     std::fs::write(&path, "a: {include: again.yaml}\n").unwrap();
-    let error = Config::load(&path, None).err().unwrap();
+    let error = Config::load(&path, None, None).err().unwrap();
     assert_eq!(error.name(), "IncludeCycle");
     assert!(error.report(false).contains("line: 1"));
 }
@@ -71,7 +71,7 @@ fn authentication_settings_do_not_require_a_usable_model_or_read_prompts() {
         ca.unwrap(),
         tmp.path().canonicalize().unwrap().join("ca.pem")
     );
-    assert!(Config::load(&path, None).is_err());
+    assert!(Config::load(&path, None, None).is_err());
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn a_foreign_rule_symlink_cannot_read_outside_its_directory() {
     std::os::unix::fs::symlink(root.join("secret.md"), root.join("crew/rules.md")).unwrap();
     std::fs::write(root.join("crew/config.yaml"), "profiles: {lead: {model: {id: m, provider: {endpoint: https://provider.invalid/x}}, rules: [rules.md]}}\n").unwrap();
     std::fs::write(root.join("home/config.yaml"), "crew: {include: ../crew}\n").unwrap();
-    let loaded = Config::load(&root.join("home/config.yaml"), None);
+    let loaded = Config::load(&root.join("home/config.yaml"), None, None);
     assert_eq!(
         loaded
             .err()
@@ -104,11 +104,11 @@ fn a_symlink_include_is_foreign_by_its_canonical_path() {
     std::os::unix::fs::symlink(root.join("crew"), root.join("home/linked")).unwrap();
     std::fs::write(root.join("crew/config.yaml"), "profiles: {lead: {model: {id: m, provider: {endpoint: https://provider.invalid/x}}, rules: [../secret.md]}}\n").unwrap();
     std::fs::write(root.join("home/config.yaml"), "crew: {include: linked}\n").unwrap();
-    let loaded = Config::load(&root.join("home/config.yaml"), None);
+    let loaded = Config::load(&root.join("home/config.yaml"), None, None);
     assert_eq!(loaded.err().expect("foreign include").name(), "PathEscapes");
     std::fs::write(root.join("crew/config.yaml"), "more: {include: back}\n").unwrap();
     std::os::unix::fs::symlink(root.join("home"), root.join("crew/back")).unwrap();
-    let loaded = Config::load(&root.join("home/config.yaml"), None);
+    let loaded = Config::load(&root.join("home/config.yaml"), None, None);
     assert_eq!(
         loaded
             .err()
@@ -141,7 +141,7 @@ fn every_foreign_path_kind_is_confined_before_prompt_reading() {
             "profiles: {{lead: {{model: {{id: m, provider: {{endpoint: https://provider.invalid}}}}, {extra}}}}}\n"
         );
         std::fs::write(root.join("crew/config.yaml"), source).unwrap();
-        let error = Config::load(&root.join("home/config.yaml"), None)
+        let error = Config::load(&root.join("home/config.yaml"), None, None)
             .err()
             .unwrap();
         assert_eq!(error.name(), "PathEscapes", "{extra}: {error}");
@@ -177,14 +177,14 @@ fn a_given_path_keeps_its_givers_reach_including_through_replace() {
     let model = "{id: m, provider: {endpoint: https://provider.invalid}}";
     let source = format!("crew: {{include: ../crew, with: {{model: {model}, extra: mine.md}}}}\n");
     std::fs::write(root.join("home/config.yaml"), source).unwrap();
-    let cfg = Config::load(&root.join("home/config.yaml"), None).unwrap();
+    let cfg = Config::load(&root.join("home/config.yaml"), None, None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Given by home.");
     let source = format!(
         "crew: {{include: ../crew, with: {{model: {model}, extra: mine.md}}, replace: {{profiles/lead: {{model: {model}, rules: [mine.md]}}}}}}\n"
     );
     std::fs::write(root.join("home/config.yaml"), source).unwrap();
     assert_eq!(
-        Config::load(&root.join("home/config.yaml"), None)
+        Config::load(&root.join("home/config.yaml"), None, None)
             .unwrap()
             .prompts
             .instructions,
@@ -242,7 +242,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
         &format!("  claude:\n    model: models/claude\n{profile}"),
     ) + &entries;
     std::fs::write(root.join("lh/config.yaml"), source).unwrap();
-    let cfg = Config::load(&root.join("lh/config.yaml"), None).unwrap();
+    let cfg = Config::load(&root.join("lh/config.yaml"), None, None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Example instructions.");
     let boxed = &cfg.profile.shells[0];
     assert_eq!(boxed.name, "box");
@@ -253,7 +253,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
 
     let source = DEFAULT.split("profiles:\n").next().unwrap().to_owned() + &merge;
     std::fs::write(root.join("lh/config.yaml"), source).unwrap();
-    let cfg = Config::load(&root.join("lh/config.yaml"), None).unwrap();
+    let cfg = Config::load(&root.join("lh/config.yaml"), None, None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Example instructions.");
     assert_eq!(
         lh_core::policy::Rules::verdict(cfg.profile.policy.rules("shell").decide("rm x")),

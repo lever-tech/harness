@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 /// A config from `source` as the loader reads it, holding no include.
 fn from_source(path: &Path, profile: Option<&str>, source: Arc<str>) -> Result<Config> {
     let tree = Tree::load(path, &mut |path| Ok(Source { path: path.to_owned(), label: crate::error::home(path), text: source.to_string() }))?;
-    Config::parse(path, profile, &tree, LoadedFiles::default())
+    Config::parse(path, profile, None, &tree, LoadedFiles::default())
 }
 fn config(value: Value) -> Result<Config> {
     from_source(
@@ -65,7 +65,7 @@ fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
     let (tmp, path) = dir(&file);
     put(&tmp.path().join("a.md"), "one\n");
     put(&tmp.path().join("b.md"), "two");
-    let cfg = Config::load(&path, None).unwrap();
+    let cfg = Config::load(&path, None, None).unwrap();
     assert_eq!(cfg.prompts.instructions, "one\ntwoone\n");
     assert_eq!(cfg.prompts.compact, "two");
     assert_eq!(cfg.prompts.mcp, "one\n");
@@ -73,7 +73,7 @@ fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
     // does a prompt no field names.
     assert!(cfg.prompts.shells.is_empty());
     std::fs::remove_file(tmp.path().join("b.md")).unwrap();
-    fails(Config::load(&path, None), "FileNotFound", "field `rules`");
+    fails(Config::load(&path, None, None), "FileNotFound", "field `rules`");
     // Unset, every prompt is built in; a profile sets its own.
     let mut cfg = config(profile(json!({}))).unwrap();
     let built = [INSTRUCTIONS, COMPACT, MCP, AGENT];
@@ -122,7 +122,7 @@ fn the_default_is_a_config_that_runs_as_written() {
     let tmp = tempdir();
     let path = tmp.path().join("config.yaml");
     std::fs::write(&path, DEFAULT).unwrap();
-    let cfg = Config::load(&path, None).unwrap();
+    let cfg = Config::load(&path, None, None).unwrap();
     assert_eq!(cfg.name, "claude");
     assert_eq!(cfg.profiles, ["claude", "openrouter"]);
     assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
@@ -130,7 +130,7 @@ fn the_default_is_a_config_that_runs_as_written() {
         cfg.profile.shells,
         [lh_config::layer::ShellSpec::default_shell()]
     );
-    Config::load(&path, Some("openrouter")).unwrap();
+    Config::load(&path, Some("openrouter"), None).unwrap();
     // The starter passes `lh config check` as it is printed.
     let checked = Config::check(&path).unwrap();
     assert!(checked.errors.is_empty(), "{}", checked.report(false));

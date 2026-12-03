@@ -109,6 +109,7 @@ fn child_authority() {
             profile: "parent".into(),
             shells: Vec::new(),
             reply: reply.into(),
+            model: None,
         })
         .unwrap();
     assert_eq!(
@@ -277,7 +278,7 @@ fn reopened_child_keeps_tree() {
     }});
     write(&path, &settings);
     let clock = Clock::test(None);
-    let mut config = Config::load(&path, Some("parent")).unwrap();
+    let mut config = Config::load(&path, Some("parent"), None).unwrap();
     config.auto = true;
     let (_, machine) = open::configured(&config, common::here(), "parent", &clock);
     let tree = machine.grant.tree;
@@ -287,6 +288,7 @@ fn reopened_child_keeps_tree() {
         profile: "child".into(),
         grant: Some(Arc::new(machine.grant)),
         shells: Vec::new(),
+        model: None,
     };
     let child_dir = Directory::create(&root.path().join("child")).unwrap();
     let mut host = Host::new(&path, clock.clone());
@@ -342,7 +344,7 @@ fn unreadable_mount_never_freezes() {
     parent["mounts"] = json!({"readable": root.path()});
     parent["private_mounts"] = json!({"hidden": root.path()});
     write(&path, json!({"profiles": {"parent": parent}}));
-    let mut config = Config::load(&path, Some("parent")).unwrap();
+    let mut config = Config::load(&path, Some("parent"), None).unwrap();
     config.auto = true;
     let (opening, config) = open::configured(&config, common::here(), "parent", &Clock::test(None));
     assert!(config.grant.own().mounts.contains("readable"));

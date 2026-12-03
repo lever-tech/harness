@@ -69,12 +69,14 @@ pub trait Workers {
     fn rest(&mut self, key: u64, back: Handle);
 
     /// The session is to go on as `profile`, or as the default with none
-    /// named: what the profile asks of it as the configuration is now, and
-    /// its shells, each running where the session's shell of that name does,
-    /// else where its own launcher says. What was read for it is kept until
-    /// `adopt` says whether the session took it. Workers that know no
-    /// profiles have none to change to.
-    fn remake(&mut self, _profile: &str, _state: &State) -> Result<Remade> {
+    /// named, on the model `model` names: a name is the model of this file
+    /// that it runs on, the empty name is the profile's own again, and none
+    /// is the one in force. What the profile asks of it as the configuration
+    /// is now, and its shells, each running where the session's shell of that
+    /// name does, else where its own launcher says. What was read for it is
+    /// kept until `adopt` says whether the session took it. Workers that know
+    /// no profiles have none to change to.
+    fn remake(&mut self, _profile: &str, _model: Option<&str>, _state: &State) -> Result<Remade> {
         Err(Error::new("ProfileUnchangeable"))
     }
 
@@ -860,8 +862,11 @@ impl<W: Workers> Actor<W> {
             Err(refused) => vec![refused],
 
             Ok(()) => match input {
+                // What the host reads before the machine takes it: a
+                // profile or a model, and a shell by its name.
                 Input::Settings { change }
-                    if change.profile.is_some() && change.frame.is_none()
+                    if (change.profile.is_some() || change.model.is_some())
+                        && change.frame.is_none()
                         || change.shell.is_some() && change.shells.is_none() =>
                 {
                     self.switch(change, now)
@@ -1055,8 +1060,21 @@ impl<W: Workers> Actor<W> {
     fn resolve(&mut self, change: &mut SettingsChange) -> Result<()> {
         let state = self.machine.state();
 
-        if let Some(profile) = &change.profile {
-            let remade = self.workers.remake(profile, state)?;
+        if change.profile.is_some() || change.model.is_some() {
+            // A profile switch that names no model is back to that profile's
+            // own: a model named for one run does not stay.
+            let model = match (&change.model, change.profile.is_some()) {
+                (Some(model), _) => Some(model.as_str()),
+                (None, true) => Some(""),
+                (None, false) => None,
+            };
+            // No profile named is the one the session is of now.
+            let profile = change
+                .profile
+                .clone()
+                .or_else(|| state.settings().map(|settings| settings.profile.clone()))
+                .unwrap_or_default();
+            let remade = self.workers.remake(&profile, model, state)?;
 
             change.profile = Some(remade.config.grant.own().profile.clone());
             // An effort asked for with the profile is the one, not the

@@ -21,12 +21,18 @@ pub(super) fn files(files: &[(&str, &str)]) -> Result<Tree> {
     })
 }
 fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
-    Config::parse(Path::new("/home/config.yaml"), tree, requested, |_| {
-        Ok(Prompts {
-            compact: "Summarize.".into(),
-            ..Default::default()
-        })
-    })
+    Config::parse(
+        Path::new("/home/config.yaml"),
+        tree,
+        requested,
+        None,
+        |_| {
+            Ok(Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
+        },
+    )
 }
 fn check(tree: &Tree) -> crate::check::Check {
     crate::check::check(Path::new("/home/config.yaml"), tree, |_| {
@@ -698,7 +704,7 @@ fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
         })
     })
     .unwrap();
-    let cfg = Config::parse(root, &tree, None, |_| {
+    let cfg = Config::parse(root, &tree, None, None, |_| {
         Ok(Prompts {
             compact: "Summarize.".into(),
             ..Default::default()

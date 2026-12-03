@@ -176,18 +176,28 @@ impl Workers for Notes {
     }
 
     /// A profile is its name as the model, but for `nosuch`, which there
-    /// is not, and `broken`, whose frame no session can take.
-    fn remake(&mut self, profile: &str, state: &State) -> Result<Remade> {
+    /// is not, and `broken`, whose frame no session can take. A model named
+    /// is the frame's model, and `nosuch` is not one either.
+    fn remake(&mut self, profile: &str, model: Option<&str>, state: &State) -> Result<Remade> {
         self.asked.push(Asked::Remake(profile.into()));
+
+        if model == Some("nosuch") {
+            return Err(Error::new("UnknownModel"));
+        }
 
         if profile == "nosuch" {
             return Err(Error::new("UnknownProfile"));
         }
 
         let mut frame = state.frame().unwrap().clone();
-        frame.model = match profile {
-            "broken" => String::new(),
-            profile => profile.into(),
+        // A model named is the frame's, the empty name is the profile's own
+        // again, and none is the one the frame already has.
+        frame.model = match model.filter(|model| !model.is_empty()) {
+            Some(model) => model.into(),
+            None => match profile {
+                "broken" => String::new(),
+                profile => profile.into(),
+            },
         };
 
         let mut config = config();

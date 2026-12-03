@@ -778,7 +778,7 @@ fn remote_mcp_uses_configured_proxy_ca_and_reuses_connection_across_dialect_fall
     let mut profile = lh_testkit::profile("m", "https://provider.invalid/v1");
     profile["model"]["provider"]["proxy_env"] = json!(true);
     lh_testkit::write(&config_path, lh_testkit::single(profile));
-    let mut cfg = crate::config::Config::load(&config_path, None).unwrap();
+    let mut cfg = crate::config::Config::load(&config_path, None, None).unwrap();
     cfg.variables = Arc::new(crate::executor::Variables::new(vec![(
         "HTTP_PROXY".into(),
         proxy_url.into(),

@@ -339,6 +339,7 @@ impl Connection {
                 profile,
                 directory,
                 shells,
+                model,
                 auto,
             } => self.post(Post::Create {
                 id: None,
@@ -346,6 +347,7 @@ impl Connection {
                 profile,
                 directory: Some(directory.into()),
                 shells,
+                model,
                 reply: self.answer(tag, move |session| Down::Created { tag, session }),
             }),
             Up::Profiles { tag } => {
@@ -468,6 +470,7 @@ impl Connection {
                 name,
                 effort,
                 profile,
+                model,
                 shell,
                 switch,
             } => {
@@ -475,7 +478,8 @@ impl Connection {
                     name: name.map(|name| Some(name).filter(|name| !name.is_empty())),
                     effort: effort.map(Some),
                     profile,
-                    switch,
+                    model,
+                    switch: switch.map(|switch| *switch),
                     ..SettingsChange::default()
                 };
 

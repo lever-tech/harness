@@ -107,6 +107,7 @@ pub(super) fn create(
         profile: invocation.get("profile").unwrap_or_default().into(),
         directory: here()?,
         shells: super::shells(invocation)?,
+        model: invocation.get("model").map(str::to_owned),
         auto: invocation.has("auto"),
     };
 
@@ -137,6 +138,7 @@ pub(super) struct Wanted {
     name: Option<String>,
     effort: Option<Effort>,
     profile: Option<String>,
+    pub(super) model: Option<String>,
     shells: Vec<(Option<String>, String)>,
 }
 
@@ -148,6 +150,7 @@ impl Wanted {
             name: invocation.get("name").map(str::to_owned),
             effort: super::effort(invocation)?,
             profile: invocation.get("profile").map(str::to_owned),
+            model: invocation.get("model").map(str::to_owned),
             shells: super::shells(invocation)?,
         })
     }
@@ -155,8 +158,8 @@ impl Wanted {
     /// Changes `session` to what was wanted, and returns once the owner
     /// took the change. One it refuses is an error, and the session is as
     /// it was: nothing goes to a session that is not what was asked for.
-    /// A session `made` for this command has its profile and shells already.
-    /// `seen` gets each message that comes meanwhile.
+    /// A session `made` for this command has its profile, model and shells
+    /// already. `seen` gets each message that comes meanwhile.
     pub(super) fn settle(
         mut self,
         connection: &mut Connection,
@@ -166,6 +169,7 @@ impl Wanted {
     ) -> Result<()> {
         if made {
             self.profile = None;
+            self.model = None;
             self.shells.clear();
         }
 
@@ -182,7 +186,11 @@ impl Wanted {
             words: vec![target],
         });
 
-        if self.name.is_none() && self.effort.is_none() && self.profile.is_none() && shell.is_none()
+        if self.name.is_none()
+            && self.effort.is_none()
+            && self.profile.is_none()
+            && self.model.is_none()
+            && shell.is_none()
         {
             return Ok(());
         }
@@ -193,6 +201,7 @@ impl Wanted {
             name: self.name,
             effort: self.effort,
             profile: self.profile,
+            model: self.model,
             shell,
             switch: None,
         };

@@ -279,9 +279,10 @@ impl Config {
         path: &Path,
         tree: &Tree,
         profile: Option<&str>,
+        model: Option<&str>,
         prompts: impl FnMut(&Profile) -> Result<Prompts>,
     ) -> Result<Self> {
-        crate::read::parse(path, tree, profile, prompts)
+        crate::read::parse(path, tree, profile, model, prompts)
     }
 
     /// Listed profile short names, in written order: those that do not say

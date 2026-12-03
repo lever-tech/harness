@@ -47,6 +47,7 @@ fn every_message_up_reads_back_as_it_was() {
             profile: "default".into(),
             directory: String::new(),
             shells: Vec::new(),
+            model: Some("models/big".into()),
         },
         Up::Subscribe {
             session: session(),
@@ -103,6 +104,7 @@ fn every_message_up_reads_back_as_it_was() {
             profile: None,
             shell: None,
             switch: None,
+            model: None,
         },
         Up::Profiles { tag: 10 },
         Up::Archive {
@@ -128,6 +130,7 @@ fn every_message_up_reads_back_as_it_was() {
                 words: vec!["/srv/a b".into()],
             }),
             switch: None,
+            model: Some("big".into()),
         },
         Up::Prompt {
             tag: 15,
@@ -156,11 +159,12 @@ fn every_message_up_reads_back_as_it_was() {
             effort: None,
             profile: None,
             shell: None,
-            switch: Some(Switch {
+            switch: Some(Box::new(Switch {
                 tool: "mcp".into(),
                 name: "github".into(),
                 on: false,
-            }),
+            })),
+            model: None,
         },
         Up::Fork {
             tag: 18,
@@ -207,7 +211,7 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[18]).unwrap(),
         json!({"type": "set", "tag": 14, "session": "abcd1234/review", "name": null,
-               "effort": null, "profile": "review",
+               "effort": null, "profile": "review", "model": "big",
                "shell": {"name": "shell", "words": ["/srv/a b"]}, "switch": null})
     );
     assert_eq!(
@@ -300,6 +304,7 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         profile: "default".into(),
         directory: "/srv".into(),
         shells: vec![(None, "/w".into()), (Some("db".into()), "/srv/db".into())],
+        model: None,
     };
 
     // Each override names a shell, or with no name the profile's first,
@@ -318,6 +323,7 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         profile: "default".into(),
         directory: "/srv".into(),
         shells: Vec::new(),
+        model: None,
     };
     assert_eq!(
         to_value(&plain).unwrap(),
@@ -331,6 +337,7 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         directory: String::new(),
         shells: Vec::new(),
         auto: false,
+        model: None,
     };
     assert_eq!(bare, expected);
 }
@@ -804,7 +811,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 28);
+    assert_eq!(VERSION, 29);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -813,7 +820,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 28})
+        json!({"type": "hello", "version": 29})
     );
 
     let hello_some = Down::Hello {
@@ -822,7 +829,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 28, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 29, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

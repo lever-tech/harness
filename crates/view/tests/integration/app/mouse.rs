@@ -315,6 +315,7 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
             profile: None,
             shell: None,
             switch: None,
+            model: None,
         })]
     );
 }

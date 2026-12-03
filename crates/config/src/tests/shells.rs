@@ -29,7 +29,7 @@ fn tree_of(source: &str) -> Tree {
 
 /// The profiles of `tree`, with the built-in prompts.
 fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
-    Config::parse(Path::new("/tmp/config.yaml"), tree, requested, |_| {
+    Config::parse(Path::new("/tmp/config.yaml"), tree, requested, None, |_| {
         Ok(Prompts {
             compact: "Summarize.".into(),
             ..Default::default()
@@ -400,13 +400,14 @@ fn a_profile_description_is_optional_bounded_one_line_and_collected_for_agents()
 fn the_default_file_reads_as_a_profile_with_the_one_shell() {
     let value = crate::layer::DEFAULT;
     let tree = super::closed::files(&[("/home/config.yaml", value)]).unwrap();
-    let cfg = crate::settings::Config::parse(Path::new("/home/config.yaml"), &tree, None, |_| {
-        Ok(Prompts {
-            compact: "Summarize.".into(),
-            ..Default::default()
+    let cfg =
+        crate::settings::Config::parse(Path::new("/home/config.yaml"), &tree, None, None, |_| {
+            Ok(Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
         })
-    })
-    .unwrap();
+        .unwrap();
 
     assert_eq!(
         cfg.profile.shells,

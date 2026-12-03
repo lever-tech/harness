@@ -152,7 +152,7 @@ fn mcp_login_uses_profile_ca_file_before_opening_callback() {
             "profiles": {"fixture": profile},
         }),
     );
-    let mut cfg = crate::config::Config::load(&config_path, None).unwrap();
+    let mut cfg = crate::config::Config::load(&config_path, None, None).unwrap();
     cfg.variables = std::sync::Arc::new(crate::executor::Variables::new(vec![(
         "XDG_STATE_HOME".into(),
         dir.path().as_os_str().to_os_string(),

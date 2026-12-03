@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 28;
+pub const VERSION: u32 = 29;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -289,6 +289,11 @@ pub enum Up {
         /// and a profile that has no shell has none to name.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shells: Vec<(Option<String>, String)>,
+        /// The model it runs on, as `--model NAME` gave it: a model of the
+        /// owner's configuration, instead of the one `profile` names. Empty
+        /// is the profile's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         /// Every call is allowed and no rule is consulted in the whole tree.
         #[serde(default)]
         auto: bool,
@@ -389,15 +394,17 @@ pub enum Up {
     ///
     /// A `profile` is one of `Profiles`, or empty for the default: the
     /// session goes on as the owner's configuration says of that profile
-    /// now, with its model, prompts, tools, rules and effort. Only a
-    /// session a person began can. A `shell` names one of the session's
-    /// shells and the words it runs with from now on, read where the
-    /// session's shells ran when it began. It is how a person moves a
-    /// conversation to another directory, host or container, as far as the
-    /// words it is run with say: no other conversation moves with it. A
-    /// `switch` turns off for this conversation, or on again, an MCP server
-    /// or a profile for agents that its grant holds: no grant changes, and
-    /// no other conversation.
+    /// now, with its model, prompts, tools, rules and effort. A `model` is
+    /// a name of the owner's configuration, and the session runs the record
+    /// it names instead of the one its profile does; empty is the profile's
+    /// own again. Only a session a person began can. A `shell` names one of
+    /// the session's shells and the words it runs with from now on, read
+    /// where the session's shells ran when it began. It is how a person
+    /// moves a conversation to another directory, host or container, as far
+    /// as the words it is run with say: no other conversation moves with it.
+    /// A `switch` turns off for this conversation, or on again, an MCP
+    /// server or a profile for agents that its grant holds: no grant
+    /// changes, and no other conversation.
     /// `Done` or `Failed` answers by `tag`: no record need follow, where
     /// nothing is different or the turn has yet to end.
     Set {
@@ -406,8 +413,14 @@ pub enum Up {
         name: Option<String>,
         effort: Option<Effort>,
         profile: Option<String>,
+        /// The model it runs on from now on, by a name of the owner's
+        /// configuration: empty goes back to the one its profile names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         shell: Option<Launch>,
-        switch: Option<Switch>,
+        /// Boxed, so that this message is no larger than its names: what
+        /// the wire carries is unchanged.
+        switch: Option<Box<Switch>>,
     },
     /// Summarize the context now when idle, resting, or in reply backoff, and
     /// otherwise stage compaction for the next step boundary. `Done` or

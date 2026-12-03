@@ -155,7 +155,7 @@ mod tests {
             r#"profiles: {a: {model: {id: m, provider: {endpoint: https://provider.invalid}}}}"#,
         )
         .unwrap();
-        let mut cfg = Config::load(&path, None).unwrap();
+        let mut cfg = Config::load(&path, None, None).unwrap();
         for (command, reason, relogin) in [
             (
                 None,

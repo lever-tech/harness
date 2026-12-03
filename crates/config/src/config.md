@@ -71,7 +71,13 @@ effort the model offers, so a role is valid against every model. A profile that
 prefers none takes the model's `default_effort`, and a model that names none
 leaves the effort to the wire. How full a window may be before compaction, and
 `efforts` itself, are the model's: one model states them once, for every role
-that runs on it. Agent names are entry
+that runs on it.
+
+`--model NAME` pairs one session with another model of this file than the one
+its profile names: the provider, the window, the efforts, the threshold and the
+rates are the record's it names, written as `models/NAME` or by its key there.
+A role that names no model, and a role that names one, can run either. A name
+the file has no model of is refused with the ones it has. Agent names are entry
 paths or listed short names, counted from the file writing them. An `agents`
 entry may also be `{profile, name}`: the profile it names, started under a name
 of this profile's own, which is all this profile's model is told, calls, and

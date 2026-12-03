@@ -192,6 +192,7 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
             directory: String::new(),
             shells: Vec::new(),
             auto,
+            model: None,
         })
         .unwrap();
     let session = loop {
@@ -229,6 +230,7 @@ fn save(connection: &mut Connection, session: &str) {
             profile: None,
             shell: None,
             switch: None,
+            model: None,
         })
         .unwrap();
     loop {

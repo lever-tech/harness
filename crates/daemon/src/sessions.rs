@@ -84,7 +84,7 @@ impl Host {
     /// not load now is offered by name alone; making a session of it fails
     /// with the reason.
     fn offer(&self, name: String) -> Offer {
-        let Ok(config) = Config::load(&self.path, Some(&name)) else {
+        let Ok(config) = Config::load(&self.path, Some(&name), None) else {
             return Offer::named(name);
         };
         let profile = &config.profile;
@@ -115,7 +115,7 @@ impl RegistryHost for Host {
 
     fn loadable(&self, profile: &str) -> Result<Vec<Loadable>> {
         let profile = Some(profile).filter(|profile| !profile.is_empty());
-        let config = Config::load(&self.path, profile)?;
+        let config = Config::load(&self.path, profile, None)?;
 
         let files = lh_host::mounts::list(&config.profile.mounts);
         let loadable = |(name, about)| Loadable { name, about };
@@ -166,7 +166,14 @@ impl RegistryHost for Host {
             .or_else(|| start.birth.map(|birth| birth.profile.as_str()))
             // A client that names none means the configuration's default.
             .filter(|profile| !profile.is_empty());
-        let mut config = Config::load(&self.path, profile)?;
+        // The model a client named for this session, else the one its
+        // profile names: the whole record, so the provider, the window and
+        // the rates are the paired model's.
+        let model = options
+            .and_then(|options| options.model.as_deref())
+            .or_else(|| start.birth.and_then(|birth| birth.model.as_deref()))
+            .filter(|model| !model.is_empty());
+        let mut config = Config::load(&self.path, profile, model)?;
         if let Some(settings) = saved_settings {
             if settings.profile != config.name {
                 return Err(Error::new("SettingsChanged"));
@@ -186,9 +193,6 @@ impl RegistryHost for Host {
         }
         if let Some(options) = options {
             config.auto = options.auto;
-            if let Some(model) = &options.model {
-                config.profile.id = model.clone();
-            }
             if let Some(effort) = options.effort {
                 config.set_effort(effort)?;
             }
@@ -251,7 +255,7 @@ impl RegistryHost for Host {
         };
         let workers = workers::Host::new(config, start.dir.path(), born, self.clock.clone())
             .with_registry(start.id.into(), start.registry)
-            .with_model(options.and_then(|options| options.model.clone()));
+            .with_model(model.map(str::to_owned));
         let now = Now {
             at: self.clock.moment(),
             wall: self.clock.wall(),

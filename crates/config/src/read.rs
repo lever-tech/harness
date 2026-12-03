@@ -135,30 +135,81 @@ pub(crate) fn default_name(tree: &Tree, key: &'static str) -> Result<Option<Stri
     record.typed::<String>(key)
 }
 
-/// The model a profile runs on: its own, else the one `default` names.
-pub(crate) fn model_record<'a>(tree: &'a Tree, p: &Record<'a>) -> Result<Record<'a>> {
-    let at = match p.get("model") {
-        Some(at) => at,
-        None => {
-            let name = default_name(tree, "model")?.ok_or_else(|| {
-                p.tree.fail(
-                    p.at,
-                    "InvalidConfig",
-                    "this profile names no model, and `default` names none either: \
-                     give `model:` here, or `default: {profile: NAME, model: MODEL}`",
-                )
-            })?;
-            let found = tree.find(&name)?.ok_or_else(|| {
-                let reason =
-                    format!("`{name}` is neither a key of this file nor one of its inputs");
-                p.tree.fail(p.at, "UnknownName", &reason)
-            })?;
+/// The model a profile runs on: `model` names one for this run, else its
+/// own, else the one `default` names.
+pub(crate) fn model_record<'a>(
+    tree: &'a Tree,
+    p: &Record<'a>,
+    model: Option<&str>,
+) -> Result<Record<'a>> {
+    let at = match model {
+        Some(name) => named(tree, p, name)?,
+        None => match p.get("model") {
+            Some(at) => at,
+            None => {
+                let name = default_name(tree, "model")?.ok_or_else(|| {
+                    p.tree.fail(
+                        p.at,
+                        "InvalidConfig",
+                        "this profile names no model, and `default` names none either: \
+                         give `model:` here, or `default: {profile: NAME, model: MODEL}`",
+                    )
+                })?;
+                let found = tree.find(&name)?.ok_or_else(|| {
+                    let reason =
+                        format!("`{name}` is neither a key of this file nor one of its inputs");
+                    p.tree.fail(p.at, "UnknownName", &reason)
+                })?;
 
-            found.at
-        }
+                found.at
+            }
+        },
     };
 
     Record::read(tree, at, schema::MODEL).map_err(model_name)
+}
+
+/// The model `name` of the file, as `--model` names one: the whole name it
+/// is written as there, or its key under the file's `models`. A name the
+/// file does not offer is refused with the ones it does.
+fn named<'a>(tree: &'a Tree, p: &Record<'a>, name: &str) -> Result<At<'a>> {
+    let found = match tree.find(&format!("models/{name}"))? {
+        Some(found) => Some(found),
+        None => tree.find(name)?,
+    };
+    if let Some(found) = found {
+        return Ok(found.at);
+    }
+    let models = model_names(tree)?;
+    let reason = match models.is_empty() {
+        true => "this file holds no `models` to name: give the model its record, \
+                 or `default: {profile: NAME, model: MODEL}`"
+            .to_owned(),
+        false => format!(
+            "`{name}` names no model of this file: give one of `models`, \
+             as `{name}` or `models/{name}`"
+        ),
+    };
+
+    Err(tree
+        .fail(p.at, "UnknownModel", &reason)
+        .with(Fact::Detail("models", models.join(", ")))
+        .field("model"))
+}
+
+/// The models the file's root `models` map offers, in written order.
+fn model_names(tree: &Tree) -> Result<Vec<String>> {
+    let Some(found) = tree.find("models")? else {
+        return Ok(Vec::new());
+    };
+    let at = tree.input(found.at)?;
+    let names = tree
+        .members(at)?
+        .into_iter()
+        .filter_map(|(key, _)| scalar(key).map(str::to_owned))
+        .collect();
+
+    Ok(names)
 }
 
 /// The efforts a role prefers, in order: a list, or the one a scalar names.
@@ -319,9 +370,13 @@ pub(crate) fn parse(
     path: &Path,
     tree: &Tree,
     requested: Option<&str>,
+    model: Option<&str>,
     mut prompts: impl FnMut(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let (name, selected) = select(tree, requested)?;
+    // A model named for this run is the session's own profile's: an agent
+    // runs on the model its own profile names.
+    let chosen = selected.id.clone();
     let names = Config::names(tree)?;
     let listed: BTreeMap<_, _> = tree
         .profiles()?
@@ -346,7 +401,8 @@ pub(crate) fn parse(
                 });
             }
         }
-        let mut cfg = resolved(path, tree, &name, &profile, &listed, &mut prompts)?;
+        let own = (found.id == chosen).then_some(model).flatten();
+        let mut cfg = resolved(path, tree, &name, &profile, &listed, own, &mut prompts)?;
         if result.is_none() {
             cfg.profiles = names.clone();
             result = Some(cfg);
@@ -365,7 +421,7 @@ pub(crate) fn inspect(
 ) -> Result<Config> {
     let profile = profile(tree, at)?;
     let mut prompts = |file: &Profile| prompts(file);
-    resolved(path, tree, name, &profile, listed, &mut prompts)
+    resolved(path, tree, name, &profile, listed, None, &mut prompts)
 }
 
 fn profile_description(p: &Record<'_>) -> Result<Option<String>> {
@@ -398,9 +454,10 @@ fn resolved(
     name: &str,
     p: &Record<'_>,
     listed: &BTreeMap<String, String>,
+    model: Option<&str>,
     prompts: &mut impl FnMut(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
-    let m = model_record(tree, p)?;
+    let m = model_record(tree, p, model)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
     let context_tokens: Option<Int<1, 1_000_000_000>> = m.typed("context_tokens")?;
     let compact_reserve: Int<1, 1_000_000_000> = p
@@ -543,7 +600,7 @@ pub(crate) fn authentication(
 ) -> Result<(Option<PathBuf>, bool)> {
     let (_, selected) = select(tree, None)?;
     let p = profile(tree, selected.at)?;
-    let model = model_record(tree, &p)?;
+    let model = model_record(tree, &p, None)?;
     let _: String = tree.typed(model.need("id")?)?;
     let provider = Record::read(tree, model.need("provider")?, schema::PROVIDER)?;
     let _: String = tree.typed(provider.need("endpoint")?)?;

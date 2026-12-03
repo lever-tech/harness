@@ -40,6 +40,7 @@ fn inventory_with(
             profile: None,
             shell: None,
             switch: None,
+            model: None,
         })
         .unwrap();
     daemon::brief(&mut connection, |brief| {
@@ -113,6 +114,7 @@ fn name(connection: &mut Connection, id: &str, name: &str) {
             profile: None,
             shell: None,
             switch: None,
+            model: None,
         })
         .unwrap();
     daemon::brief(connection, |brief| {

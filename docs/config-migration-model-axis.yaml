@@ -11,8 +11,9 @@
 #     model offers wins, so one role is valid against every model.
 #   - `default:` may name the model too: `{profile, model}`.
 #
-# Still to come (not in this tree): `--model NAME` on the CLI and
-# `children:` on a model, which replace the pinned one-line twins below.
+# `--model NAME` is on the CLI now, and replaces the pinned one-line twins
+# below: `lh --model qwen3_8_flash_next` runs any role on that model.
+# Still to come (not in this tree): `children:` on a model.
 
 default: {profile: qwen, model: models/qwen3_8_flash_next}
 

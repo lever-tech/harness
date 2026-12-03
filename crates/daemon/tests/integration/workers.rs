@@ -60,7 +60,7 @@ impl Session {
         p["model"]["max_tokens"] = json!(1024);
         merge_profile(&mut p, extra);
         write(&path, single(p));
-        let mut config = Config::load(&path, None).unwrap();
+        let mut config = Config::load(&path, None, None).unwrap();
         config.auto = true;
         let clock = Clock::test(None);
         let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);

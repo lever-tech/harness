@@ -248,6 +248,8 @@ impl<H: Host> Registry<H> {
                     grant: Some(grant.clone()),
                     // A child starts from its own profile, where the profile says.
                     shells: Vec::new(),
+                    // A child runs on the model its own profile names.
+                    model: None,
                 };
 
                 // The key is the parent's record of this send, so a send

@@ -393,7 +393,7 @@ mod tests {
                 "https://fixture.invalid/model",
             )),
         );
-        let config = lh_host::config::Config::load(&config_path, None).unwrap();
+        let config = lh_host::config::Config::load(&config_path, None, None).unwrap();
         let clock = lh_host::clock::Clock::test(None);
         let settings = Settings {
             servers: std::sync::Arc::new(lh_host::mcp::Servers::configured(clock.clone(), &config)),

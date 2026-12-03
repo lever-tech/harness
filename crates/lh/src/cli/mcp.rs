@@ -17,7 +17,7 @@ use std::{io::Write, time::Duration};
 fn configured<'a>(invocation: &Invocation<'a>) -> Result<(Config, &'a str)> {
     let path = config_path(invocation)?;
     let config = missing(
-        Config::load(&path, invocation.get("profile")),
+        Config::load(&path, invocation.get("profile"), None),
         &path,
         invocation,
     )?;
@@ -67,7 +67,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
     let path = config_path(invocation)?;
     let cfgs = match invocation.get("profile") {
         Some(profile) => vec![missing(
-            Config::load(&path, Some(profile)),
+            Config::load(&path, Some(profile), None),
             &path,
             invocation,
         )?],

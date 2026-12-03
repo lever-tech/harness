@@ -57,9 +57,9 @@ pub struct Host {
     model_override: Option<String>,
     /// What a change of profile read during the current resolution, before
     /// the machine accepts or refuses it.
-    remade: Option<(Arc<Settings>, bool)>,
+    remade: Option<Arc<Settings>>,
     /// A validated profile remake waiting for `Effect::Adopt` at the next step.
-    pending: Option<(Arc<Settings>, bool)>,
+    pending: Option<Arc<Settings>>,
     request: Option<Job<u64>>,
     /// Where the last request went: what a probe asks a route to.
     endpoint: String,
@@ -237,7 +237,7 @@ impl Host {
         self
     }
 
-    fn stage(&mut self, config: Config, from_switch: bool) {
+    fn stage(&mut self, config: Config) {
         let old = &self.settings;
         // Reuse live MCP servers and HTTP client whenever server definitions
         // and transport settings are unchanged.
@@ -249,17 +249,14 @@ impl Host {
         } else {
             Arc::new(Servers::configured(old.clock.clone(), &config))
         };
-        self.remade = Some((
-            Arc::new(Settings {
-                config,
-                directory: old.directory.clone(),
-                key: old.key.clone(),
-                clock: old.clock.clone(),
-                servers,
-                affinity: Mutex::new(None),
-            }),
-            from_switch,
-        ));
+        self.remade = Some(Arc::new(Settings {
+            config,
+            directory: old.directory.clone(),
+            key: old.key.clone(),
+            clock: old.clock.clone(),
+            servers,
+            affinity: Mutex::new(None),
+        }));
     }
     /// Gives asynchronous child calls the registry that owns this session.
     pub fn with_registry(mut self, parent: String, inbox: Sender<Post>) -> Self {
@@ -405,22 +402,31 @@ impl Workers for Host {
         }
     }
 
-    /// Reads the configuration again, for `profile`. What the person set
-    /// for the whole tree stays; a model named for one run does not.
-    fn remake(&mut self, profile: &str, state: &State) -> Result<Remade> {
+    /// Reads the configuration again, for `profile` and the model `model`
+    /// names. What the person set for the whole tree stays. A name is the
+    /// model the session runs on from now on, the empty name is the
+    /// profile's own again, and none is the one in force.
+    fn remake(&mut self, profile: &str, model: Option<&str>, state: &State) -> Result<Remade> {
         // An agent is carved out of the session that started it, which
         // alone says what profile it is of.
         if self.is_child() {
-            let why = "only a session a person began changes its profile";
+            let why = "only a session a person began changes its profile or its model";
             return Err(Error::new("NotARootSession").with(Fact::Reason(why.into())));
         }
 
+        if let Some(model) = model {
+            self.model_override = Some(model)
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned);
+        }
         let profile = Some(profile).filter(|profile| !profile.is_empty());
-        let mut config = Config::load(&self.settings.config.path, profile)?;
+        let path = &self.settings.config.path;
+        let model = self.model_override.as_deref();
+        let mut config = Config::load(path, profile, model)?;
         config.auto = self.settings.config.auto;
 
         let remade = self.resolve(&config, state)?;
-        self.stage(config, true);
+        self.stage(config);
 
         Ok(remade)
     }
@@ -444,11 +450,9 @@ impl Workers for Host {
             .map(|settings| settings.profile.as_str())
             .filter(|profile| !profile.is_empty());
 
-        let mut config = Config::load(&old.config.path, profile)?;
+        let model = self.model_override.as_deref();
+        let mut config = Config::load(&old.config.path, profile, model)?;
         config.auto = old.config.auto;
-        if let Some(model) = &self.model_override {
-            config.profile.id = model.clone();
-        }
 
         // Preserve `--effort`, `/effort <level>`, and `/effort off` overrides
         // across repeated edits as long as the updated profile still offers
@@ -492,7 +496,7 @@ impl Workers for Host {
             return Ok(None);
         }
 
-        self.stage(config, false);
+        self.stage(config);
         Ok(Some(remade))
     }
 
@@ -511,7 +515,6 @@ impl Workers for Host {
             .remade
             .as_ref()
             .or(self.pending.as_ref())
-            .map(|(s, _)| s)
             .unwrap_or(&self.settings);
         let launch_dir = state.directory().ok_or(Error::new("InvalidSession"))?;
         let target = match words.is_empty() {
@@ -555,10 +558,7 @@ impl Workers for Host {
 
     /// Calls and requests that begin from now on are the new profile's.
     fn adopt(&mut self) {
-        if let Some((settings, from_switch)) = self.pending.take() {
-            if from_switch {
-                self.model_override = None;
-            }
+        if let Some(settings) = self.pending.take() {
             self.files = settings.config.loaded_files().clone();
             self.settings = settings;
         }

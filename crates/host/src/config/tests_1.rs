@@ -143,7 +143,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     file["profiles"]["a"]["mounts"] = json!({"skills": "skills", "notes": "skills/notes"});
     file["profiles"]["a"]["private_mounts"] = json!({"private": "does-not-exist"});
     put(&path, &file);
-    let cfg = Config::load(&path, None).unwrap();
+    let cfg = Config::load(&path, None, None).unwrap();
     assert_eq!(cfg.profile.mounts["skills"].dir, root);
     let mounted = "Mounts for `read` as MOUNT/PATH: notes, skills.\n\
             Skills (read the file before a task it covers; paths inside one are relative to its directory):\n\
@@ -155,7 +155,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     let text = shell["description"].as_str().unwrap();
     assert!(text.contains(&format!("\n\n{mounted}\n\n")), "{text}");
     // Without mounts, the description is the built-in one.
-    let plain = Config::load(&path, None).map(|mut cfg| {
+    let plain = Config::load(&path, None, None).map(|mut cfg| {
         cfg.prompts.mounts.clear();
         frame(&cfg, &[]).tools[0].clone()
     });
@@ -163,7 +163,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     let mut refused = |mounts: Value, name: &str, text: &str| {
         file["profiles"]["a"]["mounts"] = mounts;
         put(&path, &file);
-        let error = fails(Config::load(&path, None), name, text);
+        let error = fails(Config::load(&path, None, None), name, text);
         assert!(error.report(false).contains("field `mounts`"), "{error}");
     };
     refused(json!({"a b": "skills"}), "InvalidMountName", "");
@@ -198,7 +198,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     assert_eq!(head.len(), prompts::SKILL_HEAD);
     skill("c-bare", &head);
     assert!(
-        Config::load(&path, None)
+        Config::load(&path, None, None)
             .unwrap()
             .prompts
             .mounts
@@ -229,7 +229,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     boundary["profiles"]["a"]["mounts"] = json!({"many":"many"});
     put(&path, &boundary);
     assert_eq!(
-        Config::load(&path, None).unwrap().prompts.mounts,
+        Config::load(&path, None, None).unwrap().prompts.mounts,
         "Mounts for `read` as MOUNT/PATH: many."
     );
     std::fs::File::create(many.join("overflow")).unwrap();
@@ -257,7 +257,7 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
         put(&root.join(format!("plain{n}.md")), text);
     }
     assert_eq!(
-        Config::load(&path, None).unwrap().prompts.mounts,
+        Config::load(&path, None, None).unwrap().prompts.mounts,
         "Mounts for `read` as MOUNT/PATH: skills."
     );
     std::fs::create_dir(root.join("strict")).unwrap();
@@ -267,7 +267,7 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
         "---\ndescription: No fence.\n---oops\n",
     ] {
         put(&root.join("strict/SKILL.md"), text);
-        fails(Config::load(&path, None), "InvalidSkill", "strict/SKILL.md");
+        fails(Config::load(&path, None, None), "InvalidSkill", "strict/SKILL.md");
     }
     let prefix = "---\ndescription: Flat boundary.\npadding: ";
     let tail = "\n---";
@@ -278,7 +278,7 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
     std::fs::remove_dir_all(root.join("strict")).unwrap();
     put(&root.join("boundary.md"), &head);
     assert!(
-        Config::load(&path, None)
+        Config::load(&path, None, None)
             .unwrap()
             .prompts
             .mounts
@@ -292,18 +292,18 @@ fn a_bad_rule_or_missing_file_names_where() {
     file["profiles"]["a"]["policy"] = json!({"shell": {"git push": "deny", "ls (": "deny"}});
     let (tmp, path) = dir(&file);
     let shown = crate::error::home(&path);
-    let error = Config::load(&path, None).err().unwrap();
+    let error = Config::load(&path, None, None).err().unwrap();
     assert!(error.to_string().contains("InvalidRule"), "{error}");
     let many = (0..=lh_core::policy::RULES).map(|n| (format!("ls {n}"), json!("deny")));
     file["profiles"]["a"]["policy"] = json!({"shell": many.collect::<serde_json::Map<_, _>>()});
     put(&path, &file);
-    let error = Config::load(&path, None).err().unwrap();
+    let error = Config::load(&path, None, None).err().unwrap();
     assert!(error.to_string().contains("RuleLimit"), "{error}");
     file["profiles"]["a"]["policy"] = json!({"shell": "deny"});
     file["profiles"]["a"]["rules"] = json!(["gone.md"]);
     put(&path, &file);
     let gone = crate::error::home(&tmp.path().join("gone.md"));
-    let error = fails(Config::load(&path, None), "FileNotFound", &gone);
+    let error = fails(Config::load(&path, None, None), "FileNotFound", &gone);
     assert!(error.report(false).contains("field `rules`"), "{error}");
     assert!(error.report(false).contains(&shown), "{error}");
     assert!(
@@ -320,13 +320,13 @@ fn a_shell_describes_itself_by_the_file_its_record_names() {
         {"shell": {"command": ["/bin/sh", "-c"], "description": "sh.md"}, "name": "sh"}
     ]);
     put(&path, profile(json!({"shells": described})));
-    let cfg = Config::load(&path, None).unwrap();
+    let cfg = Config::load(&path, None, None).unwrap();
     assert_eq!(cfg.prompts.shells["sh"], "Runs the project's shell.\n");
     // A shell that names no file reads as the built-in description, which a
     // version brings anew.
     let plain = json!([{"shell": {"command": ["/bin/sh", "-c"]}, "name": "sh"}]);
     put(&path, profile(json!({"shells": plain})));
-    assert!(Config::load(&path, None).unwrap().prompts.shells.is_empty());
+    assert!(Config::load(&path, None, None).unwrap().prompts.shells.is_empty());
 }
 
 /// A config whose one profile `a` selects `values`'s shells, with `home` as
@@ -618,7 +618,7 @@ fn a_shell_less_profile_skips_skill_scanning_and_only_lists_mounts() {
     )
     .unwrap();
 
-    let cfg = Config::load(&path, None).unwrap();
+    let cfg = Config::load(&path, None, None).unwrap();
     assert_eq!(cfg.prompts.mounts, "Mounts for `read` as MOUNT/PATH: docs.");
 }
 
@@ -654,13 +654,13 @@ profiles:
     )
     .unwrap();
 
-    let cfg = Config::load(&root, None).unwrap();
+    let cfg = Config::load(&root, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
 
     // Editing a prompt file referenced by the profile invalidates freshness.
     std::fs::write(&rules, "be brief and clear").unwrap();
     assert!(cfg.loaded_files().changed());
-    let cfg = Config::load(&root, None).unwrap();
+    let cfg = Config::load(&root, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
 
     // Editing an included YAML file invalidates freshness.
@@ -677,7 +677,7 @@ model:
     )
     .unwrap();
     assert!(cfg.loaded_files().changed());
-    let cfg = Config::load(&root, None).unwrap();
+    let cfg = Config::load(&root, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
 
     // Editing the root config file invalidates freshness.
@@ -694,7 +694,7 @@ profiles:
     )
     .unwrap();
     assert!(cfg.loaded_files().changed());
-    let cfg = Config::load(&root, None).unwrap();
+    let cfg = Config::load(&root, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
 
     // Deleting a tracked prompt file invalidates freshness.
@@ -703,7 +703,7 @@ profiles:
 
     // Deleting a tracked included file invalidates freshness.
     std::fs::write(&rules, "restored").unwrap();
-    let cfg = Config::load(&root, None).unwrap();
+    let cfg = Config::load(&root, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
     std::fs::remove_file(&sub).unwrap();
     assert!(cfg.loaded_files().changed());
@@ -746,7 +746,7 @@ profiles:
     std::fs::write(&v2, yaml("m2-retargeted")).unwrap();
     std::os::unix::fs::symlink(&v1, &link).unwrap();
 
-    let cfg = Config::load(&link, None).unwrap();
+    let cfg = Config::load(&link, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
 
     // Editing a skill's description invalidates freshness.
@@ -756,7 +756,7 @@ description: alpha v2 updated
 body
 ").unwrap();
     assert!(cfg.loaded_files().changed());
-    let cfg = Config::load(&link, None).unwrap();
+    let cfg = Config::load(&link, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
 
     // Adding a new skill file to a tracked mount directory invalidates freshness.
@@ -767,14 +767,14 @@ description: beta skill
 body
 ").unwrap();
     assert!(cfg.loaded_files().changed());
-    let cfg = Config::load(&link, None).unwrap();
+    let cfg = Config::load(&link, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
 
     // Retargeting the root config symlink invalidates freshness.
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&v2, &link).unwrap();
     assert!(cfg.loaded_files().changed());
-    let cfg = Config::load(&link, None).unwrap();
+    let cfg = Config::load(&link, None, None).unwrap();
     assert_eq!(cfg.profile.id, "m2-retargeted");
     assert!(!cfg.loaded_files().changed());
 }
