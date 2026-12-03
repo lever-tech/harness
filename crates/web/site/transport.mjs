@@ -33,6 +33,9 @@ export const RETRY_LIMIT = 8;
 export const SLOW_RETRY_MS = 30_000;
 const SLOW_RETRIES = 60;
 
+/** How many attempts one outage is worth before only a person restarts it. */
+const AUTO_ATTEMPTS = RETRY_LIMIT + SLOW_RETRIES;
+
 /** Room for the framing around one daemon line: `data: ` and a carriage return. */
 const FRAMING_BYTES = 8;
 const READ_BATCH = 64 * 1024;
@@ -312,11 +315,28 @@ export class Transport {
     this.open();
   }
 
-  /** Asks for a fresh stream now: a person's choice, or a coordinator's. */
+  /**
+   * Asks for a fresh stream: a person's choice opens at once, and a
+   * coordinator's — the page makes one on every answer it renders while
+   * offline — waits for an attempt this transport already owns. Opening over
+   * one would turn a loss into a loop that never yields to a paint.
+   */
   reconnect(options = {}) {
     if (this.closed) return;
-    if (options.manual === true) this.attempts = 0;
 
+    if (options.manual !== true) {
+      // A retry waiting is this transport's next attempt, and a ladder that
+      // is spent is the person's to restart: opening over either would let a
+      // page that asks on every answer it renders open a stream, fail, and
+      // ask again in the same turn, without end.
+      if (this.retry !== null || this.attempts >= AUTO_ATTEMPTS) return;
+
+      this.open();
+
+      return;
+    }
+
+    this.attempts = 0;
     this.open();
   }
 
@@ -589,8 +609,18 @@ export class Transport {
 
     this.stop(state);
     this.queue.clear();
-    this.hooks.onLost?.({ kind, detail, attempt: this.attempts });
-    this.schedule();
+
+    // The next attempt is armed before the page is told of the loss, so that
+    // a page which opens again on the news finds a retry waiting rather than
+    // an open door: a connection that failed in the turn it was made in would
+    // otherwise be opened again in that same turn, without end, and the page
+    // would never paint again. What the wait is comes after the loss, which
+    // is what a person reads first.
+    const attempt = this.attempts;
+    const waiting = this.arm();
+
+    this.hooks.onLost?.({ kind, detail, attempt });
+    waiting?.();
   }
 
   fail(kind, detail) {
@@ -624,16 +654,21 @@ export class Transport {
     state.controller.abort();
   }
 
-  schedule() {
-    if (this.closed) return;
+  /**
+   * The next attempt one loss is worth: its wait armed, and the words that
+   * say so to the page, or `null` where the ladder has nothing left to give.
+   */
+  arm() {
+    if (this.closed) return null;
 
     if (this.retry !== null) {
       this.timers.clearTimeout(this.retry);
       this.retry = null;
     }
 
-    if (this.attempts >= RETRY_LIMIT + SLOW_RETRIES) return;
-    if (this.attempts === RETRY_LIMIT) this.hooks.onExhausted?.({ attempts: this.attempts });
+    if (this.attempts >= AUTO_ATTEMPTS) return null;
+
+    const spent = this.attempts === RETRY_LIMIT;
 
     this.attempts += 1;
 
@@ -641,12 +676,15 @@ export class Transport {
     const slow = retry > RETRY_LIMIT;
     const delay = slow ? SLOW_RETRY_MS : backoffDelay(retry);
 
-    if (!slow) this.hooks.onWaiting?.({ retry, delay });
-
     this.retry = this.timers.setTimeout(() => {
       this.retry = null;
       this.open();
     }, delay);
+
+    return () => {
+      if (spent) this.hooks.onExhausted?.({ attempts: retry - 1 });
+      if (!slow) this.hooks.onWaiting?.({ retry, delay });
+    };
   }
 }
 

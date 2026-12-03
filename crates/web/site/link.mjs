@@ -54,7 +54,11 @@ export class Link {
   constructor({ base, token = null, fetch = globalThis.fetch }) {
     this.base = directory(base);
     this.token = token;
-    this.fetch = fetch;
+    // `fetch` belongs to the global it was read from, and a call made as a
+    // method of this link is another receiver: a browser refuses it as an
+    // illegal invocation, and a page that retried the refusal opened no
+    // stream at all.
+    this.fetch = fetch.bind(globalThis);
     this.origin = this.base.origin;
   }
 

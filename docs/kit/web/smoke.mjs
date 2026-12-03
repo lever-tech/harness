@@ -1008,11 +1008,12 @@ try {
   await fs.writeFile(config, JSON.stringify({
     default:'fixture',
     profiles:{fixture:{
-      model:{id:'fixture',efforts:['low','high','max'],provider:{endpoint:`http://127.0.0.1:${provider}/v1/chat/completions`,allow_http:true,api_key_command:'echo fixture',wire:'chat_completions'}},
+      // The window is the model's: how full it may be before compaction is
+      // stated once, for every role that runs on it.
+      model:{id:'fixture',efforts:['low','high','max'],compact_threshold:64000,provider:{endpoint:`http://127.0.0.1:${provider}/v1/chat/completions`,allow_http:true,api_key_command:'echo fixture',wire:'chat_completions'}},
       // What a session of it starts at, which the blank composer states before
       // the session exists.
       effort:'high',
-      compact_threshold:64000,
       // One shell, named as the fixture's tool calls it, running each command
       // through /bin/sh -c in the directory the daemon was started in. A second
       // one runs without asking, so a turn can do two things and fold them.

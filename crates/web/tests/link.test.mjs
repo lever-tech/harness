@@ -67,6 +67,35 @@ test('a page served by its own server asks it as itself, with nothing added', as
   assert.equal(real.calls[0].init.headers.authorization, undefined);
 });
 
+test('the page\'s own fetch is called as the global it belongs to', async () => {
+  place('https://lh.example.com/k/');
+
+  const real = globalThis.fetch;
+  const calls = [];
+
+  // A browser's `fetch` refuses any receiver but its own global, which is why
+  // a link that keeps it as a field and calls it as a method of itself makes
+  // no request at all.
+  globalThis.fetch = function (input, init) {
+    if (this !== globalThis) throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+
+    calls.push({ url: String(input), init });
+
+    return Promise.resolve({ ok: true, status: 200 });
+  };
+
+  try {
+    const link = Link.boot();
+
+    await link.request('https://lh.example.com/k/down/abc', { headers: { accept: 'text/event-stream' } });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://lh.example.com/k/down/abc');
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
 test('an app pointed at another server carries a bearer and no cookie', async () => {
   place('tauri://localhost/');
   const base = address('https://lh.example.com/workspace/');
