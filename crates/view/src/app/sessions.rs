@@ -28,10 +28,6 @@ use lh_session::{
 /// to one of them asks the owner for nothing.
 const FOLLOWED: usize = 16;
 
-/// How the border begins: a rule and a space, before the rule that fills
-/// the rest of it.
-const LEAD: &str = "─ ";
-
 impl App {
     /// Puts `session` on screen. The one that was there stays as it was
     /// left, and is the one before.
@@ -489,15 +485,15 @@ impl App {
         let (further, parent) = self.above();
         let (id, name) = parent?;
 
-        let from = columns(LEAD) + columns(further);
+        let from = columns(further);
         let named = from..from + columns(&name);
 
         named.contains(&column).then(|| id.to_owned())
     }
 
-    /// Where the person is, as the border begins: the mark for what is
-    /// further up than the session's parent, the parent's name and then the
-    /// session's own.
+    /// Where the person is, as the border begins at its first column: the
+    /// mark for what is further up than the session's parent, the parent's
+    /// name and then the session's own.
     pub(super) fn identity(&self) -> Line {
         let (further, parent) = self.above();
 
@@ -508,10 +504,7 @@ impl App {
         }
         crumbs.push_str(&self.border_label(&self.view.session));
 
-        let mut line = Line::new(Style::Chrome, LEAD);
-        line.spans
-            .extend(Line::new(Style::Muted, &format!("{crumbs} ")).spans);
-        line
+        Line::new(Style::Muted, &format!("{crumbs} "))
     }
 
     /// The left badge: `identity`, then what `pieces` holds that `room`
@@ -537,7 +530,9 @@ impl App {
     /// and the agents beneath it have cost once any of them had a price,
     /// how full the context is against auto-compaction, how many
     /// agents of this session run, and how many other sessions need the
-    /// person or run. What is zero is not said.
+    /// person or run. What is zero is not said. A piece ends in the space
+    /// that separates it from the next: a style and that space say where one
+    /// begins, so no cell is spent on a mark between them.
     fn pieces(&self, waiting: usize) -> Vec<(Style, String)> {
         let session = &self.view.session;
         let beneath = format!("{session}/");
@@ -567,21 +562,21 @@ impl App {
 
         let mut said = Vec::new();
         if priced {
-            said.push((Style::Muted, format!("· {} ", dollars(spent))));
+            said.push((Style::Muted, format!("{} ", dollars(spent))));
         }
         if let Some(context) = crate::context(&self.view.mirror) {
-            said.push((Style::Muted, format!("· {context} ")));
+            said.push((Style::Muted, format!("{context} ")));
         }
         if agents > 0 {
             let agents = page::count(agents, "agent");
 
-            said.push((Style::Muted, format!("· {agents} at work ")));
+            said.push((Style::Muted, format!("{agents} at work ")));
         }
         if waiting > 0 {
-            said.push((Style::Ask, format!("· {waiting} waiting ")));
+            said.push((Style::Ask, format!("{waiting} waiting ")));
         }
         if running > 0 {
-            said.push((Style::Muted, format!("· {running} running ")));
+            said.push((Style::Muted, format!("{running} running ")));
         }
         said
     }

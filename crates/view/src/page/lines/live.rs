@@ -238,7 +238,9 @@ impl<'a> Live<'a> {
         )
     }
 
-    /// The phase in the composer border. Approval already has its own controls.
+    /// The phase in the composer border: the word alone, since the frames are
+    /// the transcript's and the border spends no cell on an animation.
+    /// Approval already has its own controls.
     pub fn phase(&self, now_ms: u64) -> Option<String> {
         let status = self.mirror.status.as_ref()?;
         if status.phase == Phase::Approval || self.mirror.question.is_some() {
@@ -249,13 +251,7 @@ impl<'a> Live<'a> {
             return Some(format!("retry {attempt} in {}s", left.div_ceil(1000)));
         }
 
-        let word = phase_label(status.phase);
-
-        Some(if phase_active(status.phase) {
-            format!("{} {word}", spinner::frame(now_ms))
-        } else {
-            word.into()
-        })
+        Some(phase_label(status.phase).into())
     }
 
     /// The next animation frame or retry countdown change.

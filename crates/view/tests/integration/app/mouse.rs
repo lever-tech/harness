@@ -202,7 +202,7 @@ fn pressing_a_draft_row_returns_focus_to_the_composer() {
     let mut app = following();
     kind(&mut app, "keep editing");
     press(&mut app, Key::new(Code::Esc));
-    let border = row(&mut app, "─ root ");
+    let border = row(&mut app, "root ─");
     point(&mut app, MouseKind::Press, 4, border + 1);
     assert_eq!(app.focus(), Focus::Composer);
     kind(&mut app, " on");
@@ -219,7 +219,7 @@ fn pressing_a_draft_row_returns_focus_to_the_composer() {
 fn pressing_a_multiline_draft_row_places_the_caret_on_that_row() {
     let mut app = following();
     app.handle(Occurrence::Paste("alpha\nbeta\ngamma".into()), 0);
-    let border = row(&mut app, "─ root ");
+    let border = row(&mut app, "root ─");
 
     point(&mut app, MouseKind::Press, 2, border + 2);
     kind(&mut app, "X");
@@ -237,11 +237,11 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
         App::new(session, ME.into(), origin(), Env::default(), 60, 18).unwrap()
     };
 
-    // `─ … › middle › leaf`: the name begins after the mark at column 6.
+    // `… › middle › leaf`: the name begins after the mark at column 4.
     let mut app = leaf();
     let border = row(&mut app, "… › middle › leaf");
 
-    let asked = point(&mut app, MouseKind::Press, 6, border);
+    let asked = point(&mut app, MouseKind::Press, 4, border);
     let parent = Intent::Send(Up::Subscribe {
         session: "top/middle".into(),
         after: None,
@@ -249,10 +249,10 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
 
     assert!(asked.contains(&parent));
     assert_eq!(app.focus(), Focus::Composer);
-    assert!(text(&mut app).contains("─ top › middle "));
+    assert!(text(&mut app).contains("top › middle "));
 
     // The mark before the name and the session's own name list them all.
-    for column in [3, 5, 12, 16] {
+    for column in [1, 3, 10, 14] {
         let mut app = leaf();
         let border = row(&mut app, "… › middle › leaf");
 

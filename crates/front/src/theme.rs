@@ -106,17 +106,11 @@ impl Default for Theme {
             ..plain
         };
 
-        // A person's message stands on its own ground: gray 236 of the 256,
-        // fixed so that a band shows on a terminal of any theme, with bright
-        // white on it so that the text reads on a light terminal too.
-        theme.set(
-            Style::Paper,
-            Look {
-                fg: Some(Color::Index(15)),
-                bg: Some(Color::Index(236)),
-                ..plain
-            },
-        );
+        // Nothing this theme states names a background: the ground is the
+        // terminal's own, so the screen reads on a dark terminal and on a
+        // light one alike, and what ranks one role over another is its ink.
+        // A person's words are heavier than the body they answer.
+        theme.set(Style::Prompt, bold);
         theme.set(Style::Muted, Look::fg(8));
         theme.set(Style::Chrome, Look::fg(8));
         theme.set(Style::Heading, bold);
@@ -146,10 +140,12 @@ impl Default for Theme {
         );
         theme.set(Style::Notice, Look::fg(3));
         theme.set(Style::Fault, Look::fg(1));
+        // The person's cursor is the terminal's own inverse: it needs no
+        // palette entry, so no entry can turn into a slab under it.
         theme.set(
             Style::Selection,
             Look {
-                bg: Some(Color::Index(8)),
+                reverse: true,
                 ..plain
             },
         );
@@ -248,10 +244,17 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_is_plain_in_the_theme_a_file_with_none_wears() {
+    fn a_prompt_is_heavier_than_the_body_in_the_theme_a_file_with_none_wears() {
         let theme = Theme::default();
 
-        assert_eq!(theme.stated(Style::Prompt), Look::default());
+        assert_eq!(theme.stated(Style::Text), Look::default());
+        assert_eq!(
+            theme.stated(Style::Prompt),
+            Look {
+                bold: true,
+                ..Look::default()
+            }
+        );
         assert!(theme.stated(Style::Heading).bold);
         assert!(theme.stated(Style::Strong).bold);
         assert!(theme.stated(Style::Ask).bold);
@@ -262,28 +265,32 @@ mod tests {
         let theme = Theme::default();
         let paper = theme.look(Style::Paper);
 
-        assert_eq!(
-            (paper.fg, paper.bg),
-            (Some(Color::Index(15)), Some(Color::Index(236)))
-        );
+        // The paper names no color of its own: the ground under it is the
+        // terminal's, and what sets the role apart is its ink.
+        assert_eq!((paper.fg, paper.bg), (None, None));
 
-        // A role that names no color is drawn in the paper's.
+        // A role that names no color takes the terminal's on that ground.
         let prompt = theme.ink(Style::Prompt, Some(Style::Paper));
-        assert_eq!(
-            (prompt.fg, prompt.bg),
-            (Some(Color::Index(15)), Some(Color::Index(236)))
-        );
+        assert_eq!((prompt.fg, prompt.bg), (None, None));
 
-        // One that names a color keeps it, on the paper's background.
+        // One that names a color keeps it.
         let code = theme.ink(Style::Code, Some(Style::Paper));
-        assert_eq!(
-            (code.fg, code.bg),
-            (Some(Color::Index(6)), Some(Color::Index(236)))
-        );
+        assert_eq!((code.fg, code.bg), (Some(Color::Index(6)), None));
 
         // A row on no paper is drawn as before: over the colors of text.
         let plain = theme.ink(Style::Prompt, None);
         assert_eq!((plain.fg, plain.bg), (None, None));
+    }
+
+    /// No role of the theme a file with none wears paints a background: the
+    /// ground is always the terminal's own.
+    #[test]
+    fn the_default_theme_names_no_background() {
+        let theme = Theme::default();
+
+        for (style, name) in Style::ROLES {
+            assert_eq!(theme.stated(style).bg, None, "{name}");
+        }
     }
 
     #[test]
@@ -300,11 +307,10 @@ mod tests {
         // A color a role names is its own; one it does not is that of text.
         let muted = theme.look(Style::Muted);
         assert_eq!((muted.fg, muted.bg), (Some(Color::Index(8)), Some(paper)));
+        // Selection takes the colors of text and reverses them.
         let selection = theme.look(Style::Selection);
-        assert_eq!(
-            (selection.fg, selection.bg),
-            (Some(ink), Some(Color::Index(8)))
-        );
+        assert_eq!((selection.fg, selection.bg), (Some(ink), Some(paper)));
+        assert!(selection.reverse);
 
         // A look set is the whole look: the bold a heading had is gone.
         theme.set(Style::Heading, Look::fg(5));

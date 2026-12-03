@@ -137,14 +137,15 @@ fn a_tall_drafts_border_counts_the_rows_it_hides() {
     let shown = |app: &mut App| {
         let screen = text(app);
         let rows: Vec<String> = screen.lines().map(str::to_owned).collect();
-        let border = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
+        let seen: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let border = closes(&seen);
 
         (rows[border].clone(), rows[border + 1..].to_vec())
     };
 
     // A third of six rows shows two: three stand above the window.
     let (edge, rows) = shown(&mut app);
-    assert!(edge.contains("↑ 3"), "{edge}");
+    assert!(edge.contains("↑3"), "{edge}");
     assert_eq!(rows, ["four", "five"]);
 
     // The window follows the caret by a row, and the row under it is counted
@@ -152,14 +153,14 @@ fn a_tall_drafts_border_counts_the_rows_it_hides() {
     press(&mut app, Key::new(Code::Up));
     press(&mut app, Key::new(Code::Up));
     let (edge, rows) = shown(&mut app);
-    assert!(edge.contains("↑ 2 ↓ 1"), "{edge}");
+    assert!(edge.contains("↑2 ↓1"), "{edge}");
     assert_eq!(rows, ["three", "four"]);
 
     // At the first row nothing stands above the window.
     press(&mut app, Key::new(Code::Up));
     press(&mut app, Key::new(Code::Up));
     let (edge, rows) = shown(&mut app);
-    assert!(edge.contains("↓ 3"), "{edge}");
+    assert!(edge.contains("↓3"), "{edge}");
     assert_eq!(rows, ["one", "two"]);
 
     // And down again is the end of the draft.
@@ -167,7 +168,7 @@ fn a_tall_drafts_border_counts_the_rows_it_hides() {
         press(&mut app, Key::new(Code::Down));
     }
     let (edge, rows) = shown(&mut app);
-    assert!(edge.contains("↑ 3"), "{edge}");
+    assert!(edge.contains("↑3"), "{edge}");
     assert_eq!(rows, ["four", "five"]);
 
     // Every row in sight: the border has nothing to count.

@@ -145,7 +145,7 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
     assert_eq!(app.focus(), Focus::Composer);
 
     // The border says the effort that is in force.
-    assert!(text(&mut app).contains(" p · m · low ─"));
+    assert!(border(&mut app).ends_with("p m low"));
 
     // During an active turn, `/name` applies immediately without claiming deferral,
     // while deferred settings like `/effort` announce that they wait for the next request.

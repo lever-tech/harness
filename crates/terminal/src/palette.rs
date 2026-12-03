@@ -182,13 +182,15 @@ mod tests {
             }
 
             // Text has the screen's background, which sets nothing apart; the
-            // selection stood on palette 8, and is underlined so that a paper
-            // row, reversed the same way, still shows it.
+            // selection states its own reverse, and is underlined as well so
+            // that a paper a file sets apart with a background cannot cancel
+            // it. A paper that names no background sets nothing apart.
             let selection = shown.stated(Style::Selection);
             assert!(selection.underline);
-            assert!(!selection.reverse);
+            assert!(selection.reverse);
             assert!(!shown.stated(Style::Text).reverse);
             assert!(!shown.stated(Style::Muted).reverse);
+            assert!(!shown.stated(Style::Paper).reverse);
             assert!(!shown.stated(Style::Paper).underline);
         }
     }
