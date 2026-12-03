@@ -79,7 +79,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "serve",
-        "[--config FILE] [--state-dir DIR] [--listen ADDRESS]",
+        "[--config FILE] [--state-dir DIR] [--listen ADDRESS] [--public-url URL]",
         "carry the daemon's lines over HTTP, on this machine only: web builds include the browser client",
         serve::run,
     ),

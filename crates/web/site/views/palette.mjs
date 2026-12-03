@@ -4,13 +4,6 @@
 
 import { STATE_WORDS } from './sidebar.mjs';
 
-/** The themes a person can pick: the system's, or one of the two always. */
-const THEMES = [
-  ['system', 'follow the system'],
-  ['light', 'light, always'],
-  ['dark', 'dark, always'],
-];
-
 /**
  * The commands that do something with no session on screen: a profile, an
  * effort and where its shells run are what the session the next send makes
@@ -19,7 +12,7 @@ const THEMES = [
 const GLOBAL = new Set(['before', 'profile', 'effort', 'shell']);
 
 /** The commands reached for most, in the order the palette lists them first. */
-const FIRST = ['zoom', 'effort', 'profile', 'theme', 'rewind', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
+const FIRST = ['zoom', 'effort', 'profile', 'appearance', 'rewind', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
 
 function setText(node, value) {
   if (node.textContent !== value) node.textContent = value;
@@ -50,8 +43,11 @@ export class PaletteView {
     this.commands = [];
     this.state = null;
     // What the open palette lists: `commands`, `ask`, `sessions`, `settings`
-    // or `theme`; null while it is closed.
+    // or `appearance`; null while it is closed.
     this.mode = null;
+    // Which setting's values `appearance` is listing, and null while it lists
+    // the settings themselves.
+    this.setting = null;
     this.ask = null;
     this.items = [];
     this.listKey = null;
@@ -95,7 +91,8 @@ export class PaletteView {
 
       if (event.key === 'Escape') {
         event.preventDefault();
-        if (this.backTo !== null) this.open(null, this.backTo);
+        if (this.setting !== null) this.openSetting(null);
+        else if (this.backTo !== null) this.open(null, this.backTo);
         else this.close();
         return;
       }
@@ -165,6 +162,7 @@ export class PaletteView {
 
     this.mode = mode;
     this.ask = ask;
+    this.setting = null;
     this.items = [];
     this.listKey = null;
     this.selected = 0;
@@ -203,6 +201,7 @@ export class PaletteView {
 
     this.mode = null;
     this.ask = null;
+    this.setting = null;
     this.items = [];
     this.listKey = null;
     this.scrolledTo = null;
@@ -225,8 +224,36 @@ export class PaletteView {
   heading() {
     if (this.mode === 'ask') return this.ask?.name ?? '';
     if (this.mode === 'commands') return '';
+    // A setting's values are named by the setting, where its name is what the
+    // filter row says.
+    if (this.setting !== null) return this.setting;
 
     return this.mode;
+  }
+
+  /**
+   * Lists one setting's values, or the settings themselves where `key` is
+   * null. Nothing new is opened: the palette is where a setting is changed,
+   * and this is where it says which of its values it has.
+   */
+  openSetting(key) {
+    this.setting = key;
+    this.items = [];
+    this.listKey = null;
+    this.selected = 0;
+    this.scrolledTo = null;
+    this.dom.paletteQuery.value = '';
+    this.paintHeading();
+    this.renderList();
+
+    const current = this.items.findIndex((row) => row.now === 'now');
+
+    if (current >= 0) {
+      this.selected = current;
+      this.paintSelection();
+    }
+
+    this.dom.paletteQuery.focus();
   }
 
   /**
@@ -312,11 +339,40 @@ export class PaletteView {
       ];
     }
 
-    if (this.mode === 'theme') {
-      const now = this.handlers.themeNow();
+    if (this.mode === 'appearance') {
+      // One row a setting, from what the server says there is: the menu cannot
+      // drift from the settings the server keeps, since it is made of them.
+      const preferences = this.handlers.preferences();
 
-      return THEMES.map(([name, about]) =>
-        item(name, () => this.handlers.onTheme(name), { now: name === now ? 'now' : '', about }),
+      if (!preferences) {
+        return [
+          item('appearance', () => {}, {
+            about: 'this server did not say what it keeps',
+          }),
+        ];
+      }
+
+      const schema = preferences.schema ?? [];
+      const values = preferences.values ?? {};
+
+      if (this.setting !== null) {
+        const setting = schema.find((row) => row.key === this.setting);
+
+        if (!setting) return [];
+
+        return (setting.values ?? []).map((value) =>
+          item(value, () => this.handlers.onPreference(setting.key, value), {
+            now: values[setting.key] === value ? 'now' : '',
+            about: setting.default === value ? 'the default' : '',
+          }),
+        );
+      }
+
+      return schema.map((setting) =>
+        item(setting.key, () => this.openSetting(setting.key), {
+          now: values[setting.key] ?? setting.default ?? '',
+          about: setting.about ?? '',
+        }),
       );
     }
 
@@ -346,7 +402,7 @@ export class PaletteView {
       .map(([name, about]) => item(name, () => this.run(name, null), { now: now[name] ?? '', about }));
     const named = new Set(rows.map((row) => row.name));
     const own = [
-      item('theme', () => this.open(null, 'theme'), { now: this.handlers.themeNow(), about: 'light, dark or the system’s' }),
+      item('appearance', () => this.open(null, 'appearance'), { now: this.handlers.themeNow(), about: 'how a session is titled, the colours, the ground' }),
       item('go to session', () => this.open(null, 'sessions'), { about: 'every session, in the order it is listed' }),
       item('new session', () => this.handlers.onNewSession(), { about: 'a session of the default profile' }),
       item('next session', () => this.handlers.onStepSession('next'), { about: 'the session below this one', key: 'alt+]' }),
@@ -507,7 +563,7 @@ export class PaletteView {
     if (entry === null) return;
 
     const fromCommands = this.mode === 'commands';
-    const opensList = fromCommands && (entry.name === 'theme' || entry.name === 'go to session');
+    const opensList = fromCommands && (entry.name === 'appearance' || entry.name === 'go to session');
 
     if (!opensList) this.close();
     // Whatever this row opens is reached from the commands, where that is

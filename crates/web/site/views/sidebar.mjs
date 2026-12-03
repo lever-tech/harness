@@ -92,6 +92,8 @@ export class SidebarView {
     // The name each session was last listed under, kept while it is away: the
     // text held for a session that left still says which session it is.
     this.names = new Map();
+    // What a row is called by: `name`, `id`, or `opening`.
+    this.titleMode = 'name';
     // Parents the person opened or closed, by id: what they chose wins over
     // the opening a waiting child asks for.
     this.unfolded = new Map();
@@ -530,22 +532,42 @@ export class SidebarView {
     return entry;
   }
 
+  /**
+   * What a row is called by, from the page's settings: the name the session
+   * was given, its id, or how its first prompt begins. A name is what the
+   * terminal shows, so it is what a page shows unless a person says
+   * otherwise.
+   */
+  setTitleMode(mode) {
+    if (mode === 'name' || mode === 'id' || mode === 'opening') this.titleMode = mode;
+  }
+
+  /** A session as the setting names it, and never as an empty row. */
+  titleOf(session) {
+    if (this.titleMode === 'id') return session.id;
+    if (this.titleMode === 'opening') return session.opening || session.name || session.id;
+
+    return session.name;
+  }
+
   /** A row: its title, and the one word of what it wants, or of a draft. */
   paintRow(entry, session, drafts, depth) {
     const drafting = (drafts?.get(session.id)?.draft ?? '') !== '';
     const said = STATE_WORDS[session.attention] ?? '';
     const word = said || (drafting ? 'draft' : '');
 
-    setText(entry.title, session.name);
+    const title = this.titleOf(session);
+
+    setText(entry.title, title);
     setText(entry.word, word);
     entry.word.hidden = word === '';
     entry.row.dataset.state = session.attention || 'idle';
-    entry.row.title = session.summary ? `${session.name} · ${session.summary}` : session.name;
-    // The name is the session's; the word is what it wants, and reads after
+    entry.row.title = session.summary ? `${title} · ${session.summary}` : title;
+    // The title is the session's; the word is what it wants, and reads after
     // it as its description rather than as part of its name.
-    entry.row.setAttribute('aria-label', session.name);
+    entry.row.setAttribute('aria-label', title);
     entry.li.style.setProperty('--d', String(depth));
-    this.names.set(session.id, session.name);
+    this.names.set(session.id, title);
   }
 
   /** The row of what is on screen; the new-session row when nothing is. */
