@@ -10,7 +10,7 @@ use crate::{
 use lh_front::{
     Line,
     border::Part,
-    line::{Style, safe},
+    line::{Style, safe_borrowed},
     width::columns,
 };
 
@@ -49,8 +49,9 @@ impl App {
         let kept = fitting(&action, width).max(1);
 
         action.truncate(kept);
+        // The badge starts with the space that keeps the rule off its first
+        // word, so the widths of `badge` are the widths on the row.
         let held = columns(&badge(&action).text());
-        let join = usize::from(!action.is_empty());
         let mut head: Vec<(Style, String)> = Vec::new();
 
         // Phase takes what the action leaves of the whole width, and stands
@@ -60,7 +61,7 @@ impl App {
             None => true,
             Some(phase) => {
                 head.push((Style::Muted, phase));
-                let fits = join == 0 || columns(&badge(&head).text()) + join + held <= width;
+                let fits = columns(&badge(&head).text()) + held <= width;
 
                 if !fits {
                     head.pop();
@@ -74,7 +75,7 @@ impl App {
         if phase_fits {
             for part in self.runs() {
                 head.push((Style::Muted, part));
-                if columns(&badge(&head).text()) + join + held > room {
+                if columns(&badge(&head).text()) + held > room {
                     head.pop();
                     break;
                 }
@@ -191,19 +192,17 @@ fn fitting(parts: &[(Style, String)], width: usize) -> usize {
         .count()
 }
 
-/// The parts as they stand on the border, one space between, and nothing for
-/// none. A change of style is a boundary of its own, so no cell is spent on
-/// naming one.
+/// The parts as they stand on the border, one space between them and one
+/// before the first, and nothing for none. That first space is what keeps
+/// the rule that fills the row from touching a word of the badge. A change
+/// of style is a boundary of its own, so no cell is spent on naming one.
 fn badge(parts: &[(Style, String)]) -> Line {
     let mut line = Line::default();
 
-    for (index, (style, part)) in parts.iter().enumerate() {
-        let text = match index {
-            0 => safe(part),
-            _ => format!(" {}", safe(part)),
-        };
+    for (style, part) in parts {
+        let shown = safe_borrowed(part);
 
-        line = line.and(*style, text);
+        line = line.and(*style, format!(" {shown}"));
     }
 
     line

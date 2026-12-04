@@ -751,7 +751,7 @@ fn column_at_end(seams: &[Seam], byte: usize) -> usize {
 
 /// Borrow unchanged display text; allocate only when the shared escape policy
 /// needs to replace a control, tab or bidi character.
-pub(crate) fn safe_borrowed(text: &str) -> std::borrow::Cow<'_, str> {
+pub fn safe_borrowed(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().any(text::moves) {
         std::borrow::Cow::Owned(safe(text))
     } else {

@@ -35,7 +35,7 @@ fn a_question_is_whole_before_the_history_and_what_else_stands() {
             "/tmp/lh-nothing-here",
             "",
             "",
-            "root ─y allow n deny",
+            "roo…─ y allow n deny",
             "",
         ]
     );
@@ -326,8 +326,9 @@ fn feedback_wraps_above_the_phase_on_the_border() {
 
     let lines = rows(&mut app, 20, 9);
     assert_eq!(&lines[..2], ["cannot do that here,", "it is too far"]);
-    // The phase is the word alone: the frames are the transcript's.
-    assert_eq!(lines[7], "root ───────thinking", "{lines:?}");
+    // The phase is the word alone: the frames are the transcript's. A space
+    // keeps the rule that fills the row off it.
+    assert_eq!(lines[7], "root ────── thinking", "{lines:?}");
 }
 
 #[test]
@@ -356,27 +357,30 @@ fn the_border_says_a_part_whole_or_not_at_all() {
 
     assert_eq!(
         border(&mut app, 30),
-        format!("root {}fake fake-model", rule(10))
+        format!("root {} fake fake-model", rule(9))
     );
 
     // Where the person is comes before what the session runs on, which is
     // said whole or not at all.
-    assert_eq!(border(&mut app, 20), format!("root {}fake", rule(11)));
-    assert_eq!(border(&mut app, 12), format!("root {}fake", rule(3)));
+    assert_eq!(border(&mut app, 20), format!("root {} fake", rule(10)));
+    assert_eq!(border(&mut app, 12), format!("root {} fake", rule(2)));
 
     // The keys that answer hold the last slot, after both.
     ask_to_run(&mut app, "ls");
     assert_eq!(
         border(&mut app, 31),
-        format!("root {}y allow n deny esc later", rule(2))
+        format!("root {} y allow n deny esc later", rule(1))
     );
+    // The identity keeps its mark where the answers leave it four columns.
     assert_eq!(
         border(&mut app, 30),
-        format!("root {}y allow n deny esc later", rule(1))
+        format!("roo…{} y allow n deny esc later", rule(1))
     );
 
     // What no width holds whole is cut to what names it.
-    assert_eq!(border(&mut app, 12), format!("roo…{}y allow", rule(1)));
+    assert_eq!(border(&mut app, 13), format!("roo…{} y allow", rule(1)));
+    // Too narrow even for that, the answers hold the row alone.
+    assert_eq!(border(&mut app, 12), format!("{} y allow", rule(4)));
 }
 
 #[test]
@@ -428,7 +432,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
 
     assert_eq!(
         border(&mut app, 0),
-        format!("{spent}{}fake m warm 43m", rule(20))
+        format!("{spent}{} fake m warm 43m", rule(19))
     );
     assert_eq!(app.due(0), Some(60_000));
 
@@ -439,7 +443,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     assert!(border(&mut app, 43 * minute - 1).contains("warm 1m"));
     assert_eq!(
         border(&mut app, 43 * minute),
-        format!("{spent}{}fake m cold $0.34", rule(18))
+        format!("{spent}{} fake m cold $0.34", rule(17))
     );
     assert_eq!(app.due(43 * minute), None);
 
@@ -467,10 +471,10 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     // A file lists the parts of the right and their order, and may list
     // none: the cost and the context stand at the left either way.
     for (parts, said) in [
-        (vec![Part::Profile], format!("{spent}{}fake", rule(31))),
+        (vec![Part::Profile], format!("{spent}{} fake", rule(30))),
         (
             vec![Part::Model, Part::Profile],
-            format!("{spent}{}m fake", rule(29)),
+            format!("{spent}{} m fake", rule(28)),
         ),
         (Vec::new(), format!("{spent}{}", rule(35))),
     ] {

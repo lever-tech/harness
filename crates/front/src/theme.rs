@@ -106,11 +106,12 @@ impl Default for Theme {
             ..plain
         };
 
-        // Nothing this theme states names a background: the ground is the
-        // terminal's own, so the screen reads on a dark terminal and on a
+        // No ground this theme states names a background: the screen stands
+        // on the terminal's own, so it reads on a dark terminal and on a
         // light one alike, and what ranks one role over another is its ink.
-        // A person's words are heavier than the body they answer.
-        theme.set(Style::Prompt, bold);
+        // A person's words are the body's, at the body's weight: what they
+        // typed reads as they typed it, and a file that wants it heavier
+        // says so itself.
         theme.set(Style::Muted, Look::fg(8));
         theme.set(Style::Chrome, Look::fg(8));
         theme.set(Style::Heading, bold);
@@ -140,12 +141,14 @@ impl Default for Theme {
         );
         theme.set(Style::Notice, Look::fg(3));
         theme.set(Style::Fault, Look::fg(1));
-        // The person's cursor is the terminal's own inverse: it needs no
-        // palette entry, so no entry can turn into a slab under it.
+        // The person's own mark is a low-glare gray of the terminal's
+        // palette, not its colors reversed: a reversed default is a white
+        // slab on a dark terminal, where the eye already has too much of it.
+        // Entry 8 follows the terminal's theme, as the other roles do.
         theme.set(
             Style::Selection,
             Look {
-                reverse: true,
+                bg: Some(Color::Index(8)),
                 ..plain
             },
         );
@@ -244,17 +247,11 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_is_heavier_than_the_body_in_the_theme_a_file_with_none_wears() {
+    fn a_prompt_is_plain_in_the_theme_a_file_with_none_wears() {
         let theme = Theme::default();
 
         assert_eq!(theme.stated(Style::Text), Look::default());
-        assert_eq!(
-            theme.stated(Style::Prompt),
-            Look {
-                bold: true,
-                ..Look::default()
-            }
-        );
+        assert_eq!(theme.stated(Style::Prompt), Look::default());
         assert!(theme.stated(Style::Heading).bold);
         assert!(theme.stated(Style::Strong).bold);
         assert!(theme.stated(Style::Ask).bold);
@@ -282,14 +279,24 @@ mod tests {
         assert_eq!((plain.fg, plain.bg), (None, None));
     }
 
-    /// No role of the theme a file with none wears paints a background: the
-    /// ground is always the terminal's own.
+    /// No ground of the theme a file with none wears paints a background:
+    /// the screen stands on the terminal's own. The one mark that names one
+    /// is the person's selection, and it is a palette gray rather than the
+    /// terminal's colors reversed into a light slab.
     #[test]
-    fn the_default_theme_names_no_background() {
+    fn the_default_theme_names_a_background_only_for_the_selection() {
         let theme = Theme::default();
 
         for (style, name) in Style::ROLES {
-            assert_eq!(theme.stated(style).bg, None, "{name}");
+            let look = theme.stated(style);
+            let bg = look.bg;
+            let expected = match style {
+                Style::Selection => Some(Color::Index(8)),
+                _ => None,
+            };
+
+            assert_eq!(bg, expected, "{name}");
+            assert!(!look.reverse, "{name}");
         }
     }
 
@@ -307,10 +314,14 @@ mod tests {
         // A color a role names is its own; one it does not is that of text.
         let muted = theme.look(Style::Muted);
         assert_eq!((muted.fg, muted.bg), (Some(Color::Index(8)), Some(paper)));
-        // Selection takes the colors of text and reverses them.
+        // Selection takes the ink of text on its own dark ground, and does
+        // not reverse the terminal's colors.
         let selection = theme.look(Style::Selection);
-        assert_eq!((selection.fg, selection.bg), (Some(ink), Some(paper)));
-        assert!(selection.reverse);
+        assert_eq!(
+            (selection.fg, selection.bg),
+            (Some(ink), Some(Color::Index(8)))
+        );
+        assert!(!selection.reverse);
 
         // A look set is the whole look: the bold a heading had is gone.
         theme.set(Style::Heading, Look::fg(5));

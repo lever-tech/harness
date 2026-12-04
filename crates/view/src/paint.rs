@@ -24,9 +24,11 @@ pub fn paint<K: Copy + Ord>(
         };
         let glyph_width = if glyph.is_empty() { 0 } else { 2 };
         let indent = gutter.saturating_sub(glyph_width);
-        let prefix = format!("{}{glyph}", " ".repeat(indent));
+        // The gutter is spaces and a mark of the tree: already escaped.
+        let mut prefix = " ".repeat(indent);
+        prefix.push_str(glyph);
 
-        let mut line = Line::new(Style::Chrome, &prefix);
+        let mut line = Line::raw(Style::Chrome, prefix);
 
         if let Some(content) = row.line() {
             let content = match marks.get(index).and_then(Option::as_ref) {

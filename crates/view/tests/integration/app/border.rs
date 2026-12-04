@@ -112,6 +112,15 @@ fn the_border_names_no_separator_and_spends_two_glyphs_at_most() {
             // Nor is a cell spent on an animation: the phase is its word.
             assert!(!animated(&row), "{width} {phase:?}: {row}");
 
+            // The rule that fills the row never touches a word of the
+            // right: a space stands between them.
+            let touching = row
+                .chars()
+                .zip(row.chars().skip(1))
+                .any(|(fill, word)| fill == '─' && word.is_alphanumeric());
+
+            assert!(!touching, "{width} {phase:?}: {row}");
+
             // The fill is the frame, and the whole of what a row with
             // nothing cut and nothing hidden needs.
             let spent = glyphs(&row);
