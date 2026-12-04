@@ -122,6 +122,46 @@ test('another server with no token is refused before the request, never after', 
   assert.equal(real.calls.length, 0, 'nothing was sent');
 });
 
+test('a server on this machine is asked with the key its own address carries', async () => {
+  // The app's bundle, opened on the server it started: the `?server=` is a
+  // loopback address whose whole path is the key `lh serve` admits by.
+  const key = 'ztPGuRpaYE--g9ltYsigQvOYuUy2I_MmqqvXr94d9Xw';
+  const world = place(`tauri://localhost/index.html?server=${encodeURIComponent(`http://127.0.0.1:44935/${key}/`)}`);
+  const real = asked();
+  const link = Link.boot({ storage: world.storage, fetch: real.fetch });
+
+  assert.equal(link.base.href, `http://127.0.0.1:44935/${key}/`);
+  assert.equal(link.token, null, 'a key is no bearer');
+  assert.equal(link.sameOrigin(), false, 'the app is no server of its own');
+  assert.equal(link.keyed, true);
+
+  await link.request(link.url('down/abc'), { headers: { accept: 'text/event-stream' } });
+
+  assert.equal(real.calls.length, 1);
+  assert.equal(real.calls[0].url, `http://127.0.0.1:44935/${key}/down/abc`);
+  assert.equal(real.calls[0].init.headers.authorization, undefined, 'the path is the credential');
+});
+
+test('a path that is no key is no credential', async () => {
+  const real = asked();
+  const long = 'a'.repeat(32);
+
+  for (const base of [
+    'https://lh.example.com/workspace/',
+    'https://lh.example.com/k/',
+    `http://127.0.0.1:44935/${'a'.repeat(31)}/`,
+    `http://127.0.0.1:44935/${long}/x/`,
+  ]) {
+    place('tauri://localhost/');
+    const link = new Link({ base: address(base), fetch: real.fetch });
+
+    assert.equal(link.keyed, false, base);
+    assert.throws(() => link.request(`${base}down/abc`, {}), /no token/, base);
+  }
+
+  assert.equal(real.calls.length, 0, 'nothing was sent');
+});
+
 test('a server named in the address is honoured once and then erased', async () => {
   const world = place('https://lh.example.com/?server=https%3A%2F%2Fother.example%2Fk%2F&pair=CODE', {
     storage: { 'lh.link.v1:https://other.example': 'kept.secret' },
