@@ -687,8 +687,11 @@ export class ComposerView {
       else this.dom.draft.focus({ preventScroll: true });
     }
 
+    // An empty draft asks for what it holds: the word the plane says is the
+    // word the person writes there, and an ask that is being answered says what
+    // it wants instead.
     if (!question) {
-      this.dom.draft.placeholder = '';
+      this.dom.draft.placeholder = 'Reply';
       this.dom.approvalQueue.hidden = true;
       return;
     }

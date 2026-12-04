@@ -6,25 +6,32 @@ import { NEW_SESSION } from '../drafts.mjs';
 import { icon } from '../icons.mjs';
 
 /**
- * The rail's own bounds. The floor is the narrowest a row of the roster still
- * reads at; the ceiling is not a width the roster wants but the widest a saved
- * one may be, and the window draws as much of it as it leaves the pane. The
- * split is free: either side can take almost the whole of a wide window, and
- * what is left of the pane is the column that keeps a mark and a draft usable.
+ * The two panes' one floor, in pixels. The rail and the chat are held to the
+ * same width, because both have to stay usable at once: a roster row is a title
+ * and a state word, and the chat is a column of prose with a composer under it.
+ * The frame's own sheet declares the same floor under `--lv-pane-min`, so the
+ * first paint is already the frame the drag would allow, and the rail's ceiling
+ * is whatever leaves the pane beside it this much.
  */
-export const RAIL_MIN = 120;
+export const PANE_MIN = 240;
 export const RAIL_MAX = 4096;
 export const RAIL_DEFAULT = 264;
-
-/** What the pane keeps of a window, however far the rail is pulled. */
-const PANE_ROOM = 0.12;
 
 /** One arrow on the separator: a step you can see, not a hair you cannot. */
 const RAIL_STEP = 16;
 
-/** The widest the rail may be in a window this wide. */
-function railLimit(viewport) {
-  return Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(viewport * (1 - PANE_ROOM))));
+/**
+ * The widest the rail may be in this frame: what the frame draws on is its own
+ * content box, less whatever stands between the panes — the islands gutter —
+ * less the floor the chat keeps. A window too narrow for both floors takes the
+ * floor itself, and the frame's sheet answers the same question the same way.
+ */
+function railLimit(app) {
+  const style = getComputedStyle(app);
+  const room = app.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const gutter = parseFloat(style.columnGap) || 0;
+
+  return Math.max(PANE_MIN, Math.min(RAIL_MAX, Math.round(room - gutter - PANE_MIN)));
 }
 
 /** The attention words that mean the session wants the person. */
@@ -170,7 +177,7 @@ export class SidebarView {
    * pane. What they chose outlives the window that could not show all of it.
    */
   applyRail(px) {
-    this.preferredRail = Math.max(RAIL_MIN, Math.min(px, RAIL_MAX));
+    this.preferredRail = Math.max(PANE_MIN, Math.min(px, RAIL_MAX));
 
     return this.drawRail();
   }
@@ -184,7 +191,7 @@ export class SidebarView {
    * the person set, without a reload.
    */
   drawRail() {
-    const limit = railLimit(window.innerWidth);
+    const limit = railLimit(this.dom.app);
     const rail = Math.min(this.preferredRail, limit);
 
     // A window being dragged reports itself every frame and a drag of the edge
@@ -195,7 +202,7 @@ export class SidebarView {
       this.railLimit = limit;
       this.dom.app.style.setProperty('--rail', `${rail}px`);
       this.dom.railStrip.setAttribute('aria-valuenow', String(rail));
-      this.dom.railStrip.setAttribute('aria-valuemin', String(RAIL_MIN));
+      this.dom.railStrip.setAttribute('aria-valuemin', String(PANE_MIN));
       this.dom.railStrip.setAttribute('aria-valuemax', String(limit));
     }
 
@@ -254,7 +261,7 @@ export class SidebarView {
     // The rail's own bounds are taken first: a step from 472 is the 480 width
     // the rail can be, and not the 488 it cannot, so the end is a width the
     // person can save and not a step that saved nothing.
-    const wanted = Math.max(RAIL_MIN, Math.min(RAIL_MAX, this.rail + step));
+    const wanted = Math.max(PANE_MIN, Math.min(RAIL_MAX, this.rail + step));
     const prev = this.rail;
 
     // The window's own limit, as a drag takes it: a nudge in a window too
