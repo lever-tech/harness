@@ -55,6 +55,9 @@ summary .head,
 
 /* ---- the roster: an icon column at 12-26px, a text column at 32px ---- */
 
+/* A row runs the pane's whole width and ends on both its borders, so it is not
+   floating and takes no corner: a rounded one would read as a second plane
+   inside the pane. */
 #sidebar .new,
 .sessions .row {
   position: relative;
@@ -67,6 +70,7 @@ summary .head,
   font-size: 14px;
   letter-spacing: -0.006em;
   color: var(--lv-muted);
+  border-radius: 0;
 }
 
 #sidebar .new { flex: none; margin-bottom: 8px; }
@@ -141,34 +145,45 @@ summary .head,
 
 /* The way back to the sidebar, and under that a new session: one column, because
    the two are the two things the sidebar's head offered, and the transcript
-   reserves their height rather than standing under them. */
-.corner { display: none; position: absolute; top: 8px; left: 8px; z-index: 2; flex-direction: column; align-items: flex-start; gap: 4px; }
+   reserves their height rather than standing under them.
+   It stands exactly where the head's own controls stood — the same 1px down
+   from the pane's top and the same 2px in from the edge it is drawn against,
+   in the same target — so folding the sidebar moves the way back across the
+   pane and not up or down it, and the two controls under it do not shift. */
+.corner { display: none; position: absolute; top: 1px; left: 2px; z-index: 3; flex-direction: column; align-items: flex-start; gap: 0; }
 #app[data-fold="folded"] .corner { display: flex; }
-.unfold { display: flex; align-items: center; gap: 2px; }
-.unfold:hover .icon { color: var(--lv-ink); background: var(--lv-plane-hover); }
+/* The mark itself, at twice the head's: the way back is the logo, and a logo is
+   read rather than aimed at. The target around it is the head's own 34px. */
+.unfold { display: flex; align-items: center; gap: 6px; height: var(--lv-target); padding: 0 1px; color: var(--lv-muted); }
+.unfold .logo { width: 32px; height: 32px; flex: none; }
+.unfold:hover { color: var(--lv-ink); }
 .unfold .n { color: var(--lv-ask); }
+#new-session-corner { border-radius: var(--lv-r-control); }
 #new-session-corner:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
 
-/* ---- a step to the session either side ----
-   The pair stands in the pane's top corner, against `.latest` in its bottom one,
-   and is the pointer's way to the step the hotkeys and the palette already take:
-   two chevrons on the pane's own ground, so no word of the transcript stands
-   under them. They are drawn while a pointer is on the pane or one of them holds
-   the caret — nothing of them appears at rest — and the phone has no pair: there
-   a swipe is that way. */
-.stepper {
+/* ---- the pane's head: what the connection is doing, and the commands ----
+   It stands in the pane's top corner on the pane's own ground, so no word of
+   the transcript shows through it, and the column keeps its own air above its
+   first word. The commands are where the step either side used to be, and the
+   two things a step said — which session, and which key — live on the keys and
+   in the palette now. */
+.chat-head {
   position: absolute;
-  top: 8px;
+  top: 4px;
   right: 12px;
-  z-index: 2;
+  z-index: 4;
   display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 12px);
   background: var(--lv-pane);
-  opacity: 0;
 }
 
-.stepper .icon { pointer-events: none; }
-main:hover .stepper, .stepper:focus-within { opacity: 1; }
-main:hover .stepper .icon, .stepper:focus-within .icon { pointer-events: auto; }
+.chat-head .icon { border-radius: var(--lv-r-control); }
+
+/* The way to the commands is the chat's head's: the sidebar's own head asks for
+   it only where the sidebar is the page, which is the phone. */
+#sidebar-commands { display: none; }
 
 /* A session with nothing said: the mark in the middle of the page. */
 .empty { display: none; flex: 1; align-items: center; justify-content: center; color: var(--lv-rule-control); }
@@ -205,6 +220,12 @@ main:hover .stepper .icon, .stepper:focus-within .icon { pointer-events: auto; }
    ran under the one unfold, over the pane's own ground. */
 #app[data-fold="folded"] .column { padding-top: 88px; }
 
+/* The top of what is drawn: a hair of nothing for the scroll position to
+   report on. It is never seen and never read out (index.html hides it from a
+   reader), and it stands above the column's own air, so reaching it is reaching
+   the first word on the page. */
+.earlier { height: 1px; }
+
 .window-head { display: flex; gap: 16px; margin-bottom: 24px; color: var(--lv-muted); }
 
 /* None of the page's lists is bulleted: the held prompts, the blocks, a group's
@@ -225,6 +246,7 @@ main:hover .stepper .icon, .stepper:focus-within .icon { pointer-events: auto; }
   max-width: 85%;
   padding: 10px var(--lv-hang);
   background: var(--lv-plane);
+  border-radius: var(--lv-r-inner);
   color: var(--lv-ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -305,6 +327,7 @@ summary > .head { user-select: text; }
   margin: 2px 0 8px;
   padding: 10px 14px;
   background: var(--lv-surface);
+  border-radius: var(--lv-r-inner);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--lv-body);
@@ -422,7 +445,7 @@ summary > .head { user-select: text; }
   scrollbar-width: none;
 }
 
-.spine:hover, .spine:focus-within { width: 300px; background: var(--lv-plane); }
+.spine:hover, .spine:focus-within { width: 300px; background: var(--lv-plane); border-radius: var(--lv-r-inner); }
 
 .spine-tick { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 12px; height: 20px; padding-right: 8px; text-align: left; }
 .spine-bar { flex: none; width: 10px; height: 1px; background: var(--lv-rule-control); }
@@ -444,6 +467,7 @@ summary > .head { user-select: text; }
   padding: 8px 12px;
   transform: translateY(-50%);
   background: var(--lv-plane);
+  border-radius: var(--lv-r-inner);
   color: var(--lv-ink);
   pointer-events: none;
 }
@@ -472,6 +496,7 @@ summary > .head { user-select: text; }
   max-height: 40vh;
   overflow: auto;
   background: var(--lv-plane);
+  border-radius: var(--lv-r-control);
   color: var(--lv-ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -480,7 +505,7 @@ summary > .head { user-select: text; }
 .ask-loads { color: var(--lv-body); }
 
 .attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px var(--lv-hang) 0; list-style: none; }
-.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: var(--lv-target-sm); padding-left: 10px; background: var(--lv-plane); }
+.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: var(--lv-target-sm); padding-left: 10px; background: var(--lv-plane); border-radius: var(--lv-r-control); }
 /* One long name must not lay the chip out on two lines: it ends in an
    ellipsis, and the size and the detach keep their own room beside it. */
 .attachment-name { max-width: 26ch; }
@@ -493,7 +518,7 @@ summary > .head { user-select: text; }
 .mention-item { display: flex; gap: 16px; padding: 4px var(--lv-hang); cursor: pointer; white-space: nowrap; }
 .mention-name { color: var(--lv-body); }
 .mention-about { min-width: 0; color: var(--lv-muted); }
-.mention-item[aria-selected="true"] { background: var(--lv-plane); }
+.mention-item[aria-selected="true"] { background: var(--lv-plane); border-radius: 0; }
 .mention-item[aria-selected="true"] .mention-name { color: var(--lv-ink); }
 /* The row that answers `@` where no file can: it is said, not chosen. */
 .mention-empty { cursor: default; color: var(--lv-muted); }
@@ -522,27 +547,30 @@ summary > .head { user-select: text; }
   white-space: nowrap;
 }
 
-.toolbar .left, .queue { display: flex; align-items: center; min-width: 0; }
+/* What runs on and what it costs stand apart by their own air: a painted `·`
+   between two short words is a third thing to read, and the gap says the same.
+   The row is the target's height, so a chip and a square are on one line. */
+.toolbar .left, .queue { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .toolbar .left { overflow: hidden; }
 .toolbar .grow { min-width: 8px; }
-.sep { color: var(--lv-muted); padding: 0 6px; }
-.sep.tight { padding: 0 6px 0 0; margin-left: -2px; }
 
-.chip { display: flex; align-items: center; max-width: 40vw; height: var(--lv-target); padding: 0 8px; overflow: hidden; white-space: nowrap; }
+.chip { display: flex; align-items: center; gap: 6px; max-width: 40vw; height: var(--lv-target); padding: 0 8px; overflow: hidden; white-space: nowrap; border-radius: var(--lv-r-control); }
 /* A long profile is cut with an ellipsis; what it is set to stays whole. */
 .chip #chip-profile { min-width: 0; }
-.chip #chip-effort, .chip .sep { flex: none; }
+#chip-effort { flex: none; }
 
 .ctx { font-variant-numeric: tabular-nums; }
-.doing { display: flex; gap: 8px; min-width: 0; overflow: hidden; padding: 0 12px; color: var(--lv-body); }
-.doing > span { min-width: 0; }
+
+/* The head's own line: the state word, what just happened and the way back.
+   It belongs to the pane, not to the composer: a draft's row says what the
+   session is at, and a reconnect is not one of the things a prompt is. */
+.doing { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 46vw; overflow: hidden; color: var(--lv-body); }
+.doing > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .doing > span:empty { display: none; }
 /* The state word and the way back are read whole; only the detail gives way. */
-.doing > #connection { flex: none; min-width: auto; overflow: visible; }
+.doing > #connection { flex: none; overflow: visible; }
 .doing > #reconnect { flex: none; }
-.doing > #transport, .doing > #notice { flex: 1 1 auto; }
-/* A `·` between two things said, so three items are not one run-on sentence. */
-.doing > span:not(:empty) ~ span:not(:empty)::before { content: "·"; margin-right: 8px; color: var(--lv-muted); }
+.doing > #transport, .doing > #notice { flex: 0 1 auto; }
 #connection, #nav-connection { color: var(--lv-fault); }
 #app[data-connection="connecting"] :is(#connection, #nav-connection) { color: var(--lv-muted); }
 #transport { color: var(--lv-muted); }
@@ -552,27 +580,34 @@ summary > .head { user-select: text; }
 
 .slot { display: flex; gap: 6px; flex: none; }
 
-.sq { display: grid; place-items: center; width: var(--lv-target); height: var(--lv-target); flex: none; color: var(--lv-muted); }
+/* The one word a turn says of itself in the row: the session's own state,
+   beside the one action that fits it. */
+#phase { padding: 0 10px; color: var(--lv-body); }
+
+.sq { display: grid; place-items: center; width: var(--lv-target); height: var(--lv-target); flex: none; color: var(--lv-muted); border-radius: var(--lv-r-control); }
 .sq:disabled, .sq:disabled:hover { color: var(--lv-rule-control); background: none; }
 #send:disabled, #send:disabled:hover { background: var(--lv-plane-hover); }
 .sq.primary, .sq.primary:hover { background: var(--lv-invert-ground); color: var(--lv-invert-ink); }
 .sq.quiet { background: var(--lv-plane-hover); color: var(--lv-ink); }
-.word { height: var(--lv-target); padding: 0 14px; background: var(--lv-invert-ground); color: var(--lv-invert-ink); white-space: nowrap; }
+.word { height: var(--lv-target); padding: 0 14px; background: var(--lv-invert-ground); border-radius: var(--lv-r-control); color: var(--lv-invert-ink); white-space: nowrap; }
 .word.quiet { background: var(--lv-plane-hover); color: var(--lv-ink); }
 .chip:hover, .sq:hover, .attachment-x:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
 
-/* Back to the latest: the pane's own bottom corner, standing on the dock's
-   top edge, where the spine ends and no words sit under it. */
+/* Back to the latest: centred on the pane, standing on the dock's top edge,
+   directly over the composer it returns to and clear of the spine down the
+   edge. */
 .latest {
   position: absolute;
-  right: 12px;
+  left: 50%;
   bottom: calc(12px + var(--dock-h));
   z-index: 1;
   display: grid;
   place-items: center;
   width: var(--lv-target);
   height: var(--lv-target);
+  transform: translateX(-50%);
   background: var(--lv-plane);
+  border-radius: var(--lv-r-control);
   color: var(--lv-ink);
 }
 
@@ -587,6 +622,8 @@ summary > .head { user-select: text; }
   padding: 8px 0 6px;
 }
 
+/* A palette row runs the plane's whole width and ends on its borders, so it is
+   not floating either: no corner of its own. */
 .pick li {
   display: grid;
   grid-column: 1 / -1;
@@ -598,6 +635,7 @@ summary > .head { user-select: text; }
   white-space: nowrap;
   color: var(--lv-muted);
   cursor: pointer;
+  border-radius: 0;
 }
 
 .pick .name { color: var(--lv-body); font-size: 14px; letter-spacing: -0.006em; }
@@ -656,7 +694,7 @@ summary:hover,
 
 /* Phone: the toolbar keeps the chip and the slot, and every control a thumb
    lands on is a target. */
-  .ctx, #context-sep { display: none; }
+  .ctx { display: none; }
   .attachment { height: var(--lv-target); }
   .attachment-x { width: var(--lv-target); height: var(--lv-target); }
   .queue .sq { width: var(--lv-target); }
@@ -686,7 +724,7 @@ summary:hover,
      default height is its own on a phone: the dock holds no air here, and its
      row is a thumb's target. */
   :root { --lv-target: 44px; --lv-head: 52px; }
-  main { --dock-h: 100px; }
+  main { --dock-h: 102px; }
 
   #app, #app[data-fold="folded"] { grid-template-columns: minmax(0, 1fr); }
   #sidebar { display: none; grid-column: 1; }
@@ -729,11 +767,19 @@ summary:hover,
   .block[data-kind="you"], .block[data-kind="queued"] { margin-right: 0; }
   .md ol, .md ul { padding-left: 20px; }
   .copy-button { opacity: 1; pointer-events: auto; }
-  .dock { padding: 0; }
+  .dock { padding: 4px var(--lv-hang) 8px; }
   .spine { display: none !important; }
-  .stepper { display: none; }
   .pick li { column-gap: 16px; }
   .pick .key { display: none; }
+
+  /* The pane's head is a row of the page here, and only while it has something
+     to say: the commands are the nav row's, and a head with no word in it takes
+     no room from the transcript. */
+  .chat-head { position: static; flex: none; height: auto; padding: 6px 6px 0; max-width: none; }
+  .chat-head .doing { max-width: none; }
+  .chat-head:not(:has(.doing > span:not(:empty))) { display: none; }
+  #chat-commands { display: none; }
+  #sidebar-commands { display: grid; }
 
   .nav { display: flex; align-items: center; height: var(--lv-target); padding: 0 6px; color: var(--lv-muted); }
   .nav button { display: flex; align-items: center; gap: 8px; height: var(--lv-target); padding: 0 10px; }

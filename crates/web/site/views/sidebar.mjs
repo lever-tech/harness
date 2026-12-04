@@ -6,21 +6,25 @@ import { NEW_SESSION } from '../drafts.mjs';
 import { icon } from '../icons.mjs';
 
 /**
- * The rail's own bounds. The floor keeps a row's title worth reading, the
- * ceiling is as wide a roster as anyone wants to scan, and the window keeps
- * this much pane however wide the rail is dragged.
+ * The rail's own bounds. The floor is the narrowest a row of the roster still
+ * reads at; the ceiling is not a width the roster wants but the widest a saved
+ * one may be, and the window draws as much of it as it leaves the pane. The
+ * split is free: either side can take almost the whole of a wide window, and
+ * what is left of the pane is the column that keeps a mark and a draft usable.
  */
-export const RAIL_MIN = 200;
-export const RAIL_MAX = 480;
+export const RAIL_MIN = 120;
+export const RAIL_MAX = 4096;
 export const RAIL_DEFAULT = 264;
-const RAIL_ROOM = 320;
+
+/** What the pane keeps of a window, however far the rail is pulled. */
+const PANE_ROOM = 0.12;
 
 /** One arrow on the separator: a step you can see, not a hair you cannot. */
 const RAIL_STEP = 16;
 
 /** The widest the rail may be in a window this wide. */
 function railLimit(viewport) {
-  return Math.max(RAIL_MIN, Math.min(RAIL_MAX, viewport - RAIL_ROOM));
+  return Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(viewport * (1 - PANE_ROOM))));
 }
 
 /** The attention words that mean the session wants the person. */
@@ -61,6 +65,9 @@ function clampDepth(depth) {
 
 /** A fresh id for a row's word span, which the row names as its description. */
 let rowWords = 0;
+
+/** One column is the page, and the roster is where the pane's draft is held. */
+const NARROW = matchMedia('(max-width: 720px)');
 
 function heldKey(item) {
   return `${item.kind}\u0000${item.session}\u0000${item.name}\u0000${item.text}\u0000${item.open ? '1' : '0'}`;
@@ -142,9 +149,18 @@ export class SidebarView {
     // A narrower window takes the rail in with it, and a wider one draws the
     // width the person chose again: the choice stands under both. On the phone,
     // where the pane is the whole screen and the strip is off it, the width is
-    // left alone.
+    // left alone. A window being dragged reports itself every frame, and each
+    // report asks the page to lay out: the answer is one frame's, so the reports
+    // are gathered into the frame that draws it.
+    let railFrame = 0;
+
     window.addEventListener('resize', () => {
-      if (strip.checkVisibility()) this.drawRail();
+      if (railFrame !== 0) return;
+
+      railFrame = requestAnimationFrame(() => {
+        railFrame = 0;
+        if (strip.checkVisibility()) this.drawRail();
+      });
     });
   }
 
@@ -169,14 +185,21 @@ export class SidebarView {
    */
   drawRail() {
     const limit = railLimit(window.innerWidth);
+    const rail = Math.min(this.preferredRail, limit);
 
-    this.rail = Math.min(this.preferredRail, limit);
-    this.dom.app.style.setProperty('--rail', `${this.rail}px`);
-    this.dom.railStrip.setAttribute('aria-valuenow', String(this.rail));
-    this.dom.railStrip.setAttribute('aria-valuemin', String(RAIL_MIN));
-    this.dom.railStrip.setAttribute('aria-valuemax', String(limit));
+    // A window being dragged reports itself every frame and a drag of the edge
+    // reports itself at the pointer's own pace: what is written is the width
+    // the frame draws, and a frame that draws the same width writes nothing.
+    if (rail !== this.rail || limit !== this.railLimit) {
+      this.rail = rail;
+      this.railLimit = limit;
+      this.dom.app.style.setProperty('--rail', `${rail}px`);
+      this.dom.railStrip.setAttribute('aria-valuenow', String(rail));
+      this.dom.railStrip.setAttribute('aria-valuemin', String(RAIL_MIN));
+      this.dom.railStrip.setAttribute('aria-valuemax', String(limit));
+    }
 
-    return this.rail;
+    return rail;
   }
 
   grabRail(event) {
@@ -519,7 +542,7 @@ export class SidebarView {
     twist.hidden = true;
     twist.append(icon('twist'));
 
-    const entry = { id, li, row, title, word, twist, kids: null, wanted: false };
+    const entry = { id, li, row, title, word, twist, kids: null, wanted: false, painted: '' };
 
     twist.addEventListener('click', () => {
       this.unfolded.set(id, !this.isOpen(entry));
@@ -555,19 +578,27 @@ export class SidebarView {
     const drafting = (drafts?.get(session.id)?.draft ?? '') !== '';
     const said = STATE_WORDS[session.attention] ?? '';
     const word = said || (drafting ? 'draft' : '');
-
     const title = this.titleOf(session);
+    const state = session.attention || 'idle';
+    const summary = session.summary ? `${title} · ${session.summary}` : title;
+    // An exchange redraws the whole list, and a turn streams one a second: a
+    // row that is not saying anything new is not written to at all, so a frame
+    // that changes one session's word touches one node and no other.
+    const key = `${title}\u0000${word}\u0000${state}\u0000${summary}\u0000${depth}`;
 
+    this.names.set(session.id, title);
+    if (key === entry.painted) return;
+
+    entry.painted = key;
     setText(entry.title, title);
     setText(entry.word, word);
     entry.word.hidden = word === '';
-    entry.row.dataset.state = session.attention || 'idle';
-    entry.row.title = session.summary ? `${title} · ${session.summary}` : title;
+    entry.row.dataset.state = state;
+    entry.row.title = summary;
     // The title is the session's; the word is what it wants, and reads after
     // it as its description rather than as part of its name.
     entry.row.setAttribute('aria-label', title);
     entry.li.style.setProperty('--d', String(depth));
-    this.names.set(session.id, title);
   }
 
   /** The row of what is on screen; the new-session row when nothing is. */
@@ -632,7 +663,7 @@ export class SidebarView {
   renderRecovery(state, refusals, drafts, sessions) {
     // On the narrow pane the roster is the visible page: the session still
     // selected behind it holds its draft "here", where the person can see it.
-    const narrow = matchMedia('(max-width: 720px)').matches;
+    const narrow = NARROW.matches;
     const selected = !narrow || this.dom.app.dataset.view === 'conversation' ? state?.selected ?? null : null;
     const known = new Set(Array.isArray(state?.known) ? state.known : []);
     const listed = new Set(sessions ? sessions.map((session) => session.id) : this.rows.keys());

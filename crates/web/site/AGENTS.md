@@ -44,14 +44,16 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      the fold, and the rail dragged to width.
    - `views/transcript.mjs`: prompts as bubbles on the right, replies as
      prose, work as a tree of folds, one telemetry line per turn, the prompt
-     spine, and earlier history on demand. Blocks are reconciled in place, so
-     a focused fold and a selection survive streaming.
+     spine, and the history before the page as the top of the column is
+     reached. Blocks are reconciled in place, so a focused fold and a
+     selection survive streaming.
    - `views/composer.mjs`: the draft and the plane around it: the count in the
      row, the profile and effort chip, attachments, the approval (command,
      note, deny/allow, paging), and the one action slot. Also the
      `@`-mention picker.
    - `views/palette.mjs`: the commands and their asks in columns, in the
-     composer's place.
+     composer's place — and a setting's choices drawn on the page as they are
+     walked, before any of them is taken.
    - `link.mjs`: which server the page talks to and with what credential — its
      own, by cookie, or another one an app named, by the bearer it paired for,
      kept per address so one app holds many servers. No DOM, and no JSON of the
@@ -100,10 +102,12 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   pane's whole height and its scrollbar runs top to bottom. One
   `ResizeObserver` measures the dock and publishes `--dock-h` on the pane; the
   column then ends `--dock-h` and its own step above its content's end,
-  `.latest` stands on `12px + --dock-h`, and the spine centres on what the dock
-  leaves visible. The dock takes no pointer of its own — what it covers is the
-  transcript's to scroll and to select — and the plane inside it takes the
-  pointers that are its own.
+  `.latest` stands centred on the pane at `12px + --dock-h`, over the composer
+  it returns to, and the spine centres on what the dock leaves visible. The
+  dock takes no pointer of its own — what it covers is the transcript's to
+  scroll and to select — and the plane inside it takes the pointers that are
+  its own. That plane paints the ground it stands on rather than leaving it
+  out: a word scrolling under the dock is never read through the composer.
 - **No tree lines.** Indentation says what a row belongs to (`--d` in the
   roster, `.group-children`'s padding in the transcript) and a chevron says
   whether it is open. Nothing draws a stem or a branch beside a row.
@@ -140,22 +144,29 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   `data-layout="islands"` on the root) the same geometry is drawn as panes
   standing *in* that ground, from 721px up: `--lv-island-gap` on every outer
   edge and between the panes, each pane on its own `--lv-rule` edge and
-  `--lv-r-inner` corner, the seam line gone (`#sidebar::after { content: none }`)
-  so no second line sits a pixel inside the first, and the resize response moved
-  onto the edge itself (`border-right-color: --lv-rule-hi`). What shows in the
+  `--lv-r-inner` corner, and the seam line gone (`#sidebar::after { content:
+  none }`) so no second line sits a pixel inside the first. What shows in the
   gaps is the page's own ground — the host's wallpaper under
-  `data-ground="clear"`, where the borders carry the whole separation. The mode
-  is additive and inert below 721px, which is `app.css`'s own breakpoint: there
-  the frame is one column edge to edge and there is nothing to island. A plane
-  (composer, palette) is bounded by a 1px edge on the brand's inner corner
-  (`--lv-rule`, `--lv-r-inner`) rather than by a fill: the shell says no
-  background of its own, so a plane is the ground with a line round it, and two
-  families live inside that. A chip or a control that must read as raised takes
-  the plane fill — an attachment, an ask's payload, the row that is selected.
-  What runs the plane's whole width instead — its field, its notes, its rows —
-  takes no fill at all, so it sits under that line as the ground. A bubble, a
-  run of code, `.latest`, the spine and a swipe's peek keep a flat fill, because
-  each of them stands over words that scroll beneath it.
+  `data-ground="clear"`, where the borders carry the whole separation. In
+  islands the split is the gutter's: the strip takes the whole gap between the
+  two panes — never either pane's border — and draws one thin bar down the
+  middle of it, invisible at rest, the control value under the pointer, ink
+  while it is pulled. In the compact frame the same strip straddles the seam and
+  the pane's own edge line is the affordance, as it always was. The rail's own
+  bounds are free: it may be pulled from 120px to all but the 12% of the window
+  the pane keeps, so either side can take almost the whole of a wide window.
+  The mode is additive and inert below 721px, which is `app.css`'s own
+  breakpoint: there the frame is one column edge to edge and there is nothing
+  to island.
+  A plane (composer, palette) is bounded by a 1px edge on the brand's inner
+  corner (`--lv-rule`, `--lv-r-inner`) over the ground it paints, so it is one
+  opaque thing with a line round it, and two families live inside that. A chip
+  or a control that must read as raised takes the plane fill — an attachment,
+  an ask's payload, the row that is selected. What runs the plane's whole width
+  instead — its field, its notes, its rows — takes no fill at all, so it sits
+  under that line as the ground. A bubble, a run of code, `.latest`, the spine
+  and a swipe's peek keep a flat fill, because each of them stands over words
+  that scroll beneath it.
 - **Motion only on the last work in flight**, and none under
   `prefers-reduced-motion`. The one motion is an arriving answer or thought
   showing a little more of itself as the stream takes its time (`reveal.mjs`),
@@ -168,15 +179,29 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   to face what it opens in the frame it is opened, and no session row, state
   word or edge line moves at all — a session's state is a word (asks, failed,
   working, new, draft).
-- **A session's neighbours are one step, taken three ways.** `alt+[` and
-  `alt+]` step through the list in the order the roster keeps it, the palette's
-  `previous session` / `next session` do the same, and the pane's top-right pair
-  of chevrons is the pointer's way to it. The pair is drawn only where there is
-  another session to go to, on the pane's own ground so no word stands under it,
-  and only while a pointer is on the pane or one of them holds the caret — the
-  phone has no pair, because a swipe is that way there. All three call one
-  function, so the URL (pushed, so back returns), the selection and the caret
-  behave the same whichever way the step was taken, open or folded.
+- **A session's neighbours are one step, and the step is the list's own
+  order.** `alt+↑` and `alt+↓` step through the sessions from wherever the
+  person is, the composer included; `ctrl+shift+←` and `ctrl+shift+→` do the
+  same where the caret is not in a field, so a draft keeps its own word-wise
+  selection; `alt+[` and `alt+]` stay the plain list step; the palette's
+  `previous session` / `next session` call the same function, and the phone's
+  swipe is its own way to it. That function asks `roster::list`'s order — an ask
+  before a fault, a fault before a turn nobody has seen, that before what runs,
+  and the rest by when they last ran — and wraps, so one step past the last
+  session lands on the one that needs a person most. The page keeps no rank of
+  its own: it never orders sessions. The prompt jumps are one modifier further
+  out (`alt+shift+↑` / `alt+shift+↓`) because the session step took `alt+arrow`.
+  Every way in calls one function, so the URL (pushed, so back returns), the
+  selection and the caret behave the same whichever way the step was taken,
+  open or folded. The pointer's way is the palette: the pane's head holds the
+  commands, not a pair of chevrons.
+- **A corner is for what floats.** A thing with a fill or an edge that stands
+  over the page — a prompt's bubble, a run of code, a plane, the composer's own
+  controls, `.latest`, the palette — takes a corner from `tokens.css`: the
+  brand's inner corner, or `--lv-r-control` for a control-sized box. A thing
+  that runs edge to edge and ends on the borders of what holds it — a roster
+  row, a palette row, a mention row — takes none: it is not floating, and a
+  rounded one would read as a second plane inside the pane.
 - **No perpetual teaching.** No hint, tip or placeholder that repeats how to
   operate the page. Operation lives in the palette. State and consequence may
   appear unasked.
@@ -208,9 +233,12 @@ prevented`.
 - `shell.css` `.shell` | brand `GUARDRAILS.md` accessibility floor: an
   interactive boundary is `>= 3:1` | a plane's resting edge is the ground's own
   line (`--lv-rule`), 1.16:1 on the light ground and 1.11:1 on the dark — the
-  value is the owner's choice, not a token short of the contrast; the
-  mitigation is the focused edge, which takes `--lv-rule-control`, measured
-  3.36:1 light and 3.44:1 dark.
+  value is the owner's choice, not a token short of the contrast. The focused
+  edge takes `--lv-rule-hi` (1.28:1 light, 1.32:1 dark) and the plane's fill
+  steps one rung with it, rather than the `--lv-rule-control` 3.36:1 that was
+  measured and read as a lit frame round the whole composer: the owner's
+  decision after seeing it. What carries focus is the fill's step, the edge's
+  step and the caret in the field.
 - `tokens.css` dark rungs | the brand's dark elevation ladder | capped at three,
   `#000` ground to `#111` surface to `#222`, by the owner's settled decision: a
   fourth step is not to be added.

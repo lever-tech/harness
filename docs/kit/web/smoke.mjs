@@ -68,6 +68,29 @@ async function checkComposer(page) {
       document.getElementById('context-fill') === null &&
       /^\\d[\\d.]*k?(\\/\\d[\\d.]*[kM])?$/.test(context.textContent);
   })()`), true, 'the context readout is its count alone, with no bar on the plane');
+
+  // The row separates by its own air: a painted `·` between two short words is a
+  // third thing to read. And what the connection is doing is the pane's head's,
+  // never the composer's.
+  assert.equal(await page.js(`(() => {
+    const bar = document.getElementById('toolbar');
+    return !bar.textContent.includes('·') &&
+      document.getElementById('chip-sep') === null && document.getElementById('context-sep') === null &&
+      !document.getElementById('dock').contains(document.getElementById('connection')) &&
+      !document.getElementById('dock').contains(document.getElementById('transport')) &&
+      document.getElementById('chat-head').contains(document.getElementById('connection'));
+  })()`), true, 'the composer separates by air, and a reconnect is said in the pane\'s head, not in the composer');
+
+  // The history before the page is the scroll position's: a sentinel above the
+  // first block, and no control that asks for it. This conversation begins at
+  // its first prompt, so there is nothing above it and the sentinel is away.
+  assert.equal(await page.js(`(() => {
+    const sentinel = document.getElementById('earlier-sentinel');
+    return document.getElementById('older') === null &&
+      sentinel.hidden && !sentinel.checkVisibility() &&
+      sentinel.parentElement === document.querySelector('#transcript .column') &&
+      sentinel.nextElementSibling === document.getElementById('window-head');
+  })()`), true, 'earlier history is reached by the top of the column, and no control asks for it');
 }
 
 // The dock holds the draft and what is running while a person reads back, and
@@ -91,6 +114,17 @@ async function checkPinned(page) {
         dock.top < frame.bottom && Math.abs(dock.bottom - frame.bottom) <= 1,
       draft: shown('draft'), stop: shown('stop'), send: shown('send'),
       phase: shown('phase'), latest: shown('latest'),
+      // The way back sits over the composer it returns to: centred on the
+      // plane, standing on the dock's top edge, and inside the pane.
+      centred: (() => {
+        const back = document.getElementById('latest').getBoundingClientRect();
+        const shell = document.getElementById('composer-shell').getBoundingClientRect();
+        const dock = document.getElementById('dock').getBoundingClientRect();
+        const pane = document.getElementById('conversation-pane').getBoundingClientRect();
+        return Math.abs((back.left + back.right) / 2 - (shell.left + shell.right) / 2) <= 1 &&
+          back.bottom <= dock.top + 1 && back.bottom >= dock.top - 24 &&
+          back.left >= pane.left && back.right <= pane.right;
+      })(),
     };
   })()`);
 
@@ -101,6 +135,7 @@ async function checkPinned(page) {
   assert.equal(pinned.send, false, 'and Send shares its place, so it is not drawn beside it');
   assert.equal(pinned.phase, true, 'the phase stays in reach away from the tail');
   assert.equal(pinned.latest, true, 'the way back to the latest is above the dock');
+  assert.equal(pinned.centred, true, 'and it is centred over the composer, on the dock\'s top edge');
 
   const before = await page.js('document.getElementById("transcript").scrollTop');
   await page.click('#draft');
@@ -162,6 +197,7 @@ async function checkDock(page) {
 
   assert.equal(tail.read, true, 'the conversation holds something to read at its end');
   assert.equal(tail.clean, true, 'scrolled to the bottom, the last of the turn ends clear of the dock');
+
 }
 
 // The roster scrolls with no scrollbar of its own: a thumb would stand in the
@@ -235,25 +271,46 @@ async function checkMarkdown(page) {
   })()`), true, 'Markdown uses native structure and never executes or loads transcript markup');
 }
 
-// The composer is the page's own ground with a plane's edge round it: a 1px
-// line and the brand's inner corner, and no fill of its own.
+// The composer is a plane: the ground painted rather than left out, a 1px line
+// and the brand's inner corner — and one rung up the surface ladder, edge and
+// all, while it holds the caret.
 async function checkShell(page) {
-  const shell = await page.js(`(() => {
+  const read = () => page.js(`(() => {
     const style = getComputedStyle(document.querySelector('.shell'));
     return {
       ground: getComputedStyle(document.body).backgroundColor,
       background: style.backgroundColor,
+      border: style.borderTopColor,
       sides: [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth],
       line: style.borderTopStyle,
       radius: style.borderTopLeftRadius,
     };
   })()`);
 
-  assert.deepEqual(shell.sides, ['1px', '1px', '1px', '1px'], 'the composer stands on a 1px edge, on all four sides');
-  assert.equal(shell.line, 'solid', 'the edge is a line, not a shadow');
-  assert.ok(parseFloat(shell.radius) > 0, "the edge takes the brand's inner corner");
-  assert.ok(shell.background === 'rgba(0, 0, 0, 0)' || shell.background === shell.ground,
-    "the shell carries no fill of its own: the page's ground shows through it");
+  // A session that was just made leaves the caret in its prompt, and a plane
+  // holding the caret is the raised one: the plane at rest is the one nothing
+  // of this page holds.
+  await page.js(`document.activeElement.blur()`);
+
+  const rest = await read();
+
+  assert.deepEqual(rest.sides, ['1px', '1px', '1px', '1px'], 'the composer stands on a 1px edge, on all four sides');
+  assert.equal(rest.line, 'solid', 'the edge is a line, not a shadow');
+  assert.ok(parseFloat(rest.radius) > 0, "the edge takes the brand's inner corner");
+  assert.equal(rest.background, rest.ground, 'the composer paints the ground it stands on');
+  assert.equal(/^rgb\(/.test(rest.background), true,
+    'and paints it whole: no word of the transcript is ever read through the composer');
+
+  await page.click('#draft');
+  const held = await read();
+
+  await page.js(`document.getElementById('transcript').focus({preventScroll:true})`);
+
+  assert.notEqual(held.background, rest.background, 'the plane steps up one rung while it holds the caret');
+  assert.notEqual(held.border, rest.border, 'and its edge steps with it');
+  assert.equal(/^rgb\(/.test(held.background), true, 'the raised fill is opaque too');
+  assert.equal(await page.js(`getComputedStyle(document.getElementById('draft')).outlineStyle`), 'none',
+    'and the field inside it draws no frame of its own');
 }
 
 // The frame the person chose: compact is one ground edge to edge, and islands
@@ -318,6 +375,40 @@ async function checkIslands(page) {
   assert.equal(await frame().then(now => now.layout), 'compact', 'and the frame it had comes back when the choice does');
   assert.equal(await page.js(`matchMedia('(max-width: 720px)').matches`), false,
     'this check is the desktop frame; the phone has one column and nothing to island');
+
+  // The split lives where the frame says it does: straddling the seam while the
+  // panes are one ground, and in the gutter between them while they are islands
+  // — never on either pane's border, and with a bar to aim at only where there
+  // is a gutter to draw it in.
+  const split = await page.js(`(() => {
+    const strip = document.getElementById('rail-strip');
+    const read = () => {
+      const box = strip.getBoundingClientRect();
+      const side = document.getElementById('sidebar').getBoundingClientRect();
+      const pane = document.getElementById('conversation-pane').getBoundingClientRect();
+      const bar = getComputedStyle(strip, '::before');
+      return {
+        left: Math.round(box.left), right: Math.round(box.right),
+        gutter: [Math.round(side.right), Math.round(pane.left)],
+        cursor: getComputedStyle(strip).cursor,
+        bar: bar.content, opacity: bar.opacity,
+      };
+    };
+    const compact = read();
+    document.documentElement.dataset.layout = 'islands';
+    const islands = read();
+    delete document.documentElement.dataset.layout;
+    return {compact, islands};
+  })()`);
+
+  assert.equal(split.compact.left < split.compact.gutter[0] && split.compact.right > split.compact.gutter[0], true,
+    'the compact frame pulls the edge the panes meet on');
+  assert.deepEqual([split.compact.cursor, split.compact.bar], ['col-resize', 'none'],
+    'and says so with the split cursor, drawing no bar where the pane\'s own line is the affordance');
+  assert.deepEqual([split.islands.left, split.islands.right], split.islands.gutter,
+    'islands puts the hit area in the gutter between the two borders, not on either one');
+  assert.deepEqual([split.islands.cursor, split.islands.bar, split.islands.opacity], ['col-resize', '""', '0'],
+    'and draws one bar down the middle of it, unseen until a pointer or the caret is on it');
 }
 
 // Folded, the pane's corner holds the two controls the sidebar's head held, the
@@ -342,10 +433,45 @@ async function checkCorner(page) {
   assert.deepEqual(await corner(), {fold:'open', drawn:false, fresh:false, under:false, mark:null, row:'true'},
     'the open pane draws no corner, and the new-session row carries the mark');
 
+  // The fold's own place, read while it is on the page: how far down the head
+  // its target stands and how far in from the edge the pane ends on.
+  const held = await page.js(`(() => {
+    const fold = document.getElementById('sidebar-fold').getBoundingClientRect();
+    const head = document.getElementById('sidebar').getBoundingClientRect();
+    return {
+      top: Math.round(fold.top - head.top),
+      inset: Math.round(head.right - fold.right),
+      size: [Math.round(fold.width), Math.round(fold.height)],
+    };
+  })()`);
+
   await page.click('#sidebar-fold');
   await page.wait(`document.getElementById('app').dataset.fold === 'folded'`);
   assert.deepEqual(await corner(), {fold:'folded', drawn:true, fresh:true, under:true, mark:'true', row:'true'},
     'folded, the pane draws the way back with a new session under it, and the new session is the one marked');
+
+  // The way back stands exactly where the fold stood: the same air down from
+  // the top, the same inset from the edge it holds, the same target — so the
+  // fold moves across the pane and nothing under it shifts. What it draws is
+  // the mark itself, at twice the head's.
+  const wayBack = await page.js(`(() => {
+    const back = document.getElementById('unfold').getBoundingClientRect();
+    const pane = document.getElementById('conversation-pane').getBoundingClientRect();
+    const logo = document.querySelector('#unfold .logo').getBoundingClientRect();
+    const mark = document.querySelector('#sidebar > .head .mark');
+    return {
+      top: Math.round(back.top - pane.top),
+      inset: Math.round(back.left - pane.left),
+      size: [Math.round(back.width), Math.round(back.height)],
+      logo: [Math.round(logo.width), Math.round(logo.height)],
+      mark: mark === null ? null : getComputedStyle(mark).width,
+    };
+  })()`);
+
+  assert.deepEqual([wayBack.top, wayBack.inset, wayBack.size], [held.top, held.inset, held.size],
+    'the way back stands where the fold stood: same air from the top, same inset, same target');
+  assert.deepEqual([wayBack.logo, wayBack.mark], [[32, 32], '16px'],
+    'and it draws the logo itself, at twice the head\'s mark');
   const mark = await page.js(`(() => {
     const fresh = getComputedStyle(document.getElementById('new-session-corner'));
     return {fill: fresh.backgroundColor, row: getComputedStyle(document.getElementById('new-session-open')).backgroundColor};
@@ -361,8 +487,9 @@ async function checkCorner(page) {
 
 // The rail: the width the person drags, the width that is saved for it, the
 // width a narrow window takes in, and the width a wider one draws again. The
-// drag is a thumb's, since the strip captures the pointer and only touch keeps
-// that capture: an injected mouse move goes to whatever stands under it.
+// split is free — either side can take almost the whole of a wide window — and
+// the drag is a thumb's, since the strip captures the pointer and only touch
+// keeps that capture: an injected mouse move goes to whatever stands under it.
 async function checkRail(page) {
   const edge = () => page.js(`(() => {
     const box = document.getElementById('rail-strip').getBoundingClientRect();
@@ -383,8 +510,8 @@ async function checkRail(page) {
     };
   })()`);
 
-  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:480, saved:null, dragging:null, cursor:'auto'},
-    'the rail opens on the width the sheet declares, with nothing saved for it');
+  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:1056, saved:null, dragging:null, cursor:'auto'},
+    'the rail opens on the width the sheet declares, with nothing saved for it, and may grow to all but the pane\'s sliver');
 
   await page.emulate(true);
 
@@ -393,45 +520,43 @@ async function checkRail(page) {
   const grab = await edge();
   await page.touch({type:'touchStart', x:grab.x, y:grab.y});
   await page.touch({type:'touchMove', x:grab.x + 80, y:grab.y});
-  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:480, saved:null, dragging:'true', cursor:'ew-resize'},
+  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:1056, saved:null, dragging:'true', cursor:'col-resize'},
     'the width follows the pointer, and the page is the drag until it is let go');
   await page.touch({type:'touchEnd'});
-  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:480, saved:'344', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:1056, saved:'344', dragging:null, cursor:'auto'},
     'letting go saves the width it landed on');
 
-  // Dragged past what the window holds, the rail stops at its own ceiling.
+  // Dragged past what the window holds, the rail stops at the ceiling the pane
+  // leaves it, and saves the width the person asked for: a wider window draws
+  // that width, so the choice outlives the window that could not show it.
   const far = await edge();
   await page.touch({type:'touchStart', x:far.x, y:far.y});
-  await page.touch({type:'touchMove', x:far.x + 400, y:far.y});
+  await page.touch({type:'touchMove', x:far.x + 850, y:far.y});
   await page.touch({type:'touchEnd'});
-  assert.deepEqual(await rail(), {drawn:'480px', shown:true, column:480, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
-    'a drag past the ceiling stops at it, and the width it stopped on is the width saved');
+  assert.deepEqual(await rail(), {drawn:'1056px', shown:true, column:1056, now:'1056', max:1056, saved:'1194', dragging:null, cursor:'auto'},
+    'a drag past the ceiling stops at it, and the width it asked for is the width saved');
 
   // A narrow window draws as much of the chosen width as it leaves the pane,
   // and saves nothing: the wider choice stands under it, and a wider window
   // draws it again with no reload.
   await page.resize(730, 900);
-  assert.deepEqual(await rail(), {drawn:'410px', shown:true, column:410, now:'410', max:410, saved:'480', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'642px', shown:true, column:642, now:'642', max:642, saved:'1194', dragging:null, cursor:'auto'},
     'a narrow window takes the rail in, and the width saved is still the person\'s');
   await page.resize(1200, 900);
-  assert.deepEqual(await rail(), {drawn:'480px', shown:true, column:480, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'1056px', shown:true, column:1056, now:'1056', max:1056, saved:'1194', dragging:null, cursor:'auto'},
     'widening the window draws the width the person chose again');
 
-  // The arrows walk the edge a step, and a step that lands on the ceiling is
-  // the ceiling: drawn, and saved as what it drew.
+  // The arrows walk the edge a step, and the step is saved.
   await page.js(`document.getElementById('rail-strip').focus()`);
   await page.press('ArrowLeft', 0, 'ArrowLeft');
-  assert.deepEqual(await rail(), {drawn:'464px', shown:true, column:464, now:'464', max:480, saved:'464', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'1040px', shown:true, column:1040, now:'1040', max:1056, saved:'1040', dragging:null, cursor:'auto'},
     'an arrow walks the edge a step, and the step is saved');
+
   const near = await edge();
   await page.touch({type:'touchStart', x:near.x, y:near.y});
   await page.touch({type:'touchMove', x:near.x + 8, y:near.y});
   await page.touch({type:'touchEnd'});
-  assert.equal((await rail()).drawn, '472px', 'the drag leaves the edge a step short of its ceiling');
-  await page.js(`document.getElementById('rail-strip').focus()`);
-  await page.press('ArrowRight', 0, 'ArrowRight');
-  assert.deepEqual(await rail(), {drawn:'480px', shown:true, column:480, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
-    'a step from 472 lands on the 480 ceiling, and the width saved is the ceiling it drew');
+  assert.equal((await rail()).drawn, '1048px', 'a drag moves the edge one more step');
 
   // A capture that goes without the pointer being lifted ends the drag at its
   // one exit: the page keeps neither the drag nor its cursor, and the width it
@@ -454,10 +579,10 @@ async function checkRail(page) {
   // now: nothing after this one belongs to the strip.
   await page.touch({type:'touchMove', x:lost.x - 60, y:lost.y});
   await page.wait('document.getElementById("app").dataset.resizing === undefined');
-  assert.deepEqual(await rail(), {drawn:'440px', shown:true, column:440, now:'440', max:480, saved:'440', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'1008px', shown:true, column:1008, now:'1008', max:1056, saved:'1008', dragging:null, cursor:'auto'},
     'a capture lost mid-drag ends the drag there, and the width it landed on is saved');
   await page.touch({type:'touchEnd'});
-  assert.deepEqual(await rail(), {drawn:'440px', shown:true, column:440, now:'440', max:480, saved:'440', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'1008px', shown:true, column:1008, now:'1008', max:1056, saved:'1008', dragging:null, cursor:'auto'},
     'and the pointer that lifted after it moves nothing');
 
   // The fold takes the strip off the page under a drag: the drag is the
@@ -469,11 +594,11 @@ async function checkRail(page) {
   await page.wait(`document.getElementById('app').dataset.fold === 'folded'`);
   await page.touch({type:'touchEnd'});
   await page.wait('document.getElementById("app").dataset.resizing === undefined');
-  assert.deepEqual(await rail(), {drawn:'480px', shown:false, column:null, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'1048px', shown:false, column:null, now:'1048', max:1056, saved:'1048', dragging:null, cursor:'auto'},
     'the fold takes the edge off the page mid-drag, and lifting the pointer saves the width it landed on');
   await page.press('b', 2, 'KeyB');
   await page.wait(`document.getElementById('app').dataset.fold === 'open'`);
-  assert.deepEqual(await rail(), {drawn:'480px', shown:true, column:480, now:'480', max:480, saved:'480', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'1048px', shown:true, column:1048, now:'1048', max:1056, saved:'1048', dragging:null, cursor:'auto'},
     'and the rail comes back at that width, with no drag under it');
 
   await page.emulate(false);
@@ -484,8 +609,46 @@ async function checkRail(page) {
     await page.pointer('mousePressed', reset.x, reset.y, {button:'left', clickCount, buttons:1});
     await page.pointer('mouseReleased', reset.x, reset.y, {button:'left', clickCount});
   }
-  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:480, saved:'264', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:1056, saved:'264', dragging:null, cursor:'auto'},
     'a double-click on the edge goes back to the width the page opens on, and saves it');
+}
+
+// Walking `appearance` shows the page as it would be: the choice under the
+// caret or the pointer is drawn on the root, and leaving the list without taking
+// one puts the page back. The clear ground is a desktop host's, so a browser tab
+// is never offered it.
+async function checkAppearance(page) {
+  await page.click('#chat-commands');
+  await page.wait(paletteOpen);
+  await fill(page, 'palette-query', 'appearance');
+  await page.wait(`document.querySelector('#pal-opt-0') !== null`);
+  await page.click('#pal-opt-0');
+  await page.wait(`${paletteOpen} && document.getElementById('palette-heading').textContent === 'appearance'`);
+
+  // The setting's values, reached from the list of settings.
+  await page.js(`[...document.querySelectorAll('#palette-list .palette-item')]
+    .find(item => item.querySelector('.name').textContent === 'layout').click()`);
+  await page.wait(`document.getElementById('palette-heading').textContent === 'layout'`);
+  await page.press('ArrowDown', 0, 'ArrowDown');
+  await page.wait(`document.documentElement.dataset.layout === 'islands'`);
+  assert.equal(await page.js(`document.documentElement.dataset.layout`), 'islands',
+    'a choice walked by the caret is drawn on the page as if it were the choice made');
+  assert.equal(await page.js(`localStorage.getItem('lh.layout.v1')`), null,
+    'and nothing of the walk is written down');
+
+  // Escape goes back to the settings, and the page it put on goes with it.
+  await page.press('Escape', 0, 'Escape');
+  await page.wait(`document.getElementById('palette-heading').textContent === 'appearance'`);
+  assert.equal(await page.js(`document.documentElement.dataset.layout ?? ''`), '',
+    'leaving the list without taking a value puts the page back');
+
+  await page.js(`[...document.querySelectorAll('#palette-list .palette-item')]
+    .find(item => item.querySelector('.name').textContent === 'ground').click()`);
+  await page.wait(`document.getElementById('palette-heading').textContent === 'ground'`);
+  assert.deepEqual(await page.js(`[...document.querySelectorAll('#palette-list .palette-item .name')].map(name => name.textContent)`),
+    ['solid'], 'the browser is offered the painted ground and not the clear one');
+  await page.click('#palette-close');
+  await page.wait(`!(${paletteOpen})`);
 }
 
 async function exercise({direct, viaProxy, drop, finish, finishCall, requests, owner}) {
@@ -510,8 +673,14 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await checkRail(desktop);
   await checkViewport(desktop);
   assert.equal(await desktop.js(`document.querySelectorAll(${JSON.stringify(roster)}).length`), 0);
-  assert.equal(await desktop.js(`document.getElementById('session-stepper').hidden`), true,
-    'one session has no neighbour, so the pane draws no step to one');
+  assert.equal(await desktop.js(`(() => {
+    const head = document.getElementById('chat-head');
+    const pane = document.getElementById('conversation-pane').getBoundingClientRect();
+    const box = head.getBoundingClientRect();
+    return head.checkVisibility() && document.getElementById('chat-commands').checkVisibility() &&
+      document.getElementById('session-prev') === null && document.getElementById('session-next') === null &&
+      box.right <= pane.right && box.right > pane.right - 24 && box.top >= pane.top;
+  })()`), true, 'the pane\'s head holds the commands in its top-right corner, and no step pair is a control of the page');
   await fill(desktop, 'draft', 'A single handheld prompt');
   await desktop.wait(enable('send'));
   await desktop.click('#send');
@@ -1239,7 +1408,7 @@ try {
 
   // The palette, its best match the row on the filter.
   const paletteRun = async name => {
-    await wide.click('#sidebar-commands');
+    await wide.click('#chat-commands');
     await wide.wait(paletteOpen);
     await fill(wide, 'palette-query', name);
     await wide.wait(`document.querySelector('#pal-opt-0') !== null`);
@@ -1315,7 +1484,7 @@ try {
 
   // A command that asks opens on what the session has now, and the choice
   // made runs: the effort chosen is the one the chip says.
-  await wide.click('#sidebar-commands');
+  await wide.click('#chat-commands');
   await wide.wait(paletteOpen);
   await fill(wide, 'palette-query', 'effort');
   await wide.click('#pal-opt-0');
@@ -1326,9 +1495,13 @@ try {
   await wide.js(`${effortRows}.find(item => item.querySelector('.name').textContent === 'max').click()`);
   await wide.wait(`!(${paletteOpen}) && document.getElementById('chip-effort').textContent.endsWith('max')`);
 
+  // ── The appearance menu: what a walk shows, and what it does not offer ──
+  stage = 'appearance preview';
+  await checkAppearance(wide);
+
   // ── A title that is the way to the sessions, and the sessions themselves ──
   stage = 'session switcher';
-  await wide.click('#sidebar-commands');
+  await wide.click('#chat-commands');
   await wide.wait(paletteOpen);
   await fill(wide, 'palette-query', 'go to session');
   await wide.click('#pal-opt-0');
@@ -1428,22 +1601,22 @@ try {
   assert.equal(many.end, true, 'the page was reading the end');
   assert.ok(many.at[0] < 0, 'and the first prompt it wrote is behind');
 
-  await wide.press('ArrowUp', 1);
+  await wide.press('ArrowUp', 9);
   await settle();
   const tailUp = await wide.js(promptLine);
   assert.ok(Math.abs(tailUp.at[2] - 48) <= 8 && tailUp.at[1] < 0,
     'Alt+Up puts the prompt the page was reading the answer of first in what is read');
-  await wide.press('ArrowUp', 1);
+  await wide.press('ArrowUp', 9);
   await settle();
-  await wide.press('ArrowUp', 1);
+  await wide.press('ArrowUp', 9);
   await settle();
   const firstAgain = await wide.js(promptLine);
   assert.ok(Math.abs(firstAgain.at[0] - 48) <= 8, 'and again to the first prompt it wrote');
-  await wide.press('ArrowUp', 1);
+  await wide.press('ArrowUp', 9);
   await settle();
   const noFurther = await wide.js(promptLine);
   assert.ok(Math.abs(noFurther.at[0] - 48) <= 8, 'where a jump further up stays');
-  await wide.press('ArrowDown', 1);
+  await wide.press('ArrowDown', 9);
   await settle();
   const downOne = await wide.js(promptLine);
   assert.ok(Math.abs(downOne.at[1] - 48) <= 8 && downOne.at[0] < 0,
@@ -1456,13 +1629,13 @@ try {
   await settle();
   const paletteNext = await wide.js(promptLine);
   assert.ok(Math.abs(paletteNext.at[1] - 48) <= 8, 'and the other way round');
-  await wide.press('ArrowDown', 1);
+  await wide.press('ArrowDown', 9);
   await settle();
-  await wide.press('ArrowDown', 1);
+  await wide.press('ArrowDown', 9);
   await settle();
   const past = await wide.js(promptLine);
   assert.ok(Math.abs(past.at[2] - 48) <= 8 && past.at[1] < 0, 'and down to the last prompt it wrote');
-  await wide.press('ArrowDown', 1);
+  await wide.press('ArrowDown', 9);
   await settle();
   const pastMore = await wide.js(promptLine);
   assert.ok(Math.abs(pastMore.at[2] - 48) <= 8, 'where a jump further down stays');
@@ -1502,18 +1675,45 @@ try {
   })()`).then(pair => pair.now === pair.next), true, 'Alt+] opens the session after this one');
   await wide.press('[', 1, 'BracketLeft');
   await wide.wait(`${active}?.dataset.session === ${JSON.stringify(before)}`);
+
+  // Alt+arrow is the same step from anywhere, the composer included: another
+  // session asking is exactly what a person writing in this one wants to reach.
+  const ranked = await wide.js(`Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session)`);
+  await wide.js(`document.getElementById('draft').focus()`);
+  await wide.press('ArrowDown', 1);
+  await wide.wait(`${active}?.dataset.session !== ${JSON.stringify(before)}`);
   assert.deepEqual(await wide.js(`(() => {
-    const pair = document.getElementById('session-stepper');
-    const box = pair.getBoundingClientRect();
-    const pane = document.getElementById('conversation-pane').getBoundingClientRect();
-    return {
-      drawn: !pair.hidden && pair.checkVisibility(),
-      inside: box.left >= pane.left && box.right <= pane.right && box.top >= pane.top && box.bottom <= pane.bottom,
-      named: document.getElementById('session-prev').title !== '' && document.getElementById('session-next').title !== '',
-      sizes: [Math.round(box.width), Math.round(box.height)],
-    };
-  })()`), {drawn:true, inside:true, named:true, sizes:[68, 34]},
-  'the pane draws the step either side inside it, both named, on the pointer target');
+    const ids = Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session);
+    const now = document.querySelector(${JSON.stringify(roster + '[aria-current=true]')}).dataset.session;
+    return {now, want: ids[(ids.indexOf(${JSON.stringify(before)}) + 1) % ids.length]};
+  })()`).then(pair => pair.now === pair.want), true,
+  'Alt+Down takes the next session the list ranks, from the composer itself');
+  await wide.press('ArrowUp', 1);
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(before)}`);
+  assert.equal(await wide.js('document.activeElement.id'), 'draft',
+    'and the caret stays in the prompt it was written in');
+
+  // One step past the last session wraps to the first, which is where a person
+  // is needed fastest: the list is the owner's own rank.
+  await wide.js(`document.querySelectorAll(${JSON.stringify(roster)})[document.querySelectorAll(${JSON.stringify(roster)}).length - 1].click()`);
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(ranked[ranked.length - 1])}`);
+  await wide.press('ArrowDown', 1);
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(ranked[0])}`);
+  assert.equal(await wide.js(active + '.dataset.session'), ranked[0],
+    'the step past the last session lands on the first, so it wraps to what needs a person most');
+
+  // Ctrl+Shift+arrow is the same step where the page is not taking a field's
+  // keys: a draft keeps it for choosing words.
+  await wide.js(`document.getElementById('draft').focus()`);
+  await wide.press('ArrowRight', 10, 'ArrowRight');
+  await wide.press('ArrowLeft', 10, 'ArrowLeft');
+  assert.equal(await wide.js(active + '.dataset.session'), ranked[0],
+    'a draft keeps Ctrl+Shift+arrow for its own words');
+  await wide.js(`document.getElementById('transcript').focus({preventScroll:true})`);
+  await wide.press('ArrowRight', 10, 'ArrowRight');
+  await wide.wait(`${active}?.dataset.session !== ${JSON.stringify(ranked[0])}`);
+  assert.equal(await wide.js(active + '.dataset.session'), ranked[1],
+    'and the page takes it as the step to the next session');
 
   await wide.press('/', 0, 'Slash');
   assert.equal(await wide.js('document.activeElement.id'), 'draft', 'a bare slash puts the caret in the prompt');

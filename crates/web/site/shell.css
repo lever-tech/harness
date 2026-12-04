@@ -75,9 +75,15 @@ code, pre {
   --lv-plane-hover: color-mix(in srgb, var(--lv-rule) 88%, transparent);
 }
 
+/* A plane paints itself, so it cannot be the transparent ground there: it takes
+   the surface a bubble takes, one rung up while it holds the caret. */
+:root[data-ground="clear"] .shell { background: var(--lv-surface); }
+:root[data-ground="clear"] .shell:focus-within { background: var(--lv-surface-hi); }
+
 /* ---- frame: an edge-to-edge ground with one rail in it ---- */
 
 #app {
+  position: relative;
   display: grid;
   grid-template-columns: var(--rail, var(--lv-rail)) minmax(0, 1fr);
   height: 100dvh;
@@ -98,17 +104,22 @@ code, pre {
 
 #app[data-fold="folded"] { grid-template-columns: 0 minmax(0, 1fr); }
 #app[data-fold="folded"] #sidebar { display: none; }
+#app[data-fold="folded"] #rail-strip { display: none; }
 
 /* While a drag holds the rail, the whole page is the drag: nothing takes a
-   caret, and whatever the pointer crosses says ew-resize and not what it
-   usually means. The width itself is one property, written on #app so the
-   default the sheet declares stays underneath it. */
-#app[data-resizing="true"], #app[data-resizing="true"] * { cursor: ew-resize; user-select: none; }
+   caret, and whatever the pointer crosses says what the strip says — one word
+   for one gesture — and not what it usually means. The width itself is one
+   property, written on #app so the default the sheet declares stays underneath
+   it. */
+#app[data-resizing="true"], #app[data-resizing="true"] * { cursor: col-resize; user-select: none; }
 
 /* ---- panes ---- */
 
 #sidebar {
   grid-column: 1;
+  /* The row is named because the rail's strip shares this cell: an item that
+     left its row to be placed would push the pane it belongs to down a row. */
+  grid-row: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -120,6 +131,7 @@ code, pre {
 
 main {
   grid-column: 2;
+  grid-row: 1;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -130,7 +142,7 @@ main {
   /* The dock's height, as the page measures it (web.mjs watches the dock and
      writes the real one here). Until the first measure, this is the dock at
      rest: a one-line draft, its row, its own padding and the plane's edge. */
-  --dock-h: 118px;
+  --dock-h: 108px;
 }
 
 /* A pane's head holds the mark, the wordmark and the pane's own controls, and
@@ -163,6 +175,13 @@ main {
 .icon:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
 
 /* ---- the rail: the pane's edge, and the strip that pulls it ----
+   The strip stands on the frame itself, before the panes and inside neither: it
+   is a cell of the frame's own grid, held against the end of the rail's column,
+   so the split's hit area can lie where the frame says the split is — on the
+   sidebar's own edge while the two panes are one ground, and in the gutter
+   between them while they are islands. Being placed by the grid, it is placed
+   by the width the frame already has: it keeps no copy of `--rail` and no answer
+   of its own to the room a screen's cut-outs ask for.
    The hairline at the sidebar's edge is drawn over its rows, so the current row
    and a hovered one end at it as every other row does. It is the resize
    affordance's own line: the two panes are one ground until the person reaches
@@ -181,29 +200,32 @@ main {
   pointer-events: none;
 }
 
-#sidebar:has(#rail-strip:is(:hover, :focus-visible))::after,
+#rail-strip:is(:hover, :focus-visible) ~ #sidebar::after,
 #app[data-resizing="true"] #sidebar::after { background: var(--lv-rule-hi); }
 
-/* Six pixels of the right padding the rows keep empty, and it starts under the
-   head: the head's own controls are the mark, the commands and the fold, and
-   none of them is the width of the pane. Below the head the strip lies over
-   whatever the pane scrolls, and that overlap is taken rather than move the
-   list off the edge, which would pull every row's fill off the pane's edge.
-   The strip is what takes the pointer; the hairline above it never does. */
+/* It straddles the seam — three pixels of the sidebar's side of it and four of
+   the pane's — and it starts under the head: the head's own controls are the
+   mark and the fold, and neither is the width of the pane. Below the head the
+   strip lies over what the pane scrolls, and that overlap is taken rather than
+   move the list off the edge, which would pull every row's fill off the pane's
+   edge. The strip is what takes the pointer; the hairline beside it never
+   does. */
 #rail-strip {
-  position: absolute;
+  position: relative;
   z-index: 4;
-  top: var(--lv-head);
-  right: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: ew-resize;
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: end;
+  align-self: stretch;
+  width: 7px;
+  margin: var(--lv-head) -4px 0 0;
+  cursor: col-resize;
   touch-action: none;
   user-select: none;
 }
 
-/* The pane clips its own overflow and the strip stands on that clip: a frame
-   drawn outside it would be clipped away, so the caret's is drawn inside. */
+/* The strip stands on the frame, which clips nothing: the caret's frame is
+   drawn just inside the hit area, where it is the strip's own. */
 #rail-strip:focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
 
 /* ---- layout mode: islands ----
@@ -248,10 +270,38 @@ main {
      work left: it would draw a second line one pixel inside the first. */
   :root[data-layout="islands"] #sidebar::after { content: none; }
 
-  /* Reaching for the edge says so on the edge the person is pulling. */
-  :root[data-layout="islands"] #sidebar:has(#rail-strip:is(:hover, :focus-visible)),
-  :root[data-layout="islands"] #app[data-resizing="true"] #sidebar {
-    border-right-color: var(--lv-rule-hi);
+  /* The split is the gutter's: the strip takes the whole gap between the two
+     panes, from their own top edge to their bottom, and nothing of either border
+     moves when the person reaches for it. A gap is not part of a cell, so the
+     strip is held on the rail's edge and drawn one gap further out, where the
+     gutter is. */
+  :root[data-layout="islands"] #rail-strip {
+    width: var(--lv-island-gap);
+    margin: 0 calc(-1 * var(--lv-island-gap)) 0 0;
+  }
+
+  /* What the drag looks like: an invisible hit area with one thin bar down the
+     middle of the gutter. It is not there at rest — the frame is the frame —
+     it brightens to the control value under the pointer or the caret, and it
+     is ink while the split is being pulled. Nothing else of the frame moves. */
+  :root[data-layout="islands"] #rail-strip::before {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 3px;
+    height: 48px;
+    transform: translate(-50%, -50%);
+    border-radius: var(--lv-r-control);
+    background: var(--lv-rule-control);
+    opacity: 0;
+  }
+
+  :root[data-layout="islands"] #rail-strip:is(:hover, :focus-visible)::before { opacity: 1; }
+
+  :root[data-layout="islands"] #app[data-resizing="true"] #rail-strip::before {
+    opacity: 1;
+    background: var(--lv-ink);
   }
 }
 
@@ -267,9 +317,9 @@ main {
   z-index: 3;
   inset: auto 0 0 0;
   width: 100%;
-  max-width: calc(var(--lv-measure) + var(--lv-gutter));
+  max-width: calc(var(--lv-measure) + var(--lv-gutter) + 2 * var(--lv-hang));
   margin: 0 auto;
-  padding: 8px 0 20px;
+  padding: 8px var(--lv-hang) 10px;
   pointer-events: none;
 }
 
@@ -280,17 +330,27 @@ main {
    brand's inner corner, clipped so nothing inside ends past it. That edge is
    the ground meeting itself — `--lv-rule`, the brand's own line — which is
    deliberately far under the 3:1 a control boundary must reach: it says where a
-   plane ends, not what a person can act on. What a control boundary must reach
-   is `--lv-rule-control`, and that is what this edge becomes while the plane
-   holds focus. */
+   plane ends, not what a person can act on.
+
+   The fill is the ground painted, not left out: a plane stands over what
+   scrolls beneath it, so it is one opaque thing and no word of the transcript
+   ever reads through it. While it holds the caret it steps up one rung of the
+   surface ladder and its edge steps with it. `--lv-rule-control` (3.36:1) is
+   what a control boundary must reach, and it was read as a lit frame around
+   the whole composer: the owner's choice is the step, and AGENTS.md records it
+   as a deviation. */
 .shell {
   position: relative;
+  background: var(--lv-pane);
   border: 1px solid var(--lv-rule);
   border-radius: var(--lv-r-inner);
   overflow: hidden;
 }
 
-.shell:focus-within { border-color: var(--lv-rule-control); }
+.shell:focus-within {
+  background: var(--lv-surface);
+  border-color: var(--lv-rule-hi);
+}
 
 /* ---- prose: the markdown one renderer draws, for every app that shows a reply ---- */
 
@@ -333,6 +393,7 @@ main {
   color: var(--lv-ink);
   font: 400 14px/1 var(--lv-font-mono);
   letter-spacing: 0;
+  border-radius: var(--lv-r-control);
 }
 
 .code-block {
@@ -340,6 +401,7 @@ main {
   margin-left: calc(-1 * var(--lv-hang));
   margin-right: calc(-1 * var(--lv-hang));
   background: var(--lv-surface);
+  border-radius: var(--lv-r-inner);
 }
 
 /* The language and the copy button ride the top of the block, so the code starts

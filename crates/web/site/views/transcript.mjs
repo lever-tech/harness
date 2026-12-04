@@ -293,8 +293,27 @@ export class TranscriptView {
     this.selected = null;
     // The one gesture in flight, or null: `{ x0, y0, t0, phase, target, node }`.
     this.swipe = null;
+    // Whether there is a turn before the first one drawn, and whether the owner
+    // will take the ask for it now: the sentinel at the top of the column is
+    // what reports the reach, and one ask stands until the owner answers.
+    this.earlier = { wanted: false, ready: false };
+    this.earlierSeen = false;
+    this.earlierAsked = false;
 
-    this.dom.older.addEventListener('click', () => this.handlers.onEarlier());
+    // The way back through the history is the scroll position's own: a sentinel
+    // above the first block, and one observer on the scroller. It is not a
+    // control, it is never in the page's tab order, and reaching it asks for
+    // the turn before this one; what arrives lands above the scroll position,
+    // which `render` keeps exactly where it was.
+    this.earlierObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) this.earlierSeen = entry.isIntersecting;
+        this.maybeEarlier();
+      },
+      { root: this.dom.transcript, rootMargin: '400px 0px 0px 0px' },
+    );
+    this.earlierObserver.observe(this.dom.earlier);
+
     this.dom.latest.addEventListener('click', () => {
       // Asking for the tail is the person taking the position: nothing pending wins over it.
       this.pendingScrollTop = null;
@@ -582,6 +601,13 @@ export class TranscriptView {
   reset() {
     this.clearBlocks();
     this.pendingScrollTop = null;
+    this.earlier = { wanted: false, ready: false };
+    this.earlierAsked = false;
+    // A session coming in is read from its own top: the sentinel is looked at
+    // again rather than left holding the last session's reach.
+    this.earlierSeen = false;
+    this.earlierObserver.unobserve(this.dom.earlier);
+    this.earlierObserver.observe(this.dom.earlier);
     // A session coming in is drawn where its history will be, not as an empty
     // one: the mark is for a session known to have nothing said.
     this.dom.app.dataset.empty = 'false';
@@ -640,16 +666,23 @@ export class TranscriptView {
       return;
     }
 
-    const olderVisible = Boolean(state.older);
     const partialVisible = Boolean(state.partial);
 
-    this.dom.older.hidden = !olderVisible;
-    this.dom.older.disabled = !state.earlier_ready;
+    // The top of the column is the way back through the history: it stands
+    // while there is a turn before the first one drawn, and the owner's
+    // `earlier_ready` says whether it will take the ask for it now.
+    this.earlier = { wanted: Boolean(state.older), ready: Boolean(state.earlier_ready) };
+    if (!this.earlier.ready) this.earlierAsked = false;
+    this.dom.earlier.hidden = !this.earlier.wanted;
     this.dom.partial.hidden = !partialVisible;
     if (partialVisible) {
       setText(this.dom.partial, 'showing recent window');
     }
-    this.dom.windowHead.hidden = !olderVisible && !partialVisible;
+    this.dom.windowHead.hidden = !partialVisible;
+    // A page short enough to hold the sentinel on screen loads the next turn
+    // without a gesture: out of this frame, so the exchange it starts is not
+    // one the page is in the middle of drawing.
+    if (this.earlierSeen) queueMicrotask(() => this.maybeEarlier());
 
     if (blocks === null) {
       this.syncLatestButton();
@@ -671,9 +704,12 @@ export class TranscriptView {
 
     const visible = this.dom.transcript.clientHeight > 0;
     const firstBefore = this.renderedFirst;
-    const firstNode = visible && firstBefore ? this.entries.get(firstBefore)?.li : null;
-    const firstTop = firstNode ? firstNode.getBoundingClientRect().top : null;
     const wasAtTail = visible && this.pendingScrollTop === null && (this.followTail || this.atTail());
+    // What is kept in place is the block that was first, and it is measured
+    // only when the page is not following the tail: a stream redraw at the tail
+    // emits no layout read of the transcript at all.
+    const firstNode = !wasAtTail && visible && firstBefore ? this.entries.get(firstBefore)?.li : null;
+    const firstTop = firstNode ? firstNode.getBoundingClientRect().top : null;
 
     this.reconcileBlocks(blocks, readMarkdown, state.zoom);
     this.paintMotion();
@@ -689,6 +725,11 @@ export class TranscriptView {
       this.scrollToTail();
       this.followTail = true;
     } else if (firstBefore && firstTop !== null) {
+      // The block that was first, wherever the draw put it: a turn read in
+      // above it moves it down by exactly the height it added, and the scroll
+      // position takes that height back, so nothing of what is being read
+      // moves. This is the same number `scrollHeight` grew by, measured on the
+      // one node that shows it.
       const anchored = this.entries.get(firstBefore)?.li;
 
       if (anchored) {
@@ -1283,6 +1324,19 @@ export class TranscriptView {
       entry.lastText = line;
       setText(entry.body, line);
     }
+  }
+
+  /**
+   * The turn before the first one drawn, where the person has reached the top
+   * of the column. One ask per reach: the owner says it is reading (`ready`
+   * false) until the turn is in, and that is what opens the next one.
+   */
+  maybeEarlier() {
+    if (!this.earlier.wanted || !this.earlier.ready || !this.earlierSeen) return;
+    if (this.earlierAsked) return;
+
+    this.earlierAsked = true;
+    this.handlers.onEarlier();
   }
 
   /** Whether a prompt of the session shown waits in the queue. */

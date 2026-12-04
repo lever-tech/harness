@@ -18,11 +18,21 @@
 <body>
 <div id="app" data-view="roster" data-fold="open" data-connection="offline">
 
+  <!-- The pane's edge, and the strip that pulls it. It stands outside both
+       panes, before them, so its hit area can lie where the frame says the
+       split is: on the sidebar's own edge in the compact frame, and in the
+       gutter between the two panes in the islands one. -->
+  <div id="rail-strip" role="separator" aria-orientation="vertical" tabindex="0"
+       aria-label="resize the sidebar"></div>
+
   <aside id="sidebar" aria-label="Sessions">
     <div class="head">
       <svg class="mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/></svg>
       <span class="wordmark">lever harness</span>
       <span class="grow"></span>
+      <!-- The phone's way to the commands: the pane's head is the page there,
+           and the pane beside it is gone. Every other frame asks the chat's
+           own head, which stands where the pointer already is. -->
       <button class="icon" id="sidebar-commands" type="button" aria-label="commands" title="commands (ctrl+k)">
         <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5h6v6h-6zM8.5 8.5l3 3"/></svg>
       </button>
@@ -43,41 +53,34 @@
       <h2 class="recovery-title">held here</h2>
       <ul id="recovery-items" role="list"></ul>
     </section>
-
-    <!-- The pane's width is the person's to set: this strip is what they pull.
-         It stands inside the sidebar under its head, over the right padding the
-         rows keep empty, so the head's controls stay the head's. Below the head
-         it lies over the roster's scrollbar too: that overlap is taken rather
-         than move the list off the edge, which would pull the row fills off
-         the pane's edge.
-         The hairline at the edge is the pane's line, not a target. -->
-    <div id="rail-strip" role="separator" aria-orientation="vertical" tabindex="0"
-         aria-label="resize the sidebar"></div>
   </aside>
 
   <main id="conversation-pane">
+    <!-- The pane's own head: what the connection is doing, and the way to the
+         commands. It stands on the pane's ground in the corner the step either
+         side used to hold, so no word of the transcript shows through it. -->
+    <header class="chat-head" id="chat-head">
+      <span class="doing" id="status" aria-live="polite">
+        <span id="connection"></span>
+        <span id="notice"></span>
+        <span id="transport"></span>
+        <button class="link" id="reconnect" type="button" hidden>reconnect</button>
+      </span>
+      <button class="icon" id="chat-commands" type="button" aria-label="commands" title="commands (ctrl+k)">
+        <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5h6v6h-6zM8.5 8.5l3 3"/></svg>
+      </button>
+    </header>
+
     <!-- The pane's corner while the sidebar is folded: one column of the two
          things the sidebar's head held, so the transcript starts below them. -->
     <div class="corner">
       <button class="unfold" id="unfold" type="button" aria-label="unfold the sidebar" title="unfold the sidebar (ctrl+b)">
-        <span class="icon"><svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5h9v9h-9zM5.5 2.5v9"/></svg></span>
+        <svg class="logo" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/></svg>
         <span class="n" id="unfold-asks" hidden></span>
       </button>
 
       <button class="icon" id="new-session-corner" type="button" aria-label="new session" title="new session">
         <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9"/></svg>
-      </button>
-    </div>
-
-    <!-- The session either side of this one, in the order the list keeps it:
-         the pointer's way to the step the hotkeys and the palette already take.
-         Off the phone, where a swipe is that way. -->
-    <div class="stepper" id="session-stepper" hidden>
-      <button class="icon" id="session-prev" type="button" aria-label="previous session">
-        <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M8.5 3.5L5 7l3.5 3.5"/></svg>
-      </button>
-      <button class="icon" id="session-next" type="button" aria-label="next session">
-        <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M5.5 3.5L9 7l-3.5 3.5"/></svg>
       </button>
     </div>
 
@@ -89,8 +92,11 @@
     <div class="viewport" id="viewport-wrap" hidden>
       <section id="transcript" tabindex="0" aria-label="Conversation">
         <div class="column">
+          <!-- The top of what is drawn: reaching it asks the owner for the turn
+               before the first one on the page. Nothing of it is read out and
+               nothing of it is drawn: it is the scroll position's own word. -->
+          <div class="earlier" id="earlier-sentinel" hidden aria-hidden="true"></div>
           <div class="window-head" id="window-head" hidden>
-            <button id="older" type="button" hidden>load earlier</button>
             <span id="partial-note" hidden></span>
           </div>
           <ol id="blocks" role="list" aria-label="Conversation history"></ol>
@@ -107,8 +113,8 @@
         <span class="swipe-about" id="swipe-about" hidden></span>
       </div>
 
-      <!-- The way back to the latest sits at the pane's own bottom corner,
-           never over the measure, and clear of the spine down its edge. -->
+      <!-- The way back to the latest sits centred over the composer, clear of
+           the spine down the pane's edge. -->
       <button class="latest" id="latest" type="button" hidden aria-label="jump to latest" title="jump to latest">
         <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 4L7 7.5 10.5 4M3 10.5h8"/></svg>
       </button>
@@ -166,9 +172,8 @@
               </button>
               <input id="file-upload" type="file" multiple hidden>
               <button class="chip" id="settings-chip" type="button" hidden>
-                <span id="chip-profile"></span><span class="sep" id="chip-sep">·</span><span id="chip-effort"></span>
+                <span id="chip-profile"></span><span id="chip-effort"></span>
               </button>
-              <span class="sep tight" id="context-sep" hidden>·</span>
               <span class="ctx" id="context" hidden></span>
             </span>
 
@@ -184,14 +189,10 @@
 
             <span class="grow"></span>
 
-            <!-- The status line: what is happening, what just happened. -->
-            <span class="doing" id="status" aria-live="polite">
-              <span id="connection"></span>
-              <span id="notice"></span>
-              <span id="transport"></span>
-              <span id="phase" hidden></span>
-              <button class="link" id="reconnect" type="button" hidden>reconnect</button>
-            </span>
+            <!-- What the session is at, where a turn is under way: the row says
+                 what is happening, and the connection's own word stays in the
+                 pane's head, out of the composer. -->
+            <span id="phase" hidden></span>
 
             <span class="slot">
               <button class="word" id="continue" type="button" hidden>continue</button>
@@ -200,7 +201,7 @@
                 <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M4 4h6v6H4z"/></svg>
               </button>
               <button class="sq" id="send" type="submit" form="composer" disabled aria-label="send" title="send">
-                <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 11.5v-9M3.5 6L7 2.5 10.5 6"/></svg>
+                <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M11.5 4v4.5H4M6.5 6L4 8.5l2.5 2.5"/></svg>
               </button>
               <button class="sq quiet" id="approval-deny" type="button" hidden aria-label="deny" aria-keyshortcuts="n" title="deny (n)">
                 <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg>

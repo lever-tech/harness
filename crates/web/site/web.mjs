@@ -106,14 +106,12 @@ const dom = {
   unfold: byId('unfold'),
   unfoldAsks: byId('unfold-asks'),
   newSessionCorner: byId('new-session-corner'),
-  stepper: byId('session-stepper'),
-  stepPrev: byId('session-prev'),
-  stepNext: byId('session-next'),
+  chatCommands: byId('chat-commands'),
   railStrip: byId('rail-strip'),
   viewportWrap: byId('viewport-wrap'),
   transcript: byId('transcript'),
   windowHead: byId('window-head'),
-  older: byId('older'),
+  earlier: byId('earlier-sentinel'),
   partial: byId('partial-note'),
   blocks: byId('blocks'),
   fault: byId('fault'),
@@ -148,9 +146,7 @@ const dom = {
   fileUpload: byId('file-upload'),
   settingsChip: byId('settings-chip'),
   chipProfile: byId('chip-profile'),
-  chipSep: byId('chip-sep'),
   chipEffort: byId('chip-effort'),
-  contextSep: byId('context-sep'),
   context: byId('context'),
   approvalQueue: byId('approval-queue'),
   approvalPrev: byId('approval-prev'),
@@ -310,63 +306,71 @@ function syncThemeColor() {
 }
 
 /**
- * Sets the theme this page is drawn with, and keeps it as this device's copy:
- * the theme is the server's to state and the page's to paint before it has an
- * answer, and a cache is what that takes. Nothing here tells the server.
+ * One setting, drawn on the page as it stands: the theme, the ground, the frame,
+ * or the name a row is listed by. Nothing here is written down — this is what a
+ * choice looks like, and `applyPreference` is what keeps it — so the palette may
+ * show a value the person is walking past without it becoming the page's.
+ * A value that is the default is drawn by taking the attribute away.
  */
-function applyTheme(mode) {
-  if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
-  else delete document.documentElement.dataset.theme;
+function drawPreference(key, value) {
+  const root = document.documentElement;
+
+  if (key === 'theme') {
+    if (value === 'light' || value === 'dark') root.dataset.theme = value;
+    else delete root.dataset.theme;
+    syncThemeColor();
+  } else if (key === 'ground') {
+    if (value === 'clear') root.dataset.ground = 'clear';
+    else delete root.dataset.ground;
+  } else if (key === 'layout') {
+    if (value === 'islands') root.dataset.layout = 'islands';
+    else delete root.dataset.layout;
+  } else if (key === 'title') {
+    sidebarView.setTitleMode(value);
+  }
+}
+
+/** Where this device keeps each of them, for the frame before the server
+ *  answers: `theme.js` reads the same keys before the first paint. */
+const CACHED = { theme: THEME_KEY, ground: GROUND_KEY, layout: LAYOUT_KEY };
+
+/**
+ * Sets one setting and keeps it as this device's copy: the setting is the
+ * server's to state and the page's to paint before it has an answer, and a
+ * cache is what that takes. Nothing here tells the server.
+ */
+function applyPreference(key, value) {
+  drawPreference(key, value);
 
   try {
-    if (mode === 'light' || mode === 'dark') localStorage.setItem(THEME_KEY, mode);
-    else localStorage.removeItem(THEME_KEY);
+    if (key === 'theme') {
+      if (value === 'light' || value === 'dark') localStorage.setItem(THEME_KEY, value);
+      else localStorage.removeItem(THEME_KEY);
+    } else if (value === (key === 'ground' ? 'clear' : 'islands')) {
+      localStorage.setItem(CACHED[key], value);
+    } else {
+      localStorage.removeItem(CACHED[key]);
+    }
   } catch {
     // A device that keeps nothing is drawn as the server says, for as long as
     // it is open: the choice itself is not lost, since the server has it.
   }
-  syncThemeColor();
 }
 
-/**
- * Sets the ground: the painted one, or the clear one a desktop host draws its
- * own wallpaper behind. The sheet does the rest; this is the one place the
- * attribute is written, and its cache is why the first frame is right.
- */
+/** The theme this page is drawn with, and this device's copy of it. */
+function applyTheme(mode) {
+  applyPreference('theme', mode);
+}
+
+/** The ground: the painted one, or the clear one a host draws its own
+ *  wallpaper behind. */
 function applyGround(mode) {
-  const clear = mode === 'clear';
-
-  if (clear) document.documentElement.dataset.ground = 'clear';
-  else delete document.documentElement.dataset.ground;
-
-  try {
-    if (clear) localStorage.setItem(GROUND_KEY, 'clear');
-    else localStorage.removeItem(GROUND_KEY);
-  } catch {
-    // As for the theme: the ground holds for this page, and the server keeps
-    // the choice.
-  }
+  applyPreference('ground', mode);
 }
 
-/**
- * Sets the frame: the compact one, where the panes are one ground edge to edge,
- * or islands, where each pane carries its own edge and the frame keeps the gap
- * between them. The sheet draws it; this is the one place the attribute is
- * written, and its cache is why the first frame is right.
- */
+/** The frame: compact, or islands where each pane carries its own edge. */
 function applyLayout(mode) {
-  const islands = mode === 'islands';
-
-  if (islands) document.documentElement.dataset.layout = 'islands';
-  else delete document.documentElement.dataset.layout;
-
-  try {
-    if (islands) localStorage.setItem(LAYOUT_KEY, 'islands');
-    else localStorage.removeItem(LAYOUT_KEY);
-  } catch {
-    // As for the theme: the frame holds for this page, and the server keeps the
-    // choice.
-  }
+  applyPreference('layout', mode);
 }
 
 /**
@@ -410,7 +414,21 @@ function applyPreferences(settings) {
   applyTheme(values.theme ?? 'system');
   applyGround(values.ground ?? 'solid');
   applyLayout(values.layout ?? 'compact');
-  sidebarView.setTitleMode(values.title ?? 'name');
+  drawPreference('title', values.title ?? 'name');
+}
+
+/**
+ * The value the server has, drawn again: what a walk through the palette showed
+ * was never chosen, and a write that was refused leaves the page saying what
+ * the server says rather than what was asked for.
+ */
+function revertPreferences() {
+  const values = preferences?.values ?? {};
+
+  drawPreference('theme', values.theme ?? 'system');
+  drawPreference('ground', values.ground ?? 'solid');
+  drawPreference('layout', values.layout ?? 'compact');
+  drawPreference('title', values.title ?? 'name');
 }
 
 /** One setting changed, as the server then has it: null where it refused. */
@@ -445,6 +463,7 @@ async function changePreference(key, value) {
   const saved = await writePreference(key, value);
 
   if (saved === null) {
+    revertPreferences();
     flashStatus('the setting was not saved', 'the server did not take it');
     return;
   }
@@ -641,6 +660,10 @@ const paletteView = new PaletteView(dom, {
   themeNow,
   preferences: () => preferences,
   onPreference: (key, value) => void changePreference(key, value),
+  // A choice walked in `appearance` is drawn on the page as it is passed and
+  // written only when it is taken; nothing of the walk reaches the server.
+  onPreview: (key, value) => drawPreference(key, value),
+  onPreviewEnd: () => revertPreferences(),
 });
 
 function flashStatus(text, detail = '') {
@@ -737,8 +760,8 @@ function selectSession(id) {
 
 /**
  * The one step to the session beside this one, in the order the list keeps it:
- * what the hotkeys, the palette's two rows and the pane's own pair all take.
- * False where there is no other session to go to.
+ * what both hotkeys and the palette's two rows take. False where there is no
+ * other session to go to.
  */
 function stepSession(way) {
   const next = neighbor(state?.sessions, state?.selected, way);
@@ -749,13 +772,27 @@ function stepSession(way) {
 }
 
 /**
- * What a step's control says under a pointer: where it goes, and the key that
- * goes there.
+ * The session a cycle key lands on. The list is the owner's own order, and the
+ * owner's order is the answer to "where is a person needed first": `roster::list`
+ * ranks an ask before a fault, a fault before a turn nobody has seen, that
+ * before what runs, and the rest by when they last ran — so one step through
+ * the list is one step through that rank, and the page keeps no ladder of its
+ * own (it never orders sessions).
+ *
+ * One step past the last session wraps to the first, which is the one that needs
+ * a person most, so a key pressed from anywhere lands there soonest. With no
+ * session on screen at all — a draft waiting for a session it does not have yet
+ * — both ways land where the list begins.
  */
-function nameStep(node, target, key) {
-  const title = target ? `${target.name || target.id} (${key})` : '';
+function cycleSession(way) {
+  const sessions = state?.sessions ?? [];
+  const current = state?.selected ?? null;
+  const at = current !== null && sessions.some((session) => session.id === current) ? current : null;
+  const next = at === null ? sessions[0] ?? null : neighbor(sessions, at, way);
 
-  if (node.title !== title) node.title = title;
+  if (next === null) return false;
+  selectSession(next.id);
+  return true;
 }
 
 /**
@@ -1164,8 +1201,13 @@ function draw() {
     ? 'offline'
     : (state?.connection ?? (transport ? 'offline' : 'connecting'));
 
-  dom.app.dataset.connection = conn;
-  dom.app.dataset.zoom = state?.zoom ?? '';
+  // A stream redraws the page many times a second: the frame's own attributes
+  // are written when they changed, and a draw that changed nothing writes none.
+  if (dom.app.dataset.connection !== conn) dom.app.dataset.connection = conn;
+
+  const zoom = state?.zoom ?? '';
+
+  if (dom.app.dataset.zoom !== zoom) dom.app.dataset.zoom = zoom;
 
   const showReconnect = fatal !== '' || (conn === 'offline' && Boolean(transport));
 
@@ -1179,20 +1221,12 @@ function draw() {
   if (dom.transport.title !== flashDetail) dom.transport.title = flashDetail;
   for (const button of [dom.reconnect, dom.navReconnect]) {
     setText(button, fatal !== '' ? 'reload' : 'reconnect');
-    button.hidden = !showReconnect;
+    if (button.hidden !== !showReconnect) button.hidden = !showReconnect;
   }
 
   sidebarView.render(state, refusals, drafts);
   paletteView.render(state);
 
-  // The step either side, named on its own control: the pair is drawn only
-  // where there is another session to go to.
-  const stepBack = neighbor(state?.sessions, state?.selected, 'prev');
-  const stepOn = neighbor(state?.sessions, state?.selected, 'next');
-
-  dom.stepper.hidden = stepBack === null || stepOn === null;
-  nameStep(dom.stepPrev, stepBack, 'alt+[');
-  nameStep(dom.stepNext, stepOn, 'alt+]');
   transcriptView.render(state, readMarkdown);
 
   const selected = state?.selected ?? null;
@@ -1224,8 +1258,6 @@ function reconnectNow() {
 
 dom.reconnect.addEventListener('click', reconnectNow);
 dom.navReconnect.addEventListener('click', reconnectNow);
-dom.stepPrev.addEventListener('click', () => stepSession('prev'));
-dom.stepNext.addEventListener('click', () => stepSession('next'));
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) transport?.resume();
@@ -1325,10 +1357,34 @@ document.addEventListener('keydown', (event) => {
     }
   }
 
-  // The prompt jumps type nothing, so an empty draft lets them through; a
-  // draft with words keeps alt+arrow for the caret's own movement in it.
+  // Ctrl+Shift+Left and Ctrl+Shift+Right step through the sessions, where the
+  // page is not taking the keys a field takes: a draft keeps Ctrl+Shift+arrow
+  // for choosing words, and Alt+arrow for the caret, exactly as before.
   if (
-    event.altKey && !event.ctrlKey && !event.metaKey &&
+    (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && !typing &&
+    (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+  ) {
+    if (!cycleSession(event.key === 'ArrowRight' ? 'next' : 'prev')) return;
+    event.preventDefault();
+    return;
+  }
+
+  // Alt+Up and Alt+Down are the session step wherever the person is, the
+  // composer included: another session asking is exactly what a person writing
+  // in this one wants to reach, and Alt+Left and Alt+Right stay the field's own.
+  if (
+    event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+    (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+  ) {
+    if (!cycleSession(event.key === 'ArrowUp' ? 'prev' : 'next')) return;
+    event.preventDefault();
+    return;
+  }
+
+  // The prompt jumps type nothing, so an empty draft lets them through; a
+  // draft with words keeps alt+shift+arrow for the caret's own movement in it.
+  if (
+    event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey &&
     (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
     (!typing || (event.target === dom.draft && dom.draft.value === ''))
   ) {
