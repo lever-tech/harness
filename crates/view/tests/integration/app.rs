@@ -983,5 +983,6 @@ mod approvals;
 /// The border says where things are with space, not with marks.
 mod border;
 
-/// The screen stands on the terminal's own ground, with no slab behind it.
+/// The screen stands on the terminal's own ground; only the person's own
+/// selection paints a background, and it is a low-glare palette gray.
 mod grounds;

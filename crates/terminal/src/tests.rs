@@ -307,8 +307,8 @@ fn a_papered_row_states_its_ground_across_the_width() {
 }
 
 /// Without colors the paper names no ground, so nothing reverses the row
-/// under a selection: the selection keeps its own reverse, and the underline
-/// that keeps it visible where a file sets a paper apart with a background.
+/// under a selection: the selection keeps its underline, which is what keeps
+/// it visible where a file sets a paper apart with a background.
 #[test]
 fn a_selection_on_a_paper_row_stays_visible_without_colors() {
     let theme = Env::new(Some(std::ffi::OsStr::new("1")), None).theme(&Theme::default());
@@ -325,8 +325,8 @@ fn a_selection_on_a_paper_row_stays_visible_without_colors() {
     let text = String::from_utf8(frame.diff(None)).unwrap();
 
     // The paper ground is painted on the row's remainder and sets nothing
-    // apart, and the selection carries the attributes it states over the text.
-    assert!(text.contains("\x1b[0mab\x1b[0;4;7mcd\x1b[0mef"), "{text:?}");
+    // apart, and the selection is underlined over the text.
+    assert!(text.contains("\x1b[0mab\x1b[0;4mcd\x1b[0mef"), "{text:?}");
     assert!(!text.contains("\x1b[0;7m"), "{text:?}");
 }
 
@@ -375,8 +375,8 @@ fn painter_applies_sgr_dim_to_dimmed_rows_and_preserves_undimmed_rows() {
     let text = String::from_utf8(frame.diff(None)).unwrap();
 
     assert!(text.contains("\x1b[1;1H\x1b[0;2mquiet"), "{text:?}");
-    assert!(text.contains("\x1b[2;1H\x1b[0;1mloud"), "{text:?}");
-    assert!(text.contains("\x1b[3;1H\x1b[0;1;2mfaint"), "{text:?}");
+    assert!(text.contains("\x1b[2;1H\x1b[0mloud"), "{text:?}");
+    assert!(text.contains("\x1b[3;1H\x1b[0;2mfaint"), "{text:?}");
 
     // The ground the rows stand on names no color at all: a frame of this
     // theme holds no background, on any row.

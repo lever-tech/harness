@@ -2,10 +2,11 @@
 use lh_core::error::{Error, Result};
 use lh_front::{
     Line,
-    line::{Style, safe},
+    line::{Style, safe_borrowed},
     theme::{Color, Look, Theme},
     width::{clusters, columns},
 };
+use std::fmt::Write as _;
 
 /// A look with nothing left open: what one run of cells is drawn in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,18 +70,20 @@ impl Frame {
                 if let Some(line) = line {
                     for span in &line.spans {
                         let text = &span.text;
-                        let prefix: String = text.chars().take(left).collect();
-                        if prefix.len() < text.len() {
+                        let count = text.chars().count();
+                        if count > left {
                             return Err(Error::new("TerminalLineLimit"));
                         }
-                        left -= prefix.chars().count();
-                        if prefix.is_empty() {
+                        left -= count;
+                        if text.is_empty() {
                             continue;
                         }
                         let mut ink: Ink = theme.ink(span.style, paper).into();
                         ink.dim |= dimmed;
                         row.inks.push((row.text.len(), ink));
-                        row.text.push_str(&safe(&prefix));
+                        // The shared escape policy is borrowed where the text
+                        // needs no escaping, which is nearly every span.
+                        row.text.push_str(&safe_borrowed(text));
                     }
                 }
                 let mut used = 0;
@@ -113,7 +116,7 @@ impl Frame {
             if old.is_some_and(|old| old.rows[index] == *row) {
                 continue;
             }
-            body.push_str(&format!("\x1b[{};1H", index + 1));
+            let _ = write!(body, "\x1b[{};1H", index + 1);
             let mut used = 0;
             let mut offset = 0;
             let mut style = 0;
@@ -152,7 +155,7 @@ impl Frame {
             return Vec::new();
         }
         if let Some((row, column)) = self.caret {
-            body.push_str(&format!("\x1b[{};{}H\x1b[?25h", row + 1, column + 1));
+            let _ = write!(body, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1);
         }
         format!("\x1b[?2026h\x1b[?25l\x1b[?7l{body}\x1b[?7h\x1b[?2026l").into_bytes()
     }
@@ -163,8 +166,12 @@ fn paint(out: &mut String, ink: Ink) {
     for (color, channel) in [(ink.foreground, 38), (ink.background, 48)] {
         match color {
             Color::Default => {}
-            Color::Index(n) => out.push_str(&format!(";{channel};5;{n}")),
-            Color::Rgb(r, g, b) => out.push_str(&format!(";{channel};2;{r};{g};{b}")),
+            Color::Index(n) => {
+                let _ = write!(out, ";{channel};5;{n}");
+            }
+            Color::Rgb(r, g, b) => {
+                let _ = write!(out, ";{channel};2;{r};{g};{b}");
+            }
         }
     }
     let attributes = [
