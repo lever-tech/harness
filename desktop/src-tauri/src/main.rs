@@ -1,24 +1,52 @@
 //! The one window: the page `lh serve` hands out, carried in the app, talking
-//! to the person's own server as an app that paired. A window, a page, a deep
-//! link, and the person's ricing — nothing else, and no capability: the page
-//! fetches its own server with the platform's `fetch`, and no command of the
-//! shell's reaches it.
+//! to a server of the person's — their own, or one this app starts on this
+//! machine and ends with the window. A window, a page, a deep link, and the
+//! person's ricing — nothing else, and no capability: the page fetches its own
+//! server with the platform's `fetch`, and no command of the shell's reaches
+//! it.
 mod config;
+mod server;
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
-use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
 
 fn main() {
     let ricing = config::Config::load();
 
-    tauri::Builder::default()
+    // The server this window opens on: the person's, when their ricing names
+    // one, and otherwise a `lh serve` of this machine's that this app starts
+    // and ends. That one is a pipe to the `lh daemon` every client of this
+    // machine shares, so the sessions in it are the terminal's and the browser
+    // tab's — and it is the one process this app owns.
+    let mut local = None;
+
+    if ricing.server.is_none() {
+        match server::Managed::start() {
+            Ok(started) => {
+                eprintln!("local: {} at {}", started.bin().display(), started.url());
+                local = Some(started);
+            }
+            Err(why) => eprintln!("local: {why}; opening without a server"),
+        }
+    }
+
+    // The window is built with it, and it is ended with the app: a server this
+    // app did not start is nobody's to end, and the daemon is never one of them.
+    let served = local.as_ref().map(|started| started.url().to_owned());
+    let opened = ricing.server.clone().or(served);
+    let managed = Arc::new(Mutex::new(local));
+
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
         .setup(move |app| {
             resolution();
 
-            let mut window = WebviewWindowBuilder::new(app, "main", page(ricing.server.as_deref()))
+            let mut window = WebviewWindowBuilder::new(app, "main", page(opened.as_deref()))
                 .title("lever harness")
                 .inner_size(f64::from(ricing.width), f64::from(ricing.height))
                 // The page's narrowest frame is the phone's, and the frame
@@ -60,8 +88,25 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("the window");
+
+    // A window closed is this app's end, and the one server it started goes
+    // with it: the daemon every client of this machine shares does not.
+    app.run(move |_, event| {
+        if !matches!(event, RunEvent::Exit) {
+            return;
+        }
+
+        let ended = managed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+
+        if let Some(mut ended) = ended {
+            ended.stop();
+        }
+    });
 }
 
 /// The resolution the webview scales its page by, said once and only when GDK
@@ -90,10 +135,11 @@ fn resolution() {
 #[cfg(not(target_os = "linux"))]
 fn resolution() {}
 
-/// The page the window opens: the app's own bundle, and the server the
-/// person's `desktop.json` names, when it names one. `?server=` is the
-/// parameter the page already reads once and erases, so a server named here
-/// reaches `link.mjs` the way a chat link's does, and nothing else is added.
+/// The page the window opens: the app's own bundle, and the server this app
+/// opens on, when there is one — the person's `desktop.json`, or the one it
+/// started. `?server=` is the parameter the page already reads once and erases,
+/// so a server named here reaches `link.mjs` the way a chat link's does, and
+/// nothing else is added.
 fn page(server: Option<&str>) -> WebviewUrl {
     let Some(asked) = server else {
         return WebviewUrl::App("index.html".into());
@@ -104,7 +150,7 @@ fn page(server: Option<&str>) -> WebviewUrl {
             WebviewUrl::App(format!("index.html?server={}", encode(url.as_str())).into())
         }
         _ => {
-            eprintln!("ricing: server {asked:?} is not an http address; opening without it");
+            eprintln!("server {asked:?} is not an http address; opening without it");
             WebviewUrl::App("index.html".into())
         }
     }

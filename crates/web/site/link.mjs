@@ -23,15 +23,21 @@ const TOKEN_KEY = 'lh.link.v1:';
  *  and nothing else. `javascript:` in a navigation is script running as this
  *  origin, which is the whole class of bug this module exists to keep shut. */
 export function address(value) {
-  let url;
+  const url = parsed(value);
 
+  return url !== null && (url.protocol === 'http:' || url.protocol === 'https:') ? url : null;
+}
+
+/** What `value` is as an address, whatever its scheme, or null where it is no
+ *  address at all. A page's own address is read for what it was opened with
+ *  even where it is no server's: an app's bundle is `tauri://localhost`, and
+ *  the `?server=` it was opened on is still the page's. */
+function parsed(value) {
   try {
-    url = new URL(String(value));
+    return new URL(String(value));
   } catch {
     return null;
   }
-
-  return url.protocol === 'http:' || url.protocol === 'https:' ? url : null;
 }
 
 /** A server URL as every path is built on: a directory, so that `new URL('up/x',
@@ -45,6 +51,18 @@ function directory(url) {
   if (!base.pathname.endsWith('/')) base.pathname += '/';
 
   return base;
+}
+
+/** Whether `url` is an address that carries the key `lh serve` puts in it: the
+ *  key is the whole of its path, one segment of the alphabet a key is drawn
+ *  from and long enough to be one. A key is a credential of its own — every
+ *  path under it is admitted by being under it — so a page an app opened on
+ *  such an address asks with no bearer, and one opened on any other address
+ *  has none to give. */
+function keyed(url) {
+  const segments = url.pathname.split('/').filter((part) => part !== '');
+
+  return segments.length === 1 && segments[0].length >= 32 && /^[A-Za-z0-9_-]+$/.test(segments[0]);
 }
 
 export class Link {
@@ -66,6 +84,9 @@ export class Link {
     // stream at all.
     this.fetch = fetch.bind(globalThis);
     this.origin = this.base.origin;
+    // The address itself may be the credential, as the address of a server on
+    // this machine is: its key is in the path, and nothing else is needed.
+    this.keyed = keyed(this.base);
   }
 
   /** Whether this link is to the page's own server, where a cookie carries
@@ -87,13 +108,14 @@ export class Link {
    *
    * A request to another server with no token throws before it is made: it
    * would be refused, and a page retrying an answer it can never get is worse
-   * than one that says what is missing.
+   * than one that says what is missing. An address that carries its own key is
+   * the one exception, because there the path is the credential.
    */
   request(input, init = {}) {
     const same = this.sameOrigin();
 
     if (this.token === null) {
-      if (same) return this.fetch(input, init);
+      if (same || this.keyed) return this.fetch(input, init);
 
       throw new Error('no token for another server');
     }
@@ -113,17 +135,22 @@ export class Link {
    * The link a page boots on, in the order a page is told where its server is:
    * a token kept for the address in its URL; the `?server=` an app or a chat
    * link opened it with, honoured once and then erased; and otherwise this
-   * document's own base. The `?pair=` code the same link carries is kept as
-   * `pending` and erased with it, for `pair` to spend.
+   * document's own base, where it is one a request can be made to. The
+   * `?pair=` code the same link carries is kept as `pending` and erased with
+   * it, for `pair` to spend.
    *
-   * A `?server=` that is not an http address is refused and the page stays
-   * where it is: the address bar is the one place a person can type something
-   * that becomes a request.
+   * The query is read from the page's own address whatever its scheme — an
+   * app's bundle is loaded from `tauri://localhost`, which is no server's
+   * address and is still the page that was opened on a server. A `?server=`
+   * that is not an http address is refused and the page stays where it is: the
+   * address bar is the one place a person can type something that becomes a
+   * request.
    */
   static boot({ fetch = globalThis.fetch, storage = safeStorage(), href = globalThis.location?.href } = {}) {
-    const here = href === undefined ? null : address(href);
-    const asked = here === null ? null : new URL(href).searchParams.get(SERVER);
-    const pending = here === null ? null : new URL(href).searchParams.get(PAIR);
+    const opened = parsed(href);
+    const here = opened === null ? null : address(opened);
+    const asked = opened === null ? null : opened.searchParams.get(SERVER);
+    const pending = opened === null ? null : opened.searchParams.get(PAIR);
 
     if (asked !== null) {
       const wanted = address(asked);

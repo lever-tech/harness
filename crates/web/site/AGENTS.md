@@ -55,10 +55,11 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      composer's place — and a setting's choices drawn on the page as they are
      walked, before any of them is taken.
    - `link.mjs`: which server the page talks to and with what credential — its
-     own, by cookie, or another one an app named, by the bearer it paired for,
-     kept per address so one app holds many servers. No DOM, and no JSON of the
-     wire: the one document it reads is the pairing answer, which is a
-     credential and not a line of the protocol. Node tests it as it is.
+     own, by cookie; another one an app named, by the bearer it paired for, kept
+     per address so one app holds many servers; or one on this machine, by the
+     key that is the whole path of its address. No DOM, and no JSON of the wire:
+     the one document it reads is the pairing answer, which is a credential and
+     not a line of the protocol. Node tests it as it is.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
      the views, plus history, the settings the server keeps — declared in
      `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, frame — and zoom.
