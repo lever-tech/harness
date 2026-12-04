@@ -16,6 +16,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
         .setup(move |app| {
+            resolution();
+
             let mut window = WebviewWindowBuilder::new(app, "main", page(ricing.server.as_deref()))
                 .title("lever harness")
                 .inner_size(f64::from(ricing.width), f64::from(ricing.height))
@@ -39,10 +41,7 @@ fn main() {
             // terminal: a page loaded from `tauri://localhost` and a server at
             // another origin is the shape `http::APP` names, and this says
             // which one this build has.
-            eprintln!(
-                "app origin: {}",
-                window.url()?.origin().ascii_serialization()
-            );
+            eprintln!("app url: {}", window.url()?);
 
             let handle = app.handle().clone();
 
@@ -64,6 +63,32 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("the window");
 }
+
+/// The resolution the webview scales its page by, said once and only when GDK
+/// knows of none itself. WebKitGTK multiplies a page's zoom by `fontDPI / 96`,
+/// and reads that dpi from `gdk_screen_get_resolution()`: a Wayland session that
+/// hands GDK no `Xft.dpi` — every one without a settings daemon, which the
+/// tilings are — leaves it at the sentinel `-1`, and a zoom of `-1 / 96` is a
+/// *negative* one. The page is then asked for a negative viewport, every length
+/// in it collapses, and the window paints its ground and nothing else: a black
+/// window with no error in it. One dpi says "the default", a CSS pixel per
+/// device pixel; a session that does set an `Xft.dpi` keeps it, and its font
+/// scaling with it.
+#[cfg(target_os = "linux")]
+fn resolution() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+
+    let screen = display.default_screen();
+
+    if screen.resolution() <= 0.0 {
+        screen.set_resolution(96.0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolution() {}
 
 /// The page the window opens: the app's own bundle, and the server the
 /// person's `desktop.json` names, when it names one. `?server=` is the
