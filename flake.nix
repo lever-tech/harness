@@ -73,7 +73,18 @@
           };
     in {
       devShells = forAll (system:
-        let pkgs = pkgsFor system; in {
+        let
+          pkgs = pkgsFor system;
+          inherit (pkgs) lib;
+          # The platform libraries Tauri's `wry` draws through on Linux: the
+          # app links them, and their `.pc` files are what its build scripts
+          # ask `pkg-config` for. macOS draws through the system's `WKWebView`
+          # and needs none of them. Nothing of the workspace's own graph does.
+          gui = lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
+            webkitgtk_4_1 libsoup_3 gtk3 librsvg openssl
+            glib cairo pango gdk-pixbuf atk
+          ]);
+        in {
           default = pkgs.mkShell {
             # Each worktree builds in its own `target/`, cargo's default, so
             # one worktree's tests never run another's `lh`. `lld` brings
@@ -82,6 +93,22 @@
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
               pkgs.gitMinimal pkgs.cacert pkgs.coreutils
             ];
+          };
+
+          # The desktop wrapper, which is no member of the workspace:
+          # `nix develop .#desktop -c cargo build
+          # --manifest-path desktop/src-tauri/Cargo.toml`. The libraries are
+          # carried twice on purpose: once for `pkg-config` at build time, and
+          # once on `LD_LIBRARY_PATH` so the binary the shell built starts from
+          # the same shell.
+          desktop = pkgs.mkShell {
+            packages = [
+              pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy
+            ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.pkg-config ] ++ gui;
+            shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              export PKG_CONFIG_PATH="${lib.makeSearchPathOutput "dev" "lib/pkgconfig" gui}:''${PKG_CONFIG_PATH:-}"
+              export LD_LIBRARY_PATH="${lib.makeLibraryPath gui}:''${LD_LIBRARY_PATH:-}"
+            '';
           };
         });
 

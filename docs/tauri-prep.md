@@ -73,9 +73,9 @@ stays the fallback for a quick desktop window, and needs none of it.
 
 ## The shell: ~200 lines, four jobs
 
-A window, a page, a deep link, and nothing else. The page needs **no Tauri
-capability**: it fetches its own server with the platform's `fetch`, and no
-command of the shell's reaches it.
+A window, a page, a deep link, and the person's ricing, and nothing else. The
+page needs **no Tauri capability**: it fetches its own server with the
+platform's `fetch`, and no command of the shell's reaches it.
 
 ### 1. What the app carries: `desktop/make-dist`
 
@@ -108,27 +108,19 @@ its modules then resolve at the app's origin, exactly as served.
   "productName": "lever harness",
   "identifier": "tech.lever.harness",
   "build": {
-    "beforeBuildCommand": "sh desktop/make-dist",
+    "beforeDevCommand": "sh make-dist",
+    "beforeBuildCommand": "sh make-dist",
     "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": false,
     "macOSPrivateApi": true,
-    "windows": [
-      {
-        "title": "lever harness",
-        "width": 1200,
-        "height": 800,
-        "minWidth": 360,
-        "transparent": true,
-        "titleBarStyle": "Overlay"
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'none'; img-src 'self' data:; font-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }
   },
-  "bundle": { "active": true, "targets": "all" },
+  "bundle": { "active": true, "targets": "all", "icon": ["icons/…"] },
   "plugins": { "deep-link": { "desktop": { "schemes": ["lh"] } } }
 }
 ```
@@ -136,81 +128,50 @@ its modules then resolve at the app's origin, exactly as served.
 - `connect-src http: https:` because the servers are the person's, not ours: the
   list is not knowable at build time. Everything else is the policy `lh serve`
   itself sends (`serve/http.rs::asset`).
-- `transparent: true` with `macOSPrivateApi` is what lets the person's
-  `ground = clear` show the wallpaper: the page paints nothing where it drew its
-  ground, and the rules and surfaces stay.
+- **Both hooks are `sh make-dist`, not `sh desktop/make-dist`.** `tauri-cli`
+  runs a hook in the frontend directory, and with no `package.json` in this
+  repository that is `src-tauri`'s parent, `desktop/`. A path from the
+  repository's root is a hook that fails there.
+- **`windows` is empty.** The window is built in code, from the person's ricing
+  (`desktop/src-tauri/src/config.rs`): its size, its frame and its transparency
+  are theirs. A window named here as well would be a second one with the same
+  label.
+- `macOSPrivateApi` is what a transparent window on macOS is made of, and the
+  `tauri` dependency must name the matching `macos-private-api` feature: the
+  build script refuses a config that asks for one without the other, on every
+  platform.
 - **No `capabilities` file is needed.** The app grants its page nothing, which is
   what `docs/research/remote.md` already asks of remote content.
 
-### 3. `desktop/src-tauri/src/main.rs`
+### 3. `desktop/src-tauri/src/main.rs`, and the person's ricing
 
-```rust
-//! The one window: the page `lh serve` hands out, carried in the app, talking
-//! to the person's own server as an app that paired.
-use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_deep_link::DeepLinkExt;
+Four jobs and a config read before any of them: a window, its knobs, its page,
+and a deep link.
 
-fn main() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_deep_link::init())
-        .setup(|app| {
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("lever harness")
-                .inner_size(1200.0, 800.0)
-                .build()?;
+The knobs are `~/.config/lh/desktop.json` (`$XDG_CONFIG_HOME/lh/desktop.json`
+first), whose fields are all optional — `ground`, `width`, `height`,
+`decorations`, `server` — and whose table, defaults and example are
+`desktop/README.md`. A field that is misspelled, of the wrong type, or not one
+of the two grounds is refused by name on stderr and the defaults are used.
 
-            // What the app's own origin is, once, on a build run from a
-            // terminal: a page loaded from `tauri://localhost` and a server at
-            // another origin is the shape `http::APP` names, and this says
-            // which one this build has.
-            eprintln!("app origin: {}", window.url()?.origin());
-
-            let handle = app.handle().clone();
-
-            app.deep_link().on_open_url(move |event| {
-                let Some(window) = handle.get_webview_window("main") else {
-                    return;
-                };
-                // The last link wins: two in a row are one person changing
-                // their mind about which server.
-                for link in event.urls() {
-                    if let Some(page) = page_url(&window.url().expect("a page"), &link) {
-                        let _ = window.navigate(page);
-                    }
-                }
-            });
-
-            Ok(())
-        })
-        .run(tauri::generate_context!())
-        .expect("the window");
-}
-
-/// The page address a deep link asks for: `lh://pair?url=<server>&code=<code>`
-/// becomes the two parameters the page already boots on, `?server=` and
-/// `?pair=`. A link that names no http address, or carries no code, is not one.
-fn page_url(page: &Url, link: &Url) -> Option<Url> {
-    if link.scheme() != "lh" || link.host_str() != Some("pair") {
-        return None;
-    }
-
-    let query: std::collections::HashMap<_, _> = link.query_pairs().collect();
-    let code = query.get("code")?;
-    let server = Url::parse(query.get("url")?).ok()?;
-
-    if !matches!(server.scheme(), "http" | "https") {
-        return None;
-    }
-
-    let mut page = page.clone();
-
-    page.query_pairs_mut()
-        .append_pair("server", server.as_str())
-        .append_pair("pair", code);
-
-    Some(page)
-}
-```
+- **The clear ground** is the one thing the host writes into the page:
+  `initialization_script("document.documentElement.dataset.ground='clear';")`,
+  run before any of the page's own scripts, so the first frame is already the
+  person's. It is an attribute and not a capability, and it is the attribute
+  `theme.js` writes from the device's storage in a browser tab: one attribute,
+  one meaning, whichever side said it.
+- **The server** the person named is handed to the page as the `?server=` it
+  already reads, percent-encoded so an `&`, a `#` or a `+` inside the address
+  stays inside its value. One that is not an `http` address is refused with a
+  line on stderr, and the app opens without it.
+- **The app's origin** is printed once at start, from
+  `window.url()?.origin().ascii_serialization()`: the origin `http::APP` has to
+  name, and the first line to look at when a version renames one.
+- **The deep link** is unchanged in shape: `lh://pair?url=<server>&code=<code>`
+  becomes the two parameters the page already boots on, `?server=` and `?pair=`,
+  and a link that names no `http` address, or carries no code, is not one. Both
+  are erased from the address bar as the page reads them, so the last link wins
+  and the page's own address stays clean.
 
 The page does the rest: `Link.boot` reads `?server=` for the address and keeps
 `?pair=` as the code, `Link.pair` spends it for a bearer and writes the token
@@ -246,13 +207,17 @@ terminal can print beside the QR code the browser scans.
 
 ## What remains open
 
-1. **A device test.** No webview ran here. The safe-area insets, a transparent
-   window, the deep link and the preflight are covered by a unit test, not by a
-   screen: `serve/http.rs` (`Site`, the preflight's heads),
-   `serve.rs` (an app pairing, reading and refusing a cookie), `serve/assets.rs`
-   (the insets in the frame the page links). The rest is read, not run.
+1. **A device test.** The shell builds and its own tests pass
+   (`cargo build` and `cargo test` in `desktop/src-tauri`, 15 tests: the
+   `desktop.json` parser, the clear ground's script, and the two address
+   builders), and `desktop/make-dist` assembles the page it carries. No webview
+   ran here: the safe-area insets, a transparent window, the deep link and the
+   preflight are covered by a unit test, not by a screen: `serve/http.rs`
+   (`Site`, the preflight's heads), `serve.rs` (an app pairing, reading and
+   refusing a cookie), `serve/assets.rs` (the insets in the frame the page
+   links). The rest is read, not run.
 2. **The app origin on the pinned Tauri version.** `http::APP` holds the three
-   origins the v2 docs name. The shell prints `window.url().origin()` at start,
+   origins the v2 docs name. The shell prints the page's origin at start,
    and a fourth line in `APP` is the whole of the change if a version renames
    one. One case would break the shape, and only a device settles it: a webview
    that sent `Origin: null` for its own bundle's requests (an opaque origin)
