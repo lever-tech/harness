@@ -54,11 +54,23 @@ async function checkComposer(page) {
     const draft = input.getBoundingClientRect();
     const shown = ${slot};
     const send = shown.length === 1 ? shown[0].getBoundingClientRect() : null;
-    const target = matchMedia('(max-width: 720px)').matches ? 44 : 34;
+    // The composer is one size on every frame: the plane's own target is what
+    // its one action takes, and the phone never raises it for a thumb.
+    const target = 34;
     return !transcript.contains(input) && dock.contains(input) && send !== null &&
-      draft.height >= 20 && send.height >= target && send.width >= target &&
+      draft.height >= 20 && send.height === target && send.width === target &&
       draft.top >= frame.top && Math.max(draft.bottom, send.bottom) <= Math.min(frame.bottom, innerHeight);
-  })()`), true, 'the composer is visible in the dock below the transcript, its one action a full target');
+  })()`), true, 'the composer is visible in the dock below the transcript, its one action a full target on both frames');
+
+  // An empty draft asks for what it holds, and an ask being answered says what
+  // it wants instead: the field is never a blank box with no word in it.
+  const placeholder = await page.js(`(() => {
+    const field = document.getElementById('draft');
+    const asking = !document.getElementById('approval').hidden;
+    return {said: field.placeholder, wanted: asking ? 'note' : 'Reply'};
+  })()`);
+  assert.equal(placeholder.said, placeholder.wanted,
+    'an empty draft says what it holds: "Reply", or what an ask wants while one is being answered');
 
   // The count is the whole readout: the bar that used to ride the plane's top
   // edge is gone, and what a person reads is the number itself.
@@ -198,6 +210,34 @@ async function checkDock(page) {
   assert.equal(tail.read, true, 'the conversation holds something to read at its end');
   assert.equal(tail.clean, true, 'scrolled to the bottom, the last of the turn ends clear of the dock');
 
+  // Nothing of the column is read below or beside the composer: the strip the
+  // dock stands in paints the ground itself, out to edges further than the
+  // column can draw, so what scrolls under it is under it — below the plane,
+  // beside it, and in the air between the plane and the pane's own edge.
+  const bleed = await page.js(`(() => {
+    const dock = document.getElementById('dock');
+    const pane = document.getElementById('conversation-pane');
+    const strip = dock.getBoundingClientRect();
+    const plane = document.getElementById('composer-shell').getBoundingClientRect();
+    const edge = pane.getBoundingClientRect();
+    const drawn = [...document.querySelectorAll('#transcript .block, #transcript .code-block, #transcript .md pre')]
+      .filter(node => node.getClientRects().length > 0)
+      .map(node => node.getBoundingClientRect());
+    return {
+      paint: getComputedStyle(dock).backgroundColor,
+      ground: getComputedStyle(document.body).backgroundColor,
+      covers: drawn.every(box => box.left >= strip.left - 1 && box.right <= strip.right + 1),
+      air: [Math.round(plane.left - strip.left), Math.round(strip.right - plane.right),
+        Math.round(plane.top - strip.top), Math.round(strip.bottom - plane.bottom)],
+      below: Math.round(edge.bottom - strip.bottom),
+    };
+  })()`);
+
+  assert.equal(bleed.paint, bleed.ground, 'the dock paints the ground it stands on, not only the plane inside it');
+  assert.equal(/^rgb\(/.test(bleed.paint), true, 'and paints it whole: no word of the transcript is read through the strip');
+  assert.equal(bleed.covers, true, 'and the strip reaches past everything the column draws, so nothing is seen beside the composer');
+  assert.deepEqual(bleed.air, [16, 16, 8, 10], 'the plane stands in the strip\'s own air: 8px over it and 10px under');
+  assert.equal(bleed.below, 0, 'and the strip ends on the pane\'s own bottom edge');
 }
 
 // The roster scrolls with no scrollbar of its own: a thumb would stand in the
@@ -272,8 +312,9 @@ async function checkMarkdown(page) {
 }
 
 // The composer is a plane: the ground painted rather than left out, a 1px line
-// and the brand's inner corner — and one rung up the surface ladder, edge and
-// all, while it holds the caret.
+// and the brand's inner corner — and one fill at rest and under the caret alike,
+// because what focus steps is the edge alone. What stands in its corner takes a
+// corner that leaves the two arcs concentric.
 async function checkShell(page) {
   const read = () => page.js(`(() => {
     const style = getComputedStyle(document.querySelector('.shell'));
@@ -306,11 +347,69 @@ async function checkShell(page) {
 
   await page.js(`document.getElementById('transcript').focus({preventScroll:true})`);
 
-  assert.notEqual(held.background, rest.background, 'the plane steps up one rung while it holds the caret');
-  assert.notEqual(held.border, rest.border, 'and its edge steps with it');
-  assert.equal(/^rgb\(/.test(held.background), true, 'the raised fill is opaque too');
+  assert.equal(held.background, rest.background, 'the plane paints one fill at rest and under the caret');
+  assert.notEqual(held.border, rest.border, 'and focus steps the edge alone');
   assert.equal(await page.js(`getComputedStyle(document.getElementById('draft')).outlineStyle`), 'none',
     'and the field inside it draws no frame of its own');
+
+  // The corners are concentric: a control standing in the plane's corner takes
+  // the plane's own corner less the air between the two, so the arcs share a
+  // centre and the inner one never crosses the outer.
+  const corners = await page.js(`(() => {
+    const plane = document.getElementById('composer-shell');
+    const control = document.getElementById('attach-btn');
+    const box = plane.getBoundingClientRect();
+    const held = control.getBoundingClientRect();
+    const style = getComputedStyle(plane);
+    return {
+      outer: Number.parseFloat(style.borderTopLeftRadius),
+      inner: Number.parseFloat(getComputedStyle(control).borderTopLeftRadius),
+      air: [Math.round(held.left - box.left), Math.round(box.bottom - held.bottom)],
+    };
+  })()`);
+
+  assert.deepEqual(corners.air, [8, 8], 'a control in the plane\'s corner stands 8px in from it, on both edges');
+  assert.equal(corners.inner, corners.outer - corners.air[0],
+    `its corner is the plane's own less that air: ${corners.outer} - ${corners.air[0]} = ${corners.inner}`);
+}
+
+// The composer is one box on every frame: a phone draws the plane, its field,
+// its row and its one action exactly as a desk does, and the dock keeps the same
+// air round it. Writing a prompt on a phone is the same box as writing one on a
+// desk — the frame changes what is round the plane, never the plane itself.
+async function checkComposerFrame(page) {
+  const measure = () => page.js(`(() => {
+    const plane = document.getElementById('composer-shell');
+    const style = getComputedStyle(plane);
+    const field = document.getElementById('draft');
+    const row = document.getElementById('toolbar');
+    const action = ${slot}[0];
+    const box = plane.getBoundingClientRect();
+    const dock = document.getElementById('dock').getBoundingClientRect();
+    const held = action.getBoundingClientRect();
+    return {
+      height: Math.round(box.height),
+      corner: style.borderTopLeftRadius,
+      edge: style.borderTopWidth,
+      pad: getComputedStyle(row).padding,
+      field: [Math.round(field.getBoundingClientRect().height), getComputedStyle(field).fontSize,
+        getComputedStyle(field).minHeight],
+      row: Math.round(row.getBoundingClientRect().height),
+      action: [Math.round(held.width), Math.round(held.height), getComputedStyle(action).borderTopLeftRadius],
+      air: [Math.round(box.top - dock.top), Math.round(dock.bottom - box.bottom)],
+    };
+  })()`);
+
+  const room = await page.js('({width: innerWidth, height: innerHeight})');
+  const desk = await measure();
+
+  await page.resize(393, 852);
+  const phone = await measure();
+  await page.resize(room.width, room.height);
+
+  assert.deepEqual(phone, desk,
+    'a phone draws the composer as a desk does: one plane, field, row, air and one action, in the same corners');
+  assert.deepEqual(desk.action, [34, 34, '4px'], 'and its one action is the plane\'s own target, in the corner it leaves');
 }
 
 // The frame the person chose: compact is one ground edge to edge, and islands
@@ -366,7 +465,7 @@ async function checkIslands(page) {
   const gap = Number.parseFloat(islands.gap);
 
   assert.ok(gap > 0, `islands keeps the frame's air between the panes: ${islands.gap}`);
-  assert.deepEqual([islands.padding, islands.edge, islands.corner, islands.seam], [islands.gap, '1px', '8px', 'none'],
+  assert.deepEqual([islands.padding, islands.edge, islands.corner, islands.seam], [islands.gap, '1px', '12px', 'none'],
     'each pane takes the frame margin as padding, its own 1px edge and the brand inner corner, and the seam line is gone');
   assert.deepEqual([islands.pane.y, islands.side.y], [gap, gap], 'both panes stand the same air down from the top edge');
   assert.equal(islands.pane.x, islands.side.right + gap, 'and the gap between them is the token, not an accident of the grid');
@@ -438,12 +537,17 @@ async function checkCorner(page) {
   const held = await page.js(`(() => {
     const fold = document.getElementById('sidebar-fold').getBoundingClientRect();
     const head = document.getElementById('sidebar').getBoundingClientRect();
+    const mark = document.querySelector('#sidebar > .head .mark').getBoundingClientRect();
     return {
       top: Math.round(fold.top - head.top),
       inset: Math.round(head.right - fold.right),
       size: [Math.round(fold.width), Math.round(fold.height)],
+      logo: Math.round(mark.left - head.left),
     };
   })()`);
+
+  assert.deepEqual([held.top, held.inset, held.size], [8, 8, [34, 34]],
+    'the fold stands 8px of air from the pane\'s top and 8px from the edge it holds');
 
   await page.click('#sidebar-fold');
   await page.wait(`document.getElementById('app').dataset.fold === 'folded'`);
@@ -464,14 +568,17 @@ async function checkCorner(page) {
       inset: Math.round(back.left - pane.left),
       size: [Math.round(back.width), Math.round(back.height)],
       logo: [Math.round(logo.width), Math.round(logo.height)],
+      at: Math.round(logo.left - pane.left),
       mark: mark === null ? null : getComputedStyle(mark).width,
     };
   })()`);
 
   assert.deepEqual([wayBack.top, wayBack.inset, wayBack.size], [held.top, held.inset, held.size],
     'the way back stands where the fold stood: same air from the top, same inset, same target');
-  assert.deepEqual([wayBack.logo, wayBack.mark], [[32, 32], '16px'],
-    'and it draws the logo itself, at twice the head\'s mark');
+  assert.deepEqual([wayBack.logo, wayBack.mark], [[32, 32], '32px'],
+    'and it draws the logo the head draws, at the size the head draws it');
+  assert.equal(wayBack.at, held.logo,
+    'and in the same place: folding moves the logo across the pane and not a pixel along it');
   const mark = await page.js(`(() => {
     const fresh = getComputedStyle(document.getElementById('new-session-corner'));
     return {fill: fresh.backgroundColor, row: getComputedStyle(document.getElementById('new-session-open')).backgroundColor};
@@ -510,8 +617,8 @@ async function checkRail(page) {
     };
   })()`);
 
-  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:1056, saved:null, dragging:null, cursor:'auto'},
-    'the rail opens on the width the sheet declares, with nothing saved for it, and may grow to all but the pane\'s sliver');
+  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:960, saved:null, dragging:null, cursor:'auto'},
+    'the rail opens on the width the sheet declares, with nothing saved for it, and may grow to all but the floor the chat keeps');
 
   await page.emulate(true);
 
@@ -520,10 +627,10 @@ async function checkRail(page) {
   const grab = await edge();
   await page.touch({type:'touchStart', x:grab.x, y:grab.y});
   await page.touch({type:'touchMove', x:grab.x + 80, y:grab.y});
-  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:1056, saved:null, dragging:'true', cursor:'col-resize'},
+  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:960, saved:null, dragging:'true', cursor:'col-resize'},
     'the width follows the pointer, and the page is the drag until it is let go');
   await page.touch({type:'touchEnd'});
-  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:1056, saved:'344', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'344px', shown:true, column:344, now:'344', max:960, saved:'344', dragging:null, cursor:'auto'},
     'letting go saves the width it landed on');
 
   // Dragged past what the window holds, the rail stops at the ceiling the pane
@@ -533,30 +640,62 @@ async function checkRail(page) {
   await page.touch({type:'touchStart', x:far.x, y:far.y});
   await page.touch({type:'touchMove', x:far.x + 850, y:far.y});
   await page.touch({type:'touchEnd'});
-  assert.deepEqual(await rail(), {drawn:'1056px', shown:true, column:1056, now:'1056', max:1056, saved:'1194', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'960px', shown:true, column:960, now:'960', max:960, saved:'1194', dragging:null, cursor:'auto'},
     'a drag past the ceiling stops at it, and the width it asked for is the width saved');
+
+  // The two panes take one floor, and the separator states it: at its ceiling
+  // the rail leaves the chat exactly that much, and the islands frame's gutter
+  // is the rail's own loss rather than the chat's.
+  const floor = await page.js(`(() => {
+    const strip = document.getElementById('rail-strip');
+    const app = document.getElementById('app');
+    const read = () => ({
+      rail: Math.round(document.getElementById('sidebar').getBoundingClientRect().width),
+      chat: Math.round(document.getElementById('conversation-pane').getBoundingClientRect().width),
+    });
+    const room = () => {
+      const style = getComputedStyle(app);
+      return Math.round(app.clientWidth
+        - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight));
+    };
+    const min = Number(strip.getAttribute('aria-valuemin'));
+    const at = read();
+    document.documentElement.dataset.layout = 'islands';
+    const islands = {...read(), room: room()};
+    const gutter = Math.round(Number.parseFloat(getComputedStyle(app).columnGap));
+    delete document.documentElement.dataset.layout;
+    return {at, islands, min, gutter, back: read()};
+  })()`);
+
+  assert.equal(floor.min, 240, 'both panes are held to one floor: the separator says what it is');
+  assert.equal(floor.at.chat, floor.min, 'a rail at its ceiling leaves the chat exactly that floor');
+  assert.ok(floor.gutter > 0, 'the islands frame keeps a gutter between the two panes');
+  assert.equal(floor.islands.chat, floor.min, 'and the gutter comes out of the rail\'s width, never the chat\'s');
+  assert.equal(floor.islands.rail + floor.gutter + floor.islands.chat, floor.islands.room,
+    'the two panes and the gutter fill the frame exactly, with no width left over and none missing');
+  assert.deepEqual(floor.back, floor.at, 'and the frame it had comes back when the choice does');
 
   // A narrow window draws as much of the chosen width as it leaves the pane,
   // and saves nothing: the wider choice stands under it, and a wider window
   // draws it again with no reload.
   await page.resize(730, 900);
-  assert.deepEqual(await rail(), {drawn:'642px', shown:true, column:642, now:'642', max:642, saved:'1194', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'490px', shown:true, column:490, now:'490', max:490, saved:'1194', dragging:null, cursor:'auto'},
     'a narrow window takes the rail in, and the width saved is still the person\'s');
   await page.resize(1200, 900);
-  assert.deepEqual(await rail(), {drawn:'1056px', shown:true, column:1056, now:'1056', max:1056, saved:'1194', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'960px', shown:true, column:960, now:'960', max:960, saved:'1194', dragging:null, cursor:'auto'},
     'widening the window draws the width the person chose again');
 
   // The arrows walk the edge a step, and the step is saved.
   await page.js(`document.getElementById('rail-strip').focus()`);
   await page.press('ArrowLeft', 0, 'ArrowLeft');
-  assert.deepEqual(await rail(), {drawn:'1040px', shown:true, column:1040, now:'1040', max:1056, saved:'1040', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'944px', shown:true, column:944, now:'944', max:960, saved:'944', dragging:null, cursor:'auto'},
     'an arrow walks the edge a step, and the step is saved');
 
   const near = await edge();
   await page.touch({type:'touchStart', x:near.x, y:near.y});
   await page.touch({type:'touchMove', x:near.x + 8, y:near.y});
   await page.touch({type:'touchEnd'});
-  assert.equal((await rail()).drawn, '1048px', 'a drag moves the edge one more step');
+  assert.equal((await rail()).drawn, '952px', 'a drag moves the edge one more step');
 
   // A capture that goes without the pointer being lifted ends the drag at its
   // one exit: the page keeps neither the drag nor its cursor, and the width it
@@ -579,10 +718,10 @@ async function checkRail(page) {
   // now: nothing after this one belongs to the strip.
   await page.touch({type:'touchMove', x:lost.x - 60, y:lost.y});
   await page.wait('document.getElementById("app").dataset.resizing === undefined');
-  assert.deepEqual(await rail(), {drawn:'1008px', shown:true, column:1008, now:'1008', max:1056, saved:'1008', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'912px', shown:true, column:912, now:'912', max:960, saved:'912', dragging:null, cursor:'auto'},
     'a capture lost mid-drag ends the drag there, and the width it landed on is saved');
   await page.touch({type:'touchEnd'});
-  assert.deepEqual(await rail(), {drawn:'1008px', shown:true, column:1008, now:'1008', max:1056, saved:'1008', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'912px', shown:true, column:912, now:'912', max:960, saved:'912', dragging:null, cursor:'auto'},
     'and the pointer that lifted after it moves nothing');
 
   // The fold takes the strip off the page under a drag: the drag is the
@@ -594,12 +733,23 @@ async function checkRail(page) {
   await page.wait(`document.getElementById('app').dataset.fold === 'folded'`);
   await page.touch({type:'touchEnd'});
   await page.wait('document.getElementById("app").dataset.resizing === undefined');
-  assert.deepEqual(await rail(), {drawn:'1048px', shown:false, column:null, now:'1048', max:1056, saved:'1048', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'952px', shown:false, column:null, now:'952', max:960, saved:'952', dragging:null, cursor:'auto'},
     'the fold takes the edge off the page mid-drag, and lifting the pointer saves the width it landed on');
   await page.press('b', 2, 'KeyB');
   await page.wait(`document.getElementById('app').dataset.fold === 'open'`);
-  assert.deepEqual(await rail(), {drawn:'1048px', shown:true, column:1048, now:'1048', max:1056, saved:'1048', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'952px', shown:true, column:952, now:'952', max:960, saved:'952', dragging:null, cursor:'auto'},
     'and the rail comes back at that width, with no drag under it');
+
+  // The other end of the range is the same floor: pulled to the frame's edge,
+  // the rail stops there and the chat takes everything it does not.
+  const lowest = await edge();
+  await page.touch({type:'touchStart', x:lowest.x, y:lowest.y});
+  await page.touch({type:'touchMove', x:0, y:lowest.y});
+  await page.touch({type:'touchEnd'});
+  assert.deepEqual(await rail(), {drawn:'240px', shown:true, column:240, now:'240', max:960, saved:'240', dragging:null, cursor:'auto'},
+    'a drag to the frame\'s own edge stops at the floor both panes share, and saves it');
+  assert.equal(await page.js(`Math.round(document.getElementById('conversation-pane').getBoundingClientRect().width)`), 960,
+    'and the chat takes everything the rail leaves, well above that floor');
 
   await page.emulate(false);
 
@@ -609,7 +759,7 @@ async function checkRail(page) {
     await page.pointer('mousePressed', reset.x, reset.y, {button:'left', clickCount, buttons:1});
     await page.pointer('mouseReleased', reset.x, reset.y, {button:'left', clickCount});
   }
-  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:1056, saved:'264', dragging:null, cursor:'auto'},
+  assert.deepEqual(await rail(), {drawn:'264px', shown:true, column:264, now:'264', max:960, saved:'264', dragging:null, cursor:'auto'},
     'a double-click on the edge goes back to the width the page opens on, and saves it');
 }
 
@@ -686,6 +836,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await desktop.click('#send');
   await desktop.wait(contains('blocks', 'First fixture chunk.'));
   await checkComposer(desktop);
+  await checkComposerFrame(desktop);
   await checkMarkdown(desktop);
   await checkDock(desktop);
   await checkGround(desktop);

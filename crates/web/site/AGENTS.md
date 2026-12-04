@@ -72,12 +72,20 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
    hex, the faces, the radii and the `--lv-*` roles live here and nowhere else:
    the ground and its rule ladder, the paint roles (`--lv-pane`, `--lv-plane`,
    `--lv-plane-hover`), the layout rulers (`--lv-measure`, `--lv-hang`,
-   `--lv-gutter`, `--lv-island-gap`, `--lv-head`, `--lv-rail`) and the two
-   targets (`--lv-target`, `--lv-target-sm`). `--lv-island-gap` is the air an
-   island stands in — the frame's margin on every outer edge and between two
-   panes — and only the islands frame reads it. `--rail` is the one width
-   written by the page: `views/sidebar.mjs` sets the px the person dragged on
-   `#app`, and `--lv-rail` stands under it as the default the sheet declares.
+   `--lv-gutter`, `--lv-island-gap`, `--lv-inset`, `--lv-plane-pad`,
+   `--lv-head`, `--lv-rail`, `--lv-pane-min`) and the three targets
+   (`--lv-target`, `--lv-target-sm`, `--lv-target-plane`). `--lv-island-gap` is
+   the air an island stands in — the frame's margin on every outer edge and
+   between two panes — and only the islands frame reads it. `--lv-inset` is the
+   air a pane keeps between its own edge and the controls standing on it, and
+   `--lv-plane-pad` the same air inside a plane, less the plane's hairline, so
+   a control in either corner stands the same distance from the corner it is
+   drawn in. `--lv-pane-min` is the one floor under both panes; `--lv-target`
+   is what a pointer lands on and the phone raises it, while
+   `--lv-target-plane` is what a control on a plane takes, and it never moves.
+   `--rail` is the one width written by the page: `views/sidebar.mjs` sets the
+   px the person dragged on `#app`, and `--lv-rail` stands under it as the
+   default the sheet declares.
 2. `shell.css` — the frame, and nothing of what this app puts inside it: the
    reset and base type, the ground (with the one clear-ground opt-in), the
    `#app` grid and its rail, the panes and their heads, the dock, a plane's
@@ -106,8 +114,10 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   it returns to, and the spine centres on what the dock leaves visible. The
   dock takes no pointer of its own — what it covers is the transcript's to
   scroll and to select — and the plane inside it takes the pointers that are
-  its own. That plane paints the ground it stands on rather than leaving it
-  out: a word scrolling under the dock is never read through the composer.
+  its own. The dock paints the ground it stands on, out to its own edges, and
+  the plane inside it paints itself as well: the strip is opaque on both frames,
+  so a word scrolling under it is never read below the composer, beside it, or
+  in the air between the composer and the pane's own edge.
 - **No tree lines.** Indentation says what a row belongs to (`--d` in the
   roster, `.group-children`'s padding in the transcript) and a chevron says
   whether it is open. Nothing draws a stem or a branch beside a row.
@@ -152,9 +162,12 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   two panes — never either pane's border — and draws one thin bar down the
   middle of it, invisible at rest, the control value under the pointer, ink
   while it is pulled. In the compact frame the same strip straddles the seam and
-  the pane's own edge line is the affordance, as it always was. The rail's own
-  bounds are free: it may be pulled from 120px to all but the 12% of the window
-  the pane keeps, so either side can take almost the whole of a wide window.
+  the pane's own edge line is the affordance, as it always was. The two panes
+  share one floor: the rail is never drawn under `--lv-pane-min` and the chat
+  is never left under it either, so either side can take almost the whole of a
+  wide window and neither can be squeezed past usable. The frame's sheet holds
+  the floor as well as the page does, in the `#app` grid as well as in the
+  drag's own limit.
   The mode is additive and inert below 721px, which is `app.css`'s own
   breakpoint: there the frame is one column edge to edge and there is nothing
   to island.
@@ -195,16 +208,26 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   selection and the caret behave the same whichever way the step was taken,
   open or folded. The pointer's way is the palette: the pane's head holds the
   commands, not a pair of chevrons.
-- **A corner is for what floats.** A thing with a fill or an edge that stands
-  over the page — a prompt's bubble, a run of code, a plane, the composer's own
-  controls, `.latest`, the palette — takes a corner from `tokens.css`: the
-  brand's inner corner, or `--lv-r-control` for a control-sized box. A thing
-  that runs edge to edge and ends on the borders of what holds it — a roster
-  row, a palette row, a mention row — takes none: it is not floating, and a
-  rounded one would read as a second plane inside the pane.
+- **A corner is for what floats, and a corner inside a corner is concentric.**
+  A thing with a fill or an edge that stands over the page — a prompt's bubble,
+  a run of code, a plane, the composer's own controls, `.latest`, the palette —
+  takes a corner from `tokens.css`: the brand's inner corner, or
+  `--lv-r-control` for a control-sized box. What stands in another rounded
+  thing's corner takes that corner *less the air between the two*, so the two
+  arcs share a centre and the inner one never crosses the outer: a control
+  `--lv-inset` (8px) in from a `--lv-r-inner` (12px) corner is drawn `12 - 8 =
+  4`, and a control in a plane's corner is the same 4, because the plane pads
+  itself `--lv-plane-pad` (7px) under its own 1px hairline. A corner button
+  that answered with the outer radius would be drawn as a second, larger arc
+  crossing the first. A thing that runs edge to edge and ends on the borders of
+  what holds it — a roster row, a palette row, a mention row — takes none: it
+  is not floating, and a rounded one would read as a second plane inside the
+  pane.
 - **No perpetual teaching.** No hint, tip or placeholder that repeats how to
   operate the page. Operation lives in the palette. State and consequence may
-  appear unasked.
+  appear unasked. The prompt's empty field says `Reply` — the name of the thing
+  it holds, one word, never how to use it — and an ask being answered says what
+  that ask wants instead.
 - **Voice.** Controls and readouts are lowercase. Errors and prose use
   sentence case.
 - **Touch.** On a coarse pointer, return breaks the line and only the send
@@ -234,11 +257,18 @@ prevented`.
   interactive boundary is `>= 3:1` | a plane's resting edge is the ground's own
   line (`--lv-rule`), 1.16:1 on the light ground and 1.11:1 on the dark — the
   value is the owner's choice, not a token short of the contrast. The focused
-  edge takes `--lv-rule-hi` (1.28:1 light, 1.32:1 dark) and the plane's fill
-  steps one rung with it, rather than the `--lv-rule-control` 3.36:1 that was
-  measured and read as a lit frame round the whole composer: the owner's
-  decision after seeing it. What carries focus is the fill's step, the edge's
-  step and the caret in the field.
+  edge takes `--lv-rule-hi` (1.28:1 light, 1.32:1 dark), rather than the
+  `--lv-rule-control` 3.36:1 that was measured and read as a lit frame round
+  the whole composer: the owner's decision after seeing it. The fill is the
+  ground at rest and under the caret alike — a composer that changed colour
+  under the person's hands was read as the page moving — so what carries focus
+  is the edge's step and the caret in the field.
+- `tokens.css` `--lv-target-plane` | brand `--target` for a control a finger
+  lands on | the composer's own controls keep the desk's 34px on a phone as
+  well, by the owner's decision: the composer is one row at the bottom of the
+  screen and is drawn the same size on every frame, so it never changes size
+  under the thumb that is writing there. The rows and the head still take the
+  44px a thumb needs.
 - `tokens.css` dark rungs | the brand's dark elevation ladder | capped at three,
   `#000` ground to `#111` surface to `#222`, by the owner's settled decision: a
   fourth step is not to be added.

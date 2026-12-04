@@ -146,14 +146,16 @@ summary .head,
 /* The way back to the sidebar, and under that a new session: one column, because
    the two are the two things the sidebar's head offered, and the transcript
    reserves their height rather than standing under them.
-   It stands exactly where the head's own controls stood — the same 1px down
-   from the pane's top and the same 2px in from the edge it is drawn against,
-   in the same target — so folding the sidebar moves the way back across the
-   pane and not up or down it, and the two controls under it do not shift. */
-.corner { display: none; position: absolute; top: 1px; left: 2px; z-index: 3; flex-direction: column; align-items: flex-start; gap: 0; }
+   It stands exactly where the head's own controls stood — `--lv-inset` down
+   from the pane's top and `--lv-inset` in from the edge it is drawn against, in
+   the same target — so folding the sidebar moves the way back across the pane
+   and not up or down it, and the two controls under it do not shift. */
+.corner { display: none; position: absolute; top: var(--lv-inset); left: var(--lv-inset); z-index: 3; flex-direction: column; align-items: flex-start; gap: 0; }
 #app[data-fold="folded"] .corner { display: flex; }
-/* The mark itself, at twice the head's: the way back is the logo, and a logo is
-   read rather than aimed at. The target around it is the head's own 34px. */
+/* The mark itself, which is the head's mark: the way back is the logo, and a
+   logo is read rather than aimed at. The target around it is the head's own,
+   and the logo one pixel inside it, so the fold and the way back draw the same
+   box in the same place. */
 .unfold { display: flex; align-items: center; gap: 6px; height: var(--lv-target); padding: 0 1px; color: var(--lv-muted); }
 .unfold .logo { width: 32px; height: 32px; flex: none; }
 .unfold:hover { color: var(--lv-ink); }
@@ -169,17 +171,15 @@ summary .head,
    in the palette now. */
 .chat-head {
   position: absolute;
-  top: 4px;
-  right: 12px;
+  top: var(--lv-inset);
+  right: var(--lv-inset);
   z-index: 4;
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: calc(100% - 12px);
+  max-width: calc(100% - 2 * var(--lv-inset));
   background: var(--lv-pane);
 }
-
-.chat-head .icon { border-radius: var(--lv-r-control); }
 
 /* The way to the commands is the chat's head's: the sidebar's own head asks for
    it only where the sidebar is the page, which is the phone. */
@@ -214,11 +214,12 @@ summary .head,
   padding: 48px var(--lv-gutter) calc(var(--dock-h) + 32px);
 }
 
-/* Two 36px boxes and their gap stand 8px down the folded pane: the column's
-   first row — the way to load earlier — opens under both, so a control is never
-   behind a button. A transcript scrolled up runs under them the way it already
-   ran under the one unfold, over the pane's own ground. */
-#app[data-fold="folded"] .column { padding-top: 88px; }
+/* Two targets stand `--lv-inset` down the folded pane, one under the other: the
+   column's first row — the way to load earlier — opens under both, two more
+   insets of air beneath them, so a control is never behind a button. A
+   transcript scrolled up runs under them the way it already ran under the one
+   unfold, over the pane's own ground. */
+#app[data-fold="folded"] .column { padding-top: calc(2 * var(--lv-target) + 3 * var(--lv-inset)); }
 
 /* The top of what is drawn: a hair of nothing for the scroll position to
    report on. It is never seen and never read out (index.html hides it from a
@@ -505,7 +506,7 @@ summary > .head { user-select: text; }
 .ask-loads { color: var(--lv-body); }
 
 .attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px var(--lv-hang) 0; list-style: none; }
-.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: var(--lv-target-sm); padding-left: 10px; background: var(--lv-plane); border-radius: var(--lv-r-control); }
+.attachment { display: flex; align-items: center; gap: 8px; max-width: 100%; height: var(--lv-target-sm); padding-left: 10px; background: var(--lv-plane); border-radius: var(--lv-r-control); overflow: hidden; }
 /* One long name must not lay the chip out on two lines: it ends in an
    ellipsis, and the size and the detach keep their own room beside it. */
 .attachment-name { max-width: 26ch; }
@@ -538,11 +539,14 @@ summary > .head { user-select: text; }
 #draft:focus-visible, .filter:focus-visible { outline: 0; }
 #draft::placeholder, .filter::placeholder { color: var(--lv-muted); }
 
+/* The row's own air is the plane's, so a control standing in the plane's corner
+   is `--lv-inset` from that corner once the plane's hairline is counted, and
+   takes the corner the concentric subtraction leaves it. */
 .toolbar {
   display: flex;
   align-items: center;
   min-width: 0;
-  padding: 0 8px 8px;
+  padding: 0 var(--lv-plane-pad) var(--lv-plane-pad);
   color: var(--lv-muted);
   white-space: nowrap;
 }
@@ -554,7 +558,7 @@ summary > .head { user-select: text; }
 .toolbar .left { overflow: hidden; }
 .toolbar .grow { min-width: 8px; }
 
-.chip { display: flex; align-items: center; gap: 6px; max-width: 40vw; height: var(--lv-target); padding: 0 8px; overflow: hidden; white-space: nowrap; border-radius: var(--lv-r-control); }
+.chip { display: flex; align-items: center; gap: 6px; max-width: 40vw; height: var(--lv-target-plane); padding: 0 8px; overflow: hidden; white-space: nowrap; border-radius: var(--lv-r-control); }
 /* A long profile is cut with an ellipsis; what it is set to stays whole. */
 .chip #chip-profile { min-width: 0; }
 #chip-effort { flex: none; }
@@ -584,12 +588,12 @@ summary > .head { user-select: text; }
    beside the one action that fits it. */
 #phase { padding: 0 10px; color: var(--lv-body); }
 
-.sq { display: grid; place-items: center; width: var(--lv-target); height: var(--lv-target); flex: none; color: var(--lv-muted); border-radius: var(--lv-r-control); }
+.sq { display: grid; place-items: center; width: var(--lv-target-plane); height: var(--lv-target-plane); flex: none; color: var(--lv-muted); border-radius: var(--lv-r-control); }
 .sq:disabled, .sq:disabled:hover { color: var(--lv-rule-control); background: none; }
 #send:disabled, #send:disabled:hover { background: var(--lv-plane-hover); }
 .sq.primary, .sq.primary:hover { background: var(--lv-invert-ground); color: var(--lv-invert-ink); }
 .sq.quiet { background: var(--lv-plane-hover); color: var(--lv-ink); }
-.word { height: var(--lv-target); padding: 0 14px; background: var(--lv-invert-ground); border-radius: var(--lv-r-control); color: var(--lv-invert-ink); white-space: nowrap; }
+.word { height: var(--lv-target-plane); padding: 0 14px; background: var(--lv-invert-ground); border-radius: var(--lv-r-control); color: var(--lv-invert-ink); white-space: nowrap; }
 .word.quiet { background: var(--lv-plane-hover); color: var(--lv-ink); }
 .chip:hover, .sq:hover, .attachment-x:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
 
@@ -649,7 +653,10 @@ summary > .head { user-select: text; }
 .pick li[data-state="asking"] .now { color: var(--lv-ask); }
 .pick li[data-state="failed"] .now { color: var(--lv-fault); }
 
-.filter-row { display: flex; align-items: center; padding-right: 8px; color: var(--lv-muted); font-size: 13px; white-space: nowrap; }
+/* The palette's own row is the plane's, like the composer's: the close stands in
+   the plane's corner, so it keeps the same air the toolbar keeps and takes the
+   same corner the concentric subtraction leaves it. */
+.filter-row { display: flex; align-items: center; padding: 0 var(--lv-plane-pad) var(--lv-plane-pad); color: var(--lv-muted); font-size: 13px; white-space: nowrap; }
 .path { display: flex; align-items: center; gap: 6px; padding: 0 0 0 var(--lv-hang); color: var(--lv-muted); white-space: nowrap; }
 .path:empty { display: none; }
 /* The way back to the commands, before the name of the list that was reached. */
@@ -692,13 +699,11 @@ summary:hover,
   .block[data-kind="you"] .acts { right: 0; }
   .tele [data-act="copy"] { margin-left: auto; }
 
-/* Phone: the toolbar keeps the chip and the slot, and every control a thumb
-   lands on is a target. */
+/* Phone: the toolbar keeps the chip and the slot. The controls on the plane
+   keep the size a desk draws them at — `--lv-target-plane`, which this frame
+   never raises — so the composer and its one action are the same box here as
+   there, and no row of the dock is a different height for a thumb. */
   .ctx { display: none; }
-  .attachment { height: var(--lv-target); }
-  .attachment-x { width: var(--lv-target); height: var(--lv-target); }
-  .queue .sq { width: var(--lv-target); }
-  .mention-item { min-height: var(--lv-target); align-items: center; }
 
   #app { grid-template-rows: minmax(0, 1fr) auto; }
   #sidebar, main { grid-row: 1; }
@@ -715,16 +720,13 @@ summary:hover,
   .net .link { flex: none; }
 
 /* ---- phone: the pane is the screen ---- */
-  /* A head is the row its controls stand in, never one target tall: the head
-     above leaves a pixel over and under its icon, and a thumb needs the whole
-     target, so the head is that target with room over it and under.
-     `--lv-target` is already 44px by here, so `--lv-head: var(--lv-target)`
-     would resolve — to 44px, which measures as the icon flat against the
-     head's edges and the roster taking the 8px the head gives up. The dock's
-     default height is its own on a phone: the dock holds no air here, and its
-     row is a thumb's target. */
-  :root { --lv-target: 44px; --lv-head: 52px; }
-  main { --dock-h: 102px; }
+  /* What a thumb lands on is a thumb's target, so the frame raises the one
+     ruler every row is drawn with. The head and the dock are not overrides:
+     `--lv-head` is that target with `--lv-inset` of air over it and under it
+     wherever it is drawn, and the dock's default height is the composer's own,
+     measured the same on both frames. Nothing on the plane follows
+     `--lv-target`: `--lv-target-plane` is the composer's, and it does not move. */
+  :root { --lv-target: 44px; }
 
   #app, #app[data-fold="folded"] { grid-template-columns: minmax(0, 1fr); }
   #sidebar { display: none; grid-column: 1; }
@@ -767,7 +769,6 @@ summary:hover,
   .block[data-kind="you"], .block[data-kind="queued"] { margin-right: 0; }
   .md ol, .md ul { padding-left: 20px; }
   .copy-button { opacity: 1; pointer-events: auto; }
-  .dock { padding: 4px var(--lv-hang) 8px; }
   .spine { display: none !important; }
   .pick li { column-gap: 16px; }
   .pick .key { display: none; }

@@ -4,7 +4,7 @@ import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Link } from './link.mjs';
 import { Bridge } from './bridge.mjs';
 import { DraftStore, NEW_SESSION } from './drafts.mjs';
-import { SidebarView, neighbor, RAIL_DEFAULT, RAIL_MIN, RAIL_MAX } from './views/sidebar.mjs';
+import { SidebarView, neighbor, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
 import { PaletteView } from './views/palette.mjs';
@@ -325,6 +325,10 @@ function drawPreference(key, value) {
   } else if (key === 'layout') {
     if (value === 'islands') root.dataset.layout = 'islands';
     else delete root.dataset.layout;
+    // The frame decides how much of the window stands between the two panes, so
+    // it decides the rail's ceiling with it: the separator is drawn again at the
+    // width this frame allows, and the person's own width stands underneath.
+    if (sidebarView.dom.railStrip.checkVisibility()) sidebarView.drawRail();
   } else if (key === 'title') {
     sidebarView.setTitleMode(value);
   }
@@ -495,7 +499,7 @@ function savedRailWidth() {
 
   const px = Number(saved);
 
-  return px >= RAIL_MIN && px <= RAIL_MAX ? px : RAIL_DEFAULT;
+  return px >= PANE_MIN && px <= RAIL_MAX ? px : RAIL_DEFAULT;
 }
 
 function setRailWidth(px) {

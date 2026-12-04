@@ -82,10 +82,12 @@
   /* ---- shell layout ----
      The rulers every app shell draws with. `--lv-measure` is the column the
      words are set to, `--lv-hang` how far a fill hangs past them and
-     `--lv-gutter` the two hangs the column pads itself by. `--lv-head` is a
-     pane's head, `--lv-rail` the sidebar's width before the person sets one,
-     and a control is one of two targets: the one a pointer lands on, and the
-     one a row holds inside a plane. */
+     `--lv-gutter` the two hangs the column pads itself by. `--lv-inset` is the
+     air a pane keeps at its own edge and `--lv-head` a pane's head, `--lv-rail`
+     the sidebar's width before the person sets one, `--lv-pane-min` the floor
+     under both panes, and a control is one of the targets: the one a pointer
+     lands on, the one a row holds inside a plane, and the one a plane draws on
+     every frame. */
   --lv-measure: 720px;
   --lv-hang: 16px;
   --lv-gutter: calc(2 * var(--lv-hang));
@@ -93,10 +95,31 @@
      and the gap between two panes. Only the islands frame reads it — the
      compact frame is one ground, edge to edge, and never asks. */
   --lv-island-gap: 8px;
-  --lv-head: 36px;
-  --lv-rail: 264px;
+  /* The air a pane keeps between its own edge and the controls that stand on
+     it: the mark and the fold in the sidebar's head, the way back and the new
+     session in a folded pane's corner, the commands on the chat's. It is one
+     number for both panes, so folding moves the way back across the frame and
+     never up or down it. */
+  --lv-inset: 8px;
+  /* The air inside a plane, which is a pane's own less the plane's hairline:
+     the two put a control standing in a corner the same distance from that
+     corner, whichever of the two it stands in. */
+  --lv-plane-pad: calc(var(--lv-inset) - 1px);
   --lv-target: 34px;
   --lv-target-sm: 28px;
+  /* A control standing on a plane is one size on every frame. The composer is
+     one row at the bottom of the screen, and a phone draws it exactly as a desk
+     does, so this target never follows `--lv-target` up for a thumb. */
+  --lv-target-plane: 34px;
+  /* A pane's head is one target with `--lv-inset` of air over it and under it,
+     so the controls on either pane's top edge stand the same distance from the
+     edge they are drawn against. */
+  --lv-head: calc(var(--lv-target) + 2 * var(--lv-inset));
+  --lv-rail: 264px;
+  /* The narrowest either pane is ever drawn. The rail and the chat take the
+     same floor: a roster row and the composer are both usable at this width,
+     and neither side may be pulled past it. */
+  --lv-pane-min: 240px;
 
   --lv-font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --lv-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -118,9 +141,18 @@
      corner, so a 28px box is not drawn as a pill. What stands edge to edge,
      touching the borders of what holds it (a roster row, a palette row), takes
      no corner at all: it is not floating, and a rounded one would read as a
-     second plane. */
-  --lv-r-inner: 8px;
-  --lv-r-control: 6px;
+     second plane.
+
+     The two corners are concentric, not simply nested: a control standing in
+     the corner of a rounded box is drawn that box's corner *less the air
+     between them*, so the two arcs share a centre and the inner one never
+     crosses the outer. A control `--lv-inset` in from a `--lv-r-inner` corner is
+     `12 - 8 = 4`, and a plane pads itself `--lv-plane-pad` so the same
+     subtraction holds inside it: `12 - (8 - 1) = 4` from the plane's own edge
+     once its hairline is counted. A gap wider than the corner leaves nothing to
+     take: the control is already past the arc and reads square. */
+  --lv-r-inner: 12px;
+  --lv-r-control: calc(var(--lv-r-inner) - var(--lv-inset));
   --lv-stroke: 1.5px;
 }
 

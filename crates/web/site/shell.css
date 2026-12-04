@@ -76,16 +76,28 @@ code, pre {
 }
 
 /* A plane paints itself, so it cannot be the transparent ground there: it takes
-   the surface a bubble takes, one rung up while it holds the caret. */
+   the surface a bubble takes, at rest and under the caret alike. */
 :root[data-ground="clear"] .shell { background: var(--lv-surface); }
-:root[data-ground="clear"] .shell:focus-within { background: var(--lv-surface-hi); }
 
 /* ---- frame: an edge-to-edge ground with one rail in it ---- */
 
 #app {
   position: relative;
   display: grid;
-  grid-template-columns: var(--rail, var(--lv-rail)) minmax(0, 1fr);
+  /* Both panes take the same floor: the rail is never drawn narrower than
+     `--lv-pane-min`, and what the frame leaves the chat is never narrower than
+     it either, so the roster and the composer stay usable whatever the edge is
+     pulled to. `--lv-rail-most` is everything the rail may have — the frame's
+     own content, less the chat's floor, less whatever stands between the two
+     panes — so the two floors always fit and the frame never overflows. The
+     islands frame is the one that changes it, because it is the one with a
+     gutter. The sheet holds the floor as well as the page does, so the first
+     paint is already the frame the drag would allow, and a width written by an
+     older frame is drawn no wider than this one allows. */
+  --lv-rail-most: calc(100% - var(--lv-pane-min));
+  grid-template-columns:
+    clamp(var(--lv-pane-min), var(--rail, var(--lv-rail)), var(--lv-rail-most))
+    minmax(var(--lv-pane-min), 1fr);
   height: 100dvh;
 }
 
@@ -146,30 +158,37 @@ main {
 }
 
 /* A pane's head holds the mark, the wordmark and the pane's own controls, and
-   its height is the ruler the rail's strip starts under. The mark's pixels
-   stand 12 wide and 6 tall in its 16px box: a 36px head leaves as much above
-   them as beside them, and the wordmark starts where a session title does. */
+   its height is the ruler the rail's strip starts under: one target with
+   `--lv-inset` of air over it and under it, so the marks on the top edge of
+   either pane stand the same distance from the edge they are drawn against. */
 #sidebar > .head {
   display: flex;
   align-items: center;
   height: var(--lv-head);
-  padding: 0 2px 0 12px;
+  padding: 0 var(--lv-inset);
   flex: none;
   color: var(--lv-ink);
 }
 
-#sidebar > .head .mark { width: 16px; height: 16px; margin-right: 4px; }
+/* The mark is the folded pane's logo, at the folded pane's size: the same 32px
+   drawn one pixel inside a target the size of the fold's, standing the same
+   `--lv-inset` in from the pane's edge. A fold moves the logo across the frame
+   and changes neither its size nor its place. */
+#sidebar > .head .mark { width: 32px; height: 32px; margin: 0 4px 0 1px; }
 .wordmark { font: 400 var(--lv-pixel-size)/1 var(--lv-font-pixel); letter-spacing: 0; white-space: nowrap; }
 
 /* A plain control: one target square, its icon centred, the ink under the
    pointer. What a control fills, and how its word is set, belongs to the sheet
-   that owns the control. */
+   that owns the control. It stands `--lv-inset` inside a corner of
+   `--lv-r-inner`, so the corner it takes is that much smaller than the one it
+   stands in. */
 .icon {
   display: grid;
   place-items: center;
   width: var(--lv-target);
   height: var(--lv-target);
   color: var(--lv-muted);
+  border-radius: var(--lv-r-control);
 }
 
 .icon:hover { color: var(--lv-ink); background: var(--lv-plane-hover); }
@@ -254,6 +273,9 @@ main {
       calc(var(--lv-island-gap) + env(safe-area-inset-bottom))
       calc(var(--lv-island-gap) + env(safe-area-inset-left));
     gap: var(--lv-island-gap);
+    /* The gutter stands between the two panes, so the rail's own ceiling is one
+       gutter narrower here: the chat keeps its floor either way. */
+    --lv-rail-most: calc(100% - var(--lv-pane-min) - var(--lv-island-gap));
   }
 
   /* Folded, the rail's track is 0 wide and a gap is still placed beside it: the
@@ -311,7 +333,12 @@ main {
    bottom, and the column ends above the dock by the height the page measures.
    It takes no pointer of its own — everything under it is the transcript's to
    scroll and to select — and the plane inside it takes the pointers that are
-   its own. */
+   its own.
+   The dock paints the ground it stands on, out to its own edges, and not only
+   the plane inside it: its padding is the air round the composer, and a word
+   scrolling under it is never read in that air — below the plane, or beside it
+   where a run of code hangs into the column's step. What the strip covers is
+   the strip's colour, on every frame. */
 .dock {
   position: absolute;
   z-index: 3;
@@ -320,6 +347,7 @@ main {
   max-width: calc(var(--lv-measure) + var(--lv-gutter) + 2 * var(--lv-hang));
   margin: 0 auto;
   padding: 8px var(--lv-hang) 10px;
+  background: var(--lv-pane);
   pointer-events: none;
 }
 
@@ -334,11 +362,12 @@ main {
 
    The fill is the ground painted, not left out: a plane stands over what
    scrolls beneath it, so it is one opaque thing and no word of the transcript
-   ever reads through it. While it holds the caret it steps up one rung of the
-   surface ladder and its edge steps with it. `--lv-rule-control` (3.36:1) is
-   what a control boundary must reach, and it was read as a lit frame around
-   the whole composer: the owner's choice is the step, and AGENTS.md records it
-   as a deviation. */
+   ever reads through it. Its fill is the same at rest and while it holds the
+   caret — a composer that changed colour under the person's hands was read as
+   the page jumping — and what focus changes is the edge alone.
+   `--lv-rule-control` (3.36:1) is what a control boundary must reach, and it
+   was read as a lit frame around the whole composer: the owner's choice is the
+   step, and AGENTS.md records it as a deviation. */
 .shell {
   position: relative;
   background: var(--lv-pane);
@@ -347,10 +376,7 @@ main {
   overflow: hidden;
 }
 
-.shell:focus-within {
-  background: var(--lv-surface);
-  border-color: var(--lv-rule-hi);
-}
+.shell:focus-within { border-color: var(--lv-rule-hi); }
 
 /* ---- prose: the markdown one renderer draws, for every app that shows a reply ---- */
 
