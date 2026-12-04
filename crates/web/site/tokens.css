@@ -110,8 +110,17 @@
   /* The brand's inner corner, from lever/brand/tokens/palette.css under the
      brand's own name, so a corner here is the same corner there: the shell's
      edge. The ladder's other two rungs are the brand's, and no edge here draws
-     them. */
+     them.
+
+     A floating thing takes one of the two: a plane, a bubble, a run of code or
+     a panel keeps the brand's inner corner, and a control that stands on a fill
+     inside one — a square button, a chip, an attachment — takes the smaller
+     corner, so a 28px box is not drawn as a pill. What stands edge to edge,
+     touching the borders of what holds it (a roster row, a palette row), takes
+     no corner at all: it is not floating, and a rounded one would read as a
+     second plane. */
   --lv-r-inner: 8px;
+  --lv-r-control: 6px;
   --lv-stroke: 1.5px;
 }
 

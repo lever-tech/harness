@@ -14,6 +14,16 @@ const GLOBAL = new Set(['before', 'profile', 'effort', 'shell']);
 /** The commands reached for most, in the order the palette lists them first. */
 const FIRST = ['zoom', 'effort', 'profile', 'appearance', 'rewind', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
 
+/**
+ * What the palette does not offer, whatever the server keeps: the clear ground
+ * is a desktop host's, whose window draws the page over its own wallpaper. A
+ * browser tab has nothing behind the page, so a clear ground there is a hole
+ * with nothing to show through it — the sheet keeps the mode, and a host says
+ * so in its own configuration rather than in a menu. A value the server
+ * already holds is still listed, so the row that is `now` is never lost.
+ */
+const NOT_OFFERED = { ground: new Set(['clear']) };
+
 function setText(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
@@ -31,9 +41,10 @@ function choiceWords(label) {
   return [label, ''];
 }
 
-/** One row: what it is called, what it is now, what it does, its key. */
-function item(name, act, { now = '', about = '', key = '', state = '' } = {}) {
-  return { name, now, about, key, state, act };
+/** One row: what it is called, what it is now, what it does, its key, and what
+ *  the page draws while the row is under the pointer or the caret. */
+function item(name, act, { now = '', about = '', key = '', state = '', preview = null } = {}) {
+  return { name, now, about, key, state, preview, act };
 }
 
 export class PaletteView {
@@ -61,6 +72,12 @@ export class PaletteView {
     this.pendingBack = null;
     // Where the caret was when the palette opened, to put it back.
     this.returnFocus = null;
+    // The value the page is showing as the person walks a setting's choices:
+    // never written anywhere, and taken back the moment the walk ends.
+    this.previewing = '';
+    // The row the list was last drawn selected on: a stream's frame repaints
+    // the palette many times a second and the selection moves far less.
+    this.painted = null;
 
     // The way back to the commands a list was reached from, set before the
     // heading that names the list itself.
@@ -76,8 +93,12 @@ export class PaletteView {
     });
     this.dom.paletteHeading.before(this.back);
 
-    this.dom.sidebarCommands.addEventListener('click', () => this.open());
-    this.dom.navCommands.addEventListener('click', () => this.open());
+    // The three ways to the same list: the pane's head where a pointer is, the
+    // sidebar's own head on the phone where the sidebar is the page, and the
+    // phone's nav row beside the thumb.
+    for (const button of [this.dom.chatCommands, this.dom.sidebarCommands, this.dom.navCommands]) {
+      button.addEventListener('click', () => this.open());
+    }
     this.dom.paletteClose.addEventListener('click', () => this.close());
     this.dom.paletteQuery.addEventListener('input', () => {
       // A new filter's best match is the one chosen, whatever was before.
@@ -133,6 +154,16 @@ export class PaletteView {
 
       if (li) this.choose(this.items[Number(li.dataset.index)] ?? null);
     });
+
+    // A setting's choices are drawn as they are walked, by the caret or by the
+    // pointer: the page shows the one under it as if it were the one chosen,
+    // and nothing of it is written down until a row is taken.
+    this.dom.paletteList.addEventListener('pointerover', (event) => {
+      const li = event.target.closest?.('[data-index]');
+
+      if (li !== null && li !== undefined && this.dom.paletteList.contains(li)) this.previewRow(li);
+    });
+    this.dom.paletteList.addEventListener('pointerleave', () => this.previewRow(this.selectedRow()));
   }
 
   setCommands(commands) {
@@ -148,8 +179,36 @@ export class PaletteView {
     else this.open();
   }
 
+  /**
+   * Draws `row`'s value on the page, or takes the page back to what it had
+   * where the row has nothing to show. The walk is not the choice: nothing is
+   * written, and `previewEnd` is the one way back.
+   */
+  previewRow(row) {
+    const wanted = row === null ? null : this.items[Number(row.dataset.index)]?.preview ?? null;
+    const key = wanted === null ? '' : `${wanted.key}\u0000${wanted.value}`;
+
+    if (key === this.previewing) return;
+
+    this.previewing = key;
+    if (this.previewing === '') this.handlers.onPreviewEnd();
+    else this.handlers.onPreview(wanted.key, wanted.value);
+  }
+
+  /** The row of the selection, or null where the list draws none. */
+  selectedRow() {
+    return this.dom.paletteList.querySelector(`[data-index="${this.selected}"]`);
+  }
+
+  /** Back to the value the server has, whatever the walk showed. */
+  previewEnd() {
+    this.previewRow(null);
+  }
+
   /** Opens at `mode`; an `ask` of the coordinator's opens at what it asks. */
   open(ask = null, mode = ask ? 'ask' : 'commands') {
+    // A list reached from another is not the walk that was showing a value.
+    this.previewEnd();
     if (!this.isOpen()) {
       this.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       // A list a chosen command opens is reached from the commands, and Escape
@@ -202,6 +261,7 @@ export class PaletteView {
   close() {
     if (!this.isOpen()) return;
 
+    this.previewEnd();
     this.mode = null;
     this.ask = null;
     this.setting = null;
@@ -240,6 +300,9 @@ export class PaletteView {
    * and this is where it says which of its values it has.
    */
   openSetting(key) {
+    // Walking out of one setting's values puts the page back: what the list
+    // showed was never chosen.
+    this.previewEnd();
     this.setting = key;
     this.items = [];
     this.listKey = null;
@@ -369,10 +432,17 @@ export class PaletteView {
 
         if (!setting) return [];
 
-        return (setting.values ?? []).map((value) =>
+        const held = values[setting.key] ?? '';
+        const off = NOT_OFFERED[setting.key] ?? null;
+        const choices = off === null
+          ? setting.values ?? []
+          : (setting.values ?? []).filter((value) => value === held || !off.has(value));
+
+        return choices.map((value) =>
           item(value, () => this.handlers.onPreference(setting.key, value), {
-            now: values[setting.key] === value ? 'now' : '',
+            now: held === value ? 'now' : '',
             about: setting.default === value ? 'the default' : '',
+            preview: { key: setting.key, value },
           }),
         );
       }
@@ -414,14 +484,14 @@ export class PaletteView {
       item('appearance', () => this.open(null, 'appearance'), { now: this.handlers.themeNow(), about: 'how a session is titled, the colours, the ground, the frame' }),
       item('go to session', () => this.open(null, 'sessions'), { about: 'every session, in the order it is listed' }),
       item('new session', () => this.handlers.onNewSession(), { about: 'a session of the default profile' }),
-      item('next session', () => this.handlers.onStepSession('next'), { about: 'the session below this one', key: 'alt+]' }),
-      item('previous session', () => this.handlers.onStepSession('prev'), { about: 'the session above this one', key: 'alt+[' }),
+      item('next session', () => this.handlers.onStepSession('next'), { about: 'the next session the list ranks, wrapping', key: 'alt+↓' }),
+      item('previous session', () => this.handlers.onStepSession('prev'), { about: 'the one above it, wrapping', key: 'alt+↑' }),
     ];
 
     if (session) {
       own.push(
-        item('next prompt', () => this.handlers.onNextPrompt(), { about: 'the prompt after this one', key: 'alt+↓' }),
-        item('previous prompt', () => this.handlers.onPreviousPrompt(), { about: 'the prompt before this one', key: 'alt+↑' }),
+        item('next prompt', () => this.handlers.onNextPrompt(), { about: 'the prompt after this one', key: 'alt+shift+↓' }),
+        item('previous prompt', () => this.handlers.onPreviousPrompt(), { about: 'the prompt before this one', key: 'alt+shift+↑' }),
         item('fold all', () => this.handlers.onFoldAll(), { about: 'close every fold on the page' }),
         item('unfold all', () => this.handlers.onUnfoldAll(), { about: 'open every fold on the page' }),
       );
@@ -507,8 +577,10 @@ export class PaletteView {
 
     this.dom.paletteList.replaceChildren(frag);
     this.dom.paletteList.hidden = this.items.length === 0 && textAsk;
-    // New rows are new ground for the selection to be brought into view.
+    // New rows are new ground for the selection to be brought into view, and
+    // for the one they carry to be marked.
     this.scrolledTo = null;
+    this.painted = null;
     this.paintSelection();
   }
 
@@ -534,16 +606,24 @@ export class PaletteView {
 
   paintSelection() {
     let active = null;
+    // A stream's frame repaints the list; the selection moves only when the
+    // person moves it, so the show is written for a move and not for a repaint.
+    const moved = this.selected !== this.painted;
+
+    this.painted = this.selected;
 
     for (const li of this.dom.paletteList.children) {
       const on = li.dataset.index === String(this.selected);
 
-      li.setAttribute('aria-selected', String(on));
+      if (moved) li.setAttribute('aria-selected', String(on));
       if (on) active = li;
     }
 
     if (active) {
       this.dom.paletteQuery.setAttribute('aria-activedescendant', active.id);
+      // The value the caret moved on to is the value the page shows. A repaint
+      // that moved nothing leaves what the pointer is showing alone.
+      if (moved) this.previewRow(active);
       // An exchange redraws the page many times while a turn streams: the list
       // is scrolled for a move of the selection, never for a repaint.
       if (this.scrolledTo !== this.selected) {
@@ -576,6 +656,7 @@ export class PaletteView {
     const opensList =
       (fromCommands && (entry.name === 'appearance' || entry.name === 'go to session')) ||
       opensSetting;
+    const kept = entry.preview ?? null;
 
     if (!opensList) this.close();
     // Whatever this row opens is reached from the commands, where that is
@@ -584,5 +665,9 @@ export class PaletteView {
     this.pendingBack = fromCommands ? 'commands' : null;
     entry.act();
     this.pendingBack = null;
+    // The row taken is the person's: the page keeps drawing it while the owner
+    // writes it down, rather than falling back to the value it had for the one
+    // round trip the write takes. A refusal puts it back (`web.mjs`).
+    if (kept !== null) this.handlers.onPreview(kept.key, kept.value);
   }
 }

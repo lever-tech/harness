@@ -47,6 +47,9 @@ export class ComposerView {
     this.mentionEmpty = false;
     this.growFrame = 0;
     this.uploading = false;
+    // What the action slot last offered: a keystroke and a stream's frame both
+    // run through `syncControls`, and only a change is written.
+    this.slotKey = '';
     this.attachKey = '';
     // What the slot offers besides send, from the last state: typing decides
     // between them, so they are kept for the keystrokes between states.
@@ -286,7 +289,19 @@ export class ComposerView {
     const stop = !asking && this.offers.stop && online && !hasText;
     const resume = !asking && this.offers.continue && online && !hasText && !stop;
     const steer = !asking && this.offers.steer && online && !hasText;
+    // A prompt waits for its file: the owner is not asked to send what it has
+    // not received. And a note too long to send cannot go with a denial.
+    const canSend =
+      !asking && !this.fatal && !this.noSlot && this.ready && hasText && fault === '' && !this.uploading;
+    const denyOk = !asking || fault === '';
+    // Typing runs through here on every keystroke, and a stream's frame on
+    // every exchange: what the slot offers is written when it changed, so a
+    // control that is already in its place is never touched.
+    const key = `${asking}\u0000${stop}\u0000${resume}\u0000${steer}\u0000${canSend}\u0000${denyOk}`;
 
+    if (key === this.slotKey) return;
+
+    this.slotKey = key;
     this.dom.approvalDeny.hidden = !asking;
     this.dom.approvalAllow.hidden = !asking;
     this.dom.stop.hidden = !stop;
@@ -295,16 +310,10 @@ export class ComposerView {
     this.dom.send.hidden = asking || stop || resume;
 
     if (asking) {
-      // A note too long to send cannot go with a denial.
-      this.dom.approvalDeny.disabled = fault !== '';
+      this.dom.approvalDeny.disabled = !denyOk;
       this.dom.approvalAllow.disabled = false;
       return;
     }
-
-    // A prompt waits for its file: the owner is not asked to send what it has
-    // not received.
-    const canSend =
-      !this.fatal && !this.noSlot && this.ready && hasText && fault === '' && !this.uploading;
 
     this.dom.send.disabled = !canSend;
     this.dom.send.classList.toggle('primary', canSend);
@@ -655,9 +664,10 @@ export class ComposerView {
     this.dom.context.hidden = context === '';
     this.dom.context.title = selected ? state.meta ?? '' : '';
 
-    // With no session shown, the chip says what the next send makes.
+    // With no session shown, the chip says what the next send makes. What runs
+    // and the numbers stand apart by the row's own air, not by a mark between
+    // them: each is a thing of its own, and a `·` is a third thing to read.
     this.renderSettings(state);
-    this.dom.contextSep.hidden = this.dom.settingsChip.hidden || this.dom.context.hidden;
     // What runs and the numbers give way to the queue while a call waits.
     this.dom.toolbarLeft.hidden = question !== null;
   }
@@ -793,7 +803,6 @@ export class ComposerView {
 
     setText(this.dom.chipProfile, profile);
     setText(this.dom.chipEffort, effort);
-    this.dom.chipSep.hidden = profile === '' || effort === '';
     this.dom.settingsChip.hidden = profile === '' && effort === '';
   }
 }
