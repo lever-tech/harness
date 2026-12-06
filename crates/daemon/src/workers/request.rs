@@ -79,6 +79,7 @@ fn empty(error: Error) -> Exchange {
         usage: None,
         content: String::new(),
         reasoning: String::new(),
+        reasoning_field: None,
         status: 0,
         retry_after_ms: None,
         bytes: 0,
@@ -225,6 +226,7 @@ fn perform(
     evidence.usage = decoded.usage;
     evidence.content = decoded.content;
     evidence.reasoning = decoded.reasoning;
+    evidence.reasoning_field = decoded.reasoning_field;
     evidence.status = decoded.status;
     evidence.retry_after_ms = decoded
         .retry_after

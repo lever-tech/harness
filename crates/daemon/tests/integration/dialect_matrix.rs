@@ -2,6 +2,7 @@
 //! HTTP exchanges through `lh-config`, `lh-wire`, `lh-host`, `lh-session`, and
 //! `lh-daemon` on the injected test clock.
 use lh_core::{
+    conversation::Role,
     error::Error,
     model::{Dialect, Wire},
     record::InputOrigin,
@@ -309,8 +310,8 @@ fn every_valid_wire_and_dialect_sends_expected_auth_and_routing_headers() {
 #[test]
 fn fault_matrix_classifies_retries_and_final_errors_uniformly_across_all_wires() {
     for wire in Wire::ALL {
-        // 1. Mid-stream truncation after partial output drops partial text and
-        // retries with the exact same body_sha256.
+        // 1. Mid-stream truncation after partial output keeps the partial
+        // text, and the retry goes on from it with a note after it.
         let peer = Peer::start(vec![
             response(&partial_truncated_stream(wire)),
             response(&ok_stream(wire, "recovered")),
@@ -325,17 +326,38 @@ fn fault_matrix_classifies_retries_and_final_errors_uniformly_across_all_wires()
             })
             .collect();
         assert_eq!(attempts.len(), 2, "{wire:?} truncated retry");
-        assert_eq!(
+        assert_ne!(
             attempts[0].body_sha256, attempts[1].body_sha256,
-            "{wire:?} retry must preserve identical request body"
+            "{wire:?} retry must carry the kept partial reply"
         );
+        let kept = records.iter().any(|r| {
+            matches!(r, Record::Message { message, .. }
+                if message.role == Role::Assistant && message.content.as_deref() == Some("half"))
+        });
+        assert!(kept, "{wire:?} partial text must be kept in the log");
         assert!(
             records
                 .iter()
                 .any(|r| matches!(r, Record::Done(d) if d.outcome == Outcome::Completed)),
             "{wire:?} should complete after retry"
         );
-        assert_eq!(peer.finish().len(), 2);
+
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2);
+        let first = String::from_utf8_lossy(&requests[0].body).into_owned();
+        let retry = String::from_utf8_lossy(&requests[1].body).into_owned();
+        assert!(
+            !first.contains("stopped before it was complete"),
+            "{wire:?}"
+        );
+        assert!(
+            retry.contains("half"),
+            "{wire:?} retry must send the partial text"
+        );
+        assert!(
+            retry.contains("stopped before it was complete"),
+            "{wire:?} retry must say to go on from it"
+        );
 
         // 2. HTTP 429 transient rate limit with Retry-After retries and succeeds.
         let rate_limit = http_json(

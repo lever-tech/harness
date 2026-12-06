@@ -94,6 +94,9 @@ pub struct Retries {
     /// The machine's sleep, as `Suspended` read it, last retried for free.
     slept: Option<u64>,
     wakes: u32,
+    /// Whether this call has already gone on from a reply that ended inside
+    /// its reasoning: a second one is final.
+    continued: bool,
 }
 
 impl Retries {
@@ -119,6 +122,14 @@ impl Retries {
             self.wakes += 1;
         }
         woke
+    }
+
+    /// Takes the one automatic continue a call may have from a reply that
+    /// ended inside its reasoning. False once it has had it.
+    pub fn continue_once(&mut self) -> bool {
+        let taken = std::mem::replace(&mut self.continued, true);
+
+        !taken
     }
 
     pub fn add_paused(&mut self, ms: u64) {

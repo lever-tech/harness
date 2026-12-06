@@ -466,11 +466,14 @@ fn assemble(steps: &[Value]) -> Result<Message> {
         }
     }
     conversation::validate_calls(&message.tool_calls)?;
-    ensure_non_empty(&message)?;
-    super::sealed(
+    let message = super::sealed(
         message,
         Replay::new(Wire::GeminiInteractions, steps.to_vec()),
-    )
+    )?;
+    // Named for what it did: only its thoughts came back.
+    ensure_non_empty(&message)?;
+
+    Ok(message)
 }
 
 /// Encodes a stateless Interactions API request (`store: false`, `stream: true`)
@@ -757,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_only_completed_interaction_returns_empty_response() {
+    fn thinking_only_completed_interaction_returns_reasoning_only() {
         let stream = [
             json!({"event_type": "interaction.created", "interaction": {"object": "interaction"}}),
             json!({"event_type": "step.start", "index": 0, "step": {"type": "thought"}}),
@@ -768,7 +771,7 @@ mod tests {
         ];
         assert_eq!(
             decoded(&stream, true).unwrap_err().name(),
-            Error::EMPTY_RESPONSE
+            Error::REASONING_ONLY
         );
     }
 

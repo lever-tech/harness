@@ -10,7 +10,8 @@ use crate::{
     retry::{self, Retries},
 };
 use lh_core::{
-    conversation::{Message, Role},
+    compaction,
+    conversation::{Message, ReasoningField, Replay, Role},
     error::{Error, Fact, Result},
     model::ModelResult,
     record::{Attempt, Failure, Purpose},
@@ -19,6 +20,12 @@ use lh_core::{
     usage::Speed,
 };
 use std::sync::Arc;
+
+/// What the model is told when the reply before its next request stopped
+/// before it was complete: it goes on from what it already said instead of
+/// starting over.
+const CONTINUED: &str = "Your previous reply stopped before it was complete. \
+                         Continue from where it stopped, without repeating what it already contains.";
 
 pub(super) enum RequestMode {
     Reply,
@@ -92,6 +99,12 @@ impl Machine {
             return self.finish(Outcome::Failed, Some(paused()), now);
         }
 
+        // A reply that stopped short is gone on from, never left hanging: no
+        // request ends with an assistant message the model did not finish.
+        if purpose == Purpose::Reply {
+            self.continue_partial()?;
+        }
+
         let (frame, messages) = match &call.mode {
             RequestMode::Summary(compacting) => {
                 let frame = compacting.frame.clone();
@@ -158,6 +171,24 @@ impl Machine {
             id,
             request: Box::new(request),
         });
+
+        Ok(())
+    }
+
+    /// Says in the conversation that the reply before it stopped short, so
+    /// that the model goes on from it. A person's own message that follows
+    /// says what to do, and needs no such word.
+    fn continue_partial(&mut self) -> Result<()> {
+        let Some(tail) = self.state.context().last() else {
+            return Ok(());
+        };
+        let waits = tail.message.role == Role::Assistant && self.state.broken(tail.source);
+
+        if !waits {
+            return Ok(());
+        }
+
+        self.message(Message::note(CONTINUED.into()))?;
 
         Ok(())
     }
@@ -300,6 +331,7 @@ impl Machine {
             usage,
             content,
             reasoning,
+            reasoning_field,
             status,
             retry_after_ms,
             bytes,
@@ -343,6 +375,16 @@ impl Machine {
         let wait = match &result {
             Err(error) if cancelled || warm || overflow(error) => None,
             _ if woke => Some(0),
+            // A reply that ended inside its reasoning is gone on from once,
+            // with no wait: there is nothing to wait for, the model asked
+            // again to finish what it had already thought.
+            Err(error) if error.name() == Error::REASONING_ONLY => {
+                if retries.continue_once() {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
             Err(error) if retry::transient(error, status) => {
                 retries.next(&self.config.retry, now.at, retry_after_ms)
             }
@@ -404,22 +446,21 @@ impl Machine {
             && self.has_new_work()
             && self.config.compact_threshold.is_some();
 
-        // Retries and forced overflow compaction never persist a broken
-        // assistant turn: keeping partial output busts prompt caches and fails
-        // with HTTP 400 on backends that refuse trailing assistant turns
-        // (Anthropic, Gemini, gateways). Only an explicit cancellation keeps
-        // shown answer text for a following prompt.
+        // What a reply showed before it stopped is progress: its text and its
+        // reasoning are kept, and the next request goes on from them with a
+        // note that says so (`continue_partial`). No request therefore ends
+        // with an assistant message the model never finished. Only what was
+        // shown and not kept, such as a name whose call never came, is
+        // dropped.
         match purpose {
             Purpose::Reply => {
                 let shown =
                     requesting.streamed || !content.trim().is_empty() || !reasoning.is_empty();
+                let retrying = wait.is_some();
+                let kept =
+                    self.keep_partial(content, reasoning, reasoning_field, sent, retrying)?;
 
-                if cancelled {
-                    let kept = self.keep_shown(content)?;
-                    if !kept && shown && self.interrupt == Interrupt::Steer {
-                        self.effects.push(Effect::Live(Live::Dropped));
-                    }
-                } else if (wait.is_some() || forced_compact) && shown {
+                if !kept && shown {
                     self.effects.push(Effect::Live(Live::Dropped));
                 }
             }
@@ -490,15 +531,7 @@ impl Machine {
             ..
         } = reply;
 
-        // Where the reply came from and what came before it: its provider
-        // state goes back only while that holds.
-        if let Some(state) = &mut message.provider_state {
-            let frame = self.state.frame().expect("a turn has a frame");
-
-            state.endpoint.clone_from(&frame.endpoint);
-            state.model.clone_from(&frame.model);
-            state.prefix = sent.prefix;
-        }
+        self.stamp(&mut message, &sent);
 
         let calls = message.tool_calls.clone();
         self.message(message)?;
@@ -531,14 +564,72 @@ impl Machine {
         self.rest(now)
     }
 
-    /// Records a cancelled reply's shown answer text without calls or reasoning
-    /// so a following user prompt sees what was read before stopping.
-    fn keep_shown(&mut self, content: String) -> Result<bool> {
-        if content.trim().is_empty() {
+    /// Where the reply came from and what came before it: its provider state
+    /// goes back only while that holds.
+    fn stamp(&mut self, message: &mut Message, sent: &Sent) {
+        let Some(state) = &mut message.provider_state else {
+            return;
+        };
+        let frame = self.state.frame().expect("a turn has a frame");
+
+        state.endpoint.clone_from(&frame.endpoint);
+        state.model.clone_from(&frame.model);
+        state.prefix.clone_from(&sent.prefix);
+    }
+
+    /// Records what a reply that never came whole showed: its text and its
+    /// reasoning, so that the next request goes on from it. The calls it was
+    /// streaming are not kept: their arguments are incomplete.
+    fn keep_partial(
+        &mut self,
+        content: String,
+        reasoning: String,
+        field: Option<ReasoningField>,
+        sent: Sent,
+        retrying: bool,
+    ) -> Result<bool> {
+        let text = (!content.trim().is_empty()).then_some(content);
+        let reasoning = (!reasoning.is_empty()).then_some(reasoning);
+
+        if text.is_none() && reasoning.is_none() {
             return Ok(false);
         }
 
-        self.message(Message::text(Role::Assistant, content))?;
+        // A server that names its reasoning text reads it back under that
+        // name: the field the text streamed in is all that a reply which never
+        // ended can say of what it needs back. A wire that cannot replay
+        // unsigned reasoning keeps the text alone.
+        let state = match (field, reasoning.is_some()) {
+            (Some(field), true) => {
+                let frame = self.state.frame().expect("a turn has a frame");
+                let mut replay = Replay::new(frame.wire, Vec::new());
+
+                replay.reasoning_field = Some(field);
+
+                Some(replay)
+            }
+            _ => None,
+        };
+
+        let mut message = Message {
+            content: text,
+            reasoning,
+            provider_state: state,
+            ..Message::text(Role::Assistant, String::new())
+        };
+
+        // A retry the kept output would push out of the window could not be
+        // sent at all, so that output gives way to the retry. A turn that
+        // ends here keeps it either way: compacting can still make room.
+        let tokens = compaction::estimate(std::slice::from_ref(&message));
+
+        if retrying && !self.fits_with(tokens) {
+            return Ok(false);
+        }
+
+        self.stamp(&mut message, &sent);
+        self.message(message)?;
+
         Ok(true)
     }
 }

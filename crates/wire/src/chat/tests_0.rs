@@ -1055,15 +1055,32 @@ fn output_after_terminal_event_is_rejected_but_empty_accounting_is_kept() {
 }
 
 #[test]
-fn blank_completed_replies_are_empty_even_with_reasoning() {
+fn blank_completed_replies_name_whether_they_reasoned() {
+    // A reply that only thought can be gone on from; one with nothing at
+    // all has nothing to keep.
     for text in ["", " \n"] {
-        for reasoning in ["", "only thinking"] {
+        for (reasoning, name) in [("", "EmptyResponse"), ("only thinking", "ReasoningOnly")] {
             let chunk = json!({"choices":[{"index":0,"delta":{"content":text,"reasoning":reasoning},"finish_reason":"stop"}]});
             assert_eq!(
                 fed(&stream(&[chunk])).result().unwrap_err().name(),
-                "EmptyResponse"
+                name,
+                "{text:?} {reasoning:?}"
             );
         }
+    }
+}
+#[test]
+fn a_reasoning_only_reply_names_the_field_its_reasoning_came_in() {
+    // What a reply that stopped short keeps goes back under this name.
+    for (key, field) in [
+        ("reasoning_content", ReasoningField::ReasoningContent),
+        ("reasoning", ReasoningField::Reasoning),
+    ] {
+        let chunk = json!({"choices":[{"index":0,"delta":{key:"thinking"},"finish_reason":"stop"}]});
+        let decoder = fed(&stream(&[chunk]));
+
+        assert_eq!(decoder.result().unwrap_err().name(), "ReasoningOnly");
+        assert_eq!(decoder.reasoning_field(), Some(field), "{key}");
     }
 }
 #[test]

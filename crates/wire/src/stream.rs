@@ -1,6 +1,7 @@
 //! Shared stream reconciliation, accounting and visible output.
 use crate::{
     Decode, ModelResult,
+    conversation::ReasoningField,
     diagnostic::{self, ProviderKind},
     error::{Error, Fact, Result},
     event::Event,
@@ -37,6 +38,9 @@ pub struct Exchange {
     pub bytes: usize,
     pub output_ms: Option<[u64; 2]>,
     pub answer_ms: Option<[u64; 2]>,
+    /// The field a server streamed the reasoning text in, where the wire keeps
+    /// that name: what the text must go back under.
+    pub reasoning_field: Option<ReasoningField>,
     /// The provider's name for the request, for its support.
     pub request_id: Option<String>,
     /// A routing token the response head carried, if its backend has one.
@@ -203,6 +207,7 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         usage,
         content: text[..shown.0].into(),
         reasoning: thought[..shown.1].into(),
+        reasoning_field: decoder.reasoning_field(),
         status: head.status,
         retry_after,
         bytes: Reply::bytes(reply),

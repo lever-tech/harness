@@ -1,9 +1,5 @@
 //! Going on: a turn that did not end well is taken up with no new prompt.
 use super::{Effect, Machine, Now, Stage};
-use crate::{
-    fold::Slot,
-    record::{Record, Seq},
-};
 use lh_core::{
     conversation::Role,
     error::{Error, Result},
@@ -11,8 +7,8 @@ use lh_core::{
 
 impl Machine {
     /// Asks the model again with the context as it is, as a retry would:
-    /// what a failure, a stop or a restart cut short goes on, and the model
-    /// reads no word it was not sent before. Calls that were killed or
+    /// what a failure, a stop or a restart cut short goes on from the reply it
+    /// kept, and the note the request adds says so. Calls that were killed or
     /// never ran stay as their results say: only they know what they did.
     ///
     /// A session waiting in non-`Retry-After` backoff wakes and sends its next
@@ -34,14 +30,10 @@ impl Machine {
 
         let error = match self.resumable() {
             _ if !self.is_idle() => Error::new("SessionBusy"),
-            None => Error::new("NothingToContinue"),
+            false => Error::new("NothingToContinue"),
 
-            Some(back) => {
+            true => {
                 self.attend(attended)?;
-
-                if let Some(to) = back {
-                    self.append(Record::Rewind { to })?;
-                }
 
                 return self.begin(now);
             }
@@ -62,33 +54,21 @@ impl Machine {
         Ok(())
     }
 
-    /// Whether the context waits for the model, and the record to go back
-    /// to first. A prompt or a call's result waits for it. A cancelled reply's
-    /// partial assistant text is always rewound before retrying so no backend
-    /// receives a trailing assistant turn.
-    pub(super) fn resumable(&self) -> Option<Option<Seq>> {
-        self.state.frame()?;
-        let tail = self.state.context().last()?;
+    /// Whether the context waits for the model: a prompt, a call's result, or
+    /// a reply that stopped before it was complete. The request that follows
+    /// adds the note that goes on from it, so nothing is rewound.
+    pub(super) fn resumable(&self) -> bool {
+        if self.state.frame().is_none() {
+            return false;
+        }
+        let Some(tail) = self.state.context().last() else {
+            return false;
+        };
 
         match tail.message.role {
-            Role::User | Role::Tool => Some(None),
-            Role::Assistant if !self.state.broken(tail.source) => None,
-            Role::Assistant => self.before(tail).map(Some),
-            Role::System => None,
+            Role::User | Role::Tool => true,
+            Role::Assistant => self.state.broken(tail.source),
+            Role::System => false,
         }
-    }
-
-    /// The record before the context's last message, if going back to it
-    /// takes out that message and nothing else.
-    fn before(&self, tail: &Slot) -> Option<Seq> {
-        let to = tail.source.seq.checked_sub(1)?;
-        let earlier = self.state.context_at(to)?;
-
-        let kept = self.state.context().len() - 1;
-        let same = earlier.len() == kept
-            && (earlier.iter().zip(self.state.context())).all(|(a, b)| a.source == b.source);
-        let waits = (earlier.last()).is_some_and(|slot| slot.message.role != Role::Assistant);
-
-        (same && waits).then_some(to)
     }
 }

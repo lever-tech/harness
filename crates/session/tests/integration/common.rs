@@ -309,6 +309,7 @@ pub fn exchange(result: Result<ModelResult, Error>, status: u16) -> Exchange {
         usage: None,
         content: String::new(),
         reasoning: String::new(),
+        reasoning_field: None,
         status,
         retry_after_ms: None,
         bytes: 0,

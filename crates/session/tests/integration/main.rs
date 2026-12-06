@@ -10,6 +10,7 @@ mod grant;
 mod history;
 mod names;
 mod network;
+mod partial;
 mod protocol;
 mod rest;
 mod rewind;

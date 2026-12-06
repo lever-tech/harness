@@ -32,7 +32,8 @@ use crate::{
 use lh_core::{
     argv::Argv,
     conversation::{
-        AgentArguments, McpArguments, Message, Role, Skip, Status as CallStatus, ToolResult,
+        AgentArguments, McpArguments, Message, ReasoningField, Role, Skip, Status as CallStatus,
+        ToolResult,
     },
     error::{Error, Fact, Result},
     grant::Grant,
@@ -222,6 +223,9 @@ pub struct Exchange {
     /// The answer and the reasoning shown before the end.
     pub content: String,
     pub reasoning: String,
+    /// The field a server streamed the reasoning in, where the wire keeps that
+    /// name: what a reply kept part way goes back under.
+    pub reasoning_field: Option<ReasoningField>,
     pub status: u16,
     /// The provider's `Retry-After`.
     pub retry_after_ms: Option<u64>,
@@ -482,7 +486,7 @@ impl Machine {
 
         match input {
             Input::Prompt { .. } => true,
-            Input::Continue { .. } => self.resumable().is_some(),
+            Input::Continue { .. } => self.resumable(),
             Input::Compact { .. } => self.state.frame().is_some() && self.has_new_work(),
             Input::Warm => self.warmable(),
             _ => false,
@@ -505,7 +509,7 @@ impl Machine {
             .or_else(|| frame.map(|frame| frame.wire.efforts().to_vec()));
         Runtime {
             ended: self.state.ended().cloned(),
-            can_continue: self.is_idle() && self.resumable().is_some(),
+            can_continue: self.is_idle() && self.resumable(),
             can_compact: self.can_compact(),
             context_used: self.compaction_context(),
             context_tokens: self.compaction_threshold(),

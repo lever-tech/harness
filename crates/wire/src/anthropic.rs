@@ -359,12 +359,15 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
         }
     }
     conversation::validate_calls(&message.tool_calls)?;
-    // A completed reply without an answer or calls is asked for again.
-    ensure_non_empty(&message)?;
-    super::sealed(
+    let message = super::sealed(
         message,
         Replay::new(Wire::AnthropicMessages, blocks.to_vec()),
-    )
+    )?;
+    // A completed reply without an answer or calls is asked for again: it is
+    // `ReasoningOnly` once the seal says what it thought.
+    ensure_non_empty(&message)?;
+
+    Ok(message)
 }
 
 /// The request body without `extra_body`, which the caller merges, the hash

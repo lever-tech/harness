@@ -122,6 +122,7 @@ pub fn said(message: Message) -> Exchange {
         usage: None,
         content: String::new(),
         reasoning: String::new(),
+        reasoning_field: None,
         status: 200,
         retry_after_ms: None,
         bytes: 0,

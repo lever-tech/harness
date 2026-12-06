@@ -248,6 +248,8 @@ impl Error {
     pub const DUPLICATE_TOOL_CALL: &'static str = "DuplicateToolCall";
     pub const EMPTY_RESPONSE: &'static str = "EmptyResponse";
     pub const FILE_NOT_FOUND: &'static str = "FileNotFound";
+    /// A reply that answered nothing because it ended inside its reasoning.
+    pub const REASONING_ONLY: &'static str = "ReasoningOnly";
     pub const HTTP_STATUS: &'static str = "HttpStatus";
     pub const INCOMPLETE_RESPONSE: &'static str = "IncompleteResponse";
     pub const INCOMPLETE_STREAM: &'static str = "IncompleteStream";
