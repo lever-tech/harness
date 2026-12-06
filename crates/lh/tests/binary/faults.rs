@@ -12,6 +12,8 @@ use std::{collections::BTreeSet, fs, path::Path, sync::Mutex};
 const SAID: &str = "fault said\nthis";
 /// Text in a broken reply, which a retry may retain for continuation.
 const LOST: &str = "never kept";
+/// What the harness says after a reply it keeps but the model did not finish.
+const CONTINUED: &str = "stopped before it was complete";
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
@@ -31,7 +33,8 @@ enum Fault {
     Cut,
     /// The reply stops before its end, and the server goes silent.
     Stall,
-    /// A complete reply with nothing in it: retried.
+    /// A complete reply with nothing in it: retried. On Chat it carries a
+    /// thought, which is gone on from once a call, at once, then final.
     Empty,
     /// Calls that cannot be answered, by their ID or their number: retried.
     BadCalls,
@@ -221,10 +224,27 @@ struct Expected<'a> {
 
 /// A one-second elapsed budget permits one backoff (with jitter), including
 /// an exact one-second provider wait. A later stalled attempt exhausts it.
-fn predict(faults: &[Fault], _: u64) -> (Vec<Expected<'static>>, i32) {
+fn predict(faults: &[Fault], wire: &str) -> (Vec<Expected<'static>>, i32) {
     let mut attempt = 0;
+    let mut continued = false;
     let mut attempts = Vec::new();
     for (key, fault) in faults.iter().enumerate() {
+        // A thought with no answer is gone on from once per call, with no
+        // wait and no backoff spent; the second one ends the turn.
+        if matches!(fault, Empty) && wire == "chat_completions" {
+            let retry_ms = (!continued).then_some(0);
+            attempts.push(Expected {
+                status: Some(200),
+                error: Some(Some("ReasoningOnly")),
+                retry_ms,
+                key,
+            });
+            if continued {
+                return (attempts, 1);
+            }
+            continued = true;
+            continue;
+        }
         let wait = match *fault {
             Status(429 | 500..=599, _, Some(wait)) => wait * 1000,
             _ => 0,
@@ -264,6 +284,7 @@ fn predict(faults: &[Fault], _: u64) -> (Vec<Expected<'static>>, i32) {
             Answer => return (attempts, 0),
             Call => {
                 attempt = 0;
+                continued = false;
             }
             _ if retry_ms.is_some() => attempt += 1,
             _ => return (attempts, 1),
@@ -314,7 +335,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 }
             })
             .collect();
-        let (expected, code) = predict(&faults, retry_budget_s);
+        let (expected, code) = predict(&faults, wire);
         let count = expected.len();
         // One more request: the next run, which continues the session.
         faults[count] = Answer;
@@ -360,11 +381,12 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         assert_eq!(lines.last().unwrap()["type"], "done", "{context}");
         assert_eq!(requests.len(), count + 1, "{context}");
         extends(wire, requests);
-        // No wire continues from a broken stream: after a retried cut or stall
-        // the exact same request goes again.
+        // A retried cut or stall goes again as it was when it showed nothing,
+        // and otherwise goes on from what it showed, with the note after it.
         for (n, fault) in faults[..count].iter().enumerate() {
-            if broken_retry(fault, &expected[n]) {
-                assert_eq!(requests[n].body, requests[n + 1].body, "{context}");
+            if broken_retry(fault, &expected[n]) && requests[n].body != requests[n + 1].body {
+                let said = String::from_utf8_lossy(&requests[n + 1].body);
+                assert!(said.contains(CONTINUED), "{context}");
             }
         }
 

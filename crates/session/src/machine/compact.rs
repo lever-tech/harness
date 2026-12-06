@@ -87,6 +87,14 @@ impl Machine {
         window.is_none_or(|window| self.context_tokens() < window)
     }
 
+    /// Whether the context would still fit with `tokens` more in it.
+    pub(super) fn fits_with(&self, tokens: u64) -> bool {
+        let window = self.window();
+        let total = self.context_tokens().saturating_add(tokens);
+
+        window.is_none_or(|window| total < window)
+    }
+
     /// New work has a source after the latest checkpoint. A retained tail
     /// predates that checkpoint and must not trigger summaries of itself;
     /// nor is a note work.

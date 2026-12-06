@@ -420,7 +420,7 @@ fn retry_drops_oversized_partial_output_while_cancelled_text_still_respects_wind
     session.reply(failure);
     session.pass(500);
     session.feed(Input::Tick);
-    // Dropping partial output on retry keeps the next attempt inside the window.
+    // Output the retry could not carry inside the window gives way to it.
     assert!(session.has(|effect| matches!(effect, Effect::Request { .. })));
 
     // An explicit cancel keeps shown answer text, so a follow-up prompt cannot
@@ -1017,7 +1017,7 @@ fn compact_runs_immediately_in_reply_backoff_and_rest() {
 }
 
 #[test]
-fn overflow_forced_compaction_drops_stale_live_stream() {
+fn overflow_forced_compaction_keeps_shown_output_for_the_summary() {
     use lh_session::machine::{Exchange, Live};
 
     let mut cfg = compact_config();
@@ -1048,10 +1048,16 @@ fn overflow_forced_compaction_drops_stale_live_stream() {
         },
     );
 
-    assert!(
-        session.has(|effect| matches!(effect, Effect::Live(Live::Dropped))),
-        "forced overflow compaction must drop partial live output"
-    );
+    // The shown output becomes the reply's record, which ends the live
+    // stream, so nothing is dropped and the summary reads it.
+    assert!(!session.has(|effect| matches!(effect, Effect::Live(Live::Dropped))));
+    let kept = session.log.iter().rev().find_map(|record| match record {
+        Record::Message { message, .. } if message.role == Role::Assistant => Some(message),
+        _ => None,
+    });
+    let kept = kept.expect("the shown output is kept");
+    assert_eq!(kept.content.as_deref(), Some("partial text"));
+    assert_eq!(kept.reasoning.as_deref(), Some("partial reasoning"));
     let (_, summary_req) = session.request_body();
     assert_eq!(summary_req.purpose, Purpose::Summary);
 }

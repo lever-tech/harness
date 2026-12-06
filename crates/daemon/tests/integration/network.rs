@@ -52,6 +52,7 @@ fn the_actor_answers_a_probe_from_its_workers() {
         usage: None,
         content: String::new(),
         reasoning: String::new(),
+        reasoning_field: None,
         status: 0,
         retry_after_ms: None,
         bytes: 0,

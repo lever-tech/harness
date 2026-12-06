@@ -141,6 +141,9 @@ impl Decode for Decoder {
             replaced,
         })
     }
+    fn reasoning_field(&self) -> Option<ReasoningField> {
+        self.reasoning_field
+    }
 }
 impl Decoder {
     pub fn new(reasoning: Reasoning) -> Self {
@@ -637,11 +640,8 @@ pub(crate) fn request(
                 }
             }
         }
-        let thought = match (
-            !details.is_empty(),
-            &message.reasoning,
-            key(reasoning, state),
-        ) {
+        let detailed = !details.is_empty();
+        let thought = match (detailed, &message.reasoning, key(reasoning, state)) {
             (true, _, _) => {
                 value["reasoning_details"] = details.into();
                 message.reasoning.as_deref()
@@ -657,6 +657,21 @@ pub(crate) fn request(
                 None
             }
         };
+        // A reply that stopped inside reasoning this server reads no text of
+        // leaves nothing to send, and servers refuse an empty assistant turn.
+        // Leave its projection out, as an omitted turn never extends the
+        // prefix.
+        let blank = message.content.as_deref().is_none_or(str::is_empty);
+        let empty = message.role == Role::Assistant
+            && blank
+            && message.tool_calls.is_empty()
+            && !detailed
+            && thought.is_none();
+
+        if empty {
+            continue;
+        }
+
         // A thinking-mode gateway checks every replayed assistant message for
         // the field, so one that carried no reasoning says so with an empty
         // one rather than leaving it out.

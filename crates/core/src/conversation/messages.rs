@@ -546,7 +546,9 @@ impl Transcript {
             .is_some_and(|id| !text::valid(id, 256))
             || (message.role == Role::Tool) != message.tool_call_id.is_some()
             || (!message.tool_calls.is_empty() && message.role != Role::Assistant)
-            || (message.content.is_none() && message.tool_calls.is_empty())
+            || (message.content.is_none()
+                && message.tool_calls.is_empty()
+                && message.reasoning.is_none())
         {
             return Err(Error::new("InvalidTranscript"));
         }
@@ -566,7 +568,9 @@ impl Transcript {
         }
         if !self.pending.is_empty()
             || message.tool_call_id.is_some()
-            || (message.content.is_none() && message.tool_calls.is_empty())
+            || (message.content.is_none()
+                && message.tool_calls.is_empty()
+                && message.reasoning.is_none())
         {
             return Err(Error::new("InvalidTranscript"));
         }

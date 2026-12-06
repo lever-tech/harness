@@ -20,7 +20,7 @@ pub mod stream;
 
 use crate::sse::Events;
 use crate::{
-    conversation::{Message, Replay, Role},
+    conversation::{Message, ReasoningField, Replay, Role},
     digest::{Digest, hex},
     error::{Error, Result},
     media::Urls,
@@ -132,16 +132,31 @@ pub(crate) fn typed_event<T>(
 }
 
 /// Rejects a completed reply that carries neither non-whitespace text nor any
-/// tool call.
+/// tool call, naming what it did have: `ReasoningOnly` where the model
+/// reasoned, so the next request can go on from it.
 pub(crate) fn ensure_non_empty(message: &Message) -> Result<()> {
     let blank = message
         .content
         .as_deref()
         .is_none_or(|text| text.trim().is_empty());
-    if blank && message.tool_calls.is_empty() {
-        return Err(Error::new(Error::EMPTY_RESPONSE));
+    if !blank || !message.tool_calls.is_empty() {
+        return Ok(());
     }
-    Ok(())
+
+    Err(empty_reply(message))
+}
+/// The error a reply that answers nothing gives: one that reasoned can be
+/// gone on from, and one that did not has nothing to keep.
+pub(crate) fn empty_reply(message: &Message) -> Error {
+    let reasoned = message
+        .reasoning
+        .as_deref()
+        .is_some_and(|text| !text.is_empty());
+
+    match reasoned {
+        true => Error::new(Error::REASONING_ONLY),
+        false => Error::new(Error::EMPTY_RESPONSE),
+    }
 }
 
 /// Renders an optional leading text part followed by each file attachment
@@ -533,6 +548,12 @@ pub trait Decode {
     /// An observed semantic rejection, or a reply only after the end marker.
     /// The caller still validates transport framing before accepting a reply.
     fn result(&self) -> Result<ModelResult>;
+    /// The field a server streamed this reply's reasoning text in, where the
+    /// wire keeps that name: what a reply that stopped short must go back
+    /// under for the server to read it again.
+    fn reasoning_field(&self) -> Option<ReasoningField> {
+        None
+    }
     /// The `message` of an error the provider streamed, if it gave one.
     fn provider(&self) -> Option<&crate::diagnostic::Provider> {
         self.out().failure.as_ref()
@@ -688,4 +709,9 @@ mod tests {
 pub(crate) mod codec_tests {
     include!("codec_tests_0.rs");
     include!("codec_tests_1.rs");
+}
+
+#[cfg(test)]
+mod partial_tests {
+    include!("partial_tests.rs");
 }

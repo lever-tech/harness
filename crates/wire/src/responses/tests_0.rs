@@ -280,6 +280,12 @@ fn a_cut_refusal_and_empty_reply_each_carry_their_own_name() {
             )),
             "EmptyResponse",
         ),
+        // One that only reasoned names that: it can be gone on from.
+        (
+            done(json!({"id":"r","type":"reasoning","status":"completed",
+                "summary":[{"type":"summary_text","text":"why not"}]})),
+            "ReasoningOnly",
+        ),
         (done(call), "InvalidToolCall"),
     ] {
         let reply = decoder(&events(&values)).and_then(|d| d.result());

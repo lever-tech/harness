@@ -295,6 +295,14 @@ fn broken_or_unfinished_replies_fail_by_name() {
     let reply = |reason: &str| ended(text("hi"), reason);
     let error = json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}});
     let server = block(0, json!({"type":"server_tool_use"}), &[]);
+    let thought = block(
+        0,
+        json!({"type":"thinking","thinking":"","signature":""}),
+        &[
+            json!({"type":"thinking_delta","thinking":"hmm"}),
+            json!({"type":"signature_delta","signature":"c2ln"}),
+        ],
+    );
     assert!(decoded(&reply("end_turn")).is_ok());
     let cases = [
         (reply("refusal"), "ProviderRefusal"),
@@ -314,6 +322,8 @@ fn broken_or_unfinished_replies_fail_by_name() {
         ),
         (ended(text(""), "end_turn"), "EmptyResponse"),
         (ended(text(" \n"), "end_turn"), "EmptyResponse"),
+        // One that only thought names that: it can be gone on from.
+        (ended(thought.clone(), "end_turn"), "ReasoningOnly"),
         (vec![start(json!([])), error.clone()], "ProviderError"),
     ];
     for (values, name) in cases {

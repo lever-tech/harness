@@ -1,7 +1,7 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
 use super::{
     Decode, Effort, ModelResult, PROVIDER_REFUSAL, REPLAY_LIMIT, Replaced, Streamed, Wire, append,
-    bounded, ensure_non_empty, incomplete, media_parts, state_bytes, typed_event,
+    bounded, empty_reply, ensure_non_empty, incomplete, media_parts, state_bytes, typed_event,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
@@ -431,10 +431,14 @@ fn assemble(items: &[Value]) -> Result<Message> {
         }
     }
     conversation::validate_calls(&message.tool_calls)?;
+    let message = super::sealed(message, Replay::new(Wire::OpenaiResponses, items.to_vec()))?;
+    // Replay keeps the historical rule, so a recorded whitespace answer still
+    // loads: only a reply with no text at all is refused here.
     if message.content.as_deref() == Some("") && message.tool_calls.is_empty() {
-        return Err(Error::new(Error::EMPTY_RESPONSE));
+        return Err(empty_reply(&message));
     }
-    super::sealed(message, Replay::new(Wire::OpenaiResponses, items.to_vec()))
+
+    Ok(message)
 }
 /// The request body without `extra_body`, which the caller merges.
 pub(crate) fn request(

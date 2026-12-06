@@ -1,7 +1,11 @@
 //! Going on with a turn that did not end well, with no new prompt.
 use super::common::*;
 use lh_core::{
-    compaction::Policy, conversation::Status, model::Wire, record::Purpose, status::Phase,
+    compaction::Policy,
+    conversation::{Prompt, Status},
+    model::Wire,
+    record::Purpose,
+    status::Phase,
 };
 use lh_session::{
     fold::State,
@@ -23,6 +27,27 @@ fn sent(session: &Session) -> Vec<String> {
     let messages = request.expect("a request is out").messages.iter();
 
     texts(messages.map(|message| &**message))
+}
+
+/// Whether the request that is out ends with the harness note that asks the
+/// model to go on from a reply it did not finish.
+fn ends_continued(session: &Session) -> bool {
+    let request = session.effects.iter().find_map(|effect| match effect {
+        Effect::Request { request, .. } => Some(request),
+        _ => None,
+    });
+    let last = request.expect("a request is out").messages.last();
+    let last = last.expect("the request says something");
+
+    last.prompt == Some(Prompt::Note)
+        && (last.content.as_deref())
+            .is_some_and(|text| text.contains("stopped before it was complete"))
+}
+
+fn rewound(session: &Session) -> bool {
+    let rewind = |record: &Record| matches!(record, Record::Rewind { .. });
+
+    session.log.iter().any(rewind)
 }
 
 fn refusal(session: &mut Session) -> Option<&'static str> {
@@ -99,16 +124,18 @@ fn a_failed_turn_goes_on_with_the_context_it_had_and_no_new_message() {
 }
 
 #[test]
-fn a_stopped_reply_rewinds_partial_text_before_going_on_for_every_wire() {
+fn a_stopped_reply_is_gone_on_from_with_a_note_for_every_wire() {
     for mut session in [Session::new(auto()), anthropic(), gemini()] {
         session.prompt("p");
         stop_at(&mut session, "Once");
-        let records = session.log.len();
 
         go_on(&mut session);
 
-        assert!(matches!(session.log[records], Record::Rewind { .. }));
-        assert_eq!(sent(&session), ["p"]);
+        // What the model said stays, and the note after it asks for the
+        // rest: no request ends with words the model did not finish.
+        assert!(!rewound(&session));
+        assert_eq!(sent(&session), ["p", "Once"]);
+        assert!(ends_continued(&session));
 
         session.reply(answer("a"));
         assert_eq!(outcome(&session), Outcome::Completed);
@@ -117,7 +144,20 @@ fn a_stopped_reply_rewinds_partial_text_before_going_on_for_every_wire() {
 }
 
 #[test]
-fn gemini_go_on_rewinds_a_preexisting_broken_reasoning_only_assistant_turn() {
+fn a_prompt_after_a_stopped_reply_follows_it_with_no_note() {
+    let mut session = Session::new(auto());
+
+    session.prompt("p");
+    stop_at(&mut session, "Once");
+    session.effects.clear();
+    session.prompt("next");
+
+    assert_eq!(sent(&session), ["p", "Once", "next"]);
+    assert!(!ends_continued(&session));
+}
+
+#[test]
+fn gemini_go_on_builds_on_a_broken_reasoning_only_assistant_turn() {
     use lh_core::{
         conversation::{Message, Role},
         record::{Attempt, Failure, Purpose},
@@ -128,9 +168,8 @@ fn gemini_go_on_rewinds_a_preexisting_broken_reasoning_only_assistant_turn() {
     let mut session = gemini();
     session.prompt("p");
 
-    // Simulate a log written before this fix, where a failed Gemini attempt
-    // recorded an empty-content reasoning-only assistant message before the
-    // turn failed with 400.
+    // A failed attempt kept a reasoning-only partial reply, and the turn
+    // then failed with 400.
     let mut log = session.log.clone();
     log.push(Record::Attempt(Attempt {
         purpose: Purpose::Reply,
@@ -166,12 +205,14 @@ fn gemini_go_on_rewinds_a_preexisting_broken_reasoning_only_assistant_turn() {
     }));
 
     let mut resumed = Session::resumed(auto(), log);
-    let records = resumed.log.len();
 
     go_on(&mut resumed);
 
-    assert!(matches!(resumed.log[records], Record::Rewind { .. }));
-    assert_eq!(sent(&resumed), ["p"]);
+    // The partial reply is kept; the wire leaves out a turn that has nothing
+    // this server reads rather than send an empty one.
+    assert!(!rewound(&resumed));
+    assert_eq!(sent(&resumed), ["p", ""]);
+    assert!(ends_continued(&resumed));
 
     resumed.reply(answer("recovered"));
     assert_eq!(outcome(&resumed), Outcome::Completed);

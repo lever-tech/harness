@@ -628,7 +628,7 @@ fn input_files_are_delivered_and_bounded_by_files_limit() {
 }
 
 #[test]
-fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop() {
+fn gemini_broken_streams_keep_shown_output_and_go_on_from_it() {
     use lh_core::conversation::Role;
     use lh_session::machine::Exchange;
 
@@ -641,8 +641,9 @@ fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop()
         Session::resumed(auto(), log)
     };
 
-    // Reasoning-only timeout (jq68ky) and partial-text truncation (2zfpbcsq)
-    // must both drop what was shown and retry without a trailing model turn.
+    // A reasoning-only timeout and a partial-text truncation both keep what
+    // was shown, and the retry goes on from it with a note, so it never
+    // ends with a model turn.
     for (error, delta, content, reasoning) in [
         (
             "RequestTimeout",
@@ -669,12 +670,12 @@ fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop()
         });
 
         assert!(
-            session.has(|effect| matches!(effect, Effect::Live(Live::Dropped))),
-            "{error}: live output must be dropped before retry"
+            !session.has(|effect| matches!(effect, Effect::Live(Live::Dropped))),
+            "{error}: shown output is kept, not dropped"
         );
         assert!(
-            !session.kinds().contains(&"message:assistant".to_owned()),
-            "{error}: retry must not append a broken assistant message"
+            session.kinds().contains(&"message:assistant".to_owned()),
+            "{error}: shown output is kept as a partial reply"
         );
 
         let wait = session
@@ -687,11 +688,26 @@ fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop()
         session.feed(Input::Tick);
 
         let (second_id, second) = session.request_body();
-        assert_eq!(second.messages.len(), first_len, "{error}");
+        // The partial reply, then the note.
+        assert_eq!(second.messages.len(), first_len + 2, "{error}");
+        let partial = &second.messages[first_len];
+        assert_eq!(partial.role, Role::Assistant, "{error}");
+        assert_eq!(partial.content.as_deref().unwrap_or(""), content, "{error}");
         assert_eq!(
-            second.messages.last().unwrap().role,
+            partial.reasoning.as_deref().unwrap_or(""),
+            reasoning,
+            "{error}"
+        );
+        let last = second.messages.last().unwrap();
+        assert_eq!(
+            last.role,
             Role::User,
             "{error}: retry must not end with an assistant turn"
+        );
+        assert_eq!(
+            last.prompt,
+            Some(lh_core::conversation::Prompt::Note),
+            "{error}"
         );
 
         session.feed(Input::Replied {
@@ -702,7 +718,7 @@ fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop()
         assert!(lh_session::fold::State::replay(&session.log).is_ok());
     }
 
-    // Cancelling while only reasoning streamed records no empty assistant turn.
+    // Cancelling while only reasoning streamed keeps that reasoning.
     let mut session = gemini();
     session.prompt("think");
     let request = session.request();
@@ -719,9 +735,15 @@ fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop()
         }),
     });
     assert_eq!(outcome(&session), Outcome::Cancelled);
-    assert!(!session.kinds().contains(&"message:assistant".to_owned()));
+    let thought = session.log.iter().find_map(|record| match record {
+        Record::Message { message, .. } if message.role == Role::Assistant => Some(message),
+        _ => None,
+    });
+    let thought = thought.expect("shown reasoning kept on cancel");
+    assert_eq!(thought.content, None);
+    assert_eq!(thought.reasoning.as_deref(), Some("half thought"));
 
-    // Cancelling after answer text streamed keeps the text without reasoning.
+    // Cancelling after answer text streamed keeps the text and the reasoning.
     let mut session = gemini();
     session.prompt("write");
     let request = session.request();
@@ -751,7 +773,7 @@ fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop()
         })
         .expect("shown text kept on cancel");
     assert_eq!(kept.content.as_deref(), Some("Once"));
-    assert_eq!(kept.reasoning, None);
+    assert_eq!(kept.reasoning.as_deref(), Some("thought"));
     assert!(lh_session::fold::State::replay(&session.log).is_ok());
 }
 
@@ -760,8 +782,8 @@ fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
     use lh_core::conversation::Status;
     use lh_session::machine::{Exchange, Live};
 
-    // 1. Steer during in-flight request with streamed thinking only: drops live stream
-    //    and sends the queued prompt immediately on the next request.
+    // 1. Steer during in-flight request with streamed thinking only: keeps the
+    //    thinking and sends the queued prompt right after it, with no note.
     let mut session = Session::new(auto());
     session.prompt("first");
     let first_req = session.request();
@@ -784,16 +806,18 @@ fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
             ..cancelled("")
         }),
     });
-    assert!(session.has(|e| matches!(e, Effect::Live(Live::Dropped))));
+    assert!(!session.has(|e| matches!(e, Effect::Live(Live::Dropped))));
     assert!(!session.machine.is_idle());
     assert!(session.machine.state().queue().is_empty());
     let (second_req, request) = session.request_body();
-    assert!(
-        request
-            .messages
-            .iter()
-            .any(|msg| msg.content.as_deref() == Some("override now"))
+    let said = &request.messages;
+    let thought = &said[said.len() - 2];
+    assert_eq!(thought.reasoning.as_deref(), Some("thinking..."));
+    assert_eq!(
+        said.last().unwrap().content.as_deref(),
+        Some("override now")
     );
+    assert_eq!(said.last().unwrap().prompt, None);
 
     // 2. Steer with empty queue is a no-op (does not abort the active request).
     session.effects.clear();

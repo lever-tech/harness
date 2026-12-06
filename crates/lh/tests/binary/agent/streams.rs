@@ -1,8 +1,7 @@
-/// Every wire drops what a broken stream showed and retries with the exact
-/// same request body so prompt caches stay intact and no backend sees a
-/// trailing assistant turn.
+/// Every wire keeps what a broken stream showed, and its retry goes on from
+/// it with the note after it, so no backend sees a trailing assistant turn.
 #[test]
-fn broken_stream_drops_shown_text_and_retries_same_request_on_every_wire() {
+fn broken_stream_keeps_shown_text_and_retries_from_it_on_every_wire() {
     for wire in WIRES {
         let truncated = match wire {
             "chat_completions" => cut(json!({"content":"shown-text"})),
@@ -20,10 +19,16 @@ fn broken_stream_drops_shown_text_and_retries_same_request_on_every_wire() {
         assert_eq!(kinds(&output, "attempt"), 2, "{wire}");
         let requests = peer.finish();
         assert_eq!(requests.len(), 2, "{wire}");
-        assert_eq!(kinds(&output, "dropped"), 1, "{wire}");
-        assert_eq!(requests[0].body, requests[1].body, "{wire}");
-        assert!(!logged(tmp.path()).contains("shown-text"), "{wire}");
+        assert_eq!(kinds(&output, "dropped"), 0, "{wire}");
+        assert!(!sent_text(&requests[0]).contains("shown-text"), "{wire}");
+        assert!(sent_text(&requests[1]).contains("shown-text"), "{wire}");
+        assert!(sent_text(&requests[1]).contains(CONTINUED), "{wire}");
+        assert!(logged(tmp.path()).contains("shown-text"), "{wire}");
     }
+}
+const CONTINUED: &str = "stopped before it was complete";
+fn sent_text(request: &lh_testkit::Captured) -> String {
+    String::from_utf8_lossy(&request.body).into_owned()
 }
 fn claude_cut() -> String {
     lh_testkit::named(&[
@@ -33,66 +38,54 @@ fn claude_cut() -> String {
     ])
 }
 
-/// Each retry drops what a broken Claude stream showed; with no retry left,
-/// it fails, and nothing more is dropped.
+/// Each attempt of a broken Claude stream keeps what it showed, and with no
+/// retry left the turn fails; nothing is dropped.
 #[test]
-fn a_broken_claude_stream_out_of_retries_drops_nothing_more() {
+fn a_broken_claude_stream_keeps_each_attempts_text_until_retries_run_out() {
     let replies = vec![response(&claude_cut()); 1 + RETRIES];
     let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":"anthropic_messages"}}}));
     let output = run_in(tmp.path());
     assert_eq!(output.status.code(), Some(1));
-    // Each retry follows a drop, the last attempt none: a drop comes after the
-    // attempt it undoes, before the next request. The live follower may replay
-    // earlier attempts' lines after the last one (ledger RT07, M16), each from
-    // its `requested`, so only what precedes such a replay belongs to the last
-    // attempt; the log's attempts count the retries.
-    let stdout = stdout(&output);
-    let types: Vec<String> = stdout
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .map(|down| {
-            let event = &down["event"];
-            match event["type"].as_str() {
-                Some("record") => event["data"]["record"]["type"].to_string(),
-                Some("status") => event["data"]["phase"].to_string(),
-                Some("live") => event["data"]["type"].to_string(),
-                _ => Value::Null.to_string(),
-            }
-        })
-        .collect();
-    let last = types.iter().rposition(|t| t == "\"attempt\"").unwrap();
-    assert!(types[..last].contains(&"\"dropped\"".into()), "{stdout}");
-    let mut own = (types[last + 1..].iter()).take_while(|t| *t != "\"requested\"");
-    assert!(!own.any(|t| t == "\"dropped\""), "{stdout}");
+    assert_eq!(kinds(&output, "dropped"), 0, "{}", stdout(&output));
     let log = log(tmp.path());
     let retried: Vec<_> = (of_type(&log, "attempt").iter())
         .map(|r| !r["retry_ms"].is_null())
         .collect();
     assert_eq!(retried, [vec![true; RETRIES], vec![false]].concat());
+    let kept = answers(&log).into_iter();
+    let kept = kept.filter(|r| r["message"]["content"] == "shown-text");
+    assert_eq!(kept.count(), 1 + RETRIES);
     peer.finish();
 }
 
 #[test]
-fn reasoning_only_truncation_drops_and_retries_unchanged() {
+fn reasoning_only_truncation_keeps_the_thought_and_goes_on_from_it() {
     let truncated = cut(json!({"reasoning":"half a thought"}));
     let (tmp, peer) = fixture(vec![response(&truncated), response(&chat(None))], json!({}));
     let output = run_in(tmp.path());
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(kinds(&output, "dropped"), 1);
+    assert_eq!(kinds(&output, "dropped"), 0);
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].body, requests[1].body);
-    assert!(!logged(tmp.path()).contains("half a thought"));
+    let retry = lh_testkit::body(&requests[1]);
+    let messages = retry["messages"].as_array().unwrap();
+    let thought = &messages[messages.len() - 2];
+    assert_eq!(thought["role"], "assistant");
+    assert_eq!(thought["reasoning"], "half a thought");
+    assert!(sent_text(&requests[1]).contains(CONTINUED));
+    assert!(logged(tmp.path()).contains("half a thought"));
 }
 
-/// Blank final replies, and on Chat a completed reply of only a thought, are
-/// retried with the same request, and neither the blank nor the thought kept.
+/// Blank final replies are retried with the same request and nothing kept.
+/// On Chat a completed reply of only a thought is kept, and gone on from once
+/// with no wait.
 #[test]
-fn blank_final_replies_retry_without_changing_history_on_each_wire() {
+fn blank_final_replies_retry_and_a_lone_thought_is_gone_on_from_on_each_wire() {
     let thought = events(&[
         json!({"choices":[{"index":0,"delta":{"reasoning":"not a final answer","content":" \t"},"finish_reason":"stop"}]}),
     ]) + "data: [DONE]\n\n";
     for wire in WIRES {
+        let chat = wire == "chat_completions";
         let blank = match wire {
             "chat_completions" => response(&thought),
             _ => answer(wire, " \t\n "),
@@ -103,19 +96,46 @@ fn blank_final_replies_retry_without_changing_history_on_each_wire() {
         let requests = peer.stop();
         assert_eq!(requests.len(), 3, "{wire}");
         assert_eq!(requests[0].body, requests[1].body, "{wire}");
-        assert_eq!(requests[1].body, requests[2].body, "{wire}");
         let log = log(tmp.path());
         let attempts = of_type(&log, "attempt");
         assert_eq!(attempts.len(), 3);
-        for (attempt, floor) in attempts[..2].iter().zip([500, 1000]) {
-            assert_eq!(attempt["error"], "EmptyResponse", "{wire}: {attempt}");
-            assert!((floor..floor * 2).contains(&attempt["retry_ms"].as_u64().unwrap()));
+        assert_eq!(attempts[0]["error"], "EmptyResponse", "{wire}");
+        assert!((500..1000).contains(&attempts[0]["retry_ms"].as_u64().unwrap()));
+        match chat {
+            true => {
+                assert_eq!(attempts[1]["error"], "ReasoningOnly", "{wire}");
+                assert_eq!(attempts[1]["retry_ms"], 0, "{wire}");
+                assert!(sent_text(&requests[2]).contains("not a final answer"));
+                assert!(sent_text(&requests[2]).contains(CONTINUED));
+            }
+            false => {
+                assert_eq!(attempts[1]["error"], "EmptyResponse", "{wire}");
+                assert!((1000..2000).contains(&attempts[1]["retry_ms"].as_u64().unwrap()));
+                assert_eq!(requests[1].body, requests[2].body, "{wire}");
+            }
         }
         assert!(attempts[2]["error"].is_null());
         let replies = answers(&log);
-        assert_eq!(replies.len(), 1, "{wire}");
-        assert_eq!(replies[0]["message"]["content"], "usable answer");
-        assert!(replies[0]["message"]["reasoning"].is_null());
-        assert!(!logged(tmp.path()).contains("not a final answer"));
+        let last = replies.last().unwrap();
+        assert_eq!(last["message"]["content"], "usable answer");
+        assert!(last["message"]["reasoning"].is_null());
+        assert_eq!(replies.len(), if chat { 2 } else { 1 }, "{wire}");
+        assert_eq!(logged(tmp.path()).contains("not a final answer"), chat, "{wire}");
     }
+}
+
+/// A server that streams its reasoning as `reasoning_content` may read only
+/// that back: the thought of a reply that broke off returns under that name.
+#[test]
+fn a_broken_replys_thought_goes_back_under_the_field_it_came_in() {
+    let truncated = cut(json!({"reasoning_content":"half a thought"}));
+    let (tmp, peer) = fixture(vec![response(&truncated), response(&chat(None))], json!({}));
+    let output = run_in(tmp.path());
+    assert!(output.status.success(), "{}", stderr(&output));
+    let requests = peer.finish();
+    let retry = lh_testkit::body(&requests[1]);
+    let messages = retry["messages"].as_array().unwrap();
+    let thought = &messages[messages.len() - 2];
+    assert_eq!(thought["reasoning_content"], "half a thought");
+    assert!(thought.get("reasoning").is_none(), "{thought}");
 }
