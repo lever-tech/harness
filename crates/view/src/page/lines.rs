@@ -30,6 +30,15 @@ pub struct Env {
     pub utc_offset_seconds: i32,
 }
 
+/// Bytes of the session's store that a block names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held<'a> {
+    /// A file the conversation carries, with its type and size.
+    File(&'a lh_core::media::Media),
+    /// What a call wrote, kept as a value.
+    Output(&'a lh_core::value::Ref),
+}
+
 /// One indexed, immutable view of the mirror for an outline layout.
 pub struct Lines<'a> {
     mirror: &'a Mirror,
@@ -359,6 +368,45 @@ impl<'a> Lines<'a> {
             },
             _ => "",
         }
+    }
+
+    /// The bytes a block holds that a person may open whole: the files a
+    /// prompt attached, the files a call showed the model, and a call's
+    /// output where it is not text, which its words cannot show.
+    pub fn files(&self, key: &Key) -> Vec<Held<'a>> {
+        let Key::Node(id) = key else {
+            return Vec::new();
+        };
+        let Some(entry) = self.nodes.get(id) else {
+            return Vec::new();
+        };
+
+        // The node is the mirror's, which outlives these lines.
+        let node = entry.node;
+
+        let said: &'a Message = match &node.kind {
+            Kind::User(said) => said,
+            Kind::Call(called) => match &called.result {
+                Some(result) => result,
+                None => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+
+        let mut held: Vec<Held<'a>> = said.files.iter().map(Held::File).collect();
+
+        // A call that showed a file holds its output as that file already.
+        let output = said
+            .result
+            .as_ref()
+            .and_then(|result| result.value.as_ref());
+        let binary = output.filter(|value| value.lines.is_none() && value.bytes > 0);
+
+        if let Some(value) = binary.filter(|_| held.is_empty()) {
+            held.push(Held::Output(value));
+        }
+
+        held
     }
 
     /// Whether the owner names this call as the one waiting for the person.

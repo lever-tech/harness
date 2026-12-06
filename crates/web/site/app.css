@@ -256,6 +256,30 @@ summary .head,
 
 .block[data-kind="queued"] .bubble { color: var(--lv-muted); }
 
+/* ---- files a block holds: an image drawn, anything else its name ---- */
+
+.files { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 0; }
+.block[data-kind="you"] .files,
+.block[data-kind="queued"] .files { justify-content: flex-end; }
+
+.file {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 10px;
+  background: var(--lv-plane);
+  border-radius: var(--lv-r-inner);
+}
+
+.file:hover { background: var(--lv-plane-hover); }
+.file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-size { color: var(--lv-muted); white-space: nowrap; }
+
+.file.drawn { padding: 0; overflow: hidden; }
+.file.drawn img { display: block; max-width: min(100%, 480px); max-height: 360px; width: auto; height: auto; }
+.file.lost { min-width: 96px; min-height: 64px; }
+
 /* Per-item actions are words, there on hover or on a tap. The strip hangs under
    the block, so the strip itself answers the pointer — the words lift while the
    pointer is still arriving, from below as much as from the message — while its

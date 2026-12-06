@@ -14,6 +14,7 @@
 //! let in there are the carrier's: a proxy, a tunnel, `ssh -L`.
 mod assets;
 mod http;
+mod objects;
 mod pair;
 mod prefs;
 mod qr;
@@ -29,9 +30,12 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::{FromRawFd, RawFd},
+        unix::{
+            fs::{FileTypeExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::{Path, PathBuf},
     sync::{
@@ -232,7 +236,15 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         None => None,
     };
 
-    let (listener, prefix, address) = listen(invocation.get("listen").unwrap_or(LISTEN), &state)?;
+    let (listener, prefix, address) = match passed()? {
+        Some(_) if invocation.get("listen").is_some() => {
+            let twice = "--listen beside a socket the service manager passed";
+
+            return Err(grammar::invalid(twice, Some(invocation.spec)));
+        }
+        Some(listener) => listener,
+        None => listen(invocation.get("listen").unwrap_or(LISTEN), &state)?,
+    };
 
     let served = Arc::new(Served {
         prefix,
@@ -323,6 +335,58 @@ fn listen(address: &str, state: &Path) -> Result<(Listener, String, String)> {
         format!("/{key}"),
         format!("http://{bound}/{key}/"),
     ))
+}
+
+/// The descriptor a service manager passes its first socket as.
+const PASSED: RawFd = 3;
+
+/// The socket a service manager made for this process, as systemd passes one
+/// (`LISTEN_PID` this process, `LISTEN_FDS` 1, the socket at descriptor 3):
+/// it owns the file, who may reach it, and when this server starts. As a
+/// socket file of its own, it is keyless: the proxy in front is the
+/// admission. A port is refused, since what may reach it is not this
+/// server's to tell.
+fn passed() -> Result<Option<(Listener, String, String)>> {
+    let refused = |why: &str| Error::new("ListenRefused").with(Fact::Reason(why.into()));
+    let var = |name| std::env::var(name).ok();
+
+    let pid = var("LISTEN_PID").and_then(|pid| pid.parse::<u32>().ok());
+    if pid != Some(std::process::id()) {
+        return Ok(None);
+    }
+
+    if var("LISTEN_FDS").as_deref() != Some("1") {
+        return Err(refused("one socket passed, as descriptor 3"));
+    }
+
+    // SAFETY: fcntl reads and sets flags of a descriptor, which the manager
+    // said is open; a closed one fails and is refused.
+    let flags = unsafe { libc::fcntl(PASSED, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(refused("descriptor 3 is not open"));
+    }
+
+    // It is the server's alone: no command a session runs inherits it.
+    // SAFETY: as above, on the open descriptor.
+    if unsafe { libc::fcntl(PASSED, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+
+    // SAFETY: the manager passed descriptor 3 to this process, and nothing
+    // else here owns it.
+    let listener = unsafe { UnixListener::from_raw_fd(PASSED) };
+    let Ok(address) = listener.local_addr() else {
+        return Err(refused(
+            "a passed socket is a socket file: a port is this machine's only",
+        ));
+    };
+
+    let address = match address.as_pathname() {
+        Some(path) => path.display().to_string(),
+        None => "the socket passed as descriptor 3".to_owned(),
+    };
+
+    Ok(Some((Listener::File(listener), String::new(), address)))
 }
 
 /// The address a phone reaches this server at, as `--public-url` gives it: a
@@ -514,12 +578,14 @@ impl Served {
                 continue;
             };
 
-            // Refuse another site before opening a stream, sending on one, or
-            // storing what it uploads. A cookie is already refused on one, and
-            // the key in the path is an address another page can name.
+            // Refuse another site before opening a stream, sending on one,
+            // storing what it uploads, or showing it a stored file. A cookie is
+            // already refused on one, and the key in the path is an address
+            // another page can name.
             let streams = path.starts_with("/down/")
                 || path.starts_with("/up/")
-                || path.starts_with("/upload/");
+                || path.starts_with("/upload/")
+                || path.starts_with(objects::PREFIX);
             let foreign = streams && request.site.foreign();
 
             // A stream is the rest of this connection: nothing of it is
@@ -582,6 +648,13 @@ impl Served {
                     };
 
                     answering(&mut writer, only, &answered, &allow)
+                }
+
+                ("GET" | "HEAD", path) if path.starts_with(objects::PREFIX) => {
+                    let rest = &path[objects::PREFIX.len()..];
+                    let sessions = self.state.join("sessions");
+
+                    objects::answer(&mut writer, &sessions, rest, only, &allow)
                 }
 
                 ("GET" | "HEAD", path) => {

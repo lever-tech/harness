@@ -222,6 +222,33 @@ pub struct BlockOut {
     /// person. Empty where it says nothing of the sort, and left out then.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tone: String,
+    /// The bytes it holds that a person may open whole, from the session's
+    /// store: `object/<session>/<sha256>` on the server the page came from.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<HeldOut>,
+}
+
+/// A file a block holds, as the session's store names it.
+#[derive(Clone, Debug, Serialize)]
+pub struct HeldOut {
+    /// Its name in the store: 64 lowercase hex digits.
+    pub sha256: String,
+    pub bytes: u64,
+    /// Its media type, where one was recognised or declared.
+    #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// What the person called it, or what it is: `output` for what a call
+    /// wrote.
+    pub name: String,
+    /// Zero, and left out, where it has no pixels.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub width: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub height: u32,
+}
+
+fn is_zero(number: &u32) -> bool {
+    *number == 0
 }
 
 /// One setting of the session shown: what it is now, and what is staged.

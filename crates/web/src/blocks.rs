@@ -8,7 +8,7 @@
 //! A page folds, places and styles these itself. It never reads a record, a
 //! row of cells or an escape sequence: only a name, a kind, a depth and text
 //! that came from the log.
-use crate::state::BlockOut;
+use crate::state::{BlockOut, HeldOut};
 use lh_session::{
     client::Mirror,
     history::{Id, Part},
@@ -18,7 +18,7 @@ use lh_view::{
     outline::Shape,
     page::{
         self, Key, Zoom,
-        lines::{Env, Lines},
+        lines::{Env, Held, Lines},
     },
 };
 
@@ -61,6 +61,7 @@ pub fn project(
             open,
             group,
             tone: lines.tone(&block.key).into(),
+            files: lines.files(&block.key).into_iter().map(file).collect(),
         };
         let size = json_block_size(&item);
 
@@ -76,8 +77,31 @@ pub fn project(
     (out, cut)
 }
 
+/// A file a block holds, as a page names and shows it.
+fn file(held: Held<'_>) -> HeldOut {
+    match held {
+        Held::File(media) => HeldOut {
+            sha256: media.sha256.clone(),
+            bytes: media.bytes as u64,
+            kind: media.kind.mime().into(),
+            name: media.filename(),
+            width: media.width,
+            height: media.height,
+        },
+        Held::Output(value) => HeldOut {
+            sha256: value.id.as_str().into(),
+            bytes: value.bytes,
+            kind: value.media.clone().unwrap_or_default(),
+            name: "output".into(),
+            width: 0,
+            height: 0,
+        },
+    }
+}
+
 /// Exact serialized JSON byte length of one [`BlockOut`] plus one byte for its
-/// array comma, computed in a single pass with zero allocations.
+/// array comma, computed in a single pass. Only files, rare and few, are
+/// measured by writing them.
 pub(crate) fn json_block_size(block: &BlockOut) -> usize {
     // {"id":,"kind":,"head":,"text":,"depth":} = 40 bytes, plus 1 for comma.
     const FIXED: usize = 40 + 1;
@@ -89,6 +113,13 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
     const GROUP: usize = 13;
     // ,"tone": before the word when one is said.
     const TONE: usize = 8;
+    // ,"files": before the list when there is one.
+    const FILES: usize = 9;
+
+    let files = match block.files.is_empty() {
+        true => 0,
+        false => serde_json::to_vec(&block.files).map_or(usize::MAX / 2, |list| list.len() + FILES),
+    };
 
     FIXED
         + json_string_size(&block.id)
@@ -104,6 +135,7 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
         } else {
             json_string_size(&block.tone) + TONE
         }
+        + files
 }
 
 /// Exact serialized JSON byte length of a UTF-8 string (including quotes).
@@ -299,6 +331,7 @@ mod tests {
                 open: false,
                 group: false,
                 tone: String::new(),
+                files: Vec::new(),
             },
             BlockOut {
                 id: "12:call0".into(),
@@ -310,6 +343,7 @@ mod tests {
                 open: true,
                 group: false,
                 tone: "fault".into(),
+                files: Vec::new(),
             },
             BlockOut {
                 id: String::new(),
@@ -321,6 +355,7 @@ mod tests {
                 open: false,
                 group: true,
                 tone: String::new(),
+                files: Vec::new(),
             },
             BlockOut {
                 id: "thinking".into(),
@@ -332,6 +367,7 @@ mod tests {
                 open: true,
                 group: true,
                 tone: String::new(),
+                files: Vec::new(),
             },
             // A tone said is as long as serde writes it, and asks and
             // faults are the two it says. Every pair of the two flags: each
@@ -347,6 +383,7 @@ mod tests {
                 open: true,
                 group: false,
                 tone: String::new(),
+                files: Vec::new(),
             },
             BlockOut {
                 id: "2:between".into(),
@@ -358,6 +395,7 @@ mod tests {
                 open: false,
                 group: true,
                 tone: "ask".into(),
+                files: Vec::new(),
             },
             BlockOut {
                 id: "9:text".into(),
@@ -369,6 +407,7 @@ mod tests {
                 open: true,
                 group: true,
                 tone: String::new(),
+                files: Vec::new(),
             },
             BlockOut {
                 id: "9:user".into(),
@@ -380,8 +419,27 @@ mod tests {
                 open: false,
                 group: false,
                 tone: String::new(),
+                files: Vec::new(),
             },
         ];
+
+        let mut cases = cases;
+        let shown = HeldOut {
+            sha256: "ab".repeat(32),
+            bytes: 812_000,
+            kind: "image/png".into(),
+            name: "photo \"1\".png".into(),
+            width: 1600,
+            height: 900,
+        };
+        let output = HeldOut {
+            kind: String::new(),
+            name: "output".into(),
+            width: 0,
+            height: 0,
+            ..shown.clone()
+        };
+        cases[0].files = vec![shown, output];
 
         for item in &cases {
             let expected = serde_json::to_vec(item).expect("valid json").len() + 1;

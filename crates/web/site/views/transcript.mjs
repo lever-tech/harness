@@ -5,9 +5,18 @@
 import { icon } from '../icons.mjs';
 import { renderMarkdown, MARKUP_MOST } from '../markdown.mjs';
 import { Front } from '../reveal.mjs';
+import { DRAWN, DRAWN_MOST } from '../objects.mjs';
 import { neighbor, WAITING_ATTENTION } from './sidebar.mjs';
 
 export const BLOCK_PREVIEW = 12_000;
+
+/** A file's size as a person reads it: `812 KiB`, `1.4 MiB`. */
+function fileSize(bytes) {
+  if (bytes < 1024) return `${bytes} bytes`;
+  if (bytes < 0xa0_0000) return `${Math.ceil(bytes / 1024)} KiB`;
+
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
 export const TAIL_SLACK = 24;
 
 /** How many text nodes a selection restore may walk before giving up. */
@@ -897,6 +906,9 @@ export class TranscriptView {
       lastHead: null,
       lastText: null,
       renderedMarkdown: false,
+      // The files drawn under it, and which they are.
+      files: null,
+      filesShown: '',
       // How far of an arriving answer this shows, or null while it is whole.
       reveal: null,
       // Fold state: what the state last applied, and whether the person has
@@ -1242,6 +1254,7 @@ export class TranscriptView {
 
   paintBlock(entry, block, readMarkdown, zoomChanged) {
     entry.li.dataset.active = String(block.active === true);
+    this.paintFiles(entry, block);
 
     // How the block stands, where the log says it: a fault of a call or a
     // turn, an ask of a call waiting. No words of it are read to know this.
@@ -1324,6 +1337,82 @@ export class TranscriptView {
       entry.lastText = line;
       setText(entry.body, line);
     }
+  }
+
+  /**
+   * The files a block holds, under it whatever its fold: an image drawn where
+   * it stands, anything else its name and size. A press saves either. The
+   * list is made again only when the files are other files.
+   */
+  paintFiles(entry, block) {
+    const files = Array.isArray(block.files) ? block.files : [];
+    const names = files.map((file) => file.sha256).join(' ');
+
+    if (entry.filesShown === names) return;
+    entry.filesShown = names;
+
+    if (files.length === 0) {
+      entry.files?.remove();
+      entry.files = null;
+      return;
+    }
+
+    if (!entry.files) {
+      entry.files = document.createElement('div');
+      entry.files.className = 'files';
+
+      // A prompt's files go above its words: its actions hang under them.
+      const prompt = entry.li.querySelector(':scope > .prompt');
+
+      if (prompt) prompt.before(entry.files);
+      else entry.li.append(entry.files);
+    }
+
+    entry.files.replaceChildren(...files.map((file) => this.fileView(file)));
+  }
+
+  /** One file: a button that saves it, showing the image where it is one. */
+  fileView(file) {
+    const button = document.createElement('button');
+    const size = fileSize(file.bytes);
+    const drawn = DRAWN.has(file.type) && file.bytes <= DRAWN_MOST;
+
+    button.type = 'button';
+    button.className = drawn ? 'file drawn' : 'file';
+    button.title = `save ${file.name} · ${size}`;
+    button.setAttribute('aria-label', `save ${file.name}, ${size}`);
+    button.addEventListener('click', () => this.handlers.onSaveFile(file));
+
+    if (!drawn) {
+      const name = document.createElement('span');
+      const amount = document.createElement('span');
+
+      name.className = 'file-name';
+      amount.className = 'file-size';
+      name.textContent = file.name;
+      amount.textContent = size;
+      button.append(name, amount);
+      return button;
+    }
+
+    const image = document.createElement('img');
+
+    image.alt = file.name;
+    image.decoding = 'async';
+    // The space it takes is known before its bytes are: the column does not
+    // jump when they land.
+    if (file.width > 0 && file.height > 0) {
+      image.width = file.width;
+      image.height = file.height;
+    }
+    button.append(image);
+
+    void Promise.resolve(this.handlers.fileAddress(file.sha256)).then((address) => {
+      if (address) image.src = address;
+      else button.classList.add('lost');
+    });
+
+    return button;
   }
 
   /**

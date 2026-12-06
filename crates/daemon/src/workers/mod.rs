@@ -362,7 +362,12 @@ impl Workers for Host {
             return;
         }
         match request {
-            ToolRequest::Shell(shell) => {
+            ToolRequest::Shell(mut shell) => {
+                // The session a command runs for, where its shell's argv
+                // asks for it: an agent's is its own, under its parent's.
+                if let Some(registry) = &self.registry {
+                    shell.shell = shell.shell.for_session(&registry.parent);
+                }
                 self.effect = shell::start(self.settings.clone(), shell, ordinal, loads, back);
             }
             ToolRequest::Mcp(call) => {
