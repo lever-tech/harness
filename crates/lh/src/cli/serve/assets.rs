@@ -50,6 +50,12 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/link.mjs"),
     ),
     (
+        // A session's stored files as addresses the page's elements use.
+        "/objects.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/objects.mjs"),
+    ),
+    (
         "/transport.mjs",
         "text/javascript; charset=utf-8",
         include_bytes!("../../../../web/site/transport.mjs"),

@@ -459,3 +459,46 @@ fn a_shell_less_profile_omits_skills_and_root_and_advertises_agent_descriptions(
         ["[`agent` profiles: quiet (Quiet helper)]", "go"]
     );
 }
+
+#[test]
+fn a_shell_word_session_reads_as_the_id_of_the_session_it_runs_for() {
+    let calls = json!([shell_call("box", 0, "one", "true")]);
+    let provider = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let root = tempdir();
+    let mut p = profile("m", &provider.url);
+    // The wrapper prints the word it was given in place of `$session`.
+    let wrapper = ["/bin/sh", "-c", "printf '%s' \"$0\"", "$session"];
+    p["shells"] = json!([shell_entry("box", json!({"command": wrapper}))]);
+    p["policy"] = json!({"box": "allow"});
+    write(&root.path().join("config.json"), single(p));
+
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "go",
+    ]);
+    let result = crate::command::output(&mut command);
+    lh_testkit::succeeded(&result);
+
+    let said = String::from_utf8(result.stderr).unwrap();
+    let session = said.lines().find_map(|line| line.strip_prefix("session "));
+    let session = session.expect("a new session says its id");
+    let requests = provider.finish();
+    assert_eq!(tool_said(&requests[1]), format!("exit 0\n\n{session}"));
+
+    // What the session says it runs through keeps the word, so a copy of it
+    // runs as itself.
+    let notes = said_text(&requests[0]);
+    assert!(notes.contains("$session"), "{notes}");
+    assert!(!notes.contains(session), "{notes}");
+}
+
+/// Every message the request carries, as one text.
+fn said_text(request: &Captured) -> String {
+    said(request).join("\n")
+}

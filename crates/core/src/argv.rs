@@ -19,6 +19,9 @@ pub const SHELL_TIMEOUT_S: u32 = 60;
 pub const SHELL_OUTPUT_BYTES: u32 = 32768;
 /// What a shell reads where its `{input}` is: its command, mid-argv.
 pub const INPUT: &str = "{input}";
+/// A word of a shell's argv that reads as the id of the session a command
+/// runs for, when it runs: a wrapper keys what it keeps per session on it.
+pub const SESSION: &str = "$session";
 /// A program and its arguments, as a config names an MCP server or a session
 /// keeps the shell its commands run through, such as `["bash", "-c"]` or
 /// `["ssh", "-T", "host"]`. The program is never empty, and no part holds a
@@ -107,6 +110,20 @@ impl Argv {
             .map(|word| crate::text::shell_word(word))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+    /// The argv a command of the session `id` runs through: each whole word
+    /// `$session` is that id. The session keeps the word, not the id, so a
+    /// copy of it runs as itself.
+    pub fn for_session(&self, id: &str) -> Self {
+        let word = |arg: &String| match arg == SESSION {
+            true => id.to_owned(),
+            false => arg.clone(),
+        };
+
+        Self {
+            program: self.program.clone(),
+            args: self.args.iter().map(word).collect(),
+        }
     }
     /// Whether a command it runs, as one last argument, may start with `-`:
     /// only when the argv ends in `--`, which ends a program's options. A
@@ -228,6 +245,33 @@ pub fn env_kept(env: &BTreeMap<String, String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_word_session_reads_as_the_id_and_nothing_else_changes() {
+        let words = [
+            "my-box",
+            "$session",
+            "--name=$session",
+            "$sessions",
+            "{input}",
+        ];
+        let argv = Argv::try_from(words.map(str::to_owned).to_vec()).unwrap();
+
+        let run = argv.for_session("044x7q53/scout");
+
+        assert_eq!(
+            run.words(),
+            [
+                "my-box",
+                "044x7q53/scout",
+                "--name=$session",
+                "$sessions",
+                "{input}"
+            ]
+        );
+        // What the session keeps is untouched.
+        assert_eq!(argv.args[0], "$session");
+    }
 
     #[test]
     fn an_argv_has_a_program_and_takes_a_dash_only_when_it_ends_in_dashes() {

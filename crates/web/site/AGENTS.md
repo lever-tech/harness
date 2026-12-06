@@ -60,6 +60,9 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      key that is the whole path of its address. No DOM, and no JSON of the wire:
      the one document it reads is the pairing answer, which is a credential and
      not a line of the protocol. Node tests it as it is.
+   - `objects.mjs`: a session's stored files (`object/<session>/<sha256>`)
+     fetched through the link and held as a bounded set of `blob:` addresses,
+     since an `<img src>` carries no bearer. No DOM. Node tests it.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
      the views, plus history, the settings the server keeps — declared in
      `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, frame — and zoom.

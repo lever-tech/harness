@@ -14,7 +14,7 @@ use lh_view::{
     outline::Content,
     page::{
         self, Key,
-        lines::{Env, Lines},
+        lines::{Env, Held, Lines},
     },
 };
 use serde_json::json;
@@ -1230,6 +1230,67 @@ fn attached_media_files_render_labels_on_user_and_tool_blocks() {
         "{}",
         lines.detail(&called)
     );
+}
+
+#[test]
+fn a_block_holds_its_files_and_a_calls_output_where_it_is_not_text() {
+    let media = json!({
+        "type": "image/png", "bytes": 4096, "width": 1600, "height": 900,
+        "sha256": "a".repeat(64), "name": "chart.png",
+    });
+    let value = |sha: &str, lines: Option<u64>| {
+        let mut value = json!({"id": sha.repeat(64), "kind": "bytes", "bytes": 40});
+        if let Some(lines) = lines {
+            value["lines"] = json!(lines);
+        }
+        value
+    };
+    let result = |id: &str, value: serde_json::Value, files: serde_json::Value| {
+        json!({
+            "type": "message",
+            "message": {
+                "role": "tool", "tool_call_id": id, "content": "exit 0",
+                "result": {"status": "exited", "exit_code": 0, "value": value},
+                "files": files,
+            }
+        })
+    };
+    let calls = json!({
+        "role": "assistant",
+        "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"cat chart.png\",\"view\":true}"}},
+            {"id": "b", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"zip -r - .\"}"}},
+            {"id": "c", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"ls\"}"}},
+        ],
+    });
+    let mirror = mirror(vec![
+        started(1),
+        json!({"type": "message", "message": {"role": "user", "content": "look", "files": [media]}}),
+        message(calls),
+        result("a", value("a", None), json!([media])),
+        result("b", value("b", None), json!([])),
+        result("c", value("c", Some(2)), json!([])),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    let shas = |key| -> Vec<String> {
+        let held = lines.files(&key).into_iter().map(|held| match held {
+            Held::File(media) => format!("file {}", &media.sha256[..1]),
+            Held::Output(value) => format!("output {}", &value.id.as_str()[..1]),
+        });
+        held.collect()
+    };
+
+    // What the person attached, and what a call showed the model, which is
+    // its output too, so that is not said twice.
+    assert_eq!(shas(node(1, Part::User)), ["file a"]);
+    assert_eq!(shas(node(2, Part::Call(0))), ["file a"]);
+
+    // Output that is not text is a file to open; text is the block's words.
+    assert_eq!(shas(node(2, Part::Call(1))), ["output b"]);
+    assert!(shas(node(2, Part::Call(2))).is_empty());
 }
 
 #[test]

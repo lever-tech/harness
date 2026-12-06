@@ -2,6 +2,7 @@
 
 import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Link } from './link.mjs';
+import { Objects, objectPath } from './objects.mjs';
 import { Bridge } from './bridge.mjs';
 import { DraftStore, NEW_SESSION } from './drafts.mjs';
 import { SidebarView, neighbor, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
@@ -273,6 +274,54 @@ async function copyText(text, fallbackNode) {
  * from is the page's, and the server it asks is the link's.
  */
 let link = null;
+
+/** The stored files the page draws, as `blob:` addresses, once the link is known. */
+let objects = null;
+
+/**
+ * Saves a stored file of the session shown under its own name. An image the
+ * page drew is the address it already holds; any other file is fetched for
+ * this save alone, so a large one is not kept after it.
+ */
+async function saveFile(file) {
+  const session = state?.selected;
+
+  if (!session || link === null || objects === null) return;
+
+  let address = null;
+  let held = false;
+
+  try {
+    if (objects.held.has(`${session}/${file.sha256}`)) {
+      address = await objects.address(session, file.sha256);
+      held = true;
+    } else {
+      const response = await link.request(link.url(objectPath(session, file.sha256)));
+
+      if (response.ok) address = URL.createObjectURL(await response.blob());
+    }
+  } catch {
+    address = null;
+  }
+
+  if (address === null) {
+    flashStatus(`could not fetch ${file.name}`);
+    return;
+  }
+
+  const anchor = document.createElement('a');
+
+  anchor.href = address;
+  anchor.download = file.name;
+  anchor.hidden = true;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+
+  // The browser reads the address after the click returns: it is let go a
+  // while later, not at once.
+  if (!held) setTimeout(() => URL.revokeObjectURL(address), 60_000);
+}
 
 /**
  * What the server says the page's settings are: its schema, the values in
@@ -570,6 +619,11 @@ const transcriptView = new TranscriptView(dom, {
     snapshotCurrentSession();
   },
   onCopyText: (text, node) => copyText(text, node),
+  fileAddress: (sha256) => {
+    if (!state?.selected || objects === null) return null;
+    return objects.address(state.selected, sha256);
+  },
+  onSaveFile: (file) => void saveFile(file),
   onRewindBlock: (block) => {
     if (!state?.selected) return;
     dispatch({ type: 'rewind', session: state.selected, block });
@@ -1440,6 +1494,7 @@ async function boot() {
   // Where the page talks to, before anything talks: an app's own bundle names
   // its server in the address bar, and a page a server served is its own.
   link = await Link.boot();
+  objects = new Objects({ request: link.request.bind(link), url: (path) => link.url(path) });
 
   // A link that carried a code is traded for a bearer before the stream is
   // opened: the code is spent once, and every request after carries the token

@@ -368,7 +368,7 @@ pub(super) fn busy(out: &mut impl Write) -> io::Result<()> {
 pub(super) fn asset(out: &mut impl Write, kind: &str, extra: &str, body: &[u8]) -> io::Result<()> {
     let allowed = concat!(
         "content-security-policy: default-src 'none'; ",
-        "img-src data:; ",
+        "img-src data: blob:; ",
         "font-src 'self'; ",
         "script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; ",
         "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
@@ -376,6 +376,18 @@ pub(super) fn asset(out: &mut impl Write, kind: &str, extra: &str, body: &[u8]) 
     let head = format!("{allowed}{extra}");
 
     answer(out, "200 OK", kind, &head, body)
+}
+
+/// Writes the head of an answer whose body its caller sends: a file too
+/// long to hold, which a `HEAD` must not read at all.
+pub(super) fn head(
+    out: &mut impl Write,
+    status: &str,
+    kind: &str,
+    extra: &str,
+    length: usize,
+) -> io::Result<()> {
+    head_written(out, status, kind, extra, length)
 }
 
 /// Writes one answer's head: its status, what it is, how long its body is,

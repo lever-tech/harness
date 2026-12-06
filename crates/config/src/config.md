@@ -246,6 +246,12 @@ user, takes one: `target` a name that a wrapper of your own parses, as in
 `{command: [my-box, $target], input: stdin}`. lh substitutes whole words
 only, and runs no `cd` of its own.
 
+A whole word `$session` of `command` is the id of the session a command
+runs for, read as each command runs; an agent's is `PARENT/NAME`. A wrapper
+that keeps something per session, a sandbox, a scratch directory or a
+workspace elsewhere, is keyed on it: `{command: [my-box, $session, sh, -c,
+{input}]}`. The session keeps the word, so its fork runs as itself.
+
 A shell is written once and selected by name, as any record:
 `shells: [shells/bash]` offers the entry `bash` under its own name. A
 selection is `{shell, name, target}`: `name` names the tool where the shell

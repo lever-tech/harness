@@ -311,3 +311,154 @@ fn serve_pairs_a_device_by_a_code_and_keeps_its_grant_in_a_file() {
     serve.kill().unwrap();
     serve.wait().unwrap();
 }
+
+/// `lh serve` started as a service manager starts it: `listener` as
+/// descriptor 3, and `LISTEN_PID` and `LISTEN_FDS` saying it is for this
+/// process.
+fn started_with(root: &std::path::Path, listener: std::os::fd::RawFd) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+
+    let lh = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root);
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .current_dir(root)
+        .args([
+            "-c",
+            "LISTEN_PID=$$ LISTEN_FDS=1 exec \"$0\" serve --state-dir daemon",
+        ])
+        .arg(lh.get_program())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in lh.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+
+    // SAFETY: dup2 and fcntl are async-signal-safe; nothing allocates.
+    unsafe {
+        command.pre_exec(move || {
+            let passed = match listener == 3 {
+                true => libc::fcntl(3, libc::F_SETFD, 0),
+                false => libc::dup2(listener, 3),
+            };
+            match passed < 0 {
+                true => Err(std::io::Error::last_os_error()),
+                false => Ok(()),
+            }
+        });
+    }
+
+    let _forking = crate::FORKING.read();
+    command.spawn().unwrap()
+}
+
+#[test]
+fn serve_takes_the_socket_file_a_service_manager_passes_and_keeps_its_mode() {
+    use std::os::{fd::AsRawFd, unix::fs::PermissionsExt, unix::net::UnixListener};
+
+    let provider = Peer::start(Vec::new());
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    let (_owner, connection) = Owner::start(root.path());
+    drop(connection);
+
+    // The manager made it, for a proxy of another user to reach.
+    let path = root.path().join("serve.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let shared = std::fs::Permissions::from_mode(0o660);
+    std::fs::set_permissions(&path, shared).unwrap();
+
+    let mut serve = started_with(root.path(), listener.as_raw_fd());
+    drop(listener);
+
+    // It says where it listens, and the file is as the manager left it.
+    let mut said = String::new();
+    let mut out = BufReader::new(serve.stdout.take().unwrap());
+    out.read_line(&mut said).unwrap();
+    assert_eq!(said.trim(), path.display().to_string());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o660);
+
+    // No command it or its daemon starts inherits the socket.
+    #[cfg(target_os = "linux")]
+    {
+        let info = std::fs::read_to_string(format!("/proc/{}/fdinfo/3", serve.id())).unwrap();
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .unwrap();
+        let flags = u32::from_str_radix(flags.trim(), 8).unwrap();
+        assert_ne!(flags & libc::O_CLOEXEC as u32, 0, "{info}");
+    }
+
+    // Keyless, as every socket file is: the page is at its root.
+    let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    write!(peer, "GET / HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut answer = String::new();
+    peer.read_to_string(&mut answer).unwrap();
+    assert!(!answer.ends_with("nothing here"), "{answer}");
+    assert!(answer.contains("cache-control: no-store"), "{answer}");
+
+    // A session's stored image is the page's to draw, and no other site's.
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    let name = lh_core::digest::hex(&lh_host::file::sha256(png));
+    let store = root.path().join("daemon/sessions/s1/objects");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(&name), png).unwrap();
+
+    let object = |site: &str| {
+        let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let mut answer = Vec::new();
+
+        write!(
+            peer,
+            "GET /object/s1/{name} HTTP/1.1\r\nhost: x\r\n{site}\r\n"
+        )
+        .unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        peer.read_to_end(&mut answer).unwrap();
+        answer
+    };
+
+    let drawn = object("sec-fetch-site: same-origin\r\n");
+    let head = String::from_utf8_lossy(&drawn);
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK\r\ncontent-type: image/png\r\n"),
+        "{head}"
+    );
+    assert!(drawn.ends_with(png), "{head}");
+
+    let foreign = object("sec-fetch-site: cross-site\r\n");
+    let foreign = String::from_utf8_lossy(&foreign);
+    assert!(
+        foreign.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{foreign}"
+    );
+
+    serve.kill().unwrap();
+    serve.wait().unwrap();
+}
+
+#[test]
+fn serve_refuses_a_port_a_service_manager_passes() {
+    use std::os::fd::AsRawFd;
+
+    let provider = Peer::start(Vec::new());
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    let (_owner, connection) = Owner::start(root.path());
+    drop(connection);
+
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let serve = started_with(root.path(), listener.as_raw_fd());
+    drop(listener);
+
+    let result = serve.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("ListenRefused"), "{stderr}");
+    assert!(result.stdout.is_empty());
+}
