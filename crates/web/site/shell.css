@@ -10,6 +10,14 @@
 
 html, body { height: 100%; }
 
+/* The height the page has to draw in: the screen's, less a soft keyboard. A
+   browser that does not shrink the page for one (`interactive-widget` in
+   index.html) has web.mjs set it from the visual viewport instead. */
+:root { --app-h: 100dvh; }
+
+/* A phone turned sideways draws text at the size the sheet says, not larger. */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+
 body {
   background: var(--lv-pane);
   color: var(--lv-body);
@@ -98,7 +106,7 @@ code, pre {
   grid-template-columns:
     clamp(var(--lv-pane-min), var(--rail, var(--lv-rail)), var(--lv-rail-most))
     minmax(var(--lv-pane-min), 1fr);
-  height: 100dvh;
+  height: var(--app-h);
 }
 
 /* What the screen has cut out of the page is still the page's: the page asks to
@@ -113,6 +121,9 @@ code, pre {
 #app {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
+
+/* A soft keyboard covers the bottom edge: the home indicator's room is under it. */
+#app[data-keyboard] { padding-bottom: 0; }
 
 #app[data-fold="folded"] { grid-template-columns: 0 minmax(0, 1fr); }
 #app[data-fold="folded"] #sidebar { display: none; }

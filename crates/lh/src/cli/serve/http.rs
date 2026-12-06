@@ -362,14 +362,15 @@ pub(super) fn busy(out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
-/// The bundled content can load only this origin's scripts, styles, fonts
-/// and connections. It cannot run inline JavaScript or be embedded by a
-/// page.
+/// The bundled content can load only this origin's scripts, styles, fonts,
+/// manifest, icons and connections. It cannot run inline JavaScript or be
+/// embedded by a page.
 pub(super) fn asset(out: &mut impl Write, kind: &str, extra: &str, body: &[u8]) -> io::Result<()> {
     let allowed = concat!(
         "content-security-policy: default-src 'none'; ",
-        "img-src data: blob:; ",
+        "img-src 'self' data: blob:; ",
         "font-src 'self'; ",
+        "manifest-src 'self'; ",
         "script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; ",
         "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
     );

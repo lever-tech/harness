@@ -22,6 +22,8 @@ const NO_SIGHT = '!';
 
 /** The most raw bytes of one file a prompt carries (`UPLOAD_LIMIT`). */
 const UPLOAD_MAX = 8 * 1024 * 1024;
+// The most files one prompt carries (`lh_core::media::FILES_LIMIT`).
+const FILES_MOST = 16;
 
 /** How long a swipe's session is the only one a swipe may reach for. */
 const SWIPE_LAND_MS = 1500;
@@ -202,6 +204,10 @@ let wantedSession = hashSession();
 // `{ phase: 'making' }` while the owner makes it, then `{ phase: 'made',
 // session }` until it can take the draft. Its first send makes it.
 let opening = null;
+// Files picked with no session selected, `{ id, file }`: shown in the
+// composer, and sent up once the first send has made the session.
+let heldFiles = [];
+let heldCount = 0;
 // A resize asked for the tail: the next draw re-anchors it (M3).
 let reflowTail = false;
 
@@ -692,7 +698,11 @@ const composerView = new ComposerView(dom, {
   onSettings: () => paletteView.open(null, 'settings'),
   onFiles: (files) => void onUploadFiles(files),
   onDetach: (id) => {
-    if (!state?.selected) return;
+    if (!state?.selected) {
+      heldFiles = heldFiles.filter((held) => held.id !== id);
+      schedule();
+      return;
+    }
     dispatch({ type: 'detach', session: state.selected, id });
   },
   onRecall: () => dispatch({ type: 'run', name: 'recall', arg: null }),
@@ -914,6 +924,18 @@ function advanceOpening(next, prevSelected) {
 
   if (!next.ready || next.pending) return false;
 
+  // Files held for it go up first; the prompt goes once the owner has them all.
+  if (heldFiles.length > 0) {
+    const files = heldFiles.map((held) => held.file);
+
+    heldFiles = [];
+    opening = { phase: 'uploading', session: opening.session };
+    void uploadHeld(opening.session, files);
+    return false;
+  }
+
+  if (next.uploading) return false;
+
   const target = opening.session;
   const text = dom.draft.value;
 
@@ -923,6 +945,32 @@ function advanceOpening(next, prevSelected) {
   dispatch({ type: 'send', session: target, text }, { session: target, text });
 
   return true;
+}
+
+/**
+ * Sends up the files held for a new session, now that it is made. Every one
+ * arrived: its first prompt goes, carrying them. One did not: its notice says
+ * why, the rest stay attached, and the draft stays the person's.
+ */
+async function uploadHeld(session, files) {
+  let all = true;
+
+  for (const file of files) {
+    if (opening?.session !== session) return;
+    if (!(await uploadOne(session, file))) all = false;
+  }
+
+  if (opening?.phase !== 'uploading' || opening.session !== session) return;
+
+  if (!all) {
+    opening = null;
+    schedule();
+    return;
+  }
+
+  opening = { phase: 'made', session };
+  if (state) advanceOpening(state, state.selected ?? null);
+  schedule();
 }
 
 let swipeTarget = null;
@@ -956,59 +1004,79 @@ async function onUploadFiles(files) {
   if (!bridge || !transport || fatal !== '') return;
 
   for (const file of files) {
-    // The session can be left between two files: the rest are not sent under
-    // an id nobody is looking at.
-    const session = state?.selected ?? null;
-
-    if (session === null) {
-      flashStatus('A file goes to a session: send the first prompt, then attach it.');
-      return;
-    }
     if (!(file instanceof Blob) || file.size === 0) continue;
     if (file.size > UPLOAD_MAX) {
       flashStatus(`${file.name}: larger than 8 MiB`);
       continue;
     }
 
-    let answer = null;
+    // The session can be left between two files: the rest are not sent under
+    // an id nobody is looking at.
+    const session = state?.selected ?? null;
 
-    try {
-      answer = bridge.action({ type: 'start_upload', session, name: file.name });
-    } catch (error) {
-      fail(error);
-      return;
-    }
-
-    if (answer === null) {
-      flashStatus('action unavailable');
-      return;
-    }
-
-    apply(answer, null);
-
-    // No number is the coordinator declining it: its own notice says why.
-    if (answer.upload_tag == null) continue;
-
-    let result;
-
-    try {
-      result = await transport.uploadFile({
-        session,
-        name: file.name,
-        tag: answer.upload_tag,
-        file,
-      });
-    } catch (error) {
-      dispatch({ type: 'cancel_upload', tag: answer.upload_tag });
-      flashStatus(`${file.name}: ${error?.message || 'connection lost'}`);
+    if (session !== null) {
+      await uploadOne(session, file);
       continue;
     }
 
-    if (!result.ok) {
-      dispatch({ type: 'cancel_upload', tag: answer.upload_tag });
-      flashStatus(`${file.name}: ${result.text || `upload answered ${result.status}`}`);
+    // With none selected, a file waits for the session the first send makes.
+    if (heldFiles.length >= FILES_MOST) {
+      flashStatus(`at most ${FILES_MOST} files can be attached`);
+      break;
     }
+
+    heldCount += 1;
+    heldFiles.push({ id: `held-${heldCount}`, file });
+    schedule();
   }
+}
+
+/**
+ * Sends one file to `session`: the coordinator numbers it, and the bytes go
+ * up on the stream carrying it. True when the owner answered that it has them.
+ */
+async function uploadOne(session, file) {
+  let answer = null;
+
+  try {
+    answer = bridge.action({ type: 'start_upload', session, name: file.name });
+  } catch (error) {
+    fail(error);
+    return false;
+  }
+
+  if (answer === null) {
+    flashStatus('action unavailable');
+    return false;
+  }
+
+  apply(answer, null);
+
+  // No number is the coordinator declining it: its own notice says why.
+  if (answer.upload_tag == null) return false;
+
+  let result;
+
+  try {
+    result = await transport.uploadFile({
+      session,
+      name: file.name,
+      tag: answer.upload_tag,
+      file,
+    });
+  } catch (error) {
+    dispatch({ type: 'cancel_upload', tag: answer.upload_tag });
+    flashStatus(`${file.name}: ${error?.message || 'connection lost'}`);
+    return false;
+  }
+
+  if (!result.ok) {
+    dispatch({ type: 'cancel_upload', tag: answer.upload_tag });
+    flashStatus(`${file.name}: ${result.text || `upload answered ${result.status}`}`);
+    return false;
+  }
+
+  return true;
 }
 
 function apply(answer, sent) {
@@ -1297,6 +1365,7 @@ function draw() {
     fatal !== '',
     noSlot,
     opening !== null,
+    heldFiles.map((held) => ({ id: held.id, name: held.file.name, bytes: held.file.size })),
   );
 
   if (reflowTail) {
@@ -1468,6 +1537,46 @@ function anchorTail() {
 window.addEventListener('resize', anchorTail);
 window.visualViewport?.addEventListener('resize', anchorTail);
 
+/**
+ * Keeps the page inside what is visible. A browser that lays the page out at
+ * full height under a soft keyboard (Safari ignores `interactive-widget`)
+ * would hide the composer under it and scroll the whole page to find the
+ * caret: the page takes the visual viewport's height instead, and stays at
+ * the top. Zoomed in, the person is looking closer: the page is left alone,
+ * so zooming back out finds it as it was.
+ */
+function fitViewport() {
+  const view = window.visualViewport;
+
+  if (!view) return;
+
+  const root = document.documentElement;
+
+  if (view.scale > 1.01) {
+    root.style.removeProperty('--app-h');
+    delete dom.app.dataset.keyboard;
+    return;
+  }
+
+  const full = window.innerHeight;
+  const height = Math.round(view.height);
+
+  root.style.setProperty('--app-h', `${height}px`);
+
+  // Shorter than the window by more than a toolbar is a keyboard.
+  if (full - height > 120) {
+    dom.app.dataset.keyboard = '';
+  } else {
+    delete dom.app.dataset.keyboard;
+  }
+
+  if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
+}
+
+window.visualViewport?.addEventListener('resize', fitViewport);
+window.visualViewport?.addEventListener('scroll', fitViewport);
+fitViewport();
+
 // The dock stands over the pane's bottom edge instead of under the transcript, so
 // the transcript keeps the pane's whole height and its scrollbar runs edge to
 // edge. What the column leaves under its last words is the dock's own height,
@@ -1486,6 +1595,26 @@ const dockWatch = new ResizeObserver(() => {
 });
 
 dockWatch.observe(dom.dock);
+
+/**
+ * An address with `?new` — what a home screen opens — asks for a new session:
+ * the page opens on its composer instead of the list, and the address loses
+ * the word, so a reload stays where the person went. A session the address
+ * names (`#id`) is the one it opens on.
+ */
+function openNewSessionAsked() {
+  const url = new URL(location.href);
+
+  if (!url.searchParams.has('new')) return;
+
+  url.searchParams.delete('new');
+  history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+
+  if (wantedSession) return;
+
+  sidebarView.showConversation();
+  dom.draft.focus({ preventScroll: true });
+}
 
 async function boot() {
   syncThemeColor();
@@ -1518,6 +1647,8 @@ async function boot() {
   composerView.setDraftLimit(bridge.draftLimit);
   paletteView.setCommands(bridge.commands);
   drafts.load(bridge.draftLimit);
+
+  openNewSessionAsked();
 
   // A page that opens on no session opens on the draft written for a new one.
   if (!wantedSession) {
