@@ -126,6 +126,33 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/fonts/Abstruct.woff2"),
     ),
     (
+        // What a home screen installs: the name, the icons, and the page it
+        // opens (a new session).
+        "/manifest.webmanifest",
+        "application/manifest+json",
+        include_bytes!("../../../../web/site/manifest.webmanifest"),
+    ),
+    (
+        "/icons/icon-192.png",
+        "image/png",
+        include_bytes!("../../../../web/site/icons/icon-192.png"),
+    ),
+    (
+        "/icons/icon-512.png",
+        "image/png",
+        include_bytes!("../../../../web/site/icons/icon-512.png"),
+    ),
+    (
+        "/icons/maskable-512.png",
+        "image/png",
+        include_bytes!("../../../../web/site/icons/maskable-512.png"),
+    ),
+    (
+        "/icons/apple-touch-icon.png",
+        "image/png",
+        include_bytes!("../../../../web/site/icons/apple-touch-icon.png"),
+    ),
+    (
         "/web.wasm",
         "application/wasm",
         include_bytes!(env!(
@@ -192,6 +219,10 @@ mod tests {
         assert!(font.starts_with("HTTP/1.1 200 OK\r\ncontent-type: font/woff2\r\n"));
         assert!(font.contains("font-src 'self';"));
         assert!(font.ends_with("\r\n\r\nwOF2"));
+
+        // The manifest and its icons come from this origin and no other.
+        assert!(page.contains("manifest-src 'self';"));
+        assert!(page.contains("img-src 'self' data: blob:;"));
     }
 
     /// The saved theme is set by a plain script ahead of the stylesheets, and
@@ -220,6 +251,46 @@ mod tests {
             script < sheet,
             "the saved theme is set before the first stylesheet"
         );
+    }
+
+    /// Everything the manifest and the page name for a home screen is served,
+    /// under a path relative to the page, so a server mounted under a prefix
+    /// installs too.
+    #[cfg(feature = "web")]
+    #[test]
+    fn what_a_home_screen_installs_is_bundled() {
+        let served = |path: &str| BUNDLED.iter().any(|(name, _, _)| *name == path);
+        let (_, _, manifest) = BUNDLED
+            .iter()
+            .find(|(name, _, _)| *name == "/manifest.webmanifest")
+            .expect("the manifest");
+        let manifest: serde_json::Value = serde_json::from_slice(manifest).expect("JSON");
+
+        assert_eq!(manifest["start_url"], "./?new");
+        assert_eq!(manifest["display"], "standalone");
+
+        let icons = manifest["icons"].as_array().expect("icons");
+        let sizes: Vec<&str> = icons.iter().filter_map(|icon| icon["sizes"].as_str()).collect();
+
+        assert!(sizes.contains(&"192x192") && sizes.contains(&"512x512"), "{sizes:?}");
+
+        for icon in icons {
+            let src = icon["src"].as_str().expect("a src");
+
+            assert!(!src.starts_with('/'), "{src} is relative to the page");
+            assert!(served(&format!("/{src}")), "{src} is served");
+        }
+
+        let (_, _, page) = BUNDLED
+            .iter()
+            .find(|(name, _, _)| *name == "/")
+            .expect("the page");
+        let page = String::from_utf8(page.to_vec()).expect("the page is UTF-8");
+
+        for href in ["manifest.webmanifest", "icons/apple-touch-icon.png"] {
+            assert!(page.contains(&format!("href=\"{href}\"")), "the page links {href}");
+            assert!(served(&format!("/{href}")), "{href} is served");
+        }
     }
 
     /// The page's styling is three layers over one another, and it loads them in

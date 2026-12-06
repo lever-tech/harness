@@ -196,7 +196,7 @@ summary .head,
 
 /* A sideways drag is the page's gesture (a swipe to the next session); up
    and down stay the browser's. A scroller that pans sideways keeps its own. */
-#transcript { flex: 1; min-width: 0; overflow-y: auto; overflow-anchor: none; touch-action: pan-y; scrollbar-gutter: stable both-edges; }
+#transcript { flex: 1; min-width: 0; overflow-y: auto; overflow-anchor: none; touch-action: pan-y pinch-zoom; scrollbar-gutter: stable both-edges; }
 #transcript :is(pre, .table-scroll) { touch-action: auto; }
 #transcript:focus-visible { outline: 0; }
 
@@ -518,7 +518,7 @@ summary > .head { user-select: text; }
 .ask-cmd, .ask-loads {
   margin: 8px var(--lv-hang) 0;
   padding: 10px 12px;
-  max-height: 40vh;
+  max-height: calc(var(--app-h) * 0.4);
   overflow: auto;
   background: var(--lv-plane);
   border-radius: var(--lv-r-control);
@@ -558,7 +558,10 @@ summary > .head { user-select: text; }
   color: var(--lv-ink);
 }
 
-#draft { max-height: 50dvh; overflow-y: auto; }
+#draft { max-height: calc(var(--app-h) / 2); overflow-y: auto; }
+/* A field under 16px makes a phone's browser zoom in on it when it takes focus,
+   and leave the page zoomed after. */
+@media (pointer: coarse) { #draft { font-size: 16px; } }
 /* The composer is the field: its caret says where focus is, and it draws no frame. */
 #draft:focus-visible, .filter:focus-visible { outline: 0; }
 #draft::placeholder, .filter::placeholder { color: var(--lv-muted); }
@@ -645,7 +648,7 @@ summary > .head { user-select: text; }
   grid-template-columns: minmax(0, 28ch) max-content minmax(0, 1fr) max-content;
   align-content: start;
   list-style: none;
-  max-height: 60vh;
+  max-height: calc(var(--app-h) * 0.6);
   overflow-y: auto;
   padding: 8px 0 6px;
 }

@@ -566,7 +566,7 @@ export class ComposerView {
    * Draws the composer for `state`. `opening` is a session being made for the
    * draft written with none selected: until it is, the draft waits.
    */
-  render(state, refusalText, retryLabel, fatal = false, noSlot = false, opening = false) {
+  render(state, refusalText, retryLabel, fatal = false, noSlot = false, opening = false, held = []) {
     const selected = state?.selected ?? null;
     const online = state?.connection === 'online';
 
@@ -592,9 +592,10 @@ export class ComposerView {
     this.fatal = fatal;
     this.noSlot = noSlot && !question;
     // With no session, the first send makes one: ready is the owner's
-    // connection and no session already being made.
+    // connection and no session already being made. A session just made for
+    // the draft takes it on its own, files first, so nothing is sent twice.
     this.ready = selected
-      ? Boolean(state.ready && online && !state.pending)
+      ? Boolean(state.ready && online && !state.pending && !opening)
       : online && !state?.creating && !opening;
     this.uploading = selected ? state.uploading === true : false;
     this.loadable = selected && Array.isArray(state.loadable) ? state.loadable : [];
@@ -643,10 +644,11 @@ export class ComposerView {
     setText(this.dom.phase, phaseText);
     this.dom.phase.dataset.active = String(Boolean(selected && state.phase?.active));
 
-    // A file is only taken by a stream that is up, for a session that is there.
-    this.dom.attachBtn.disabled = !online || !selected;
+    // A file is only taken by a stream that is up. With no session shown it
+    // is held here, and goes up once the first send has made one.
+    this.dom.attachBtn.disabled = !online;
 
-    this.renderAttachments(selected ? state : {});
+    this.renderAttachments(selected ? state : { attachments: held });
     this.syncControls();
     this.syncMentions();
   }
