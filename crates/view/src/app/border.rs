@@ -50,8 +50,11 @@ impl App {
 
         action.truncate(kept);
         // The badge starts with the space that keeps the rule off its first
-        // word, so the widths of `badge` are the widths on the row.
+        // word and ends with the space that keeps its last word off the edge.
+        // When `action` is non-empty, `held` already carries that trailing
+        // space; otherwise `head` carries it.
         let held = columns(&badge(&action).text());
+        let tail = usize::from(action.is_empty());
         let mut head: Vec<(Style, String)> = Vec::new();
 
         // Phase takes what the action leaves of the whole width, and stands
@@ -61,7 +64,7 @@ impl App {
             None => true,
             Some(phase) => {
                 head.push((Style::Muted, phase));
-                let fits = columns(&badge(&head).text()) + held <= width;
+                let fits = columns(&joined(&head).text()) + tail + held <= width;
 
                 if !fits {
                     head.pop();
@@ -75,7 +78,7 @@ impl App {
         if phase_fits {
             for part in self.runs() {
                 head.push((Style::Muted, part));
-                if columns(&badge(&head).text()) + held > room {
+                if columns(&joined(&head).text()) + tail + held > room {
                     head.pop();
                     break;
                 }
@@ -192,17 +195,30 @@ fn fitting(parts: &[(Style, String)], width: usize) -> usize {
         .count()
 }
 
-/// The parts as they stand on the border, one space between them and one
-/// before the first, and nothing for none. That first space is what keeps
-/// the rule that fills the row from touching a word of the badge. A change
-/// of style is a boundary of its own, so no cell is spent on naming one.
-fn badge(parts: &[(Style, String)]) -> Line {
+/// The parts joined with a leading space before each, without the trailing
+/// edge space.
+fn joined(parts: &[(Style, String)]) -> Line {
     let mut line = Line::default();
 
     for (style, part) in parts {
         let shown = safe_borrowed(part);
 
         line = line.and(*style, format!(" {shown}"));
+    }
+
+    line
+}
+
+/// The parts as they stand on the border, one space between them, one before
+/// the first, and one after the last, and nothing for none. The first space
+/// keeps the rule from touching a word of the badge; the last keeps the badge
+/// off the screen's right edge. A change of style is a boundary of its own,
+/// so no cell is spent on naming one.
+fn badge(parts: &[(Style, String)]) -> Line {
+    let mut line = joined(parts);
+
+    if !parts.is_empty() {
+        line = line.and(Style::Muted, " ".into());
     }
 
     line

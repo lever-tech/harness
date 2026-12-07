@@ -59,7 +59,7 @@ fn whole(state: &Path, border: &str) -> Option<String> {
 
         let called = |id: &&String| {
             let label = lh_view::roster::label(&briefs, id);
-            let after = border.strip_prefix(label.as_str());
+            let after = border.trim_start().strip_prefix(label.as_str());
 
             after.is_some_and(|after| after.is_empty() || after.starts_with(' '))
         };
