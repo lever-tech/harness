@@ -1,5 +1,6 @@
 //! A small explicit grammar: help and validation share one command table.
 mod attach;
+mod clipboard;
 mod daemon;
 mod editor;
 mod grammar;

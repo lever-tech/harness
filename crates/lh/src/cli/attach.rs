@@ -321,7 +321,10 @@ fn open(
 
                     Intent::Notify(text) => terminal.notify(&text)?,
 
-                    Intent::Copy(text) => terminal.copy(&text)?,
+                    Intent::Copy(text) => {
+                        terminal.copy(&text)?;
+                        let _ = super::clipboard::copy(&text);
+                    }
 
                     Intent::Edit(draft) => {
                         let edited = super::editor::edit(&mut terminal, &draft);
