@@ -118,7 +118,11 @@ fn in_the_list_the_session_under_the_cursor_goes_and_the_list_stays() {
     assert_eq!(app.focus(), Focus::Menu);
 
     press(&mut app, Key::new(Code::Esc));
-    assert!(border(&mut app).starts_with(" other "), "{}", text(&mut app));
+    assert!(
+        border(&mut app).starts_with("─ other "),
+        "{}",
+        text(&mut app)
+    );
 }
 
 /// The row of the notice the menu's border stands under.

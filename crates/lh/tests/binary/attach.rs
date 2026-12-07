@@ -59,7 +59,10 @@ fn whole(state: &Path, border: &str) -> Option<String> {
 
         let called = |id: &&String| {
             let label = lh_view::roster::label(&briefs, id);
-            let after = border.trim_start().strip_prefix(label.as_str());
+            // The border's frame, a rule and a space, stands before the name.
+            let after = border
+                .trim_start_matches(['─', ' '])
+                .strip_prefix(label.as_str());
 
             after.is_some_and(|after| after.is_empty() || after.starts_with(' '))
         };
@@ -381,13 +384,14 @@ impl Pty {
     fn session(&mut self, state: &Path) -> String {
         let mut session = None;
         self.until("session border", |pty| {
-            // The border begins with where the person is, and the fill that
-            // runs to its right says the rest of the row is a rule.
+            // The border begins, past its rule and space, with where the
+            // person is, and the fill that runs to its right says the rest of
+            // the row is a rule.
             session = pty
                 .screen
                 .rows
                 .iter()
-                .filter_map(|line| line.split('─').next())
+                .filter_map(|line| line.trim_start_matches(['─', ' ']).split('─').next())
                 .find_map(|border| whole(state, border));
             session.is_some()
         });

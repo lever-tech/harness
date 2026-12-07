@@ -237,11 +237,11 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
         App::new(session, ME.into(), origin(), Env::default(), 60, 18).unwrap()
     };
 
-    // ` … › middle › leaf`: the name begins after the leading space and mark at column 5.
+    // `─ … › middle › leaf`: the name begins after the rule, the space and the mark, at column 6.
     let mut app = leaf();
     let border = row(&mut app, "… › middle › leaf");
 
-    let asked = point(&mut app, MouseKind::Press, 5, border);
+    let asked = point(&mut app, MouseKind::Press, 6, border);
     let parent = Intent::Send(Up::Subscribe {
         session: "top/middle".into(),
         after: None,
@@ -251,8 +251,8 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
     assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("top › middle "));
 
-    // The leading space, mark before the name, and the session's own name list them all.
-    for column in [0, 2, 4, 11, 15] {
+    // The rule, the mark, the spaces about the name, and the session's own name list them all.
+    for column in [0, 2, 5, 12, 16] {
         let mut app = leaf();
         let border = row(&mut app, "… › middle › leaf");
 

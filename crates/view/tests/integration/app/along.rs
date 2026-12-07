@@ -105,7 +105,7 @@ fn an_at_where_a_word_begins_names_a_file_and_the_prompt_goes_with_it() {
     kind(&mut app, "says");
     let screen = text(&mut app);
     assert!(screen.contains("as @skill/review/SKILL.md says"));
-    assert!(border(&mut app).ends_with("sends 1 file along"));
+    assert!(border(&mut app).ends_with("sends 1 file along ─"));
 
     let text = "as @skill/review/SKILL.md says";
     assert_eq!(

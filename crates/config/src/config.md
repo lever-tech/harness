@@ -530,6 +530,9 @@ the model's window the provider last counted as used:
 ─ root · $1.50 · 124k/1M ───── claude · max ─
 ```
 
+The rule and the space at either end of the border are given up where the
+columns run short and they would cost a word of what it says.
+
 The cost is said once any response has a price, and it is the known sum,
 plainly, with no mark for what a failed call or an unpriced response may have
 spent besides. The context is said once the provider has counted one, against

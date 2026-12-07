@@ -83,38 +83,44 @@ fn the_border_gives_way_in_the_order_it_says_things() {
 
     // What the session spent, how full its context is and how many agents
     // work come after where the person is; at its right, what it runs on.
-    let spent = " root $1.50 42k/1M 1 agent at work ";
+    let spent = "─ root $1.50 42k/1M 1 agent at work ";
 
     assert_eq!(
         border(&mut app, 80),
-        format!("{spent}{} fake max", rule(35))
+        format!("{spent}{} fake max ─", rule(33))
     );
 
     // The counts give way first, then the context, then the cost: what the
     // session runs on is the last to go.
-    assert_eq!(border(&mut app, 50), format!("{spent}{} fake max", rule(5)));
+    assert_eq!(
+        border(&mut app, 50),
+        format!("{spent}{} fake max ─", rule(3))
+    );
     assert_eq!(
         border(&mut app, 40),
-        format!(" root $1.50 42k/1M {} fake max", rule(11))
+        format!("─ root $1.50 42k/1M {} fake max ─", rule(9))
     );
     assert_eq!(
         border(&mut app, 30),
-        format!(" root $1.50 42k/1M {} fake max", rule(1))
+        format!("root $1.50 42k/1M {} fake max", rule(3))
     );
 
     // The cost fits in the columns left exactly.
     assert_eq!(
         border(&mut app, 29),
-        format!(" root $1.50 {} fake max", rule(7))
+        format!("root $1.50 42k/1M {} fake max", rule(2))
     );
     assert_eq!(
         border(&mut app, 24),
-        format!(" root $1.50 {} fake max", rule(2))
+        format!("root $1.50 {} fake max", rule(4))
     );
 
     // The effort goes before the profile, and the identity is cut last.
-    assert_eq!(border(&mut app, 20), format!(" root {} fake max", rule(4)));
-    assert_eq!(border(&mut app, 13), format!(" root {} fake", rule(1)));
+    assert_eq!(
+        border(&mut app, 20),
+        format!("─ root {} fake max ─", rule(2))
+    );
+    assert_eq!(border(&mut app, 13), format!("root {} fake", rule(3)));
 
     // The answers hold the rightmost slot, and the left keeps what their
     // room holds whole.
@@ -138,19 +144,19 @@ fn the_border_gives_way_in_the_order_it_says_things() {
 
     assert_eq!(
         border(&mut app, 80),
-        format!("{spent}{} fake max {answers}", rule(10))
+        format!("{spent}{} fake max {answers} ─", rule(8))
     );
     assert_eq!(
         border(&mut app, 96),
-        format!("{spent}{} fake max {answers}", rule(26))
+        format!("{spent}{} fake max {answers} ─", rule(24))
     );
 
     // Too little for both: what it runs on gives way, the answers stay.
     assert_eq!(
         border(&mut app, 32),
-        format!(" roo…{} y allow n deny esc later", rule(1))
+        format!("root {} y allow n deny esc later", rule(2))
     );
-    assert_eq!(border(&mut app, 12), format!("{} y allow", rule(3)));
+    assert_eq!(border(&mut app, 12), format!("{} y allow", rule(4)));
 }
 
 #[test]
@@ -251,7 +257,7 @@ fn a_question_put_off_keeps_the_cost_and_the_context() {
 
     let line = border(&mut app, 80);
     assert!(
-        line.starts_with(" root $1.50 42k/1M 1 agent at work "),
+        line.starts_with("─ root $1.50 42k/1M 1 agent at work "),
         "{line}"
     );
     assert!(line.contains("approval deferred"), "{line}");
