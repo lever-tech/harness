@@ -611,7 +611,7 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
     };
 
     // Before anything is sent, the session says what it has and has not.
-    assert!(text(&mut app).contains("mcp servers: github · off: slack"));
+    assert!(text(&mut app).contains("mcp: github · off: slack"));
 
     // Each is listed as it is now.
     asked(&mut app);

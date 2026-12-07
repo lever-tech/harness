@@ -137,12 +137,30 @@ fn the_banner_aligns_three_lines_with_the_mark_and_clips_on_narrow_screens() {
         [
             "",
             "      ▄█    ▄█  lever harness v1",
-            "    ▄███  ▄███  shell: /bin/sh -c (cwd: /work/project) · db: psql (cwd: /srv/…",
-            "  ▄█████▄█████  mcp servers: airtable, calendars, figma, gmail, mixpanel, sla…",
+            "    ▄███  ▄███  shell: cwd=/work/project · db: cwd=/srv/db",
+            "  ▄█████▄█████  mcp: airtable, calendars, figma, gmail, mixpanel, slack",
             "",
         ]
     );
     assert!(screen[0..4].iter().all(|line| columns(line) <= 78));
+    // The version suffix in the banner is styled muted (gray).
+    let styled = app.screen(0);
+    assert!(
+        styled.lines[1]
+            .spans
+            .iter()
+            .any(|span| span.style == lh_front::line::Style::Heading && span.text == "lever harness"),
+        "{:?}",
+        styled.lines[1].spans
+    );
+    assert!(
+        styled.lines[1]
+            .spans
+            .iter()
+            .any(|span| span.style == lh_front::line::Style::Muted && span.text == " v1"),
+        "{:?}",
+        styled.lines[1].spans
+    );
     // The draft stays at the bottom, with its border one row above it.
     assert!(screen[16].starts_with(" root ─"), "{screen:#?}");
 
@@ -150,14 +168,15 @@ fn the_banner_aligns_three_lines_with_the_mark_and_clips_on_narrow_screens() {
     let short = rows(&mut app, 80, 8);
     assert!(short[1].contains("lever harness v1"), "{short:#?}");
 
-    // Too few columns for the mark beside text: drop the mark, keep up to 3 clipped lines.
+    // Too few columns for the 3-row mark: show the compact 2-triangle mark `🭊🭊`
+    // and `[N more]` when shell/mcp items do not fit.
     let narrow = rows(&mut app, 30, 10);
     assert_eq!(
         narrow[0..4],
         [
-            "lever harness v1",
-            "shell: /bin/sh -c (cwd: /work…",
-            "mcp servers: airtable, atlass…",
+            "🭊🭊 lever harness v1",
+            "shell: cwd=/work/pro… [1 more]",
+            "mcp: airtable [5 more]",
             "",
         ]
     );
@@ -197,7 +216,7 @@ fn a_session_with_no_shells_and_no_servers_says_so_beside_the_mark() {
             "",
             "      ▄█    ▄█  lever harness v1",
             "    ▄███  ▄███  shells: none",
-            "  ▄█████▄█████  mcp servers: none",
+            "  ▄█████▄█████  mcp: none",
             "",
         ]
     );
@@ -237,8 +256,8 @@ fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
         [
             "",
             "      ▄█    ▄█  lever harness v1",
-            "    ▄███  ▄███  shell: sh -c (cwd: /work)",
-            "  ▄█████▄█████  mcp servers: none",
+            "    ▄███  ▄███  shell: cwd=/work",
+            "  ▄█████▄█████  mcp: none",
         ]
     );
 
@@ -308,7 +327,7 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
     let screen = rows(&mut app, 60, 12).join("\n");
 
     assert!(screen.contains("shells: none"), "{screen}");
-    assert!(screen.contains("mcp servers: github"), "{screen}");
+    assert!(screen.contains("mcp: github"), "{screen}");
     assert!(!screen.contains("lead"), "{screen}");
 }
 
