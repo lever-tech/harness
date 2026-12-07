@@ -19,16 +19,17 @@ use lh_front::{
 /// Every look the painter resolves for a frame: the role of the ground a
 /// row's leftover cells take, then each of its spans over that ground, with
 /// the text that role draws.
-fn looks(lines: &[Line], theme: &Theme) -> Vec<(Style, String, Look)> {
+fn looks(lines: &[Line], theme: &Theme) -> Vec<(Style, Option<Style>, String, Look)> {
     let mut said = Vec::new();
 
     for line in lines {
         let ground = line.paper.unwrap_or(Style::Text);
 
-        said.push((ground, line.text(), theme.look(ground)));
+        said.push((ground, line.paper, line.text(), theme.look(ground)));
         for span in &line.spans {
             said.push((
                 span.style,
+                line.paper,
                 span.text.clone(),
                 theme.ink(span.style, line.paper),
             ));
@@ -58,12 +59,13 @@ fn no_row_of_the_screen_paints_a_slab_behind_it() {
 
     let draft = app.screen(0).lines;
 
-    // A person's words stand on a ground of their own still: what changed is
-    // that the ground names no color of its own.
+    // A person's words stand on their own gray ground (`Paper`: 236).
     assert!(
         draft.iter().any(|line| line.paper == Some(Style::Paper)),
         "a prompt stands on its own ground"
     );
+    let paper = theme.look(Style::Paper);
+    assert_eq!(paper.bg, Some(Color::Index(236)));
 
     // A menu's chosen row stands under the cursor.
     kind(&mut app, "/");
@@ -75,17 +77,16 @@ fn no_row_of_the_screen_paints_a_slab_behind_it() {
         "a row is chosen"
     );
 
-    // The one background the theme names is the person's own mark: a
-    // low-glare palette gray, never the terminal's colors reversed into a
-    // white slab.
+    // The selection mark is a low-glare palette gray, never reversed.
     let selection = theme.look(Style::Selection);
     assert_eq!(selection.bg, Some(Color::Index(8)));
     assert!(!selection.reverse);
 
     for (what, lines) in [("draft", &draft), ("menu", &menu)] {
-        for (style, text, look) in looks(lines, &theme) {
-            let expected = match style {
-                Style::Selection => Some(Color::Index(8)),
+        for (style, paper, text, look) in looks(lines, &theme) {
+            let expected = match (style, paper) {
+                (Style::Selection, _) => Some(Color::Index(8)),
+                (_, Some(Style::Paper)) => Some(Color::Index(236)),
                 _ => None,
             };
 
