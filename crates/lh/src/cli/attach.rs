@@ -17,7 +17,7 @@ use lh_host::{
 };
 use lh_terminal::{Input, Terminal};
 use lh_view::{
-    app::{App, Intent, Occurrence, Origin},
+    app::{App, ContextEdit, Intent, Occurrence, Origin},
     page::lines::Env,
 };
 use std::{
@@ -328,6 +328,30 @@ fn open(
                         let edited = edited.map_err(|error| error.report(false));
 
                         happened.push_back(Occurrence::Edited(edited));
+                        happened.push_back(resized(&terminal));
+                    }
+
+                    Intent::EditContext {
+                        session,
+                        base_seq,
+                        slots,
+                    } => {
+                        let outcome = match super::editor::edit_context(&mut terminal, &slots) {
+                            Ok(super::editor::ContextEditOutcome::Apply { entries, summary }) => {
+                                ContextEdit::Apply {
+                                    session,
+                                    base_seq,
+                                    entries,
+                                    summary,
+                                }
+                            }
+                            Ok(super::editor::ContextEditOutcome::Cancelled) => {
+                                ContextEdit::Cancelled
+                            }
+                            Err(error) => ContextEdit::Failed(error.report(false)),
+                        };
+
+                        happened.push_back(Occurrence::ContextEdited(outcome));
                         happened.push_back(resized(&terminal));
                     }
 

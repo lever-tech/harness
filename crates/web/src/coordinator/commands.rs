@@ -29,6 +29,7 @@ fn offered(command: &Command) -> bool {
         && !matches!(
             command.action,
             Action::Edit
+                | Action::EditContext
                 | Action::Help
                 | Action::Quit
                 | Action::Search
@@ -278,6 +279,7 @@ impl Coordinator {
                 | Action::Newline
                 | Action::Clear
                 | Action::Edit
+                | Action::EditContext
                 | Action::Waiting(_)
                 | Action::Palette
                 | Action::Help

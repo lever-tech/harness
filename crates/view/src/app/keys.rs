@@ -148,6 +148,8 @@ impl App {
                 intents.push(Intent::Edit(draft));
             }
 
+            Action::EditContext => self.edit_context(intents),
+
             Action::Stop => self.stop(intents),
 
             Action::Quit => intents.push(Intent::Quit),
@@ -442,6 +444,29 @@ impl App {
                 children: false,
             }));
         }
+    }
+
+    /// Fetches the session's active context to edit in the person's own editor.
+    fn edit_context(&mut self, intents: &mut Vec<Intent>) {
+        if self.lost.is_some() {
+            self.tell("not edited: there is no connection to lh yet".into());
+            return;
+        }
+        if self.fetching_context.is_some() || self.applying_edit.is_some() {
+            self.tell("already editing context".into());
+            return;
+        }
+        if self.view.mirror.status.is_some() {
+            self.tell("cannot edit while the session is busy".into());
+            return;
+        }
+
+        self.tag += 1;
+        self.fetching_context = Some(self.tag);
+        intents.push(Intent::Send(Up::Context {
+            tag: self.tag,
+            session: self.view.session.clone(),
+        }));
     }
 
     /// Asks the owner to send the session's prefix so the provider keeps it cached.

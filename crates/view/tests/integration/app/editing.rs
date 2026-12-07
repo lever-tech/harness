@@ -210,3 +210,102 @@ fn an_edited_draft_comes_back_to_the_composer() {
     assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("from editor"));
 }
+
+#[test]
+fn context_command_fetches_context_opens_editor_and_applies_edit() {
+    let mut app = following();
+    kind(&mut app, "/context");
+    let intents = enter(&mut app);
+    let tag = match &intents[..] {
+        [Intent::Send(Up::Context { tag, session })] if session == "root" => *tag,
+        other => panic!("expected Up::Context, got {other:?}"),
+    };
+
+    let slots = vec![(
+        lh_session::record::Source::record(1),
+        lh_core::conversation::Message::text(lh_core::conversation::Role::User, "hello".into()),
+    )];
+    let intents = app.handle(
+        Occurrence::Down(Down::Context {
+            tag,
+            session: "root".into(),
+            base_seq: 3,
+            slots: slots.clone(),
+        }),
+        10,
+    );
+    assert_eq!(
+        intents,
+        [Intent::EditContext {
+            session: "root".into(),
+            base_seq: 3,
+            slots,
+        }]
+    );
+
+    let entries = vec![lh_session::record::Entry::New(Box::new(
+        lh_core::conversation::Message::text(
+            lh_core::conversation::Role::User,
+            "hello edited".into(),
+        ),
+    ))];
+    let intents = app.handle(
+        Occurrence::ContextEdited(lh_view::app::ContextEdit::Apply {
+            session: "root".into(),
+            base_seq: 3,
+            entries: entries.clone(),
+            summary: "1 changed".into(),
+        }),
+        20,
+    );
+    let edit_tag = match &intents[..] {
+        [
+            Intent::Send(Up::Edit {
+                tag,
+                session,
+                base_seq,
+                entries: sent,
+            }),
+        ] if session == "root" && *base_seq == 3 && sent == &entries => *tag,
+        other => panic!("expected Up::Edit, got {other:?}"),
+    };
+
+    app.handle(Occurrence::Down(Down::Done { tag: edit_tag }), 30);
+    assert!(text(&mut app).contains("edited: 1 changed"));
+}
+
+#[test]
+fn context_command_refuses_when_empty_cancelled_or_offline() {
+    let mut app = following();
+
+    kind(&mut app, "/context");
+    let intents = enter(&mut app);
+    let tag = match &intents[..] {
+        [Intent::Send(Up::Context { tag, .. })] => *tag,
+        other => panic!("expected Up::Context, got {other:?}"),
+    };
+    let intents = app.handle(
+        Occurrence::Down(Down::Context {
+            tag,
+            session: "root".into(),
+            base_seq: 1,
+            slots: Vec::new(),
+        }),
+        10,
+    );
+    assert!(intents.is_empty());
+    assert!(text(&mut app).contains("there is no conversation to edit yet"));
+
+    let intents = app.handle(
+        Occurrence::ContextEdited(lh_view::app::ContextEdit::Cancelled),
+        20,
+    );
+    assert!(intents.is_empty());
+    assert!(text(&mut app).contains("edit cancelled"));
+
+    app.handle(Occurrence::Lost(None), 30);
+    kind(&mut app, "/context");
+    let intents = enter(&mut app);
+    assert!(intents.is_empty(), "{intents:?}");
+    assert!(text(&mut app).contains("not edited: there is no connection to lh yet"));
+}

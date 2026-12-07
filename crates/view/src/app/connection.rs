@@ -35,6 +35,8 @@ impl App {
         // A `Done` that answers the delete asked for is gone with the
         // connection: nothing is promised about it from here.
         self.deleting = None;
+        self.fetching_context = None;
+        self.applying_edit = None;
         self.along.lose();
     }
 
