@@ -32,13 +32,19 @@ use crate::{
     },
     paint, roster,
 };
-use lh_core::{conversation::Call, policy::Approval, status::Phase, value::Load};
+use lh_core::{
+    conversation::{Call, Message},
+    policy::Approval,
+    status::Phase,
+    value::Load,
+};
 use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
     approvals::{Approvals, relative_child},
     history::{Called, Kind},
     protocol::{Down, Up},
+    record::{Entry, Seq, Source},
     roster::{Attention, Brief},
 };
 use std::{
@@ -87,6 +93,24 @@ pub enum Occurrence {
     /// The person's editor is closed: the draft as they left it there, or
     /// why there is none.
     Edited(Result<String, String>),
+    /// The person's editor closed after editing the session's conversation.
+    ContextEdited(ContextEdit),
+}
+
+/// The outcome of editing a session's conversation in the person's own editor.
+#[derive(Debug)]
+pub enum ContextEdit {
+    /// Apply the edited conversation at `base_seq`.
+    Apply {
+        session: String,
+        base_seq: Seq,
+        entries: Vec<Entry>,
+        summary: String,
+    },
+    /// Left unchanged or cleared to cancel.
+    Cancelled,
+    /// The editor failed to run or be read.
+    Failed(String),
 }
 
 /// What the surface is to do.
@@ -103,6 +127,13 @@ pub enum Intent {
     Copy(String),
     /// Give the draft to the person's own editor. `Edited` answers.
     Edit(String),
+    /// Give the session's active context to the person's own editor.
+    /// `ContextEdited` answers.
+    EditContext {
+        session: String,
+        base_seq: Seq,
+        slots: Vec<(Source, Message)>,
+    },
     /// Show a text in the person's own editor. What they do to it there
     /// is not kept; `Edited` answers only when the editor failed.
     Read(String),
@@ -193,6 +224,10 @@ pub struct App {
     /// The delete asked for last, and the name it had then: only its own
     /// `Done` says that its files are gone.
     deleting: Option<(u64, String)>,
+    /// Context snapshot requested for `$EDITOR`, awaiting `Down::Context`.
+    fetching_context: Option<u64>,
+    /// Context edit submitted via `Up::Edit`, awaiting `Down::Done` or `Down::Failed`.
+    applying_edit: Option<(u64, String)>,
     /// The person can see the surface.
     focused: bool,
     /// Whether a session that begins to need them may ring.
@@ -266,6 +301,8 @@ impl App {
             now_ms: 0,
             creating: None,
             deleting: None,
+            fetching_context: None,
+            applying_edit: None,
             focused: true,
             notify: true,
             editor_top: 0,
@@ -412,6 +449,39 @@ impl App {
                 // The editor had the screen: what the pointer held went with it.
                 self.clear_pointer();
                 self.edited(edited);
+            }
+
+            Occurrence::ContextEdited(outcome) => {
+                self.pending.clear();
+                self.last_esc = None;
+                self.clear_pointer();
+                match outcome {
+                    ContextEdit::Apply {
+                        session,
+                        base_seq,
+                        entries,
+                        summary,
+                    } => {
+                        if self.lost.is_some() {
+                            self.tell("not edited: there is no connection to lh yet".into());
+                        } else {
+                            self.tag += 1;
+                            self.applying_edit = Some((self.tag, summary));
+                            intents.push(Intent::Send(Up::Edit {
+                                tag: self.tag,
+                                session,
+                                base_seq,
+                                entries,
+                            }));
+                        }
+                    }
+                    ContextEdit::Cancelled => {
+                        self.tell("edit cancelled".into());
+                    }
+                    ContextEdit::Failed(why) => {
+                        self.tell(why);
+                    }
+                }
             }
         }
 
@@ -1074,6 +1144,25 @@ impl App {
 
             Down::Recall { prompts, .. } => self.recalled(prompts),
 
+            Down::Context {
+                tag,
+                session,
+                base_seq,
+                slots,
+            } => {
+                if self.fetching_context.take_if(|asked| *asked == tag).is_some() {
+                    if slots.is_empty() {
+                        self.tell("there is no conversation to edit yet".into());
+                    } else {
+                        intents.push(Intent::EditContext {
+                            session,
+                            base_seq,
+                            slots,
+                        });
+                    }
+                }
+            }
+
             Down::Gone { sessions } => self.departed(&sessions, false, intents),
             Down::Deleted { sessions } => self.departed(&sessions, true, intents),
 
@@ -1087,6 +1176,10 @@ impl App {
 
                 if let Some((_, label)) = self.deleting.take_if(|asked| asked.0 == tag) {
                     self.tell(format!("{label} deleted: its files are gone"));
+                } else if let Some((_, summary)) =
+                    self.applying_edit.take_if(|asked| asked.0 == tag)
+                {
+                    self.tell(format!("edited: {summary}"));
                 } else {
                     let warmed = self
                         .views()
@@ -1111,6 +1204,8 @@ impl App {
                     }
                 }
                 self.deleting.take_if(|asked| asked.0 == tag);
+                self.fetching_context.take_if(|asked| *asked == tag);
+                self.applying_edit.take_if(|asked| asked.0 == tag);
 
                 let message = match claimed {
                     Some((session, message)) => {

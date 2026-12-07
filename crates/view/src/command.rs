@@ -60,6 +60,8 @@ pub enum Action {
     Clear,
     /// Write the draft in the person's own editor.
     Edit,
+    /// Edit the conversation's context in the person's own editor.
+    EditContext,
     Stop,
     /// Go on with a turn that did not end well.
     Continue,
@@ -225,6 +227,13 @@ pub static COMMANDS: &[Command] = &[
         Action::Edit,
         Argument::None,
         &[(C, "ctrl+g")],
+    ),
+    named(
+        "context",
+        "edit the conversation in your editor",
+        Action::EditContext,
+        Argument::None,
+        &[],
     ),
     named(
         "stop",
