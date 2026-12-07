@@ -178,10 +178,12 @@ fn a_parents_prompt_carves_the_session_before_the_prompt_is_taken() {
 
     // The lead was narrowed meanwhile: so is the child, from this prompt on.
     let mut narrowed = lead();
-    narrowed.layers[0].servers.clear();
+    narrowed.layers[0].mounts.clear();
     sent(&mut session, 9, Some(narrowed));
     assert_eq!(grants(&session).len(), 3);
-    assert!(!session.machine.state().grant().unwrap().shows("jira", None));
+    assert!(!session.machine.state().grant().unwrap().reads("ROOT"));
+    // Child's own MCP servers remain independent of the parent's list.
+    assert!(session.machine.state().grant().unwrap().shows("slack", None));
     session.reply(answer("done"));
 
     // The person's own prompt to the child changes nothing.
@@ -332,12 +334,6 @@ fn what_some_layer_does_not_offer_is_not_there() {
     reply(
         &mut session,
         vec![
-            ("slack", "mcp", json!({"server": "slack"})),
-            (
-                "write",
-                "mcp",
-                json!({"server": "jira", "tool": "delete_issue", "arguments": {}}),
-            ),
             (
                 "mount",
                 "shell",
@@ -348,22 +344,18 @@ fn what_some_layer_does_not_offer_is_not_there() {
                 "agent",
                 json!({"action": "send", "name": "helper", "profile": "ops", "prompt": "go"}),
             ),
+            ("slack", "mcp", json!({"server": "slack"})),
             (
-                "read",
+                "write",
                 "mcp",
-                json!({"server": "jira", "tool": "get_issue", "arguments": {}}),
+                json!({"server": "jira", "tool": "delete_issue", "arguments": {}}),
             ),
         ],
     );
 
-    // Each is the child's own to ask for, and not the lead's to give.
+    // Mounts and child profiles are carved by the lead.
     let said = |id: &str| result(&session, id).error.clone().unwrap_or_default();
 
-    assert_eq!(
-        said("slack"),
-        "unknown server \"slack\"; the servers are jira"
-    );
-    assert!(said("write").starts_with("server \"jira\" has no tool \"delete_issue\""));
     assert_eq!(
         said("mount"),
         "nothing is mounted as \"private\" here; the mounts are ROOT"
@@ -373,13 +365,18 @@ fn what_some_layer_does_not_offer_is_not_there() {
         "profile \"ops\" cannot be started here; the profiles are dev"
     );
 
-    for id in ["slack", "write", "mount", "ops"] {
+    for id in ["mount", "ops"] {
         assert_eq!(result(&session, id).reason, Some(Skip::Invalid));
         assert!(policy(&session, id).is_none(), "{id} met no rule");
     }
 
-    // What every layer shows goes on to the rules: the lead has none for it.
-    assert!(policy(&session, "read").is_none());
+    // `slack` comes from the child's own mcp list (independent of lead), and
+    // discovery runs directly; `write` (`jira delete_issue`) is also offered
+    // by the child's own mcp list and proceeds to the policy rules.
+    assert!(session.runs("slack"));
+    session.effects.clear();
+    session.ran("slack", lh_core::conversation::Status::Exited);
+    assert!(policy(&session, "write").is_none());
     assert!(session.has(|effect| matches!(effect, Effect::Live(_))));
     assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
 }

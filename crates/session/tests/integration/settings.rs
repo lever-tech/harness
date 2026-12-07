@@ -1427,24 +1427,22 @@ fn narrowing_a_childs_grant_mid_turn_prunes_deferred_switches_without_faulting()
 
     let mut cfg = auto();
     let own = &mut cfg.grant.layers[0];
-    own.servers.insert("jira".into(), vec!["*".into()]);
-    own.servers.insert("slack".into(), vec!["*".into()]);
+    own.agents.insert("helper".into());
+    own.agents.insert("extra".into());
 
     let mut session = Session::new(cfg);
     session.prompt("busy");
 
     // Stage two switches while busy: one stays held, one will be dropped.
-    change(&mut session, switched("mcp", "jira", false));
-    change(&mut session, switched("mcp", "slack", false));
+    change(&mut session, switched("agent", "helper", false));
+    change(&mut session, switched("agent", "extra", false));
     assert_eq!(session.machine.runtime().pending.switches.len(), 2);
 
-    // Parent sends a prompt carrying a narrowed grant that only holds `jira`.
+    // Parent sends a prompt carrying a narrowed grant that only holds `helper`.
     let mut parent_grant = Grant::default();
     parent_grant.layers[0].profile = "parent".into();
     parent_grant.layers[0].agents.insert("default".into());
-    parent_grant.layers[0]
-        .servers
-        .insert("jira".into(), vec!["*".into()]);
+    parent_grant.layers[0].agents.insert("helper".into());
 
     session.feed(Input::Prompt {
         attended: false,
@@ -1463,10 +1461,10 @@ fn narrowing_a_childs_grant_mid_turn_prunes_deferred_switches_without_faulting()
         grant: Some(Box::new(parent_grant)),
     });
 
-    // `slack` is pruned immediately from pending switches while `jira` stays.
+    // `extra` is pruned immediately from pending switches while `helper` stays.
     let pending_switches = &session.machine.runtime().pending.switches;
     assert_eq!(pending_switches.len(), 1);
-    assert_eq!(pending_switches[0].name, "jira");
+    assert_eq!(pending_switches[0].name, "helper");
     assert!(session.machine.fault().is_none());
 
     // Completing the active reply settles pending settings without faulting.

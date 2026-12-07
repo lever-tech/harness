@@ -166,7 +166,8 @@ fn child_authority() {
     assert_eq!(own.tree.running, 2);
     assert!(!own.tree.auto);
     assert!(own.own().servers.contains_key("private"));
-    assert!(!own.shows("private", None));
+    assert!(own.shows("private", None));
+    assert_eq!(own.servers(), ["private", "shared"]);
     assert_eq!(
         child_log
             .iter()
@@ -186,7 +187,9 @@ fn child_authority() {
         assert_eq!(policy.layer, layer);
         assert_eq!(policy.decision, Some(lh_core::policy::Action::Deny));
     }
-    let refused = child_log
+    // `private` is in the child's own `mcp` list, so it is offered independently
+    // of the parent's `mcp` list (not rejected as an unknown server).
+    let private_call = child_log
         .iter()
         .find_map(|record| match record {
             Record::Message { message, .. }
@@ -197,23 +200,13 @@ fn child_authority() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(
-        refused.result.as_ref().unwrap().reason,
+    assert_ne!(
+        private_call.result.as_ref().unwrap().reason,
         Some(lh_core::conversation::Skip::Invalid)
     );
-    assert!(
-        refused
-            .content
-            .as_deref()
-            .unwrap()
-            .contains("unknown server")
-    );
-    assert!(!child_log.iter().any(
-        |record| matches!(record, Record::Policy(policy) if policy.tool_call_id == "private-server")
-    ));
-    assert!(!child_dir.path().join("mcp-private.log").exists());
-    assert!(!child_dir.path().join("mcp-shared.log").exists());
-    let hidden = child_log
+    // `hidden-tool` is allowed by the child's own `servers/shared` grant,
+    // independent of the parent's tool filter.
+    let shared_call = child_log
         .iter()
         .find_map(|record| match record {
             Record::Message { message, .. }
@@ -224,11 +217,10 @@ fn child_authority() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(
-        hidden.result.as_ref().unwrap().reason,
+    assert_ne!(
+        shared_call.result.as_ref().unwrap().reason,
         Some(lh_core::conversation::Skip::Invalid)
     );
-    assert!(hidden.content.as_deref().unwrap().contains("has no tool"));
     assert_eq!(parent.finish().len(), 3);
     assert_eq!(child.finish().len(), 2);
 }

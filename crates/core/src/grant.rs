@@ -193,28 +193,33 @@ impl Grant {
     }
 
     /// Whether `server` may be reached, and `tool` of it when one is named:
-    /// every layer shows it.
+    /// resolved from this session's own configured layer, independent of
+    /// parent layers' `mcp` lists.
     pub fn shows(&self, server: &str, tool: Option<&str>) -> bool {
-        self.every(|layer| {
-            let Some(patterns) = layer.servers.get(server) else {
-                return false;
-            };
-            let Some(tool) = tool else {
-                return true;
-            };
+        let Some(layer) = self.layers.first() else {
+            return false;
+        };
+        let Some(patterns) = layer.servers.get(server) else {
+            return false;
+        };
+        let Some(tool) = tool else {
+            return true;
+        };
 
-            patterns
-                .iter()
-                .any(|pattern| match pattern.strip_suffix('*') {
-                    Some(start) => tool.starts_with(start),
-                    None => pattern == tool,
-                })
-        })
+        patterns
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(start) => tool.starts_with(start),
+                None => pattern == tool,
+            })
     }
 
-    /// The servers that may be reached.
+    /// The servers that may be reached by this session's own configured layer.
     pub fn servers(&self) -> Vec<&str> {
-        self.named(|layer| layer.servers.keys())
+        self.layers
+            .first()
+            .map(|layer| layer.servers.keys().map(String::as_str).collect())
+            .unwrap_or_default()
     }
 
     /// Whether `load` may read from `mount`: every layer has it.
@@ -468,12 +473,12 @@ mod tests {
         assert_eq!(child.tree, lead.tree);
         assert_eq!(child.layers.len(), 2);
 
-        // Its own profile shows every jira tool and slack; the lead's does not.
+        // MCP servers come from the child's own profile, independent of the lead's list.
         assert!(child.shows("jira", Some("get_issue")));
-        assert!(!child.shows("jira", Some("delete_issue")));
-        assert!(!child.shows("slack", None));
+        assert!(child.shows("jira", Some("delete_issue")));
+        assert!(child.shows("slack", None));
         assert!(!child.shows("wiki", None));
-        assert_eq!(child.servers(), ["jira"]);
+        assert_eq!(child.servers(), ["jira", "slack"]);
 
         assert!(child.reads("skills"));
         assert!(!child.reads("private") && !child.reads("notes"));
