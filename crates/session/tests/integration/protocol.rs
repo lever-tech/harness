@@ -811,7 +811,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 29);
+    assert_eq!(VERSION, 30);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -820,7 +820,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 29})
+        json!({"type": "hello", "version": 30})
     );
 
     let hello_some = Down::Hello {
@@ -829,7 +829,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 29, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 30, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

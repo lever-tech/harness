@@ -200,6 +200,8 @@ impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
 /// or could not be opened to.
 pub type Taken = std::result::Result<(), WireError>;
 
+pub type ContextSnapshot = (Seq, Vec<(lh_session::record::Source, lh_core::conversation::Message)>);
+
 pub enum Mail {
     Input(Input),
     /// A submitted input whose sender hears what came of it, and the files a
@@ -244,6 +246,10 @@ pub enum Mail {
         before: Seq,
         limit: usize,
         reply: Sink<Result<(Seq, Vec<Record>)>>,
+    },
+    /// Return the session's active context slots and current log head `base_seq`.
+    Context {
+        reply: Sink<Result<ContextSnapshot>>,
     },
     /// A point in the mail: the next report names it, and so says that it
     /// holds everything mailed before.
@@ -816,6 +822,18 @@ impl<W: Workers> Actor<W> {
                     self.log
                         .read_before(before, limit, crate::transport::PAGE_BYTES),
                 );
+            }
+
+            Mail::Context { mut reply } => {
+                let base_seq = self.machine.state().next();
+                let slots = self
+                    .machine
+                    .state()
+                    .context()
+                    .iter()
+                    .map(|slot| (slot.source, (*slot.message).clone()))
+                    .collect();
+                reply.send(Ok((base_seq, slots)));
             }
 
             Mail::Mark(mark) => self.mark = mark,

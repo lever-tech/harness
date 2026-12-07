@@ -98,7 +98,7 @@ impl Coordinator {
             // The shelf is listed for the command line alone: this page asks
             // for none of it, and an owner that says it anyway changes nothing
             // here.
-            Down::Archived { .. } | Down::Unreadable { .. } | Down::Unnamed { .. } => {}
+            Down::Archived { .. } | Down::Unreadable { .. } | Down::Unnamed { .. } | Down::Context { .. } => {}
         }
         self.flow();
         self.encode(recorded)

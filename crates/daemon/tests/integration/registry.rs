@@ -286,6 +286,7 @@ impl Stage {
             Mail::Mark(mark) => format!("mark {mark}"),
             Mail::Retire => "retire".into(),
             Mail::Close => "close".into(),
+            Mail::Context { .. } => "context".into(),
         })
         .collect()
     }

@@ -455,6 +455,35 @@ impl Connection {
             Up::Rewind { tag, session, to } => {
                 self.submit(tag, session, Input::Rewind { to }, Vec::new(), Vec::new());
             }
+            Up::Context { tag, session } => {
+                let id = session.clone();
+                let reply = self.answer(
+                    tag,
+                    move |(base_seq, slots): (Seq, Vec<(lh_session::record::Source, lh_core::conversation::Message)>)| {
+                        Down::Context {
+                            tag,
+                            session: id.clone(),
+                            base_seq,
+                            slots,
+                        }
+                    },
+                );
+                self.mail(session, Mail::Context { reply });
+            }
+            Up::Edit {
+                tag,
+                session,
+                base_seq,
+                entries,
+            } => {
+                self.submit(
+                    tag,
+                    session,
+                    Input::Edit { base_seq, entries },
+                    Vec::new(),
+                    Vec::new(),
+                );
+            }
             Up::Continue { tag, session } => {
                 self.submit(
                     tag,

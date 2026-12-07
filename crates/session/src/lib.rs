@@ -17,6 +17,7 @@ mod input;
 pub mod approvals;
 pub mod client;
 pub mod dwell;
+pub mod edit;
 pub mod fold;
 pub mod history;
 pub mod machine;

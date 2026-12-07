@@ -162,6 +162,11 @@ pub enum Input {
     /// Go back to the context as it was after record `to`, in a session
     /// that is idle.
     Rewind { to: Seq },
+    /// Replace the active context with manually edited entries, guarded by `base_seq`.
+    Edit {
+        base_seq: Seq,
+        entries: Vec<crate::record::Entry>,
+    },
     /// A sender takes queued prompts back.
     Withdraw { inputs: Vec<u64> },
     /// The user force-sends queued prompts by interrupting the current step.
@@ -629,6 +634,7 @@ impl Machine {
             Input::Steer => self.steer(now),
             Input::Stop => self.stop(now),
             Input::Rewind { to } => self.rewind(to),
+            Input::Edit { base_seq, entries } => self.edit(base_seq, entries),
             Input::Answer {
                 call,
                 approval,
