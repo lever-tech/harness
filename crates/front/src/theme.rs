@@ -106,12 +106,17 @@ impl Default for Theme {
             ..plain
         };
 
-        // No ground this theme states names a background: the screen stands
-        // on the terminal's own, so it reads on a dark terminal and on a
-        // light one alike, and what ranks one role over another is its ink.
-        // A person's words are the body's, at the body's weight: what they
-        // typed reads as they typed it, and a file that wants it heavier
-        // says so itself.
+        // A person's message stands on its own ground: gray 236 of the 256,
+        // fixed so that a band shows on a terminal of any theme, with bright
+        // white on it so that the text reads on a light terminal too.
+        theme.set(
+            Style::Paper,
+            Look {
+                fg: Some(Color::Index(15)),
+                bg: Some(Color::Index(236)),
+                ..plain
+            },
+        );
         theme.set(Style::Muted, Look::fg(8));
         theme.set(Style::Chrome, Look::fg(8));
         theme.set(Style::Heading, bold);
@@ -262,35 +267,42 @@ mod tests {
         let theme = Theme::default();
         let paper = theme.look(Style::Paper);
 
-        // The paper names no color of its own: the ground under it is the
-        // terminal's, and what sets the role apart is its ink.
-        assert_eq!((paper.fg, paper.bg), (None, None));
+        assert_eq!(
+            (paper.fg, paper.bg),
+            (Some(Color::Index(15)), Some(Color::Index(236)))
+        );
 
-        // A role that names no color takes the terminal's on that ground.
+        // A role that names no color is drawn in the paper's.
         let prompt = theme.ink(Style::Prompt, Some(Style::Paper));
-        assert_eq!((prompt.fg, prompt.bg), (None, None));
+        assert_eq!(
+            (prompt.fg, prompt.bg),
+            (Some(Color::Index(15)), Some(Color::Index(236)))
+        );
 
-        // One that names a color keeps it.
+        // One that names a color keeps it, on the paper's background.
         let code = theme.ink(Style::Code, Some(Style::Paper));
-        assert_eq!((code.fg, code.bg), (Some(Color::Index(6)), None));
+        assert_eq!(
+            (code.fg, code.bg),
+            (Some(Color::Index(6)), Some(Color::Index(236)))
+        );
 
         // A row on no paper is drawn as before: over the colors of text.
         let plain = theme.ink(Style::Prompt, None);
         assert_eq!((plain.fg, plain.bg), (None, None));
     }
 
-    /// No ground of the theme a file with none wears paints a background:
-    /// the screen stands on the terminal's own. The one mark that names one
-    /// is the person's selection, and it is a palette gray rather than the
-    /// terminal's colors reversed into a light slab.
+    /// The default theme names a background only for a person's message
+    /// (`Paper`) and their selection (`Selection`), never reversing the
+    /// terminal's colors.
     #[test]
-    fn the_default_theme_names_a_background_only_for_the_selection() {
+    fn the_default_theme_names_a_background_only_for_paper_and_selection() {
         let theme = Theme::default();
 
         for (style, name) in Style::ROLES {
             let look = theme.stated(style);
             let bg = look.bg;
             let expected = match style {
+                Style::Paper => Some(Color::Index(236)),
                 Style::Selection => Some(Color::Index(8)),
                 _ => None,
             };

@@ -324,10 +324,9 @@ fn a_selection_on_a_paper_row_stays_visible_without_colors() {
     let frame = Frame::new((6, 1), &lines, None, &theme).unwrap();
     let text = String::from_utf8(frame.diff(None)).unwrap();
 
-    // The paper ground is painted on the row's remainder and sets nothing
-    // apart, and the selection is underlined over the text.
-    assert!(text.contains("\x1b[0mab\x1b[0;4mcd\x1b[0mef"), "{text:?}");
-    assert!(!text.contains("\x1b[0;7m"), "{text:?}");
+    // Without colors, the paper ground reverses the row, and the selection
+    // adds underline so it stays distinct on the reversed paper.
+    assert!(text.contains("\x1b[0;7mab\x1b[0;4;7mcd\x1b[0;7mef"), "{text:?}");
 }
 
 #[test]
@@ -375,13 +374,8 @@ fn painter_applies_sgr_dim_to_dimmed_rows_and_preserves_undimmed_rows() {
     let text = String::from_utf8(frame.diff(None)).unwrap();
 
     assert!(text.contains("\x1b[1;1H\x1b[0;2mquiet"), "{text:?}");
-    assert!(text.contains("\x1b[2;1H\x1b[0mloud"), "{text:?}");
-    assert!(text.contains("\x1b[3;1H\x1b[0;2mfaint"), "{text:?}");
-
-    // The ground the rows stand on names no color at all: a frame of this
-    // theme holds no background, on any row.
-    assert!(!text.contains("48;5;"), "{text:?}");
-    assert!(!text.contains("48;2;"), "{text:?}");
+    assert!(text.contains("\x1b[2;1H\x1b[0;38;5;15;48;5;236mloud"), "{text:?}");
+    assert!(text.contains("\x1b[3;1H\x1b[0;38;5;15;48;5;236;2mfaint"), "{text:?}");
 }
 
 struct Pty {

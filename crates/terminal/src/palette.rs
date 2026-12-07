@@ -191,7 +191,7 @@ mod tests {
             assert!(!selection.reverse);
             assert!(!shown.stated(Style::Text).reverse);
             assert!(!shown.stated(Style::Muted).reverse);
-            assert!(!shown.stated(Style::Paper).reverse);
+            assert!(shown.stated(Style::Paper).reverse);
             assert!(!shown.stated(Style::Paper).underline);
         }
     }
