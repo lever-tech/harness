@@ -121,6 +121,14 @@ fn the_border_names_no_separator_and_spends_two_glyphs_at_most() {
 
             assert!(!touching, "{width} {phase:?}: {row}");
 
+            // Text on the border never touches either screen edge: one space
+            // stands before the left badge and one after the right badge.
+            let raw = app.screen(0).lines[16].text();
+            if width >= 24 {
+                assert!(raw.starts_with(' '), "{width} {phase:?}: {raw:?}");
+                assert!(raw.ends_with(' '), "{width} {phase:?}: {raw:?}");
+            }
+
             // The fill is the frame, and the whole of what a row with
             // nothing cut and nothing hidden needs.
             let spent = glyphs(&row);

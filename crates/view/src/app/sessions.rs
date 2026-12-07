@@ -486,7 +486,7 @@ impl App {
         let (further, parent) = self.above();
         let (id, name) = parent?;
 
-        let from = columns(further);
+        let from = 1 + columns(further);
         let named = from..from + columns(&name);
 
         named.contains(&column).then(|| id.to_owned())
@@ -505,7 +505,7 @@ impl App {
         }
         crumbs.push_str(&self.border_label(&self.view.session));
 
-        Line::new(Style::Muted, &format!("{crumbs} "))
+        Line::new(Style::Muted, &format!(" {crumbs} "))
     }
 
     /// The left badge: `identity`, then what `pieces` holds that `room`
