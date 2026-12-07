@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 29;
+pub const VERSION: u32 = 30;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -383,6 +383,18 @@ pub enum Up {
     /// history keeps what came after, and a later rewind can return to it.
     /// `Done` or `Failed` answers by `tag`.
     Rewind { tag: u64, session: String, to: Seq },
+    /// Ask for the session's active context at its current log head `base_seq`.
+    /// `Context` or `Failed` answers by `tag`.
+    Context { tag: u64, session: String },
+    /// Replace the session's active context with `entries`, guarded by
+    /// `base_seq` so concurrent turns are never overwritten. `Done` or
+    /// `Failed` answers by `tag`.
+    Edit {
+        tag: u64,
+        session: String,
+        base_seq: Seq,
+        entries: Vec<crate::record::Entry>,
+    },
     /// Go on with a turn that failed, was stopped or was cut by a restart:
     /// the model is asked again with the context as it is, and no new
     /// message. `Done` or `Failed` answers by `tag`.
@@ -544,6 +556,13 @@ pub enum Down {
         tag: u64,
         session: String,
         file: Uploaded,
+    },
+    /// The active context of `session` at log head `base_seq`.
+    Context {
+        tag: u64,
+        session: String,
+        base_seq: Seq,
+        slots: Vec<(crate::record::Source, Message)>,
     },
     /// Records of a session, from `from` on.
     Page {

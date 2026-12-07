@@ -330,6 +330,9 @@ fn refuse(mail: Mail, error: &Error) {
         Mail::Read { mut reply, .. } => {
             reply.send(Err(error.clone()));
         }
+        Mail::Context { mut reply } => {
+            reply.send(Err(error.clone()));
+        }
         Mail::Submit { mut taken, .. } => {
             taken.send(Err(lh_session::protocol::WireError::from(error)));
         }
