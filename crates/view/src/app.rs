@@ -569,15 +569,7 @@ impl App {
         self.sticky_prompt = None;
 
         let session = &self.view.session;
-        let waiting = self
-            .briefs
-            .values()
-            .filter(|brief| {
-                brief.id != *session
-                    && brief.attention() < Attention::Running
-                    && !self.surfaced_descendant_asking(brief)
-            })
-            .count();
+        let waiting = self.waiting_count();
         let label = self.label(session);
         let mut title = match self.briefs.get(session) {
             Some(brief) => format!("{label} · {}", roster::state(brief)),
@@ -978,6 +970,20 @@ impl App {
             .into_iter()
             .next()
             .map(|q| (q.session, q.call_id))
+    }
+
+    /// How many sessions beside the one shown are waiting on the person.
+    fn waiting_count(&self) -> usize {
+        let session = &self.view.session;
+
+        self.briefs
+            .values()
+            .filter(|brief| {
+                brief.id != *session
+                    && brief.attention() < Attention::Running
+                    && !self.surfaced_descendant_asking(brief)
+            })
+            .count()
     }
 
     /// Display model for the head active approval, with queue count.

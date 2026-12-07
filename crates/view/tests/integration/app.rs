@@ -815,7 +815,7 @@ fn the_border_counts_the_agents_at_work_and_the_history_names_none_of_them() {
     // The border counts those at work; nothing of them is a block of the
     // history.
     let shown = text(&mut app);
-    assert!(border(&mut app).starts_with(" root 1 agent at work "));
+    assert!(border(&mut app).starts_with("─ root 1 agent at work "));
     assert!(!shown.contains("agents:"));
     assert!(!shown.contains("dev"));
     assert!(!shown.contains("other"));

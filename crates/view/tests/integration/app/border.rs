@@ -2,8 +2,10 @@
 //!
 //! Where one piece ends and the next begins is a space and a change of
 //! style; the rule that fills the row says the rest of it is a rule, so no
-//! mark stands between parts and none closes the row at either end. What is
-//! left is a count of glyphs, which a test holds without locking the words.
+//! mark stands between parts. At either end a rule and a space frame the row
+//! while the text fits beside them, and give way to the text when they would
+//! cost a word of it. What is left is a count of glyphs, which a test holds
+//! without locking the words.
 use super::sessions::{at, brief, known};
 use super::*;
 use lh_core::usage::UsageTotal;
@@ -121,13 +123,13 @@ fn the_border_names_no_separator_and_spends_two_glyphs_at_most() {
 
             assert!(!touching, "{width} {phase:?}: {row}");
 
-            // Text on the border never touches either screen edge: one space
-            // stands before the left badge and one after the right badge.
+            // The frame is a rule and a space at each end, or neither end.
             let raw = app.screen(0).lines[16].text();
-            if width >= 24 {
-                assert!(raw.starts_with(' '), "{width} {phase:?}: {raw:?}");
-                assert!(raw.ends_with(' '), "{width} {phase:?}: {raw:?}");
-            }
+            assert_eq!(
+                raw.starts_with("─ "),
+                raw.ends_with(" ─"),
+                "{width} {phase:?}: {raw:?}"
+            );
 
             // The fill is the frame, and the whole of what a row with
             // nothing cut and nothing hidden needs.
@@ -135,4 +137,33 @@ fn the_border_names_no_separator_and_spends_two_glyphs_at_most() {
             assert!(spent.len() <= 2, "{width} {phase:?}: {spent:?} in {row}");
         }
     }
+}
+
+#[test]
+fn the_frame_is_a_rule_and_a_space_at_each_end_and_gives_way_to_the_text() {
+    let mut app = spent();
+
+    // Wide enough, the frame stands at both ends beside the text it holds.
+    app.handle(
+        Occurrence::Resize {
+            width: 80,
+            height: 18,
+        },
+        0,
+    );
+    let row = app.screen(0).lines[16].text();
+    assert!(row.starts_with("─ root $1.24 "), "{row:?}");
+    assert!(row.ends_with(" fake max ─"), "{row:?}");
+
+    // Where the frame would cost a word, the words take its columns: the
+    // whole text stands at the edges and the rule fills what is left.
+    app.handle(
+        Occurrence::Resize {
+            width: 24,
+            height: 18,
+        },
+        0,
+    );
+    let row = app.screen(0).lines[16].text();
+    assert_eq!(row, "root $1.24 ──── fake max");
 }

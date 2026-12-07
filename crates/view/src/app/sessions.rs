@@ -6,6 +6,7 @@
 //! unless its end stayed in sight: passing through marks nothing.
 use super::{
     App, Intent,
+    border::EDGE,
     menus::{Choice, Stage, StageKind, confirm, item},
     view::View,
 };
@@ -486,15 +487,19 @@ impl App {
         let (further, parent) = self.above();
         let (id, name) = parent?;
 
-        let from = 1 + columns(further);
+        let frame = match self.framed(self.waiting_count()) {
+            true => EDGE,
+            false => 0,
+        };
+        let from = frame + columns(further);
         let named = from..from + columns(&name);
 
         named.contains(&column).then(|| id.to_owned())
     }
 
-    /// Where the person is, as the border begins at its first column: the
-    /// mark for what is further up than the session's parent, the parent's
-    /// name and then the session's own.
+    /// Where the person is, as the border begins after its frame, if it has
+    /// one: the mark for what is further up than the session's parent, the
+    /// parent's name and then the session's own.
     pub(super) fn identity(&self) -> Line {
         let (further, parent) = self.above();
 
@@ -505,7 +510,7 @@ impl App {
         }
         crumbs.push_str(&self.border_label(&self.view.session));
 
-        Line::new(Style::Muted, &format!(" {crumbs} "))
+        Line::new(Style::Muted, &format!("{crumbs} "))
     }
 
     /// The left badge: `identity`, then what `pieces` holds that `room`
