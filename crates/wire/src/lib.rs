@@ -538,12 +538,22 @@ pub trait Decode {
         let out = self.out();
         (out.content.len() + out.arguments, out.reasoning.len())
     }
-    /// What shows the provider at work: the bytes streamed, the calls named
-    /// and the prompt tokens it reports read. Any change is progress; a
+    /// What shows the provider at work: the bytes streamed, the calls named,
+    /// the prompt tokens it reports read, and any bounded protocol step the
+    /// wire records without visible text (closing a thought block, opening or
+    /// closing a content block/step, retaining a signature or encrypted item,
+    /// or observing a finish/stop reason). Any change is progress; a
     /// keepalive, or an event that changes none of them, is not.
-    fn progress(&self) -> ((usize, usize), usize, Option<u64>) {
+    fn progress(&self) -> ((usize, usize), usize, Option<u64>, [usize; 4]) {
         let out = self.out();
-        (self.streamed(), out.calls.len(), out.read)
+        (self.streamed(), out.calls.len(), out.read, self.state())
+    }
+    /// Bounded protocol state beyond visible text, calls, and prompt reads,
+    /// derived from the decoder's own state. Openers (`message_start`,
+    /// `response.created`, `interaction.created`), keepalives, and empty
+    /// deltas must leave this unchanged.
+    fn state(&self) -> [usize; 4] {
+        [0; 4]
     }
     /// An observed semantic rejection, or a reply only after the end marker.
     /// The caller still validates transport framing before accepting a reply.
@@ -586,17 +596,30 @@ impl Streamed {
 }
 /// Feeds `input`'s events to `decoder` up to its end marker, calling `each`
 /// after every event.
+#[cfg(test)]
 pub(crate) fn decode<D: Decode, R: BufRead>(
     decoder: &mut D,
     input: R,
     each: &mut dyn FnMut(&D, &mut R) -> Result<()>,
 ) -> Result<()> {
+    decode_with(decoder, input, &mut |_, _| {}, each)
+}
+
+/// Like `decode`, reporting to `framing` before each buffered read whether the
+/// framer is finishing an arriving event (or draining trailing whitespace after
+/// the end marker) rather than waiting between events.
+pub(crate) fn decode_with<D: Decode, R: BufRead>(
+    decoder: &mut D,
+    input: R,
+    framing: &mut dyn FnMut(&mut R, bool),
+    each: &mut dyn FnMut(&D, &mut R) -> Result<()>,
+) -> Result<()> {
     let mut events = Events::new(input, D::LIMIT);
-    while let Some(event) = events.event()? {
+    while let Some(event) = events.event_with(framing)? {
         let done = decoder.event(event)?;
         each(decoder, events.input_mut())?;
         if done {
-            return events.finish();
+            return events.finish_with(framing);
         }
     }
     Ok(())

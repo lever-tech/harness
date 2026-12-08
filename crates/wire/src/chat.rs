@@ -76,6 +76,14 @@ impl Decode for Decoder {
     fn out(&self) -> &Streamed {
         &self.out
     }
+    fn state(&self) -> [usize; 4] {
+        [
+            self.phase as usize,
+            usize::from(self.finish.is_some()),
+            self.retained,
+            0,
+        ]
+    }
     fn result(&self) -> Result<ModelResult> {
         if let Some(error) = self.rejection() {
             return Err(error);
@@ -440,7 +448,7 @@ impl Decoder {
 const OPEN: &str = "<thought>";
 const CLOSE: &str = "</thought>";
 /// `Start` only on Gemini, where a reply may begin with a thought block.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 enum Phase {
     Start,
     Thought,

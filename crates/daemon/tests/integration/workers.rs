@@ -337,6 +337,12 @@ fn a_reply_held_open_without_progress_stalls() {
             (stall - 1, keepalive.clone(), Then::Nothing),
             (1, keepalive.clone(), Then::Stalled("60s since")),
         ],
+        // Single-line keepalive comments (without a blank line) still stall.
+        vec![
+            (0, format!("{head}{}", thought("a")), Then::Thought("a")),
+            (stall - 1, ": ping\n".to_owned(), Then::Nothing),
+            (1, ": ping\n".to_owned(), Then::Stalled("60s since")),
+        ],
         // Reasoning, each within `STALL_S` of the last, past `IDLE_TIMEOUT_S`.
         std::iter::once((0, format!("{head}{}", thought("a")), Then::Thought("a")))
             .chain((0..idle / (stall - 1)).map(|_| {
@@ -416,6 +422,355 @@ fn a_reply_held_open_without_progress_stalls() {
         }
 
         let _ = send.send(None);
+        peer.finish();
+    }
+}
+
+/// A multi-read SSE event (> 8 KiB BufReader chunk, or preceded by a coalesced
+/// keepalive) or a terminal `[DONE]` arriving after mid-stream silence past
+/// `STALL_S` (but under `IDLE_TIMEOUT_S`) must finish being read and decoded
+/// rather than failing mid-event as `Stalled`.
+#[test]
+fn multi_read_event_and_terminal_after_mid_stream_silence_do_not_stall() {
+    let stall = u64::from(lh_config::settings::STALL_S);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    let thought = events(&[json!({"choices":[{"index":0,"delta":{"reasoning":"plan"}}]})]);
+    let big_cmd = format!("printf {}", "x".repeat(16 * 1024));
+    let big_call = chat(Some(json!([lh_testkit::call(0, "c", &big_cmd)])));
+    let coalesced = format!(": ping\n\n{big_call}");
+
+    // Case 1 & 2: > 8 KiB tool call (and keepalive + > 8 KiB tool call in one
+    // read) arriving after `STALL_S + 14` seconds of silence.
+    for tail in [big_call, coalesced] {
+        let thought = thought.clone();
+        let (seen, waited) = mpsc::channel();
+        let peer = Peer::serve(1, move |_, stream| {
+            write!(stream, "{head}{thought}").unwrap();
+            stream.flush().unwrap();
+            waited.recv_timeout(lh_testkit::HANG).unwrap();
+            stream.write_all(tail.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut session = Session::new(&peer.url);
+        session.request(1);
+        assert!(matches!(
+            session.receive(),
+            Mail::Input(Input::Delta {
+                delta: Delta::Reasoning(text),
+                ..
+            }) if text == "plan"
+        ));
+
+        session.clock.advance(Duration::from_secs(stall + 14));
+        seen.send(()).unwrap();
+
+        let exchange = loop {
+            match session.receive() {
+                Mail::Input(Input::Delta {
+                    delta: Delta::Call(_),
+                    ..
+                }) => {}
+                Mail::Input(Input::Replied { exchange, .. }) => break exchange,
+                _ => panic!("unexpected worker input"),
+            }
+        };
+
+        let reply = exchange.result.unwrap();
+        assert_eq!(exchange.status, 200);
+        assert_eq!(exchange.reasoning, "plan");
+        assert_eq!(reply.message.tool_calls.len(), 1);
+        peer.finish();
+    }
+
+    // Case 3: `[DONE]` + EOF arriving after `STALL_S + 14` seconds of silence
+    // following text must not stall in `Events::finish` while reading EOF.
+    let text = events(&[json!({"choices":[{"index":0,"delta":{"content":"done"}}]})]);
+    let finish = format!(
+        "{}data: [DONE]\n\n",
+        events(&[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})])
+    );
+    let (seen, waited) = mpsc::channel();
+    let peer = Peer::serve(1, move |_, stream| {
+        write!(stream, "{head}{text}").unwrap();
+        stream.flush().unwrap();
+        waited.recv_timeout(lh_testkit::HANG).unwrap();
+        stream.write_all(finish.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let mut session = Session::new(&peer.url);
+    session.request(1);
+    assert!(matches!(
+        session.receive(),
+        Mail::Input(Input::Delta {
+            delta: Delta::Text(text),
+            ..
+        }) if text == "done"
+    ));
+
+    session.clock.advance(Duration::from_secs(stall + 14));
+    seen.send(()).unwrap();
+
+    let Mail::Input(Input::Replied { exchange, .. }) = session.receive() else {
+        panic!("unexpected worker input");
+    };
+    let reply = exchange.result.unwrap();
+    assert_eq!(exchange.status, 200);
+    assert_eq!(reply.message.content.as_deref(), Some("done"));
+    peer.finish();
+}
+
+/// An unfinished SSE event that trickles bytes without terminating still fails
+/// as `Stalled` once `STALL_S` elapses since its first bytes arrived.
+#[test]
+fn unfinished_event_still_stalls_at_stall_limit() {
+    let stall = u64::from(lh_config::settings::STALL_S);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    let thought = events(&[json!({"choices":[{"index":0,"delta":{"reasoning":"a"}}]})]);
+    let (send, sent) = mpsc::channel::<Option<String>>();
+    let peer = Peer::serve(1, move |_, stream| {
+        write!(stream, "{head}{thought}").unwrap();
+        stream.flush().unwrap();
+        while let Some(chunk) = sent.recv_timeout(lh_testkit::HANG).unwrap() {
+            if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut session = Session::new(&peer.url);
+    session.request(1);
+    assert!(matches!(
+        session.receive(),
+        Mail::Input(Input::Delta {
+            delta: Delta::Reasoning(text),
+            ..
+        }) if text == "a"
+    ));
+
+    // Begin an unfinished data line without a newline, then trickle bytes
+    // across `STALL_S`. Regardless of when the worker reads the first chunk,
+    // advancing in `stall / 2` steps crosses `STALL_S` within a few steps.
+    send.send(Some("data: {\"choices\":".to_owned())).unwrap();
+    let step = Duration::from_secs(stall / 2);
+    let mut waited = Duration::ZERO;
+    let exchange = loop {
+        assert!(waited < lh_testkit::HANG, "unfinished event never stalled");
+        session.clock.advance(step);
+        let _ = send.send(Some("x".to_owned()));
+        match session.mailbox.recv_timeout(POLL) {
+            Ok(Mail::Input(Input::Replied { exchange, .. })) => break exchange,
+            Ok(_) => panic!("unexpected worker input"),
+            Err(RecvTimeoutError::Timeout) => waited += POLL,
+            Err(RecvTimeoutError::Disconnected) => panic!("worker channel closed"),
+        }
+    };
+
+    let error = exchange.result.unwrap_err();
+    let said = error.facts().iter().find_map(|fact| match fact {
+        Fact::Detail("waited", said) => Some(said.clone()),
+        _ => None,
+    });
+    assert_eq!(error.name(), "Stalled");
+    assert!(
+        said.as_ref()
+            .is_some_and(|said| said.contains("for an unfinished event")),
+        "{said:?}"
+    );
+    assert_eq!(exchange.status, 200);
+    assert_eq!(exchange.reasoning, "a");
+
+    let _ = send.send(None);
+    peer.finish();
+}
+
+/// Bounded protocol milestones carrying no visible text (Gemini `</thought>`,
+/// Anthropic `signature_delta`/`content_block_stop`, Responses
+/// `reasoning_summary_text.done`/`output_item.done`, Gemini Interactions
+/// `thought_signature`/`step.stop`) arriving after mid-stream silence past
+/// `STALL_S` (under `IDLE_TIMEOUT_S`) must count as progress so the next read
+/// does not falsely stall.
+#[test]
+fn protocol_transitions_after_mid_stream_silence_do_not_stall() {
+    let stall = u64::from(lh_config::settings::STALL_S);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    // Pad each milestone event to exact 8 KiB (`BufReader`'s default capacity)
+    // so `BufReader` drains completely at the event's blank line and the very
+    // next event deterministically calls `Response::read` with `framing(false)`.
+    let pad_event = |prefix: &str, suffix: &str| {
+        let used = prefix.len() + suffix.len();
+        assert!(used < 8192);
+        format!("{prefix}{}{suffix}", " ".repeat(8192 - used))
+    };
+
+    let cases: [(&str, Value, String, String); 4] = [
+        (
+            "chat_completions",
+            json!({"model": {"provider": {"dialect": "gemini"}}}),
+            events(&[json!({"choices":[{"index":0,"delta":{"content":"<thought>plan"}}]})]),
+            format!(
+                "{}{}",
+                pad_event(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"</thought>\"}}]",
+                    "}\n\n",
+                ),
+                chat(Some(json!([lh_testkit::call(0, "c", "printf ok")]))),
+            ),
+        ),
+        (
+            "anthropic_messages",
+            json!({}),
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
+            )
+            .to_owned(),
+            format!(
+                "{}{}{}{}",
+                pad_event(
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_1\"}",
+                    "}\n\n",
+                ),
+                pad_event(
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0",
+                    "}\n\n",
+                ),
+                pad_event(
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}",
+                    "}\n\n",
+                ),
+                concat!(
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                ),
+            ),
+        ),
+        (
+            "openai_responses",
+            json!({}),
+            concat!(
+                "event: response.created\n",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+                "event: response.output_item.added\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\"}}\n\n",
+                "event: response.reasoning_summary_text.delta\n",
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"rs_1\",\"delta\":\"plan\"}\n\n",
+            )
+            .to_owned(),
+            format!(
+                "{}{}{}{}",
+                pad_event(
+                    "event: response.reasoning_summary_text.done\ndata: {\"type\":\"response.reasoning_summary_text.done\",\"output_index\":0,\"item_id\":\"rs_1\"",
+                    "}\n\n",
+                ),
+                pad_event(
+                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[],\"encrypted_content\":null}",
+                    "}\n\n",
+                ),
+                pad_event(
+                    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"m_1\",\"type\":\"message\"}",
+                    "}\n\n",
+                ),
+                concat!(
+                    "event: response.output_text.delta\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m_1\",\"delta\":\"ok\"}\n\n",
+                    "event: response.output_item.done\n",
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"m_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}],\"encrypted_content\":\"enc_1\"},{\"id\":\"m_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
+                ),
+            ),
+        ),
+        (
+            "gemini_interactions",
+            json!({}),
+            concat!(
+                "event: interaction.created\n",
+                "data: {\"interaction\":{\"object\":\"interaction\",\"model\":\"m\"},\"event_type\":\"interaction.created\"}\n\n",
+                "event: step.start\n",
+                "data: {\"index\":0,\"step\":{\"type\":\"thought\"},\"event_type\":\"step.start\"}\n\n",
+                "event: step.delta\n",
+                "data: {\"index\":0,\"delta\":{\"content\":{\"text\":\"plan\",\"type\":\"text\"},\"type\":\"thought_summary\"},\"event_type\":\"step.delta\"}\n\n",
+            )
+            .to_owned(),
+            format!(
+                "{}{}{}{}",
+                pad_event(
+                    "event: step.delta\ndata: {\"index\":0,\"delta\":{\"signature\":\"sig_1\",\"type\":\"thought_signature\"},\"event_type\":\"step.delta\"",
+                    "}\n\n",
+                ),
+                pad_event(
+                    "event: step.stop\ndata: {\"index\":0,\"event_type\":\"step.stop\"",
+                    "}\n\n",
+                ),
+                pad_event(
+                    "event: step.start\ndata: {\"index\":1,\"step\":{\"type\":\"model_output\"},\"event_type\":\"step.start\"",
+                    "}\n\n",
+                ),
+                concat!(
+                    "event: step.delta\n",
+                    "data: {\"index\":1,\"delta\":{\"text\":\"ok\",\"type\":\"text\"},\"event_type\":\"step.delta\"}\n\n",
+                    "event: step.stop\n",
+                    "data: {\"index\":1,\"event_type\":\"step.stop\"}\n\n",
+                    "event: interaction.completed\n",
+                    "data: {\"interaction\":{\"status\":\"completed\"},\"event_type\":\"interaction.completed\"}\n\n",
+                    "event: done\n",
+                    "data: [DONE]\n\n",
+                ),
+            ),
+        ),
+    ];
+
+    for (wire, extra, opening, tail) in cases {
+        let (seen, waited) = mpsc::channel();
+        let peer = Peer::serve(1, move |_, stream| {
+            write!(stream, "{head}{opening}").unwrap();
+            stream.flush().unwrap();
+            waited.recv_timeout(lh_testkit::HANG).unwrap();
+            stream.write_all(tail.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut session = Session::configured(&peer.url, wire, extra);
+        session.request(1);
+        assert!(matches!(
+            session.receive(),
+            Mail::Input(Input::Delta {
+                delta: Delta::Reasoning(text),
+                ..
+            }) if text == "plan"
+        ));
+
+        session.clock.advance(Duration::from_secs(stall + 14));
+        seen.send(()).unwrap();
+
+        let exchange = loop {
+            match session.receive() {
+                Mail::Input(Input::Delta {
+                    delta: Delta::Call(_) | Delta::Text(_),
+                    ..
+                }) => {}
+                Mail::Input(Input::Replied { exchange, .. }) => break exchange,
+                _ => panic!("unexpected worker input on {wire}"),
+            }
+        };
+
+        exchange
+            .result
+            .unwrap_or_else(|error| panic!("{wire} stalled after protocol transition: {error}"));
+        assert_eq!(exchange.status, 200, "{wire}");
+        assert_eq!(exchange.reasoning, "plan", "{wire}");
         peer.finish();
     }
 }
