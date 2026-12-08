@@ -1,6 +1,6 @@
 //! Bounded SSE framing. Lines end with LF or CRLF. EOF publishes nothing.
 use crate::error::{Error, Result};
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 
 #[derive(Debug)]
 pub struct Event {
@@ -24,14 +24,23 @@ impl<R: BufRead> Events<R> {
         }
     }
     pub fn event(&mut self) -> Result<Option<Event>> {
+        self.event_with(&mut |_, _| {})
+    }
+    /// Like `event`, reporting to `framing` before each buffered read whether
+    /// an event or partial line is already underway.
+    pub(crate) fn event_with(
+        &mut self,
+        framing: &mut dyn FnMut(&mut R, bool),
+    ) -> Result<Option<Event>> {
         let (mut name, mut data, mut seen) = (String::new(), Vec::new(), false);
-        while let Some(mut line) = self.line()? {
+        while let Some(mut line) = self.line(seen || !name.is_empty(), framing)? {
             if std::mem::take(&mut self.first) && line.starts_with(b"\xef\xbb\xbf") {
                 line.drain(..3);
             }
             if line.is_empty() {
                 if seen {
                     data.pop(); // Last data-line separator is not part of the event.
+                    framing(&mut self.input, false);
                     return Ok(Some(Event { name, data }));
                 }
                 name.clear();
@@ -57,33 +66,63 @@ impl<R: BufRead> Events<R> {
                 return Err(Error::new("SseLimit"));
             }
         }
+        framing(&mut self.input, false);
         Ok(None)
     }
     /// One line without its end. `None` at the end of input, which drops an
     /// unended line.
-    fn line(&mut self) -> Result<Option<Vec<u8>>> {
+    fn line(
+        &mut self,
+        in_event: bool,
+        framing: &mut dyn FnMut(&mut R, bool),
+    ) -> Result<Option<Vec<u8>>> {
         let max = self.limit + 2;
         let mut line = Vec::new();
-        (self.input.by_ref().take(max as u64)).read_until(b'\n', &mut line)?;
-        if line.pop() != Some(b'\n') {
-            return match line.len() + 1 {
-                n if n >= max => Err(Error::new("SseLimit")),
-                _ => Ok(None),
+        loop {
+            framing(&mut self.input, in_event || !line.is_empty());
+            let available = match self.input.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
             };
+            if available.is_empty() {
+                return Ok(None);
+            }
+
+            let room = max - line.len();
+            let slice = &available[..available.len().min(room)];
+            let end = slice.iter().position(|&b| b == b'\n');
+            let take = end.map_or(slice.len(), |i| i + 1);
+
+            line.extend_from_slice(&slice[..take]);
+            self.input.consume(take);
+
+            if end.is_some() {
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if line.len() > self.limit {
+                    return Err(Error::new("SseLimit"));
+                }
+                return Ok(Some(line));
+            }
+            if line.len() >= max {
+                return Err(Error::new("SseLimit"));
+            }
         }
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        if line.len() > self.limit {
-            return Err(Error::new("SseLimit"));
-        }
-        Ok(Some(line))
     }
     /// After a stream's end marker only whitespace may follow.
-    pub(crate) fn finish(mut self) -> Result<()> {
+    pub(crate) fn finish_with(mut self, framing: &mut dyn FnMut(&mut R, bool)) -> Result<()> {
+        framing(&mut self.input, true);
         loop {
-            let bytes = self.input.fill_buf()?;
+            let bytes = match self.input.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
             if bytes.is_empty() {
+                framing(&mut self.input, false);
                 return Ok(());
             }
             if !bytes.iter().all(u8::is_ascii_whitespace) {

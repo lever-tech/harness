@@ -102,6 +102,15 @@ impl Decode for Decoder {
         &self.out
     }
 
+    fn state(&self) -> [usize; 4] {
+        [
+            self.slots.len(),
+            usize::from(self.open.is_some()),
+            usize::from(self.status.is_some()),
+            self.retained,
+        ]
+    }
+
     fn result(&self) -> Result<ModelResult> {
         if let Some(error) = self.rejection() {
             return Err(error);

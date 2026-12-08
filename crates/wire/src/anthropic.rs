@@ -63,6 +63,14 @@ impl Decode for Decoder {
     fn out(&self) -> &Streamed {
         &self.out
     }
+    fn state(&self) -> [usize; 4] {
+        [
+            self.blocks.len(),
+            usize::from(self.open.is_some()),
+            usize::from(self.stop.is_some()),
+            self.retained,
+        ]
+    }
     fn result(&self) -> Result<ModelResult> {
         if let Some(error) = self.rejection() {
             return Err(error);

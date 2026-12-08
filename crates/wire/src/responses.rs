@@ -24,6 +24,9 @@ struct Slot {
     item: Option<Value>,
     /// Whether this `function_call` slot's name has been recorded in `out.calls`.
     named: bool,
+    /// Whether a `reasoning` slot has observed a summary `.done` marker since
+    /// its last streamed reasoning delta.
+    summary_done: bool,
 }
 #[derive(Default)]
 pub struct Decoder {
@@ -63,6 +66,15 @@ impl Decode for Decoder {
     }
     fn out(&self) -> &Streamed {
         &self.out
+    }
+    fn state(&self) -> [usize; 4] {
+        let done = self.slots.iter().filter(|slot| slot.item.is_some()).count();
+        let summary = self
+            .slots
+            .iter()
+            .filter(|slot| slot.item.is_none() && slot.summary_done)
+            .count();
+        [self.slots.len(), done, summary, self.retained]
     }
     fn result(&self) -> Result<ModelResult> {
         if let Some(error) = self.rejection() {
@@ -125,6 +137,16 @@ impl Decoder {
                     .map_or(0, str::len);
                 Ok(())
             }
+            "response.reasoning_summary_text.done" | "response.reasoning_summary_part.done" => {
+                if let Ok(index) = super::index(value, "output_index")
+                    && let Some(slot) = self.slots.get_mut(index)
+                    && slot.kind == "reasoning"
+                    && slot.item.is_none()
+                {
+                    slot.summary_done = true;
+                }
+                Ok(())
+            }
             // Done markers, metadata, and the event types the API adds: the
             // final items in `response.completed` are what counts.
             _ => Ok(()),
@@ -167,6 +189,7 @@ impl Decoder {
             kind: kind.into(),
             item: None,
             named,
+            summary_done: false,
         });
         Ok(())
     }
@@ -198,8 +221,12 @@ impl Decoder {
         Ok(())
     }
     fn delta(&mut self, value: &Value, kind: &str) -> Result<()> {
-        if self.streaming(value, text(value, "item_id")?)?.kind != kind {
+        let slot = self.streaming(value, text(value, "item_id")?)?;
+        if slot.kind != kind {
             return Err(Error::new("InvalidStream"));
+        }
+        if kind == "reasoning" {
+            slot.summary_done = false;
         }
         let out = match kind {
             "message" => &mut self.out.content,
@@ -296,6 +323,7 @@ impl Decoder {
                     kind: kind.into(),
                     item: Some(item.clone()),
                     named,
+                    summary_done: false,
                 });
             }
         }

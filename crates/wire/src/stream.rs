@@ -67,6 +67,10 @@ pub trait Reply: std::io::Read {
     /// The provider made progress (see `Decode::progress`) at `now`: what
     /// bounds a reply that is kept open without any.
     fn progressed(&mut self, _now: Moment) {}
+    /// Whether the SSE framer is reading the rest of an arriving event (or
+    /// draining trailing bytes after the end marker) rather than waiting
+    /// between events.
+    fn framing(&mut self, _active: bool) {}
 }
 
 /// Reconciles one framed provider response and returns its evidence.
@@ -87,34 +91,39 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
             // Reading and observing borrow one response, never the engine or owner.
             // The framing reader invokes the callback after releasing its read.
             let mut reader = BufReader::new(&mut *reply);
-            let result = crate::decode(&mut decoder, &mut reader, &mut |decoder, reader| {
-                let reply = &mut **reader.get_mut();
-                let now = reply.now();
-                let first = timed.any.is_none();
-                timed.saw(decoder.streamed(), now);
-                if first && timed.any.is_some() {
-                    reply.observe(Event::Generating)?;
-                }
-                if decoder.progress() != progress {
-                    progress = decoder.progress();
-                    reply.progressed(now);
-                }
+            let result = crate::decode_with(
+                &mut decoder,
+                &mut reader,
+                &mut |reader, active| reader.get_mut().framing(active),
+                &mut |decoder, reader| {
+                    let reply = &mut **reader.get_mut();
+                    let now = reply.now();
+                    let first = timed.any.is_none();
+                    timed.saw(decoder.streamed(), now);
+                    if first && timed.any.is_some() {
+                        reply.observe(Event::Generating)?;
+                    }
+                    if decoder.progress() != progress {
+                        progress = decoder.progress();
+                        reply.progressed(now);
+                    }
 
-                let calls = &decoder.out().calls;
-                while seen_calls < calls.len() {
-                    reply.calling(Some(&calls[seen_calls]))?;
-                    seen_calls += 1;
-                    calling = true;
-                }
-                if !calling && decoder.out().arguments > 0 {
-                    reply.calling(None)?;
-                    calling = true;
-                }
+                    let calls = &decoder.out().calls;
+                    while seen_calls < calls.len() {
+                        reply.calling(Some(&calls[seen_calls]))?;
+                        seen_calls += 1;
+                        calling = true;
+                    }
+                    if !calling && decoder.out().arguments > 0 {
+                        reply.calling(None)?;
+                        calling = true;
+                    }
 
-                show(decoder, &mut shown, now.since(started), &mut |event| {
-                    reply.observe(event)
-                })
-            });
+                    show(decoder, &mut shown, now.since(started), &mut |event| {
+                        reply.observe(event)
+                    })
+                },
+            );
             // Only protocol termination plus successful trailing framing
             // establishes billing. Rejection finality below is independent;
             // neither it nor the model layer owns a second usage fold.
@@ -537,5 +546,220 @@ mod tests {
         decode(chat::Decoder::default(), &mut reply, Moment::from_millis(0));
 
         assert_eq!(reply.progressed, 4);
+    }
+
+    #[test]
+    fn framing_is_active_only_mid_event_and_at_finish() {
+        struct ChunkedReply {
+            chunks: Vec<&'static [u8]>,
+            index: usize,
+            bytes: usize,
+            active: bool,
+            reads: Vec<bool>,
+        }
+        impl Read for ChunkedReply {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.push(self.active);
+                let Some(chunk) = self.chunks.get(self.index) else {
+                    return Ok(0);
+                };
+                self.index += 1;
+                buf[..chunk.len()].copy_from_slice(chunk);
+                self.bytes += chunk.len();
+                Ok(chunk.len())
+            }
+        }
+        impl Reply for ChunkedReply {
+            fn provider_error(&self, error: Error, _provider: Provider) -> Error {
+                error
+            }
+            fn head(&self) -> Head {
+                Head {
+                    status: 200,
+                    event_stream: true,
+                    ..Head::default()
+                }
+            }
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn now(&self) -> Moment {
+                Moment::from_millis(10)
+            }
+            fn observe(&mut self, _event: Event) -> Result<()> {
+                Ok(())
+            }
+            fn framing(&mut self, active: bool) {
+                self.active = active;
+            }
+        }
+
+        let mut reply = ChunkedReply {
+            chunks: vec![
+                // Standalone keepalive comments (blank-line and single-line) reset to idle.
+                b": ping\n\n",
+                b": ping\n",
+                // A single event split mid-line, then trailing blank line in another read.
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":",
+                b"\"ok\"},\"finish_reason\":\"stop\"}]}\n",
+                b"\n",
+                // Keepalive coalesced with the start of a split event.
+                b": ping\n\ndata: [DO",
+                b"NE]\n\n",
+            ],
+            index: 0,
+            bytes: 0,
+            active: false,
+            reads: Vec::new(),
+        };
+
+        let exchange = decode(chat::Decoder::default(), &mut reply, Moment::from_millis(0));
+        assert_eq!(
+            exchange.result.unwrap().message.content.as_deref(),
+            Some("ok")
+        );
+        assert!(!reply.active);
+        assert_eq!(
+            reply.reads,
+            vec![
+                false, // start of stream -> ": ping\n\n"
+                false, // after ": ping\n\n" -> ": ping\n"
+                false, // after ": ping\n" -> first half of data line
+                true,  // mid-line -> rest of data line
+                true,  // after data line, waiting for blank line -> "\n"
+                false, // after completed event -> ": ping\n\ndata: [DO"
+                true,  // mid-line after coalesced keepalive -> "NE]\n\n"
+                true,  // Events::finish_with draining EOF after [DONE]
+            ]
+        );
+    }
+
+    #[test]
+    fn protocol_milestones_count_as_progress_without_counting_pings_or_openers() {
+        let head = Head {
+            status: 200,
+            event_stream: true,
+            ..Head::default()
+        };
+
+        // Gemini chat shim: `</thought>` closing tag and `finish_reason` count,
+        // while role-only and empty deltas do not.
+        let gemini_chat = [
+            json!({"choices":[{"index":0,"delta":{"role":"assistant"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"<thought>plan"}}]}),
+            json!({"choices":[{"index":0,"delta":{}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"</thought>"}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ]
+        .iter()
+        .map(|chunk| format!("data: {chunk}\n\n"))
+        .collect::<String>()
+            + "data: [DONE]\n\n";
+        let mut reply = FakeReply::new(head.clone(), gemini_chat.as_bytes());
+        decode(
+            chat::Decoder::new(crate::Reasoning::Gemini),
+            &mut reply,
+            Moment::from_millis(0),
+        );
+        // 1: <thought>plan, 2: </thought>, 3: finish_reason: stop
+        assert_eq!(reply.progressed, 3);
+
+        // Anthropic: `message_start`, `ping`, and null `stop_reason` are not progress;
+        // block start/stop, signature delta, and stop_reason are.
+        let anthropic_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null}}\n\n",
+            "event: ping\n",
+            "data: {\"type\":\"ping\"}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
+            "event: ping\n",
+            "data: {\"type\":\"ping\"}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_1\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut reply = FakeReply::new(head.clone(), anthropic_sse.as_bytes());
+        decode(anthropic::Decoder::default(), &mut reply, Moment::from_millis(0)).result.unwrap();
+        // 1: start(thinking), 2: thinking_delta, 3: signature_delta, 4: stop(0),
+        // 5: start(text), 6: text_delta, 7: stop(1), 8: stop_reason(end_turn)
+        assert_eq!(reply.progressed, 8);
+
+        // OpenAI Responses: `response.created` and repeated `reasoning_summary_text.done`
+        // do not count; item added/done and the first summary done per reasoning slot do.
+        let responses_sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\"}}\n\n",
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"rs_1\",\"delta\":\"plan\"}\n\n",
+            "event: response.reasoning_summary_text.done\n",
+            "data: {\"type\":\"response.reasoning_summary_text.done\",\"output_index\":0,\"item_id\":\"rs_1\"}\n\n",
+            "event: response.reasoning_summary_text.done\n",
+            "data: {\"type\":\"response.reasoning_summary_text.done\",\"output_index\":0,\"item_id\":\"rs_1\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"m_1\",\"type\":\"message\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m_1\",\"delta\":\"ok\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"m_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}]},{\"id\":\"m_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
+        );
+        let mut reply = FakeReply::new(head.clone(), responses_sse.as_bytes());
+        decode(responses::Decoder::default(), &mut reply, Moment::from_millis(0)).result.unwrap();
+        // 1: added(rs_1), 2: reasoning delta, 3: first summary done (second ignored),
+        // 4: done(rs_1), 5: added(m_1), 6: text delta, 7: done(m_1), 8: completed
+        assert_eq!(reply.progressed, 8);
+
+        // Gemini Interactions: `interaction.created` and `interaction.status_update`
+        // do not count; step start/stop, thought signature, and completion do.
+        let gemini_sse = concat!(
+            "event: interaction.created\n",
+            "data: {\"interaction\":{\"object\":\"interaction\",\"model\":\"m\"},\"event_type\":\"interaction.created\"}\n\n",
+            "event: interaction.status_update\n",
+            "data: {\"status\":\"in_progress\",\"event_type\":\"interaction.status_update\"}\n\n",
+            "event: step.start\n",
+            "data: {\"index\":0,\"step\":{\"type\":\"thought\"},\"event_type\":\"step.start\"}\n\n",
+            "event: step.delta\n",
+            "data: {\"index\":0,\"delta\":{\"content\":{\"text\":\"plan\",\"type\":\"text\"},\"type\":\"thought_summary\"},\"event_type\":\"step.delta\"}\n\n",
+            "event: step.delta\n",
+            "data: {\"index\":0,\"delta\":{\"signature\":\"sig_1\",\"type\":\"thought_signature\"},\"event_type\":\"step.delta\"}\n\n",
+            "event: step.stop\n",
+            "data: {\"index\":0,\"event_type\":\"step.stop\"}\n\n",
+            "event: step.start\n",
+            "data: {\"index\":1,\"step\":{\"type\":\"model_output\"},\"event_type\":\"step.start\"}\n\n",
+            "event: step.delta\n",
+            "data: {\"index\":1,\"delta\":{\"text\":\"ok\",\"type\":\"text\"},\"event_type\":\"step.delta\"}\n\n",
+            "event: step.stop\n",
+            "data: {\"index\":1,\"event_type\":\"step.stop\"}\n\n",
+            "event: interaction.completed\n",
+            "data: {\"interaction\":{\"status\":\"completed\"},\"event_type\":\"interaction.completed\"}\n\n",
+            "event: done\n",
+            "data: [DONE]\n\n",
+        );
+        let mut reply = FakeReply::new(head, gemini_sse.as_bytes());
+        decode(crate::gemini::Decoder::default(), &mut reply, Moment::from_millis(0)).result.unwrap();
+        // 1: start(thought), 2: summary, 3: signature, 4: stop(0),
+        // 5: start(model_output), 6: text, 7: stop(1), 8: completed
+        assert_eq!(reply.progressed, 8);
     }
 }

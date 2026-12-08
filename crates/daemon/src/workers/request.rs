@@ -199,6 +199,7 @@ fn perform(
         back,
         started,
         progress: None,
+        receiving: None,
         shown: evidence,
     };
     let decoded = match request.frame.wire {
@@ -340,6 +341,9 @@ struct Response<'a, 'http> {
     started: lh_core::time::Moment,
     /// When the provider last made progress, if it has.
     progress: Option<lh_core::time::Moment>,
+    /// When the framer started reading an unfinished SSE event (or draining
+    /// trailing bytes after the stream's end marker), if it is doing so.
+    receiving: Option<lh_core::time::Moment>,
     shown: &'a mut Exchange,
 }
 
@@ -380,6 +384,13 @@ impl Reply for Response<'_, '_> {
     fn progressed(&mut self, now: lh_core::time::Moment) {
         self.progress = Some(now);
     }
+    fn framing(&mut self, active: bool) {
+        if active {
+            self.receiving.get_or_insert_with(|| self.clock.moment());
+        } else {
+            self.receiving = None;
+        }
+    }
     /// Reports transport bytes actually read, not decoded text length.
     fn bytes(&self) -> usize {
         self.response.bytes
@@ -418,16 +429,18 @@ impl Reply for Response<'_, '_> {
 
 impl Response<'_, '_> {
     /// Fails a reply held open without progress: `STALL_S` after its last,
-    /// or `IDLE_TIMEOUT_S` from the start before any. A server that only
-    /// sends keepalives is waiting on something, and says nothing of what.
+    /// `IDLE_TIMEOUT_S` from the start before any, or `STALL_S` to finish an
+    /// event once its first bytes have arrived. A server that only sends
+    /// keepalives is waiting on something, and says nothing of what.
     fn alive(&self) -> Result<()> {
-        let (since, limit_s, how) = match self.progress {
-            Some(at) => (
+        let (since, limit_s, how) = match (self.receiving, self.progress) {
+            (Some(at), _) => (at, lh_config::settings::STALL_S, "for an unfinished event"),
+            (None, Some(at)) => (
                 at,
                 lh_config::settings::STALL_S,
                 "since the provider's last progress",
             ),
-            None => (
+            (None, None) => (
                 self.started,
                 lh_config::settings::IDLE_TIMEOUT_S,
                 "and no progress",
