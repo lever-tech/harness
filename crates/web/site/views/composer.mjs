@@ -47,6 +47,7 @@ export class ComposerView {
     this.mentionEmpty = false;
     this.growFrame = 0;
     this.uploading = false;
+    this.hasAttachments = false;
     // What the action slot last offered: a keystroke and a stream's frame both
     // run through `syncControls`, and only a change is written.
     this.slotKey = '';
@@ -132,7 +133,8 @@ export class ComposerView {
       const off = event.target.closest?.('[data-detach]');
 
       if (!off) return;
-      this.handlers.onDetach(off.dataset.detach);
+      const slot = off.dataset.detachSlot ? Number(off.dataset.detachSlot) : undefined;
+      this.handlers.onDetach(off.dataset.detach, Number.isFinite(slot) ? slot : undefined);
     });
   }
 
@@ -283,16 +285,17 @@ export class ComposerView {
   syncControls() {
     const text = this.dom.draft.value;
     const hasText = text.trim().length > 0;
+    const hasContent = hasText || this.hasAttachments;
     const fault = this.validateDraft(text);
     const asking = this.activeQuestion !== null;
     const { online } = this.offers;
-    const stop = !asking && this.offers.stop && online && !hasText;
-    const resume = !asking && this.offers.continue && online && !hasText && !stop;
-    const steer = !asking && this.offers.steer && online && !hasText;
+    const stop = !asking && this.offers.stop && online && !hasContent;
+    const resume = !asking && this.offers.continue && online && !hasContent && !stop;
+    const steer = !asking && this.offers.steer && online && !hasContent;
     // A prompt waits for its file: the owner is not asked to send what it has
     // not received. And a note too long to send cannot go with a denial.
     const canSend =
-      !asking && !this.fatal && !this.noSlot && this.ready && hasText && fault === '' && !this.uploading;
+      !asking && !this.fatal && !this.noSlot && this.ready && hasContent && fault === '' && !this.uploading;
     const denyOk = !asking || fault === '';
     // Typing runs through here on every keystroke, and a stream's frame on
     // every exchange: what the slot offers is written when it changed, so a
@@ -349,11 +352,12 @@ export class ComposerView {
   }
 
   submitDraft() {
-    if (this.activeQuestion || !this.ready || this.noSlot || this.fatal) return;
+    if (this.activeQuestion || !this.ready || this.noSlot || this.fatal || this.uploading) return;
 
     const text = this.dom.draft.value;
+    const hasContent = text.trim().length > 0 || this.hasAttachments;
 
-    if (text.trim().length === 0 || this.validateDraft(text) !== '') return;
+    if (!hasContent || this.validateDraft(text) !== '') return;
     this.hideMentions();
     this.handlers.onSend(text);
   }
@@ -752,10 +756,11 @@ export class ComposerView {
   renderAttachments(state) {
     const held = Array.isArray(state.attachments) ? state.attachments : [];
     const uploading = state.uploading === true;
+    this.hasAttachments = held.length > 0;
     const list = this.dom.attachments;
     const key =
       (uploading ? 'uploading\u0001' : '') +
-      held.map((item) => `${item.id}\u0000${item.name}\u0000${item.bytes}`).join('\u0001');
+      held.map((item) => `${item.slot ?? ''}\u0000${item.id}\u0000${item.name}\u0000${item.bytes}`).join('\u0001');
 
     list.hidden = held.length === 0 && !uploading;
     if (key === this.attachKey) return;
@@ -777,6 +782,7 @@ export class ComposerView {
       off.type = 'button';
       off.className = 'attachment-x';
       off.dataset.detach = String(item.id ?? '');
+      if (item.slot !== undefined) off.dataset.detachSlot = String(item.slot);
       off.title = 'detach';
       off.setAttribute('aria-label', `detach ${String(item.name ?? '')}`.trim());
       off.textContent = '×';

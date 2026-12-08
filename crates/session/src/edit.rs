@@ -63,7 +63,7 @@ struct Block {
     source: Option<Source>,
     args: Map<String, Value>,
     text: String,
-    info: String,
+    files: Vec<String>,
     line: usize,
 }
 
@@ -75,16 +75,17 @@ impl Block {
             source: Some(source),
             args: Map::new(),
             text: text.to_owned(),
-            info: String::new(),
+            files: Vec::new(),
             line: 0,
         }
     }
 
-    /// Equal aside from source tag, info comment, line number, and trailing whitespace.
+    /// Equal aside from source tag, line number, and trailing whitespace.
     fn same(&self, other: &Self) -> bool {
         self.kind == other.kind
             && self.tool == other.tool
             && self.args == other.args
+            && self.files == other.files
             && norm(&self.text) == norm(&other.text)
     }
 }
@@ -117,13 +118,50 @@ fn parse_source(word: &str) -> Option<Source> {
     }
 }
 
-/// Informational suffix for attached media files, if any.
-fn files_info(message: &Message) -> String {
-    if message.files.is_empty() {
-        return String::new();
+/// The label rendered for one attached media file in `-- files: ...`.
+fn file_label(file: &lh_core::media::Media) -> &str {
+    file.name.as_deref().unwrap_or_else(|| file.kind.mime())
+}
+
+/// The rendered file labels for a message, in order.
+fn block_files(message: &Message) -> Vec<String> {
+    message
+        .files
+        .iter()
+        .map(|file| file_label(file).to_owned())
+        .collect()
+}
+
+/// Resolves the edited `-- files:` list against `original.files`, allowing
+/// attachments to be kept or stripped but never invented.
+fn resolve_files(
+    line: usize,
+    requested: &[String],
+    original: Option<&Message>,
+) -> Result<Vec<lh_core::media::Media>, String> {
+    if requested.is_empty() {
+        return Ok(Vec::new());
     }
-    let names: Vec<&str> = message.files.iter().map(|file| file.name.as_deref().unwrap_or(file.kind.mime())).collect();
-    format!("files: {}", names.join(", "))
+    let Some(orig) = original else {
+        return Err(format!(
+            "line {line}: cannot add file {:?} in edit",
+            requested[0]
+        ));
+    };
+    let mut available: Vec<Option<&lh_core::media::Media>> = orig.files.iter().map(Some).collect();
+    let mut kept = Vec::with_capacity(requested.len());
+    for wanted in requested {
+        let Some(slot) = available
+            .iter_mut()
+            .find(|entry| entry.is_some_and(|file| file_label(file) == wanted.as_str()))
+        else {
+            return Err(format!(
+                "line {line}: unknown file {wanted:?}; files can be removed but not added in edit"
+            ));
+        };
+        kept.push(slot.take().expect("matched Some").clone());
+    }
+    Ok(kept)
 }
 
 /// Body key pulled out of a tool call's JSON arguments for natural editing.
@@ -164,7 +202,7 @@ fn call_block(source: Source, call: &Call) -> Block {
 /// Render one `(Source, Message)` slot into one or more editor blocks.
 fn message_blocks(source: Source, message: &Message) -> Vec<Block> {
     let content = message.content.as_deref().unwrap_or("");
-    let info = files_info(message);
+    let files = block_files(message);
 
     match message.role {
         Role::System => Vec::new(),
@@ -175,13 +213,13 @@ fn message_blocks(source: Source, message: &Message) -> Vec<Block> {
                 _ => Kind::User,
             };
             vec![Block {
-                info,
+                files,
                 ..Block::new(kind, source, content)
             }]
         }
 
         Role::Tool => vec![Block {
-            info,
+            files,
             ..Block::new(Kind::Result, source, content)
         }],
 
@@ -243,9 +281,9 @@ pub fn render(slots: &[(Source, Message)]) -> String {
             out.push(' ');
             out.push_str(&Value::Object(block.args.clone()).to_string());
         }
-        if !block.info.is_empty() {
-            out.push_str(" -- ");
-            out.push_str(&block.info);
+        if !block.files.is_empty() {
+            out.push_str(" -- files: ");
+            out.push_str(&block.files.join(", "));
         }
         out.push('\n');
         if !block.text.is_empty() {
@@ -454,8 +492,25 @@ fn parse_header(line: usize, rest: &str) -> Result<Block, String> {
         rest = rest[values.byte_offset()..].trim_start();
     }
 
-    if !(rest.is_empty() || rest == "--" || rest.starts_with("-- ")) {
-        return fail(format!("{:?} does not belong in the header", next_word(rest).0));
+    let mut files = Vec::new();
+    if let Some(comment) = rest.strip_prefix("-- ") {
+        let comment = comment.trim();
+        if let Some(list) = comment.strip_prefix("files:") {
+            if !matches!(kind, Kind::User | Kind::Result) {
+                return fail("only user and result blocks can carry files".into());
+            }
+            files = list
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+    } else if !(rest.is_empty() || rest == "--") {
+        return fail(format!(
+            "{:?} does not belong in the header",
+            next_word(rest).0
+        ));
     }
 
     Ok(Block {
@@ -464,7 +519,7 @@ fn parse_header(line: usize, rest: &str) -> Result<Block, String> {
         source,
         args,
         text: String::new(),
-        info: String::new(),
+        files,
         line,
     })
 }
@@ -561,9 +616,7 @@ impl<'a> Builder<'a> {
             return Ok((Entry::Keep(source), original.clone()));
         }
 
-        let files = base
-            .map(|(_, original)| original.files.clone())
-            .unwrap_or_default();
+        let files = resolve_files(block.line, &block.files, base.map(|(_, original)| original))?;
         if block.text.is_empty() && files.is_empty() {
             return Err(format!(
                 "line {}: a {} block needs text",
@@ -591,7 +644,10 @@ impl<'a> Builder<'a> {
             return Ok((Entry::Keep(source), original.clone()));
         }
         if block.text.is_empty() {
-            return Err(format!("line {}: a checkpoint block needs text", block.line));
+            return Err(format!(
+                "line {}: a checkpoint block needs text",
+                block.line
+            ));
         }
 
         let message = Message {
@@ -628,10 +684,10 @@ impl<'a> Builder<'a> {
                 ..orig.clone()
             },
             _ => {
-                let files = original
-                    .map(|(_, orig)| orig.files.clone())
-                    .unwrap_or_default();
-                let mut edited = Message::tool(id, ToolResult::new(Status::Edited), block.text.clone());
+                let files =
+                    resolve_files(block.line, &block.files, original.map(|(_, orig)| orig))?;
+                let mut edited =
+                    Message::tool(id, ToolResult::new(Status::Edited), block.text.clone());
                 edited.files = files;
                 edited
             }
@@ -750,7 +806,9 @@ mod tests {
                 kind: CallKind::Function,
                 function: Function {
                     name: "mcp".into(),
-                    arguments: json!({"server": "figma", "tool": "get_file", "arguments": {"id": "1"}}).to_string(),
+                    arguments:
+                        json!({"server": "figma", "tool": "get_file", "arguments": {"id": "1"}})
+                            .to_string(),
                 },
             },
         ];
@@ -770,11 +828,19 @@ mod tests {
             (Source::record(2), assistant_calls),
             (
                 Source::record(3),
-                Message::tool("c1".into(), ToolResult::new(Status::Exited), "exit 0\nok".into()),
+                Message::tool(
+                    "c1".into(),
+                    ToolResult::new(Status::Exited),
+                    "exit 0\nok".into(),
+                ),
             ),
             (
                 Source::record(4),
-                Message::tool("c2".into(), ToolResult::new(Status::Exited), "{\"ok\":true}".into()),
+                Message::tool(
+                    "c2".into(),
+                    ToolResult::new(Status::Exited),
+                    "{\"ok\":true}".into(),
+                ),
             ),
             (
                 Source { seq: 5, entry: 1 },
@@ -861,5 +927,54 @@ mod tests {
         let dup = "::: user @1\ncheck this\n\n::: user @1\ncheck this\n";
         let err = parse(dup, &slots).unwrap_err();
         assert!(err.contains("appears twice"), "{err}");
+    }
+
+    #[test]
+    fn files_header_strips_individual_or_all_attachments_and_rejects_unknowns() {
+        let mut slots = sample_slots();
+        slots[0].1.files.push(Media {
+            name: Some("second.png".into()),
+            kind: MediaKind::Png,
+            bytes: 456,
+            width: 20,
+            height: 20,
+            sha256: "1".repeat(64),
+        });
+        let rendered = render(&slots);
+        assert!(rendered.starts_with(":::: user @1 -- files: shot.png, second.png\n"));
+
+        // Removing one filename keeps only the other.
+        let drop_one = rendered.replacen("files: shot.png, second.png", "files: second.png", 1);
+        let parsed = parse(&drop_one, &slots).unwrap();
+        let entries = parsed.entries.expect("changed");
+        match &entries[0] {
+            Entry::New(msg) => {
+                assert_eq!(msg.files.len(), 1);
+                assert_eq!(msg.files[0].name.as_deref(), Some("second.png"));
+                assert_eq!(msg.content.as_deref(), Some("check this"));
+            }
+            other => panic!("expected Entry::New, got {other:?}"),
+        }
+
+        // Removing the entire `-- files:` suffix strips all files from that message.
+        let drop_all = rendered.replacen(" -- files: shot.png, second.png", "", 1);
+        let parsed = parse(&drop_all, &slots).unwrap();
+        let entries = parsed.entries.expect("changed");
+        match &entries[0] {
+            Entry::New(msg) => {
+                assert!(msg.files.is_empty());
+                assert_eq!(msg.content.as_deref(), Some("check this"));
+            }
+            other => panic!("expected Entry::New, got {other:?}"),
+        }
+
+        // Adding an unknown filename is rejected.
+        let fake = rendered.replacen(
+            "files: shot.png, second.png",
+            "files: shot.png, invented.png",
+            1,
+        );
+        let err = parse(&fake, &slots).unwrap_err();
+        assert!(err.contains("invented.png"), "{err}");
     }
 }

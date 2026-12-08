@@ -38,6 +38,8 @@ impl App {
         self.fetching_context = None;
         self.applying_edit = None;
         self.along.lose();
+        self.tray.lost();
+        self.upload_notes.clear();
     }
 
     /// The surface is connected again.

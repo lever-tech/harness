@@ -383,3 +383,133 @@ fn oversized_attachments_are_omitted_from_listing() {
         Some(Meaning::Oversized(lh_core::value::VALUE_LIMIT + 1))
     );
 }
+
+#[test]
+fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
+    let mut state = one_turn();
+    let before = state.next() - 1;
+
+    let mut message = Message::text(Role::User, "look".into());
+    message.files.push(Media {
+        kind: MediaKind::Png,
+        bytes: 4096,
+        width: 100,
+        height: 100,
+        sha256: "ab".repeat(32),
+        name: Some("clip-1.png".into()),
+    });
+    // An unloadable name (spaces) must never be advertised in `/`.
+    message.files.push(Media {
+        kind: MediaKind::Png,
+        bytes: 4096,
+        width: 100,
+        height: 100,
+        sha256: "cd".repeat(32),
+        name: Some("Screenshot 2026.png".into()),
+    });
+    let expected = message.files[0].value_ref().unwrap();
+
+    state.apply(&record(started(2))).unwrap();
+    state
+        .apply(&Record::Message {
+            message: Box::new(message),
+            input: None,
+        })
+        .unwrap();
+    let after_attach = state.next() - 1;
+    state
+        .apply(&Record::Message {
+            message: Box::new(Message::text(Role::Assistant, "seen".into())),
+            input: None,
+        })
+        .unwrap();
+    state.apply(&record(done(2))).unwrap();
+    let after_turn = state.next() - 1;
+
+    // Compaction / edit drops the old user message from active context, yet
+    // the attachment binding remains reachable by `load` and listed in `/`.
+    let edit = Record::Edit(lh_session::record::Edit {
+        kind: lh_session::record::EditKind::Compaction,
+        entries: vec![lh_session::record::Entry::New(Box::new(Message::text(
+            Role::User,
+            "fresh".into(),
+        )))],
+        frame: None,
+    });
+    state.apply(&edit).unwrap();
+    assert_eq!(
+        state.meaning("clip-1.png"),
+        Some(Meaning::Value(expected.clone()))
+    );
+    let list = state.listing_without(&[], &std::collections::BTreeSet::new());
+    assert!(list.contains("clip-1.png  attachment"), "{list}");
+    assert!(!list.contains("Screenshot 2026.png"), "{list}");
+
+    // Rewinding before the attachment removes it.
+    state.apply(&Record::Rewind { to: before }).unwrap();
+    assert_eq!(state.meaning("clip-1.png"), None);
+
+    // Rewinding back after the attachment restores it.
+    state.apply(&Record::Rewind { to: after_turn }).unwrap();
+    assert_eq!(state.meaning("clip-1.png"), Some(Meaning::Value(expected)));
+    let _ = after_attach;
+}
+
+#[test]
+fn media_only_input_is_accepted_and_gives_opening_fallback() {
+    let mut state = State::default();
+    take(
+        &mut state,
+        json!([
+            {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+             "directory": "/", "created_ms": 1},
+            {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
+             "model": "m", "max_tokens": null, "instructions": "be brief",
+             "tools": [], "extra_body": null, "cache_ttl": null},
+        ]),
+    );
+
+    // Empty text with no files is still refused.
+    let empty = Record::Input(lh_session::record::Accepted {
+        id: 1,
+        client: "0123456789abcdef".into(),
+        key: 1,
+        text: String::new(),
+        own: None,
+        files: Vec::new(),
+        origin: lh_core::record::InputOrigin::View,
+        at_ms: 10,
+    });
+    assert!(state.apply(&empty).is_err());
+
+    // Empty text with a valid attached file is accepted and sets `opening`.
+    let media = Media {
+        kind: MediaKind::Png,
+        bytes: 4096,
+        width: 100,
+        height: 100,
+        sha256: "ab".repeat(32),
+        name: Some("diagram.png".into()),
+    };
+    let with_file = Record::Input(lh_session::record::Accepted {
+        id: 1,
+        client: "0123456789abcdef".into(),
+        key: 1,
+        text: String::new(),
+        own: None,
+        files: vec![media.clone()],
+        origin: lh_core::record::InputOrigin::View,
+        at_ms: 10,
+    });
+    state.apply(&with_file).unwrap();
+    state.apply(&record(started(1))).unwrap();
+    let mut msg = Message::text(Role::User, String::new());
+    msg.files.push(media);
+    state
+        .apply(&Record::Message {
+            message: Box::new(msg),
+            input: Some(1),
+        })
+        .unwrap();
+    assert_eq!(state.glance().opening.as_deref(), Some("diagram.png"));
+}

@@ -731,6 +731,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             load: Vec::new(),
             attached: Vec::new(),
             taken: taken.clone().into(),
+            uploads: Vec::new(),
             mark: 0,
         }
     };
@@ -749,6 +750,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             load: Vec::new(),
             attached: Vec::new(),
             taken: taken.clone().into(),
+            uploads: Vec::new(),
             mark: 0,
         }
     };
@@ -890,6 +892,7 @@ fn a_parent_hears_that_its_message_was_not_taken() {
         load: Vec::new(),
         attached: Vec::new(),
         taken: sender.into(),
+        uploads: Vec::new(),
         mark: 0,
     };
 
@@ -916,6 +919,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
             load: load.iter().map(|name| (*name).to_owned()).collect(),
             attached: Vec::new(),
             taken: sender.clone().into(),
+            uploads: Vec::new(),
             mark: 0,
         };
 
@@ -970,6 +974,7 @@ fn a_prompt_sent_with_an_upload_keeps_what_the_person_wrote_and_hands_it_back_al
             load: Vec::new(),
             attached: vec![file.clone()],
             taken: sender.clone().into(),
+            uploads: Vec::new(),
             mark: 0,
         };
 
@@ -1033,6 +1038,7 @@ fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
         },
         load: Vec::new(),
         attached: Vec::new(),
+        uploads: Vec::new(),
         mark: 0,
         taken: taken.clone().into(),
     };
@@ -1052,6 +1058,7 @@ fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
         },
         load: Vec::new(),
         attached: Vec::new(),
+        uploads: Vec::new(),
         mark: 0,
         taken: taken.into(),
     };

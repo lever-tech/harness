@@ -200,7 +200,10 @@ impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
 /// or could not be opened to.
 pub type Taken = std::result::Result<(), WireError>;
 
-pub type ContextSnapshot = (Seq, Vec<(lh_session::record::Source, lh_core::conversation::Message)>);
+pub type ContextSnapshot = (
+    Seq,
+    Vec<(lh_session::record::Source, lh_core::conversation::Message)>,
+);
 
 pub enum Mail {
     Input(Input),
@@ -212,6 +215,10 @@ pub enum Mail {
         /// The uploads a prompt among them names, by the digest of their
         /// bytes in the session's `objects/`.
         attached: Vec<Attached>,
+        /// Raw `(name, bytes)` media forwarded from a parent session to be
+        /// validated and stored in this session's `objects/` before taking the
+        /// prompt.
+        uploads: Vec<(String, Vec<u8>)>,
         /// Assigned by `Registry::forward_one` so `Report` carries this mark
         /// before `taken` replies to the caller.
         mark: u64,
@@ -732,11 +739,28 @@ impl<W: Workers> Actor<W> {
             Mail::Submit {
                 input,
                 load,
-                attached,
+                mut attached,
+                uploads,
                 mark,
                 mut taken,
             } => {
-                let came = self.take(input, &load, &attached, now);
+                let mut upload_err = None;
+                for (name, bytes) in uploads {
+                    match self.workers.upload(&name, &bytes) {
+                        Ok(uploaded) => attached.push(Attached {
+                            id: uploaded.id,
+                            name: uploaded.name,
+                        }),
+                        Err(error) => {
+                            upload_err = Some(WireError::from(&error));
+                            break;
+                        }
+                    }
+                }
+                let came = match upload_err {
+                    Some(error) => Err(error),
+                    None => self.take(input, &load, &attached, now),
+                };
                 if mark > self.mark {
                     self.mark = mark;
                 }

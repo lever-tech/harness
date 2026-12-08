@@ -21,7 +21,7 @@ use crate::{
 use lh_core::model::Effort;
 use lh_session::{
     client::{Mirror, Pending},
-    protocol::{Loadable, Offer, Up, Uploaded},
+    protocol::{Loadable, Offer, Up},
     record::Seq,
     roster::Brief,
 };
@@ -112,12 +112,6 @@ impl HotMirror {
 }
 
 /// A file a page is sending: what the owner answers under the tag the page
-/// was given for it.
-struct PendingUpload {
-    session: String,
-    name: String,
-}
-
 /// The question a person is asked, with the session and call the answer
 /// must carry.
 struct Asking {
@@ -222,11 +216,8 @@ pub struct Coordinator {
     submitted: bool,
     refused: Option<Refused>,
     withdrawn: Option<Withdrawn>,
-    /// Files a page is uploading, by the tag it sends them under.
-    uploads: BTreeMap<u64, PendingUpload>,
-    /// Files the owner stored, by session, in the order they arrived: what a
-    /// prompt of this page's may name and send along.
-    attachments: BTreeMap<String, Vec<Uploaded>>,
+    /// Per-session staged and in-flight uploads, shared with the terminal view.
+    tray: lh_view::attachments::Tray,
     /// The tag the next answer carries for the file a page is to upload.
     upload_tag: Option<u64>,
     /// What a command asks the person, for the next answer.
@@ -284,8 +275,7 @@ impl Default for Coordinator {
             submitted: false,
             refused: None,
             withdrawn: None,
-            uploads: BTreeMap::new(),
-            attachments: BTreeMap::new(),
+            tray: lh_view::attachments::Tray::new(),
             upload_tag: None,
             ask: None,
             insert: None,
@@ -352,7 +342,7 @@ impl Coordinator {
             Action::Send { session, text } => self.send_prompt(&session, text),
             Action::StartUpload { session, name } => self.start_upload(&session, &name),
             Action::CancelUpload { tag } => self.cancel_upload(tag),
-            Action::Detach { session, id } => self.detach(&session, &id),
+            Action::Detach { session, id, slot } => self.detach(&session, id.as_deref(), slot),
             Action::Stop { session, token } => self.stop(&session, &token),
             Action::Continue { session, token } => self.continue_turn(&session, &token),
             Action::Answer {

@@ -87,7 +87,8 @@ pub(super) fn start(
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let started = settings.clock.moment();
-            let ask = loaded(&settings, &mut call, &loads).and_then(|()| ask(&call, grant));
+            let ask = loaded(&settings, &mut call, &loads)
+                .and_then(|attachment| ask(&call, grant, attachment));
             let work_flag = flag.clone();
             let reply: crate::registry::agents::Reply = Box::new(move |given, ack| {
                 let needs_io = cancel::check(&work_flag).is_ok()
@@ -206,7 +207,11 @@ pub(super) fn start(
 }
 
 /// What the registry is asked: all of it is the machine's call, as the log has it.
-fn ask(call: &AgentCall, grant: Arc<Grant>) -> std::result::Result<Ask, String> {
+fn ask(
+    call: &AgentCall,
+    grant: Arc<Grant>,
+    attachment: Option<(String, Vec<u8>)>,
+) -> std::result::Result<Ask, String> {
     match &call.arguments.action {
         AgentAction::Send {
             name,
@@ -225,6 +230,7 @@ fn ask(call: &AgentCall, grant: Arc<Grant>) -> std::result::Result<Ask, String> 
                 directory: call.directory.clone(),
                 dispatch: call.dispatch.clone().ok_or("MissingDispatch")?,
                 grant,
+                attachment,
             })
         }
         AgentAction::Wait { names, timeout } => Ok(Ask::Wait {
@@ -241,26 +247,45 @@ fn ask(call: &AgentCall, grant: Arc<Grant>) -> std::result::Result<Ask, String> 
     }
 }
 
-/// Ends a child's prompt with the output its parent loads for it.
+/// Ends a child's prompt with the output its parent loads for it: text is
+/// appended to `prompt`, while supported media is returned to be uploaded into
+/// the child's own `objects/` store and attached to its message.
 fn loaded(
     settings: &Settings,
     call: &mut AgentCall,
     loads: &[Load],
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Option<(String, Vec<u8>)>, String> {
+    use std::io::{Read, Seek};
+
     let AgentAction::Send {
         prompt,
         attach: Some(attach),
         ..
     } = &mut call.arguments.action
     else {
-        return Ok(());
+        return Ok(None);
     };
 
-    let input = output::input(settings, loads, "prompt")
+    let mut input = output::input(settings, loads, "prompt")
         .map_err(|error| error.report(false))?
         .ok_or("MissingLoad")?;
 
-    super::load::append(prompt, input, attach)
+    let mut head = Vec::new();
+    (&mut input)
+        .take(12)
+        .read_to_end(&mut head)
+        .map_err(|error| error.to_string())?;
+
+    if let Some(kind) = lh_host::media::magic(&head) {
+        let bytes =
+            super::load::whole_bytes(input, head, attach).map_err(|error| error.report(false))?;
+        let name = lh_core::media::sanitize_name(attach, "file", Some(kind.extension()));
+        return Ok(Some((name, bytes)));
+    }
+
+    input.rewind().map_err(|error| error.to_string())?;
+    super::load::append(prompt, input, attach)?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -358,7 +383,7 @@ mod tests {
     #[test]
     fn a_child_runs_the_profile_the_parents_name_shadows() {
         let Ask::Send { profile, name, .. } =
-            ask(&send_call("c1", Some("builder")), shadowing()).unwrap()
+            ask(&send_call("c1", Some("builder")), shadowing(), None).unwrap()
         else {
             panic!("a send stays a send");
         };
@@ -375,7 +400,7 @@ mod tests {
             },
         );
         let Ask::Send { profile, .. } =
-            ask(&send_call("c2", Some("reviewer")), Arc::new(plain)).unwrap()
+            ask(&send_call("c2", Some("reviewer")), Arc::new(plain), None).unwrap()
         else {
             panic!("a send stays a send");
         };

@@ -12,13 +12,20 @@ use crate::{
     reveal::Reveal,
     withdrawn_own,
 };
-use lh_core::argv::Shell;
+use lh_core::{argv::Shell, media::Media};
 use lh_front::Line;
 use lh_session::{
     client::{EventOutcome, Mirror, PageOutcome, WantStep, encoded_bytes},
-    protocol::{Event, WireError},
+    protocol::{Attached, Event, WireError},
     record::{Record, Seq},
 };
+
+/// Side effects from applying one session `Event` that `App` handles.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct EventEffect {
+    pub(super) told: Option<String>,
+    pub(super) withdrawn_files: Vec<Media>,
+}
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -94,8 +101,8 @@ impl View {
     }
 
     /// Takes what the owner says of the session, at `now_ms`. What comes
-    /// back is for the person to read.
-    pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> Option<String> {
+    /// back is for the person to read, plus any withdrawn media attachments.
+    pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> EventEffect {
         if let Event::Head { catchup, .. } = &event {
             for record in catchup {
                 if matches!(**record, Record::Rewind { .. })
@@ -123,13 +130,22 @@ impl View {
 
         // Prompts that waited were given back: this client's, or any this
         // client asked to withdraw, are the person's to send again.
+        let mut withdrawn_files = Vec::new();
         let told = match &event {
             Event::Record { record, .. } if in_order_record => match &**record {
                 Record::Withdrawn { inputs } => {
                     let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
 
-                    given.map(|(text, manual)| {
-                        let restored = self.restore(text);
+                    given.map(|given| {
+                        let text_restored = if given.text.is_empty() {
+                            false
+                        } else {
+                            self.restore(given.text)
+                        };
+                        let had_files = !given.files.is_empty();
+                        withdrawn_files = given.files;
+                        let restored = text_restored || had_files;
+                        let manual = given.manual;
                         match (manual, restored) {
                             (true, true) => "withdrawn: back in the draft".into(),
                             (true, false) => "withdrawn".into(),
@@ -161,12 +177,12 @@ impl View {
             _ => 0,
         };
         match self.mirror.apply(event, Some(client), now_ms, bytes) {
-            EventOutcome::Ignored => return None,
+            EventOutcome::Ignored => return EventEffect::default(),
             EventOutcome::Gap => {
                 if live_reply {
                     self.finish_reply(&[]);
                 }
-                return None;
+                return EventEffect::default();
             }
             EventOutcome::Applied { .. } => {}
         }
@@ -212,28 +228,38 @@ impl View {
             self.deferred.remove(&self.session);
         }
 
-        told
+        EventEffect {
+            told,
+            withdrawn_files,
+        }
     }
 
     /// The session accepted what was sent under `tag`: no need to resend it.
-    pub(super) fn sent_done(&mut self, tag: u64) {
-        self.mirror.settle(tag);
+    /// Returns `true` if `tag` settled this view's pending prompt.
+    pub(super) fn sent_done(&mut self, tag: u64) -> bool {
+        self.mirror.settle(tag).is_some()
     }
 
     /// The session did not take what was sent under `tag`. A prompt comes
-    /// back to the person.
-    pub(super) fn refused(&mut self, tag: u64, error: &WireError) -> Option<String> {
+    /// back to the person, along with any files it carried.
+    pub(super) fn refused(
+        &mut self,
+        tag: u64,
+        error: &WireError,
+    ) -> Option<(String, Vec<Attached>)> {
         let why = error_words(error);
 
         if let Some(sent) = self.mirror.settle(tag) {
-            self.restore(sent.text);
-            return Some(format!("not sent: {why}"));
+            if !sent.text.is_empty() {
+                self.restore(sent.text);
+            }
+            return Some((format!("not sent: {why}"), sent.files));
         }
         if self.rewinding.take_if(|(asked, _)| *asked == tag).is_some() {
-            return Some(format!("not done: {why}"));
+            return Some((format!("not done: {why}"), Vec::new()));
         }
         if self.warmed(tag) {
-            return Some(why);
+            return Some((why, Vec::new()));
         }
 
         None
@@ -407,7 +433,8 @@ mod tests {
                 },
                 CLIENT,
                 0,
-            ),
+            )
+            .told,
             None
         );
         assert!(view.rewinding.is_some());
@@ -446,7 +473,8 @@ mod tests {
                 },
                 CLIENT,
                 20,
-            ),
+            )
+            .told,
             None
         );
         assert!(view.withdrawing.contains(&7));

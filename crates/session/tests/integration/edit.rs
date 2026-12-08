@@ -70,7 +70,10 @@ fn edit_refuses_stale_base_seq_and_busy_session() {
 
     let base_seq = session.machine.state().next();
     let slots = slots_of(&session);
-    let entries = vec![Entry::New(Box::new(Message::text(Role::User, "replaced".into())))];
+    let entries = vec![Entry::New(Box::new(Message::text(
+        Role::User,
+        "replaced".into(),
+    )))];
 
     // Stale base_seq is refused without mutating the log.
     let records = session.log.len();

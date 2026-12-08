@@ -293,6 +293,8 @@ pub struct ShellOut {
 /// One file the session shown holds for a prompt of the person's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttachmentOut {
+    /// Client-local monotonic slot so duplicate picks detach independently.
+    pub slot: u64,
     /// 64 lowercase hex digits: the digest the prompt names it by.
     pub id: String,
     /// The name it was uploaded as.

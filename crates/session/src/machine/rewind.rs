@@ -45,11 +45,13 @@ impl Machine {
     /// a turn is running or if new records landed since `base_seq`.
     pub(super) fn edit(&mut self, base_seq: Seq, entries: Vec<crate::record::Entry>) -> Result<()> {
         if !self.is_idle() {
-            self.effects.push(Effect::Refused(Error::new("SessionBusy")));
+            self.effects
+                .push(Effect::Refused(Error::new("SessionBusy")));
             return Ok(());
         }
         if self.state.next() != base_seq {
-            self.effects.push(Effect::Refused(Error::new("SessionChanged")));
+            self.effects
+                .push(Effect::Refused(Error::new("SessionChanged")));
             return Ok(());
         }
         let record = Record::Edit(crate::record::Edit {

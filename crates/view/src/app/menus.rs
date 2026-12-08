@@ -47,6 +47,8 @@ pub(super) enum StageKind {
     /// It lists what the session holds of this tool, each as it is now,
     /// and stays open for the next one to turn.
     Held(&'static str),
+    /// It lists staged attachments of the shown session to remove.
+    Detach,
 }
 
 #[derive(Clone)]
@@ -70,6 +72,12 @@ pub(super) enum Choice {
     Switch(Switch),
     /// This file of a mount, to send along.
     File(String),
+    /// A staged attachment name to insert as plain text into the draft.
+    Attached(String),
+    /// Remove the staged attachment at this slot.
+    DetachSlot(u64),
+    /// Remove all staged attachments of the shown session.
+    DetachAll,
     /// This text, into the draft.
     Text(std::sync::Arc<str>),
     /// Put this session away, from the list or the screen.
@@ -446,7 +454,8 @@ impl App {
             | StageKind::SlashPalette
             | StageKind::Sessions
             | StageKind::Search { .. }
-            | StageKind::Held(_) => None,
+            | StageKind::Held(_)
+            | StageKind::Detach => None,
         };
         if let (Some(action), None) = (text_action, &chosen) {
             let text = stage.menu.query().trim().to_owned();
@@ -534,6 +543,22 @@ impl App {
 
                 self.menus.clear();
                 self.write(&format!("{gap}{}{name} ", along::SIGIL));
+            }
+
+            Some(Choice::Attached(name)) => {
+                let begins = self.view.composer.begins_word();
+                let gap = if begins { "" } else { " " };
+
+                self.menus.clear();
+                self.write(&format!("{gap}{name} "));
+            }
+
+            Some(Choice::DetachSlot(slot)) => {
+                self.detach_slot(slot);
+            }
+
+            Some(Choice::DetachAll) => {
+                self.detach_all();
             }
 
             Some(Choice::Point {
@@ -676,6 +701,8 @@ impl App {
 
             // No profile is the owner's default.
             Action::New => self.create(text.unwrap_or_default(), intents),
+
+            Action::Attach => self.attach_path(text.unwrap_or_default(), intents),
 
             // No file is named so: it is text.
             Action::Load => {

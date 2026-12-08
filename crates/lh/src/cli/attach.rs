@@ -15,16 +15,22 @@ use lh_host::{
     clock::Clock,
     config::{Config, Looks},
 };
+use lh_session::protocol::UPLOAD_LIMIT;
 use lh_terminal::{Input, Terminal};
 use lh_view::{
-    app::{App, ContextEdit, Intent, Occurrence, Origin},
+    app::{App, ClipboardOutcome, ContextEdit, Intent, LocalFile, Occurrence, Origin},
     page::lines::Env,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::{IsTerminal, Write},
+    io::{IsTerminal, Read as _, Seek as _, Write},
     os::fd::AsRawFd,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -33,6 +39,9 @@ use std::{
 /// whether it came: short enough that a key is answered without a delay
 /// worth noticing, long enough that an idle client stays idle.
 const RECONNECT_MS: u64 = 80;
+
+/// How long the loop waits while a local clipboard/file worker is running.
+const WORKER_MS: u64 = 25;
 
 /// The time a person lived through since a client began. A machine that
 /// sleeps does not count the time, and its wall does: what the wall has
@@ -221,6 +230,7 @@ fn open(
         program: format!("{} v{}", lh_host::TITLE, lh_host::VERSION),
         border: looks.border,
         started_unix_ms: clock.wall_ms(),
+        remote: invocation.has("host"),
     };
     let client: String = connection.identity().into();
     let mut app = App::new(session, client.clone(), origin, env, width, height)
@@ -240,8 +250,14 @@ fn open(
     let mut happened = VecDeque::new();
     // The answer of a reconnect that is away, heard on a tick.
     let mut pending: Option<Receiver<Result<Connection>>> = None;
+    // Results from local clipboard/file reader workers.
+    let (worker_tx, worker_rx) = mpsc::channel::<Occurrence>();
+    let active_workers = Arc::new(AtomicUsize::new(0));
 
     loop {
+        while let Ok(occurrence) = worker_rx.try_recv() {
+            happened.push_back(occurrence);
+        }
         // A reconnect away is done when it says so: what it found is the
         // connection from here on, and the view hears it as it always did.
         let heard = pending.as_ref().map(Receiver::try_recv);
@@ -367,6 +383,95 @@ fn open(
                         happened.push_back(resized(&terminal));
                     }
 
+                    Intent::ReadClipboard { id, session } => {
+                        let tx = worker_tx.clone();
+                        let worker_session = session.clone();
+                        let guard = WorkerGuard::enter(&active_workers);
+                        let spawned =
+                            thread::Builder::new()
+                                .name("attach-clip".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let outcome = read_clipboard_outcome();
+                                    let _ = tx.send(Occurrence::Clipboard {
+                                        id,
+                                        session: worker_session,
+                                        outcome,
+                                    });
+                                });
+                        if let Err(err) = spawned {
+                            happened.push_back(Occurrence::Clipboard {
+                                id,
+                                session,
+                                outcome: ClipboardOutcome::Error(format!(
+                                    "could not start clipboard reader: {err}"
+                                )),
+                            });
+                        }
+                    }
+
+                    Intent::ReadFile { id, session, path } => {
+                        let tx = worker_tx.clone();
+                        let worker_session = session.clone();
+                        let worker_path = path.clone();
+                        let guard = WorkerGuard::enter(&active_workers);
+                        let spawned =
+                            thread::Builder::new()
+                                .name("attach-file".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let expanded = expand_tilde(&worker_path);
+                                    let result = read_local_file(&expanded);
+                                    let _ = tx.send(Occurrence::LocalFile {
+                                        id,
+                                        session: worker_session,
+                                        result,
+                                        note: None,
+                                    });
+                                });
+                        if let Err(err) = spawned {
+                            happened.push_back(Occurrence::LocalFile {
+                                id,
+                                session,
+                                result: Err(format!("could not read {path}: {err}")),
+                                note: None,
+                            });
+                        }
+                    }
+
+                    Intent::ProbeMediaPaste {
+                        id,
+                        session,
+                        path,
+                        raw,
+                    } => {
+                        let tx = worker_tx.clone();
+                        let worker_raw = raw.clone();
+                        let guard = WorkerGuard::enter(&active_workers);
+                        let spawned =
+                            thread::Builder::new()
+                                .name("attach-probe".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let occ = match probe_local_media(&path) {
+                                        Some((result, note)) => Occurrence::LocalFile {
+                                            id,
+                                            session,
+                                            result,
+                                            note,
+                                        },
+                                        None => Occurrence::PasteFallback {
+                                            id,
+                                            text: worker_raw,
+                                        },
+                                    };
+                                    let _ = tx.send(occ);
+                                });
+                        if spawned.is_err() {
+                            happened.push_back(Occurrence::PasteFallback { id, text: raw });
+                        }
+                    }
+
                     Intent::Quit => return Ok(0),
                 }
             }
@@ -402,9 +507,13 @@ fn open(
         // A reconnect away is heard on a tick that runs even where the view's
         // clock stands: a key, a redraw and a quit are never held up by an
         // owner slow to answer.
-        let tick: Option<Duration> = pending
-            .is_some()
-            .then_some(Duration::from_millis(RECONNECT_MS));
+        let tick: Option<Duration> = if active_workers.load(Ordering::Relaxed) > 0 {
+            Some(Duration::from_millis(WORKER_MS))
+        } else if pending.is_some() {
+            Some(Duration::from_millis(RECONNECT_MS))
+        } else {
+            None
+        };
         let wait = named.into_iter().chain(tick).min();
         let wake = connection.as_ref().map(Connection::wake_fd);
 
@@ -492,6 +601,128 @@ fn utc_offset() -> i32 {
     }
 }
 
+/// RAII counter for running background worker threads, decrementing even on panic.
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl WorkerGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn read_clipboard_outcome() -> ClipboardOutcome {
+    match super::clipboard::read() {
+        Ok(super::clipboard::Clip::Empty) => ClipboardOutcome::Empty,
+        Ok(super::clipboard::Clip::Text(text)) => ClipboardOutcome::Text(text),
+        Ok(super::clipboard::Clip::Media { ext, bytes }) => ClipboardOutcome::Media {
+            ext: ext.into(),
+            data: lh_core::base64::standard(&bytes),
+        },
+        Ok(super::clipboard::Clip::File(path)) => match read_local_file(&path) {
+            Ok(file) => ClipboardOutcome::File(file),
+            Err(why) => ClipboardOutcome::Error(why),
+        },
+        Err(why) => ClipboardOutcome::Error(why),
+    }
+}
+
+fn read_local_file(path: &Path) -> std::result::Result<LocalFile, String> {
+    let display = path.display();
+    let meta = std::fs::metadata(path).map_err(|err| format!("{display}: {err}"))?;
+    if meta.is_dir() {
+        return Err(format!("{display}: is a directory"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("file")
+        .to_owned();
+
+    let limit_mib = UPLOAD_LIMIT / (1024 * 1024);
+    if meta.len() > UPLOAD_LIMIT as u64 {
+        return Err(format!("{name}: over {limit_mib} MiB"));
+    }
+
+    let file = std::fs::File::open(path).map_err(|err| format!("{display}: {err}"))?;
+    let mut bytes = Vec::new();
+    let cap = (UPLOAD_LIMIT as u64).saturating_add(1);
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("{display}: {err}"))?;
+    if bytes.len() > UPLOAD_LIMIT {
+        return Err(format!("{name}: over {limit_mib} MiB"));
+    }
+
+    Ok(LocalFile {
+        name,
+        data: lh_core::base64::standard(&bytes),
+    })
+}
+
+/// Probes whether `path` is an existing local regular file with supported media
+/// magic bytes. Returns `None` if it should stay a plain text paste.
+fn probe_local_media(
+    path: &str,
+) -> Option<(std::result::Result<LocalFile, String>, Option<String>)> {
+    let expanded = expand_tilde(path);
+    let meta = std::fs::metadata(&expanded).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let name = expanded
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("file")
+        .to_owned();
+
+    let mut file = std::fs::File::open(&expanded).ok()?;
+    let mut head = [0u8; 16];
+    let n = file.read(&mut head).ok()?;
+    // Check magic bytes first so non-media files never allocate up to UPLOAD_LIMIT.
+    lh_host::media::magic(&head[..n])?;
+
+    let limit_mib = UPLOAD_LIMIT / (1024 * 1024);
+    if meta.len() > UPLOAD_LIMIT as u64 {
+        return Some((Err(format!("{name}: over {limit_mib} MiB")), None));
+    }
+
+    file.rewind().ok()?;
+    let mut bytes = Vec::new();
+    let cap = (UPLOAD_LIMIT as u64).saturating_add(1);
+    file.take(cap).read_to_end(&mut bytes).ok()?;
+
+    if bytes.len() > UPLOAD_LIMIT {
+        return Some((Err(format!("{name}: over {limit_mib} MiB")), None));
+    }
+
+    let note = format!("attached {name} · local path not on remote host");
+    Some((
+        Ok(LocalFile {
+            name,
+            data: lh_core::base64::standard(&bytes),
+        }),
+        Some(note),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::slept;
@@ -509,5 +740,35 @@ mod tests {
 
         // A wall set back takes nothing away.
         assert_eq!(slept((500, 9000), (600, 100)), 0);
+    }
+
+    #[test]
+    fn local_file_and_remote_media_probe_respect_magic_and_bounds() {
+        let dir = lh_testkit::tempdir();
+        let png = dir.path().join("shot.png");
+        let png_bytes = lh_core::base64::unstandard("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==").unwrap();
+        std::fs::write(&png, &png_bytes).unwrap();
+
+        let read = super::read_local_file(&png).unwrap();
+        assert_eq!(read.name, "shot.png");
+        assert_eq!(lh_core::base64::unstandard(&read.data).unwrap(), png_bytes);
+
+        // Directories are refused cleanly.
+        let err = super::read_local_file(dir.path()).unwrap_err();
+        assert!(err.contains("directory"), "{err}");
+
+        // Remote media probe accepts real PNG and includes notice.
+        let (res, note) = super::probe_local_media(png.to_str().unwrap()).expect("media probe");
+        assert_eq!(res.unwrap().name, "shot.png");
+        assert!(note.unwrap().contains("local path not on remote host"));
+
+        // Plain text file named .png is NOT treated as media by remote probe.
+        let fake = dir.path().join("fake.png");
+        std::fs::write(&fake, b"not actually a png").unwrap();
+        assert!(super::probe_local_media(fake.to_str().unwrap()).is_none());
+
+        // Missing file falls back to plain paste.
+        let missing = dir.path().join("missing.png");
+        assert!(super::probe_local_media(missing.to_str().unwrap()).is_none());
     }
 }

@@ -399,33 +399,28 @@ impl Coordinator {
             return Vec::new();
         };
 
-        self.attachments
-            .get(session)
-            .map(|files| {
-                files
-                    .iter()
-                    .map(|file| AttachmentOut {
-                        id: file.id.clone(),
-                        name: file.name.clone(),
-                        kind: match file.kind {
-                            UploadedKind::Media => "media",
-                            UploadedKind::Text => "text",
-                        },
-                        bytes: file.bytes,
-                    })
-                    .collect()
+        self.tray
+            .staged(session)
+            .iter()
+            .map(|item| AttachmentOut {
+                slot: item.slot,
+                id: item.file.id.clone(),
+                name: item.file.name.clone(),
+                kind: match item.file.kind {
+                    UploadedKind::Media => "media",
+                    UploadedKind::Text => "text",
+                },
+                bytes: item.file.bytes,
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// Whether a file of the session shown is still arriving: its prompt
     /// waits for it.
     fn uploading(&self) -> bool {
-        let session = self.selected.as_deref();
-
-        self.uploads
-            .values()
-            .any(|upload| Some(upload.session.as_str()) == session)
+        self.selected
+            .as_deref()
+            .is_some_and(|session| self.tray.uploading(session))
     }
 
     /// How full the context window is, in hundredths of it, where the owner

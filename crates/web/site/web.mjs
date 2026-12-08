@@ -697,13 +697,13 @@ const composerView = new ComposerView(dom, {
   },
   onSettings: () => paletteView.open(null, 'settings'),
   onFiles: (files) => void onUploadFiles(files),
-  onDetach: (id) => {
+  onDetach: (id, slot) => {
     if (!state?.selected) {
       heldFiles = heldFiles.filter((held) => held.id !== id);
       schedule();
       return;
     }
-    dispatch({ type: 'detach', session: state.selected, id });
+    dispatch({ type: 'detach', session: state.selected, id, ...(slot !== undefined ? { slot } : {}) });
   },
   onRecall: () => dispatch({ type: 'run', name: 'recall', arg: null }),
   onFlash: (text) => flashStatus(text),
@@ -940,7 +940,7 @@ function advanceOpening(next, prevSelected) {
   const text = dom.draft.value;
 
   opening = null;
-  if (text.trim() === '') return false;
+  if (text.trim() === '' && (next.attachments?.length ?? 0) === 0) return false;
 
   dispatch({ type: 'send', session: target, text }, { session: target, text });
 

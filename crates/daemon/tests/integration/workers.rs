@@ -1722,3 +1722,50 @@ fn along_enforces_load_limit_before_opening_files() {
     );
     assert_eq!(prompt, "go");
 }
+
+#[test]
+fn uploads_and_prompts_sanitize_and_deduplicate_attachment_names() {
+    use lh_core::conversation::store_named;
+    use lh_session::protocol::Attached;
+
+    let png = tiny_png();
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"model": {"media": ["image/png"]}}),
+    );
+
+    let mac = session
+        .actor
+        .workers()
+        .upload("Screenshot 2026-04-12 at 10.30.15.png", &png)
+        .unwrap();
+    assert_eq!(mac.name, "Screenshot-2026-04-12-at-10.30.15.png");
+    assert!(store_named(&mac.name));
+
+    let unicode = session.actor.workers().upload("日本語.png", &png).unwrap();
+    assert_eq!(unicode.name, "file.png");
+    assert!(store_named(&unicode.name));
+
+    // Attaching two files with the same basename in one prompt yields distinct loadable names.
+    let mut prompt = String::new();
+    let mut files = Vec::new();
+    let attached = vec![
+        Attached {
+            id: mac.id.clone(),
+            name: "clip.png".into(),
+        },
+        Attached {
+            id: mac.id.clone(),
+            name: "clip.png".into(),
+        },
+    ];
+    session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &[], &attached)
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].name.as_deref(), Some("clip.png"));
+    assert_eq!(files[1].name.as_deref(), Some("clip-2.png"));
+}

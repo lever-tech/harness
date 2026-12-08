@@ -5,12 +5,12 @@
 //! follows from the state it holds, never from what a page says the owner
 //! should hear.
 
-use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror, PendingUpload};
+use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror};
 use crate::{action::ReviewWay, blocks, state::Refused};
 use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
 use lh_session::{
     history::Part,
-    protocol::{Attached, Loadable, Up, WireError},
+    protocol::{Loadable, Up, WireError},
     record::Seq,
 };
 use lh_view::error_words;
@@ -153,15 +153,7 @@ impl Coordinator {
             return;
         }
 
-        // What the prompt would carry is what the owner holds and what is
-        // still arriving: the most files one prompt takes is both bounds.
-        let existing = self.attachments.get(session).map_or(0, Vec::len);
-        let arriving = self
-            .uploads
-            .values()
-            .filter(|upload| upload.session == session)
-            .count();
-        if existing.saturating_add(arriving) >= lh_core::media::FILES_LIMIT {
+        if !self.tray.can_add(session) {
             self.notice = Some(format!(
                 "at most {} files can be attached",
                 lh_core::media::FILES_LIMIT
@@ -171,31 +163,25 @@ impl Coordinator {
 
         self.tag = self.tag.saturating_add(1);
         self.upload_tag = Some(self.tag);
-        self.uploads.insert(
-            self.tag,
-            PendingUpload {
-                session: session.to_owned(),
-                name: name.to_owned(),
-            },
-        );
+        let _ = self
+            .tray
+            .start_upload(self.tag, session.to_owned(), name.to_owned());
     }
 
     /// Releases an in-flight upload slot when the browser POST fails before
     /// reaching the owner; idempotent if the tag already finished.
     pub(super) fn cancel_upload(&mut self, tag: u64) {
-        self.uploads.remove(&tag);
+        self.tray.cancel_upload(tag);
     }
 
-    /// Takes the file `id` out of what a prompt of `session` would carry:
-    /// the owner still holds it, and nothing is sent.
-    pub(super) fn detach(&mut self, session: &str, id: &str) {
-        let Some(files) = self.attachments.get_mut(session) else {
-            return;
-        };
-        let at = files.iter().position(|file| file.id == id);
-
-        if let Some(at) = at {
-            files.remove(at);
+    /// Takes one staged file out of what a prompt of `session` would carry:
+    /// prefers exact `slot`, falling back to `id` for callers that only name
+    /// the digest. Nothing is sent: the owner still holds the file.
+    pub(super) fn detach(&mut self, session: &str, id: Option<&str>, slot: Option<u64>) {
+        if let Some(slot) = slot {
+            self.tray.detach_slot(session, slot);
+        } else if let Some(id) = id {
+            self.tray.detach_id(session, id);
         }
     }
 
@@ -211,18 +197,12 @@ impl Coordinator {
             self.notice = Some("not sent: that is not the session on screen".into());
             return;
         }
-        if self
-            .uploads
-            .values()
-            .any(|upload| upload.session == session)
-        {
+        if self.tray.uploading(session) {
             self.notice = Some("not sent: a file is still arriving".into());
             return;
         }
-        // The owner takes no prompt without words, however many files it
-        // carries: `lh_session`'s admission (`fold.rs:check_input`) refuses
-        // an empty `text` before it reads `files`.
-        if text.trim().is_empty() {
+        let has_files = !self.tray.staged(session).is_empty();
+        if text.trim().is_empty() && !has_files {
             self.notice = Some("not sent: nothing was written".into());
             return;
         }
@@ -230,26 +210,21 @@ impl Coordinator {
             self.notice = Some("not sent: it is longer than a prompt may be".into());
             return;
         }
+        let text = if text.trim().is_empty() {
+            String::new()
+        } else {
+            text
+        };
         if self.pending().is_some() {
             self.notice = Some("not sent: a prompt of this page is unresolved".into());
             return;
         }
 
-        let attached = self.attachments.remove(session).unwrap_or_default();
-        let files: Vec<Attached> = attached
-            .iter()
-            .map(|file| Attached {
-                id: file.id.clone(),
-                name: file.name.clone(),
-            })
-            .collect();
+        let files = self.tray.take_for_prompt(session);
 
         let Some(hot) = self.mirrors.get_mut(session) else {
             // Nothing was sent, so the files stay the person's to send.
-            if !attached.is_empty() {
-                self.attachments.insert(session.to_owned(), attached);
-            }
-
+            self.tray.restore_refused(session, &files);
             return;
         };
         let session_profile = &hot.mirror.glance.profile;
@@ -526,19 +501,24 @@ impl Coordinator {
             .values_mut()
             .find_map(|hot| {
                 let pending = hot.mirror.settle(tag)?;
-                Some((hot.mirror.session().to_owned(), pending.text))
+                Some((hot.mirror.session().to_owned(), pending))
             })
-            .or_else(|| {
-                let (session, pending) = self.stranded.take_if(|(_, p)| p.tag == tag)?;
-                Some((session, pending.text))
-            });
+            .or_else(|| self.stranded.take_if(|(_, p)| p.tag == tag));
 
-        let Some((session, text)) = refused else {
+        let Some((session, pending)) = refused else {
             return false;
         };
 
+        if self.briefs.contains_key(&session) {
+            self.tray.restore_refused(&session, &pending.files);
+        } else {
+            self.tray.settle_prompt(&session);
+        }
         self.notice = Some(format!("not sent: {}", error_words(error)));
-        self.refused = Some(Refused { session, text });
+        self.refused = Some(Refused {
+            session,
+            text: pending.text,
+        });
         true
     }
 }

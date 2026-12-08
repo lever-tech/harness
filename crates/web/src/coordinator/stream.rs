@@ -98,7 +98,10 @@ impl Coordinator {
             // The shelf is listed for the command line alone: this page asks
             // for none of it, and an owner that says it anyway changes nothing
             // here.
-            Down::Archived { .. } | Down::Unreadable { .. } | Down::Unnamed { .. } | Down::Context { .. } => {}
+            Down::Archived { .. }
+            | Down::Unreadable { .. }
+            | Down::Unnamed { .. }
+            | Down::Context { .. } => {}
         }
         self.flow();
         self.encode(recorded)
@@ -131,14 +134,19 @@ impl Coordinator {
                 Record::Withdrawn { inputs } => {
                     settled_withdrawing.extend(inputs.iter().copied());
                     if let Some(client) = client
-                        && let Some((text, manual)) =
+                        && let Some(given) =
                             withdrawn_own(&hot.mirror, inputs, client, &hot.withdrawing)
                     {
-                        withdrawn = Some(Withdrawn {
-                            session: session.clone(),
-                            text,
-                        });
-                        withdrawn_notice = Some(if manual {
+                        if !given.files.is_empty() {
+                            self.tray.restore_media(&session, &given.files);
+                        }
+                        if !given.text.is_empty() {
+                            withdrawn = Some(Withdrawn {
+                                session: session.clone(),
+                                text: given.text,
+                            });
+                        }
+                        withdrawn_notice = Some(if given.manual {
                             "withdrawn: back in the draft"
                         } else {
                             "not sent, the turn did not end well: back in the draft"
@@ -161,7 +169,11 @@ impl Coordinator {
         };
 
         // The page keeps no status clock: `now_ms` is 0.
+        let had_pending = hot.mirror.pending().is_some();
         let outcome = hot.mirror.apply(event, client, 0, wire_bytes);
+        if had_pending && hot.mirror.pending().is_none() {
+            self.tray.settle_prompt(&session);
+        }
         match outcome {
             EventOutcome::Ignored => return Vec::new(),
             EventOutcome::Gap => {

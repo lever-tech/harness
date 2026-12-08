@@ -3,10 +3,10 @@
 //! Four kinds of name resolve here. A number is the call with that ordinal:
 //! ordinals count every call the session ever made and are never reused. A
 //! stored name is whatever the latest result bound to it. An attachment is a
-//! file a message of the context carries. `/` is the list of them all, as
-//! it is now. Ordinals and bindings are facts of
-//! the log, not of the context: an edit keeps both, and a rewind restores the
-//! bindings of the record it returns to.
+//! file a message of the log carried. `/` is the list of them all, as
+//! it is now. Ordinals, stored bindings, and attachment bindings are facts of
+//! the log, not of the context: an edit or compaction keeps them, and a rewind
+//! restores the bindings of the record it returns to.
 use super::Slot;
 use crate::record::{Seq, Source};
 use lh_core::{
@@ -49,6 +49,7 @@ struct Produced {
 
 enum Change {
     Bind(String, Ref),
+    Attach(String, Media),
     /// A rewind: the bindings are again what they were after this record.
     Restore(Seq),
 }
@@ -69,7 +70,7 @@ pub(super) struct Names {
     changes: Vec<(Seq, Change)>,
     bound: BTreeMap<String, Ref>,
 
-    /// The current context's attachments by name.
+    /// Every loadable attachment bound by the log, by name.
     attachments: BTreeMap<String, Media>,
 }
 
@@ -82,7 +83,7 @@ impl Names {
     /// Takes a message the log holds for the first time. Every call gets an
     /// ordinal, whether or not it can run.
     pub(super) fn message(&mut self, source: Source, message: &Message) {
-        self.files(message);
+        self.files(source.seq, message);
 
         for (index, call) in message.tool_calls.iter().enumerate() {
             let arguments = text::prefix(&call.function.arguments, MADE_BY);
@@ -119,14 +120,16 @@ impl Names {
         }
     }
 
-    /// Begins a context an edit made. Ordinals and bindings stay; what the
-    /// context's own messages carry is read again.
-    pub(super) fn edited(&mut self, slots: &[Slot]) {
+    /// Begins a context an edit made. Ordinals, stored bindings, and
+    /// attachment bindings stay; any newly written messages also bind their
+    /// loadable attachments.
+    pub(super) fn edited(&mut self, seq: Seq, slots: &[Slot]) {
         self.active.clear();
-        self.attachments.clear();
 
         for slot in slots {
-            self.files(&slot.message);
+            if slot.source.seq == seq {
+                self.files(seq, &slot.message);
+            }
 
             for (index, call) in slot.message.tool_calls.iter().enumerate() {
                 if let Some(ordinal) = self.sites.get(&(slot.source, index)) {
@@ -138,9 +141,11 @@ impl Names {
 
     /// Begins the context record `seq` rewinds to: the one after record `to`.
     pub(super) fn rewound(&mut self, seq: Seq, to: Seq, slots: &[Slot]) {
-        self.bound = self.bindings_at(to);
+        let (bound, attachments) = self.state_at(to);
+        self.bound = bound;
+        self.attachments = attachments;
         self.changes.push((seq, Change::Restore(to)));
-        self.edited(slots);
+        self.edited(seq, slots);
     }
 
     /// The ordinal of a call of the current context.
@@ -230,7 +235,11 @@ impl Names {
         rows.extend(
             self.attachments
                 .iter()
-                .filter(|(_, file)| file.value_ref().is_some())
+                .filter(|(name, file)| {
+                    store_named(name)
+                        && !self.bound.contains_key(name.as_str())
+                        && file.value_ref().is_some()
+                })
                 .map(|(name, _)| format!("{name}  attachment")),
         );
         rows.extend(mounts.iter().map(|mount| format!("{mount}/")));
@@ -251,6 +260,11 @@ impl Names {
 
     /// Every binding as it was after record `seq`.
     pub(super) fn bindings_at(&self, seq: Seq) -> BTreeMap<String, Ref> {
+        self.state_at(seq).0
+    }
+
+    /// Every stored binding and attachment binding as they were after record `seq`.
+    fn state_at(&self, seq: Seq) -> (BTreeMap<String, Ref>, BTreeMap<String, Media>) {
         // Walk back through the rewinds: each one says where the bindings
         // before it came from. Their destinations only decrease.
         let mut spans = Vec::new();
@@ -278,24 +292,36 @@ impl Names {
         }
 
         let mut bound = BTreeMap::new();
+        let mut attachments = BTreeMap::new();
 
         for (start, end) in spans.into_iter().rev() {
             for (_, change) in &self.changes[start..end] {
-                if let Change::Bind(name, value) = change {
-                    bound.insert(name.clone(), value.clone());
+                match change {
+                    Change::Bind(name, value) => {
+                        bound.insert(name.clone(), value.clone());
+                    }
+                    Change::Attach(name, file) => {
+                        attachments.insert(name.clone(), file.clone());
+                    }
+                    Change::Restore(_) => {}
                 }
             }
         }
 
-        bound
+        (bound, attachments)
     }
 
     /// The newest message wins an attachment name; within one message the
-    /// first does.
-    fn files(&mut self, message: &Message) {
+    /// first does. Only loadable names are bound so `/` never advertises a
+    /// name `load` cannot read.
+    fn files(&mut self, seq: Seq, message: &Message) {
         for file in message.files.iter().rev() {
-            if let Some(name) = &file.name {
+            if let Some(name) = &file.name
+                && store_named(name)
+            {
                 self.attachments.insert(name.clone(), file.clone());
+                self.changes
+                    .push((seq, Change::Attach(name.clone(), file.clone())));
             }
         }
     }

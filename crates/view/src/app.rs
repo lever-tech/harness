@@ -4,6 +4,7 @@
 //! It never decides what a key means, what is asked of the owner, or when a
 //! question may be answered: a terminal and a page cannot differ in that.
 mod along;
+mod attachments;
 mod border;
 mod connection;
 mod copying;
@@ -95,6 +96,47 @@ pub enum Occurrence {
     Edited(Result<String, String>),
     /// The person's editor closed after editing the session's conversation.
     ContextEdited(ContextEdit),
+    /// A local OS clipboard read finished on a background worker.
+    Clipboard {
+        id: u64,
+        session: String,
+        outcome: ClipboardOutcome,
+    },
+    /// A local file read (`/attach` or remote media drop probe) finished.
+    LocalFile {
+        id: u64,
+        session: String,
+        result: Result<LocalFile, String>,
+        note: Option<String>,
+    },
+    /// A remote media drop probe found no local supported media file: paste as text.
+    PasteFallback {
+        id: u64,
+        text: String,
+    },
+}
+
+/// What a local OS clipboard read produced.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClipboardOutcome {
+    /// Raw media bytes (PNG, JPEG, WebP, GIF, PDF) encoded as standard base64.
+    Media { ext: String, data: String },
+    /// A single local file copied on the desktop, read and base64-encoded.
+    File(LocalFile),
+    /// Plain UTF-8 text.
+    Text(String),
+    /// Nothing usable on the clipboard.
+    Empty,
+    /// Reading the clipboard failed or exceeded limits.
+    Error(String),
+}
+
+/// A local file read from the client machine, ready for `Up::Upload`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LocalFile {
+    pub name: String,
+    /// Standard base64-encoded bytes.
+    pub data: String,
 }
 
 /// The outcome of editing a session's conversation in the person's own editor.
@@ -137,6 +179,27 @@ pub enum Intent {
     /// Show a text in the person's own editor. What they do to it there
     /// is not kept; `Edited` answers only when the editor failed.
     Read(String),
+    /// Read an image, single file, or plain text from the local OS clipboard.
+    /// `Occurrence::Clipboard` answers.
+    ReadClipboard {
+        id: u64,
+        session: String,
+    },
+    /// Read a local file on the client machine for upload.
+    /// `Occurrence::LocalFile` answers.
+    ReadFile {
+        id: u64,
+        session: String,
+        path: String,
+    },
+    /// Probe whether `path` is an existing local supported media file on a
+    /// remote (`--host`) client. `Occurrence::LocalFile` or `PasteFallback` answers.
+    ProbeMediaPaste {
+        id: u64,
+        session: String,
+        path: String,
+        raw: String,
+    },
     /// Connect to the owner again as the same client. `Found` answers, or
     /// `Lost` with the reason.
     Connect,
@@ -174,6 +237,9 @@ pub struct Origin {
     /// The time, in milliseconds since 1970, at which the clock `handle`
     /// and `screen` are given read 0.
     pub started_unix_ms: u64,
+    /// Whether this client is attached to a remote daemon (`--host`), so local
+    /// client paths do not exist on the daemon's host.
+    pub remote: bool,
 }
 
 pub struct App {
@@ -265,6 +331,14 @@ pub struct App {
     /// The pointer's gesture over the history: what a press armed, what a
     /// drag selects, and when the edge it is held past takes its next row.
     pointer: select::Pointer,
+    /// Per-session staged and in-flight file attachments.
+    tray: crate::attachments::Tray,
+    /// In-flight client-local clipboard and file reads awaiting worker results.
+    local_reads: attachments::LocalReads,
+    /// Optional status notice to display once an upload under `tag` succeeds.
+    upload_notes: BTreeMap<u64, String>,
+    /// Monotonic counter for unnamed clipboard images (`clip-1.png`, ...).
+    clip_seq: u64,
 }
 
 impl App {
@@ -320,6 +394,10 @@ impl App {
             written: VecDeque::new(),
             sought: String::new(),
             pointer: select::Pointer::default(),
+            tray: crate::attachments::Tray::new(),
+            local_reads: attachments::LocalReads::default(),
+            upload_notes: BTreeMap::new(),
+            clip_seq: 0,
         })
     }
 
@@ -407,7 +485,11 @@ impl App {
                     (Focus::Question, _) => {}
                     (_, Some(stage)) => stage.menu.paste(&text),
                     _ => {
-                        if self.view.composer.paste(&text).is_err() {
+                        if self.origin.remote
+                            && let Some(path) = attachments::candidate_media_path(&text)
+                        {
+                            self.probe_media_paste(path, text, &mut intents);
+                        } else if self.view.composer.paste(&text).is_err() {
                             self.tell("that would put the draft over its size limit".into());
                         }
                     }
@@ -483,6 +565,21 @@ impl App {
                     }
                 }
             }
+
+            Occurrence::Clipboard {
+                id,
+                session,
+                outcome,
+            } => self.clipboard_read(id, session, outcome, &mut intents),
+
+            Occurrence::LocalFile {
+                id,
+                session,
+                result,
+                note,
+            } => self.local_file_read(id, session, result, note, &mut intents),
+
+            Occurrence::PasteFallback { id, text } => self.paste_fallback(id, text),
         }
 
         // A drag held past an edge of the history takes one more row each
@@ -612,10 +709,16 @@ impl App {
             &left,
             &right,
         );
+        // Optional one-row attachment strip directly above the composer border
+        // (hidden when the session has no staged or arriving attachments).
+        let strip = (height > draft.lines.len())
+            .then(|| self.attachment_strip(width))
+            .flatten();
+        let strip_rows = usize::from(strip.is_some());
 
         // Consent and feedback are transient header rows. There is nothing
-        // between the transcript and the draft border.
-        let above = height.saturating_sub(draft.lines.len());
+        // between the transcript and the draft border except an active strip.
+        let above = height.saturating_sub(draft.lines.len() + strip_rows);
         let most = above.min(height / 2);
         let waiting_view = self.waiting_view();
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
@@ -664,14 +767,15 @@ impl App {
         self.lay();
         self.pin_scrolled_user(&mut lines, &mut history, width);
 
-        self.editor_top = above + usize::from(draft.lines.len() > 1);
+        let draft_top = above + strip_rows;
+        self.editor_top = draft_top + usize::from(draft.lines.len() > 1);
         self.badge = draft.badge;
 
-        let above = u16::try_from(above).unwrap_or(u16::MAX);
+        let draft_top_u16 = u16::try_from(draft_top).unwrap_or(u16::MAX);
         let caret = draft
             .cursor
             .filter(|_| self.focus() == Focus::Composer)
-            .map(|(row, column)| (row.saturating_add(above), column));
+            .map(|(row, column)| (row.saturating_add(draft_top_u16), column));
 
         let marks = match self.pointer.drag {
             Some(drag) => {
@@ -680,6 +784,9 @@ impl App {
             None => Vec::new(),
         };
         lines.extend(paint::paint(&self.view.outline, history, &marks));
+        if let Some(strip) = strip {
+            lines.push(strip);
+        }
         lines.extend(draft.lines);
         lines.truncate(height);
 
@@ -1094,13 +1201,20 @@ impl App {
                     Some(view) if view.followed() => view,
                     _ => return,
                 };
-                let told = view.event(event, &self.client, now_ms);
+                let effect = view.event(event, &self.client, now_ms);
+                let settled = view.mirror.pending().is_none();
 
+                if settled {
+                    self.tray.settle_prompt(&session);
+                }
+                if !effect.withdrawn_files.is_empty() {
+                    self.tray.restore_media(&session, &effect.withdrawn_files);
+                }
                 if shown {
                     self.reheld();
                 }
 
-                match told {
+                match effect.told {
                     Some(told) if shown => self.tell(told),
                     Some(told) => self.tell(format!("{}: {told}", self.label(&session))),
                     None => {}
@@ -1140,6 +1254,10 @@ impl App {
                 self.offer(profiles.into_iter().map(|offer| offer.name).collect())
             }
 
+            Down::Uploaded { tag, session, file } => {
+                self.uploaded(tag, &session, file);
+            }
+
             Down::Loadable { tag, files } => {
                 self.listed(tag, files, intents);
             }
@@ -1156,7 +1274,11 @@ impl App {
                 base_seq,
                 slots,
             } => {
-                if self.fetching_context.take_if(|asked| *asked == tag).is_some() {
+                if self
+                    .fetching_context
+                    .take_if(|asked| *asked == tag)
+                    .is_some()
+                {
                     if slots.is_empty() {
                         self.tell("there is no conversation to edit yet".into());
                     } else {
@@ -1176,8 +1298,14 @@ impl App {
             // known to be finished. Another client's delete is not this
             // client's to call done.
             Down::Done { tag } => {
+                let mut settled_sessions = Vec::new();
                 for view in self.views() {
-                    view.sent_done(tag);
+                    if view.sent_done(tag) {
+                        settled_sessions.push(view.session.clone());
+                    }
+                }
+                for session in settled_sessions {
+                    self.tray.settle_prompt(&session);
                 }
 
                 if let Some((_, label)) = self.deleting.take_if(|asked| asked.0 == tag) {
@@ -1202,12 +1330,22 @@ impl App {
             }
 
             Down::Failed { tag, error } => {
+                if self.upload_failed(tag, &error) {
+                    return;
+                }
                 let mut claimed = None;
+                let mut restored_files = None;
                 for view in self.views() {
                     view.settle(tag);
-                    if let Some(message) = view.refused(tag, &error) {
+                    if let Some((message, files)) = view.refused(tag, &error) {
+                        if !files.is_empty() {
+                            restored_files = Some((view.session.clone(), files));
+                        }
                         claimed = Some((view.session.clone(), message));
                     }
+                }
+                if let Some((session, files)) = restored_files {
+                    self.tray.restore_refused(&session, &files);
                 }
                 self.deleting.take_if(|asked| asked.0 == tag);
                 self.fetching_context.take_if(|asked| *asked == tag);

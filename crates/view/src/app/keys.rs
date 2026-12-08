@@ -208,7 +208,9 @@ impl App {
             Action::Back => {
                 let left = self.menus.pop();
 
-                if left.is_some_and(|stage| matches!(stage.kind, StageKind::Held(_))) {
+                if left.is_some_and(|stage| {
+                    matches!(stage.kind, StageKind::Held(_) | StageKind::Detach)
+                }) {
                     self.menus.clear();
                 }
             }
@@ -326,41 +328,57 @@ impl App {
             | Action::Effort
             | Action::Profile
             | Action::Shell
+            | Action::Attach
             | Action::New => debug_assert!(false, "handled by argument(): {action:?}"),
 
             Action::Load => self.load(intents),
+            Action::Paste => self.paste_clipboard(intents),
+            Action::Detach => self.detach_menu(),
             Action::Recall => self.recall(),
         }
     }
 
-    /// Sends the draft as a prompt, or force-sends queued prompts when the
-    /// draft is empty.
+    /// Sends the draft (and any staged attachments) as a prompt, or
+    /// force-sends queued prompts when both draft and attachments are empty.
     fn send(&mut self, intents: &mut Vec<Intent>) {
-        if self.view.composer.is_empty() {
+        let session = self.view.session.clone();
+        if self.uploading_any(&session) {
+            self.tell("not sent: a file is still arriving".into());
+            return;
+        }
+
+        let has_files = !self.tray.staged(&session).is_empty();
+        if self.view.composer.is_empty() && !has_files {
             if !self.view.mirror.glance.queue.is_empty() {
                 if self.lost.is_some() {
                     self.tell("not sent: there is no connection to lh yet".into());
                     return;
                 }
 
-                intents.push(Intent::Send(Up::Steer {
-                    session: self.view.session.clone(),
-                }));
+                intents.push(Intent::Send(Up::Steer { session }));
                 self.view.outline.follow();
             }
             return;
         }
 
-        // Nobody would take it: the draft stays the person's.
+        // Nobody would take it: the draft and files stay the person's.
         if self.lost.is_some() {
             self.tell("not sent: there is no connection to lh yet".into());
             return;
         }
 
-        let text = self.view.composer.take();
+        let raw = self.view.composer.take();
+        let text = if raw.trim().is_empty() && has_files {
+            String::new()
+        } else {
+            raw
+        };
         let load = self.mentioned(&text);
+        let files = self.tray.take_for_prompt(&session);
 
-        self.wrote(&text);
+        if !text.is_empty() {
+            self.wrote(&text);
+        }
 
         self.key += 1;
         let up = self.view.mirror.send_prompt(
@@ -368,7 +386,7 @@ impl App {
             self.key,
             text,
             load,
-            Vec::new(),
+            files,
             self.connections,
         );
         intents.push(Intent::Send(up));
