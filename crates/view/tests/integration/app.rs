@@ -35,6 +35,7 @@ fn origin() -> Origin {
         program: String::new(),
         border: lh_front::border::Part::all(),
         started_unix_ms: 10 * DAY_MS,
+        remote: false,
     }
 }
 
@@ -961,6 +962,9 @@ mod searching;
 
 /// A draft names files of the owner's mounts, and they go with the prompt.
 mod along;
+
+/// Files attached from the clipboard or local disk.
+mod attachments;
 
 /// A screen of few rows and columns keeps whole what must be read.
 mod tiny;

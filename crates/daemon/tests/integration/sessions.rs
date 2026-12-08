@@ -132,6 +132,7 @@ impl Running {
             load: Vec::new(),
             attached: Vec::new(),
             taken: sender.into(),
+            uploads: Vec::new(),
             mark: 0,
         });
 
@@ -543,6 +544,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                     tool_call_id: "too-large".into(),
                     parent_bytes: 100,
                 },
+                attachment: None,
                 grant: std::sync::Arc::new(lh_core::grant::Grant::root(
                     lh_core::grant::Tree {
                         auto: true,
@@ -994,6 +996,7 @@ impl Running {
             load: Vec::new(),
             attached: Vec::new(),
             taken: sender.into(),
+            uploads: Vec::new(),
             mark: 0,
         });
 
@@ -1532,4 +1535,110 @@ fn resuming_saved_session_reconciles_obsolete_effort_when_profile_efforts_narrow
     assert_eq!(first["reasoning_effort"], "high");
     assert_eq!(second["model"], "model-v2");
     assert_eq!(second["reasoning_effort"], "medium");
+}
+
+#[test]
+fn agent_send_forwards_attached_media_to_vision_child_and_refuses_text_only_child() {
+    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
+        let len = (data.len() as u32).to_be_bytes();
+        [&len[..], kind, data, &[0; 4]].concat()
+    };
+    let ihdr = [
+        &1u32.to_be_bytes()[..],
+        &1u32.to_be_bytes(),
+        &[8, 2, 0, 0, 0],
+    ]
+    .concat();
+    let png: Vec<u8> = [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &ihdr),
+        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
+        &chunk(b"IEND", b""),
+    ]
+    .concat();
+    let root = tempdir();
+    let calls = json!([
+        tool_call(
+            0,
+            "send_ok",
+            "agent",
+            json!({"action": "send", "name":"vision","profile":"vision","prompt":"inspect this","attach":"shot.png"})
+        ),
+        tool_call(
+            1,
+            "send_no",
+            "agent",
+            json!({"action": "send", "name":"plain","profile":"plain","prompt":"inspect this","attach":"shot.png"})
+        ),
+        tool_call(
+            2,
+            "wait",
+            "agent",
+            json!({"action": "wait", "names": ["vision"]})
+        ),
+    ]);
+    let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let vision_child = Peer::start(vec![response(&chat(None))]);
+
+    let mut parent_prof = lead("m", &parent.url, json!(["vision", "plain"]));
+    parent_prof["model"]["media"] = json!(["image/png"]);
+    let mut vision_prof = profile("m", &vision_child.url);
+    vision_prof["model"]["media"] = json!(["image/png"]);
+    let plain_prof = profile("m", "http://127.0.0.1:1");
+
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": parent_prof,
+            "vision": vision_prof,
+            "plain": plain_prof,
+        }),
+    );
+
+    let view = running.begin(Vec::new(), None);
+
+    // Upload the PNG to parent and submit a prompt carrying it.
+    let (up_tx, up_rx) = mpsc::channel();
+    running.mail(Mail::Upload {
+        name: "shot.png".into(),
+        bytes: png.clone(),
+        reply: up_tx.into(),
+    });
+    let uploaded = up_rx.recv_timeout(lh_testkit::HANG).unwrap().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    running.mail(Mail::Submit {
+        input: Input::Prompt {
+            own: None,
+            files: Vec::new(),
+            attended: true,
+            client: "0123456789abcdef".into(),
+            key: 1,
+            text: "forward shot.png".into(),
+            origin: lh_core::record::InputOrigin::View,
+            grant: None,
+        },
+        load: Vec::new(),
+        attached: vec![lh_session::protocol::Attached {
+            id: uploaded.id,
+            name: uploaded.name,
+        }],
+        uploads: Vec::new(),
+        mark: 0,
+        taken: done_tx.into(),
+    });
+    done_rx.recv().unwrap().unwrap();
+    wait_completed(&view);
+    drop(running);
+
+    let child_reqs = vision_child.finish();
+    let child_body = body(&child_reqs[0]).to_string();
+    assert!(child_body.contains("shot.png"), "{child_body}");
+    assert!(
+        child_body.contains("data:image/png;base64,"),
+        "{child_body}"
+    );
+
+    let parent_reqs = parent.finish();
+    let refused = tool_result(&parent_reqs[1], "send_no");
+    assert!(refused.contains("is not text"), "{refused}");
 }

@@ -50,7 +50,13 @@ pub enum Action {
     CancelUpload { tag: u64 },
     /// Take the uploaded file `id` out of what a prompt of `session` would
     /// carry. Nothing is sent: the owner still holds the file.
-    Detach { session: String, id: String },
+    Detach {
+        session: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        slot: Option<u64>,
+    },
     /// Stop the turn of `session`, if `token` is the one shown for it.
     Stop { session: String, token: String },
     /// Go on with the turn that failed or was stopped, if `token` is the one

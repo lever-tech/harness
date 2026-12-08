@@ -459,7 +459,10 @@ impl Connection {
                 let id = session.clone();
                 let reply = self.answer(
                     tag,
-                    move |(base_seq, slots): (Seq, Vec<(lh_session::record::Source, lh_core::conversation::Message)>)| {
+                    move |(base_seq, slots): (
+                        Seq,
+                        Vec<(lh_session::record::Source, lh_core::conversation::Message)>,
+                    )| {
                         Down::Context {
                             tag,
                             session: id.clone(),
@@ -730,6 +733,7 @@ impl Connection {
                 input,
                 load,
                 attached,
+                uploads: Vec::new(),
                 mark: 0,
                 taken,
             },

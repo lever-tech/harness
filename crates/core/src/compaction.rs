@@ -116,6 +116,13 @@ impl Policy {
                 mask(message);
             }
         }
+        // A separate summary model may lack vision and shares no prompt cache
+        // with the session model, so strip all remaining media from its input.
+        if self.summary_model.is_some() {
+            for message in &mut input[1..] {
+                strip_media(message);
+            }
+        }
         if reduced {
             let target = estimate(messages) / 2;
             let mut start = 1;
@@ -145,7 +152,28 @@ pub fn estimate(messages: &[Message]) -> u64 {
         } else {
             0
         };
-        total.saturating_add(bytes.div_ceil(3).saturating_add(8).saturating_add(framing))
+        let media = media_tokens(&message.files);
+        total.saturating_add(
+            bytes
+                .div_ceil(3)
+                .saturating_add(8)
+                .saturating_add(framing)
+                .saturating_add(media),
+        )
+    })
+}
+
+/// Bounded token estimate for attached images and documents so compaction
+/// budgets do not treat multi-image messages as tiny JSON metadata.
+fn media_tokens(files: &[crate::media::Media]) -> u64 {
+    files.iter().fold(0_u64, |total, file| {
+        let cost = if file.kind.pixels() {
+            let pixels = u64::from(file.width).saturating_mul(u64::from(file.height));
+            pixels.div_ceil(750).clamp(256, 2_048)
+        } else {
+            (file.bytes as u64).div_ceil(128).clamp(512, 32_768)
+        };
+        total.saturating_add(cost)
     })
 }
 
@@ -157,7 +185,30 @@ fn one_line(raw: &str, limit: usize) -> String {
     text::prefix(&flat, limit).trim().to_owned()
 }
 
+fn strip_media(message: &mut Message) {
+    if message.files.is_empty() {
+        return;
+    }
+    let notes: Vec<String> = message
+        .files
+        .drain(..)
+        .map(|file| format!("[attached: {}]", file.label()))
+        .collect();
+    let suffix = notes.join("\n");
+    let existing = message.content.take().unwrap_or_default();
+    let combined = if existing.trim().is_empty() {
+        suffix
+    } else {
+        format!("{existing}\n{suffix}")
+    };
+    message.content = Some(combined);
+}
+
 fn mask(message: &mut Message) {
+    if message.role == Role::User {
+        strip_media(message);
+        return;
+    }
     if message.role != Role::Tool {
         return;
     }
@@ -503,5 +554,75 @@ mod tests {
         let masked = policy.input(&short_with_file, false).unwrap();
         assert!(masked[5].files.is_empty());
         assert_eq!(masked[5].content.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn estimate_counts_attached_media_and_summary_strips_user_files() {
+        let shot = crate::media::Media {
+            kind: crate::media::Kind::Png,
+            bytes: 412 * 1024,
+            width: 1600,
+            height: 900,
+            sha256: "ab".repeat(32),
+            name: Some("clip-1.png".into()),
+        };
+        let pdf = crate::media::Media {
+            kind: crate::media::Kind::Pdf,
+            bytes: 256 * 1024,
+            width: 0,
+            height: 0,
+            sha256: "cd".repeat(32),
+            name: Some("spec.pdf".into()),
+        };
+
+        let plain = text(Role::User, "check this");
+        let mut with_image = plain.clone();
+        with_image.files.push(shot.clone());
+        let mut with_pdf = plain.clone();
+        with_pdf.files.push(pdf);
+
+        assert!(
+            estimate(std::slice::from_ref(&with_image))
+                >= estimate(std::slice::from_ref(&plain)) + 1_500
+        );
+        assert!(
+            estimate(std::slice::from_ref(&with_pdf))
+                >= estimate(std::slice::from_ref(&plain)) + 1_500
+        );
+
+        let mut messages = conversation();
+        messages[1].files.push(shot.clone());
+        messages[3].content = Some(String::new());
+        messages[3].files.push(shot);
+
+        // Forced reduced recovery strips user media and keeps readable labels.
+        let reduced = Policy::default().input(&messages, true).unwrap();
+        assert!(reduced.iter().all(|m| m.files.is_empty()));
+        assert!(reduced.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("[attached: clip-1.png, image/png 1600x900, 412 KiB]"))
+        }));
+        assert!(Transcript::sendable(reduced[1..].iter()).is_ok());
+
+        // Separate summary_model strips media even when mask_outputs is false.
+        let summary_only = Policy {
+            summary_model: Some("small-text-model".into()),
+            ..Policy::default()
+        };
+        let input = summary_only.input(&messages, false).unwrap();
+        assert!(input.iter().all(|m| m.files.is_empty()));
+        assert!(
+            input[1]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("[attached: clip-1.png, image/png 1600x900, 412 KiB]")
+        );
+        assert_eq!(
+            input[3].content.as_deref(),
+            Some("[attached: clip-1.png, image/png 1600x900, 412 KiB]")
+        );
+        assert!(Transcript::sendable(input[1..].iter()).is_ok());
     }
 }

@@ -128,6 +128,7 @@ pub(super) fn send(
                 tool_call_id: call,
                 parent_bytes: record,
             },
+            attachment: None,
             grant: Arc::new(lh_core::grant::Grant {
                 tree: lh_core::grant::Tree {
                     auto: true,
@@ -1027,6 +1028,7 @@ fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
             load: Vec::new(),
             attached: Vec::new(),
             taken: reply.into(),
+            uploads: Vec::new(),
             mark: 0,
         },
     });

@@ -37,6 +37,7 @@ pub enum Ask {
         directory: PathBuf,
         dispatch: Dispatch,
         grant: Arc<Grant>,
+        attachment: Option<(String, Vec<u8>)>,
     },
     /// Say how the children stand once one of those that run is idle, or
     /// after `timeout_s`. With 0, at once.
@@ -235,6 +236,7 @@ impl<H: Host> Registry<H> {
                 directory,
                 dispatch,
                 grant,
+                attachment,
             } => {
                 if let Err(why) = self.sendable(&parent, &name, &prompt, &grant) {
                     reply(Err(why), Ack::noop());
@@ -264,7 +266,7 @@ impl<H: Host> Registry<H> {
                     origin: InputOrigin::Parent { dispatch },
                     grant: Some(Box::new(grant.as_ref().clone())),
                 };
-                self.send(&parent, &name, birth, input, reply);
+                self.send(&parent, &name, birth, input, attachment, reply);
             }
 
             Ask::Wait {
@@ -370,7 +372,15 @@ impl<H: Host> Registry<H> {
     /// Sends the child its message. The call is answered once the child
     /// has taken it, or with why it did not: only the child can say
     /// whether it may be started so, and has room.
-    fn send(&mut self, parent: &str, name: &str, birth: Birth, input: Input, reply: Reply) {
+    fn send(
+        &mut self,
+        parent: &str,
+        name: &str,
+        birth: Birth,
+        input: Input,
+        attachment: Option<(String, Vec<u8>)>,
+        reply: Reply,
+    ) {
         let id = child(parent, name);
         let on_it = format!("{name} ({}) is on it\n", birth.profile);
         let mut heard = Heard {
@@ -390,6 +400,7 @@ impl<H: Host> Registry<H> {
             input,
             load: Vec::new(),
             attached: Vec::new(),
+            uploads: attachment.into_iter().collect(),
             mark: 0,
             taken,
         };

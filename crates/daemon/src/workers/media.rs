@@ -95,7 +95,13 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
         let id = media.id().ok_or_else(|| Error::new("MediaChanged"))?;
         let path = objects.path(&id);
         if !settings.config.profile.media.contains(&media.kind) {
-            return Err(Error::new("UnsupportedMedia").with(Fact::Path(path.display().to_string())));
+            return Err(Error::new("UnsupportedMedia")
+                .with(Fact::Path(path.display().to_string()))
+                .with(Fact::Detail(
+                    "hint",
+                    "edit context to drop `-- files:` or switch to a profile that takes this media"
+                        .into(),
+                )));
         }
         let file = objects.open_id(&id)?.ok_or_else(|| {
             Error::new("MissingMedia").with(Fact::Path(path.display().to_string()))
@@ -133,7 +139,7 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
     Ok(urls)
 }
 
-/// No removal hint: this client does not implement attachment edit or rewind.
+/// Concise count and size of attached media currently in context.
 pub(super) fn summary<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<String> {
     let mut files = std::collections::HashMap::new();
     for media in messages.flat_map(|message| &message.files) {

@@ -30,6 +30,9 @@ fn offered(command: &Command) -> bool {
             command.action,
             Action::Edit
                 | Action::EditContext
+                | Action::Paste
+                | Action::Attach
+                | Action::Detach
                 | Action::Help
                 | Action::Quit
                 | Action::Search
@@ -280,6 +283,9 @@ impl Coordinator {
                 | Action::Clear
                 | Action::Edit
                 | Action::EditContext
+                | Action::Paste
+                | Action::Attach
+                | Action::Detach
                 | Action::Waiting(_)
                 | Action::Palette
                 | Action::Help

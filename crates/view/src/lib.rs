@@ -11,6 +11,7 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 
 pub mod app;
+pub mod attachments;
 pub mod command;
 pub mod composer;
 pub mod composer_paint;
@@ -74,6 +75,15 @@ pub fn prompts(nodes: &[Node]) -> Vec<(Seq, &str)> {
     points
 }
 
+/// Withdrawn prompts belonging to this client (or explicitly withdrawn by it),
+/// carrying both recovered text and recovered media attachments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithdrawnOwn {
+    pub text: String,
+    pub files: Vec<lh_core::media::Media>,
+    pub manual: bool,
+}
+
 /// What of the queued prompts `inputs` withdrew is `client`'s to send again
 /// (its own, or any it `asked` to withdraw), joined; and whether that was
 /// asked for rather than a turn that did not end well. A failed or stopped
@@ -83,16 +93,28 @@ pub fn withdrawn_own(
     inputs: &[u64],
     client: &str,
     asked: &BTreeSet<u64>,
-) -> Option<(String, bool)> {
-    let own = mirror.glance.queue.iter().filter(|input| {
-        (input.client == client || asked.contains(&input.id)) && inputs.contains(&input.id)
-    });
-    let texts: Vec<&str> = own
-        .map(|input| Message::written(&input.text, input.own))
-        .collect();
+) -> Option<WithdrawnOwn> {
+    let mut matched = false;
+    let mut texts: Vec<&str> = Vec::new();
+    let mut files: Vec<lh_core::media::Media> = Vec::new();
+
+    for input in &mirror.glance.queue {
+        if (input.client == client || asked.contains(&input.id)) && inputs.contains(&input.id) {
+            matched = true;
+            let written = Message::written(&input.text, input.own);
+            if !written.is_empty() {
+                texts.push(written);
+            }
+            files.extend(input.files.iter().cloned());
+        }
+    }
     let manual = inputs.iter().any(|id| asked.contains(id)) || mirror.status.is_some();
 
-    (!texts.is_empty()).then(|| (texts.join("\n\n"), manual))
+    matched.then(|| WithdrawnOwn {
+        text: texts.join("\n\n"),
+        files,
+        manual,
+    })
 }
 
 /// For how long the provider still has the context: nothing once it has let
@@ -322,9 +344,17 @@ mod tests {
         ];
 
         let asked = BTreeSet::from([3]);
-        let both = Some(("mine\n\nasked".into(), true));
+        let both = Some(super::WithdrawnOwn {
+            text: "mine\n\nasked".into(),
+            files: Vec::new(),
+            manual: true,
+        });
         assert_eq!(withdrawn_own(&mirror, &[1, 2, 3], "a", &asked), both);
-        let failed = Some(("mine".into(), false));
+        let failed = Some(super::WithdrawnOwn {
+            text: "mine".into(),
+            files: Vec::new(),
+            manual: false,
+        });
         assert_eq!(withdrawn_own(&mirror, &[1], "a", &asked), failed);
         assert_eq!(withdrawn_own(&mirror, &[2], "a", &asked), None);
     }

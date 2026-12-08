@@ -146,10 +146,9 @@ fn the_banner_aligns_three_lines_with_the_mark_and_clips_on_narrow_screens() {
     // The version suffix in the banner is styled muted (gray).
     let styled = app.screen(0);
     assert!(
-        styled.lines[1]
-            .spans
-            .iter()
-            .any(|span| span.style == lh_front::line::Style::Heading && span.text == "lever harness"),
+        styled.lines[1].spans.iter().any(
+            |span| span.style == lh_front::line::Style::Heading && span.text == "lever harness"
+        ),
         "{:?}",
         styled.lines[1].spans
     );

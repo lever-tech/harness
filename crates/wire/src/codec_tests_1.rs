@@ -234,3 +234,31 @@ fn random_gemini_replies_decode_whole_from_any_pieces() {
         check::<gemini::Decoder>(rng, &reply, &stream);
     });
 }
+
+#[test]
+fn media_only_user_message_encodes_on_all_wires() {
+    let sha = "a".repeat(64);
+    let mut user = Message::text(Role::User, String::new());
+    user.files.push(crate::media::Media {
+        kind: crate::media::Kind::Png,
+        bytes: 3,
+        width: 1,
+        height: 1,
+        sha256: sha.clone(),
+        name: Some("clip-1.png".into()),
+    });
+    let history = vec![Message::text(Role::System, "rules".into()), user];
+
+    for target in Wire::ALL {
+        let mut urls = Urls::default();
+        urls.insert(sha.clone(), "data:image/png;base64,AAAA".into());
+        let to = self::target("https://a", "m");
+        let sent = send_with(target, &to, &history, &mut urls);
+        let serialized = sent.body.to_string();
+        assert!(
+            serialized.contains("clip-1.png"),
+            "{target:?}: {serialized}"
+        );
+        assert!(serialized.contains("AAAA"), "{target:?}: {serialized}");
+    }
+}

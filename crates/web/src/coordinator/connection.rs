@@ -46,7 +46,7 @@ impl Coordinator {
         self.warming_tag = None;
         // An upload in flight on the last connection will not be answered on
         // this one: what the owner holds stays, what was arriving is gone.
-        self.uploads.clear();
+        self.tray.lost();
 
         // Full sync on connect: emit all sections so a freshly loaded page
         // starts from authoritative coordinator state.
@@ -74,6 +74,7 @@ impl Coordinator {
             self.selected = None;
             self.previous_selected = None;
             self.creating = None;
+            self.tray = lh_view::attachments::Tray::new();
         }
 
         self.settle();
@@ -98,7 +99,7 @@ impl Coordinator {
         self.asking = None;
         self.warming_tag = None;
         self.review_focus = None;
-        self.uploads.clear();
+        self.tray.lost();
         self.blocks_dirty = true;
         self.loadable_dirty = true;
 
@@ -247,16 +248,7 @@ impl Coordinator {
 
         // A file of this session's, arriving or held, has no prompt to be
         // sent with now: it was not sent, and it is no longer this page's.
-        let arriving = self.uploads.values().any(|upload| upload.session == id);
-        if arriving {
-            self.uploads.retain(|_, upload| upload.session != id);
-        }
-        let held = self
-            .attachments
-            .remove(id)
-            .is_some_and(|files| !files.is_empty());
-
-        if arriving || held {
+        if self.tray.clear_session(id) {
             self.notice = Some("not sent: the session is gone".into());
         }
     }
@@ -327,19 +319,13 @@ impl Coordinator {
     /// holds it now, and a prompt of this page's may name it. A session that
     /// left the list while it was arriving takes nothing.
     pub(super) fn on_uploaded(&mut self, tag: u64, session: String, file: Uploaded) {
-        if self.uploads.remove(&tag).is_none() {
-            return;
-        }
         if !self.briefs.contains_key(&session) {
-            self.notice = Some("not sent: the session is gone".into());
+            if self.tray.cancel_upload(tag).is_some() {
+                self.notice = Some("not sent: the session is gone".into());
+            }
             return;
         }
-
-        let files = self.attachments.entry(session).or_default();
-
-        if files.len() < lh_core::media::FILES_LIMIT {
-            files.push(file);
-        }
+        let _ = self.tray.finish_upload(tag, &session, file);
     }
 
     pub(super) fn on_replied(&mut self, tag: u64, error: Option<WireError>) {
@@ -348,7 +334,7 @@ impl Coordinator {
         }
         // An upload is no prompt: a refusal is about the file alone, and no
         // prompt of the person's is returned to the draft by it.
-        if let Some(upload) = self.uploads.remove(&tag) {
+        if let Some(upload) = self.tray.fail_upload(tag) {
             if let Some(error) = error {
                 self.notice = Some(format!("{}: {}", upload.name, error.summary));
             }
@@ -374,7 +360,9 @@ impl Coordinator {
         }
         let Some(error) = error else {
             for hot in self.mirrors.values_mut() {
-                hot.mirror.settle(tag);
+                if hot.mirror.settle(tag).is_some() {
+                    self.tray.settle_prompt(hot.mirror.session());
+                }
             }
             self.stranded.take_if(|(_, pending)| pending.tag == tag);
             if warming {

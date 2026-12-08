@@ -818,7 +818,9 @@ impl Glance {
                 {
                     let written = Message::written(&prompt.text, prompt.own);
 
-                    self.opening = crate::roster::opening(written);
+                    self.opening = crate::roster::opening(written)
+                        .or_else(|| crate::roster::opening_files(&prompt.files))
+                        .or_else(|| crate::roster::opening(&prompt.text));
                 }
                 self.queue.retain(|input| input.id != *taken);
             }

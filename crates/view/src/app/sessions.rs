@@ -103,14 +103,17 @@ impl App {
         }
     }
 
-    /// Whether `session` or an agent beneath it holds a draft.
-    fn holds_draft(&mut self, session: &str) -> bool {
+    /// Whether `session` or an agent beneath it holds a draft or staged attachments.
+    fn holds_draft(&self, session: &str) -> bool {
         let beneath = format!("{session}/");
-
-        self.views().any(|view| {
-            (view.session == session || view.session.starts_with(&beneath))
-                && !view.composer.is_empty()
-        })
+        let matches = |id: &str| id == session || id.starts_with(&beneath);
+        let in_view = std::iter::once(&self.view)
+            .chain(self.hidden.values())
+            .any(|view| {
+                matches(&view.session)
+                    && (!view.composer.is_empty() || !self.tray.staged(&view.session).is_empty())
+            });
+        in_view || !self.tray.staged(session).is_empty()
     }
 
     /// Asks for a session to be put away: the one on screen, or the one
@@ -217,6 +220,8 @@ impl App {
         for session in sessions {
             self.briefs.remove(session);
             self.approvals.remove(session);
+            self.tray.clear_session(session);
+            self.local_reads.clear_session(session);
             for view in self.views() {
                 view.deferred.remove(session);
             }

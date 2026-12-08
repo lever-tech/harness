@@ -263,7 +263,9 @@ impl State {
     pub(crate) fn check_input(&self, input: &Accepted) -> Result<()> {
         require(input.id == self.next_input())?;
         require(valid_client(&input.client) && !self.taken(&input.client, input.key))?;
-        require(!input.text.is_empty() && input.text.len() <= PROMPT_LIMIT)?;
+        require(
+            (!input.text.is_empty() || !input.files.is_empty()) && input.text.len() <= PROMPT_LIMIT,
+        )?;
         require(input.own.is_none_or(|own| input.text.is_char_boundary(own)))?;
         require(
             input.files.len() <= lh_core::media::FILES_LIMIT
@@ -640,7 +642,7 @@ impl State {
         if let Some(frame) = &edit.frame {
             self.set_frame(frame);
         }
-        self.names.edited(&slots);
+        self.names.edited(seq, &slots);
 
         // A note the edit wrote: a context a checkpoint begins says what
         // the session works with before anything it keeps.

@@ -183,7 +183,14 @@ fn a_parents_prompt_carves_the_session_before_the_prompt_is_taken() {
     assert_eq!(grants(&session).len(), 3);
     assert!(!session.machine.state().grant().unwrap().reads("ROOT"));
     // Child's own MCP servers remain independent of the parent's list.
-    assert!(session.machine.state().grant().unwrap().shows("slack", None));
+    assert!(
+        session
+            .machine
+            .state()
+            .grant()
+            .unwrap()
+            .shows("slack", None)
+    );
     session.reply(answer("done"));
 
     // The person's own prompt to the child changes nothing.

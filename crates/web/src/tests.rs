@@ -3965,7 +3965,7 @@ fn an_uploaded_file_is_attached_detached_and_sent_with_the_prompt() {
     assert!(answer["state"].get("uploading").is_none());
     assert_eq!(
         answer["state"]["attachments"],
-        json!([{"id": "a".repeat(64), "name": "shot.png", "kind": "media", "bytes": 4096}])
+        json!([{"slot": 1, "id": "a".repeat(64), "name": "shot.png", "kind": "media", "bytes": 4096}])
     );
 
     let answer = page.act(json!({"type": "start_upload", "session": SESSION, "name": "notes.txt"}));
@@ -3977,14 +3977,15 @@ fn an_uploaded_file_is_attached_detached_and_sent_with_the_prompt() {
         session: SESSION.into(),
         file: notes.clone(),
     });
+    assert_eq!(answer["state"]["attachments"][1]["slot"], json!(2));
     assert_eq!(answer["state"]["attachments"][1]["kind"], "text");
     assert_eq!(answer["state"]["attachments"][1]["bytes"], json!(12));
 
     // The person takes the image back out: the prompt carries the notes alone.
-    let answer = page.act(json!({"type": "detach", "session": SESSION, "id": image.id}));
+    let answer = page.act(json!({"type": "detach", "session": SESSION, "slot": 1, "id": image.id}));
     assert_eq!(
         answer["state"]["attachments"],
-        json!([{"id": "b".repeat(64), "name": "notes.txt", "kind": "text", "bytes": 12}])
+        json!([{"slot": 2, "id": "b".repeat(64), "name": "notes.txt", "kind": "text", "bytes": 12}])
     );
 
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": "read this"}));
@@ -4014,13 +4015,7 @@ fn a_prompt_refused_for_its_words_keeps_the_files_the_person_attached() {
         file: uploaded("a", "shot.png", UploadedKind::Media, 10),
     });
 
-    // No words: nothing is sent, and the file is still the person's.
-    let empty = page.act(json!({"type": "send", "session": SESSION, "text": "  "}));
-    assert!(sent(&empty, "prompt").is_empty());
-    assert_eq!(empty["state"]["notice"], "not sent: nothing was written");
-    assert_eq!(empty["state"]["attachments"][0]["name"], "shot.png");
-
-    // Too many words: the same.
+    // Too many words: nothing is sent, and the file is still the person's.
     let long = "x".repeat(PROMPT_LIMIT + 1);
     let oversized = page.act(json!({"type": "send", "session": SESSION, "text": long}));
     assert!(sent(&oversized, "prompt").is_empty());
@@ -4030,9 +4025,17 @@ fn a_prompt_refused_for_its_words_keeps_the_files_the_person_attached() {
     );
     assert_eq!(oversized["state"]["attachments"][0]["name"], "shot.png");
 
-    // A prompt that is taken is the one that takes them.
-    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
+    // Media-only prompt (blank text with attached file) is allowed and takes the file.
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "  "}));
+    assert_eq!(sent(&answer, "prompt").len(), 1);
+    assert_eq!(sent(&answer, "prompt")[0]["text"], "");
     assert_eq!(sent(&answer, "prompt")[0]["files"][0]["name"], "shot.png");
+    assert!(answer["state"].get("attachments").is_none());
+
+    // Blank text with no files attached is still refused.
+    let empty = page.act(json!({"type": "send", "session": SESSION, "text": "  "}));
+    assert!(sent(&empty, "prompt").is_empty());
+    assert_eq!(empty["state"]["notice"], "not sent: nothing was written");
 }
 
 #[test]
@@ -4281,6 +4284,122 @@ fn a_cancelled_upload_releases_the_slot_so_sending_unblocks() {
 
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
     assert_eq!(sent(&answer, "prompt").len(), 1);
+}
+
+#[test]
+fn a_refused_prompt_restores_its_attached_files_in_order() {
+    use lh_session::protocol::WireError;
+
+    let mut page = page([started(1)]);
+    for (hex, name) in [("a", "first.png"), ("b", "second.png")] {
+        let start = page.act(json!({"type": "start_upload", "session": SESSION, "name": name}));
+        let tag = start["upload_tag"].as_u64().expect("upload tag");
+        page.down(&Down::Uploaded {
+            tag,
+            session: SESSION.into(),
+            file: uploaded(hex, name, UploadedKind::Media, 10),
+        });
+    }
+
+    let sent_prompt = page.act(json!({"type": "send", "session": SESSION, "text": "compare"}));
+    assert!(sent_prompt["state"].get("attachments").is_none());
+    let prompt_tag = sent(&sent_prompt, "prompt")[0]["tag"]
+        .as_u64()
+        .expect("prompt tag");
+
+    let refused = page.down(&Down::Failed {
+        tag: prompt_tag,
+        error: WireError::new("UnsupportedMedia", "this model does not read images", None),
+    });
+    assert_eq!(
+        refused["refused"],
+        json!({"session": SESSION, "text": "compare"})
+    );
+    let names: Vec<_> = refused["state"]["attachments"]
+        .as_array()
+        .expect("restored attachments")
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["first.png", "second.png"]);
+}
+
+#[test]
+fn a_withdrawn_prompt_restores_both_text_and_attached_files() {
+    use lh_core::media::{Kind, Media};
+
+    let mut page = Page::new();
+    let mut item = accepted(CLIENT, 9, "check this");
+    item.files.push(Media {
+        sha256: "c".repeat(64),
+        kind: Kind::Png,
+        name: Some("screen.png".into()),
+        bytes: 2048,
+        width: 100,
+        height: 100,
+    });
+    let mut glance = Glance::default();
+    glance.queue.push(item);
+    reach_head(&mut page, glance, Some(status_of(Phase::Thinking)));
+
+    let withdraw = run(&mut page, "withdraw", None);
+    assert_eq!(sent(&withdraw, "withdraw")[0]["inputs"], json!([9]));
+
+    let answer = page.down(&record(0, Record::Withdrawn { inputs: vec![9] }));
+    assert_eq!(
+        answer["withdrawn"],
+        json!({"session": SESSION, "text": "check this"})
+    );
+    assert_eq!(
+        answer["state"]["attachments"],
+        json!([{
+            "slot": 1,
+            "id": "c".repeat(64),
+            "name": "screen.png",
+            "kind": "media",
+            "bytes": 2048,
+        }])
+    );
+}
+
+#[test]
+fn detaching_a_duplicate_file_by_slot_keeps_the_other_copy() {
+    let mut page = page([started(1)]);
+    for name in ["shot.png", "shot-2.png"] {
+        let start = page.act(json!({"type": "start_upload", "session": SESSION, "name": name}));
+        let tag = start["upload_tag"].as_u64().expect("upload tag");
+        page.down(&Down::Uploaded {
+            tag,
+            session: SESSION.into(),
+            file: uploaded("a", name, UploadedKind::Media, 100),
+        });
+    }
+
+    // Detaching slot 2 leaves slot 1 intact even though both share the same SHA-256 id.
+    let after = page.act(json!({"type": "detach", "session": SESSION, "slot": 2}));
+    let attachments = after["state"]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["slot"], json!(1));
+    assert_eq!(attachments[0]["name"], "shot.png");
+}
+
+#[test]
+fn a_connection_lost_keeps_staged_attachments_and_drops_in_flight() {
+    let mut page = page([started(1)]);
+    let start1 = page.act(json!({"type": "start_upload", "session": SESSION, "name": "done.png"}));
+    let tag1 = start1["upload_tag"].as_u64().expect("upload tag");
+    page.down(&Down::Uploaded {
+        tag: tag1,
+        session: SESSION.into(),
+        file: uploaded("a", "done.png", UploadedKind::Media, 50),
+    });
+
+    let _start2 = page.act(json!({"type": "start_upload", "session": SESSION, "name": "mid.png"}));
+    let lost = page.act(json!({"type": "lost"}));
+    assert!(lost["state"].get("uploading").is_none());
+    let attachments = lost["state"]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["name"], "done.png");
 }
 
 #[test]

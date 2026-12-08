@@ -82,6 +82,12 @@ pub enum Action {
     Switch(&'static str),
     /// Name a file of a mount in the draft, to send along with it.
     Load,
+    /// Paste an image, file, or text from the local clipboard.
+    Paste,
+    /// Attach a local file from the client machine to the prompt.
+    Attach,
+    /// Remove an attached file from the prompt.
+    Detach,
     /// Put a prompt written before in the draft.
     Recall,
 
@@ -323,6 +329,27 @@ pub static COMMANDS: &[Command] = &[
         "load",
         "send a file of a mount along with the prompt: @ in a draft",
         Action::Load,
+        Argument::None,
+        &[],
+    ),
+    named(
+        "paste",
+        "paste an image, file, or text from the clipboard",
+        Action::Paste,
+        Argument::None,
+        &[(C, "ctrl+v")],
+    ),
+    named(
+        "attach",
+        "attach a local file to the prompt",
+        Action::Attach,
+        Argument::Text,
+        &[],
+    ),
+    named(
+        "detach",
+        "remove an attached file from the prompt",
+        Action::Detach,
         Argument::None,
         &[],
     ),

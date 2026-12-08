@@ -83,14 +83,7 @@ impl App {
         // be mentioned.
         self.along.files = files.into_iter().filter(Loadable::spelled).collect();
 
-        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Load { .. });
-
-        if let Some(stage) = self.menus.iter_mut().find(asks) {
-            stage.menu.relist(
-                items(&self.along.files),
-                |a, b| matches!((a, b), (Choice::File(a), Choice::File(b)) if a == b),
-            );
-        }
+        self.refresh_load();
 
         if std::mem::take(&mut self.along.waits) {
             self.act(Action::Send, intents);
@@ -98,12 +91,42 @@ impl App {
         true
     }
 
+    /// Refreshes any open `@` / load menu with current mount files and staged
+    /// attachments.
+    pub(super) fn refresh_load(&mut self) {
+        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Load { .. });
+        let combined = self.load_items();
+
+        if let Some(stage) = self.menus.iter_mut().find(asks) {
+            stage.menu.relist(combined, |a, b| match (a, b) {
+                (Choice::File(a), Choice::File(b)) => a == b,
+                (Choice::Attached(a), Choice::Attached(b)) => a == b,
+                _ => false,
+            });
+        }
+    }
+
+    fn load_items(&self) -> Vec<crate::menu::Item<Choice>> {
+        let mut list = items(&self.along.files);
+        for staged in self.tray.staged(&self.view.session) {
+            let aside = super::attachments::format_bytes(staged.file.bytes);
+            list.push(menus::item(
+                &staged.file.name,
+                "attached file",
+                aside,
+                Choice::Attached(staged.file.name.clone()),
+            ));
+        }
+        list
+    }
+
     /// The sigil was typed in the draft. Where it begins a word and there
-    /// are files, it asks for one, and says so.
+    /// are mount files or staged attachments, it asks for one, and says so.
     pub(super) fn mention(&mut self, intents: &mut Vec<Intent>) -> bool {
         let begins = self.view.composer.begins_word();
+        let has_staged = !self.tray.staged(&self.view.session).is_empty();
 
-        if !begins || self.along.files.is_empty() {
+        if !begins || (self.along.files.is_empty() && !has_staged) {
             return false;
         }
 
@@ -117,12 +140,13 @@ impl App {
     }
 
     fn open_load(&mut self, inline: bool, intents: &mut Vec<Intent>) {
-        if self.along.files.is_empty() {
+        let list = self.load_items();
+        if list.is_empty() {
             return self.tell("no mount of the profile holds a file to send along".into());
         }
 
         self.menus.push(Stage {
-            menu: Menu::new("send along · a file of a mount", items(&self.along.files)),
+            menu: Menu::new("send along · a file of a mount", list),
             kind: StageKind::Load { inline },
         });
 
