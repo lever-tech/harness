@@ -167,6 +167,19 @@ pub(super) const BUNDLED: &[Asset] = &[
     ),
 ];
 
+/// What a home screen is installed from, and so what a public mount answers
+/// without a credential: the manifest, without which there is nothing to
+/// install, the icons it names, and the touch icon a page saved to a home
+/// screen is drawn with. Each is an exact path inside the mount, and none of
+/// them says anything about a person.
+pub(super) const HOME_SCREEN: &[&str] = &[
+    "/manifest.webmanifest",
+    "/icons/icon-192.png",
+    "/icons/icon-512.png",
+    "/icons/maskable-512.png",
+    "/icons/apple-touch-icon.png",
+];
+
 /// What `path` is among `assets`, with what this request's answer says besides
 /// the asset's own type and policy.
 pub(super) fn answer(
@@ -283,7 +296,8 @@ mod tests {
 
     /// Everything the manifest and the page name for a home screen is served,
     /// under a path relative to the page, so a server mounted under a prefix
-    /// installs too.
+    /// installs too — and that whole list, and no other file, is what a public
+    /// mount answers to a request that carries no credential.
     #[cfg(feature = "web")]
     #[test]
     fn what_a_home_screen_installs_is_bundled() {
@@ -296,6 +310,21 @@ mod tests {
 
         assert_eq!(manifest["start_url"], "./?new");
         assert_eq!(manifest["display"], "standalone");
+
+        // An installed app is its start URL, which is inside the mount it was
+        // served from. An `id` is resolved against the origin instead, which
+        // puts the app at the host's root and outside that mount.
+        let id = manifest.get("id");
+
+        assert!(
+            id.is_none(),
+            "no id, so the app is where its start URL is: {id:?}"
+        );
+
+        // What an install sheet says under the name.
+        let description = manifest["description"].as_str().expect("a description");
+
+        assert!(!description.is_empty(), "an install says what it is for");
 
         let icons = manifest["icons"].as_array().expect("icons");
         let sizes: Vec<&str> = icons
@@ -327,6 +356,39 @@ mod tests {
                 "the page links {href}"
             );
             assert!(served(&format!("/{href}")), "{href} is served");
+        }
+
+        // What an install asks for, as the page and the manifest name it: the
+        // manifest first, without which there is nothing to install, then the
+        // touch icon the page links, then every icon the manifest carries.
+        let mut named: Vec<String> = vec![
+            "/manifest.webmanifest".to_owned(),
+            "/icons/apple-touch-icon.png".to_owned(),
+        ];
+
+        named.extend(
+            icons
+                .iter()
+                .map(|icon| format!("/{}", icon["src"].as_str().expect("a src"))),
+        );
+
+        // One list, both ways: a file an install asks for that is not among
+        // what a public mount answers is a home screen that draws nothing, and
+        // a file it answers that no install asks for is served to whoever asks
+        // for it.
+        for path in &named {
+            assert!(served(path), "{path} is served");
+            assert!(
+                HOME_SCREEN.contains(&path.as_str()),
+                "{path} is answered without a credential"
+            );
+        }
+
+        for path in HOME_SCREEN {
+            assert!(
+                named.iter().any(|entry| entry.as_str() == *path),
+                "{path} is asked for by an install"
+            );
         }
     }
 

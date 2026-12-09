@@ -691,7 +691,10 @@ impl Served {
     /// asks without a credential. The order is the security property: the key
     /// in the path, then a program's bearer, which is never ambient, then a
     /// device's cookie, which is, and so is refused on a request another site
-    /// had the browser make.
+    /// had the browser make. The files a home screen is installed from are
+    /// bundled with this server and say nothing about anyone, so a GET or a
+    /// HEAD of one is answered without a credential, between the key and the
+    /// bearer.
     fn admit<'a>(&self, request: &'a http::Request) -> Option<&'a str> {
         // A socket is keyless as it always was: the proxy in front of it is
         // the admission, and this server adds none.
@@ -707,6 +710,21 @@ impl Served {
         // outside the key is simply not there, as it always was.
         if self.pairing().is_none() {
             return Some("");
+        }
+
+        // The files a home screen is drawn with and installed from are static,
+        // bundled with this server, and say nothing about anyone. A GET or a
+        // HEAD of one is answered whether or not it carries a credential, so
+        // an install that asks with none is not turned away. Every other path,
+        // and every other method, is still a credential's.
+        if matches!(request.method.as_str(), "GET" | "HEAD") {
+            let home = self
+                .inside(&request.path)
+                .filter(|path| assets::HOME_SCREEN.contains(path));
+
+            if let Some(home) = home {
+                return Some(home);
+            }
         }
 
         // A bearer that is present and does not verify is never tried again as
@@ -1963,6 +1981,117 @@ mod tests {
         assert!(!paired(&format!("Cookie: lh_device={cookie}\r\n")));
         assert!(!paired(&format!("Cookie: other=1; lh_device={cookie}\r\n")));
         assert!(paired("Cookie: lh_device=nonsense\r\n"));
+    }
+
+    /// A public mount answers a GET or a HEAD of each of a home screen's files
+    /// with no cookie and no bearer, and everything else it serves still wants
+    /// one.
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_home_screen_is_answered_without_a_credential() {
+        let (_state, served) = paired("/k", "https://lh.example.com");
+        let send = |line: &str, more: &str| {
+            ask(
+                &served,
+                &format!("{line} HTTP/1.1\r\nHost: h\r\n{more}\r\n"),
+            )
+        };
+
+        // Each of the install's files, with the type it is read as: what a
+        // browser asks for, whether or not the list of them has drifted.
+        let files = [
+            ("/manifest.webmanifest", "application/manifest+json"),
+            ("/icons/icon-192.png", "image/png"),
+            ("/icons/icon-512.png", "image/png"),
+            ("/icons/maskable-512.png", "image/png"),
+            ("/icons/apple-touch-icon.png", "image/png"),
+        ];
+        let names: Vec<&str> = files.iter().map(|(path, _)| *path).collect();
+
+        assert_eq!(
+            assets::HOME_SCREEN,
+            names,
+            "the files an install asks for are the ones a public mount answers"
+        );
+
+        // The files are bytes: the head is read as words, and the body as the
+        // bytes it is, never as text.
+        for (path, kind) in files {
+            let answered = send(&format!("GET {path}"), "");
+            let (head, body) = split(&answered);
+            let head = words(head);
+
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{path}: {head}");
+            assert!(
+                head.contains(&format!("content-type: {kind}\r\n")),
+                "{path}: {head}"
+            );
+            assert!(!body.is_empty(), "{path} is answered whole");
+        }
+
+        // A head asks what a get would be answered with, and is sent that
+        // answer's head alone.
+        let answered = send("HEAD /manifest.webmanifest", "");
+        let (head, body) = split(&answered);
+        let head = words(head);
+
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("content-length: "), "{head}");
+        assert!(body.is_empty(), "a head carries no body: {body:?}");
+
+        // Everything else is still a credential's, and so is every method of
+        // these files but a get or a head.
+        let mine = [
+            ("GET /", ""),
+            ("GET /?new", ""),
+            ("GET /web.mjs", ""),
+            ("GET /api/preferences", ""),
+            ("PUT /manifest.webmanifest", "Content-Length: 0\r\n"),
+            ("POST /icons/icon-192.png", "Content-Length: 0\r\n"),
+            ("GET /icons/icon-999.png", ""),
+        ];
+
+        for (line, more) in mine {
+            let answered = send(line, more);
+            let (head, _) = split(&answered);
+
+            assert!(
+                words(head).starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "{line}: {}",
+                words(head)
+            );
+        }
+    }
+
+    /// Under a public address with a path of its own, the install's files
+    /// answer inside that mount and nowhere else: a path outside it is not
+    /// this server's to serve at all.
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_home_screen_is_inside_the_mount_its_page_is_under() {
+        let (_state, served) = paired("/k", "https://lh.example.com/workspace/");
+        let status = |path: &str| {
+            let answered = ask(&served, &format!("GET {path} HTTP/1.1\r\nHost: h\r\n\r\n"));
+            let (head, _) = split(&answered);
+
+            words(head).to_owned()
+        };
+
+        for path in ["/manifest.webmanifest", "/icons/icon-192.png"] {
+            let inside = status(&format!("/workspace{path}"));
+
+            assert!(
+                inside.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{path} in the mount: {inside}"
+            );
+
+            let outside = status(path);
+
+            assert!(
+                outside.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "{path} out of the mount: {outside}"
+            );
+        }
     }
 
     #[test]
