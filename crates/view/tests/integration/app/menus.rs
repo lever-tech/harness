@@ -332,8 +332,8 @@ fn help_lists_every_key_by_where_it_is_one() {
     kind(&mut app, "question deny");
     let left = listed(&mut app);
     assert_eq!(left.len(), 2);
-    assert!(left[0].starts_with("n  deny") && left[0].ends_with("at a question"));
-    assert!(left[1].starts_with("e  deny"));
+    assert!(left[0].starts_with("e  deny"));
+    assert!(left[1].starts_with("n  deny") && left[1].ends_with("at a question"));
 
     // Help only informs: pressing Enter does nothing and leaves Help open.
     assert!(enter(&mut app).is_empty());

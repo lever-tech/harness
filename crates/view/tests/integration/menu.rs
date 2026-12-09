@@ -53,14 +53,15 @@ fn listed<T>(menu: &mut Menu<T>) -> Vec<String> {
 }
 
 #[test]
-fn typing_leaves_what_holds_every_word_and_names_that_begin_with_it_first() {
+fn typing_leaves_what_holds_every_word_and_stands_the_best_against_the_query() {
     let mut menu = commands();
     assert_eq!(listed(&mut menu), ["stop", "compact", "name", "effort"]);
     assert_eq!(menu.chosen(), Some(&"stop"));
 
-    // `name` begins with it; the others only hold it.
+    // `name` begins with it, so it stands against the query; the others
+    // only hold it, above it.
     kind(&mut menu, "N");
-    assert_eq!(listed(&mut menu), ["name", "stop", "compact", "effort"]);
+    assert_eq!(listed(&mut menu), ["effort", "compact", "stop", "name"]);
     assert_eq!(menu.chosen(), Some(&"name"));
 
     kind(&mut menu, "ow the");
@@ -127,40 +128,42 @@ fn the_list_stands_over_the_border_and_the_query_with_the_cursor_in_sight() {
     assert_eq!(
         text,
         [
-            "stop     stop the turn            ctrl+c",
             "compact  summarize the context now",
-            "─ commands ─────────────────────── 1/3 ─",
+            "stop     stop the turn            ctrl+c",
+            "─ commands ─────────────────────── 3/3 ─",
             "s",
         ]
     );
     assert_eq!(caret, Some((3, 1)));
 
     // The row the cursor is on stands on the ground of the selection, as a
-    // row of the history does; the others do not.
+    // row of the history does; the others do not. It is the best of them,
+    // against the border.
     let chosen = |line: &Line| line.paper == Some(Style::Selection);
-    assert!(chosen(&lines[0]) && !chosen(&lines[1]));
+    assert!(chosen(&lines[1]) && !chosen(&lines[0]));
     assert!(
-        lines[0]
+        lines[1]
             .spans
             .iter()
             .all(|span| span.style == Style::Selection)
     );
 
-    // Two rows of list: stepping past them scrolls, and back again.
-    menu.step(Way::On);
-    menu.step(Way::On);
+    // Two rows of list: stepping up past them scrolls toward the weaker
+    // matches, and back down brings the best against the query again.
+    menu.step(Way::Back);
+    menu.step(Way::Back);
     let (lines, _) = menu.screen(40, 4, None);
-    assert!(lines[0].text().starts_with("compact") && lines[1].text().starts_with("name"));
-    assert!(chosen(&lines[1]));
+    assert!(lines[0].text().starts_with("name") && lines[1].text().starts_with("compact"));
+    assert!(chosen(&lines[0]));
 
-    menu.step(Way::Back);
-    menu.step(Way::Back);
+    menu.step(Way::On);
+    menu.step(Way::On);
     let (lines, _) = menu.screen(40, 4, None);
-    assert!(lines[0].text().starts_with("stop") && chosen(&lines[0]));
+    assert!(lines[1].text().starts_with("stop") && chosen(&lines[1]));
 
     // Too narrow for the aside, it is the aside that gives way.
     let (lines, _) = menu.screen(24, 4, None);
-    assert_eq!(lines[0].text(), "stop     stop the turn");
+    assert_eq!(lines[1].text(), "stop     stop the turn");
 }
 
 #[test]
@@ -291,10 +294,11 @@ fn the_border_counts_matches_and_tracks_the_cursor() {
     menu.step(Way::On);
     assert!(border(&mut menu, 40).ends_with(" 2/4 ─"));
 
-    // Narrowing updates the denominator and resets the cursor to 1.
+    // Narrowing updates the denominator, and the cursor stands on the
+    // best of them, against the query: the last.
     kind(&mut menu, "s");
-    assert!(border(&mut menu, 40).ends_with(" 1/3 ─"));
-    menu.step(Way::On);
+    assert!(border(&mut menu, 40).ends_with(" 3/3 ─"));
+    menu.step(Way::Back);
     assert!(border(&mut menu, 40).ends_with(" 2/3 ─"));
 
     // Zero matches shows 0/{total}.
