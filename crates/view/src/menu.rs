@@ -7,7 +7,8 @@
 //! screen. A tree can fold under its chevrons, and the arrows go out of a
 //! row's branch or in under what it holds; a query searches the whole tree
 //! and lists its matches directly, the best against it at the foot of the
-//! list, where the arrows stay the query's own.
+//! list, where the arrows stay the query's own. The cursor opens at the
+//! foot of the list and is browsed upward from there.
 use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
 use lh_front::{Line, keys::Key, line::Style, width::columns};
 use std::collections::BTreeSet;
@@ -444,7 +445,8 @@ impl<T> Menu<T> {
     /// An item is left when it holds every word typed, whatever the case.
     /// Those whose name begins with the first word stand last, against the
     /// query; the order is otherwise the one given, above them. Nothing
-    /// typed lists the tree as it stands, the first row chosen.
+    /// typed lists the tree as it stands. Either way the cursor stands at
+    /// the foot of the list, against the query.
     fn filter(&mut self) {
         let query = self.query.text().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
@@ -468,11 +470,7 @@ impl<T> Menu<T> {
         }
 
         self.left = self.shown(begins);
-        self.at = if self.whole() {
-            0
-        } else {
-            self.left.len().saturating_sub(1)
-        };
+        self.at = self.left.len().saturating_sub(1);
         self.top = 0;
         self.shown = 0;
     }
@@ -560,6 +558,16 @@ impl<T> Menu<T> {
         self.top = self.top.min(self.at);
         if room > 0 && self.at >= self.top + room {
             self.top = self.at + 1 - room;
+        }
+
+        // A room grown again leaves no blanks above a list that stands near
+        // its end: its last rows fill the room, and the cursor is among
+        // them, for it stands at or under their first.
+        if room > 0 {
+            let last = self.left.len().saturating_sub(room);
+            if self.at >= last && self.top > last {
+                self.top = last;
+            }
         }
 
         // The column what an item is begins in, after its name and what
@@ -763,10 +771,11 @@ mod tests {
         };
         let items = || vec![item("alpha", 1), item("azure", 2), item("beta", 3)];
 
-        // Nothing typed: the list stands as it was given, the first chosen.
+        // Nothing typed: the list stands as it was given, the last chosen,
+        // at the foot against the query.
         let mut plain = Menu::new("pick", items());
         let (lines, _) = plain.screen(40, 10, None);
-        assert_eq!(plain.chosen(), Some(&1));
+        assert_eq!(plain.chosen(), Some(&3));
         assert!(lines[5].text().starts_with("alpha"));
         assert!(lines[7].text().starts_with("beta"));
         assert!(lines[8].text().starts_with('─'));
