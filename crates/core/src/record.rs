@@ -78,7 +78,8 @@ pub struct PolicyRecord {
     pub agent: Option<String>,
     pub decision: Option<Action>,
     /// The layer that decided, as the grant in force numbers it: 0 is the
-    /// session's own, and each one after it is nearer the root.
+    /// session's own, and the only one that decides. A log written before
+    /// the layers above stopped voting may name a deeper one.
     #[serde(default, skip_serializing_if = "is_own")]
     pub layer: u32,
     /// The number from 1 of that layer's rule that decided, if one did.

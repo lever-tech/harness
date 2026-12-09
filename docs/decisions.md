@@ -230,10 +230,12 @@ aligned with goals and values." [D-50]
 
 ### Why keep authority in layers?
 
-- Each authority layer answers independently and the strictest verdict wins.
-  This avoids regex algebra and keeps a root profile readable as a ceiling;
-  an explicitly wide edge drops only the layer that permits it, never the
-  tree’s shared limits. [D-30; crates/core/src/grant.rs]
+- A session’s own layer answers alone: its profile is the whole statement of
+  what it may do, and no ancestor’s profile can narrow or widen it. This
+  avoids regex algebra and keeps every session readable on its own terms; a
+  parent decides only whether it may be started at all, and the tree’s
+  `auto`, `running` and `attended` cross every edge. [D-30;
+  crates/core/src/grant.rs]
 - Stop reaches the whole tree on its first use. Turn-specific ownership and
   a second escalation stage add distinctions nobody requested; the accepted
   cost is also stopping a person’s work in a child. [D-30]

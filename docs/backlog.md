@@ -82,10 +82,6 @@ the research files and commit messages can point at it.
   A group's elapsed span lacks recorded offsets on messages and calls.
   Add those facts before deriving a span; `crates/session/src/record.rs`
   has no such offsets. This is a log-format change, not a rendering guess.
-- X24 — Advertise granted mounts
-  The first shell's description still names the profile's mounts, not the
-  grant's subset. Choose a frame-update rule before pruning it;
-  `crates/config/src/settings.rs::frame_with_tools` builds the description.
 - X113 — Invalid names in a reply
   Within one reply an invalid call can take a stored name while the list
   still shows its old value. Reconcile reservation and listing without

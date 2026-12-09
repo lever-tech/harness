@@ -1387,9 +1387,10 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
         "[`agent` profiles from now on: cheap (Fast triage), strong (Deep reasoning)]"
     );
 
-    // A carved child whose grant omits a profile never leaks its description.
+    // A carved child speaks of the profiles its own layer names, and of no
+    // other: the layer of the parent it was carved from adds none.
     let mut carved = auto();
-    carved.grant.layers[0].agents = ["cheap".into(), "strong".into()].into();
+    carved.grant.layers[0].agents = ["cheap".into()].into();
     carved.grant.layers.push(lh_core::grant::Layer {
         profile: "parent".into(),
         agents: ["strong".into()].into(),
@@ -1401,8 +1402,8 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
         SettingsChange {
             agent_descriptions: Some(
                 [
-                    ("cheap".into(), "Secret".into()),
-                    ("strong".into(), "Allowed".into()),
+                    ("cheap".into(), "Mine".into()),
+                    ("strong".into(), "Theirs".into()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1412,14 +1413,45 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
     );
     let note = child.machine.state().note().unwrap();
     assert!(
-        note.contains("[`agent` profiles: strong (Allowed)]"),
+        note.contains("[`agent` profiles: cheap (Mine)]"),
         "{note}"
     );
-    assert!(!note.contains("Secret"), "{note}");
+    assert!(!note.contains("Theirs"), "{note}");
+
+    // And the same the other way around: it is the own layer's names that
+    // are spoken of, whichever names the layer above it has.
+    let mut swapped = auto();
+    swapped.grant.layers[0].agents = ["strong".into()].into();
+    swapped.grant.layers.push(lh_core::grant::Layer {
+        profile: "parent".into(),
+        agents: ["cheap".into()].into(),
+        ..Default::default()
+    });
+    let mut child = Session::new(swapped);
+    change(
+        &mut child,
+        SettingsChange {
+            agent_descriptions: Some(
+                [
+                    ("cheap".into(), "Mine".into()),
+                    ("strong".into(), "Theirs".into()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..SettingsChange::default()
+        },
+    );
+    let note = child.machine.state().note().unwrap();
+    assert!(
+        note.contains("[`agent` profiles: strong (Theirs)]"),
+        "{note}"
+    );
+    assert!(!note.contains("Mine"), "{note}");
 }
 
 #[test]
-fn narrowing_a_childs_grant_mid_turn_prunes_deferred_switches_without_faulting() {
+fn a_parents_grant_prunes_no_switch_mid_turn_and_the_childs_own_does() {
     use lh_core::{
         grant::Grant,
         record::{Dispatch, InputOrigin},
@@ -1433,12 +1465,13 @@ fn narrowing_a_childs_grant_mid_turn_prunes_deferred_switches_without_faulting()
     let mut session = Session::new(cfg);
     session.prompt("busy");
 
-    // Stage two switches while busy: one stays held, one will be dropped.
+    // Stage two switches while busy: both are held for the next step.
     change(&mut session, switched("agent", "helper", false));
     change(&mut session, switched("agent", "extra", false));
     assert_eq!(session.machine.runtime().pending.switches.len(), 2);
 
-    // Parent sends a prompt carrying a narrowed grant that only holds `helper`.
+    // A parent sends a prompt carrying a grant that only holds `helper`: its
+    // profile is the parent's, so both switches the child staged stay.
     let mut parent_grant = Grant::default();
     parent_grant.layers[0].profile = "parent".into();
     parent_grant.layers[0].agents.insert("default".into());
@@ -1461,7 +1494,25 @@ fn narrowing_a_childs_grant_mid_turn_prunes_deferred_switches_without_faulting()
         grant: Some(Box::new(parent_grant)),
     });
 
-    // `extra` is pruned immediately from pending switches while `helper` stays.
+    assert_eq!(
+        session.machine.runtime().pending.switches.len(),
+        2,
+        "the parent's profile is not the child's"
+    );
+    assert!(session.machine.fault().is_none());
+
+    // The child's own profile drops `extra`: that switch is pruned, and
+    // `helper` stays.
+    let mut narrowed = auto();
+    narrowed.grant.layers[0].agents.insert("helper".into());
+    change(
+        &mut session,
+        SettingsChange {
+            config: Some(narrowed),
+            ..SettingsChange::default()
+        },
+    );
+
     let pending_switches = &session.machine.runtime().pending.switches;
     assert_eq!(pending_switches.len(), 1);
     assert_eq!(pending_switches[0].name, "helper");
