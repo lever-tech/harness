@@ -31,8 +31,10 @@ pub struct ShellSpec {
     pub env: BTreeMap<String, String>,
     /// The file that replaces the tool's own description.
     pub description: Option<PathBuf>,
-    /// The deadline of a call that names none.
-    pub timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
+    /// The deadline of a call that names none (`0` for no limit).
+    pub timeout_s: Int<0, { lh_core::conversation::TIMEOUT_LIMIT }>,
+    /// The longest timeout a call may ask for (`0` for no limit).
+    pub max_timeout_s: Int<0, { lh_core::conversation::TIMEOUT_LIMIT }>,
     /// The output a call's model reads at most.
     pub output_bytes: Int<1024, 1_048_576>,
 }
@@ -52,10 +54,22 @@ impl ShellSpec {
             env: BTreeMap::new(),
             description: None,
             timeout_s: Int(lh_core::argv::SHELL_TIMEOUT_S),
+            max_timeout_s: Int(lh_core::conversation::TIMEOUT_LIMIT),
             output_bytes: Int(lh_core::argv::SHELL_OUTPUT_BYTES),
         }
     }
 }
+/// Opt-in per-tool-result status footer (off by default).
+/// Renders `template` with harness metrics, runs `command` with metrics JSON
+/// on stdin, or both.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MeterSpec {
+    pub template: Option<String>,
+    pub command: Option<Argv>,
+    pub timeout_s: Int<1, 30>,
+    pub max_bytes: Int<64, 4096>,
+}
+
 /// A host directory the person sends files of; the model reads it too
 /// unless it is private.
 #[derive(Clone, Debug, PartialEq, Eq)]

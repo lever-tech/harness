@@ -1,0 +1,200 @@
+//! Usage, cost, cache, latency, and speed analytics across sessions (`lh stats`).
+//!
+//! Shared by CLI (`lh stats`), `lh serve` (`GET /api/stats`), and TUI (`/stats`).
+use super::{Invocation, invalid, state_dir};
+use lh_core::{
+    error::{Error, Fact, Result},
+    record::Purpose,
+};
+use lh_host::output;
+use lh_session::{
+    record::Record,
+    stats::{
+        Aggregator, AttemptRow, GroupBy, StatsFilter, StatsReport, parse_time_bound, render_text,
+    },
+};
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Write},
+    path::Path,
+};
+
+const MAX_AGENT_DEPTH: usize = 16;
+
+pub(crate) fn now_ms() -> u64 {
+    lh_host::clock::Clock::default().wall_ms()
+}
+
+pub(crate) fn parse_purpose(text: &str) -> std::result::Result<Purpose, String> {
+    match text {
+        "reply" => Ok(Purpose::Reply),
+        "summary" => Ok(Purpose::Summary),
+        "warm" => Ok(Purpose::Warm),
+        other => Err(format!(
+            "unknown purpose {other:?}; expected reply, summary, or warm"
+        )),
+    }
+}
+
+/// Scans session logs under `state_dir` (active and optionally archived,
+/// including nested child agents) and produces one `StatsReport`.
+pub(crate) fn collect(
+    state_dir: &Path,
+    filter: StatsFilter,
+    include_archived: bool,
+    emit_row: &mut dyn FnMut(&AttemptRow),
+) -> Result<StatsReport> {
+    let mut agg = Aggregator::new(filter);
+    let mut roots = vec![state_dir.join("sessions")];
+    if include_archived {
+        roots.push(state_dir.join("archive"));
+    }
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            scan_session(&entry.path(), &id, 0, &mut agg, emit_row);
+        }
+    }
+    Ok(agg.finish())
+}
+
+fn scan_session(
+    dir: &Path,
+    id: &str,
+    depth: usize,
+    agg: &mut Aggregator,
+    emit_row: &mut dyn FnMut(&AttemptRow),
+) {
+    let log_path = dir.join(lh_daemon::log::NAME);
+    if let Ok(file) = File::open(&log_path) {
+        let mut cursor = agg.session(id.to_owned());
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(record) = serde_json::from_str::<Record>(trimmed) {
+                        cursor.record(&record, emit_row);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    if depth >= MAX_AGENT_DEPTH {
+        return;
+    }
+    let agents_dir = dir.join("agents");
+    let Ok(entries) = fs::read_dir(&agents_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let child = entry.file_name().to_string_lossy().into_owned();
+        let child_id = format!("{id}/{child}");
+        scan_session(&entry.path(), &child_id, depth + 1, agg, emit_row);
+    }
+}
+
+pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let state = state_dir(invocation)?;
+    let now = now_ms();
+
+    let since_ms = match invocation.get("since") {
+        Some(text) => parse_time_bound(text, now, false)
+            .map_err(|reason| Error::new("InvalidArgument").with(Fact::Reason(reason)))?,
+        None => None,
+    };
+    let until_ms = match invocation.get("until") {
+        Some(text) => parse_time_bound(text, now, true)
+            .map_err(|reason| Error::new("InvalidArgument").with(Fact::Reason(reason)))?,
+        None => None,
+    };
+    let group_by = match invocation.get("group-by") {
+        Some(text) => GroupBy::parse(text)
+            .map_err(|reason| Error::new("InvalidArgument").with(Fact::Reason(reason)))?,
+        None => GroupBy::Model,
+    };
+    let purpose = match invocation.get("purpose") {
+        Some(text) => Some(
+            parse_purpose(text)
+                .map_err(|reason| Error::new("InvalidArgument").with(Fact::Reason(reason)))?,
+        ),
+        None => None,
+    };
+
+    let json_out = invocation.has("json");
+    let jsonl_out = invocation.has("jsonl");
+    if json_out && jsonl_out {
+        return Err(invalid("--json with --jsonl", Some(invocation.spec)));
+    }
+
+    let filter = StatsFilter {
+        since_ms,
+        until_ms,
+        model: invocation.get("model").map(str::to_owned),
+        provider: invocation.get("provider").map(str::to_owned),
+        profile: invocation.get("profile").map(str::to_owned),
+        purpose,
+        group_by,
+    };
+    let include_archived = !invocation.has("active-only");
+
+    if jsonl_out {
+        let mut write_err: Option<Error> = None;
+        let _ = collect(&state, filter, include_archived, &mut |row| {
+            if write_err.is_some() {
+                return;
+            }
+            match serde_json::to_string(row) {
+                Ok(line) => {
+                    if let Err(err) = writeln!(out, "{line}") {
+                        write_err = Some(Error::from(err));
+                    }
+                }
+                Err(err) => {
+                    write_err = Some(Error::new("InvalidJson").with(Fact::Reason(err.to_string())));
+                }
+            }
+        })?;
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        out.flush()?;
+        return Ok(0);
+    }
+
+    let report = collect(&state, filter, include_archived, &mut |_| {})?;
+    if json_out {
+        let value = serde_json::to_value(&report)
+            .map_err(|err| Error::new("InvalidJson").with(Fact::Reason(err.to_string())))?;
+        output::json(out, &value)?;
+    } else {
+        output::text(out, &render_text(&report))?;
+    }
+    Ok(0)
+}

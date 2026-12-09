@@ -162,6 +162,9 @@ impl App {
             Action::Help => {
                 self.menus.push(self.help());
             }
+            Action::Stats => {
+                intents.push(Intent::Stats(String::new()));
+            }
 
             Action::Move(way) => {
                 let has_items = self

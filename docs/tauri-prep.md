@@ -231,12 +231,7 @@ terminal can print beside the QR code the browser scans.
    machine can claim `tauri://localhost`, and is then answered as the app's page
    is. It reads only what a bearer it paired for admits, and without one it is
    answered `401` — which is what a program can already get by asking.
-4. **A body past `BODY_LIMIT` is answered without the origin**, since the head
-   was refused before it named one: the app sees a network error for an
-   attachment over 8 MiB instead of a `413`.
-5. **The server switcher UI is not built.** `link.mjs` keeps one token per
-   origin and `?server=` switches between them; the list a switcher needs is the
-   `lh.link.v1:*` keys `keep()` writes, and enumerating them is the one hook
-   left to add when the UI lands.
-6. **Notifications, backgrounding and a suspended stream** are not addressed
-   here; `docs/research/remote.md` keeps the phone qualification open.
+4. **Background push notifications** are not addressed here (`visibilitychange`,
+   `online`, and `pageshow` bfcache resume are wired for suspended streams, and
+   in-page `Notification` permission is in the palette); `docs/research/remote.md`
+   keeps full phone background qualification open.

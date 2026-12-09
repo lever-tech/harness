@@ -20,7 +20,10 @@ pub struct ShellCall {
     pub input: InputMode,
     /// Variables the command gets besides lh's own.
     pub env: BTreeMap<String, String>,
+    /// Deadline in seconds; `0` means no limit.
     pub timeout: u32,
+    /// Configured maximum timeout in seconds; `0` means no limit.
+    pub max_timeout: u32,
     /// Stdout is a file for the model to look at, and stderr the text.
     pub view: bool,
     /// What stdin reads: a stored output, an attachment or a mounted file;

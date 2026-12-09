@@ -23,6 +23,7 @@ fn start(session: &mut Session, command: &str) {
                 input: lh_core::argv::InputMode::Arg,
                 env: std::collections::BTreeMap::new(),
                 timeout: 1,
+                max_timeout: 86_400,
                 view: false,
                 load: None,
                 store: None,

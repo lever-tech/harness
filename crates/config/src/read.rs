@@ -1,8 +1,8 @@
 //! Resolve schema records into the consumer-facing settings; no host I/O.
 use crate::{
     layer::{
-        McpEntry, McpServer, McpTransport, McpWire, Mount, ServerName, ShellSpec, ToolDescriptions,
-        ToolPattern,
+        McpEntry, McpServer, McpTransport, McpWire, MeterSpec, Mount, ServerName, ShellSpec,
+        ToolDescriptions, ToolPattern,
     },
     prompts::Prompts,
     schema::{self, Record},
@@ -546,6 +546,7 @@ fn resolved(
             .unwrap_or(Int(MAX_RUNNING_AGENTS_DEFAULT)),
         tool_descriptions: tools(p, &mut paths)?,
         shells,
+        meter: meter(p, &mut paths)?,
         hidden: p.typed("hidden")?.unwrap_or(false),
         description,
         mcp: selected.entries,
@@ -687,8 +688,25 @@ fn shells(p: &Record<'_>, paths: &mut Paths) -> Result<Vec<ShellSpec>> {
         let env = env(p.tree, &record)?;
         let description = paths.optional(&record, "description")?;
         let timeout_s = record
-            .typed::<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>("timeout_s")?
+            .typed::<Int<0, { lh_core::conversation::TIMEOUT_LIMIT }>>("timeout_s")?
             .unwrap_or(Int(argv::SHELL_TIMEOUT_S));
+        let max_timeout_s = record
+            .typed::<Int<0, { lh_core::conversation::TIMEOUT_LIMIT }>>("max_timeout_s")?
+            .unwrap_or(Int(lh_core::conversation::TIMEOUT_LIMIT));
+        if max_timeout_s.0 > 0 && (timeout_s.0 == 0 || timeout_s.0 > max_timeout_s.0) {
+            let reason = format!(
+                "timeout_s must be 1 to {} when max_timeout_s is {}",
+                max_timeout_s.0, max_timeout_s.0
+            );
+            let where_at = record
+                .need("timeout_s")
+                .or_else(|_| record.need("max_timeout_s"))
+                .unwrap_or(at);
+            return Err(p
+                .tree
+                .fail(where_at, "InvalidConfig", &reason)
+                .field("timeout_s"));
+        }
         let output_bytes = record
             .typed::<Int<1024, 1_048_576>>("output_bytes")?
             .unwrap_or(Int(argv::SHELL_OUTPUT_BYTES));
@@ -704,6 +722,7 @@ fn shells(p: &Record<'_>, paths: &mut Paths) -> Result<Vec<ShellSpec>> {
             env,
             description,
             timeout_s,
+            max_timeout_s,
             output_bytes,
         });
     }
@@ -729,6 +748,58 @@ fn target(tree: &Tree, selection: &Record<'_>) -> Result<Option<String>> {
 
 /// What a shell's commands run through: its `command`, with a program
 /// written by path resolved through the file that wrote it.
+fn meter(p: &Record<'_>, paths: &mut Paths) -> Result<Option<MeterSpec>> {
+    let Some(at) = p.get("meter") else {
+        return Ok(None);
+    };
+    let record = Record::read(p.tree, at, schema::METER)?;
+    let template = match record.get("template") {
+        None => None,
+        Some(field_at) => {
+            let text: String = p.tree.typed(field_at)?;
+            if !lh_core::text::valid(&text, 512) {
+                return Err(p
+                    .tree
+                    .fail(
+                        field_at,
+                        "InvalidConfig",
+                        "meter.template must be 1 to 512 bytes without NUL",
+                    )
+                    .field("template"));
+            }
+            Some(text)
+        }
+    };
+    let command = match record.get("command") {
+        None => None,
+        Some(field_at) => {
+            let mut argv: Argv = p.tree.typed(field_at)?;
+            resolve_program(p.tree, field_at, &mut argv, paths)?;
+            Some(argv)
+        }
+    };
+    if template.is_none() && command.is_none() {
+        return Err(p
+            .tree
+            .fail(
+                at,
+                "InvalidConfig",
+                "meter needs template, command, or both",
+            )
+            .field("meter"));
+    }
+    let timeout_s = record.typed::<Int<1, 30>>("timeout_s")?.unwrap_or(Int(2));
+    let max_bytes = record
+        .typed::<Int<64, 4096>>("max_bytes")?
+        .unwrap_or(Int(512));
+    Ok(Some(MeterSpec {
+        template,
+        command,
+        timeout_s,
+        max_bytes,
+    }))
+}
+
 fn launcher(tree: &Tree, record: &Record<'_>, paths: &mut Paths) -> Result<Argv> {
     let at = record.need("command")?;
     let mut argv: Argv = tree.typed(at)?;

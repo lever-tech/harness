@@ -261,6 +261,65 @@ fn a_connection_the_server_closed_is_replaced_before_any_byte_is_sent() {
 }
 
 #[test]
+fn a_reused_connection_dropped_on_send_recovers_once_on_a_fresh_connection() {
+    let (listener, url) = listen("127.0.0.1");
+    let server = thread::spawn(move || {
+        // First request succeeds and stays keep-alive; then the server closes
+        // on the second request without replying (the keep-alive race).
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        read_request(&mut first);
+        first.write_all(KEPT).unwrap();
+        read_request(&mut first);
+        drop(first);
+
+        // Transparent retry arrives on a fresh connection and succeeds.
+        let (mut second, _) = listener.accept().unwrap();
+        second.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        let retried = read_request(&mut second);
+        second.write_all(KEPT).unwrap();
+
+        // Next request on a fresh connection (after clearing pool) fails without retry.
+        let (mut third, _) = listener.accept().unwrap();
+        third.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        read_request(&mut third);
+        drop(third);
+
+        listener.set_nonblocking(true).unwrap();
+        let fourth = listener.accept().err().map(|error| error.kind());
+        (retried.body, fourth)
+    });
+    let (client, flag) = (client(), Flag::new(false));
+    let post = |body: &'static [u8]| {
+        client.post(
+            &url,
+            Request {
+                body,
+                ..timed(3000)
+            },
+            &flag,
+        )
+    };
+    assert_eq!(post(b"one").unwrap().body().unwrap(), b"ok");
+    assert_eq!(post(b"two").unwrap().body().unwrap(), b"ok");
+
+    client.clear_pool();
+    let error = post(b"three")
+        .err()
+        .expect("fresh connection does not retry");
+    assert_eq!(error.name(), Error::TRANSPORT_FAILED);
+    drop(client);
+
+    let (body, fourth) = server.join().unwrap();
+    assert_eq!(body, b"two");
+    assert_eq!(
+        fourth,
+        Some(io::ErrorKind::WouldBlock),
+        "no retry on fresh failure"
+    );
+}
+
+#[test]
 fn pending_request_obeys_cancellation_and_deadline() {
     for cancelled in [false, true] {
         let (listener, url) = listen("127.0.0.1");

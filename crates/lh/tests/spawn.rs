@@ -173,6 +173,7 @@ fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
         input: InputMode::Arg,
         env: BTreeMap::new(),
         timeout,
+        max_timeout: 86_400,
         view: false,
         load: None,
         store: None,

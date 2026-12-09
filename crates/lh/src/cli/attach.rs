@@ -211,6 +211,7 @@ fn open(
 ) -> Result<u8> {
     require_tty()?;
     let notify = looks.notify;
+    let stats_state = super::state_dir(invocation).ok();
 
     let mut terminal = Terminal::enter()?;
     terminal.dress(&looks.theme);
@@ -381,6 +382,25 @@ fn open(
                             happened.push_back(Occurrence::Edited(Err(error.report(false))));
                         }
                         happened.push_back(resized(&terminal));
+                    }
+
+                    Intent::Stats(query) => {
+                        let tx = worker_tx.clone();
+                        let state = stats_state.clone();
+                        let guard = WorkerGuard::enter(&active_workers);
+                        let spawned =
+                            thread::Builder::new()
+                                .name("attach-stats".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let outcome = run_tui_stats(state.as_deref(), &query);
+                                    let _ = tx.send(Occurrence::Stats(outcome));
+                                });
+                        if let Err(err) = spawned {
+                            happened.push_back(Occurrence::Stats(Err(format!(
+                                "could not start stats worker: {err}"
+                            ))));
+                        }
                     }
 
                     Intent::ReadClipboard { id, session } => {
@@ -721,6 +741,30 @@ fn probe_local_media(
         }),
         Some(note),
     ))
+}
+
+fn run_tui_stats(
+    state: Option<&Path>,
+    query: &str,
+) -> std::result::Result<lh_session::stats::StatsReport, String> {
+    let state = state.ok_or_else(|| "stats unavailable: no local state directory".to_owned())?;
+    let now = super::stats::now_ms();
+    let mut filter = lh_session::stats::StatsFilter {
+        since_ms: lh_session::stats::parse_time_bound("30d", now, false)?,
+        ..lh_session::stats::StatsFilter::default()
+    };
+    for token in query.split_whitespace() {
+        if let Ok(group) = lh_session::stats::GroupBy::parse(token) {
+            filter.group_by = group;
+        } else if let Ok(purpose) = super::stats::parse_purpose(token) {
+            filter.purpose = Some(purpose);
+        } else if let Ok(bound) = lh_session::stats::parse_time_bound(token, now, false) {
+            filter.since_ms = bound;
+        } else {
+            filter.model = Some(token.to_owned());
+        }
+    }
+    super::stats::collect(state, filter, true, &mut |_| {}).map_err(|err| err.report(false))
 }
 
 #[cfg(test)]

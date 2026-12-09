@@ -6,7 +6,7 @@ import { icon } from '../icons.mjs';
 import { renderMarkdown, MARKUP_MOST } from '../markdown.mjs';
 import { Front } from '../reveal.mjs';
 import { DRAWN, DRAWN_MOST } from '../objects.mjs';
-import { neighbor, WAITING_ATTENTION } from './sidebar.mjs';
+import { clampDepth, NARROW, neighbor, order, setText, WAITING_ATTENTION } from './sidebar.mjs';
 
 export const BLOCK_PREVIEW = 12_000;
 
@@ -87,35 +87,16 @@ function folds(block) {
 }
 
 /** Puts `entries` in `container` in this order, moving only what is out of place. */
-function order(container, entries) {
-  let next = null;
-
-  for (let at = entries.length - 1; at >= 0; at -= 1) {
-    const li = entries[at].li;
-
-    if (li.parentElement !== container || li.nextElementSibling !== next) {
-      container.insertBefore(li, next);
-    }
-    next = li;
-  }
-}
-
-function setText(node, value) {
-  if (node.textContent !== value) node.textContent = value;
-}
-
-function clampDepth(depth) {
-  return Math.max(0, Math.min(Number(depth) || 0, 6));
-}
-
 function previewPrompt(text) {
   const flat = text.replace(/\s+/g, ' ').trim();
 
   return flat.length > 42 ? `${flat.slice(0, 42)}…` : flat;
 }
 
+const REDUCED_MOTION = matchMedia('(prefers-reduced-motion: reduce)');
+
 function reducedMotion() {
-  return matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return REDUCED_MOTION.matches;
 }
 
 /** What the renderer puts in a body for itself is not the reply arriving: the
@@ -391,7 +372,7 @@ export class TranscriptView {
   startSwipe(event) {
     if (this.swipe !== null) return;
     if (event.pointerType !== 'touch' || !event.isPrimary) return;
-    if (!matchMedia('(max-width: 720px)').matches) return;
+    if (!NARROW.matches) return;
     if (this.dom.app.dataset.view !== 'conversation') return;
     if (this.dom.app.dataset.palette === 'open') return;
 
@@ -851,7 +832,7 @@ export class TranscriptView {
       else containers.set(container, [item.entry]);
     }
 
-    for (const [container, entries] of containers) order(container, entries);
+    for (const [container, entries] of containers) order(container, entries, (e) => e.li);
 
     for (const entry of this.entries.values()) {
       if (entry.children) entry.children.hidden = entry.children.childElementCount === 0;

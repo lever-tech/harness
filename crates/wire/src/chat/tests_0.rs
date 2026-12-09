@@ -25,7 +25,15 @@ fn body(messages: &[Message]) -> Value {
 }
 fn shell(timeout: u32) -> Vec<Value> {
     let prompt = include_str!("../../../config/src/prompts/shell.md");
-    vec![conversation::shell_schema("shell", prompt, timeout, &[], "", lh_core::argv::InputMode::Arg)]
+    vec![conversation::shell_schema(
+        "shell",
+        prompt,
+        timeout,
+        86_400,
+        &[],
+        "",
+        lh_core::argv::InputMode::Arg,
+    )]
 }
 fn tool() -> Vec<Value> {
     shell(60)
@@ -98,15 +106,45 @@ fn a_leading_thought_block_is_reasoning_on_gemini_however_it_is_split() {
     };
     let (gemini, other) = (Reasoning::Gemini, Reasoning::Text);
     for (backend, mut deltas, called, content, reasoning) in [
-        (gemini, text(&["<thought>a", "b</thought>0"]), false, "0", "ab"),
-        (gemini, text(&["<tho", "ught>a</th", "ought>", "ans"]), false, "ans", "a"),
-        (gemini, text(&["", "<thought>", "a<", "/thought>b"]), false, "b", "a"),
+        (
+            gemini,
+            text(&["<thought>a", "b</thought>0"]),
+            false,
+            "0",
+            "ab",
+        ),
+        (
+            gemini,
+            text(&["<tho", "ught>a</th", "ought>", "ans"]),
+            false,
+            "ans",
+            "a",
+        ),
+        (
+            gemini,
+            text(&["", "<thought>", "a<", "/thought>b"]),
+            false,
+            "b",
+            "a",
+        ),
         (gemini, text(&["<thought>a</thought>"]), true, "", "a"),
         (gemini, text(&["<thought>a</"]), true, "", "a</"),
         (gemini, text(&["<tho"]), false, "<tho", ""),
         (gemini, text(&["<", "b"]), false, "<b", ""),
-        (gemini, text(&["plain <thought>x</thought>"]), false, "plain <thought>x</thought>", ""),
-        (gemini, vec![json!({"reasoning": "r", "content": "<thought>t</thought>a"})], false, "a", "rt"),
+        (
+            gemini,
+            text(&["plain <thought>x</thought>"]),
+            false,
+            "plain <thought>x</thought>",
+            "",
+        ),
+        (
+            gemini,
+            vec![json!({"reasoning": "r", "content": "<thought>t</thought>a"})],
+            false,
+            "a",
+            "rt",
+        ),
         (other, text(&["<thought>x"]), false, "<thought>x", ""),
     ] {
         deltas.extend(called.then(|| call.clone()));
@@ -119,7 +157,11 @@ fn a_leading_thought_block_is_reasoning_on_gemini_however_it_is_split() {
         assert!(decoder.pending.len() < CLOSE.len());
         let message = decoder.result().unwrap().message;
         assert_eq!(message.content.as_deref(), Some(content), "{deltas:?}");
-        assert_eq!(message.reasoning.as_deref().unwrap_or(""), reasoning, "{deltas:?}");
+        assert_eq!(
+            message.reasoning.as_deref().unwrap_or(""),
+            reasoning,
+            "{deltas:?}"
+        );
         assert_eq!(message.tool_calls.len(), usize::from(called));
     }
 }
@@ -239,7 +281,10 @@ fn usage_cache_details_and_repeated_accounting_frames_are_kept() {
         .unwrap();
     assert_eq!((usage.prompt_tokens, usage.cached_tokens), (10, Some(8)));
     // A repeat may grow a count, as a running total does, and may not shrink one.
-    assert_eq!(repeat(12, json!({})).unwrap().usage.unwrap().prompt_tokens, 12);
+    assert_eq!(
+        repeat(12, json!({})).unwrap().usage.unwrap().prompt_tokens,
+        12
+    );
     assert_eq!(repeat(9, json!({})).unwrap_err().name(), "InvalidStream");
 }
 #[test]
@@ -290,7 +335,11 @@ fn gemini_thinking_shown_only_in_the_total_is_billed_as_output() {
     ];
     let usage = decode(&stream(&chunks)).unwrap().usage.unwrap();
     assert_eq!(
-        (usage.prompt_tokens, usage.completion_tokens, usage.reasoning_tokens),
+        (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.reasoning_tokens
+        ),
         (59, 1702, Some(1699))
     );
 }
@@ -336,9 +385,7 @@ fn terminal_and_every_split() {
 fn gemini_calls_without_an_index_are_whole_calls() {
     // Gemini sends each call whole, without an index, signs the first of a
     // parallel batch via `extra_content`, and ends the reply with `stop`.
-    let call = |id: &str, name: &str, arguments: &str| {
-        json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}})
-    };
+    let call = |id: &str, name: &str, arguments: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}});
     let chunk = |calls: Value| json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":calls}}]});
     let stop = json!({"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}]});
     let extra = json!({"google":{"thought_signature":"c2ln"}});
@@ -382,7 +429,11 @@ fn gemini_calls_without_an_index_are_whole_calls() {
     ];
     let sent = send(&edited);
     assert_eq!(sent.unsent, 1);
-    assert!(sent.body["messages"][1]["tool_calls"][0].get("extra_content").is_none());
+    assert!(
+        sent.body["messages"][1]["tool_calls"][0]
+            .get("extra_content")
+            .is_none()
+    );
 
     // A fragment with a held id, or with neither id nor index, continues the call.
     let fragments = stream(&[
@@ -401,7 +452,9 @@ fn gemini_calls_without_an_index_are_whole_calls() {
     // it across fragments does not inflate the retained byte count.
     let early = stream(&[
         chunk(json!([{"index":0,"extra_content":extra,"function":{"arguments":"{"}}])),
-        chunk(json!([{"index":0,"id":"early","extra_content":extra,"function":{"name":"shell","arguments":"}"}}])),
+        chunk(
+            json!([{"index":0,"id":"early","extra_content":extra,"function":{"name":"shell","arguments":"}"}}]),
+        ),
         stop.clone(),
     ]);
     let early = decode(&early).unwrap().message;
@@ -412,14 +465,20 @@ fn gemini_calls_without_an_index_are_whole_calls() {
 
     // An unanchored fragment with neither index nor id fails when no call exists,
     // and a non-object tool call entry fails even after a valid call.
-    let orphan = stream(&[chunk(json!([{"function":{"arguments":"{}"}}])), stop.clone()]);
+    let orphan = stream(&[
+        chunk(json!([{"function":{"arguments":"{}"}}])),
+        stop.clone(),
+    ]);
     assert_eq!(decode(&orphan).unwrap_err().name(), "InvalidToolCall");
     let non_object_call = stream(&[
         chunk(json!([call("a", "shell", "{}")])),
         chunk(json!([123])),
         stop.clone(),
     ]);
-    assert_eq!(decode(&non_object_call).unwrap_err().name(), "InvalidToolCall");
+    assert_eq!(
+        decode(&non_object_call).unwrap_err().name(),
+        "InvalidToolCall"
+    );
 
     // Unindexed calls enforce `CALL_LIMIT`.
     let too_many: Vec<_> = (0..=conversation::CALL_LIMIT)
@@ -429,7 +488,9 @@ fn gemini_calls_without_an_index_are_whole_calls() {
     assert_eq!(decode(&stream(&too_many)).unwrap_err().name(), "ToolLimit");
 
     // Tool calls that end with `tool_calls` and no call are still a contradiction.
-    let empty = stream(&[json!({"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"tool_calls"}]})]);
+    let empty = stream(&[
+        json!({"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"tool_calls"}]}),
+    ]);
     assert_eq!(decode(&empty).unwrap_err().name(), "InconsistentFinish");
 
     // Non-object `extra_content` is malformed; exceeding `REPLAY_LIMIT` across
@@ -450,10 +511,7 @@ fn gemini_calls_without_an_index_are_whole_calls() {
         })
         .chain([stop])
         .collect();
-    assert_eq!(
-        decode(&stream(&huge)).unwrap_err().name(),
-        "ResponseLimit"
-    );
+    assert_eq!(decode(&stream(&huge)).unwrap_err().name(), "ResponseLimit");
 }
 #[test]
 fn calls_that_cannot_be_sent_back_are_repaired_or_retried() {
@@ -670,16 +728,27 @@ fn a_replies_reasoning_goes_back_under_the_field_its_server_streamed() {
 
     // A server that streamed `reasoning_content` gets it back, and nothing
     // under `reasoning`.
-    let reply = recorded(&to, &before, decode(&streamed("reasoning_content")).unwrap().message);
+    let reply = recorded(
+        &to,
+        &before,
+        decode(&streamed("reasoning_content")).unwrap().message,
+    );
     let state = reply.provider_state.as_ref().unwrap();
-    assert_eq!(state.reasoning_field, Some(ReasoningField::ReasoningContent));
+    assert_eq!(
+        state.reasoning_field,
+        Some(ReasoningField::ReasoningContent)
+    );
     assert!(state.output.is_empty(), "the field alone is the state");
     let body = outgoing(&to, &[before[0].clone(), reply]).body;
     assert_eq!(body["messages"][1]["reasoning_content"], "think");
     assert!(body["messages"][1].get("reasoning").is_none());
 
     // A server that streamed `reasoning` reads it back unchanged.
-    let reply = recorded(&to, &before, decode(&streamed("reasoning")).unwrap().message);
+    let reply = recorded(
+        &to,
+        &before,
+        decode(&streamed("reasoning")).unwrap().message,
+    );
     let state = reply.provider_state.as_ref().unwrap();
     assert_eq!(state.reasoning_field, Some(ReasoningField::Reasoning));
     let body = outgoing(&to, &[before[0].clone(), reply]).body;
@@ -692,7 +761,11 @@ fn a_replies_reasoning_goes_back_under_the_field_its_server_streamed() {
         reasoning: crate::request::reasoning(lh_core::model::Dialect::OpenCode),
         ..served("https://a", "m")
     };
-    let reply = recorded(&to, &before, decode(&streamed("reasoning")).unwrap().message);
+    let reply = recorded(
+        &to,
+        &before,
+        decode(&streamed("reasoning")).unwrap().message,
+    );
     let body = outgoing(&opencode, &[before[0].clone(), reply]).body;
     assert_eq!(body["messages"][1]["reasoning_content"], "think");
     assert!(body["messages"][1].get("reasoning").is_none());
@@ -979,7 +1052,8 @@ fn a_recorded_reply_state_must_be_reasoning_details() {
         message
     };
     let detail = json!({"type":"reasoning.text","text":"t","signature":"s"});
-    let call_extra = json!({"type":"tool_call","id":"c1","extra_content":{"google":{"thought_signature":"s"}}});
+    let call_extra =
+        json!({"type":"tool_call","id":"c1","extra_content":{"google":{"thought_signature":"s"}}});
     assert!(validate_replay(&reply(vec![detail.clone()])).is_ok());
     assert!(validate_replay(&with_call(vec![call_extra.clone()])).is_ok());
     let mut user = reply(vec![detail.clone()]);
@@ -1076,7 +1150,8 @@ fn a_reasoning_only_reply_names_the_field_its_reasoning_came_in() {
         ("reasoning_content", ReasoningField::ReasoningContent),
         ("reasoning", ReasoningField::Reasoning),
     ] {
-        let chunk = json!({"choices":[{"index":0,"delta":{key:"thinking"},"finish_reason":"stop"}]});
+        let chunk =
+            json!({"choices":[{"index":0,"delta":{key:"thinking"},"finish_reason":"stop"}]});
         let decoder = fed(&stream(&[chunk]));
 
         assert_eq!(decoder.result().unwrap_err().name(), "ReasoningOnly");
@@ -1145,7 +1220,8 @@ fn content_filter_maps_to_refusal_and_incomplete_preserves_bounded_reason() {
     );
 
     let long_reason = "r".repeat(256);
-    let long_chunk = json!({"choices":[{"index":0,"delta":{"content":"cut"},"finish_reason":long_reason}]});
+    let long_chunk =
+        json!({"choices":[{"index":0,"delta":{"content":"cut"},"finish_reason":long_reason}]});
     let err = fed(&stream(&[long_chunk])).result().unwrap_err();
     assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
     assert!(err.facts().contains(&crate::error::Fact::Detail(

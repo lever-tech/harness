@@ -39,6 +39,7 @@ pub(super) struct Compacting {
     pub(super) messages: Vec<Message>,
     mode: CompactMode,
     reduced: bool,
+    retried_invalid: bool,
 }
 
 impl Machine {
@@ -295,6 +296,7 @@ impl Machine {
             messages: Vec::new(),
             mode,
             reduced: false,
+            retried_invalid: false,
         })
     }
 
@@ -376,7 +378,7 @@ impl Machine {
     /// what it keeps does not say.
     pub(super) fn summarized(
         &mut self,
-        compacting: Box<Compacting>,
+        mut compacting: Box<Compacting>,
         summary: Message,
         now: Now,
     ) -> Result<()> {
@@ -388,6 +390,10 @@ impl Machine {
             summary.role == Role::Assistant && summary.tool_calls.is_empty() && content_valid;
 
         if !valid {
+            if !compacting.retried_invalid {
+                compacting.retried_invalid = true;
+                return self.request(RequestMode::Summary(compacting).into(), now);
+            }
             return self.compact_failed(compacting, Error::new("InvalidSummary"), now);
         }
         let mut checkpoint = Message::text(Role::Assistant, summary.content.unwrap());

@@ -32,9 +32,8 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
             {"cwd":"."} => unknown argument "cwd"; the arguments are ["command", "timeout", "read", "load", "store"]
             {"command":["ls","-la"]} => command must be one string of shell code, such as "ls -la", not an array
             {"command":""} => command must be 1 to 61440 bytes, without NUL
-            {"command":"ls","timeout":"60s"} => timeout must be a whole number from 1 to 1800, not "60s"
-            {"command":"ls","timeout":0} => timeout must be a whole number from 1 to 1800, not 0
-            {"command":"ls","timeout":1801} => timeout must be a whole number from 1 to 1800, not 1801
+            {"command":"ls","timeout":"60s"} => timeout must be a non-negative whole number, not "60s"
+            {"command":"ls","timeout":-1} => timeout must be a non-negative whole number, not -1
             {"command":"ls","dir":"."} => unknown argument "dir"; the arguments are ["command", "timeout", "read", "load", "store"]
             "#,
     ) {
@@ -45,7 +44,15 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
     // A caption a recorded schema asks for is taken, and never offered.
     let caption = args(r#"{"command":"ls","description":"list"}"#).unwrap();
     assert_eq!(caption.0.as_deref(), Some("ls"));
-    let schema = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg);
+    let schema = shell_schema(
+        "shell",
+        SHELL,
+        60,
+        86_400,
+        &[],
+        "",
+        crate::argv::InputMode::Arg,
+    );
     let parameters = &schema["parameters"];
     assert_eq!(parameters["required"], json!([]));
     assert!(parameters["properties"].get("description").is_none());
@@ -170,8 +177,18 @@ fn view_is_an_argument_only_where_it_was_offered() {
     ] {
         assert_eq!(args(arguments, view).unwrap_err(), error, "{arguments}");
     }
-    let view =
-        |kinds| shell_schema("shell", SHELL, 60, kinds, "", crate::argv::InputMode::Arg)["parameters"]["properties"]["view"].to_string();
+    let view = |kinds| {
+        shell_schema(
+            "shell",
+            SHELL,
+            60,
+            86_400,
+            kinds,
+            "",
+            crate::argv::InputMode::Arg,
+        )["parameters"]["properties"]["view"]
+            .to_string()
+    };
     let jpeg = view(&[Kind::Jpeg, Kind::Webp]);
     assert!(jpeg.contains("stdout is one JPEG or WebP file for you to see, e.g. `cat chart.jpg`"));
     assert!(jpeg.contains("`magick photo.heic jpg:-`"));
@@ -179,8 +196,20 @@ fn view_is_an_argument_only_where_it_was_offered() {
     let pdf = view(&[Kind::Pdf, Kind::Png]);
     assert!(pdf.contains("stdout is one PDF or PNG file for you to see, e.g. `cat chart.png`"));
     assert!(pdf.contains("pages") && pdf.contains("pixels"));
-    let text = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg).to_string();
-    assert!(!text.contains("\"view\"") && !text.contains("PNG"), "{text}");
+    let text = shell_schema(
+        "shell",
+        SHELL,
+        60,
+        86_400,
+        &[],
+        "",
+        crate::argv::InputMode::Arg,
+    )
+    .to_string();
+    assert!(
+        !text.contains("\"view\"") && !text.contains("PNG"),
+        "{text}"
+    );
 }
 #[test]
 fn an_agent_call_does_one_thing_by_its_action() {
@@ -189,7 +218,8 @@ fn an_agent_call_does_one_thing_by_its_action() {
         Ok(_) => panic!("not agent"),
         Err(why) => Err(why),
     };
-    let send = agent(r#"{"action":"send","name":"rev-1","profile":"cheap","prompt":"look","attach":"3"}"#);
+    let send =
+        agent(r#"{"action":"send","name":"rev-1","profile":"cheap","prompt":"look","attach":"3"}"#);
     let action = AgentAction::Send {
         name: "rev-1".into(),
         profile: Some("cheap".into()),
@@ -229,7 +259,7 @@ fn an_agent_call_does_one_thing_by_its_action() {
             {"action":"send","name":"a/b","prompt":"x"} => name must be 1 to 64 of A-Z a-z 0-9 _ -, not "a/b"
             {"action":"send","name":"a","prompt":"x","timeout":5} => send takes name, profile, prompt, attach; it does not take timeout
             {"action":"wait","names":"a"} => names must be an array of children's names, [] for all, not a string
-            {"action":"wait","timeout":1801} => timeout must be a whole number from 1 to 1800, not 1801
+            {"action":"wait","timeout":86401} => timeout must be a whole number from 1 to 86400, not 86401
             {"action":"wait","name":"a"} => wait takes names, timeout, store; it does not take name
             {"action":"stop","name":"a","store":"x"} => stop takes name; it does not take store
             {"action":"send","name":"a","prompt":""} => prompt must be 1 to 256 KiB, without NUL
@@ -252,7 +282,10 @@ fn an_agent_call_does_one_thing_by_its_action() {
     assert_eq!(schema["description"], "Start. At most 4 run at once.");
     let parameters = &schema["parameters"];
     assert_eq!(parameters["required"], json!(["action"]));
-    assert_eq!(parameters["properties"]["action"]["enum"], json!(["send", "wait", "stop", "status"]));
+    assert_eq!(
+        parameters["properties"]["action"]["enum"],
+        json!(["send", "wait", "stop", "status"])
+    );
     assert!(parameters["properties"].get("wait").is_none());
     assert!(parameters["properties"].get("stop").is_none());
     assert_eq!(parameters["properties"]["timeout"]["minimum"], 1);
@@ -263,10 +296,12 @@ fn an_agent_call_does_one_thing_by_its_action() {
         attach(Some("bash"))["description"],
         "For send: Appended to the prompt; as bash's `read`."
     );
-    assert!(attach(None)["description"]
-        .as_str()
-        .unwrap()
-        .starts_with("For send: Appended to the prompt: a stored output"));
+    assert!(
+        attach(None)["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("For send: Appended to the prompt: a stored output")
+    );
 }
 #[test]
 fn an_mcp_call_lists_describes_or_calls() {
@@ -289,15 +324,39 @@ fn an_mcp_call_lists_describes_or_calls() {
     for (arguments, text, discovery) in [
         (r#"{"server":"git"}"#, "git", true),
         (r#"{"server":"git","tool":"log.v2"}"#, "git log.v2", false),
-        (r#"{"server":"git","tool":"log","arguments":{"n":1},"timeout":5,"store":"l"}"#, r#"git log {"n":1}"#, false),
-        (r#"{"server":"git","tool":"log","from":"args"}"#, r#"git log < "args""#, false),
-        (r#"{"server":"git","tool":"log","from":"skills/a/b.json"}"#, r#"git log < "skills/a/b.json""#, false),
-        (r#"{"server":"git","tool":"log","schema":true}"#, "git log", true),
+        (
+            r#"{"server":"git","tool":"log","arguments":{"n":1},"timeout":5,"store":"l"}"#,
+            r#"git log {"n":1}"#,
+            false,
+        ),
+        (
+            r#"{"server":"git","tool":"log","from":"args"}"#,
+            r#"git log < "args""#,
+            false,
+        ),
+        (
+            r#"{"server":"git","tool":"log","from":"skills/a/b.json"}"#,
+            r#"git log < "skills/a/b.json""#,
+            false,
+        ),
+        (
+            r#"{"server":"git","tool":"log","schema":true}"#,
+            "git log",
+            true,
+        ),
         (r#"{"server":"git","tool":null}"#, "git", true),
         // `load` is the name `from` had: a recorded call still runs.
-        (r#"{"server":"git","tool":"log","load":"args"}"#, r#"git log < "args""#, false),
+        (
+            r#"{"server":"git","tool":"log","load":"args"}"#,
+            r#"git log < "args""#,
+            false,
+        ),
     ] {
-        assert_eq!(mcp(arguments).unwrap(), (text.into(), discovery), "{arguments}");
+        assert_eq!(
+            mcp(arguments).unwrap(),
+            (text.into(), discovery),
+            "{arguments}"
+        );
     }
     let called = match tool("mcp", r#"{"server":"git","tool":"log"}"#) {
         Ok(Tool::Mcp(args)) => args,
@@ -316,14 +375,21 @@ fn an_mcp_call_lists_describes_or_calls() {
             {"server":"git","tool":"t","schema":true,"arguments":{}} => schema describes a tool instead of calling it: give arguments or from without it
             {"server":"git","tool":"t","schema":"yes"} => schema must be true or false
             {"server":"git","command":"ls"} => unknown argument "command"; the arguments are ["server", "tool", "arguments", "from", "load", "schema", "timeout", "store"]
-            {"server":"git","timeout":0} => timeout must be a whole number from 1 to 1800, not 0
+            {"server":"git","timeout":0} => timeout must be a whole number from 1 to 86400, not 0
             "#,
     ) {
-        assert_eq!(mcp(arguments).map(|(text, _)| text), Err(why.into()), "{arguments}");
+        assert_eq!(
+            mcp(arguments).map(|(text, _)| text),
+            Err(why.into()),
+            "{arguments}"
+        );
     }
     // A tool of any other name is a shell: which names there are is the
     // frame's to say.
-    assert!(matches!(tool("bash", r#"{"command":"ls"}"#), Ok(Tool::Shell(_))));
+    assert!(matches!(
+        tool("bash", r#"{"command":"ls"}"#),
+        Ok(Tool::Shell(_))
+    ));
     assert_eq!(
         tool("web", "{}").unwrap_err(),
         "give command to run, or read to return a value"
@@ -345,7 +411,15 @@ fn an_mcp_call_lists_describes_or_calls() {
 #[test]
 fn the_tool_texts_are_the_built_in_bytes() {
     // The tool's description is its file, then what the user sees.
-    let literal = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg);
+    let literal = shell_schema(
+        "shell",
+        SHELL,
+        60,
+        86_400,
+        &[],
+        "",
+        crate::argv::InputMode::Arg,
+    );
     let seen = "The user sees each command and how it ended, not its output. \
             At most 16 calls per reply.";
     assert_eq!(
@@ -420,7 +494,10 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
         told("bash", None, "env -C '/srv/a b'"),
         "[`bash`: commands run as the last argument of `env -C '/srv/a b'`]"
     );
-    assert_eq!(told("mcp", None, "git, files"), "[`mcp` servers: git, files]");
+    assert_eq!(
+        told("mcp", None, "git, files"),
+        "[`mcp` servers: git, files]"
+    );
     assert_eq!(told("agent", None, "none"), "[`agent` profiles: none]");
 
     // Where it changed: what was so until now, for what was made there.
@@ -440,10 +517,31 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
 
     // A shell's description ends with what the user sees, whatever it
     // runs through.
-    let plain = shell_schema("bash", "Run.", 60, &[], "", crate::argv::InputMode::Arg);
-    assert!(plain["description"].as_str().unwrap().starts_with("Run. The user sees"));
+    let plain = shell_schema(
+        "bash",
+        "Run.",
+        60,
+        86_400,
+        &[],
+        "",
+        crate::argv::InputMode::Arg,
+    );
+    assert!(
+        plain["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Run. The user sees")
+    );
     // Mounts stand in a paragraph of their own, before the facts.
-    let mounted = shell_schema("shell", "Run.", 60, &[], "Mounted: a.\n- a/x/SKILL.md: X.\n", crate::argv::InputMode::Arg);
+    let mounted = shell_schema(
+        "shell",
+        "Run.",
+        60,
+        86_400,
+        &[],
+        "Mounted: a.\n- a/x/SKILL.md: X.\n",
+        crate::argv::InputMode::Arg,
+    );
     let text = mounted["description"].as_str().unwrap();
     assert!(text.starts_with("Run.\n\nMounted: a.\n- a/x/SKILL.md: X.\n\nThe user sees"));
 
@@ -474,7 +572,15 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
         told("sh", None, "sh (cwd: /tmp/a (stdin) b) (stdin) (env: FOO)"),
         "[`sh`: commands run on stdin of `sh (cwd: /tmp/a (stdin) b) (env: FOO)`]"
     );
-    let stdin = shell_schema("db", "Run.", 60, &[], "", crate::argv::InputMode::Stdin);
+    let stdin = shell_schema(
+        "db",
+        "Run.",
+        60,
+        86_400,
+        &[],
+        "",
+        crate::argv::InputMode::Stdin,
+    );
     let read = stdin["parameters"]["properties"]["read"]["description"]
         .as_str()
         .unwrap();

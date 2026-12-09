@@ -236,7 +236,9 @@ session began; a record written in the file says what it says, and no more.
 - `description` is the file that replaces the tool's own description; lh
   adds what it knows, such as the limits and the mounts. Without one, the
   built-in description of a shell applies, which a version brings anew.
-- `timeout_s` is the deadline of a call that names no `timeout`, 1 to 1800
+- `timeout_s` is the deadline of a call that names no `timeout`, 0 to 86400 (0 for no limit; default 60)
+- `max_timeout_s` is the longest `timeout` a call may ask for, 0 to 86400 (0 for no limit; default 86400)
+- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost_usd}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512).
   seconds, 60 unless said.
 - `output_bytes` is the output the model reads of a call, 1024 to 1048576,
   32768 unless said.

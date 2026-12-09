@@ -84,6 +84,7 @@ pub struct Unsent<'a> {
     limit: usize,
     client: &'a Client,
     key: Key,
+    reused: bool,
 }
 pub struct Response<'a> {
     pub status: u16,
@@ -205,7 +206,7 @@ impl Client {
         options: Request<'_>,
         flag: &'a Flag,
     ) -> Result<Response<'a>> {
-        self.connect(url, options, flag)?.send()
+        self.exchange("POST", url, &options, (flag, None))
     }
     /// Connects for one POST, through any proxy and the TLS handshake, and
     /// sends nothing yet: a failure here is one the server never saw.
@@ -215,7 +216,7 @@ impl Client {
         options: Request<'_>,
         flag: &'a Flag,
     ) -> Result<Unsent<'a>> {
-        self.connect_inner("POST", url, options, (flag, None))
+        self.connect_inner("POST", url, &options, (flag, None), true)
     }
     pub fn get<'a>(
         &'a self,
@@ -223,16 +224,37 @@ impl Client {
         options: Request<'_>,
         flag: &'a Flag,
     ) -> Result<Response<'a>> {
-        self.connect_inner("GET", url, options, (flag, None))?
-            .send()
+        self.exchange("GET", url, &options, (flag, None))
+    }
+
+    /// Sends one exchange, recovering once on a fresh connection if a reused
+    /// keep-alive socket was closed by the peer between pool check and response
+    /// head (RFC 9112 §9.8).
+    fn exchange<'a>(
+        &'a self,
+        method: &str,
+        url: &str,
+        options: &Request<'_>,
+        flags: (&'a Flag, Option<&'a Flag>),
+    ) -> Result<Response<'a>> {
+        let unsent = self.connect_inner(method, url, options, flags, true)?;
+        let reused = unsent.reused;
+        match unsent.send() {
+            Ok(response) => Ok(response),
+            Err(error) if reused && error.name() == Error::TRANSPORT_FAILED => self
+                .connect_inner(method, url, options, flags, false)?
+                .send(),
+            Err(error) => Err(error),
+        }
     }
 
     fn connect_inner<'a>(
         &'a self,
         method: &str,
         url: &str,
-        options: Request<'_>,
+        options: &Request<'_>,
         flags: (&'a Flag, Option<&'a Flag>),
+        reuse: bool,
     ) -> Result<Unsent<'a>> {
         cancel::check(flags.0)?;
         if let Some(flag) = flags.1 {
@@ -246,12 +268,18 @@ impl Client {
         }
         let url = Url::parse(url)?;
         let idle = Duration::from_millis(options.timeout_ms.into());
-        let head = request(&url, &options)?;
+        let head = request(&url, options)?;
         let proxy = self.proxies.get(&url);
         let key = Key::of(&url, proxy);
-        let stream = match self.reuse(&key) {
-            Some(open) => Stream::resume(open, flags, idle, &self.clock, options.deadline)?,
-            None => self.open(&url, proxy, flags, idle, options.deadline)?,
+        let (stream, reused) = match reuse.then(|| self.reuse(&key)).flatten() {
+            Some(open) => (
+                Stream::resume(open, flags, idle, &self.clock, options.deadline)?,
+                true,
+            ),
+            None => (
+                self.open(&url, proxy, flags, idle, options.deadline)?,
+                false,
+            ),
         };
         // Through a proxy, plain HTTP names the whole URL.
         let target = match proxy {
@@ -270,6 +298,7 @@ impl Client {
             limit: options.response_limit,
             client: self,
             key,
+            reused,
         })
     }
     /// A new connection to `url`, through `proxy` if any, past the TLS

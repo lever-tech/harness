@@ -723,7 +723,7 @@ fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
         "ca_file: \"ca.pem\"  # config.yaml:3",
         "\"command\":[\"bin/mcp\"]",
         "policy: {\"shell\": [\"bin/approve\"]}  # config.yaml:10",
-        "shells: [{\"command\":[\"bin/sh\",\"-c\"],\"description\":\"shell.md\",\"input\":\"arg\",\"name\":\"shell\",\"output_bytes\":32768,\"timeout_s\":60}]  # config.yaml:9",
+        "shells: [{\"command\":[\"bin/sh\",\"-c\"],\"description\":\"shell.md\",\"input\":\"arg\",\"max_timeout_s\":86400,\"name\":\"shell\",\"output_bytes\":32768,\"timeout_s\":60}]  # config.yaml:9",
     ] {
         assert!(shown.contains(expected), "{expected}:\n{shown}");
     }

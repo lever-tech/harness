@@ -8,6 +8,13 @@
 
 const ENCODER = new TextEncoder();
 
+const FETCH_OPTS = {
+  cache: 'no-store',
+  credentials: 'same-origin',
+  redirect: 'error',
+  referrerPolicy: 'no-referrer',
+};
+
 /** The most lines waiting for one write. */
 export const QUEUED_LINE_LIMIT = 32;
 
@@ -435,12 +442,9 @@ export class Transport {
 
   async read(state) {
     const response = await this.fetch(new URL(`down/${state.route}`, this.base), {
+      ...FETCH_OPTS,
       method: 'GET',
       headers: { accept: 'text/event-stream' },
-      cache: 'no-store',
-      credentials: 'same-origin',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
       signal: state.controller.signal,
     });
 
@@ -509,13 +513,10 @@ export class Transport {
 
     try {
       const response = await this.fetch(state.up, {
+        ...FETCH_OPTS,
         method: 'POST',
         body,
         headers: { 'content-type': 'text/plain;charset=utf-8' },
-        cache: 'no-store',
-        credentials: 'same-origin',
-        redirect: 'error',
-        referrerPolicy: 'no-referrer',
         signal: controller.signal,
       });
 
@@ -555,6 +556,7 @@ export class Transport {
 
     try {
       const response = await this.fetch(new URL(`upload/${state.route}`, this.base), {
+        ...FETCH_OPTS,
         method: 'POST',
         body: file,
         headers: {
@@ -562,10 +564,6 @@ export class Transport {
           'x-lh-name': encodeURIComponent(String(name)),
           'x-lh-tag': String(tag),
         },
-        cache: 'no-store',
-        credentials: 'same-origin',
-        redirect: 'error',
-        referrerPolicy: 'no-referrer',
         signal: controller.signal,
       });
 

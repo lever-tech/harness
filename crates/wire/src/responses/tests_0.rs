@@ -2,7 +2,15 @@ use super::*;
 use crate::feed;
 fn tool() -> Vec<Value> {
     let prompt = include_str!("../../../config/src/prompts/shell.md");
-    vec![conversation::shell_schema("shell", prompt, 60, &[], "", lh_core::argv::InputMode::Arg)]
+    vec![conversation::shell_schema(
+        "shell",
+        prompt,
+        60,
+        86_400,
+        &[],
+        "",
+        lh_core::argv::InputMode::Arg,
+    )]
 }
 fn sent(messages: &[Message]) -> Result<Value> {
     effort(messages, None)
@@ -325,7 +333,11 @@ fn completed_errors_top_level_request_id_unknown_items_and_benign_enrichments() 
         }}),
     ];
     let mut dec = Decoder::default();
-    let err = crate::decode(&mut dec, events(&completed_err).as_bytes(), &mut |_, _| Ok(())).err().unwrap();
+    let err = crate::decode(&mut dec, events(&completed_err).as_bytes(), &mut |_, _| {
+        Ok(())
+    })
+    .err()
+    .unwrap();
     assert_eq!(err.name(), Error::PROVIDER_ERROR);
     let failure = dec.provider().expect("provider failure");
     assert_eq!(failure.code.as_deref(), Some("server_error"));
@@ -338,7 +350,9 @@ fn completed_errors_top_level_request_id_unknown_items_and_benign_enrichments() 
         }}),
     ];
     let mut dec = Decoder::default();
-    let err = crate::decode(&mut dec, events(&failed).as_bytes(), &mut |_, _| Ok(())).err().unwrap();
+    let err = crate::decode(&mut dec, events(&failed).as_bytes(), &mut |_, _| Ok(()))
+        .err()
+        .unwrap();
     assert_eq!(err.name(), Error::PROVIDER_ERROR);
     let failure = dec.provider().expect("provider failure");
     assert_eq!(failure.code.as_deref(), Some("insufficient_quota"));
@@ -390,10 +404,10 @@ fn incomplete_details_reason_maps_content_filter_and_preserves_detail() {
     ];
     let err = decoder(&events(&max_out)).unwrap().result().err().unwrap();
     assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
-    assert!(
-        err.facts()
-            .contains(&crate::error::Fact::Detail("reason", "max_output_tokens".into()))
-    );
+    assert!(err.facts().contains(&crate::error::Fact::Detail(
+        "reason",
+        "max_output_tokens".into()
+    )));
 
     let completed_filter = [
         created.clone(),
@@ -403,7 +417,11 @@ fn incomplete_details_reason_maps_content_filter_and_preserves_detail() {
         }}),
     ];
     assert_eq!(
-        decoder(&events(&completed_filter)).and_then(|d| d.result()).err().unwrap().name(),
+        decoder(&events(&completed_filter))
+            .and_then(|d| d.result())
+            .err()
+            .unwrap()
+            .name(),
         "ProviderRefusal"
     );
 
@@ -414,12 +432,15 @@ fn incomplete_details_reason_maps_content_filter_and_preserves_detail() {
             "incomplete_details":{"reason":"max_output_tokens"}
         }}),
     ];
-    let err = decoder(&events(&completed_max)).and_then(|d| d.result()).err().unwrap();
+    let err = decoder(&events(&completed_max))
+        .and_then(|d| d.result())
+        .err()
+        .unwrap();
     assert_eq!(err.name(), Error::INCOMPLETE_RESPONSE);
-    assert!(
-        err.facts()
-            .contains(&crate::error::Fact::Detail("reason", "max_output_tokens".into()))
-    );
+    assert!(err.facts().contains(&crate::error::Fact::Detail(
+        "reason",
+        "max_output_tokens".into()
+    )));
 }
 
 #[test]

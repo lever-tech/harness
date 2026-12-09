@@ -90,6 +90,8 @@ pub enum Occurrence {
     /// have one again failed for that reason.
     Lost(Option<String>),
     /// The surface is connected again, as the same client.
+    /// Local session analytics finished computing.
+    Stats(std::result::Result<lh_session::stats::StatsReport, String>),
     Found,
     /// The person's editor is closed: the draft as they left it there, or
     /// why there is none.
@@ -204,6 +206,8 @@ pub enum Intent {
     /// `Lost` with the reason.
     Connect,
     /// End the client. The session goes on.
+    /// Compute local session analytics (`lh stats`) for an optional query.
+    Stats(String),
     Quit,
 }
 
@@ -517,6 +521,12 @@ impl App {
                 }
             }
 
+            Occurrence::Stats(Ok(report)) => {
+                self.menus.push(self.stats_menu(&report));
+            }
+            Occurrence::Stats(Err(error)) => {
+                self.tell(error);
+            }
             Occurrence::Due => {}
 
             Occurrence::Down(down) => self.down(down, now_ms, &mut intents),

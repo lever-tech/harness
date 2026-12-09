@@ -887,16 +887,19 @@ fn two_shells(config: Config) -> Session {
             ShellLimits {
                 name: "shell".into(),
                 timeout_s: 60,
+                max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
                 output_bytes: 32768,
             },
             ShellLimits {
                 name: "db".into(),
                 timeout_s: 7,
+                max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
                 output_bytes: 4096,
             },
             ShellLimits {
                 name: "raw".into(),
                 timeout_s: 30,
+                max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
                 output_bytes: 1024,
             },
         ],

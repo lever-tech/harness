@@ -55,16 +55,18 @@ impl Scan {
         Err(Error::new("SessionUnreadable").with(Fact::Reason(why)))
     }
 
-    /// Counts every failure while retaining the diagnostics budget's worth.
+    /// Counts every failure while retaining the lexicographically smallest
+    /// diagnostics budget's worth, independent of directory iteration order.
     fn failed(&mut self, id: &str, error: impl std::fmt::Display) {
         self.unreadable_count += 1;
-        if self.unreadable.len() < UNREADABLE_LIMIT {
-            let error = error.to_string();
-            self.unreadable.push((
+        let error = error.to_string();
+        keep_smallest(
+            &mut self.unreadable,
+            (
                 text::prefix(id, 128).into(),
                 text::prefix(&error, ERROR_LIMIT).into(),
-            ));
-        }
+            ),
+        );
     }
 }
 
@@ -119,9 +121,7 @@ pub fn shelf(shelf: &Path, cancel: &Flag) -> Result<Shelf> {
             // A log with no record lh can read says nothing of its session,
             // and the list would print nothing true of it.
             empty_count += 1;
-            if empty.len() < UNREADABLE_LIMIT {
-                empty.push((id.to_owned(), EMPTY_LOG.to_owned()));
-            }
+            keep_smallest(&mut empty, (id.to_owned(), EMPTY_LOG.to_owned()));
         }
         true
     };
@@ -311,6 +311,18 @@ fn read(path: &Path, id: &str, scan: &mut Scan) -> Option<Report> {
             scan.failed(id, error.report(false));
             None
         }
+    }
+}
+
+/// Retains the lexicographically smallest [`UNREADABLE_LIMIT`] entries so
+/// bounded listings are deterministic regardless of filesystem `read_dir` order.
+fn keep_smallest(kept: &mut Vec<(String, String)>, entry: (String, String)) {
+    if kept.len() < UNREADABLE_LIMIT {
+        kept.push(entry);
+    } else if let Some((index, worst)) = kept.iter().enumerate().max_by(|(_, a), (_, b)| a.cmp(b))
+        && entry < *worst
+    {
+        kept[index] = entry;
     }
 }
 

@@ -30,6 +30,7 @@ function place(href, { storage = {} } = {}) {
       get: (key) => kept.get(key) ?? null,
       set: (key, value) => kept.set(key, value),
       remove: (key) => kept.delete(key),
+      keys: () => [...kept.keys()],
     },
   };
 }
@@ -303,4 +304,62 @@ test('a credential that cannot be written down says so rather than looking kept'
   const link = new Link({ base: address('https://other.example/'), storage: refusing, fetch: async () => ({}) });
 
   assert.throws(() => link.keep('id.secret'), /nowhere to keep the credential/);
+});
+
+test('saved servers enumerate stored paths, tolerate legacy tokens, and forget cleanly', () => {
+  const world = place('tauri://localhost/', {
+    storage: {
+      'lh.link.v1:https://legacy.example': 'id.legacy',
+      'lh.link.v1:probe': '1',
+      'lh.link.v1:javascript:alert(1)': 'bad',
+    },
+  });
+  const mounted = new Link({
+    base: address('https://alpha.example/workspace/'),
+    storage: world.storage,
+    fetch: async () => ({}),
+  });
+
+  mounted.keep('id.alpha');
+
+  assert.deepEqual(mounted.saved(), [
+    {
+      origin: 'https://alpha.example',
+      base: 'https://alpha.example/workspace/',
+      host: 'alpha.example',
+      path: '/workspace/',
+      active: true,
+    },
+    {
+      origin: 'https://legacy.example',
+      base: 'https://legacy.example/',
+      host: 'legacy.example',
+      path: '/',
+      active: false,
+    },
+  ]);
+
+  mounted.forget('https://legacy.example');
+  assert.equal(mounted.saved().length, 1);
+  assert.equal(world.storage.get('lh.link.v1:https://legacy.example'), null);
+
+  mounted.forget('https://alpha.example');
+  assert.equal(mounted.token, null);
+  assert.equal(mounted.saved().length, 0);
+});
+
+test('switching target strips stale pair/hash and draftsKey isolates cross-origin servers', () => {
+  place('tauri://localhost/index.html?pair=OLD#s1');
+  assert.equal(
+    Link.target('tauri://localhost/index.html?pair=OLD#s1', 'https://other.example/k'),
+    '/index.html?server=https%3A%2F%2Fother.example%2Fk%2F',
+  );
+  assert.equal(Link.target('tauri://localhost/', 'javascript:alert(1)'), null);
+
+  const remote = new Link({ base: address('https://other.example/k/'), fetch: async () => ({}) });
+  assert.equal(remote.draftsKey('/'), 'lh.drafts.v1:https://other.example/k/');
+
+  place('https://other.example/k/');
+  const own = new Link({ base: address('https://other.example/k/'), fetch: async () => ({}) });
+  assert.equal(own.draftsKey('/k/'), 'lh.drafts.v1:/k/');
 });

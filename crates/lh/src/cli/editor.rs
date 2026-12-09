@@ -202,7 +202,10 @@ mod tests {
             if attempts == 1 {
                 Ok("::: bogus\nhello\n".into())
             } else {
-                assert!(buf.starts_with("# error:"), "expected error preamble: {buf}");
+                assert!(
+                    buf.starts_with("# error:"),
+                    "expected error preamble: {buf}"
+                );
                 Ok(lh_session::edit::render(&slots).replace("world", "fixed"))
             }
         })
@@ -220,7 +223,10 @@ mod tests {
             if attempts == 1 {
                 Ok("::: bogus\nhello\n".into())
             } else {
-                assert!(buf.starts_with("# error:"), "expected error preamble: {buf}");
+                assert!(
+                    buf.starts_with("# error:"),
+                    "expected error preamble: {buf}"
+                );
                 Ok(buf.to_owned())
             }
         })

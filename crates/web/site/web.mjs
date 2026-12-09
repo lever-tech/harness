@@ -5,12 +5,12 @@ import { Link } from './link.mjs';
 import { Objects, objectPath } from './objects.mjs';
 import { Bridge } from './bridge.mjs';
 import { DraftStore, NEW_SESSION } from './drafts.mjs';
-import { SidebarView, neighbor, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
+import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
 import { PaletteView } from './views/palette.mjs';
+import { StatsView } from './views/stats.mjs';
 
-const DRAFTS_KEY = `lh.drafts.v1:${location.pathname}`;
 const THEME_KEY = 'lh.theme.v1';
 const GROUND_KEY = 'lh.ground.v1';
 const LAYOUT_KEY = 'lh.layout.v1';
@@ -28,9 +28,6 @@ const FILES_MOST = 16;
 /** How long a swipe's session is the only one a swipe may reach for. */
 const SWIPE_LAND_MS = 1500;
 
-/** Where one pane is the whole page, and the sidebar is a page of its own. */
-const NARROW = '(max-width: 720px)';
-
 const CONNECTION_WORDS = {
   offline: 'offline',
   connecting: 'connecting',
@@ -44,10 +41,6 @@ function byId(id) {
   if (!node) throw new Error(`no #${id} in the page`);
 
   return node;
-}
-
-function setText(node, value) {
-  if (node.textContent !== value) node.textContent = value;
 }
 
 function makeClientId() {
@@ -180,7 +173,11 @@ const dom = {
 };
 
 const clientId = makeClientId();
-const drafts = new DraftStore(DRAFTS_KEY);
+// Where the page talks to, before anything talks: an app's own bundle names
+// its server in the address bar, and a page a server served is its own.
+const link = Link.boot();
+const objects = new Objects({ request: link.request.bind(link), url: (path) => link.url(path) });
+const drafts = new DraftStore(link.draftsKey(location.pathname));
 const refusals = new Map();
 
 let bridge = null;
@@ -274,17 +271,6 @@ async function copyText(text, fallbackNode) {
 }
 
 /**
- * Where this page talks to, and with what: its own server and the cookie it
- * was paired with, or another one an app named and the bearer it holds. The
- * page never reads `document.baseURI` for data of its own: the module it runs
- * from is the page's, and the server it asks is the link's.
- */
-let link = null;
-
-/** The stored files the page draws, as `blob:` addresses, once the link is known. */
-let objects = null;
-
-/**
  * Saves a stored file of the session shown under its own name. An image the
  * page drew is the address it already holds; any other file is fetched for
  * this save alone, so a large one is not kept after it.
@@ -292,7 +278,7 @@ let objects = null;
 async function saveFile(file) {
   const session = state?.selected;
 
-  if (!session || link === null || objects === null) return;
+  if (!session) return;
 
   let address = null;
   let held = false;
@@ -416,44 +402,35 @@ function applyPreference(key, value) {
   }
 }
 
-/** The theme this page is drawn with, and this device's copy of it. */
-function applyTheme(mode) {
-  applyPreference('theme', mode);
-}
-
-/** The ground: the painted one, or the clear one a host draws its own
- *  wallpaper behind. */
-function applyGround(mode) {
-  applyPreference('ground', mode);
-}
-
-/** The frame: compact, or islands where each pane carries its own edge. */
-function applyLayout(mode) {
-  applyPreference('layout', mode);
-}
-
 /**
- * What the server says the page's settings are, or null where it did not say:
- * a page that cannot read them is drawn as its device's copy has it, which is
- * the same page, one choice behind.
+ * Reads or writes the server's page settings, returning the parsed document or
+ * null when the server did not answer.
  */
-async function readPreferences() {
-  if (!link) return null;
-
+async function requestPreferences(init = {}) {
   try {
     const response = await link.request(link.url('api/preferences'), {
-      headers: { accept: 'application/json' },
       cache: 'no-store',
       credentials: 'same-origin',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
+      ...init,
+      headers: { accept: 'application/json', ...init.headers },
     });
 
-    if (!response.ok) return null;
-
-    return await response.json();
+    return response.ok ? await response.json() : null;
   } catch {
     return null;
+  }
+}
+
+const PREF_DEFAULTS = { theme: 'system', ground: 'solid', layout: 'compact', title: 'name' };
+
+function syncPreferences(values, persist) {
+  for (const [key, fallback] of Object.entries(PREF_DEFAULTS)) {
+    const value = values[key] ?? fallback;
+
+    if (persist && key in CACHED) applyPreference(key, value);
+    else drawPreference(key, value);
   }
 }
 
@@ -465,15 +442,7 @@ async function readPreferences() {
  */
 function applyPreferences(settings) {
   preferences = settings;
-
-  if (!settings) return;
-
-  const values = settings.values ?? {};
-
-  applyTheme(values.theme ?? 'system');
-  applyGround(values.ground ?? 'solid');
-  applyLayout(values.layout ?? 'compact');
-  drawPreference('title', values.title ?? 'name');
+  if (settings) syncPreferences(settings.values ?? {}, true);
 }
 
 /**
@@ -482,35 +451,16 @@ function applyPreferences(settings) {
  * the server says rather than what was asked for.
  */
 function revertPreferences() {
-  const values = preferences?.values ?? {};
-
-  drawPreference('theme', values.theme ?? 'system');
-  drawPreference('ground', values.ground ?? 'solid');
-  drawPreference('layout', values.layout ?? 'compact');
-  drawPreference('title', values.title ?? 'name');
+  syncPreferences(preferences?.values ?? {}, false);
 }
 
 /** One setting changed, as the server then has it: null where it refused. */
-async function writePreference(key, value) {
-  if (!link) return null;
-
-  try {
-    const response = await link.request(link.url('api/preferences'), {
-      method: 'PUT',
-      headers: { accept: 'application/json', 'content-type': 'application/json' },
-      body: JSON.stringify({ rev: preferences?.rev ?? 0, set: { [key]: value } }),
-      cache: 'no-store',
-      credentials: 'same-origin',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
-    });
-
-    if (!response.ok) return null;
-
-    return await response.json();
-  } catch {
-    return null;
-  }
+function writePreference(key, value) {
+  return requestPreferences({
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ rev: preferences?.rev ?? 0, set: { [key]: value } }),
+  });
 }
 
 /**
@@ -709,7 +659,17 @@ const composerView = new ComposerView(dom, {
   onFlash: (text) => flashStatus(text),
 });
 
+const statsView = new StatsView(async (query) => {
+  const path = query ? `api/stats?${query}` : 'api/stats';
+  const response = await link.request(link.url(path), {
+    headers: { accept: 'application/json' },
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+});
+
 const paletteView = new PaletteView(dom, {
+  onStats: () => statsView.open(),
   onRunCommand: (name, arg) => dispatch({ type: 'run', name, arg }),
   onSelectSession: (id) => selectSession(id),
   onNewSession: () => startNewSession(),
@@ -732,6 +692,20 @@ const paletteView = new PaletteView(dom, {
   // written only when it is taken; nothing of the walk reaches the server.
   onPreview: (key, value) => drawPreference(key, value),
   onPreviewEnd: () => revertPreferences(),
+  servers: () => link.saved(),
+  onSwitchServer: (base) => {
+    const target = Link.target(location.href, base);
+
+    if (target === null) return;
+    snapshotCurrentSession();
+    flushDraftSave();
+    objects.clear();
+    location.assign(target);
+  },
+  onForgetServer: (origin) => {
+    link.forget(origin);
+    flashStatus(`forgot ${origin}`);
+  },
 });
 
 function flashStatus(text, detail = '') {
@@ -808,7 +782,7 @@ function snapshotCurrentSession() {
 
 /** On a phone, the page that just opened takes the caret at its top. */
 function focusConversation() {
-  if (!matchMedia(NARROW).matches) return;
+  if (!NARROW.matches) return;
 
   dom.transcript.focus({ preventScroll: true });
 }
@@ -1391,6 +1365,9 @@ document.addEventListener('visibilitychange', () => {
   syncSight(false);
 });
 window.addEventListener('online', () => transport?.resume());
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) transport?.resume();
+});
 window.addEventListener('pagehide', () => {
   snapshotCurrentSession();
   flushDraftSave();
@@ -1462,7 +1439,7 @@ document.addEventListener('keydown', (event) => {
   }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
     // On the narrow pane there is one column: folding it would blank the page.
-    if (matchMedia(NARROW).matches) return;
+    if (NARROW.matches) return;
     event.preventDefault();
     sidebarView.toggleSidebar();
     return;
@@ -1620,11 +1597,6 @@ async function boot() {
   syncThemeColor();
   schedule();
 
-  // Where the page talks to, before anything talks: an app's own bundle names
-  // its server in the address bar, and a page a server served is its own.
-  link = await Link.boot();
-  objects = new Objects({ request: link.request.bind(link), url: (path) => link.url(path) });
-
   // A link that carried a code is traded for a bearer before the stream is
   // opened: the code is spent once, and every request after carries the token
   // it came to. A refusal is the last word on it, and the page says so.
@@ -1636,6 +1608,9 @@ async function boot() {
       return;
     }
   }
+
+  // Start fetching server preferences in parallel with Wasm compilation.
+  const prefsPromise = requestPreferences();
 
   try {
     bridge = await Bridge.open(new URL('web.wasm', document.baseURI));
@@ -1700,7 +1675,7 @@ async function boot() {
 
   // What the server says the page's settings are, drawn over this device's
   // copy of them: one frame of a choice made elsewhere, at worst.
-  applyPreferences(await readPreferences());
+  applyPreferences(await prefsPromise);
   schedule();
 
   if (malformedLink) {

@@ -582,39 +582,7 @@ fn parse_single_file_uri(list: &str) -> Option<PathBuf> {
     if !rest.starts_with('/') {
         return None;
     }
-    percent_decode(rest).map(PathBuf::from)
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = hex(bytes[i + 1])?;
-            let lo = hex(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    super::serve::percent(rest).map(PathBuf::from)
 }
 
 fn over_limit(actual: Option<usize>, max_bytes: usize) -> String {

@@ -50,6 +50,7 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
     let limits = |shell: &lh_config::layer::ShellSpec| machine::ShellLimits {
         name: shell.name.clone(),
         timeout_s: shell.timeout_s.0,
+        max_timeout_s: shell.max_timeout_s.0,
         output_bytes: shell.output_bytes.0 as usize,
     };
     let machine = machine::Config {

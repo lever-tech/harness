@@ -3,7 +3,15 @@ use crate::feed;
 use lh_testkit::fuzz;
 fn tool() -> Vec<Value> {
     let prompt = include_str!("../../../config/src/prompts/shell.md");
-    vec![conversation::shell_schema("shell", prompt, 60, &[], "", lh_core::argv::InputMode::Arg)]
+    vec![conversation::shell_schema(
+        "shell",
+        prompt,
+        60,
+        86_400,
+        &[],
+        "",
+        lh_core::argv::InputMode::Arg,
+    )]
 }
 fn stream(values: &[Value]) -> String {
     let event = |value: &Value| {
@@ -588,15 +596,19 @@ fn a_chat_call_id_goes_to_claude_hashed_and_a_hash_lookalike_is_hashed_again() {
 
 #[test]
 fn usage_counts_never_fall_and_cache_creation_merges_field_by_field() {
-    let mut values = vec![json!({"type":"message_start","message":{"id":"msg","type":"message",
+    let mut values = vec![
+        json!({"type":"message_start","message":{"id":"msg","type":"message",
         "role":"assistant","content":[],"stop_reason":null,
         "usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":200,
             "cache_creation_input_tokens":30,
-            "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}}})];
+            "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}}}),
+    ];
     values.extend(block(0, json!({"type":"text","text":"hi"}), &[]));
-    values.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+    values.push(
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
         "usage":{"input_tokens":5,"output_tokens":7,"cache_read_input_tokens":100,
-            "cache_creation":{"ephemeral_5m_input_tokens":30}}}));
+            "cache_creation":{"ephemeral_5m_input_tokens":30}}}),
+    );
     values.push(json!({"type":"message_stop"}));
 
     let usage = decoded(&values).unwrap().usage.unwrap();
@@ -613,8 +625,10 @@ fn usage_counts_never_fall_and_cache_creation_merges_field_by_field() {
 #[test]
 fn an_odd_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
     for usage in [json!({"output_tokens": 1}), json!(7)] {
-        let mut values = vec![json!({"type":"message_start","message":{"id":"msg","type":"message",
-            "role":"assistant","content":[],"stop_reason":null,"usage":usage.clone()}})];
+        let mut values = vec![
+            json!({"type":"message_start","message":{"id":"msg","type":"message",
+            "role":"assistant","content":[],"stop_reason":null,"usage":usage.clone()}}),
+        ];
         values.extend(block(0, json!({"type":"text","text":"hi"}), &[]));
         values.extend(end("end_turn"));
 
@@ -628,9 +642,13 @@ fn an_odd_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
 fn multiple_message_deltas_nullable_stop_reason_and_context_window_exceeded() {
     let mut values = vec![start(json!([]))];
     values.extend(block(0, json!({"type":"text","text":"ok"}), &[]));
-    values.push(json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":3}}));
+    values.push(
+        json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":3}}),
+    );
     values.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}));
-    values.push(json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":9}}));
+    values.push(
+        json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":9}}),
+    );
     values.push(json!({"type":"message_stop"}));
 
     let reply = decoded(&values).unwrap();
@@ -640,7 +658,10 @@ fn multiple_message_deltas_nullable_stop_reason_and_context_window_exceeded() {
     let mut overflow = vec![start(json!([]))];
     overflow.extend(block(0, json!({"type":"text","text":"cut"}), &[]));
     overflow.extend(end("model_context_window_exceeded"));
-    assert_eq!(decoded(&overflow).unwrap_err().name(), Error::CONTEXT_TOO_LARGE);
+    assert_eq!(
+        decoded(&overflow).unwrap_err().name(),
+        Error::CONTEXT_TOO_LARGE
+    );
 }
 
 #[test]

@@ -16,8 +16,8 @@ pub const CALL_LIMIT: usize = 16;
 pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
 pub(crate) const COMMAND_LIMIT: usize = 60 * 1024;
-/// The longest time limit a call may ask for, in seconds.
-pub const TIMEOUT_LIMIT: u32 = 1800;
+/// The default longest time limit a call may ask for, in seconds (24 hours).
+pub const TIMEOUT_LIMIT: u32 = 86_400;
 /// Bytes of the reason an `invalid` result gives.
 pub const REASON_LIMIT: usize = 1024;
 pub const TEXT_LIMIT: usize = 1024 * 1024;
@@ -116,7 +116,7 @@ impl Call {
                 ));
             }
         };
-        let timeout = timeout(take("timeout"))?;
+        let timeout = shell_timeout(take("timeout"))?;
         let read = read.map(|read| load(Some(read))).transpose()?.flatten();
         if command.is_none() && read.is_none() {
             return Err("give command to run, or read to return a value".into());
@@ -355,6 +355,8 @@ pub fn listed(name: &str) -> Option<(&str, &str)> {
 }
 /// What `load` takes for a list of everything it can name.
 pub const ROOT: &str = "/";
+/// What `load` takes for the session's own append-only JSONL log (including pre-compaction history).
+pub const LOG: &str = "/log";
 /// Only digits: the number of an output, never a name a call gives.
 pub fn number(name: &str) -> bool {
     name.bytes().all(|b| b.is_ascii_digit())
@@ -378,6 +380,19 @@ fn timeout(value: Option<Value>) -> std::result::Result<Option<u32>, String> {
         Some(s) => Ok(Some(s as u32)),
         None => Err(format!(
             "timeout must be a whole number from 1 to {TIMEOUT_LIMIT}, not {}",
+            text::prefix(&value.to_string(), 64)
+        )),
+    }
+}
+fn shell_timeout(value: Option<Value>) -> std::result::Result<Option<u32>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let s = (value.as_f64()).filter(|s| s.fract() == 0.0);
+    match s.filter(|s| (0.0..=f64::from(u32::MAX)).contains(s)) {
+        Some(s) => Ok(Some(s as u32)),
+        None => Err(format!(
+            "timeout must be a non-negative whole number, not {}",
             text::prefix(&value.to_string(), 64)
         )),
     }
@@ -477,7 +492,7 @@ fn load(value: Option<Value>) -> std::result::Result<Option<String>, String> {
 }
 /// Whether `load` may spell `name`, whatever it means.
 fn loadable(name: &str) -> bool {
-    named(name) || mounted(name).is_some() || listed(name).is_some() || name == ROOT
+    named(name) || mounted(name).is_some() || listed(name).is_some() || name == ROOT || name == LOG
 }
 /// A child's name: 1 to 64 of A-Z a-z 0-9 _ -, a directory's name.
 pub fn child_named(name: &str) -> bool {

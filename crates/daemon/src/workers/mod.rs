@@ -10,6 +10,7 @@ mod freeze;
 mod load;
 mod mcp;
 mod media;
+pub mod meter;
 mod output;
 mod request;
 mod shell;
@@ -66,6 +67,7 @@ pub struct Host {
     effect: Option<Job<String>>,
     agent: Option<Job<String>>,
     registry: Option<Registry>,
+    meter: Option<meter::MeterSnapshot>,
 }
 
 struct Registry {
@@ -185,6 +187,7 @@ impl Host {
             effect: None,
             agent: None,
             registry: None,
+            meter: None,
         }
     }
 
@@ -319,6 +322,10 @@ impl Workers for Host {
         self.effect = freeze::start(self.settings.clone(), call, sources, grant, back);
     }
 
+    fn set_meter(&mut self, snapshot: meter::MeterSnapshot) {
+        self.meter = Some(snapshot);
+    }
+
     /// Starts shell/MCP in the ordered effect slot, or hands a child wait to the registry.
     fn run(&mut self, job: CallJob, back: Handle) {
         let CallJob {
@@ -368,10 +375,35 @@ impl Workers for Host {
                 if let Some(registry) = &self.registry {
                     shell.shell = shell.shell.for_session(&registry.parent);
                 }
-                self.effect = shell::start(self.settings.clone(), shell, ordinal, loads, back);
+                let meter = self
+                    .settings
+                    .config
+                    .profile
+                    .meter
+                    .is_some()
+                    .then(|| self.meter.clone())
+                    .flatten();
+                self.effect =
+                    shell::start(self.settings.clone(), shell, ordinal, loads, meter, back);
             }
             ToolRequest::Mcp(call) => {
-                self.effect = mcp::start(self.settings.clone(), call, ordinal, loads, grant, back);
+                let meter = self
+                    .settings
+                    .config
+                    .profile
+                    .meter
+                    .is_some()
+                    .then(|| self.meter.clone())
+                    .flatten();
+                self.effect = mcp::start(
+                    self.settings.clone(),
+                    call,
+                    ordinal,
+                    loads,
+                    grant,
+                    meter,
+                    back,
+                );
             }
             ToolRequest::Agent(_) => unreachable!("agent routed before the effect slot"),
         }

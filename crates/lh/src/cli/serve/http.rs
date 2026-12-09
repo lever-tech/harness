@@ -15,6 +15,8 @@ pub(super) struct Request {
     pub(super) method: String,
     /// The path asked for, without what follows a `?`.
     pub(super) path: String,
+    /// What followed `?`, if present.
+    pub(super) query: Option<String>,
     pub(super) body: Vec<u8>,
     /// Whose page made it, as the browser says: see [`whose`].
     pub(super) site: Site,
@@ -36,12 +38,15 @@ pub(super) struct Request {
     /// What a browser keeps for this server, as `cookie`: the devices it has
     /// already paired, and nothing for a program.
     pub(super) cookie: Option<String>,
+    /// Conditional revalidation tag sent for static bundled assets.
+    pub(super) if_none_match: Option<String>,
 }
 
-/// A request whose body is past [`BODY_LIMIT`]. None of it is read: the
-/// connection is answered and closed, since the rest stays on it.
+/// A request whose body is past [`BODY_LIMIT`], together with whose page
+/// made it so the 413 answer still names the app's origin. None of the body
+/// is read: the connection is answered and closed, since the rest stays on it.
 #[derive(Debug)]
-pub(super) struct TooLong;
+pub(super) struct TooLong(Site);
 
 impl fmt::Display for TooLong {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -51,9 +56,12 @@ impl fmt::Display for TooLong {
 
 impl std::error::Error for TooLong {}
 
-/// Whether `error` is a body past [`BODY_LIMIT`].
-pub(super) fn too_long(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<TooLong>())
+/// Whose page sent a body past [`BODY_LIMIT`], where `error` is that refusal.
+pub(super) fn too_long(error: &io::Error) -> Option<Site> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<TooLong>())
+        .map(|too| too.0)
 }
 
 /// The origins an app loads the bundled page from: the desktop and mobile
@@ -164,7 +172,7 @@ fn invalid(what: &str) -> io::Error {
 
 /// `text` with its percent-encoded bytes undone, as UTF-8: `None` for an
 /// escape that is cut, is not hex, or leaves no text.
-pub(super) fn percent(text: &str) -> Option<String> {
+pub(crate) fn percent(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -223,13 +231,16 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     let (Some(method), Some(target)) = (words.next(), words.next()) else {
         return Err(invalid("no method and path"));
     };
-    let path = target.split('?').next().unwrap_or(target);
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query.to_owned())),
+        None => (target, None),
+    };
 
     let mut length: Option<usize> = None;
     let (mut site, mut origin, mut host) = (None, None, None);
     let (mut upload_session, mut upload_name, mut upload_tag) = (None, None, None);
     let (mut accept, mut content_type, mut authorization) = (None, None, None);
-    let mut cookie: Option<String> = None;
+    let (mut cookie, mut if_none_match): (Option<String>, Option<String>) = (None, None);
 
     loop {
         let header = line(reader, &mut left)?.ok_or_else(|| invalid("a head that is cut"))?;
@@ -253,6 +264,7 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
             "accept" => accept = Some(value.to_owned()),
             "content-type" => content_type = Some(value.to_owned()),
             "authorization" => authorization = Some(value.to_owned()),
+            "if-none-match" => if_none_match = Some(value.to_owned()),
             // A browser may send its cookies in more than one head, and one
             // that is dropped would be a device that stops being paired.
             "cookie" => match cookie {
@@ -284,9 +296,10 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
         }
     }
 
+    let site = whose(site.as_deref(), origin.as_deref(), host.as_deref());
     let length = length.unwrap_or(0);
     if length > BODY_LIMIT {
-        return Err(io::Error::new(ErrorKind::InvalidData, TooLong));
+        return Err(io::Error::new(ErrorKind::InvalidData, TooLong(site)));
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
@@ -294,8 +307,9 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     Ok(Some(Request {
         method: method.to_owned(),
         path: path.to_owned(),
+        query,
         body,
-        site: whose(site.as_deref(), origin.as_deref(), host.as_deref()),
+        site,
         session: upload_session,
         name: upload_name,
         tag: upload_tag,
@@ -303,13 +317,40 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
         content_type,
         authorization,
         cookie,
+        if_none_match,
     }))
 }
 
 /// What every answer says of itself: it is never kept by a cache, never
 /// guessed to be another kind, and an address in it tells no other site
 /// where it came from.
-const ALWAYS: &str = "cache-control: no-store\r\nx-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\n";
+const SECURITY: &str = "x-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\n";
+const ALWAYS: &str = concat!(
+    "cache-control: no-store\r\n",
+    "x-content-type-options: nosniff\r\n",
+    "referrer-policy: no-referrer\r\n",
+);
+
+/// Deterministic strong ETag for an immutable-per-build bundled asset.
+pub(super) fn etag(body: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+
+    for &byte in body {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+
+    format!("\"{hash:016x}\"")
+}
+
+/// Whether an `If-None-Match` header list matches `tag` (RFC 9110 weak comparison).
+pub(super) fn matches_etag(header: &str, tag: &str) -> bool {
+    header.split(',').any(|raw| {
+        let candidate = raw.trim();
+
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == tag
+    })
+}
 
 /// Answers with `body`, whole; the connection stays for the next request.
 /// `extra` is what this request's answer says of itself besides what every
@@ -365,18 +406,46 @@ pub(super) fn busy(out: &mut impl Write) -> io::Result<()> {
 /// The bundled content can load only this origin's scripts, styles, fonts,
 /// manifest, icons and connections. It cannot run inline JavaScript or be
 /// embedded by a page.
+const ASSET_CSP: &str = concat!(
+    "content-security-policy: default-src 'none'; ",
+    "img-src 'self' data: blob:; ",
+    "font-src 'self'; ",
+    "manifest-src 'self'; ",
+    "script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; ",
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
+);
+
 pub(super) fn asset(out: &mut impl Write, kind: &str, extra: &str, body: &[u8]) -> io::Result<()> {
-    let allowed = concat!(
-        "content-security-policy: default-src 'none'; ",
-        "img-src 'self' data: blob:; ",
-        "font-src 'self'; ",
-        "manifest-src 'self'; ",
-        "script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; ",
-        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
-    );
-    let head = format!("{allowed}{extra}");
+    let head = format!("{ASSET_CSP}{extra}");
 
     answer(out, "200 OK", kind, &head, body)
+}
+
+/// Serves a static bundled asset with private revalidation (`no-cache` + `ETag`)
+/// so reloads skip re-downloading unchanged Wasm, fonts, scripts, and styles.
+pub(super) fn cached_asset(
+    out: &mut impl Write,
+    kind: &str,
+    tag: &str,
+    extra: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    write!(
+        out,
+        "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\ncache-control: private, no-cache\r\netag: {tag}\r\n{SECURITY}{ASSET_CSP}{extra}\r\n",
+        body.len(),
+    )?;
+    out.write_all(body)?;
+    out.flush()
+}
+
+/// Answers a matching `If-None-Match` with no body bytes.
+pub(super) fn not_modified(out: &mut impl Write, tag: &str, extra: &str) -> io::Result<()> {
+    write!(
+        out,
+        "HTTP/1.1 304 Not Modified\r\ncache-control: private, no-cache\r\netag: {tag}\r\n{SECURITY}{extra}\r\n",
+    )?;
+    out.flush()
 }
 
 /// Writes the head of an answer whose body its caller sends: a file too
@@ -594,9 +663,21 @@ mod tests {
         );
         let error = requests(&over).err().expect("a body past its bound");
 
-        assert!(too_long(&error), "{error}");
+        assert_eq!(too_long(&error), Some(Site::Own), "{error}");
         assert_eq!(error.to_string(), "body is too long");
-        assert!(!too_long(&invalid("a header")));
+        assert_eq!(too_long(&invalid("a header")), None);
+
+        let app = format!(
+            "POST /upload/a HTTP/1.1\r\nOrigin: tauri://localhost\r\nContent-Length: {}\r\n\r\n",
+            BODY_LIMIT + 1
+        );
+        let app_error = requests(&app).err().expect("an app body past its bound");
+
+        assert_eq!(
+            too_long(&app_error),
+            Some(Site::App("tauri://localhost")),
+            "{app_error}"
+        );
     }
 
     #[test]
@@ -724,6 +805,21 @@ mod tests {
             "{head}"
         );
         assert!(head.ends_with("\r\n\r\n"), "{head}");
+    }
+
+    #[test]
+    fn etag_is_deterministic_and_matches_weak_lists_and_wildcard() {
+        let a = etag(b"hello");
+        let b = etag(b"hello");
+        let c = etag(b"world");
+
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(matches_etag(&a, &a));
+        assert!(matches_etag(&format!("W/{a}"), &a));
+        assert!(matches_etag(&format!("\"other\", {a}"), &a));
+        assert!(matches_etag("*", &a));
+        assert!(!matches_etag(&c, &a));
     }
 
     #[test]

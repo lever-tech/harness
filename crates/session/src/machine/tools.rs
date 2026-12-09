@@ -222,6 +222,15 @@ impl Machine {
                 }
 
                 let limits = self.config.limits(name);
+                if let Some(given) = args.timeout
+                    && limits.max_timeout_s > 0
+                    && (given == 0 || given > limits.max_timeout_s)
+                {
+                    return Err(format!(
+                        "timeout must be a whole number from 1 to {}, not {given}",
+                        limits.max_timeout_s
+                    ));
+                }
                 let call = ShellCall {
                     tool_call_id: call.id.clone(),
                     name: name.clone(),
@@ -231,6 +240,7 @@ impl Machine {
                     input: shell.input,
                     env: shell.env.clone(),
                     timeout: args.timeout.unwrap_or(limits.timeout_s),
+                    max_timeout: limits.max_timeout_s,
                     view: args.view,
                     load: args.read,
                     store: args.store,

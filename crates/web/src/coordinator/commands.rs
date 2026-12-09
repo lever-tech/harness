@@ -37,6 +37,7 @@ fn offered(command: &Command) -> bool {
                 | Action::Quit
                 | Action::Search
                 | Action::Review
+                | Action::Stats
                 | Action::New
                 // The page lists its sessions beside the conversation, and
                 // `go to session` is its switcher.
@@ -303,7 +304,8 @@ impl Coordinator {
                 | Action::Deny
                 | Action::Explain
                 | Action::Later
-                | Action::Review,
+                | Action::Review
+                | Action::Stats,
                 _,
             ) => {}
         }
