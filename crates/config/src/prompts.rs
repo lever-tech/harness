@@ -146,14 +146,13 @@ pub fn mounted(names: &[&str], skills: &[(String, String)]) -> Result<String> {
     Ok(text)
 }
 
-/// What `read` with `/` lists: the names this session may read, which can be
-/// fewer than the mounts its profile names.
+/// What `read` with `/` lists: the names this session may read, which are
+/// those of its profile's mounts.
 pub(crate) const READABLE: &str = "`read` with `/` lists what this session may read.";
 
 /// The mounts a tool's description names, then the note that `read` with `/`
-/// lists what this session may read: a session's grant can be narrower than
-/// its profile's mounts, so the names are not a promise that this one may
-/// read them all.
+/// lists what this session may read: those mounts are the session's own, and
+/// a bare `read` lists them beside the names the log holds.
 pub(crate) fn readable(mounted: &str) -> String {
     match mounted.trim_end() {
         "" => String::new(),

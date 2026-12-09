@@ -111,9 +111,10 @@ It preserves the reasons for them, rejected alternatives and useful open ideas.
 - A child needs the same history, queue, approval and recovery semantics as
   a root. Reusing the session avoids another lifecycle and lets the registry
   supervise the tree through the same machinery (`registry/agents.rs`).
-- Authority combines independent profile layers rather than merging regex
-  policies. A person may explicitly permit a wider specialist; the other
-  layers still apply. Hard-coded no-widening loses that delegation use case
+- Authority is the child's own profile layer taken whole, rather than a
+  policy merged with its parent's: no regex is ever intersected, and a person
+  may permit a wider specialist than the session that starts it. What a
+  parent keeps is the power to start it at all and the tree's shared values
   (`core/src/grant.rs`). [D-21, D-30]
 - This is mediation, not process confinement. A permitted shell has its
   account's ambient authority. Giving a script the whole lh binary is not a

@@ -54,12 +54,13 @@ struct Taken {
     /// The loads once all are frozen: what the gate, the policy line and
     /// the target get.
     loads: Vec<Load>,
-    /// The call before the layers' rules, when it is under any.
+    /// The call before the rules of the session's own layer, when it is
+    /// under any.
     asked: Option<Asked>,
     decided: Decided,
 }
 
-/// What the rules match, and how far the layers have answered.
+/// What the rules match, and how far the own layer has answered.
 struct Asked {
     tool: String,
     text: String,
@@ -69,7 +70,8 @@ struct Asked {
 #[derive(Default)]
 struct Decided {
     decision: Option<Action>,
-    /// The layer that decided, and the number from 1 of its rule.
+    /// The layer that decided, always the session's own, and the number
+    /// from 1 of its rule.
     layer: u32,
     rule: Option<u32>,
     why: Option<String>,
@@ -354,7 +356,7 @@ impl Machine {
             return Ok(Some(reply));
         }
 
-        // Every layer's plain rules answer here; loads alone, waits and
+        // The own layer's plain rules answer here; loads alone, waits and
         // stops are under no rule.
         let discovery = taken.request.discovery();
         let asked = taken.request.policy_text().map(|(tool, text)| Asked {
@@ -367,8 +369,8 @@ impl Machine {
         self.consult(reply, now)
     }
 
-    /// Step 3 goes on: the next layer's program is asked, or the layers have
-    /// said what they say together.
+    /// Step 3 goes on: the own layer's program is asked, or it has said what
+    /// it says.
     fn consult(&mut self, mut reply: Calls, now: Now) -> Result<Option<Calls>> {
         let id = reply.current().to_owned();
         let phase = reply.phase();

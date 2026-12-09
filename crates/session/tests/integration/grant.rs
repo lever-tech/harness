@@ -1,5 +1,5 @@
 //! A session's authority: the grant in the log, carving on a parent's
-//! prompt, and every layer's say in a decision.
+//! prompt, and the own layer that decides every call.
 use super::common::*;
 use lh_core::{
     conversation::{Call, Message, Role, Skip, ToolResult},
@@ -176,21 +176,19 @@ fn a_parents_prompt_carves_the_session_before_the_prompt_is_taken() {
     assert_eq!(grants(&session).len(), 2);
     session.reply(answer("done"));
 
-    // The lead was narrowed meanwhile: so is the child, from this prompt on.
+    // The lead was narrowed meanwhile: the child's log says so, in the layer
+    // that stands for the lead, and the child's own profile still decides
+    // what it may do.
     let mut narrowed = lead();
     narrowed.layers[0].mounts.clear();
     sent(&mut session, 9, Some(narrowed));
     assert_eq!(grants(&session).len(), 3);
-    assert!(!session.machine.state().grant().unwrap().reads("ROOT"));
-    // Child's own MCP servers remain independent of the parent's list.
-    assert!(
-        session
-            .machine
-            .state()
-            .grant()
-            .unwrap()
-            .shows("slack", None)
-    );
+    let held = session.machine.state().grant().unwrap();
+    assert!(held.layers[1].mounts.is_empty(), "the lead's own is as it is");
+    assert_eq!(held.mounts(), ["ROOT", "private"], "the child's own is");
+    assert!(held.reads("ROOT") && held.reads("private"));
+    assert!(held.shows("slack", None));
+    assert_eq!(held.profiles(), ["dev", "ops"]);
     session.reply(answer("done"));
 
     // The person's own prompt to the child changes nothing.
@@ -218,8 +216,23 @@ fn a_prompt_that_cannot_be_carved_is_refused_and_changes_nothing() {
 }
 
 #[test]
-fn the_decision_names_the_layer_that_decided() {
-    let mut session = child();
+fn the_decision_names_the_sessions_own_layer_and_rule() {
+    // A `dev` whose own rules allow, deny and ask by turns, and a lead whose
+    // rules say the opposite of every one of them.
+    let own = layer(json!({
+        "profile": "dev",
+        "policy": {
+            "shell": {"git .*": "allow", "git push.*": "deny", "make.*": "ask"},
+            "agent": "allow",
+        },
+        "servers": {"jira": ["*"]},
+        "mounts": ["ROOT"],
+        "agents": ["dev"],
+    }));
+    let mut session = Session::new(Config {
+        grant: Grant::root(Tree::default(), own),
+        ..config(json!({}))
+    });
     sent(&mut session, 7, Some(lead()));
     reply(
         &mut session,
@@ -230,9 +243,13 @@ fn the_decision_names_the_layer_that_decided() {
         ],
     );
 
-    // Both layers allow: the record names the session's own rule.
+    // The record names the session's own layer, and its own rule.
     let status = policy(&session, "status").unwrap();
-    assert_eq!((status.layer, status.decision), (0, Some(Action::Allow)));
+    assert_eq!(
+        (status.layer, status.rule, status.decision),
+        (0, Some(1), Some(Action::Allow))
+    );
+    assert_eq!(status.why.as_deref(), Some("shell rule 1 \"git .*\": allow"));
     let job = session.effects.iter().find_map(|effect| match effect {
         Effect::Run(job) => Some(job),
         _ => None,
@@ -244,21 +261,22 @@ fn the_decision_names_the_layer_that_decided() {
     );
     session.ran("status", lh_core::conversation::Status::Exited);
 
-    // The child's own profile allows every command; the lead's does not.
+    // The lead allows a push; the child's own layer denies it, and stands.
     let push = policy(&session, "push").unwrap();
-    assert_eq!((push.layer, push.rule), (1, Some(2)));
+    assert_eq!((push.layer, push.rule), (0, Some(2)));
     assert_eq!(push.decision, Some(Action::Deny));
     assert_eq!(
         push.why.as_deref(),
-        Some("lead: shell rule 2 \"git push.*\": deny")
+        Some("shell rule 2 \"git push.*\": deny")
     );
     assert_eq!(result(&session, "push").reason, Some(Skip::Denied));
 
-    // No rule of the lead matches `make`: it asks, and somebody can answer.
+    // The lead's deny of a push and ask of a `make` are its own: the
+    // child's own rule asks, and somebody can answer.
     assert!(policy(&session, "make").is_none(), "not decided yet");
     let asked = session.effects.iter().any(|effect| {
         matches!(effect, Effect::Live(lh_session::machine::Live::Asked { call, why, .. })
-            if call == "make" && why == "lead: no shell rule matches: ask")
+            if call == "make" && why == "shell rule 3 \"make.*\": ask")
     });
     assert!(asked);
 
@@ -278,7 +296,34 @@ fn the_decision_names_the_layer_that_decided() {
 }
 
 #[test]
-fn each_layers_program_is_asked_in_turn_until_one_denies() {
+fn a_legacy_log_whose_policy_names_a_parent_layer_still_folds() {
+    // A log written before the layers above stopped voting may name one of
+    // them. Under a 2-layer grant that layer is of the grant, so it folds.
+    let mut session = Session::new(Config {
+        grant: Grant::root(Tree::default(), dev()),
+        ..config(json!({}))
+    });
+    sent(&mut session, 7, Some(lead()));
+    reply(
+        &mut session,
+        vec![("status", "shell", json!({"command": "git status"}))],
+    );
+
+    let mut log = session.log.clone();
+    let decided = log
+        .iter_mut()
+        .find_map(|record| match record {
+            Record::Policy(policy) if policy.tool_call_id == "status" => Some(policy),
+            _ => None,
+        })
+        .expect("the call was decided");
+    decided.layer = 1;
+
+    assert!(State::replay(&log).is_ok());
+}
+
+#[test]
+fn only_the_own_layers_program_is_asked() {
     let own = layer(json!({
         "profile": "dev",
         "policy": {"shell": ["/bin/own"]},
@@ -313,21 +358,20 @@ fn each_layers_program_is_asked_in_turn_until_one_denies() {
         ],
     );
 
-    // One program at a time: the lead's only once the session's own allowed.
+    // The session's own program is asked, and only it.
     assert_eq!(consulted(&session), ["/bin/own"]);
     rule(&mut session, "a", Action::Allow);
-    assert_eq!(consulted(&session), ["/bin/own", "/bin/lead"]);
     assert!(
-        policy(&session, "a").is_none(),
-        "no line before every layer said"
+        !consulted(&session).iter().any(|program| program == "/bin/lead"),
+        "no program of the lead's is asked"
     );
 
-    rule(&mut session, "a", Action::Allow);
-    assert_eq!(policy(&session, "a").unwrap().layer, 0);
+    let a = policy(&session, "a").unwrap();
+    assert_eq!((a.layer, a.decision), (0, Some(Action::Allow)));
     assert!(session.runs("a"));
     session.ran("a", lh_core::conversation::Status::Exited);
 
-    // The session's own program denies: the lead's is not asked about it.
+    // Its deny decides the next call, and no other program is asked.
     session.effects.clear();
     rule(&mut session, "b", Action::Deny);
     assert!(consulted(&session).is_empty());
@@ -335,57 +379,94 @@ fn each_layers_program_is_asked_in_turn_until_one_denies() {
 }
 
 #[test]
-fn what_some_layer_does_not_offer_is_not_there() {
-    let mut session = child();
+fn what_the_own_layer_offers_is_there_and_what_it_lacks_is_not() {
+    // A `dev` whose own layer keeps `private` and `slack` and names `ops`,
+    // none of which the lead has, and lacks `notes` and `jira`, which it has.
+    let own = layer(json!({
+        "profile": "dev",
+        "policy": {"shell": "allow", "mcp": "allow", "agent": "allow"},
+        "servers": {"slack": ["*"]},
+        "mounts": ["ROOT", "private"],
+        "agents": ["dev", "ops"],
+    }));
+    let mut session = Session::new(Config {
+        grant: Grant::root(Tree::default(), own),
+        ..config(json!({}))
+    });
     sent(&mut session, 7, Some(lead()));
     reply(
         &mut session,
         vec![
             (
-                "mount",
+                "notes",
                 "shell",
-                json!({"command": "wc", "load": "private/notes"}),
+                json!({"command": "wc", "load": "notes/lead"}),
             ),
+            ("jira", "mcp", json!({"server": "jira"})),
+            ("slack", "mcp", json!({"server": "slack"})),
             (
                 "ops",
                 "agent",
                 json!({"action": "send", "name": "helper", "profile": "ops", "prompt": "go"}),
             ),
-            ("slack", "mcp", json!({"server": "slack"})),
             (
-                "write",
-                "mcp",
-                json!({"server": "jira", "tool": "delete_issue", "arguments": {}}),
+                "mount",
+                "shell",
+                json!({"command": "wc", "load": "private/notes"}),
             ),
         ],
     );
 
-    // Mounts and child profiles are carved by the lead.
     let said = |id: &str| result(&session, id).error.clone().unwrap_or_default();
 
+    // `notes` and `jira` are the lead's, and stay there.
     assert_eq!(
-        said("mount"),
-        "nothing is mounted as \"private\" here; the mounts are ROOT"
+        said("notes"),
+        "nothing is mounted as \"notes\" here; the mounts are ROOT, private"
     );
-    assert_eq!(
-        said("ops"),
-        "profile \"ops\" cannot be started here; the profiles are dev"
-    );
+    assert_eq!(said("jira"), "unknown server \"jira\"; the servers are slack");
 
-    for id in ["mount", "ops"] {
+    for id in ["notes", "jira"] {
         assert_eq!(result(&session, id).reason, Some(Skip::Invalid));
         assert!(policy(&session, id).is_none(), "{id} met no rule");
     }
 
-    // `slack` comes from the child's own mcp list (independent of lead), and
-    // discovery runs directly; `write` (`jira delete_issue`) is also offered
-    // by the child's own mcp list and proceeds to the policy rules.
+    // `slack` is the child's own server, so discovery runs directly.
     assert!(session.runs("slack"));
     session.effects.clear();
     session.ran("slack", lh_core::conversation::Status::Exited);
-    assert!(policy(&session, "write").is_none());
-    assert!(session.has(|effect| matches!(effect, Effect::Live(_))));
-    assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
+
+    // `ops` is the child's own name, so the send is made.
+    assert!(session.runs("ops"), "the lead has no say in a profile");
+    session.effects.clear();
+    session.ran("ops", lh_core::conversation::Status::Exited);
+
+    // `private` is the child's own mount, so its files are read: a call the
+    // lead could not make is frozen for its target here.
+    assert!(
+        session.has(|effect| matches!(effect, Effect::Freeze { call, .. } if call == "mount")),
+        "the lead has no say in a mount"
+    );
+}
+
+#[test]
+fn what_a_child_offers_reaches_no_further_than_its_own_layer() {
+    // The child's own layer asks about every call; the lead allows every
+    // command. The lead's layers decide nothing of the child's calls.
+    let own = layer(json!({"profile": "dev", "agents": ["dev"]}));
+    let mut session = Session::new(Config {
+        grant: Grant::root(Tree::default(), own),
+        ..config(json!({}))
+    });
+    sent(&mut session, 7, Some(lead()));
+    reply(&mut session, vec![("ls", "shell", json!({"command": "ls"}))]);
+
+    assert!(policy(&session, "ls").is_none(), "not decided yet");
+    let asked = session.effects.iter().any(|effect| {
+        matches!(effect, Effect::Live(lh_session::machine::Live::Asked { call, why, .. })
+            if call == "ls" && why == "no shell rule matches: ask")
+    });
+    assert!(asked, "the lead's allow is not the child's");
 }
 
 #[test]

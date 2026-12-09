@@ -29,7 +29,8 @@ fn grant(records: &[Record]) -> &Grant {
         .unwrap()
 }
 
-/// A real parent delegates, the child's forbidden calls never reach leaves.
+/// A real parent delegates: the child's own profile decides its calls, its
+/// servers and their tools, and the parent's profile decides none of them.
 #[test]
 fn child_authority() {
     let root = tempdir();
@@ -176,17 +177,27 @@ fn child_authority() {
         1
     );
 
-    for (id, layer) in [("parent-denies", 1), ("child-denies", 0)] {
-        let policy = child_log
+    // The child's own profile decides every call it makes: the parent's
+    // deny of `parent-only` is the parent's own, and never reaches it.
+    let decided = |id: &str| {
+        child_log
             .iter()
             .find_map(|record| match record {
                 Record::Policy(policy) if policy.tool_call_id == id => Some(policy),
                 _ => None,
             })
-            .unwrap();
-        assert_eq!(policy.layer, layer);
-        assert_eq!(policy.decision, Some(lh_core::policy::Action::Deny));
-    }
+            .unwrap()
+    };
+    assert_eq!(decided("parent-denies").layer, 0);
+    assert_eq!(
+        decided("parent-denies").decision,
+        Some(lh_core::policy::Action::Allow)
+    );
+    assert_eq!(decided("child-denies").layer, 0);
+    assert_eq!(
+        decided("child-denies").decision,
+        Some(lh_core::policy::Action::Deny)
+    );
     // `private` is in the child's own `mcp` list, so it is offered independently
     // of the parent's `mcp` list (not rejected as an unknown server).
     let private_call = child_log

@@ -91,10 +91,11 @@ It records what lh borrows, refuses, and still needs to test.
   access and credentials remain separate authority. lh checks grants at
   dispatch, but an allowed general shell still has its execution account's
   reach. Hidden tool names and read-only MCP annotations are not confinement.
-  `crates/core/src/grant.rs` owns grant attenuation. [names][security]
-- Children normally retain parent restrictions. Widening is possible only
-  through a person-named edge, not a child's request [D-21]. This borrows
-  capability delegation without pretending a profile is an OS sandbox.
+  `crates/core/src/grant.rs`: a session's own layer decides its capabilities
+  and its policy whole, and a parent keeps only the power to start it, the
+  values of its tree, and the 16-layer bound on how deep carving goes. No
+  rule is intersected with a parent's, so this is delegation by whole
+  profiles, not a sandbox. [names][security]
 - APFS clones, Git worktrees and CRIU cover different state. None makes an
   email unread or rolls back a remote service. Compensation is another
   effect, not erasure. The "undo over ask" idea cannot justify removing

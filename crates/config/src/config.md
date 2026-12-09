@@ -391,11 +391,11 @@ A mount names a host directory, wherever the session's shells run. A relative
 path is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`, and is in
 one of the two maps. Nothing writes to a mount. Only those of `mounts` are
 named in the description of the first tool that `load`s (the first shell, else
-`mcp`, else `agent`), and only they are reachable by the model. A session's
-grant can be narrower than its profile's mounts, so with a shell the
-description also says that `load` with `/` lists what this session may read;
-without a shell, only the mount names are listed, without the skills catalog
-or the `/` listing note.
+`mcp`, else `agent`), and only they are reachable by the model: a session
+reads the mounts of its own profile, and no other session's say narrows or
+widens them. With a shell the description also says that `load` with `/`
+lists what this session may read; without a shell, only the mount names are
+listed, without the skills catalog or the `/` listing note.
 
 A shell that reads its command from stdin, `input: stdin`, still supports a
 bare `load` without `command`, and refuses combining `command` with `load`

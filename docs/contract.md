@@ -133,8 +133,8 @@ A reply's calls are taken one at a time, in order. For each:
    machine. A mount or an attachment goes to the host as one `Freeze` effect and comes back as
    references to snapshots. A name that resolves to nothing, or a failed snapshot, is an `invalid`
    result; the target does not run.
-3. **Gate.** Every layer of the grant answers (section 9). The rules see the plan and the frozen
-   loads. A policy program gets the same as JSON:
+3. **Gate.** The session's own layer answers, and no other (section 9). The rules see the plan and
+   the frozen loads. A policy program gets the same as JSON:
    `loads: [{slot, name, value: {id, kind, bytes}, path}]`, where `path` is the value's object
    file, added by the host, which cannot change under the program. The approver is told the same
    loads with the question.
@@ -204,7 +204,7 @@ Nothing that decides behaviour may live only in memory or only in a file the log
 | `core` planners, one per tool | a call's plan: label, rule text, loads, store | the log, the store |
 | `session::fold::names` | ordinals, bindings and their history | files, tools |
 | `session::machine::call` | the six steps for one call, the crash table | which tool it is |
-| `core::grant` | layers, carving, what every layer holds, the gate over them | the log, config files |
+| `core::grant` | a session's own layer, carving, the gate over it, the depth bound | the log, config files |
 | `host::objects` | bytes on disk by digest: put, snapshot, open, check, sweep | calls, names |
 | daemon targets, one per tool | running a planned call with frozen loads into the store | names, policy |
 
@@ -214,36 +214,36 @@ clock; the machine is tested with values only; the fold is tested with records o
 ## 9. Authority
 
 A profile asks for things: rules for its calls, MCP servers and the tools of each, mounts, profiles
-to start. That request is a **layer**. A session's authority is its **grant**: the layers that bind
-it, its own first, and the values of its tree.
+to start. That request is a **layer**. A session's authority is its **grant**: its own layer, the
+values of its tree, and the layers of the sessions it was carved from.
 
 ```
-grant {tree: {auto?, running, attended?}, layers: [{profile, policy?, servers?, mounts?, agents?}, ...]}
+grant {tree: {auto?, running, attended?},
+       layers: [{profile, policy?, servers?, mounts?, agents?, agent_targets?}, ...]}
 ```
 
-**One rule.** A session can do what every layer of its grant lets it. Nothing is merged and no two
-patterns are ever intersected: each layer answers alone, and the strictest answer stands.
+Its own layer comes first and is the whole say. Nothing another session's profile asks for reaches
+it: no rule, no server, no mount, no profile it may start. Nor is anything merged or intersected —
+one layer answers, and its answer stands.
 
-- A server, a tool, a mount or a profile is there when every layer has it.
-- A call's decision is the strictest of the layers' verdicts: deny over ask over allow; of several
-  as strict, the layer nearest the session. Plain rules answer first. A deny among them ends it,
-  and no program is asked about a call already denied. Otherwise each layer's program is asked,
-  one at a time, own layer first, until one denies. The policy line names the layer that decided.
+- The servers a session reaches, the tools of each, the mounts `load` reads and the profiles it may
+  start are those of its own layer, and of no other. A parent that has none of them changes
+  nothing; a parent that has all of them adds nothing.
+- A call's decision is its own layer's: the last rule that matches, else a program that layer
+  names, else an ask. The policy line names that layer, which is always the session's own, 0.
 
 **Carving.** A session a person starts has one layer, its profile's. A session another session
-starts has its own layer, then every layer of its parent: it is carved out of its parent, and can
-ask for more than the parent has without getting it. The root's profile is therefore the whole
-statement of what its tree can do.
+starts has its own layer, then every layer of its parent: it was carved out of its parent, and its
+log says so. Those layers decide nothing of what it may do. What a parent keeps of the child is
+the power to start it at all: the parent's own layer must name the child's profile, by that name
+or under one of its own `agent_targets`, or the prompt that would start it is refused. The root's
+profile is the statement of which sessions its tree holds, and nothing more.
 
-**Wide.** The person can let a child out: a layer that names a profile `wide` in its `agents` does
-not bind the sessions of that profile started beneath it. Every other layer still does. No agent
-can write this, and nothing else widens a grant.
-
-**The tree's values** come from the root and reach every session beneath it, across wide edges
-too: `auto` (what would ask is allowed; a deny stands), `running` (how many
-sessions beneath the root may be in a turn at once) and `attended` (a person answers what the tree
-asks: a call that asks waits for the answer, in whichever session it is; without one it ends its
-turn and says so). A stop of a session stops every session beneath it.
+**The tree's values** come from the root and reach every session beneath it: `auto` (what would ask
+is allowed; a deny stands), `running` (how many sessions beneath the root may be in a turn at once)
+and `attended` (a person answers what the tree asks: a call that asks waits for the answer, in
+whichever session it is; without one it ends its turn and says so). A stop of a session stops every
+session beneath it.
 
 **Attended.** A client says once, in its `Hello`, whether a person is at it. A root it makes is
 attended if so. A prompt it sends to a session that is not makes that session attended, before the
@@ -261,11 +261,12 @@ writes again only when the grant changed:
   then, the child is carved out of it again, and a changed grant is in the log before the prompt.
   A prompt from a parent that may not start the child's profile is refused.
 
-A session reopened without its parent runs under the layers its log holds, with its own layer as
-the profile says now. So no session's authority depends on a file that changed since, except
-through a line that says when.
+A session reopened without its parent runs with its own layer as the profile says now, and the
+layers its log holds behind it. So no session's authority depends on a file that changed since,
+except through a line that says when.
 
-Up to 16 layers: a child that would have more cannot be started.
+Up to 16 layers: a session stands at most 16 deep from the root, and a child that would be deeper
+cannot be started.
 
 ## 10. A turn and the agents it started
 
