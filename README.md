@@ -1,3 +1,5 @@
+<img src="assets/banner.svg" alt="Lever Harness" width="100%">
+
 # Lever Harness
 
 `lh` is a lean, fast, customizable agent harness: one daemon owns sessions and their logs while terminal, CLI, and web clients attach to it; a reply is a program of three tool kinds — named shells, `mcp`, and `agent` — passing content-addressed values through `store` and `load`; configuration is YAML assembled with `include`; and the test suite runs offline against local fixtures and a test clock.
