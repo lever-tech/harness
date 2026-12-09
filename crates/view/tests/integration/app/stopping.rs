@@ -102,44 +102,98 @@ fn ctrl_c_clears_the_draft_first_then_stops_work() {
     assert_eq!(app.focus(), Focus::Composer);
 }
 
-/// With nothing to stop, Ctrl+C neither leaves nor says that it would: the
-/// way out has keys of its own.
+/// An idle Ctrl+C arms the leaving, and a second within the window spends
+/// it: twice Ctrl+C, with nothing left to stop, leaves. Another session's
+/// news and a resize are no intervening key.
 #[test]
-fn an_idle_ctrl_c_neither_leaves_nor_warns() {
-    for half_clear in [false, true] {
-        let mut app = following();
-        kind(&mut app, "not cleared");
-        if half_clear {
-            press(&mut app, control('u'));
-            kind(&mut app, "half");
-        }
+fn an_idle_ctrl_c_twice_leaves() {
+    let mut app = following();
 
-        assert!(press(&mut app, control('c')).is_empty());
-        assert!(!text(&mut app).contains("leaves"));
+    // Nothing to unwind: the first Ctrl+C only arms.
+    assert!(press(&mut app, control('c')).is_empty());
 
-        // Another session's news and a resize are no intervening key, and
-        // twice in a row is no way out either.
-        app.handle(
-            Occurrence::Resize {
-                width: 60,
-                height: 20,
-            },
-            100,
-        );
-        app.handle(
-            event(Event::Status {
-                status: None,
-                runtime: Default::default(),
-            }),
-            200,
-        );
-        assert!(press(&mut app, control('c')).is_empty());
-        assert!(!text(&mut app).contains("leaves"));
+    app.handle(
+        Occurrence::Resize {
+            width: 60,
+            height: 20,
+        },
+        100,
+    );
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Default::default(),
+        }),
+        200,
+    );
+    assert_eq!(press_at(&mut app, control('c'), 200), [Intent::Quit]);
+}
 
-        // First Ctrl+C cleared the draft; leaving is still a key of its own.
-        assert!(!text(&mut app).contains("not cleared"));
-        assert_eq!(press(&mut app, control('q')), [Intent::Quit]);
-    }
+/// Ctrl+C apart by more than the window arms and spends nothing: the gesture
+/// is twice in a row, not twice ever.
+#[test]
+fn an_idle_ctrl_c_apart_does_not_leave() {
+    let mut app = following();
+
+    assert!(press_at(&mut app, control('c'), 0).is_empty());
+    // Beyond the window: the first of a new pair, no leaving.
+    assert!(press_at(&mut app, control('c'), 1_000).is_empty());
+    // Within the window of the second: the leaving.
+    assert_eq!(press_at(&mut app, control('c'), 1_200), [Intent::Quit]);
+}
+
+/// Ctrl+C with work left to do arms nothing: the press that clears a draft
+/// is no half of the gesture, and the one after it is the first.
+#[test]
+fn a_ctrl_c_with_work_to_do_does_not_arm_the_leaving() {
+    let mut app = following();
+    kind(&mut app, "not cleared");
+
+    // The first clears the draft: work done, nothing armed.
+    assert!(press(&mut app, control('c')).is_empty());
+    assert!(!text(&mut app).contains("not cleared"));
+
+    // The second finds nothing to unwind, and only arms.
+    assert!(press(&mut app, control('c')).is_empty());
+
+    // The third leaves.
+    assert_eq!(press(&mut app, control('c')), [Intent::Quit]);
+}
+
+/// Any other key ends the leaving an idle Ctrl+C began: the next Ctrl+C is
+/// the first of a new pair.
+#[test]
+fn an_intervening_key_ends_the_leaving() {
+    let mut app = following();
+
+    assert!(press(&mut app, control('c')).is_empty());
+
+    // Any key but Ctrl+C ends the gesture; an arrow leaves no work behind.
+    press(&mut app, Key::new(Code::Down));
+    assert!(press(&mut app, control('c')).is_empty());
+
+    // The Ctrl+C after it is the first of a new pair, and this one leaves.
+    assert_eq!(press(&mut app, control('c')), [Intent::Quit]);
+}
+
+/// Ctrl+C that closes an open menu arms nothing: the menu closes, and the
+/// next idle Ctrl+C is the first of a pair.
+#[test]
+fn closing_a_menu_with_ctrl_c_does_not_arm_the_leaving() {
+    let mut app = following();
+
+    press(&mut app, control('p'));
+    assert_eq!(app.focus(), Focus::Menu);
+
+    // The first closes the menu: no arming.
+    assert!(press(&mut app, control('c')).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
+
+    // The next finds nothing to unwind, and only arms.
+    assert!(press(&mut app, control('c')).is_empty());
+
+    // And the one after leaves.
+    assert_eq!(press(&mut app, control('c')), [Intent::Quit]);
 }
 
 /// Ctrl+U is the draft's alone: it empties it and stops nothing, a turn

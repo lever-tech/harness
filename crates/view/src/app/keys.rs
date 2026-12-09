@@ -1,6 +1,6 @@
 //! Keys and commands change the app, never the terminal directly.
 use super::{
-    App, ESC_MS, Intent, along,
+    App, CTRL_C_MS, ESC_MS, Intent, along,
     menus::{self, StageKind},
     review::Review,
     view::Fetch,
@@ -22,12 +22,18 @@ impl App {
 
         let focus = self.focus();
 
-        if key.for_binding() == Key::control('c') {
+        // A Ctrl+C is the only press that arms or spends the leaving.
+        self.via_ctrl_c = key.for_binding() == Key::control('c');
+        if self.via_ctrl_c {
             self.pending.clear();
         }
         // Any key but `esc` ends the gesture a lone `esc` may have begun.
         if key.for_binding() != Key::new(Code::Esc) {
             self.last_esc = None;
+        }
+        // Any key but Ctrl+C ends the leaving an idle Ctrl+C may have begun.
+        if key.for_binding() != Key::control('c') {
+            self.last_ctrl_c = None;
         }
 
         match self.keymap.press(&mut self.pending, focus, key) {
@@ -65,6 +71,9 @@ impl App {
                 }
             }
         }
+
+        // The dispatch is spent: a menu run outside a key is no Ctrl+C's.
+        self.via_ctrl_c = false;
     }
 
     /// Runs a command from a key or the palette, asking for its argument first
@@ -409,7 +418,15 @@ impl App {
     /// 2. Withdraw the latest queued prompt into the draft.
     /// 3. Stop only the primary session.
     /// 4. On a subsequent press (or once primary is idle), stop running children too.
+    /// 5. With nothing left to unwind, a second Ctrl+C within `CTRL_C_MS` leaves.
     fn stop(&mut self, intents: &mut Vec<Intent>) {
+        // Every press spends the leaving it may have armed; only the rung
+        // below finds nothing to unwind, and only a Ctrl+C arms it again.
+        let soon = self
+            .last_ctrl_c
+            .take()
+            .is_some_and(|at| self.now_ms >= at && self.now_ms - at <= CTRL_C_MS);
+
         let on_transcript = self.focus() == Focus::Composer;
 
         if on_transcript && !self.view.composer.is_empty() {
@@ -464,6 +481,18 @@ impl App {
                 session: self.view.session.clone(),
                 children: false,
             }));
+        } else if self.via_ctrl_c {
+            // Ctrl+C with nothing left to unwind arms the leaving; a second
+            // within `CTRL_C_MS` leaves. Only this key arms it: a `/stop`
+            // from a menu finds nothing to stop too, and is no half of it.
+            if soon {
+                if let Some(quit) = (COMMANDS.iter()).find(|command| command.action == Action::Quit)
+                {
+                    self.invoke(quit, intents);
+                }
+            } else {
+                self.last_ctrl_c = Some(self.now_ms);
+            }
         }
     }
 

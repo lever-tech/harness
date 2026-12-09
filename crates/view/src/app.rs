@@ -63,6 +63,11 @@ const NOTICE_MS: u64 = 6_000;
 /// much minus that wait, and the gesture is deliberately generous.
 const ESC_MS: u64 = 400;
 
+/// The window in which a second idle Ctrl+C leaves, as a second `esc` does
+/// the rewind: Ctrl+C with nothing left to unwind arms the leaving, and a
+/// second within this span spends it.
+const CTRL_C_MS: u64 = 400;
+
 /// What happened, as a surface saw it.
 #[allow(clippy::large_enum_variant)]
 pub enum Occurrence {
@@ -274,6 +279,14 @@ pub struct App {
     /// one within `ESC_MS` is the rewind. Any other key, a paste, a press,
     /// or a change of where the keys go ends it.
     last_esc: Option<u64>,
+    /// The clock reading of the last Ctrl+C that found nothing to unwind,
+    /// while a second within `CTRL_C_MS` is the leaving. Any other key, a
+    /// paste, a press, or a change of where the keys go ends it.
+    last_ctrl_c: Option<u64>,
+    /// The dispatch in progress began with a Ctrl+C key. Only such a press
+    /// arms or spends the leaving: a `/stop` run from a menu finds nothing
+    /// to unwind too, and is no half of the gesture.
+    via_ctrl_c: bool,
     /// The menu surface, a stage on top of the one it was opened from. The
     /// last is the one shown, and it has the keys.
     menus: Vec<menus::Stage>,
@@ -369,6 +382,8 @@ impl App {
             keymap: Keymap::new()?,
             pending: Pending::default(),
             last_esc: None,
+            last_ctrl_c: None,
+            via_ctrl_c: false,
             menus: Vec::new(),
             review: None,
             env,
@@ -415,6 +430,7 @@ impl App {
         self.keymap = keymap;
         self.pending.clear();
         self.last_esc = None;
+        self.last_ctrl_c = None;
     }
 
     /// Say whether a session that begins to need the person may ring.
@@ -480,9 +496,10 @@ impl App {
             Occurrence::Paste(text) => {
                 self.notice = None;
                 // A text that arrives whole is no part of a sequence, of the
-                // esc gesture or of a drag: each ends here.
+                // esc gesture, of the leaving or of a drag: each ends here.
                 self.pending.clear();
                 self.last_esc = None;
+                self.last_ctrl_c = None;
                 self.clear_pointer();
 
                 match (self.focus(), self.menus.last_mut()) {
@@ -538,6 +555,7 @@ impl App {
             Occurrence::Edited(edited) => {
                 self.pending.clear();
                 self.last_esc = None;
+                self.last_ctrl_c = None;
                 // The editor had the screen: what the pointer held went with it.
                 self.clear_pointer();
                 self.edited(edited);
@@ -546,6 +564,7 @@ impl App {
             Occurrence::ContextEdited(outcome) => {
                 self.pending.clear();
                 self.last_esc = None;
+                self.last_ctrl_c = None;
                 self.clear_pointer();
                 match outcome {
                     ContextEdit::Apply {
@@ -640,6 +659,7 @@ impl App {
         if self.focus() != focus {
             self.pending.clear();
             self.last_esc = None;
+            self.last_ctrl_c = None;
         }
 
         // A question that has just taken the keys takes none of those
