@@ -445,7 +445,7 @@ pub static COMMANDS: &[Command] = &[
     ),
     named(
         "quit",
-        "leave lh; the session goes on",
+        "leave lh; the session goes on. Twice Ctrl+C, with nothing left to stop, leaves too",
         Action::Quit,
         Argument::None,
         &[(C, "ctrl+q"), (Q, "ctrl+q"), (M, "ctrl+q")],
