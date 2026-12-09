@@ -283,7 +283,8 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
         })]
     );
 
-    // The list is the first rows of the screen: three of them, then nothing.
+    // The list stands at the foot of the screen: three of them over the
+    // border, and a press on any other row is nothing.
     press(&mut app, control('s'));
     let bbb = row(&mut app, "bbb");
     for at in [3, 16, 17] {
@@ -301,12 +302,13 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
         })]
     );
 
-    // The first row of the list is the first thing listed.
+    // The list stands against the border: a press on the row a thing is
+    // painted on is the choice, wherever that row stands.
     let mut app = following();
     kind(&mut app, "/effort ");
-    assert_eq!(row(&mut app, "default"), 0);
+    let first = row(&mut app, "default");
     assert_eq!(
-        point(&mut app, MouseKind::Press, 3, 0),
+        point(&mut app, MouseKind::Press, 3, first),
         [Intent::Send(Up::Set {
             session: "root".into(),
             tag: 3,
