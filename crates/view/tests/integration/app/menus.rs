@@ -176,6 +176,10 @@ fn a_rewind_from_the_palette_is_confirmed_and_gives_a_prompt_back() {
     let rows = listed(&mut app);
     assert_eq!(rows.len(), 2, "{rows:?}");
 
+    // The cursor opens at the foot, on the earliest of them; up to the
+    // newest, which is the one this rewinds.
+    press(&mut app, Key::new(Code::Up));
+
     // Choosing one asks once more, and says what it does.
     assert!(enter(&mut app).is_empty());
     assert!(text(&mut app).contains("back to before this prompt"));
@@ -325,6 +329,11 @@ fn help_lists_every_key_by_where_it_is_one() {
 
     assert!(border(&mut app).starts_with("─ keys ─"));
 
+    // The list stands against the foot of the screen, a page at a time up
+    // to its first row: the key every session begins with.
+    for _ in 0..8 {
+        press(&mut app, Key::new(Code::PageUp));
+    }
     let first = listed(&mut app)[0].clone();
     assert!(first.starts_with("enter  ") && first.contains("  send the draft  "));
     assert!(first.ends_with("  in the draft"));
@@ -682,6 +691,17 @@ fn ctrl_u_empties_what_a_menu_was_asked_for() {
     press(&mut app, Key::new(Code::Left));
     press(&mut app, control('u'));
     assert_eq!(app.focus(), Focus::Menu);
+
+    // The list stands against the foot of the screen; up the pages to its
+    // first row, which is the one this chooses.
+    let foot = listed(&mut app);
+    assert!(
+        foot.iter().any(|row| row.starts_with("review approval")),
+        "{foot:?}"
+    );
+    for _ in 0..8 {
+        press(&mut app, Key::new(Code::PageUp));
+    }
     assert!(text(&mut app).contains(asked), "{}", text(&mut app));
 
     // The cursor is on the first of everything listed, which is edit.
@@ -890,6 +910,9 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
             .any(|row| row.contains("db") && row.ends_with("on (next)")),
         "{items:?}"
     );
+
+    // The cursor opens at the foot, on the last of them; up to `docs`.
+    press(&mut app, Key::new(Code::Up));
 
     // Selecting `docs` (committed on, staged off) toggles against effective off -> sends on: true!
     let sent = enter(&mut app);

@@ -272,7 +272,7 @@ fn the_cursor_stays_on_its_session_when_the_list_changes_under_it() {
     );
 
     press(&mut app, control('s'));
-    press(&mut app, Key::new(Code::Down));
+    press(&mut app, Key::new(Code::Up));
 
     // The one under the cursor begins to ask, and so moves to the top.
     known(&mut app, vec![at(brief("older", 5), Phase::Approval)], 0);
@@ -801,6 +801,9 @@ fn closing() -> App {
 #[test]
 fn enter_opens_the_session_under_the_cursor_even_over_its_agents() {
     let mut app = closing();
+    // Up from the foot to `other`, the branch with its agent beneath.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
     let screen = text(&mut app);
     assert!(
         screen.contains("▾ other") && screen.contains("helper"),
@@ -814,13 +817,16 @@ fn enter_opens_the_session_under_the_cursor_even_over_its_agents() {
 
     // A row with nothing beneath it is the session itself, as it was.
     let mut app = closing();
-    press(&mut app, Key::new(Code::Down));
+    press(&mut app, Key::new(Code::Up));
     assert_eq!(enter(&mut app), [subscribe("other/helper")]);
 }
 
 #[test]
 fn left_closes_the_branch_the_cursor_is_on_and_right_opens_it_again() {
     let mut app = closing();
+    // Up from the foot to `other`, the branch the arrows act on.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
 
     // Closed where it stands: the agent goes, and the list stays with the
     // row still chosen.
@@ -846,6 +852,9 @@ fn left_closes_the_branch_the_cursor_is_on_and_right_opens_it_again() {
 #[test]
 fn right_goes_in_under_a_branch_and_left_comes_back_out_to_it() {
     let mut app = closing();
+    // Up from the foot to `other`, the branch the arrows act on.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
 
     // In under the branch that holds an agent, and out of the agent, which
     // holds nothing of its own, to the branch it stands under.
@@ -855,6 +864,8 @@ fn right_goes_in_under_a_branch_and_left_comes_back_out_to_it() {
 
     // In again: the agent is the row, and choosing it shows it.
     let mut app = closing();
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
     assert_eq!(enter(&mut app), [subscribe("other/helper")]);
 }
@@ -874,8 +885,11 @@ fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
     );
     press(&mut app, control('s'));
 
-    // Down to the agent's own agent, and out of it to the branch it is in,
-    // not to the root above that.
+    // Up from the foot to `other`, then down to the agent's own agent, and
+    // out of it to the branch it is in, not to the root above that.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
     assert!(press(&mut app, Key::new(Code::Down)).is_empty());
     assert!(press(&mut app, Key::new(Code::Down)).is_empty());
     assert!(press(&mut app, Key::new(Code::Left)).is_empty());
@@ -894,6 +908,9 @@ fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
         0,
     );
     press(&mut app, control('s'));
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
     press(&mut app, Key::new(Code::Right));
     assert!(press(&mut app, Key::new(Code::Left)).is_empty());
     let screen = text(&mut app);
@@ -909,6 +926,9 @@ fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
 #[test]
 fn alt_enter_is_no_key_of_the_list_and_its_row_is_unchanged() {
     let mut app = closing();
+    // Up from the foot to `other`, the row whose holds must stand.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
 
     // Nothing opens, and nothing folds: what the row holds stands as it
     // was, and the list stays.
@@ -926,6 +946,8 @@ fn alt_enter_is_no_key_of_the_list_and_its_row_is_unchanged() {
 #[test]
 fn what_is_typed_finds_a_session_closed_over_and_choosing_it_is_direct() {
     let mut app = closing();
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
     assert!(press(&mut app, Key::new(Code::Left)).is_empty());
     assert!(!text(&mut app).contains("helper"));
 
@@ -962,6 +984,8 @@ fn a_query_leaves_left_and_right_to_the_caret() {
 #[test]
 fn the_folds_are_the_lists_and_what_is_taken_from_the_query_brings_them_back() {
     let mut app = closing();
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
     assert!(press(&mut app, Key::new(Code::Left)).is_empty());
 
     // Searched through, and taken back: the row is closed as it was left.
@@ -991,6 +1015,8 @@ fn the_folds_are_the_lists_and_what_is_taken_from_the_query_brings_them_back() {
 #[test]
 fn a_closed_row_stays_closed_as_the_owner_says_what_changed_and_opens_once_it_is_no_parent() {
     let mut app = closing();
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
     assert!(press(&mut app, Key::new(Code::Left)).is_empty());
 
     // Another session begins to work: the rows move, the row closed is
@@ -1029,6 +1055,8 @@ fn opening_the_session_already_on_screen_closes_the_menu() {
     let mut app = following();
     known(&mut app, vec![brief("root", 2), brief("root/helper", 1)], 0);
     press(&mut app, control('s'));
+    // Up from the foot to `root`, the session already on screen.
+    press(&mut app, Key::new(Code::Up));
 
     assert!(enter(&mut app).is_empty());
     assert_eq!(app.session(), "root");

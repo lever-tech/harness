@@ -51,7 +51,7 @@ fn the_command_lists_them_and_the_one_chosen_goes_in_the_draft() {
         top.starts_with("─ recall · a prompt written before ─"),
         "{top}"
     );
-    assert!(top.ends_with(" 1/2 ─"), "{top}");
+    assert!(top.ends_with(" 2/2 ─"), "{top}");
 
     let listed = listed(&mut app);
     assert_eq!(listed[0], "go on");
@@ -112,8 +112,9 @@ fn recall_from_the_palette_comes_back_to_the_draft() {
     press(&mut app, control('p'));
     kind(&mut app, "recall");
     enter(&mut app);
+    // The prompt at the foot of the list is the one chosen: the last.
     enter(&mut app);
 
     assert_eq!(app.focus(), Focus::Composer);
-    assert_eq!(draft(&mut app, 1), ["go on"]);
+    assert_eq!(draft(&mut app, 2), ["fix the", "login"]);
 }

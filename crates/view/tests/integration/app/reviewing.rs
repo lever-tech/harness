@@ -223,13 +223,14 @@ fn a_menu_says_what_waits_without_taking_the_query_or_hiding_a_notice() {
     assert!(!screen.contains("alt+a review"), "{screen}");
 
     // What is typed is the query's: it narrows the list, and the question
-    // is still said under it.
-    assert!(text(&mut app).contains("compact"), "{}", text(&mut app));
+    // is still said under it. The row this watches stands at the foot,
+    // where the list opens.
+    assert!(text(&mut app).contains("delete"), "{}", text(&mut app));
 
     kind(&mut app, "zoom");
     let screen = text(&mut app);
     assert!(screen.contains("zoom"), "{screen}");
-    assert!(!screen.contains("compact"), "{screen}");
+    assert!(!screen.contains("delete"), "{screen}");
     assert!(screen.contains("approval waits"), "{screen}");
 
     // What the person should read comes before it, and leaves on its own

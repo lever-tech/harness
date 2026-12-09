@@ -56,7 +56,7 @@ fn listed<T>(menu: &mut Menu<T>) -> Vec<String> {
 fn typing_leaves_what_holds_every_word_and_stands_the_best_against_the_query() {
     let mut menu = commands();
     assert_eq!(listed(&mut menu), ["stop", "compact", "name", "effort"]);
-    assert_eq!(menu.chosen(), Some(&"stop"));
+    assert_eq!(menu.chosen(), Some(&"effort"));
 
     // `name` begins with it, so it stands against the query; the others
     // only hold it, above it.
@@ -93,7 +93,7 @@ fn clearing_the_query_lists_all_of_it_again() {
     menu.clear_query();
     assert_eq!(menu.query(), "");
     assert_eq!(listed(&mut menu), ["stop", "compact", "name", "effort"]);
-    assert_eq!(menu.chosen(), Some(&"stop"));
+    assert_eq!(menu.chosen(), Some(&"effort"));
 
     menu.key(Key::control('z'));
     assert_eq!(menu.query(), "compact");
@@ -104,17 +104,18 @@ fn clearing_the_query_lists_all_of_it_again() {
 fn the_cursor_stops_at_either_end_and_completing_takes_its_name() {
     let mut menu = commands();
 
-    menu.step(Way::Back);
-    assert_eq!(menu.chosen(), Some(&"stop"));
-
-    for _ in 0..9 {
-        menu.step(Way::On);
-    }
+    // It opens at the foot, where the arrow down stops.
+    menu.step(Way::On);
     assert_eq!(menu.chosen(), Some(&"effort"));
 
+    for _ in 0..9 {
+        menu.step(Way::Back);
+    }
+    assert_eq!(menu.chosen(), Some(&"stop"));
+
     menu.complete();
-    assert_eq!(menu.query(), "effort");
-    assert_eq!(listed(&mut menu), ["effort"]);
+    assert_eq!(menu.query(), "stop");
+    assert_eq!(listed(&mut menu), ["stop"]);
 }
 
 #[test]
@@ -198,11 +199,11 @@ fn a_notice_stands_over_the_border_and_the_list_gives_it_a_row() {
     assert_eq!(
         text,
         [
-            "stop     stop the turn            ctrl+c",
             "compact  summarize the context now",
             "name     name the session",
+            "effort   change the effort",
             "the profile is now sol",
-            "─ commands ─────────────────────── 1/4 ─",
+            "─ commands ─────────────────────── 4/4 ─",
             "",
         ]
     );
@@ -213,7 +214,7 @@ fn a_notice_stands_over_the_border_and_the_list_gives_it_a_row() {
     let (lines, _) = menu.screen(40, 2, Some(notice));
     assert_eq!(
         lines.iter().map(Line::text).collect::<Vec<_>>(),
-        ["─ commands ─────────────────────── 1/4 ─", ""]
+        ["─ commands ─────────────────────── 4/4 ─", ""]
     );
 }
 
@@ -290,9 +291,11 @@ fn the_border_counts_matches_and_tracks_the_cursor() {
         lines[4].text()
     };
 
-    assert!(border(&mut menu, 40).ends_with(" 1/4 ─"));
-    menu.step(Way::On);
-    assert!(border(&mut menu, 40).ends_with(" 2/4 ─"));
+    // It opens at the foot: the count stands at the last of them, and the
+    // arrow up walks it back.
+    assert!(border(&mut menu, 40).ends_with(" 4/4 ─"));
+    menu.step(Way::Back);
+    assert!(border(&mut menu, 40).ends_with(" 3/4 ─"));
 
     // Narrowing updates the denominator, and the cursor stands on the
     // best of them, against the query: the last.
@@ -425,6 +428,17 @@ fn a_tree_is_open_by_default_and_only_what_has_children_has_a_chevron() {
 fn closing_a_row_leaves_what_is_beneath_it_out_and_keeps_the_row_chosen() {
     let mut menu = sessions();
 
+    // It opens at the foot, on `older`: a row with nothing beneath it is no
+    // fold, and no chevron: it is the choice itself.
+    assert_eq!(menu.chosen(), Some(&"older"));
+    assert!(!menu.fold());
+    assert_eq!(menu.chosen(), Some(&"older"));
+
+    // Up to `build`, a branch: closed where it stands, and the row keeps
+    // the cursor.
+    for _ in 0..4 {
+        menu.step(Way::Back);
+    }
     assert!(menu.fold());
     assert_eq!(menu.chosen(), Some(&"build"));
     assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
@@ -432,24 +446,17 @@ fn closing_a_row_leaves_what_is_beneath_it_out_and_keeps_the_row_chosen() {
     // The row is still the one the cursor is on: the same key opens it.
     assert!(menu.fold());
     assert_eq!(rows(&mut menu, 12).len(), 5);
-
-    // A row with nothing beneath it is no fold, and no chevron: it is the
-    // choice itself.
-    menu.step(Way::On);
-    menu.step(Way::On);
-    menu.step(Way::On);
-    menu.step(Way::On);
-    assert_eq!(menu.chosen(), Some(&"older"));
-    assert!(!menu.fold());
-    assert_eq!(menu.chosen(), Some(&"older"));
 }
 
 #[test]
 fn a_fold_inside_a_closed_row_is_as_it_was_when_the_row_opens_again() {
     let mut menu = sessions();
 
-    // `lint` closes over `test` alone.
-    menu.step(Way::On);
+    // Up from the foot to `lint`, which closes over `test` alone.
+    for _ in 0..3 {
+        menu.step(Way::Back);
+    }
+    assert_eq!(menu.chosen(), Some(&"lint"));
     assert!(menu.fold());
     assert_eq!(
         said(&mut menu, 12),
@@ -482,6 +489,12 @@ fn a_fold_inside_a_closed_row_is_as_it_was_when_the_row_opens_again() {
 fn the_arrows_close_the_branch_the_cursor_is_on_and_open_it_again() {
     let mut menu = sessions();
 
+    // Up from the foot to `build`, the branch the arrows act on.
+    for _ in 0..4 {
+        menu.step(Way::Back);
+    }
+    assert_eq!(menu.chosen(), Some(&"build"));
+
     // Out of a branch open over what it holds: closed where it stands, and
     // the row keeps the cursor.
     assert!(menu.browse(Way::Back));
@@ -504,6 +517,12 @@ fn the_arrows_close_the_branch_the_cursor_is_on_and_open_it_again() {
 #[test]
 fn in_under_an_open_branch_is_its_first_row_and_out_of_a_row_is_the_branch_it_is_in() {
     let mut menu = sessions();
+
+    // Up from the foot to `build`.
+    for _ in 0..4 {
+        menu.step(Way::Back);
+    }
+    assert_eq!(menu.chosen(), Some(&"build"));
 
     // build → lint, the first row under it, and → test under that.
     assert!(menu.browse(Way::On));
@@ -548,6 +567,12 @@ fn in_under_an_open_branch_is_its_first_row_and_out_of_a_row_is_the_branch_it_is
 fn in_at_a_row_with_nothing_beneath_it_is_the_row_after_what_its_branch_holds() {
     let mut menu = sessions();
 
+    // Up from the foot to `build`.
+    for _ in 0..4 {
+        menu.step(Way::Back);
+    }
+    assert_eq!(menu.chosen(), Some(&"build"));
+
     // In from build to lint, in to test under it, and then past everything
     // lint holds to the row after it.
     assert!(menu.browse(Way::On));
@@ -572,11 +597,14 @@ fn a_query_and_a_flat_list_leave_the_arrows_to_the_caret() {
     let mut flat = commands();
     assert!(!flat.browse(Way::On));
     assert!(!flat.browse(Way::Back));
-    assert_eq!(flat.chosen(), Some(&"stop"));
+    assert_eq!(flat.chosen(), Some(&"effort"));
 
     // A tree the query has narrowed is flat: the row stands, the folds
     // stand, and the caret is the key's.
     let mut menu = sessions();
+    for _ in 0..4 {
+        menu.step(Way::Back);
+    }
     menu.step(Way::On);
     assert!(menu.fold());
     kind(&mut menu, "test");
@@ -599,6 +627,10 @@ fn a_query_and_a_flat_list_leave_the_arrows_to_the_caret() {
 fn what_is_typed_searches_every_row_and_clearing_it_brings_the_folds_back() {
     let mut menu = sessions();
 
+    // Up from the foot to `build`, then in to `lint`, which closes.
+    for _ in 0..4 {
+        menu.step(Way::Back);
+    }
     menu.step(Way::On);
     assert!(menu.fold());
     assert!(!rows(&mut menu, 12).iter().any(|row| row.contains("test")));
@@ -622,6 +654,9 @@ fn what_is_typed_searches_every_row_and_clearing_it_brings_the_folds_back() {
 #[test]
 fn a_closed_row_stays_closed_when_the_list_changes_and_is_left_where_it_is_no_parent() {
     let mut menu = sessions();
+    for _ in 0..4 {
+        menu.step(Way::Back);
+    }
     menu.step(Way::On);
     assert!(menu.fold());
 
@@ -686,8 +721,8 @@ fn a_press_on_the_chevron_folds_and_a_press_elsewhere_on_the_row_chooses() {
 fn paging_moves_through_the_results_above_the_query() {
     let mut menu = commands();
     menu.screen(40, 4, None);
-    menu.page(Way::On);
-    assert_eq!(menu.chosen(), Some(&"name"));
     menu.page(Way::Back);
-    assert_eq!(menu.chosen(), Some(&"stop"));
+    assert_eq!(menu.chosen(), Some(&"compact"));
+    menu.page(Way::On);
+    assert_eq!(menu.chosen(), Some(&"effort"));
 }
