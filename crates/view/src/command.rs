@@ -115,6 +115,7 @@ pub enum Action {
     // Where the keys go.
     Palette,
     Help,
+    Stats,
     /// A lone `esc` in the draft: nothing yet. A second one within the
     /// window is the rewind.
     Escape,
@@ -430,6 +431,13 @@ pub static COMMANDS: &[Command] = &[
         &[(C, "ctrl+p"), (Q, "ctrl+p")],
     ),
     named("help", "every key", Action::Help, Argument::None, &[]),
+    named(
+        "stats",
+        "usage, cost, cache, TTFT, speeds",
+        Action::Stats,
+        Argument::Text,
+        &[],
+    ),
     key(
         "twice, go back to a point of the conversation",
         Action::Escape,

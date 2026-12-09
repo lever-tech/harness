@@ -30,6 +30,7 @@ fields!(PROFILE {
     agents: "[PROFILE or {profile, name}...]" => "Profiles this model may start, each by name or under a name of this profile's own; cycles are refused.",
     policy: "POLICY name or record" => "Ordered whole-call rules per tool; default allows agent calls.",
     shells: "[SHELL or {shell, name, target}...]" => "The shells, at most 16, each a tool of its name, in the order written. Default: one, `shell`; `[]` for none.",
+    meter: "{template, command, timeout_s, max_bytes}" => "Opt-in footer appended to tool results (off by default).",
     mounts: "{NAME: PATH...}" => "Named host directories: the model reads them, you send their files.",
     private_mounts: "{NAME: PATH...}" => "Named host directories only you send files of; a name is in one of the two.",
     compact_reserve: "1 to 1000000000" => "Tokens kept free at compaction; default 32000.",
@@ -71,7 +72,7 @@ fields!(SERVER {
     dialect: "current | legacy" => "Protocol dialect; unset discovers it.",
     credential_command: "[PROGRAM, ARG...]" => "Lazy HTTP credential command, redacted in show.",
     oauth: "{issuer, client_id, scopes, callback_port}" => "Pinned HTTPS public-client OAuth settings.",
-    timeout_s: "1 to 1800" => "Server operation deadline; default 60 seconds.",
+    timeout_s: "1 to 86400" => "Server operation deadline; default 60 seconds.",
 });
 fields!(POLICY {
     SHELL: "rules or action" => "The whole-call regex rules of the shell of this name, in written order; last match wins.",
@@ -89,8 +90,15 @@ fields!(SHELL {
     input: "arg | stdin" => "Where the command goes: the last argument, or stdin, which then takes no `load` with a command and no `{input}`; default `arg`.",
     env: "text map" => "Variables its commands get besides lh's own: at most 64 and 16384 bytes, no `=` or NUL in a name.",
     description: "PATH" => "The file replacing the tool's own description.",
-    timeout_s: "1 to 1800" => "Deadline of a call that names none; default 60 seconds.",
+    timeout_s: "0 to 86400" => "Deadline of a call that names none (0 for no limit); default 60 seconds.",
+    max_timeout_s: "0 to 86400" => "Longest timeout a call may ask for (0 for no limit); default 86400 seconds.",
     output_bytes: "1024 to 1048576" => "Output the model reads at most; default 32768 bytes.",
+});
+fields!(METER {
+    template: "text" => "Template with `{key}` harness placeholders (1 to 512 bytes).",
+    command: "[PROGRAM, ARG...]" => "Host command that receives harness metrics JSON on stdin and prints a footer on stdout.",
+    timeout_s: "1 to 30" => "Command timeout in seconds; default 2.",
+    max_bytes: "64 to 4096" => "Maximum footer bytes appended to a tool result; default 512.",
 });
 fields!(SHELL_SELECTION {
     shell: "SHELL name or record" => "Required shell selection.",
@@ -161,6 +169,7 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Tool descriptions", TOOLS),
     ("MCP selection", SELECTION),
     ("Shell", SHELL),
+    ("Meter", METER),
     ("Shell selection", SHELL_SELECTION),
     ("Agent selection", AGENT_SELECTION),
     ("Theme", THEME),

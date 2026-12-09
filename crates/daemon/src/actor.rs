@@ -62,6 +62,7 @@ pub trait Workers {
         grant: Arc<lh_core::grant::Grant>,
         back: Handle,
     );
+    fn set_meter(&mut self, _snapshot: crate::workers::meter::MeterSnapshot) {}
     fn run(&mut self, call: Job, back: Handle);
     fn kill(&mut self, call: &str);
     /// The turn rests for the agents the session started: a prompt from
@@ -1220,7 +1221,24 @@ impl<W: Workers> Actor<W> {
                         .clone(),
                     self.inbox.clone(),
                 ),
-                Effect::Run(request) => self.workers.run(*request, self.inbox.clone()),
+                Effect::Run(request) => {
+                    let state = self.machine.state();
+                    let glance = state.glance();
+                    self.workers
+                        .set_meter(crate::workers::meter::MeterSnapshot {
+                            session_id: self.session.clone().unwrap_or_default(),
+                            profile: glance.profile.clone(),
+                            model: glance.model.clone(),
+                            turn: glance.turns,
+                            context_tokens: self.machine.compaction_context().unwrap_or(0),
+                            context_window: self.machine.compaction_threshold().unwrap_or(0),
+                            input_tokens: glance.usage.prompt,
+                            cached_tokens: glance.usage.cached,
+                            output_tokens: glance.usage.completion,
+                            cost_usd: glance.usage.cost_usd,
+                        });
+                    self.workers.run(*request, self.inbox.clone());
+                }
                 Effect::Kill { call } => self.workers.kill(&call),
                 Effect::Rest { key } => self.workers.rest(key, self.inbox.clone()),
 

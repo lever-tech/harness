@@ -14,6 +14,8 @@
 //! let in there are the carrier's: a proxy, a tunnel, `ssh -L`.
 mod assets;
 mod http;
+#[cfg(any(not(target_os = "macos"), test))]
+pub(super) use http::percent;
 mod objects;
 mod pair;
 mod prefs;
@@ -501,17 +503,20 @@ impl Served {
                 Ok(Some(request)) => request,
 
                 // What was not read of an oversized body stays on the
-                // connection: it is answered once and closed.
-                Err(error) if http::too_long(&error) => {
-                    let said = b"body is too long";
+                // connection: it is answered once and closed, still naming the
+                // app's origin so it reads 413 rather than a network error.
+                Err(error) => {
+                    if let Some(site) = http::too_long(&error) {
+                        let said = b"body is too long";
+                        let allow = site.allow();
 
-                    // The head was refused as a request, so whose page made it
-                    // was never read: the answer says nothing of an origin.
-                    let _ = http::answer(&mut writer, "413 Payload Too Large", TEXT, "", said);
+                        let _ =
+                            http::answer(&mut writer, "413 Payload Too Large", TEXT, &allow, said);
+                    }
                     return;
                 }
 
-                Ok(None) | Err(_) => return,
+                Ok(None) => return,
             };
 
             // A HEAD asks what a GET would answer, and is sent that answer's
@@ -615,6 +620,10 @@ impl Served {
                     answering(&mut writer, only, &self.preferences(&request), &allow)
                 }
 
+                ("GET" | "HEAD", STATS) => {
+                    answering(&mut writer, only, &self.stats(&request), &allow)
+                }
+
                 ("POST", path) if path.strip_prefix("/up/").is_some_and(named) => {
                     match self.up(&path[4..], &request.body) {
                         true => answering(
@@ -657,9 +666,12 @@ impl Served {
                     objects::answer(&mut writer, &sessions, rest, only, &allow)
                 }
 
-                ("GET" | "HEAD", path) => {
-                    answering(&mut writer, only, &Answered::Asset(path), &allow)
-                }
+                ("GET" | "HEAD", path) => answering(
+                    &mut writer,
+                    only,
+                    &Answered::Asset(path, request.if_none_match.as_deref()),
+                    &allow,
+                ),
 
                 _ => answering(
                     &mut writer,
@@ -824,6 +836,50 @@ impl Served {
             },
             &allow,
         )
+    }
+
+    /// `GET {public}/api/stats`: aggregated token/cost/cache/latency analytics.
+    fn stats(&self, request: &http::Request) -> Answered<'_> {
+        let parsed = (|| -> std::result::Result<(lh_session::stats::StatsFilter, bool), String> {
+            let now = super::stats::now_ms();
+            let mut filter = lh_session::stats::StatsFilter::default();
+            let mut include_archived = true;
+            if let Some(query) = &request.query {
+                for pair in query.split('&').filter(|part| !part.is_empty()) {
+                    let (k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+                    let v = http::percent(raw_v).unwrap_or_else(|| raw_v.to_owned());
+                    match k {
+                        "since" => {
+                            filter.since_ms = lh_session::stats::parse_time_bound(&v, now, false)?
+                        }
+                        "until" => {
+                            filter.until_ms = lh_session::stats::parse_time_bound(&v, now, true)?
+                        }
+                        "group_by" => filter.group_by = lh_session::stats::GroupBy::parse(&v)?,
+                        "purpose" if !v.is_empty() => {
+                            filter.purpose = Some(super::stats::parse_purpose(&v)?)
+                        }
+                        "model" if !v.is_empty() => filter.model = Some(v),
+                        "provider" if !v.is_empty() => filter.provider = Some(v),
+                        "profile" if !v.is_empty() => filter.profile = Some(v),
+                        "active_only" => include_archived = !(v == "1" || v == "true"),
+                        _ => {}
+                    }
+                }
+            }
+            Ok((filter, include_archived))
+        })();
+        let (filter, include_archived) = match parsed {
+            Ok(parts) => parts,
+            Err(reason) => return Answered::Told("400 Bad Request", reason),
+        };
+        match super::stats::collect(&self.state, filter, include_archived, &mut |_| {}) {
+            Ok(report) => match serde_json::to_string(&report) {
+                Ok(body) => Answered::Json(body),
+                Err(error) => Answered::Told("500 Internal Server Error", error.to_string()),
+            },
+            Err(error) => Answered::Told("500 Internal Server Error", error.report(false)),
+        }
     }
 
     /// `PUT {public}/api/preferences`: the page's settings after what a
@@ -1059,6 +1115,7 @@ const JSON: &str = "application/json; charset=utf-8";
 
 /// Where the page's settings are, under the public mount as under the key's.
 const PREFERENCES: &str = "/api/preferences";
+const STATS: &str = "/api/stats";
 
 /// What a request with no credential is told: that nothing of this server's
 /// is its, and both ways in.
@@ -1087,7 +1144,7 @@ enum Answered<'a> {
     /// Words of this server's, under the status they are said with.
     Plain(&'a str, &'a [u8]),
     /// The bundled client's own answer for `path`.
-    Asset(&'a str),
+    Asset(&'a str, Option<&'a str>),
     /// A document of this server's, made for this request.
     Json(String),
     /// Words of this server's that were made for this request.
@@ -1106,7 +1163,7 @@ impl Answered<'_> {
     fn write<W: Write>(&self, out: &mut W, extra: &str) -> io::Result<()> {
         match self {
             Self::Plain(status, body) => http::answer(out, status, TEXT, extra, body),
-            Self::Asset(path) => assets::answer(out, path, assets::BUNDLED, extra),
+            Self::Asset(path, tag) => assets::answer(out, path, assets::BUNDLED, *tag, extra),
             Self::Json(body) => http::answer(out, "200 OK", JSON, extra, body.as_bytes()),
             Self::Told(status, body) => http::answer(out, status, TEXT, extra, body.as_bytes()),
             Self::Moved { location, cookie } => {
@@ -1782,8 +1839,35 @@ mod tests {
             answered.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
             "{answered}"
         );
+        assert!(
+            !answered.contains("access-control-allow-origin"),
+            "{answered}"
+        );
         assert!(answered.ends_with("\r\n\r\nbody is too long"), "{answered}");
         assert!(sent.is_empty(), "nothing reaches the owner: {sent:?}");
+
+        // An app's own oversized upload still hears its origin back so the
+        // page can report 413 instead of a generic network error.
+        let app = format!(
+            "POST /upload/a HTTP/1.1\r\nHost: h\r\nOrigin: tauri://localhost\r\nx-lh-session: s1\r\nx-lh-tag: 7\r\nx-lh-name: shot.png\r\nContent-Length: {}\r\n\r\n",
+            http::BODY_LIMIT + 1
+        );
+        let (app_answered, app_sent) = uploaded(&app, true);
+        let app_answered = words(&app_answered);
+
+        assert!(
+            app_answered.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "{app_answered}"
+        );
+        assert!(
+            app_answered.contains("access-control-allow-origin: tauri://localhost\r\n"),
+            "{app_answered}"
+        );
+        assert!(app_answered.contains("vary: origin\r\n"), "{app_answered}");
+        assert!(
+            app_sent.is_empty(),
+            "nothing reaches the owner: {app_sent:?}"
+        );
     }
 
     /// A font is a file a page loads from this origin, and only from it.
@@ -1811,6 +1895,28 @@ mod tests {
         assert!(head.contains("font-src 'self';"), "{head}");
         assert!(head.contains(&format!("content-length: {}\r\n", bytes.len())));
         assert_eq!(body, *bytes, "every byte of the font, as the file has them");
+
+        // Revalidating with the returned ETag answers 304 with no body bytes
+        // and keeps the app's CORS origin header intact.
+        let tag = http::etag(bytes);
+        let (revalidated, _) = uploaded(
+            &format!(
+                "GET /fonts/Inter.woff2 HTTP/1.1\r\nHost: h\r\nOrigin: tauri://localhost\r\nIf-None-Match: {tag}\r\n\r\n"
+            ),
+            false,
+        );
+        let (head304, body304) = split(&revalidated);
+        let head304 = words(head304);
+
+        assert!(
+            head304.starts_with("HTTP/1.1 304 Not Modified\r\n"),
+            "{head304}"
+        );
+        assert!(
+            head304.contains("access-control-allow-origin: tauri://localhost\r\n"),
+            "{head304}"
+        );
+        assert!(body304.is_empty(), "304 carries no body bytes");
     }
 
     #[test]

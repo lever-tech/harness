@@ -13,6 +13,7 @@ mod run;
 mod serve;
 mod sessions;
 mod setup;
+mod stats;
 use grammar::*;
 use help::*;
 use lh_config::roff;
@@ -95,6 +96,12 @@ const SPECS: &[Spec] = &[
         "[--config FILE] [--state-dir DIR | --host COMMAND] [--json] [--watch] [--archived]",
         "print the sessions; --watch prints each later change",
         sessions::run,
+    ),
+    (
+        "stats",
+        "[--state-dir DIR] [--since DATE|Nd|Nh] [--until DATE] [--model NAME] [--provider HOST] [--profile NAME] [--purpose reply|summary|warm] [--group-by model|provider|profile|day|week|month] [--active-only] [--json | --jsonl]",
+        "analyze token usage, cost, cache hit rate, TTFT, and decode/encode speeds across sessions",
+        stats::run,
     ),
     (
         "archive",

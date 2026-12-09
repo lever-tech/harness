@@ -202,19 +202,46 @@ fn queued_large_input_is_checked_before_the_next_reply_request() {
 }
 
 #[test]
-fn invalid_summaries_leave_context_unchanged_and_fitting_context_can_continue() {
-    for summary in [
-        answer(" "),
-        calls(&[("bad", "echo no")]),
-        failed("IncompleteResponse", 200),
-    ] {
+fn invalid_summaries_retry_once_then_leave_context_unchanged_and_fitting_context_can_continue() {
+    // A single invalid summary (blank or stray tool call) retries once and recovers.
+    for invalid in [answer(" "), calls(&[("bad", "echo no")])] {
         let mut session = Session::new(compact_config());
         session.prompt("task");
-        session.reply(summary);
+        let (first, req) = session.request_body();
+        assert_eq!(req.purpose, Purpose::Summary);
+        send(&mut session, first, invalid);
+
+        let (retry, req) = session.request_body();
+        assert_eq!(req.purpose, Purpose::Summary);
+        send(&mut session, retry, answer("recovered checkpoint"));
+        assert_eq!(edits(&session), 1);
+        assert_eq!(session.request_body().1.purpose, Purpose::Reply);
+    }
+
+    // Two consecutive invalid summaries stop retrying and fall back to fitting context.
+    for make in [|| answer(" "), || calls(&[("bad", "echo no")])] {
+        let mut session = Session::new(compact_config());
+        session.prompt("task");
+        let (first, req) = session.request_body();
+        assert_eq!(req.purpose, Purpose::Summary);
+        send(&mut session, first, make());
+
+        let (retry, req) = session.request_body();
+        assert_eq!(req.purpose, Purpose::Summary);
+        send(&mut session, retry, make());
+
         assert_eq!(edits(&session), 0);
         assert_eq!(session.machine.state().context().len(), 2);
         assert_eq!(session.request_body().1.purpose, Purpose::Reply);
     }
+
+    // A non-transient failed summary exchange does not retry as InvalidSummary.
+    let mut session = Session::new(compact_config());
+    session.prompt("task");
+    session.reply(failed("IncompleteResponse", 200));
+    assert_eq!(edits(&session), 0);
+    assert_eq!(session.machine.state().context().len(), 2);
+    assert_eq!(session.request_body().1.purpose, Purpose::Reply);
 }
 
 #[test]

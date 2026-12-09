@@ -132,16 +132,66 @@ fn a_dropped_stream_keeps_text_and_reasoning_and_the_retry_carries_them() {
 }
 
 #[test]
-fn a_stall_keeps_what_it_showed_and_continue_builds_on_it() {
+fn a_stall_retries_boundedly_keeping_partial_output_and_continue_builds_after_exhaustion() {
+    // 1. A single mid-stream stall automatically retries, keeps partial output,
+    // and completes without operator intervention.
     let mut session = Session::new(auto());
     session.prompt("p");
 
-    let stalled = Exchange {
-        content: "so far".into(),
-        reasoning: "thinking".into(),
-        ..failed(Error::STALLED, 200)
-    };
-    session.reply(stalled);
+    let (first, request) = session.request_body();
+    let before = request.messages.len();
+    session.feed(Input::Replied {
+        request: first,
+        exchange: Box::new(Exchange {
+            content: "first half".into(),
+            reasoning: "thinking".into(),
+            ..failed(Error::STALLED, 200)
+        }),
+    });
+
+    let wait = session.machine.deadline().expect("a stall retry waits");
+    let wait = wait.since(session.now().at);
+    session.pass(wait);
+    session.feed(Input::Tick);
+
+    let (second, request) = session.request_body();
+    let added = tail(&request, before);
+    assert_eq!(added.len(), 2);
+    assert_eq!(added[0].content.as_deref(), Some("first half"));
+    assert_eq!(added[0].reasoning.as_deref(), Some("thinking"));
+    assert!(continued(added[1]));
+    session.feed(Input::Replied {
+        request: second,
+        exchange: Box::new(answer("second half")),
+    });
+    assert_eq!(outcome(&session), Outcome::Completed);
+
+    // 2. Exhausting `STALLS` retries fails cleanly, keeps what it showed, and
+    // manual `Continue` builds on it without rewinding.
+    let mut session = Session::new(auto());
+    session.prompt("p");
+    for attempt in 0..=lh_session::retry::STALLS {
+        let stalled = Exchange {
+            content: if attempt == lh_session::retry::STALLS {
+                "so far".into()
+            } else {
+                String::new()
+            },
+            reasoning: if attempt == lh_session::retry::STALLS {
+                "thinking".into()
+            } else {
+                String::new()
+            },
+            ..failed(Error::STALLED, 200)
+        };
+        session.reply(stalled);
+        if attempt < lh_session::retry::STALLS {
+            let wait = session.machine.deadline().expect("stall retry waits");
+            let wait = wait.since(session.now().at);
+            session.pass(wait);
+            session.feed(Input::Tick);
+        }
+    }
     assert_eq!(outcome(&session), Outcome::Failed);
 
     session.effects.clear();

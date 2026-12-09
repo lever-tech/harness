@@ -326,7 +326,10 @@ fn a_selection_on_a_paper_row_stays_visible_without_colors() {
 
     // Without colors, the paper ground reverses the row, and the selection
     // adds underline so it stays distinct on the reversed paper.
-    assert!(text.contains("\x1b[0;7mab\x1b[0;4;7mcd\x1b[0;7mef"), "{text:?}");
+    assert!(
+        text.contains("\x1b[0;7mab\x1b[0;4;7mcd\x1b[0;7mef"),
+        "{text:?}"
+    );
 }
 
 #[test]
@@ -374,8 +377,14 @@ fn painter_applies_sgr_dim_to_dimmed_rows_and_preserves_undimmed_rows() {
     let text = String::from_utf8(frame.diff(None)).unwrap();
 
     assert!(text.contains("\x1b[1;1H\x1b[0;2mquiet"), "{text:?}");
-    assert!(text.contains("\x1b[2;1H\x1b[0;38;5;15;48;5;236mloud"), "{text:?}");
-    assert!(text.contains("\x1b[3;1H\x1b[0;38;5;15;48;5;236;2mfaint"), "{text:?}");
+    assert!(
+        text.contains("\x1b[2;1H\x1b[0;38;5;15;48;5;236mloud"),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("\x1b[3;1H\x1b[0;38;5;15;48;5;236;2mfaint"),
+        "{text:?}"
+    );
 }
 
 struct Pty {
@@ -387,7 +396,7 @@ impl Pty {
     fn new() -> Self {
         let mut master = -1;
         let mut slave = -1;
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
@@ -402,7 +411,7 @@ impl Pty {
                     &mut slave,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &size,
+                    &mut size,
                 )
             },
             0

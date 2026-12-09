@@ -200,7 +200,12 @@ fn invalid_shells_name_their_field() {
         (
             "[{shell: {command: [sh], timeout_s: 0}, name: sh}]",
             "InvalidConfig",
-            "a whole number in 1..=1800",
+            "timeout_s must be 1 to 86400 when max_timeout_s is 86400",
+        ),
+        (
+            "[{shell: {command: [sh], timeout_s: 120, max_timeout_s: 60}, name: sh}]",
+            "InvalidConfig",
+            "timeout_s must be 1 to 60 when max_timeout_s is 60",
         ),
         (
             "[{shell: {command: [sh], output_bytes: 1023}, name: sh}]",
@@ -454,4 +459,71 @@ fn a_stdin_only_shell_carries_mounts_uses_stdin_prompt_and_agent_points_to_it() 
         agent_attach,
         "For send: Appended to the prompt; as db's `read`."
     );
+}
+
+#[test]
+fn shell_timeouts_support_configurable_max_and_zero_for_indefinite() {
+    let loaded = load(
+        None,
+        format!(
+            "shells:\n  long:\n    command: [sh, -c]\n    timeout_s: 0\n    max_timeout_s: 0\n  bounded:\n    command: [sh, -c]\n    timeout_s: 30\n    max_timeout_s: 300\nprofiles:\n  a: {{model: {INLINE}, shells: [shells/long, shells/bounded]}}\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(loaded.profile.shells[0].timeout_s.0, 0);
+    assert_eq!(loaded.profile.shells[0].max_timeout_s.0, 0);
+    assert_eq!(loaded.profile.shells[1].timeout_s.0, 30);
+    assert_eq!(loaded.profile.shells[1].max_timeout_s.0, 300);
+
+    let frame = crate::settings::frame(&loaded, &[]);
+    let long_timeout = &frame.tools[0]["parameters"]["properties"]["timeout"];
+    assert_eq!(long_timeout["minimum"], 0);
+    assert!(long_timeout.get("maximum").is_none());
+    assert!(
+        long_timeout["description"]
+            .as_str()
+            .unwrap()
+            .contains("default no limit")
+    );
+
+    let bounded_timeout = &frame.tools[1]["parameters"]["properties"]["timeout"];
+    assert_eq!(bounded_timeout["minimum"], 1);
+    assert_eq!(bounded_timeout["maximum"], 300);
+    assert!(
+        bounded_timeout["description"]
+            .as_str()
+            .unwrap()
+            .contains("default 30")
+    );
+}
+
+#[test]
+fn meter_is_off_by_default_and_supports_template_and_command() {
+    let plain = load(None, format!("profiles:\n  a: {{model: {INLINE}}}\n")).unwrap();
+    assert!(plain.profile.meter.is_none());
+
+    let configured = load(
+        None,
+        format!(
+            "profiles:\n  a:\n    model: {INLINE}\n    meter:\n      template: \"[m] {{tool}} #{{calls}}\"\n      command: [/bin/sh, -c, \"cat\"]\n      timeout_s: 5\n      max_bytes: 256\n"
+        ),
+    )
+    .unwrap();
+    let meter = configured.profile.meter.as_ref().unwrap();
+    assert_eq!(meter.template.as_deref(), Some("[m] {tool} #{calls}"));
+    assert_eq!(
+        meter.command.as_ref().unwrap().words(),
+        ["/bin/sh", "-c", "cat"]
+    );
+    assert_eq!(meter.timeout_s.0, 5);
+    assert_eq!(meter.max_bytes.0, 256);
+
+    let empty = load(
+        None,
+        format!("profiles:\n  a:\n    model: {INLINE}\n    meter: {{}}\n"),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(empty.name(), "InvalidConfig");
+    assert!(empty.report(false).contains("template, command, or both"));
 }

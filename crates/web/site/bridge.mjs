@@ -44,7 +44,7 @@ export class Bridge {
 
   static async open(url) {
     const response = await fetch(url, {
-      cache: 'no-store',
+      cache: 'no-cache',
       credentials: 'same-origin',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
@@ -52,8 +52,13 @@ export class Bridge {
 
     if (!response.ok) throw new Error(`web.wasm answered ${response.status}`);
 
-    const bytes = await response.arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const type = response.headers?.get?.('content-type') ?? '';
+    const streaming =
+      typeof WebAssembly.instantiateStreaming === 'function' &&
+      type.toLowerCase().includes('application/wasm');
+    const { instance } = streaming
+      ? await WebAssembly.instantiateStreaming(response, {})
+      : await WebAssembly.instantiate(await response.arrayBuffer(), {});
 
     return new Bridge(instance.exports);
   }

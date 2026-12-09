@@ -165,6 +165,78 @@ impl App {
         listed("keys", items)
     }
 
+    pub(super) fn stats_menu(&self, report: &lh_session::stats::StatsReport) -> Stage {
+        let s = &report.summary;
+        let fmt_ms = |ms: Option<u64>| match ms {
+            None => "-".into(),
+            Some(v) if v >= 1000 => format!("{:.2}s", v as f64 / 1000.0),
+            Some(v) => format!("{v}ms"),
+        };
+        let fmt_rate = |r: Option<f64>| match r {
+            None => "-".into(),
+            Some(v) => format!("{v:.1} t/s"),
+        };
+        let mut items = vec![
+            item(
+                "total spend",
+                &format!(
+                    "${:.4} (est. cache saved ${:.4})",
+                    s.cost_usd, s.cache_saved_usd
+                ),
+                format!("{} sessions", s.sessions),
+                Choice::None,
+            ),
+            item(
+                "tokens",
+                &format!(
+                    "{} in · {} cached ({:.1}%) · {} out · {} reasoning",
+                    s.prompt_tokens,
+                    s.cached_tokens,
+                    s.cache_hit_pct,
+                    s.completion_tokens,
+                    s.reasoning_tokens
+                ),
+                format!("{} total", s.total_tokens),
+                Choice::None,
+            ),
+            item(
+                "latency & speed",
+                &format!(
+                    "TTFT p50 {} / p95 {} · enc {} · dec {}",
+                    fmt_ms(s.ttft_p50_ms),
+                    fmt_ms(s.ttft_p95_ms),
+                    fmt_rate(s.avg_encode_tok_s),
+                    fmt_rate(s.avg_decode_tok_s),
+                ),
+                format!(
+                    "{} reqs ({} err, {} retry)",
+                    s.requests, s.failed_requests, s.retried_requests
+                ),
+                Choice::None,
+            ),
+            item(
+                "tools",
+                &format!("{} calls ({} failed)", s.tool_calls, s.tool_failures),
+                format!("by {}", report.group_by.label()),
+                Choice::None,
+            ),
+        ];
+        for b in &report.buckets {
+            let detail = format!(
+                "{} reqs · {} tok ({:.1}%) · cache {:.1}% · ttft {} · dec {}",
+                b.requests,
+                b.total_tokens,
+                b.token_share_pct,
+                b.cache_hit_pct,
+                fmt_ms(b.ttft_p50_ms),
+                fmt_rate(b.avg_decode_tok_s),
+            );
+            let cost = format!("${:.4} ({:.1}%)", b.cost_usd, b.cost_share_pct);
+            items.push(item(&b.key, &detail, cost, Choice::None));
+        }
+        listed(&format!("stats · by {}", report.group_by.label()), items)
+    }
+
     /// The stage that asks for what `command` needs, if it needs anything.
     pub(super) fn argument(&self, command: &Command) -> Option<Stage> {
         let stage = |menu| Stage {
@@ -179,6 +251,9 @@ impl App {
             (Argument::None, _) => return None,
 
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
+            (Argument::Text, Action::Stats) => {
+                typed("stats · e.g. 7d provider (blank = 30d model)", "")
+            }
             (Argument::Text, Action::Explain) => {
                 let (session, call) = self.waiting_target()?;
                 let title = match lh_session::approvals::relative_child(&self.view.session, session)
@@ -703,6 +778,8 @@ impl App {
             Action::New => self.create(text.unwrap_or_default(), intents),
 
             Action::Attach => self.attach_path(text.unwrap_or_default(), intents),
+
+            Action::Stats => intents.push(Intent::Stats(text.unwrap_or_default())),
 
             // No file is named so: it is text.
             Action::Load => {

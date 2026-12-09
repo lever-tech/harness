@@ -1100,6 +1100,30 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
     objects.verify(&frozen[0]).unwrap();
     assert_eq!(fs::read(objects.path(&frozen[0].id)).unwrap(), b"mounted");
 
+    // `/log` freezes a snapshot of the session's own log.jsonl.
+    let back = session.actor.handle();
+    session
+        .actor
+        .workers()
+        .freeze("log".into(), vec![Outside::Log], grant.clone(), back);
+    let Mail::Input(Input::Frozen {
+        call: log_call,
+        frozen: log_frozen,
+    }) = session.receive()
+    else {
+        panic!()
+    };
+    assert_eq!(log_call, "log");
+    let log_frozen = log_frozen.unwrap();
+    assert_eq!(log_frozen.len(), 1);
+    objects.verify(&log_frozen[0]).unwrap();
+    let expected_log = fs::read(session.root.path().join("log.jsonl")).unwrap();
+    assert!(!expected_log.is_empty());
+    assert_eq!(
+        fs::read(objects.path(&log_frozen[0].id)).unwrap(),
+        expected_log
+    );
+
     // A link in a mount is followed while it stays there: the mount shows
     // what is in it, not what something in it points at.
     let elsewhere = tempdir();
@@ -1171,6 +1195,7 @@ fn jobs_read_frozen_bytes_and_lost_objects_never_start_commands() {
             input: lh_core::argv::InputMode::Arg,
             env: std::collections::BTreeMap::new(),
             timeout: 10,
+            max_timeout: 86_400,
             view: false,
             load: Some("same-name".into()),
             store: None,

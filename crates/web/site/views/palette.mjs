@@ -2,7 +2,7 @@
 // filter that narrows them, the best match nearest the filter. The draft is
 // hidden while it is open and is there again, as it was, when it closes.
 
-import { STATE_WORDS } from './sidebar.mjs';
+import { NARROW, STATE_WORDS, setText } from './sidebar.mjs';
 
 /**
  * The commands that do something with no session on screen: a profile, an
@@ -23,10 +23,6 @@ const FIRST = ['zoom', 'effort', 'profile', 'appearance', 'rewind', 'compact', '
  * already holds is still listed, so the row that is `now` is never lost.
  */
 const NOT_OFFERED = { ground: new Set(['clear']) };
-
-function setText(node, value) {
-  if (node.textContent !== value) node.textContent = value;
-}
 
 /**
  * A choice's label as its columns: the coordinator marks the one the session
@@ -381,6 +377,27 @@ export class PaletteView {
       });
     }
 
+    if (this.mode === 'servers') {
+      const saved = this.handlers.servers();
+      const rows = saved.map((entry) =>
+        item(entry.host, () => this.handlers.onSwitchServer(entry.base), {
+          now: entry.active ? 'now' : '',
+          about: entry.path === '/' ? entry.origin : entry.base,
+        }),
+      );
+
+      for (const entry of saved) {
+        if (entry.active) continue;
+        rows.push(
+          item(`forget ${entry.host}`, () => this.handlers.onForgetServer(entry.origin), {
+            about: 'drop stored bearer for this server',
+          }),
+        );
+      }
+
+      return rows;
+    }
+
     if (this.mode === 'sessions') {
       // The words are the sidebar's: one session's state is one vocabulary on
       // the page. `detail` is what the state is about, without it.
@@ -498,8 +515,29 @@ export class PaletteView {
     }
 
     // The sidebar folds only where it stands beside the page.
-    if (!matchMedia('(max-width: 720px)').matches) {
+    if (!NARROW.matches) {
       own.push(item('fold sidebar', () => this.handlers.onFoldSidebar(), { about: 'the page edge to edge', key: 'ctrl+b' }));
+    }
+
+    if (this.handlers.onStats) {
+      own.push(
+        item('stats', () => { this.close(); this.handlers.onStats(); }, {
+          about: 'usage, cost, cache hit rate, TTFT, and decode speeds',
+        }),
+      );
+    }
+
+    const servers = this.handlers.servers();
+
+    if (servers.length > 1 || (servers.length === 1 && !servers[0].active)) {
+      const active = servers.find((entry) => entry.active);
+
+      own.push(
+        item('server', () => this.open(null, 'servers'), {
+          now: active?.host ?? '',
+          about: 'switch to another paired server',
+        }),
+      );
     }
 
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {

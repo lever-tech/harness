@@ -862,7 +862,12 @@ fn schema_docs_and_limits_agree_with_shared_constants() {
         (
             "Shell.timeout_s",
             format!("default {SHELL_TIMEOUT_S} seconds"),
-            timeout.clone(),
+            Some(format!("0 to {TIMEOUT_LIMIT}")),
+        ),
+        (
+            "Shell.max_timeout_s",
+            format!("default {TIMEOUT_LIMIT} seconds"),
+            Some(format!("0 to {TIMEOUT_LIMIT}")),
         ),
         (
             "Shell.output_bytes",

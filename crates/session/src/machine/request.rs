@@ -385,6 +385,9 @@ impl Machine {
                     None
                 }
             }
+            Err(error) if error.name() == Error::STALLED => {
+                retries.stalled(&self.config.retry, now.at)
+            }
             Err(error) if retry::transient(error, status) => {
                 retries.next(&self.config.retry, now.at, retry_after_ms)
             }

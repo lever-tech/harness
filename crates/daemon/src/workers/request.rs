@@ -59,8 +59,12 @@ pub(super) fn start(
             if cancel::check(flag).is_err() {
                 exchange.result = Err(Error::new(Error::CANCELLED));
             }
-            // A connection the path dropped may have taken its pool with it.
-            if exchange.result.as_ref().is_err_and(retry::network_fault) {
+            // A connection the path dropped or stalled may have taken its pool with it.
+            if exchange
+                .result
+                .as_ref()
+                .is_err_and(|error| retry::network_fault(error) || error.name() == Error::STALLED)
+            {
                 settings.servers.clear_pool();
             }
             Input::Replied {

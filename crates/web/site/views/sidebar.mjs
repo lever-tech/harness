@@ -62,11 +62,11 @@ export function neighbor(sessions, id, way) {
   return sessions[(at + step + sessions.length) % sessions.length];
 }
 
-function setText(node, value) {
+export function setText(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
 
-function clampDepth(depth) {
+export function clampDepth(depth) {
   return Math.max(0, Math.min(Number(depth) || 0, 6));
 }
 
@@ -74,19 +74,19 @@ function clampDepth(depth) {
 let rowWords = 0;
 
 /** One column is the page, and the roster is where the pane's draft is held. */
-const NARROW = matchMedia('(max-width: 720px)');
+export const NARROW = matchMedia('(max-width: 720px)');
 
 function heldKey(item) {
   return `${item.kind}\u0000${item.session}\u0000${item.name}\u0000${item.text}\u0000${item.open ? '1' : '0'}`;
 }
 
 /** Puts `items` in `container` in this order, moving only what is out of place. */
-function order(container, items) {
+export function order(container, items, node = (item) => item) {
   let moved = false;
   let next = null;
 
   for (let at = items.length - 1; at >= 0; at -= 1) {
-    const li = items[at];
+    const li = node(items[at]);
 
     if (li.parentElement !== container || li.nextElementSibling !== next) {
       container.insertBefore(li, next);

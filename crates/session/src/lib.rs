@@ -25,3 +25,4 @@ pub mod protocol;
 pub mod record;
 pub mod retry;
 pub mod roster;
+pub mod stats;

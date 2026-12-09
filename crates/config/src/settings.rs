@@ -1,6 +1,6 @@
 //! Consumer-facing resolved settings; no inheritance, merging, or host I/O.
 use crate::{
-    layer::{McpEntry, McpServer, ServerName, ShellSpec, ToolDescriptions},
+    layer::{McpEntry, McpServer, MeterSpec, ServerName, ShellSpec, ToolDescriptions},
     prompts::Prompts,
     tree::Tree,
 };
@@ -93,6 +93,8 @@ pub struct Profile {
     pub extra_body: Option<Map<String, Value>>,
     /// The shells in the order written, each a tool of its name.
     pub shells: Vec<ShellSpec>,
+    /// Opt-in per-tool-result status footer (off by default).
+    pub meter: Option<MeterSpec>,
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,
@@ -411,6 +413,7 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
             &shell.name,
             text,
             shell.timeout_s.0,
+            shell.max_timeout_s.0,
             &profile.media,
             &shell_mounted,
             shell.input,

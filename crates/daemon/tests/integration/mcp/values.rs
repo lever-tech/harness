@@ -175,6 +175,7 @@ fn stored_structured_value_is_the_exact_input_of_a_later_shell() {
                 input: lh_core::argv::InputMode::Arg,
                 env: std::collections::BTreeMap::new(),
                 timeout: 10,
+                max_timeout: 86_400,
                 view: false,
                 load: Some("json".into()),
                 store: None,

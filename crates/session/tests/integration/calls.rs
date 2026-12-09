@@ -283,7 +283,7 @@ fn a_listing_of_the_reply_names_no_value_under_a_name_it_refused() {
 
     // x holds nothing in this reply, so the list does not offer the value the
     // log has under it: what a load would be refused is not advertised.
-    let list = "0  1 byte, not text  shell {\"command\":\"old\",\"store\":\"x\"}\nROOT/\n";
+    let list = "0  1 byte, not text  shell {\"command\":\"old\",\"store\":\"x\"}\nROOT/\n/log  session log (JSONL)\n";
     assert_eq!(sources(&session), [Outside::Listing(list.into())]);
 
     session.feed(Input::Frozen {
@@ -488,7 +488,8 @@ fn the_root_loads_as_the_list_of_what_a_load_can_name_now() {
     // host only keeps it.
     let list = "0  7 bytes, 2 lines  shell {\"command\":\"make\\nall\",\"store\":\"build\"}\n\
                 build  7 bytes, 2 lines\n\
-                ROOT/\n";
+                ROOT/\n\
+                /log  session log (JSONL)\n";
     assert_eq!(sources(&session), [Outside::Listing(list.into())]);
 
     session.feed(Input::Frozen {
@@ -969,5 +970,28 @@ fn a_turn_fails_after_three_calls_in_a_row_could_not_start() {
         .unwrap();
     assert!(done.contains(SPAWN_FAILED), "{done}");
     assert!(done.contains("no such directory"), "{done}");
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn slash_log_loads_the_sessions_own_log_via_outside_log() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![call("read_log", json!({"read": "/log"}))],
+    );
+
+    assert_eq!(sources(&session), [Outside::Log]);
+
+    session.feed(Input::Frozen {
+        call: "read_log".into(),
+        frozen: Ok(vec![value(42)]),
+    });
+    let loads = job(&mut session).loads;
+    assert_eq!(
+        (loads[0].name.as_str(), &loads[0].value),
+        ("/log", &value(42))
+    );
     assert!(State::replay(&session.log).is_ok());
 }

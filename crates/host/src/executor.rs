@@ -150,8 +150,9 @@ fn shell_execute(
         .envs(variables.iter().cloned())
         .envs(call.env.iter());
     let command = (command, input);
-    let timeout = Duration::from_secs(call.timeout.into());
+    let timeout = (call.timeout > 0).then(|| Duration::from_secs(call.timeout.into()));
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
+    run.max_timeout = call.max_timeout;
     // The system's reason names no program, so a shell it could not start is
     // named here as what runs the tool's commands. A directory that is gone
     // fails the start with the same reason as a missing program: it is named
@@ -260,7 +261,7 @@ pub fn supervise(
     streams: Streams<'_>,
     sink: &mut dyn Write,
     (limit, keep): (usize, usize),
-    timeout: Duration,
+    timeout: impl Into<Option<Duration>>,
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Run> {
@@ -320,7 +321,8 @@ pub fn supervise(
     };
     let mut child = OwnedChild(Some(child));
     capture.exit = ExitWatch::new(child.pid());
-    let mut end = capture.watch(child.pid(), started + timeout, flag);
+    let deadline = timeout.into().map(|limit| started + limit);
+    let mut end = capture.watch(child.pid(), deadline, flag);
     let exit = child.stop(&mut capture, &mut end)?;
     let escaped = capture.drain(&mut end);
     let mut run = capture.end(end, Some(exit));
@@ -457,6 +459,7 @@ fn read_output(
         elapsed_ms: 0,
         spawn_error: None,
         escaped: false,
+        max_timeout: conversation::TIMEOUT_LIMIT,
     })
 }
 /// What a supervised child did, and the start and end of its output.
@@ -477,6 +480,8 @@ pub struct Run {
     /// A process that left the group still held the output when the call
     /// ended.
     pub escaped: bool,
+    /// Configured maximum timeout for this shell; `0` means no limit.
+    pub max_timeout: u32,
 }
 impl Run {
     /// The output as kept, when none was left out.
@@ -509,6 +514,7 @@ impl Run {
             tail: output.tail.into(),
             spawn_error: None,
             escaped: false,
+            max_timeout: conversation::TIMEOUT_LIMIT,
         }
     }
     /// The result and the text the model reads: what happened, notes (`note`
@@ -534,8 +540,12 @@ impl Run {
         let mut text = result.headline();
         match (self.status, self.error) {
             (Status::Timeout, _) => {
-                let most = conversation::TIMEOUT_LIMIT;
-                text += &format!("\ntime limit {timeout}s; timeout can be up to {most}");
+                if self.max_timeout == 0 {
+                    text += &format!("\ntime limit {timeout}s; pass timeout 0 for no limit");
+                } else {
+                    let most = self.max_timeout;
+                    text += &format!("\ntime limit {timeout}s; timeout can be up to {most}");
+                }
             }
             (_, Some(SPAWN_FAILED)) => {
                 if let Some(error) = &self.spawn_error {
@@ -702,7 +712,14 @@ impl<'a> Capture<'a> {
     /// drain), waits until `deadline` without periodic wakeups; under a
     /// synthetic test clock or an unavailable exit watch, caps the slice at
     /// `TICK` so manual clock advances and fallback exit checks never hang.
-    fn poll_timeout_ms(&self, deadline: Instant) -> Option<libc::c_int> {
+    fn poll_timeout_ms(&self, deadline: Option<Instant>) -> Option<libc::c_int> {
+        let Some(deadline) = deadline else {
+            return if !self.clock.runs() || matches!(self.exit, ExitWatch::Unavailable) {
+                Some(TICK.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int)
+            } else {
+                Some(-1)
+            };
+        };
         let remaining = deadline.saturating_duration_since(self.clock.now());
         if remaining.is_zero() {
             return None;
@@ -717,7 +734,7 @@ impl<'a> Capture<'a> {
     }
     /// One tick; if nothing happened, waits for a pipe, cancellation wake fd,
     /// the leader's exit fd, or `deadline`.
-    fn poll(&mut self, deadline: Instant, wake: Option<RawFd>) -> Result<bool> {
+    fn poll(&mut self, deadline: Option<Instant>, wake: Option<RawFd>) -> Result<bool> {
         let mut moved = false;
         for stream in self.streams() {
             moved |= stream.tick()?;
@@ -789,7 +806,7 @@ impl<'a> Capture<'a> {
     }
     /// Reads output until the leader exits, the capture fails, the flag is
     /// set, or the deadline passes. Returns the end that says which.
-    fn watch(&mut self, pid: libc::pid_t, deadline: Instant, flag: &Flag) -> End {
+    fn watch(&mut self, pid: libc::pid_t, deadline: Option<Instant>, flag: &Flag) -> End {
         if cancel::check(flag).is_err() {
             return (Status::Cancelled, None);
         }
@@ -812,7 +829,7 @@ impl<'a> Capture<'a> {
                 Ok(false) => {}
                 Err(_) => return CLEANUP,
             }
-            if self.clock.now() >= deadline {
+            if deadline.is_some_and(|deadline| self.clock.now() >= deadline) {
                 return (Status::Timeout, None);
             }
         }
@@ -828,7 +845,7 @@ impl<'a> Capture<'a> {
         let mut budget = CleanupBudget::new(clock, Duration::from_secs(1));
         let until = budget.until;
         while !self.eof() {
-            let Some(polled) = budget.poll(clock, || self.poll(until, None)) else {
+            let Some(polled) = budget.poll(clock, || self.poll(Some(until), None)) else {
                 break;
             };
             if let Err(error) = polled {
@@ -874,6 +891,7 @@ impl<'a> Capture<'a> {
             tail: output.tail.into(),
             spawn_error: None,
             escaped: false,
+            max_timeout: conversation::TIMEOUT_LIMIT,
         }
     }
 }

@@ -2,7 +2,7 @@
 use super::{Job, Settings};
 use crate::actor::Handle;
 use lh_core::{
-    conversation::{listed, mounted},
+    conversation::{LOG, listed, mounted},
     error::{Error, Fact, Result},
     grant::Grant,
     value::{Kind, Ref, VALUE_LIMIT},
@@ -44,6 +44,10 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
         .map(|source| {
             let (name, input) = match source {
                 Outside::Listing(list) => return text(list),
+                Outside::Log => (
+                    LOG.to_owned(),
+                    file::within(&settings.directory, crate::log::NAME.as_ref()),
+                ),
 
                 Outside::Mounted(name) => {
                     let found = mounted(&name).or_else(|| listed(&name));

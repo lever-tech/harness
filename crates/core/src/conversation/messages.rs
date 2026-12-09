@@ -373,7 +373,14 @@ pub fn mcp_line(
     text
 }
 const MCP_ARGUMENTS: [&str; 8] = [
-    "server", "tool", "arguments", "from", "load", "schema", "timeout", "store",
+    "server",
+    "tool",
+    "arguments",
+    "from",
+    "load",
+    "schema",
+    "timeout",
+    "store",
 ];
 /// The `agent` call's arguments: what it does, and as other calls, the name
 /// its result is stored under.
@@ -401,9 +408,7 @@ pub enum AgentAction {
     /// Stop the child's current turn.
     Stop { name: String },
     /// Say how the children stand now, all of them when none are named.
-    Status {
-        names: Vec<String>,
-    },
+    Status { names: Vec<String> },
 }
 /// An `agent` call in one line, for people.
 pub fn agent_text(action: &AgentAction) -> String {
@@ -598,6 +603,7 @@ pub fn shell_schema(
     name: &str,
     text: &str,
     timeout: u32,
+    max_timeout: u32,
     media: &[Kind],
     mounted: &str,
     input: crate::argv::InputMode,
@@ -614,13 +620,13 @@ pub fn shell_schema(
     let read = match input {
         crate::argv::InputMode::Arg => {
             "A stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
-             a directory is its list, and `/` the list of all of these. \
+             a directory is its list, `/log` this session's full JSONL log (including pre-compaction history), and `/` the list of all of these. \
              With command: that command's stdin; without command: the call's result. \
              An earlier call in the reply may store it."
         }
         crate::argv::InputMode::Stdin => {
             "A stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
-             a directory is its list, and `/` the list of all of these. \
+             a directory is its list, `/log` this session's full JSONL log (including pre-compaction history), and `/` the list of all of these. \
              Without command only: the call's result (commands use stdin). \
              An earlier call in the reply may store it."
         }
@@ -629,7 +635,25 @@ pub fn shell_schema(
         "command":{"type":"string","description":"Shell code for one step."},
         "read":{"type":"string","description":read},
     });
-    shared(&mut properties, Some(&format!("; default {timeout}.")));
+    shared(&mut properties, None);
+    properties["timeout"] = if max_timeout == 0 {
+        let default = match timeout {
+            0 => "no limit".into(),
+            s => s.to_string(),
+        };
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "description": format!("Seconds before the call is stopped (0 for no limit); default {default}."),
+        })
+    } else {
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": max_timeout,
+            "description": format!("Seconds before the call is stopped; default {timeout}."),
+        })
+    };
     if let Some(first) = media.first() {
         let image = media.iter().find(|kind| kind.pixels());
         let (names, ext) = (media::names(media), image.unwrap_or(first).extension());

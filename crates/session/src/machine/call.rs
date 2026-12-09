@@ -259,6 +259,10 @@ impl Machine {
                     outside.push(Outside::Listing(list));
                     None
                 }
+                Some(Meaning::Log) => {
+                    outside.push(Outside::Log);
+                    None
+                }
                 Some(Meaning::Mounted) => {
                     let found = mounted(name).or_else(|| listed(name));
                     let (mount, _) = found.expect("a mounted name has a mount");

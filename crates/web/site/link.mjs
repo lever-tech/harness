@@ -15,9 +15,11 @@
 const SERVER = 'server';
 const PAIR = 'pair';
 
-/** Where the token of a server is kept, per origin: one app, many servers, and
- *  a token that outlives the page it was paired in. */
+/** Where the token and base URL of each paired server are kept, per origin:
+ *  one app, many servers, and credentials that outlive the page. */
 const TOKEN_KEY = 'lh.link.v1:';
+const SERVER_KEY = 'lh.server.v1:';
+const PROBE_KEY = `${TOKEN_KEY}probe`;
 
 /** Whether a string is an address a page may be pointed at: `http` or `https`
  *  and nothing else. `javascript:` in a navigation is script running as this
@@ -98,6 +100,12 @@ export class Link {
   /** The address of `path` on this server. */
   url(path) {
     return new URL(path, this.base);
+  }
+
+  /** Where drafts for this server live: isolated per server in a bundled app,
+   *  and unchanged (`pathname`) for a same-origin browser tab. */
+  draftsKey(pathname = globalThis.location?.pathname ?? '/') {
+    return `lh.drafts.v1:${this.sameOrigin() ? pathname : this.base.href}`;
   }
 
   /**
@@ -217,30 +225,96 @@ export class Link {
 
     try {
       this.storage.set(`${TOKEN_KEY}${this.origin}`, token);
+      this.storage.set(`${SERVER_KEY}${this.origin}`, this.base.href);
     } catch {
       throw new Error('this page has nowhere to keep the credential it paired for');
     }
 
     return this;
   }
+
+  /** Every server this device holds a bearer for, sorted by host and path. */
+  saved() {
+    return Link.saved(this.storage).map((entry) => ({
+      ...entry,
+      active: entry.origin === this.origin,
+    }));
+  }
+
+  /** Removes the stored bearer and address for `origin`. */
+  forget(origin) {
+    this.storage.remove(`${TOKEN_KEY}${origin}`);
+    this.storage.remove(`${SERVER_KEY}${origin}`);
+    if (origin === this.origin) this.token = null;
+  }
+
+  /** Enumerates saved servers from `storage`, tolerating legacy token-only keys. */
+  static saved(storage = safeStorage()) {
+    const keys = typeof storage.keys === 'function' ? storage.keys() : [];
+    const entries = [];
+
+    for (const key of keys) {
+      if (!key.startsWith(TOKEN_KEY) || key === PROBE_KEY) continue;
+
+      const origin = key.slice(TOKEN_KEY.length);
+      const token = storage.get(key);
+      const fallback = address(origin);
+
+      if (fallback === null || typeof token !== 'string' || token === '') continue;
+
+      const stored = storage.get(`${SERVER_KEY}${origin}`);
+      const parsedBase = stored ? address(stored) : null;
+      const base = directory(parsedBase && parsedBase.origin === origin ? parsedBase : fallback);
+
+      entries.push({ origin, base: base.href, host: base.host, path: base.pathname });
+    }
+
+    return entries.sort((a, b) => a.host.localeCompare(b.host) || a.path.localeCompare(b.path));
+  }
+
+  /** Navigation URL on the current page that switches to `base`. */
+  static target(href, base) {
+    const current = parsed(href);
+    const wanted = address(base);
+
+    if (current === null || wanted === null) return null;
+
+    const next = new URL(current.href);
+
+    next.hash = '';
+    next.searchParams.delete(PAIR);
+    next.searchParams.set(SERVER, directory(wanted).href);
+
+    return `${next.pathname}${next.search}`;
+  }
 }
 
 /** Storage that may refuse: a page with no storage keeps nothing, and says so
  *  by keeping nothing rather than by failing. */
 function safeStorage() {
-  const none = { get: () => null, set: () => {}, remove: () => {} };
+  const none = { get: () => null, set: () => {}, remove: () => {}, keys: () => [] };
 
   try {
     const store = globalThis.localStorage;
-    const probe = `${TOKEN_KEY}probe`;
 
-    store.setItem(probe, '1');
-    store.removeItem(probe);
+    store.setItem(PROBE_KEY, '1');
+    store.removeItem(PROBE_KEY);
 
     return {
       get: (key) => store.getItem(key),
       set: (key, value) => store.setItem(key, value),
       remove: (key) => store.removeItem(key),
+      keys: () => {
+        const out = [];
+
+        for (let i = 0; i < store.length; i += 1) {
+          const key = store.key(i);
+
+          if (key !== null) out.push(key);
+        }
+
+        return out;
+      },
     };
   } catch {
     return none;

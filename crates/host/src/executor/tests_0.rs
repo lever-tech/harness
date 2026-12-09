@@ -98,6 +98,7 @@ fn shell_call(program: &str) -> ShellCall {
         input: InputMode::Arg,
         env: std::collections::BTreeMap::new(),
         timeout: 1,
+        max_timeout: 86_400,
         view: false,
         load: None,
         store: None,
@@ -108,7 +109,10 @@ fn shell_call(program: &str) -> ShellCall {
 /// A call of `command` through the words `argv`, in Arg mode unless `input`
 /// says its stdin.
 fn argv_call(argv: &[&str], command: &str, input: InputMode) -> ShellCall {
-    let words = argv.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+    let words = argv
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect::<Vec<_>>();
 
     ShellCall {
         shell: words.try_into().unwrap(),
@@ -119,10 +123,7 @@ fn argv_call(argv: &[&str], command: &str, input: InputMode) -> ShellCall {
 }
 
 /// What `call` wrote, as its text, with `variables` as lh's own.
-fn written(
-    call: &ShellCall,
-    variables: &[(OsString, OsString)],
-) -> (Option<&'static str>, String) {
+fn written(call: &ShellCall, variables: &[(OsString, OsString)]) -> (Option<&'static str>, String) {
     let flag = Flag::new(false);
     let clock = Clock::test(None);
     let mut sink = Vec::new();
@@ -366,7 +367,10 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
     let (result, text) = missing.report((None, 1), 0, None);
     assert_eq!(result.status, Status::Failed);
     assert!(text.contains("/nonexistent/bash"), "{text}");
-    assert!(text.contains("(the program that runs this tool's commands)"), "{text}");
+    assert!(
+        text.contains("(the program that runs this tool's commands)"),
+        "{text}"
+    );
     // A shell that is there, in a directory that is gone, names the directory.
     let gone = ShellCall {
         cwd: Some("/nonexistent/worktree".into()),
@@ -375,7 +379,10 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
     let gone = run(&gone);
     assert_eq!(gone.error, Some(SPAWN_FAILED));
     let (_, text) = gone.report((None, 1), 0, None);
-    assert!(text.contains("/nonexistent/worktree: no such directory"), "{text}");
+    assert!(
+        text.contains("/nonexistent/worktree: no such directory"),
+        "{text}"
+    );
     assert!(!text.contains("/bin/sh"), "{text}");
     // A shell that is there runs, in `/` whatever lh's own directory.
     let there = run(&shell_call("/bin/sh"));
@@ -420,6 +427,7 @@ fn reports_cut_near_line_ends_never_inside_a_character_and_count_the_gap() {
             tail: output.tail.into(),
             spawn_error: None,
             escaped: false,
+            max_timeout: 86_400,
         };
         let (result, text) = run.report((call.store.as_deref(), call.timeout), 0, None);
         assert_eq!(result.output_bytes, bytes.len());
@@ -624,7 +632,7 @@ fn fast_exit_child_esrch_and_live_exit_wake_without_waiting_for_deadline() {
         clock: &clock,
     };
     let started = clock.now();
-    let end = capture.watch(fast_pid, started + Duration::from_secs(60), &flag);
+    let end = capture.watch(fast_pid, Some(started + Duration::from_secs(60)), &flag);
     assert_eq!(end, EXITED);
     assert!(
         clock.since(started) < Duration::from_secs(5),
@@ -667,7 +675,7 @@ fn fast_exit_child_esrch_and_live_exit_wake_without_waiting_for_deadline() {
             drop(stdin_write);
         });
         entered.send(()).unwrap();
-        let end = capture.watch(live_pid, started + Duration::from_secs(60), &flag);
+        let end = capture.watch(live_pid, Some(started + Duration::from_secs(60)), &flag);
         releaser.join().unwrap();
         end
     });
@@ -690,29 +698,41 @@ fn capture_poll_uses_deadline_on_real_clock_short_slice_on_test_clock_and_wakes_
     // Real clock: computes exact remaining timeout until deadline (not 50ms).
     let real_clock = Clock::default();
     let capture = Capture {
-        text: Stream::new(open.try_clone().unwrap(), &mut sink, Output::new(64, 64), "OutputLimit"),
+        text: Stream::new(
+            open.try_clone().unwrap(),
+            &mut sink,
+            Output::new(64, 64),
+            "OutputLimit",
+        ),
         file: None,
         exit: ExitWatch::Disarmed,
         clock: &real_clock,
     };
     let now = real_clock.now();
-    let timeout = capture.poll_timeout_ms(now + Duration::from_secs(10)).unwrap();
+    let timeout = capture
+        .poll_timeout_ms(Some(now + Duration::from_secs(10)))
+        .unwrap();
     assert!(
         (9_000..=10_000).contains(&timeout),
         "expected ~10_000ms timeout under real clock, got {timeout}ms"
     );
-    assert_eq!(capture.poll_timeout_ms(now), None);
+    assert_eq!(capture.poll_timeout_ms(Some(now)), None);
 
     // Unavailable exit watch: falls back to `TICK`-bounded slices.
     let mut sink = Vec::new();
     let unavailable = Capture {
-        text: Stream::new(open.try_clone().unwrap(), &mut sink, Output::new(64, 64), "OutputLimit"),
+        text: Stream::new(
+            open.try_clone().unwrap(),
+            &mut sink,
+            Output::new(64, 64),
+            "OutputLimit",
+        ),
         file: None,
         exit: ExitWatch::Unavailable,
         clock: &real_clock,
     };
     assert_eq!(
-        unavailable.poll_timeout_ms(real_clock.now() + Duration::from_secs(10)),
+        unavailable.poll_timeout_ms(Some(real_clock.now() + Duration::from_secs(10))),
         Some(TICK.as_millis() as libc::c_int)
     );
 
@@ -720,13 +740,18 @@ fn capture_poll_uses_deadline_on_real_clock_short_slice_on_test_clock_and_wakes_
     let test_clock = Clock::test(None);
     let mut sink = Vec::new();
     let test_capture = Capture {
-        text: Stream::new(open.try_clone().unwrap(), &mut sink, Output::new(64, 64), "OutputLimit"),
+        text: Stream::new(
+            open.try_clone().unwrap(),
+            &mut sink,
+            Output::new(64, 64),
+            "OutputLimit",
+        ),
         file: None,
         exit: ExitWatch::Disarmed,
         clock: &test_clock,
     };
     assert_eq!(
-        test_capture.poll_timeout_ms(test_clock.now() + Duration::from_secs(60)),
+        test_capture.poll_timeout_ms(Some(test_clock.now() + Duration::from_secs(60))),
         Some(TICK.as_millis() as libc::c_int)
     );
 
@@ -747,7 +772,7 @@ fn capture_poll_uses_deadline_on_real_clock_short_slice_on_test_clock_and_wakes_
             };
             let deadline = clock.now() + Duration::from_secs(60);
             entered.send(()).unwrap();
-            let moved = cancel_capture.poll(deadline, Some(wake)).unwrap();
+            let moved = cancel_capture.poll(Some(deadline), Some(wake)).unwrap();
             assert!(!moved);
             finished.send(()).unwrap();
         });
@@ -782,7 +807,7 @@ fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
         clock: &test_clock,
     };
     assert_eq!(
-        test_capture.poll_timeout_ms(test_clock.now() + Duration::from_nanos(1)),
+        test_capture.poll_timeout_ms(Some(test_clock.now() + Duration::from_nanos(1))),
         Some(1)
     );
 
@@ -801,7 +826,9 @@ fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
         clock: &real_clock,
     };
     assert_eq!(
-        real_capture.poll_timeout_ms(real_clock.now() + Duration::from_secs(i32::MAX as u64)),
+        real_capture.poll_timeout_ms(Some(
+            real_clock.now() + Duration::from_secs(i32::MAX as u64)
+        )),
         Some(libc::c_int::MAX)
     );
 
@@ -821,13 +848,17 @@ fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
     };
     let started = real_clock.now();
     assert_eq!(
-        pre_capture.watch(0, started + Duration::from_secs(60), &cancelled),
+        pre_capture.watch(0, Some(started + Duration::from_secs(60)), &cancelled),
         (Status::Cancelled, None)
     );
     assert!(real_clock.since(started) < Duration::from_secs(1));
     let wake = cancelled.wake_fd().unwrap();
     let started = real_clock.now();
-    assert!(!pre_capture.poll(started + Duration::from_secs(60), Some(wake)).unwrap());
+    assert!(
+        !pre_capture
+            .poll(Some(started + Duration::from_secs(60)), Some(wake))
+            .unwrap()
+    );
     assert!(real_clock.since(started) < Duration::from_secs(1));
 
     // Consuming `ExitWatch::Exited` or a fired `ExitWatch::Fd` before `exited(pid)`
@@ -846,10 +877,14 @@ fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
         clock: &real_clock,
     };
     let started = real_clock.now();
-    assert!(!esrch_capture.poll(started + Duration::from_secs(60), None).unwrap());
+    assert!(
+        !esrch_capture
+            .poll(Some(started + Duration::from_secs(60)), None)
+            .unwrap()
+    );
     assert!(matches!(esrch_capture.exit, ExitWatch::Unavailable));
     assert_eq!(
-        esrch_capture.poll_timeout_ms(real_clock.now() + Duration::from_secs(60)),
+        esrch_capture.poll_timeout_ms(Some(real_clock.now() + Duration::from_secs(60))),
         Some(TICK.as_millis() as libc::c_int)
     );
 
@@ -863,10 +898,37 @@ fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
         clock: &real_clock,
     };
     let started = real_clock.now();
-    assert!(!fired_capture.poll(started + Duration::from_secs(60), None).unwrap());
+    assert!(
+        !fired_capture
+            .poll(Some(started + Duration::from_secs(60)), None)
+            .unwrap()
+    );
     assert!(matches!(fired_capture.exit, ExitWatch::Unavailable));
     assert_eq!(
-        fired_capture.poll_timeout_ms(real_clock.now() + Duration::from_secs(60)),
+        fired_capture.poll_timeout_ms(Some(real_clock.now() + Duration::from_secs(60))),
         Some(TICK.as_millis() as libc::c_int)
     );
+}
+
+#[test]
+fn timeout_zero_runs_without_a_deadline() {
+    let mut call = argv_call(&["/bin/sh", "-c"], "printf ok", InputMode::Arg);
+    call.timeout = 0;
+    call.max_timeout = 0;
+    let mut sink = Vec::new();
+    let mut file = Vec::new();
+    let flag = Flag::new(false);
+    let clock = Clock::default();
+    let run = execute(
+        (&call, None),
+        &[],
+        &mut sink,
+        &mut file,
+        (65536, 65536),
+        &flag,
+        &clock,
+    )
+    .unwrap();
+    assert_eq!(run.status, Status::Exited);
+    assert_eq!(sink, b"ok");
 }

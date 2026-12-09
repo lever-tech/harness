@@ -10,7 +10,7 @@
 use super::Slot;
 use crate::record::{Seq, Source};
 use lh_core::{
-    conversation::{Message, ROOT, listed, mounted, number, store_named},
+    conversation::{LOG, Message, ROOT, listed, mounted, number, store_named},
     media::Media,
     text,
     value::{Load, Part, Ref},
@@ -38,6 +38,8 @@ pub enum Meaning {
     Mounted,
     /// The list of everything `load` can name. The host freezes its text.
     Listing,
+    /// The session's own JSONL log (`/log`). The host snapshots it.
+    Log,
 }
 
 /// What an original call produced.
@@ -160,6 +162,10 @@ impl Names {
             return Some(Meaning::Listing);
         }
 
+        if name == LOG {
+            return Some(Meaning::Log);
+        }
+
         if let Some((ordinal, part)) = name.split_once('/')
             && number(ordinal)
         {
@@ -197,7 +203,7 @@ impl Names {
     pub(super) fn gives(&self, load: &Load) -> bool {
         match self.meaning(&load.name) {
             Some(Meaning::Value(value)) => value == load.value,
-            Some(Meaning::Mounted | Meaning::Listing) => true,
+            Some(Meaning::Mounted | Meaning::Listing | Meaning::Log) => true,
             Some(Meaning::Oversized(_)) | None => false,
         }
     }
@@ -243,6 +249,7 @@ impl Names {
                 .map(|(name, _)| format!("{name}  attachment")),
         );
         rows.extend(mounts.iter().map(|mount| format!("{mount}/")));
+        rows.push(format!("{LOG}  session log (JSONL)"));
 
         let older = rows.len().saturating_sub(LISTED);
         let mut list = String::new();

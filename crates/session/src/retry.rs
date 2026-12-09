@@ -13,8 +13,9 @@ use std::ops::Range;
 /// sleep cut, and those of the provider: an empty reply, its errors, and
 /// tool calls that cannot be answered. Malformed data, authorization, and a
 /// reply the provider ended itself are final: the same request gets the
-/// same answer. So is a reply held open without progress (`Stalled`): its
-/// provider is failing, and the person hears of it at once.
+/// same answer. A reply held open without progress (`Stalled`) is not
+/// unboundedly retried as transient, but gets up to [`STALLS`] bounded
+/// retries inside the elapsed budget.
 pub const NETWORK: [&str; 7] = [
     Error::LOOKUP_FAILED,
     Error::CONNECT_FAILED,
@@ -40,6 +41,10 @@ pub const RETRYABLE_STATUS: [u16; 3] = [408, 425, 429];
 
 /// Free retries of connections a sleep cut, one per wake, before they count.
 const WAKES: u32 = 32;
+
+/// Bounded retries of a stream that stopped making progress (`Stalled`) within
+/// one model call, still subject to `Budget::elapsed_ms`.
+pub const STALLS: u32 = 2;
 
 pub fn transient(error: &Error, status: u16) -> bool {
     match error.name() {
@@ -94,6 +99,8 @@ pub struct Retries {
     /// The machine's sleep, as `Suspended` read it, last retried for free.
     slept: Option<u64>,
     wakes: u32,
+    /// Stalled streams already retried within this call, capped by [`STALLS`].
+    stalls: u32,
     /// Whether this call has already gone on from a reply that ended inside
     /// its reasoning: a second one is final.
     continued: bool,
@@ -122,6 +129,18 @@ impl Retries {
             self.wakes += 1;
         }
         woke
+    }
+
+    /// Retries a stalled stream up to [`STALLS`] times inside `budget`, so a
+    /// wedged upstream worker recovers automatically while a persistently
+    /// broken provider still fails promptly.
+    pub fn stalled(&mut self, budget: &Budget, now: Moment) -> Option<u64> {
+        if self.stalls >= STALLS {
+            return None;
+        }
+        let wait = self.next(budget, now, None)?;
+        self.stalls += 1;
+        Some(wait)
     }
 
     /// Takes the one automatic continue a call may have from a reply that
@@ -245,5 +264,22 @@ mod tests {
         assert!(!retries.woke(&cut(1)));
         assert!((2..=WAKES).all(|ms| retries.woke(&cut(ms.into()))));
         assert!(!retries.woke(&cut(99)));
+    }
+
+    #[test]
+    fn stalls_retry_up_to_a_tight_cap_inside_the_budget() {
+        let budget = Budget::default();
+        let mut retries = Retries::default();
+
+        assert_eq!(retries.stalled(&budget, at(0)), Some(500));
+        assert_eq!(retries.stalled(&budget, at(500)), Some(1_000));
+        assert_eq!(retries.stalled(&budget, at(1_500)), None);
+
+        // Also respects the elapsed budget when already spent.
+        let tight = Budget {
+            elapsed_ms: 400,
+            ..Budget::default()
+        };
+        assert_eq!(Retries::default().stalled(&tight, at(0)), None);
     }
 }

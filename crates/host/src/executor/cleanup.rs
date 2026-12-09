@@ -25,7 +25,7 @@ impl OwnedChild {
             if capture.eof() && leader_exited {
                 break;
             }
-            let Some(polled) = grace.poll(clock, || capture.poll(until, None)) else {
+            let Some(polled) = grace.poll(clock, || capture.poll(Some(until), None)) else {
                 break;
             };
             if let Err(error) = polled
@@ -180,9 +180,13 @@ fn exit_watch_thread(pid: libc::pid_t) -> ExitWatch {
         while wait() != 0 && interrupted() {}
         drop(signal);
     };
-    let spawned = std::thread::Builder::new().name("exit".into()).spawn(waiter);
+    let spawned = std::thread::Builder::new()
+        .name("exit".into())
+        .spawn(waiter);
 
-    spawned.map_or(ExitWatch::Unavailable, |_| ExitWatch::Fd(OwnedFd::from(exit)))
+    spawned.map_or(ExitWatch::Unavailable, |_| {
+        ExitWatch::Fd(OwnedFd::from(exit))
+    })
 }
 
 /// Whether child `pid` exited, without reaping it.

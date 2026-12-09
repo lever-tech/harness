@@ -95,6 +95,7 @@ pub struct Config {
 pub struct ShellLimits {
     pub name: String,
     pub timeout_s: u32,
+    pub max_timeout_s: u32,
     pub output_bytes: usize,
 }
 
@@ -105,6 +106,7 @@ impl Default for ShellLimits {
         Self {
             name: String::new(),
             timeout_s: lh_core::argv::SHELL_TIMEOUT_S,
+            max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
             output_bytes: lh_core::argv::SHELL_OUTPUT_BYTES as usize,
         }
     }
@@ -324,6 +326,8 @@ pub enum Outside {
     Mounted(String),
     /// A text the session made of what it holds: the list `/` loads.
     Listing(String),
+    /// The session's own append-only JSONL log (`/log`).
+    Log,
 }
 
 /// Everything a target needs to run one call. It resolves no name and reads

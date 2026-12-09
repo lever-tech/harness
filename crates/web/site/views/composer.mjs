@@ -3,6 +3,7 @@
 // the one action that fits now.
 
 import { utf8Length, wellFormed, MAX_VISITED } from '../drafts.mjs';
+import { setText } from './sidebar.mjs';
 
 const NO_SLOT =
   `${MAX_VISITED} sessions hold drafts. Clear one to write here, in its session or from the ones held here.`;
@@ -10,10 +11,6 @@ const MENTION_MOST = 8;
 
 /** A device whose pointer is a finger: its keyboard is on the screen. */
 const TOUCH = matchMedia('(pointer: coarse)');
-
-function setText(node, value) {
-  if (node.textContent !== value) node.textContent = value;
-}
 
 /** A size as a person reads it: bytes, KiB, or MiB to one decimal. */
 function humanBytes(bytes) {

@@ -106,6 +106,11 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/views/palette.mjs"),
     ),
     (
+        "/views/stats.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/views/stats.mjs"),
+    ),
+    (
         "/fonts/Inter.woff2",
         "font/woff2",
         include_bytes!("../../../../web/site/fonts/Inter.woff2"),
@@ -168,10 +173,21 @@ pub(super) fn answer(
     out: &mut impl Write,
     path: &str,
     assets: &[Asset],
+    if_none_match: Option<&str>,
     extra: &str,
 ) -> io::Result<()> {
     if let Some((_, kind, body)) = assets.iter().find(|&&(name, _, _)| name == path) {
-        return http::asset(out, kind, extra, body);
+        if path == "/" {
+            return http::asset(out, kind, extra, body);
+        }
+
+        let tag = http::etag(body);
+
+        if if_none_match.is_some_and(|header| http::matches_etag(header, &tag)) {
+            return http::not_modified(out, &tag, extra);
+        }
+
+        return http::cached_asset(out, kind, &tag, extra, body);
     }
 
     let text = "text/plain; charset=utf-8";
@@ -194,8 +210,12 @@ mod tests {
     ];
 
     fn response(path: &str, assets: &[Asset]) -> String {
+        response_with(path, assets, None)
+    }
+
+    fn response_with(path: &str, assets: &[Asset], if_none_match: Option<&str>) -> String {
         let mut bytes = Vec::new();
-        answer(&mut bytes, path, assets, "").unwrap();
+        answer(&mut bytes, path, assets, if_none_match, "").unwrap();
         String::from_utf8(bytes).unwrap()
     }
 
@@ -210,8 +230,16 @@ mod tests {
         assert!(page.ends_with("\r\n\r\n<!doctype html>"));
 
         let wasm = response("/web.wasm", FIXTURE);
+        let tag = http::etag(b"module");
         assert!(wasm.starts_with("HTTP/1.1 200 OK\r\ncontent-type: application/wasm\r\n"));
+        assert!(wasm.contains("cache-control: private, no-cache\r\n"));
+        assert!(wasm.contains(&format!("etag: {tag}\r\n")));
         assert!(wasm.ends_with("\r\n\r\nmodule"));
+
+        let cached = response_with("/web.wasm", FIXTURE, Some(&tag));
+        assert!(cached.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+        assert!(cached.contains(&format!("etag: {tag}\r\n")));
+        assert!(cached.ends_with("\r\n\r\n"));
 
         // A font is served as a font, and the policy lets the page load it
         // from no other origin.
@@ -270,9 +298,15 @@ mod tests {
         assert_eq!(manifest["display"], "standalone");
 
         let icons = manifest["icons"].as_array().expect("icons");
-        let sizes: Vec<&str> = icons.iter().filter_map(|icon| icon["sizes"].as_str()).collect();
+        let sizes: Vec<&str> = icons
+            .iter()
+            .filter_map(|icon| icon["sizes"].as_str())
+            .collect();
 
-        assert!(sizes.contains(&"192x192") && sizes.contains(&"512x512"), "{sizes:?}");
+        assert!(
+            sizes.contains(&"192x192") && sizes.contains(&"512x512"),
+            "{sizes:?}"
+        );
 
         for icon in icons {
             let src = icon["src"].as_str().expect("a src");
@@ -288,7 +322,10 @@ mod tests {
         let page = String::from_utf8(page.to_vec()).expect("the page is UTF-8");
 
         for href in ["manifest.webmanifest", "icons/apple-touch-icon.png"] {
-            assert!(page.contains(&format!("href=\"{href}\"")), "the page links {href}");
+            assert!(
+                page.contains(&format!("href=\"{href}\"")),
+                "the page links {href}"
+            );
             assert!(served(&format!("/{href}")), "{href} is served");
         }
     }

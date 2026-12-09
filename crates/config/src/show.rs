@@ -106,6 +106,18 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "private_mounts": mounts(true),
         "compact_reserve": profile.compact_reserve,
         "compaction": profile.compaction,
+        "meter": profile.meter.as_ref().map(|meter| json!({
+            "template": meter.template,
+            "command": meter.command.as_ref().map(|argv| {
+                let mut words = argv.words();
+                if argv.program.is_absolute() {
+                    words[0] = path_value(&argv.program);
+                }
+                words
+            }),
+            "timeout_s": meter.timeout_s,
+            "max_bytes": meter.max_bytes,
+        })),
         "hidden": profile.hidden,
         "max_running_agents": profile.max_running_agents,
         "retry_budget_s": profile.retry_budget_s,
@@ -219,6 +231,7 @@ fn shell_value(shell: &ShellSpec, path_value: &impl Fn(&Path) -> String) -> Valu
         "env": (shell.env.keys()).map(|name| (name, "<redacted>")).collect::<BTreeMap<_, _>>(),
         "description": description,
         "timeout_s": shell.timeout_s,
+        "max_timeout_s": shell.max_timeout_s,
         "output_bytes": shell.output_bytes,
     });
     let members = value.as_object_mut().expect("a shell record");

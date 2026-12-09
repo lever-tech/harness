@@ -27,6 +27,7 @@ pub(super) fn start(
     number: usize,
     loads: Vec<Load>,
     grant: Arc<Grant>,
+    meter: Option<super::meter::MeterSnapshot>,
     back: Handle,
 ) -> Option<Job<String>> {
     let key = call.tool_call_id.clone();
@@ -36,7 +37,18 @@ pub(super) fn start(
         back,
         move |id, flag, _| {
             let ran = perform(&settings, &call, number, &loads, &grant, flag)
-                .map(Box::new)
+                .map(|mut message| {
+                    super::meter::append(
+                        &settings,
+                        meter.as_ref(),
+                        "mcp",
+                        number,
+                        None,
+                        &mut message,
+                        flag,
+                    );
+                    Box::new(message)
+                })
                 .map_err(|error| error.report(false));
             Input::Ran { call: id, ran }
         },
