@@ -2,7 +2,7 @@
    one page puts inside it. Read down the three sheets and each one answers one
    question — tokens.css says what the brand's values and rulers are, this file
    draws the frame out of them, and an app's own sheet draws its contents on that
-   frame. An island, a compact mode or a second app layers on this file alone.
+   frame. A bento, a compact mode or a second app layers on this file alone.
    One ground, edge to edge: the panes are one ground, and a plane stands on it
    with a 1px line round it instead of a fill. */
 
@@ -98,7 +98,7 @@ code, pre {
      pulled to. `--lv-rail-most` is everything the rail may have — the frame's
      own content, less the chat's floor, less whatever stands between the two
      panes — so the two floors always fit and the frame never overflows. The
-     islands frame is the one that changes it, because it is the one with a
+     bento frame is the one that changes it, because it is the one with a
      gutter. The sheet holds the floor as well as the page does, so the first
      paint is already the frame the drag would allow, and a width written by an
      older frame is drawn no wider than this one allows. */
@@ -209,9 +209,9 @@ main {
    is a cell of the frame's own grid, held against the end of the rail's column,
    so the split's hit area can lie where the frame says the split is — on the
    sidebar's own edge while the two panes are one ground, and in the gutter
-   between them while they are islands. Being placed by the grid, it is placed
-   by the width the frame already has: it keeps no copy of `--rail` and no answer
-   of its own to the room a screen's cut-outs ask for.
+   between them while they are bento cells. Being placed by the grid, it is
+   placed by the width the frame already has: it keeps no copy of `--rail` and
+   no answer of its own to the room a screen's cut-outs ask for.
    The hairline at the sidebar's edge is drawn over its rows, so the current row
    and a hovered one end at it as every other row does. It is the resize
    affordance's own line: the two panes are one ground until the person reaches
@@ -258,11 +258,11 @@ main {
    drawn just inside the hit area, where it is the strip's own. */
 #rail-strip:focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
 
-/* ---- layout mode: islands ----
+/* ---- layout mode: bento ----
    The compact frame above is one ground, edge to edge, and the line at the
-   sidebar's edge is the resize affordance alone. With `data-layout="islands"`
+   sidebar's edge is the resize affordance alone. With `data-layout="bento"`
    on the root the same geometry is drawn as panes standing in that ground: the
-   frame keeps `--lv-island-gap` on every outer edge and between the two panes,
+   frame keeps `--lv-bento-gap` on every outer edge and between the two panes,
    and each pane carries its own 1px edge, so a seam is owned by the box it
    belongs to and nothing is drawn as an orphan hairline.
    What shows through the gaps is the ground: `#app` paints nothing, so it is
@@ -271,53 +271,53 @@ main {
    The mode is additive: a window that never sets the attribute runs the compact
    frame above, untouched. It stops at the phone's breakpoint, which is
    app.css's `(max-width: 720px)` block — the pair to this number — where the
-   frame is one column edge to edge and there is nothing left to island. */
+   frame is one column edge to edge and there is nothing left to divide. */
 @media (min-width: 721px) {
-  /* The islands' frame margin is the gap on every edge, and the screen's own
+  /* The bento frame's margin is the gap on every edge, and the screen's own
      cut-outs are that much more of an edge where it has them: a pane still
-     stands `--lv-island-gap` inside the part of the screen this page may draw
+     stands `--lv-bento-gap` inside the part of the screen this page may draw
      on. */
-  :root[data-layout="islands"] #app {
+  :root[data-layout="bento"] #app {
     padding:
-      calc(var(--lv-island-gap) + env(safe-area-inset-top))
-      calc(var(--lv-island-gap) + env(safe-area-inset-right))
-      calc(var(--lv-island-gap) + env(safe-area-inset-bottom))
-      calc(var(--lv-island-gap) + env(safe-area-inset-left));
-    gap: var(--lv-island-gap);
+      calc(var(--lv-bento-gap) + env(safe-area-inset-top))
+      calc(var(--lv-bento-gap) + env(safe-area-inset-right))
+      calc(var(--lv-bento-gap) + env(safe-area-inset-bottom))
+      calc(var(--lv-bento-gap) + env(safe-area-inset-left));
+    gap: var(--lv-bento-gap);
     /* The gutter stands between the two panes, so the rail's own ceiling is one
        gutter narrower here: the chat keeps its floor either way. */
-    --lv-rail-most: calc(100% - var(--lv-pane-min) - var(--lv-island-gap));
+    --lv-rail-most: calc(100% - var(--lv-pane-min) - var(--lv-bento-gap));
   }
 
   /* Folded, the rail's track is 0 wide and a gap is still placed beside it: the
      gap goes, and the pane keeps the frame's margin on all four sides. */
-  :root[data-layout="islands"] #app[data-fold="folded"] { gap: 0; }
+  :root[data-layout="bento"] #app[data-fold="folded"] { gap: 0; }
 
-  :root[data-layout="islands"] #sidebar,
-  :root[data-layout="islands"] main {
+  :root[data-layout="bento"] #sidebar,
+  :root[data-layout="bento"] main {
     border: 1px solid var(--lv-rule);
     border-radius: var(--lv-r-inner);
   }
 
   /* The pane's edge is its own border now, so the affordance's hairline has no
      work left: it would draw a second line one pixel inside the first. */
-  :root[data-layout="islands"] #sidebar::after { content: none; }
+  :root[data-layout="bento"] #sidebar::after { content: none; }
 
   /* The split is the gutter's: the strip takes the whole gap between the two
      panes, from their own top edge to their bottom, and nothing of either border
      moves when the person reaches for it. A gap is not part of a cell, so the
      strip is held on the rail's edge and drawn one gap further out, where the
      gutter is. */
-  :root[data-layout="islands"] #rail-strip {
-    width: var(--lv-island-gap);
-    margin: 0 calc(-1 * var(--lv-island-gap)) 0 0;
+  :root[data-layout="bento"] #rail-strip {
+    width: var(--lv-bento-gap);
+    margin: 0 calc(-1 * var(--lv-bento-gap)) 0 0;
   }
 
   /* What the drag looks like: an invisible hit area with one thin bar down the
      middle of the gutter. It is not there at rest — the frame is the frame —
      it brightens to the control value under the pointer or the caret, and it
      is ink while the split is being pulled. Nothing else of the frame moves. */
-  :root[data-layout="islands"] #rail-strip::before {
+  :root[data-layout="bento"] #rail-strip::before {
     content: "";
     position: absolute;
     top: 50%;
@@ -330,9 +330,9 @@ main {
     opacity: 0;
   }
 
-  :root[data-layout="islands"] #rail-strip:is(:hover, :focus-visible)::before { opacity: 1; }
+  :root[data-layout="bento"] #rail-strip:is(:hover, :focus-visible)::before { opacity: 1; }
 
-  :root[data-layout="islands"] #app[data-resizing="true"] #rail-strip::before {
+  :root[data-layout="bento"] #app[data-resizing="true"] #rail-strip::before {
     opacity: 1;
     background: var(--lv-ink);
   }

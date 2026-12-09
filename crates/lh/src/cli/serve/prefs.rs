@@ -52,8 +52,8 @@ pub(super) const SCHEMA: &[Setting] = &[
     },
     Setting {
         key: "layout",
-        about: "whether the panes are islands or one ground",
-        values: &["compact", "islands"],
+        about: "whether the panes are bento or one ground",
+        values: &["compact", "bento"],
         default: "compact",
     },
 ];
@@ -437,12 +437,12 @@ mod tests {
         let dir = tempdir();
         let prefs = Prefs::in_state(dir.path());
         let saved = body_of(
-            prefs.change(br#"{"set":{"ground":"clear","title":"opening","layout":"islands"}}"#),
+            prefs.change(br#"{"set":{"ground":"clear","title":"opening","layout":"bento"}}"#),
         );
 
         assert_eq!(value(&saved, "ground"), "clear");
         assert_eq!(value(&saved, "title"), "opening");
-        assert_eq!(value(&saved, "layout"), "islands");
+        assert_eq!(value(&saved, "layout"), "bento");
 
         // The revision moved, and the file holds what differs and nothing
         // more.
@@ -455,14 +455,14 @@ mod tests {
 
         assert_eq!(kept["rev"], 1);
         assert_eq!(kept["values"]["ground"], "clear");
-        assert_eq!(kept["values"]["layout"], "islands");
+        assert_eq!(kept["values"]["layout"], "bento");
         assert!(kept["values"].get("theme").is_none(), "{text}");
 
         // Another server of the same directory, and a page that asks again.
         let again = Prefs::in_state(dir.path());
 
         assert_eq!(value(&again.document(), "ground"), "clear");
-        assert_eq!(value(&again.document(), "layout"), "islands");
+        assert_eq!(value(&again.document(), "layout"), "bento");
     }
 
     #[test]

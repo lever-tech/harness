@@ -392,7 +392,7 @@ mod tests {
         );
 
         // Both frames answer it: the compact one a phone uses, where the panes
-        // are one ground edge to edge, and the islands frame, which stands its
+        // are one ground edge to edge, and the bento frame, which stands its
         // panes in a margin that is that much more of an edge.
         for edge in ["top", "right", "bottom", "left"] {
             let inset = format!("env(safe-area-inset-{edge})");

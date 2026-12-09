@@ -412,10 +412,10 @@ async function checkComposerFrame(page) {
   assert.deepEqual(desk.action, [34, 34, '4px'], 'and its one action is the plane\'s own target, in the corner it leaves');
 }
 
-// The frame the person chose: compact is one ground edge to edge, and islands
+// The frame the person chose: compact is one ground edge to edge, and bento
 // stands the same two panes in that ground, each on its own edge, with the air
 // the token declares -- and never on the phone, where the sheet stops at 721px.
-async function checkIslands(page) {
+async function checkBento(page) {
   const frame = () => page.js(`(() => {
     const root = document.documentElement;
     const app = document.getElementById('app');
@@ -442,8 +442,8 @@ async function checkIslands(page) {
     'compact is one ground: no gap, no margin, no edge on a pane, and the seam line is the resize affordance');
   assert.equal(compact.pane.x, compact.side.right, 'and the panes meet at that line');
 
-  const islands = await page.js(`(() => {
-    document.documentElement.dataset.layout = 'islands';
+  const bento = await page.js(`(() => {
+    document.documentElement.dataset.layout = 'bento';
     const app = document.getElementById('app');
     const sidebar = document.getElementById('sidebar');
     const pane = document.getElementById('conversation-pane');
@@ -462,21 +462,21 @@ async function checkIslands(page) {
     return now;
   })()`);
 
-  const gap = Number.parseFloat(islands.gap);
+  const gap = Number.parseFloat(bento.gap);
 
-  assert.ok(gap > 0, `islands keeps the frame's air between the panes: ${islands.gap}`);
-  assert.deepEqual([islands.padding, islands.edge, islands.corner, islands.seam], [islands.gap, '1px', '12px', 'none'],
+  assert.ok(gap > 0, `bento keeps the frame's air between the panes: ${bento.gap}`);
+  assert.deepEqual([bento.padding, bento.edge, bento.corner, bento.seam], [bento.gap, '1px', '12px', 'none'],
     'each pane takes the frame margin as padding, its own 1px edge and the brand inner corner, and the seam line is gone');
-  assert.deepEqual([islands.pane.y, islands.side.y], [gap, gap], 'both panes stand the same air down from the top edge');
-  assert.equal(islands.pane.x, islands.side.right + gap, 'and the gap between them is the token, not an accident of the grid');
-  assert.deepEqual([islands.side.h, islands.pane.h], [islands.view - 2 * gap, islands.view - 2 * gap],
+  assert.deepEqual([bento.pane.y, bento.side.y], [gap, gap], 'both panes stand the same air down from the top edge');
+  assert.equal(bento.pane.x, bento.side.right + gap, 'and the gap between them is the token, not an accident of the grid');
+  assert.deepEqual([bento.side.h, bento.pane.h], [bento.view - 2 * gap, bento.view - 2 * gap],
     'the panes fill the frame the padding leaves: neither needs a height of its own');
   assert.equal(await frame().then(now => now.layout), 'compact', 'and the frame it had comes back when the choice does');
   assert.equal(await page.js(`matchMedia('(max-width: 720px)').matches`), false,
-    'this check is the desktop frame; the phone has one column and nothing to island');
+    'this check is the desktop frame; the phone has one column and nothing to divide');
 
   // The split lives where the frame says it does: straddling the seam while the
-  // panes are one ground, and in the gutter between them while they are islands
+  // panes are one ground, and in the gutter between them while they are bento cells
   // — never on either pane's border, and with a bar to aim at only where there
   // is a gutter to draw it in.
   const split = await page.js(`(() => {
@@ -494,19 +494,19 @@ async function checkIslands(page) {
       };
     };
     const compact = read();
-    document.documentElement.dataset.layout = 'islands';
-    const islands = read();
+    document.documentElement.dataset.layout = 'bento';
+    const bento = read();
     delete document.documentElement.dataset.layout;
-    return {compact, islands};
+    return {compact, bento};
   })()`);
 
   assert.equal(split.compact.left < split.compact.gutter[0] && split.compact.right > split.compact.gutter[0], true,
     'the compact frame pulls the edge the panes meet on');
   assert.deepEqual([split.compact.cursor, split.compact.bar], ['col-resize', 'none'],
     'and says so with the split cursor, drawing no bar where the pane\'s own line is the affordance');
-  assert.deepEqual([split.islands.left, split.islands.right], split.islands.gutter,
-    'islands puts the hit area in the gutter between the two borders, not on either one');
-  assert.deepEqual([split.islands.cursor, split.islands.bar, split.islands.opacity], ['col-resize', '""', '0'],
+  assert.deepEqual([split.bento.left, split.bento.right], split.bento.gutter,
+    'bento puts the hit area in the gutter between the two borders, not on either one');
+  assert.deepEqual([split.bento.cursor, split.bento.bar, split.bento.opacity], ['col-resize', '""', '0'],
     'and draws one bar down the middle of it, unseen until a pointer or the caret is on it');
 }
 
@@ -644,7 +644,7 @@ async function checkRail(page) {
     'a drag past the ceiling stops at it, and the width it asked for is the width saved');
 
   // The two panes take one floor, and the separator states it: at its ceiling
-  // the rail leaves the chat exactly that much, and the islands frame's gutter
+  // the rail leaves the chat exactly that much, and the bento frame's gutter
   // is the rail's own loss rather than the chat's.
   const floor = await page.js(`(() => {
     const strip = document.getElementById('rail-strip');
@@ -660,18 +660,18 @@ async function checkRail(page) {
     };
     const min = Number(strip.getAttribute('aria-valuemin'));
     const at = read();
-    document.documentElement.dataset.layout = 'islands';
-    const islands = {...read(), room: room()};
+    document.documentElement.dataset.layout = 'bento';
+    const bento = {...read(), room: room()};
     const gutter = Math.round(Number.parseFloat(getComputedStyle(app).columnGap));
     delete document.documentElement.dataset.layout;
-    return {at, islands, min, gutter, back: read()};
+    return {at, bento, min, gutter, back: read()};
   })()`);
 
   assert.equal(floor.min, 240, 'both panes are held to one floor: the separator says what it is');
   assert.equal(floor.at.chat, floor.min, 'a rail at its ceiling leaves the chat exactly that floor');
-  assert.ok(floor.gutter > 0, 'the islands frame keeps a gutter between the two panes');
-  assert.equal(floor.islands.chat, floor.min, 'and the gutter comes out of the rail\'s width, never the chat\'s');
-  assert.equal(floor.islands.rail + floor.gutter + floor.islands.chat, floor.islands.room,
+  assert.ok(floor.gutter > 0, 'the bento frame keeps a gutter between the two panes');
+  assert.equal(floor.bento.chat, floor.min, 'and the gutter comes out of the rail\'s width, never the chat\'s');
+  assert.equal(floor.bento.rail + floor.gutter + floor.bento.chat, floor.bento.room,
     'the two panes and the gutter fill the frame exactly, with no width left over and none missing');
   assert.deepEqual(floor.back, floor.at, 'and the frame it had comes back when the choice does');
 
@@ -780,8 +780,8 @@ async function checkAppearance(page) {
     .find(item => item.querySelector('.name').textContent === 'layout').click()`);
   await page.wait(`document.getElementById('palette-heading').textContent === 'layout'`);
   await page.press('ArrowDown', 0, 'ArrowDown');
-  await page.wait(`document.documentElement.dataset.layout === 'islands'`);
-  assert.equal(await page.js(`document.documentElement.dataset.layout`), 'islands',
+  await page.wait(`document.documentElement.dataset.layout === 'bento'`);
+  assert.equal(await page.js(`document.documentElement.dataset.layout`), 'bento',
     'a choice walked by the caret is drawn on the page as if it were the choice made');
   assert.equal(await page.js(`localStorage.getItem('lh.layout.v1')`), null,
     'and nothing of the walk is written down');
@@ -818,7 +818,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await checkViewport(desktop);
   await checkRosterScroll(desktop);
   await checkShell(desktop);
-  await checkIslands(desktop);
+  await checkBento(desktop);
   await checkCorner(desktop);
   await checkRail(desktop);
   await checkViewport(desktop);

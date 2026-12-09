@@ -59,7 +59,7 @@ stays the fallback for a quick desktop window, and needs none of it.
 - **The frame was flush with the screen edges.** `env(safe-area-inset-*)` was
   read in one place only (the swipe edge), so the head went under a notch and
   the dock and the phone's nav row under the home indicator. `shell.css` now
-  keeps the room each edge asks for on `#app`, and adds it to the islands' frame
+  keeps the room each edge asks for on `#app`, and adds it to the bento frame's
   margin. `env()` is 0 on a desk, so nothing moved for a browser.
 - **The app could not pair.** `link.mjs` erased `?pair=` and never spent it, and
   `keep()` held the token in memory only: a reload lost the credential. Now the

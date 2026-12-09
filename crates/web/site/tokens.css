@@ -91,10 +91,10 @@
   --lv-measure: 720px;
   --lv-hang: 16px;
   --lv-gutter: calc(2 * var(--lv-hang));
-  /* The air an island stands in: the margin the frame keeps on every outer edge
-     and the gap between two panes. Only the islands frame reads it — the
+  /* The air a cell stands in: the margin the frame keeps on every outer edge
+     and the gap between two panes. Only the bento frame reads it — the
      compact frame is one ground, edge to edge, and never asks. */
-  --lv-island-gap: 8px;
+  --lv-bento-gap: 8px;
   /* The air a pane keeps between its own edge and the controls that stand on
      it: the mark and the fold in the sidebar's head, the way back and the new
      session in a folded pane's corner, the commands on the chat's. It is one
