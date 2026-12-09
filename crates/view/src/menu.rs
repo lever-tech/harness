@@ -2,11 +2,11 @@
 //!
 //! The palette, a command's argument, the points a rewind can go back to
 //! and a confirmation are all this one thing, and differ only in what they
-//! list. It takes the whole screen for one choice: the results above and
-//! the query where the draft was. A tree can fold under its chevrons, and
-//! the arrows go out of a row's branch or in under what it holds; a query
-//! searches the whole tree and lists its matches directly, where the arrows
-//! stay the query's own.
+//! list. It takes the whole screen for one choice: the query where the
+//! draft was, and the results standing up from it at the foot of the
+//! screen. A tree can fold under its chevrons, and the arrows go out of a
+//! row's branch or in under what it holds; a query searches the whole tree
+//! and lists its matches directly, where the arrows stay the query's own.
 use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
 use lh_front::{Line, keys::Key, line::Style, width::columns};
 use std::collections::BTreeSet;
@@ -75,8 +75,11 @@ pub struct Menu<T> {
     at: usize,
     /// The first of `left` on screen.
     top: usize,
-    /// The number of item rows on the last screen, from row 0.
+    /// The number of item rows on the last screen.
     shown: usize,
+    /// The row the first painted item stands on. The list stands against
+    /// the query under it, so the blank rows are above it.
+    item_top: usize,
     /// The first query row on the last screen, and how many rows it took.
     query_top: usize,
     query_rows: usize,
@@ -98,6 +101,7 @@ impl<T> Menu<T> {
             at: 0,
             top: 0,
             shown: 0,
+            item_top: 0,
             query_top: 0,
             query_rows: 0,
             folded: BTreeSet::new(),
@@ -298,10 +302,10 @@ impl<T> Menu<T> {
     /// Moves the cursor to a painted item. Query, notice and blank rows
     /// are not choices; only a painted chevron can fold an item.
     pub fn hit(&mut self, row: usize, column: usize, width: usize) -> Option<Hit> {
-        if row >= self.shown {
+        if row < self.item_top || row >= self.item_top + self.shown {
             return None;
         }
-        let at = self.top + row;
+        let at = self.top + row - self.item_top;
         let index = *self.left.get(at)?;
         self.at = at;
 
@@ -561,8 +565,11 @@ impl<T> Menu<T> {
         let names = names.unwrap_or(0).min(NAMES).min(width / 3);
 
         self.shown = self.left.len().saturating_sub(self.top).min(room);
+        // The list stands against the query under it: the blanks are above.
+        self.item_top = room - self.shown;
 
         let mut lines = Vec::with_capacity(height);
+        lines.resize_with(self.item_top, Line::default);
         let shown = self.left.iter().enumerate().skip(self.top).take(room);
         lines.extend(shown.map(|(at, index)| {
             let item = &self.items[*index];
@@ -576,7 +583,6 @@ impl<T> Menu<T> {
                 width,
             )
         }));
-        lines.resize_with(room, Line::default);
         lines.extend(indicator);
         lines.extend(notice);
         lines.extend(typed.lines);
@@ -704,5 +710,35 @@ mod tests {
         assert!(long.wheel(bottom_row, false, 2));
         // Wheel above the query region returns false so the list scrolls instead.
         assert!(!long.wheel(0, false, 2));
+    }
+
+    #[test]
+    fn the_list_stands_against_the_query_with_the_blanks_above_it() {
+        let item = |name: &str, value| Item {
+            name: name.into(),
+            about: String::new(),
+            aside: String::new(),
+            depth: 0,
+            value,
+        };
+        let items = vec![item("alpha", 1), item("beta", 2)];
+        let mut menu = Menu::new("pick", items);
+
+        // Ten rows: the query takes its border and its row, the last two,
+        // and the items stand against them, not from the top of the screen.
+        let (lines, _) = menu.screen(40, 10, None);
+        assert_eq!(lines.len(), 10);
+        assert!(lines[..6].iter().all(|line| line.text().is_empty()));
+        assert!(lines[6].text().starts_with("alpha"));
+        assert!(lines[7].text().starts_with("beta"));
+
+        // A press lands on what is painted: the blanks above are no choice.
+        assert!(menu.hit(0, 0, 40).is_none());
+        assert!(menu.hit(5, 0, 40).is_none());
+        assert_eq!(menu.hit(6, 0, 40), Some(Hit::Item));
+        assert_eq!(menu.chosen(), Some(&1));
+        assert_eq!(menu.hit(7, 3, 40), Some(Hit::Item));
+        assert_eq!(menu.chosen(), Some(&2));
+        assert!(menu.hit(8, 0, 40).is_none());
     }
 }

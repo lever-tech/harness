@@ -170,18 +170,18 @@ fn a_long_about_is_cut_to_leave_the_aside_its_place() {
 
     let (lines, _) = menu.screen(50, 4, None);
     assert_eq!(
-        lines[0].text(),
+        lines[1].text(),
         "fix  done · the parser now reads eve…  ab12cd · 2m"
     );
 
     // All of it fits: nothing is cut.
     let (lines, _) = menu.screen(80, 4, None);
     let whole = format!("fix  {about}");
-    assert_eq!(lines[0].text(), format!("{whole:<69}ab12cd · 2m"));
+    assert_eq!(lines[1].text(), format!("{whole:<69}ab12cd · 2m"));
 
     // Too little of it would stay: the aside gives way, and then the end.
     let (lines, _) = menu.screen(40, 4, None);
-    assert_eq!(lines[0].text(), "fix  done · the parser now reads every …");
+    assert_eq!(lines[1].text(), "fix  done · the parser now reads every …");
 }
 
 #[test]
@@ -219,17 +219,17 @@ fn a_press_chooses_on_a_row_of_the_list_and_on_no_other() {
     let mut menu = commands();
     menu.screen(40, 8, None);
 
-    // Four items at the top, then nothing, then the border and the query.
+    // Four items stand against the border and the query, and the blanks
+    // are above them: nothing takes a press but a painted row.
+    assert!(menu.hit(0, 0, 40).is_none());
+    assert!(menu.hit(1, 0, 40).is_none());
     assert!(menu.hit(2, 0, 40).is_some());
-    assert_eq!(menu.chosen(), Some(&"name"));
-    assert!(menu.hit(4, 0, 40).is_none());
+    assert_eq!(menu.chosen(), Some(&"stop"));
+    assert!(menu.hit(5, 0, 40).is_some());
+    assert_eq!(menu.chosen(), Some(&"effort"));
     assert!(menu.hit(6, 0, 40).is_none());
     assert!(menu.hit(7, 0, 40).is_none());
-    assert_eq!(menu.chosen(), Some(&"name"));
-
-    // The first row of the list is row 0, whatever the query takes below.
-    assert!(menu.hit(0, 0, 40).is_some());
-    assert_eq!(menu.chosen(), Some(&"stop"));
+    assert_eq!(menu.chosen(), Some(&"effort"));
 
     // Scrolled, a row is the item drawn on it.
     for _ in 0..3 {
@@ -657,23 +657,25 @@ fn a_press_on_the_chevron_folds_and_a_press_elsewhere_on_the_row_chooses() {
     let mut menu = sessions();
     menu.screen(40, 12, None);
 
-    // Results begin on row 0. A nested chevron is distinct from its indent.
-    assert_eq!(menu.hit(0, 0, 40), Some(Hit::Fold));
+    // The list stands against the border: the blanks are above it. A
+    // nested chevron is distinct from its indent.
+    assert_eq!(menu.hit(4, 0, 40), None);
+    assert_eq!(menu.hit(5, 0, 40), Some(Hit::Fold));
     assert_eq!(menu.chosen(), Some(&"build"));
-    assert_eq!(menu.hit(0, 5, 40), Some(Hit::Item));
-    assert_eq!(menu.hit(1, 0, 40), Some(Hit::Item));
+    assert_eq!(menu.hit(5, 5, 40), Some(Hit::Item));
+    assert_eq!(menu.hit(6, 0, 40), Some(Hit::Item));
     assert_eq!(menu.chosen(), Some(&"lint"));
-    assert_eq!(menu.hit(1, 2, 40), Some(Hit::Fold));
-    assert_eq!(menu.hit(4, 0, 40), Some(Hit::Item));
+    assert_eq!(menu.hit(6, 2, 40), Some(Hit::Fold));
+    assert_eq!(menu.hit(9, 0, 40), Some(Hit::Item));
     assert_eq!(menu.chosen(), Some(&"older"));
-    assert_eq!(menu.hit(9, 0, 40), None);
+    assert_eq!(menu.hit(10, 0, 40), None);
     assert_eq!(menu.hit(11, 0, 40), None);
 
     // A query cannot use the hit map of the previous frame.
     kind(&mut menu, "bui");
-    assert_eq!(menu.hit(0, 0, 40), None);
+    assert_eq!(menu.hit(5, 0, 40), None);
     menu.screen(40, 12, None);
-    assert_eq!(menu.hit(0, 0, 40), Some(Hit::Item));
+    assert_eq!(menu.hit(9, 0, 40), Some(Hit::Item));
 }
 
 #[test]
