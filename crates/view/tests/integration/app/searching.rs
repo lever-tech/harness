@@ -46,13 +46,13 @@ fn what_was_searched_for_can_be_searched_again() {
     enter(&mut app);
     assert_eq!(read_here(&mut app).as_deref(), Some("two\nlines"));
 
-    // The same words again list the same lines, and another of them is one
-    // step down the list.
+    // The same words again list the same lines turned around, the best
+    // against the query, and another of them is one step up the list.
     press(&mut app, control('r'));
     kind(&mut app, "you");
-    assert_eq!(listed(&mut app), ["you  two", "you  lines", "you  one"]);
-    press(&mut app, Key::new(Code::Down));
-    press(&mut app, Key::new(Code::Down));
+    assert_eq!(listed(&mut app), ["you  one", "you  lines", "you  two"]);
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
     enter(&mut app);
     assert_eq!(read_here(&mut app).as_deref(), Some("one"));
 }
@@ -177,13 +177,14 @@ fn a_line_of_a_heading_is_gone_to_without_its_marks() {
     assert_eq!(
         listed(&mut app),
         [
-            "answer  notes, at the start",
-            "answer  ### notes on the end"
+            "answer  ### notes on the end",
+            "answer  notes, at the start"
         ]
     );
 
-    // The last line of the answer, forty rows below the first.
-    press(&mut app, Key::new(Code::Down));
+    // The last line of the answer, forty rows below the first, and one step
+    // up from the match standing against the query.
+    press(&mut app, Key::new(Code::Up));
     enter(&mut app);
 
     let screen = text(&mut app);
@@ -238,7 +239,7 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
     kind(&mut app, "you");
     assert_eq!(read(&page(&mut app, tag, 0, turn(1, "one", "first"))), None);
     assert!(border(&mut app).starts_with("─ search ─"));
-    assert_eq!(listed(&mut app), ["you  two", "you  one"]);
+    assert_eq!(listed(&mut app), ["you  one", "you  two"]);
 }
 
 #[test]
@@ -246,10 +247,10 @@ fn a_block_is_found_by_its_kind_and_its_words_in_any_case() {
     let mut app = talked();
 
     // A word of the list names the kind: both answers are found, in mixed
-    // case, the latest first.
+    // case, the latest against the query.
     press(&mut app, control('r'));
     kind(&mut app, "ANSWER");
-    assert_eq!(listed(&mut app), ["answer  second", "answer  first"]);
+    assert_eq!(listed(&mut app), ["answer  first", "answer  second"]);
 
     enter(&mut app);
     assert_eq!(read_here(&mut app).as_deref(), Some("second"));
@@ -257,7 +258,7 @@ fn a_block_is_found_by_its_kind_and_its_words_in_any_case() {
     // The same words again, and the other one chosen.
     press(&mut app, control('r'));
     kind(&mut app, "ANSWER");
-    press(&mut app, Key::new(Code::Down));
+    press(&mut app, Key::new(Code::Up));
     enter(&mut app);
     assert_eq!(read_here(&mut app).as_deref(), Some("first"));
 }

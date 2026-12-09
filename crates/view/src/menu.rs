@@ -6,7 +6,8 @@
 //! draft was, and the results standing up from it at the foot of the
 //! screen. A tree can fold under its chevrons, and the arrows go out of a
 //! row's branch or in under what it holds; a query searches the whole tree
-//! and lists its matches directly, where the arrows stay the query's own.
+//! and lists its matches directly, the best against it at the foot of the
+//! list, where the arrows stay the query's own.
 use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
 use lh_front::{Line, keys::Key, line::Style, width::columns};
 use std::collections::BTreeSet;
@@ -441,8 +442,9 @@ impl<T> Menu<T> {
     }
 
     /// An item is left when it holds every word typed, whatever the case.
-    /// Those whose name begins with the first word come first; the order is
-    /// otherwise the one given.
+    /// Those whose name begins with the first word stand last, against the
+    /// query; the order is otherwise the one given, above them. Nothing
+    /// typed lists the tree as it stands, the first row chosen.
     fn filter(&mut self) {
         let query = self.query.text().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
@@ -461,8 +463,16 @@ impl<T> Menu<T> {
         }
 
         begins.extend(holds);
+        if !self.whole() {
+            begins.reverse();
+        }
+
         self.left = self.shown(begins);
-        self.at = 0;
+        self.at = if self.whole() {
+            0
+        } else {
+            self.left.len().saturating_sub(1)
+        };
         self.top = 0;
         self.shown = 0;
     }
@@ -740,5 +750,50 @@ mod tests {
         assert_eq!(menu.hit(7, 3, 40), Some(Hit::Item));
         assert_eq!(menu.chosen(), Some(&2));
         assert!(menu.hit(8, 0, 40).is_none());
+    }
+
+    #[test]
+    fn a_query_lists_its_matches_turned_around_with_the_best_against_it() {
+        let item = |name: &str, value| Item {
+            name: name.into(),
+            about: String::new(),
+            aside: String::new(),
+            depth: 0,
+            value,
+        };
+        let items = || vec![item("alpha", 1), item("azure", 2), item("beta", 3)];
+
+        // Nothing typed: the list stands as it was given, the first chosen.
+        let mut plain = Menu::new("pick", items());
+        let (lines, _) = plain.screen(40, 10, None);
+        assert_eq!(plain.chosen(), Some(&1));
+        assert!(lines[5].text().starts_with("alpha"));
+        assert!(lines[7].text().starts_with("beta"));
+        assert!(lines[8].text().starts_with('─'));
+
+        // Typed: the best of the matches stands at the foot of them against
+        // the query, and the cursor on it. `alpha` and `azure` begin with
+        // `a`; `beta` only holds it.
+        let mut menu = Menu::new("pick", items()).typed("a");
+        let (lines, _) = menu.screen(40, 10, None);
+        assert_eq!(menu.chosen(), Some(&1));
+        assert!(lines[5].text().starts_with("beta"));
+        assert!(lines[6].text().starts_with("azure"));
+        assert!(lines[7].text().starts_with("alpha"));
+        assert!(lines[8].text().starts_with('─'));
+
+        // More matches than rows: the best still stands against the query,
+        // and the weaker ones stand above it.
+        let many = vec![
+            item("alpha", 1),
+            item("azure", 2),
+            item("atom", 3),
+            item("area", 4),
+        ];
+        let mut wide = Menu::new("pick", many).typed("a");
+        let (lines, _) = wide.screen(40, 4, None);
+        assert_eq!(wide.chosen(), Some(&1));
+        assert!(lines[0].text().starts_with("azure"));
+        assert!(lines[1].text().starts_with("alpha"));
     }
 }
