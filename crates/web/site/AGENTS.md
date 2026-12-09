@@ -76,11 +76,11 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
    hex, the faces, the radii and the `--lv-*` roles live here and nowhere else:
    the ground and its rule ladder, the paint roles (`--lv-pane`, `--lv-plane`,
    `--lv-plane-hover`), the layout rulers (`--lv-measure`, `--lv-hang`,
-   `--lv-gutter`, `--lv-island-gap`, `--lv-inset`, `--lv-plane-pad`,
+   `--lv-gutter`, `--lv-bento-gap`, `--lv-inset`, `--lv-plane-pad`,
    `--lv-head`, `--lv-rail`, `--lv-pane-min`) and the three targets
-   (`--lv-target`, `--lv-target-sm`, `--lv-target-plane`). `--lv-island-gap` is
-   the air an island stands in — the frame's margin on every outer edge and
-   between two panes — and only the islands frame reads it. `--lv-inset` is the
+   (`--lv-target`, `--lv-target-sm`, `--lv-target-plane`). `--lv-bento-gap` is
+   the air a cell stands in — the frame's margin on every outer edge and
+   between two panes — and only the bento frame reads it. `--lv-inset` is the
    air a pane keeps between its own edge and the controls standing on it, and
    `--lv-plane-pad` the same air inside a plane, less the plane's hairline, so
    a control in either corner stands the same distance from the corner it is
@@ -93,7 +93,7 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
 2. `shell.css` — the frame, and nothing of what this app puts inside it: the
    reset and base type, the ground (with the one clear-ground opt-in), the
    `#app` grid and its rail, the panes and their heads, the dock, a plane's
-   edge, and the prose and tables `markdown.mjs` draws. An island, a compact
+   edge, and the prose and tables `markdown.mjs` draws. A bento, a compact
    mode or a second app layers on this sheet alone; it never names a roster
    row, a block or the composer.
 3. `app.css` — everything this app is: the roster, the transcript and its
@@ -136,7 +136,7 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   be drawn under the notch, the status bar and the home indicator
   (`viewport-fit=cover`), and a window an app filled edge to edge does the same,
   so `#app` keeps the room each edge asks for in `env(safe-area-inset-*)` — the
-  islands frame margin is that much more of an edge — and the panes move inside
+  bento frame's margin is that much more of an edge — and the panes move inside
   it. `env()` is 0 where the screen has cut nothing out, so a frame on a desk is
   untouched; what is left of the screen shows the ground, which under
   `data-ground="clear"` is the host's own wallpaper. No sheet below `shell.css` reads an inset: a pane,
@@ -148,21 +148,21 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   transparent, a surface keeps 88% of itself, and the `--lv-rule*` hairlines
   stay whole — a rule is a line, never a wash. It is the only place the page is
   see-through, and nothing changes until someone asks for it.
-- **One ground, edge to edge — or islands, where the frame says so.** Compact
+- **One ground, edge to edge — or a bento, where the frame says so.** Compact
   is the default and the only frame a phone has: no gap or margin between the
   panes, which are one ground, and the sidebar's 1px edge line (`--lv-rule-hi`)
   is a resize affordance rather than a seam — invisible until its strip is
   hovered, focused or dragging. The rail width is the person's own, in
   `lh.rail.v1`. Folded, the pane's corner carries unfold then new session, and
-  the column reserves their height. With `layout = islands` (`prefs.rs`,
-  `data-layout="islands"` on the root) the same geometry is drawn as panes
-  standing *in* that ground, from 721px up: `--lv-island-gap` on every outer
+  the column reserves their height. With `layout = bento` (`prefs.rs`,
+  `data-layout="bento"` on the root) the same geometry is drawn as panes
+  standing *in* that ground, from 721px up: `--lv-bento-gap` on every outer
   edge and between the panes, each pane on its own `--lv-rule` edge and
   `--lv-r-inner` corner, and the seam line gone (`#sidebar::after { content:
   none }`) so no second line sits a pixel inside the first. What shows in the
   gaps is the page's own ground — the host's wallpaper under
   `data-ground="clear"`, where the borders carry the whole separation. In
-  islands the split is the gutter's: the strip takes the whole gap between the
+  bento the split is the gutter's: the strip takes the whole gap between the
   two panes — never either pane's border — and draws one thin bar down the
   middle of it, invisible at rest, the control value under the pointer, ink
   while it is pulled. In the compact frame the same strip straddles the seam and
@@ -174,7 +174,7 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   drag's own limit.
   The mode is additive and inert below 721px, which is `app.css`'s own
   breakpoint: there the frame is one column edge to edge and there is nothing
-  to island.
+  to divide.
   A plane (composer, palette) is bounded by a 1px edge on the brand's inner
   corner (`--lv-rule`, `--lv-r-inner`) over the ground it paints, so it is one
   opaque thing with a line round it, and two families live inside that. A chip
@@ -255,7 +255,7 @@ prevented`.
   boundary | the resize line is `--lv-rule-hi` — 1.32:1 on the dark ground and
   1.36:1 on the light — and 1:1 at rest by construction, since it is drawn only
   while the person aims at it. The strip takes a `--lv-muted` focus ring, the
-  edge answers a drag, and the islands frame moves the same response onto the
+  edge answers a drag, and the bento frame moves the same response onto the
   pane's own border.
 - `shell.css` `.shell` | brand `GUARDRAILS.md` accessibility floor: an
   interactive boundary is `>= 3:1` | a plane's resting edge is the ground's own

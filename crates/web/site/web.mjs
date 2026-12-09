@@ -364,7 +364,7 @@ function drawPreference(key, value) {
     if (value === 'clear') root.dataset.ground = 'clear';
     else delete root.dataset.ground;
   } else if (key === 'layout') {
-    if (value === 'islands') root.dataset.layout = 'islands';
+    if (value === 'bento') root.dataset.layout = 'bento';
     else delete root.dataset.layout;
     // The frame decides how much of the window stands between the two panes, so
     // it decides the rail's ceiling with it: the separator is drawn again at the
@@ -391,7 +391,7 @@ function applyPreference(key, value) {
     if (key === 'theme') {
       if (value === 'light' || value === 'dark') localStorage.setItem(THEME_KEY, value);
       else localStorage.removeItem(THEME_KEY);
-    } else if (value === (key === 'ground' ? 'clear' : 'islands')) {
+    } else if (value === (key === 'ground' ? 'clear' : 'bento')) {
       localStorage.setItem(CACHED[key], value);
     } else {
       localStorage.removeItem(CACHED[key]);

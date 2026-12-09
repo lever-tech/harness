@@ -27,8 +27,8 @@ try {
 try {
   // The frame: the compact one is what the sheet draws with no attribute, so
   // only the other one is written, and the first frame already has it.
-  if (localStorage.getItem('lh.layout.v1') === 'islands') {
-    document.documentElement.dataset.layout = 'islands';
+  if (localStorage.getItem('lh.layout.v1') === 'bento') {
+    document.documentElement.dataset.layout = 'bento';
   }
 } catch {
   // Storage restricted: the compact frame, as with nothing saved.

@@ -22,7 +22,7 @@ const RAIL_STEP = 16;
 
 /**
  * The widest the rail may be in this frame: what the frame draws on is its own
- * content box, less whatever stands between the panes — the islands gutter —
+ * content box, less whatever stands between the panes — the bento gutter —
  * less the floor the chat keeps. A window too narrow for both floors takes the
  * floor itself, and the frame's sheet answers the same question the same way.
  */
