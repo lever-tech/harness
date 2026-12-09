@@ -1,7 +1,7 @@
 {
-  "id": "./",
   "name": "lever harness",
   "short_name": "lh",
+  "description": "Run and steer lh sessions from a browser.",
   "start_url": "./?new",
   "scope": "./",
   "display": "standalone",
