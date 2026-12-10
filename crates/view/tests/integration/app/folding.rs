@@ -1,6 +1,7 @@
 //! The zoom changes how every block is folded, and a press on a block's own
 //! head folds that block alone.
 use super::*;
+use lh_view::page::Zoom;
 
 /// The first rows of the history: the block a person is reading. A zoom
 /// says where it is in a notice above it, which is not history.
@@ -20,9 +21,12 @@ fn press_head(app: &mut App, row: u16, now: u64) {
     click_at(app, 0, row, now);
 }
 
-/// Follow a turn containing a foldable list, results and a turn ledger.
+/// Follow a turn containing a foldable list, results and a turn ledger, at
+/// the level that names every call: these tests read the calls a turn made,
+/// and that is not the level a client opens at.
 pub(super) fn worked() -> App {
     let mut app = following();
+    app.set_zoom(Zoom::Steps);
     let records = [
         started(1),
         user("begin"),
@@ -207,9 +211,9 @@ fn live_reasoning_keeps_its_fold_when_recorded() {
             event(Event::Live(Live::Delta(Delta::Text("reply".into())))),
             0,
         );
-        // At the default zoom (steps), live reasoning starts folded like any
-        // action item; a press on its head opens it, and the screen stays
-        // where it is.
+        // At the level a client opens at, live reasoning starts folded like
+        // any action item; a press on its head opens it, and the screen
+        // stays where it is.
         assert!(!text(&mut app).contains("live detail"));
         if open {
             let thought = (app.screen(0).lines.iter())
@@ -251,6 +255,7 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
     use lh_session::machine::Delta;
 
     let mut app = following();
+    app.set_zoom(Zoom::Steps);
     app.handle(recorded(0, started(1)), 0);
     app.handle(recorded(1, user("begin")), 0);
     app.handle(recorded(2, calls(&["a", "b"])), 0);
@@ -279,7 +284,7 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
         0,
     );
 
-    // Steps (default): the work list is open, every call and thinking inside it is folded.
+    // Steps: the work list is open, every call and thinking inside it is folded.
     let steps = text(&mut app);
     assert!(steps.contains("▸ thinking · preview"), "{steps}");
     assert!(!steps.contains("live detail"), "{steps}");
@@ -311,4 +316,52 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
     let after = text(&mut app);
     assert!(after.contains("▸ thought · preview"), "{after}");
     assert!(!after.contains("final detail"), "{after}");
+}
+
+/// What a turn did is one closed line at the level a client opens at, and a
+/// press on its head is what opens the calls it holds.
+#[test]
+fn a_press_opens_a_closed_turn_at_the_level_a_client_opens_at() {
+    let mut app = following();
+    let records = [
+        started(1),
+        user("begin"),
+        calls(&["a", "b"]),
+        result("a"),
+        result("b"),
+        answer("reply"),
+        done(1),
+    ];
+
+    // No `set_zoom`: a file that says nothing opens at the story.
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+    text(&mut app);
+    press(&mut app, key("ctrl+home"));
+
+    let work = |app: &mut App| -> u16 {
+        (app.screen(0).lines.iter())
+            .position(|line| line.text().contains("2 calls"))
+            .expect("the turn's work on screen") as u16
+    };
+
+    let closed = text(&mut app);
+    assert!(closed.contains("▸ 2 calls"), "{closed}");
+    assert!(!closed.contains("shell"), "{closed}");
+
+    // The one line is the only thing to press.
+    let at = work(&mut app);
+    press_head(&mut app, at, 0);
+    let opened = text(&mut app);
+    assert!(opened.contains("▾ 2 calls"), "{opened}");
+    assert_eq!(opened.matches("shell").count(), 2, "{opened}");
+    assert!(!opened.contains("ok"), "a call is a line, not its output");
+
+    // A press again closes them, back to the one line.
+    let at = work(&mut app);
+    press_head(&mut app, at, 1_000);
+    let shut = text(&mut app);
+    assert!(shut.contains("▸ 2 calls"), "{shut}");
+    assert!(!shut.contains("shell"), "{shut}");
 }

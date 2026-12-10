@@ -166,7 +166,7 @@ pub struct Coordinator {
     pool_bytes: usize,
     /// Fallback empty mirror when no session is selected.
     empty_mirror: Mirror,
-    /// Current conversation zoom level (defaults to `Zoom::Steps`).
+    /// How much of the conversation shows; it opens at [`Zoom::default`].
     zoom: Zoom,
     profiles: Vec<Offer>,
     profiles_tag: Option<u64>,

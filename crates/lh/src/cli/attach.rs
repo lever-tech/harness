@@ -167,6 +167,7 @@ pub(super) fn looks(invocation: &Invocation<'_>) -> Result<Looks> {
             border: lh_front::border::Part::unsaid(),
             notify: true,
             keys: BTreeMap::new(),
+            zoom: lh_front::zoom::Zoom::default(),
         }),
         read => read,
     }
@@ -211,6 +212,7 @@ fn open(
 ) -> Result<u8> {
     require_tty()?;
     let notify = looks.notify;
+    let zoom = looks.zoom;
     let stats_state = super::state_dir(invocation).ok();
 
     let mut terminal = Terminal::enter()?;
@@ -237,6 +239,7 @@ fn open(
     let mut app = App::new(session, client.clone(), origin, env, width, height)
         .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
     app.set_notify(notify);
+    app.set_zoom(zoom);
 
     if let Some(keymap) = keymap {
         app.set_keymap(keymap);

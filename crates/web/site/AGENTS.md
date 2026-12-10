@@ -65,7 +65,10 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      since an `<img src>` carries no bearer. No DOM. Node tests it.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
      the views, plus history, the settings the server keeps — declared in
-     `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, frame — and zoom.
+     `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, layout. Not one
+     of them says how much of a session shows when it opens: prefs never reach
+     the wasm coordinator, so every page opens at the level its code defaults
+     to and the person moves from there.
    - `theme.js`: the saved theme, ground and frame, applied by a blocking
      script before the stylesheets so the first paint is already the person's
      choice.

@@ -20,3 +20,4 @@ mod tests;
 pub mod theme;
 pub mod tree;
 mod typed;
+pub mod zoom;

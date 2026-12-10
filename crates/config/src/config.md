@@ -549,7 +549,8 @@ short the last parts are: the order is also what matters most to you.
 border: [profile, model, effort, cache]
 ```
 
-- `zoom`: how the history is shown, when not the usual way.
+- `zoom`: how the history is shown, when it is not the level your own
+  file opens it at; see Zoom.
 - `profile`, `model`, `effort`: what the session runs on; the effort only
   when you or the profile chose one.
 - `cache`: for how long the provider still has it, or that it has let go
@@ -560,6 +561,30 @@ model is what the profile names; `border: []` says nothing at its right. Like
 `theme`, the client reads it from its own file when it starts. Where the
 columns run short, the right's parts are kept before the left's cost and
 context.
+
+## Zoom
+
+`zoom` is how much of a session the terminal client shows when it opens,
+before you ask to see more or less of it. Like `theme`, the client reads it
+from its own file when it starts.
+
+```yaml
+zoom: steps
+```
+
+- `story`: prompts and answers. Everything a turn did in between is one
+  line.
+- `steps`: and a line for each thing done: a call, a thought, a note.
+- `everything`: and what each of them holds: output, reasoning, the turn's
+  ledger.
+
+A file with no `zoom` opens at the story. One key, `ctrl+t`, goes around the
+three levels and says which you are at; changing level unfolds what you had
+opened by hand, because every block is then as the new level shows it.
+
+`border: [zoom]` says the level at the right of the draft whenever it is not
+the one your file opens at. So the border marks the times you have moved off
+the way you read, and says nothing while you are on it.
 
 ## Notifications and keys
 
