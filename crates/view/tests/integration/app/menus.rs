@@ -1,6 +1,10 @@
 //! The one menu as the app fills it: the palette, a command's argument,
 //! the points a rewind goes back to, a denial's words, and help.
-use super::*;
+use super::{
+    sessions::{brief, choose, known},
+    withdrawing::queue_input,
+    *,
+};
 
 fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
     vec![Intent::Send(Up::Set {
@@ -34,6 +38,7 @@ fn pointed(intents: &[Intent]) -> Option<u64> {
 #[test]
 fn a_slash_on_an_empty_draft_is_a_command_and_its_name_and_a_space_ask_its_argument() {
     let mut app = following();
+    can_act(&mut app);
 
     // The list stands over the border, and the query under it.
     kind(&mut app, "/");
@@ -215,6 +220,13 @@ fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
         })]
     };
     let mut app = talked();
+    states(
+        &mut app,
+        lh_session::protocol::Runtime {
+            can_continue: true,
+            ..Default::default()
+        },
+    );
 
     kind(&mut app, "/continue");
     assert_eq!(enter(&mut app), going(1));
@@ -259,11 +271,12 @@ fn a_rewind_from_the_palette_lists_the_prompts_and_a_refusal_gives_nothing_back(
     );
     assert!(enter(&mut app).is_empty(), "the draft is empty");
 
-    // With no prompt to go back to, no menu is offered.
+    // With no prompt to go back to, the command is not offered at all: no
+    // empty list, and no refusal for a row nobody can press.
     let mut empty = following();
-    kind(&mut empty, "/rewind ");
-    assert_eq!(empty.focus(), Focus::Composer);
-    assert!(text(&mut empty).contains("there is no prompt to go back to yet"));
+    press(&mut empty, control('p'));
+    kind(&mut empty, "rewind");
+    assert!(listed(&mut empty).is_empty(), "{}", text(&mut empty));
 }
 
 #[test]
@@ -680,11 +693,154 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
     assert!(press(&mut app, Key::new(Code::Esc)).is_empty());
     assert_eq!(app.focus(), Focus::Composer);
 
-    // With nothing held there is nothing to ask for.
-    kind(&mut app, "/agent");
+    // With nothing held there is nothing to ask for: the command is not in
+    // the palette, so there is no row and no refusal either.
+    assert!(press(&mut app, Key::new(Code::Esc)).is_empty());
+    press(&mut app, control('p'));
+    kind(&mut app, "agent");
+    assert!(
+        listed(&mut app).iter().all(|row| !row.starts_with("agent")),
+        "{}",
+        text(&mut app)
+    );
     assert!(enter(&mut app).is_empty());
-    assert!(text(&mut app).contains("this session has no profile for agents"));
-    assert_eq!(app.focus(), Focus::Composer);
+}
+
+/// Whether the palette offers `name`, asked by the query that leaves only
+/// what matches it.
+fn offered(app: &mut App, name: &str) -> bool {
+    press(app, control('p'));
+    kind(app, name);
+    let found = listed(app).iter().any(|row| row.starts_with(name));
+    press(app, Key::new(Code::Esc));
+
+    found
+}
+
+/// `before` and `load` are the two commands whose facts only this client
+/// keeps: a session it left behind, and the profile's files once read.
+#[test]
+fn before_and_load_are_offered_only_where_the_app_holds_what_they_act_on() {
+    let mut app = app();
+    app.open();
+    let intents = app.handle(head(0), 0);
+    let tag = intents
+        .iter()
+        .find_map(|intent| match intent {
+            Intent::Send(Up::Loadable { tag, .. }) => Some(*tag),
+            _ => None,
+        })
+        .expect("the profile's files are asked for");
+    app.handle(
+        Occurrence::Down(Down::Loadable {
+            tag,
+            files: Vec::new(),
+        }),
+        0,
+    );
+
+    // Files read, and the profile has none; and no session was left behind.
+    for name in ["load", "before"] {
+        assert!(!offered(&mut app, name), "{name} is offered");
+    }
+
+    // A session shown and left is one to go back to.
+    known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
+    choose(&mut app, "other");
+    assert!(offered(&mut app, "before"));
+}
+
+/// An owner of the build before these facts existed says nothing of them:
+/// what it does not state is unknown, and the command is offered.
+#[test]
+fn an_owner_that_does_not_state_a_fact_leaves_its_command_offered() {
+    let runtime: lh_session::protocol::Runtime = serde_json::from_value(serde_json::json!({
+        "can_continue": false,
+        "can_compact": false,
+        "defers_settings": false,
+        "pending_settings": false,
+    }))
+    .unwrap();
+    assert_eq!(runtime.can_warm, None);
+    assert_eq!(runtime.moving_shells, None);
+
+    let mut app = following();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                profile: "p".into(),
+                model: "m".into(),
+                shells: vec![shell("shell", &["sh", "-c"])],
+                ..Glance::default()
+            }),
+            status: None,
+            runtime,
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    for name in ["warm", "shell"] {
+        assert!(offered(&mut app, name), "{name} is not offered");
+    }
+}
+
+#[test]
+fn a_command_that_cannot_act_is_not_offered() {
+    let mut app = following();
+
+    // A session at rest, holding nothing and offering one profile and one
+    // effort: each of these could only refuse or do nothing.
+    for name in [
+        "stop", "continue", "warm", "withdraw", "compact", "rewind", "context", "shell", "mcp",
+        "agent", "detach",
+    ] {
+        assert!(!offered(&mut app, name), "{name} is offered");
+    }
+
+    // What it can act on stays, so the palette is not simply empty.
+    for name in ["edit", "name", "load", "recall", "new", "zoom"] {
+        assert!(offered(&mut app, name), "{name} is not offered");
+    }
+}
+
+#[test]
+fn a_command_is_offered_once_the_session_states_what_it_acts_on() {
+    let mut app = talked();
+    states_with(
+        &mut app,
+        Some(Status {
+            run: 1,
+            phase: Phase::Generating,
+            phase_elapsed_ms: 0,
+            turn_started_unix_ms: 0,
+            turn_elapsed_ms: 0,
+            attempt: 1,
+            retry: None,
+            call: None,
+        }),
+        lh_session::protocol::Runtime {
+            can_continue: true,
+            can_compact: true,
+            can_warm: Some(true),
+            moving_shells: Some(vec!["shell".into()]),
+            efforts: Some(vec![Effort::Low, Effort::High]),
+            ..Default::default()
+        },
+    );
+    queue_input(&mut app, 2, 1, "wait");
+
+    for name in [
+        "stop", "continue", "warm", "withdraw", "compact", "rewind", "context",
+    ] {
+        assert!(offered(&mut app, name), "{name} is not offered");
+    }
+
+    // Two profiles and two efforts are each a choice.
+    profiles(&mut app, vec![Offer::named("p"), Offer::named("work")]);
+    assert!(offered(&mut app, "profile"));
+    assert!(offered(&mut app, "effort"));
 }
 
 #[test]
@@ -813,13 +969,14 @@ fn ctrl_u_empties_what_a_menu_was_asked_for() {
     // first row, which is the one this chooses.
     assert!(text(&mut app).contains(asked), "{}", text(&mut app));
 
-    // Up the pages to the other end of it: the last command there is.
+    // Up the pages to the other end of it: the last command there is. One
+    // that cannot act here is not in the list.
     for _ in 0..8 {
         press(&mut app, Key::new(Code::PageUp));
     }
     let top = listed(&mut app);
     assert!(
-        top.first().is_some_and(|row| row.starts_with("review approval")),
+        top.first().is_some_and(|row| row.starts_with("zoom")),
         "{top:?}"
     );
 
@@ -850,6 +1007,7 @@ fn a_menu_clear_is_undone_as_the_draft_s_is() {
 #[test]
 fn name_menu_is_single_line_while_compact_and_explain_allow_newlines() {
     let mut app = following();
+    can_act(&mut app);
 
     // Name menu flattens pasted newlines to spaces and ignores Ctrl+J.
     kind(&mut app, "/name ");
@@ -1115,6 +1273,7 @@ fn leading_slash_palette_allows_typing_paths_with_double_slash_or_space() {
 #[test]
 fn multiline_empty_list_menus_support_alt_enter_and_vertical_cursor_motion() {
     let mut app = following();
+    can_act(&mut app);
     let alt_enter = Key {
         alt: true,
         ..Key::new(Code::Enter)

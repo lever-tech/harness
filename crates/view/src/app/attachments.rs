@@ -297,7 +297,7 @@ impl App {
         self.refresh_load();
     }
 
-    fn detach_items(&self) -> Vec<crate::menu::Item<Choice>> {
+    pub(super) fn detach_items(&self) -> Vec<crate::menu::Item<Choice>> {
         let staged = self.tray.staged(&self.view.session);
         if staged.is_empty() {
             return Vec::new();

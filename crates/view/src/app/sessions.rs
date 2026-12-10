@@ -263,7 +263,7 @@ impl App {
         }
     }
 
-    fn last_shown(&self) -> Option<String> {
+    pub(super) fn last_shown(&self) -> Option<String> {
         self.hidden
             .values()
             .max_by_key(|view| view.left)

@@ -119,10 +119,22 @@ pub(super) fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
 }
 
 impl App {
-    /// Every command with a name, and the keys that reach it from where the
-    /// person is.
+    /// Every command with a name that can act here, and the keys that reach
+    /// it from where the person is. One that cannot act is not offered: a row
+    /// that could only refuse or do nothing is not a choice.
     pub(super) fn palette(&self) -> Stage {
-        let named = COMMANDS.iter().filter(|command| !command.name.is_empty());
+        let mut facts = crate::acts::Facts::of(&self.view.mirror, self.listed_profiles());
+
+        // The two facts only this client keeps: the session it left last, and
+        // the files of the profile it has read.
+        facts.previous = Some(self.last_shown().is_some());
+        facts.loadable = self.along.read(&self.view.mirror.glance.profile);
+        let attached = !self.detach_items().is_empty();
+        let named = COMMANDS.iter().filter(|command| {
+            let local = command.action != Action::Detach || attached;
+
+            !command.name.is_empty() && local && crate::acts::acts(command, &facts)
+        });
 
         let items = named.map(|command| {
             let keys = self.keymap.keys(command, Focus::Composer).join(" · ");
