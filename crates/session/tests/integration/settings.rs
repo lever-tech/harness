@@ -1412,10 +1412,7 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
         },
     );
     let note = child.machine.state().note().unwrap();
-    assert!(
-        note.contains("[`agent` profiles: cheap (Mine)]"),
-        "{note}"
-    );
+    assert!(note.contains("[`agent` profiles: cheap (Mine)]"), "{note}");
     assert!(!note.contains("Theirs"), "{note}");
 
     // And the same the other way around: it is the own layer's names that
