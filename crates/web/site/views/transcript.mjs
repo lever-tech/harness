@@ -1414,6 +1414,27 @@ export class TranscriptView {
     return this.dom.blocks.querySelector('.block[data-kind="queued"]') !== null;
   }
 
+  /** How many prompts the page holds: the two jumps need more than one. */
+  promptCount() {
+    return this.dom.blocks.querySelectorAll('.block[data-kind="you"]').length;
+  }
+
+  /**
+   * The folds on the page, open and closed: `fold all` changes nothing where
+   * none is open, and `unfold all` nothing where none is closed.
+   */
+  foldCounts() {
+    let open = 0;
+    let closed = 0;
+
+    for (const details of this.dom.blocks.querySelectorAll('details')) {
+      if (details.open) open += 1;
+      else closed += 1;
+    }
+
+    return { open, closed };
+  }
+
   /**
    * The prompt before or after the one at the top of the reading frame: the
    * page's own way back through a long turn.

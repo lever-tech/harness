@@ -645,7 +645,7 @@ const composerView = new ComposerView(dom, {
       schedule();
     }
   },
-  onSettings: () => paletteView.open(null, 'settings'),
+  onSettings: () => paletteView.openSettings(),
   onFiles: (files) => void onUploadFiles(files),
   onDetach: (id, slot) => {
     if (!state?.selected) {
@@ -676,8 +676,11 @@ const paletteView = new PaletteView(dom, {
   onStepSession: (way) => stepSession(way),
   onNextPrompt: () => transcriptView.jumpPrompt('next'),
   onPreviousPrompt: () => transcriptView.jumpPrompt('prev'),
+  promptCount: () => transcriptView.promptCount(),
   onFoldAll: () => transcriptView.setAllFolds(false),
   onUnfoldAll: () => transcriptView.setAllFolds(true),
+  foldCounts: () => transcriptView.foldCounts(),
+  folded: () => sidebarView.folded(),
   onFoldSidebar: () => sidebarView.toggleSidebar(),
   onNotifications: () => {
     void Notification.requestPermission().then((answer) => {
