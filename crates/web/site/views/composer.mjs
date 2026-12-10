@@ -36,6 +36,9 @@ export class ComposerView {
     this.fatal = false;
     this.noSlot = false;
     this.loadable = [];
+    // Whether the profile's files were read at all: read and none is a page
+    // that has nothing to mention, which is not the same as not read yet.
+    this.loadableKnown = false;
     this.lastValid = { text: '', start: 0, end: 0 };
     this.mentionMatches = [];
     this.mentionRange = null;
@@ -409,6 +412,13 @@ export class ComposerView {
       return;
     }
 
+    // A profile whose files are read and hold none has nothing to mention: the
+    // list stays away rather than opening on one row that cannot be taken.
+    if (this.loadableKnown && this.loadable.length === 0) {
+      this.hideMentions();
+      return;
+    }
+
     const query = range.query.toLowerCase();
     const matches = [];
 
@@ -610,6 +620,7 @@ export class ComposerView {
       : online && !state?.creating && !opening;
     this.uploading = selected ? state.uploading === true : false;
     this.loadable = selected && Array.isArray(state.loadable) ? state.loadable : [];
+    this.loadableKnown = Boolean(selected) && state?.loadable_known === true;
     this.offers = {
       stop: Boolean(selected && state.stop_token),
       steer: Boolean(selected && state.can_steer),

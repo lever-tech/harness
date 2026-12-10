@@ -277,7 +277,7 @@ impl Coordinator {
     }
 
     /// The profile the session on screen says it runs on, where it says one.
-    fn selected_profile(&self) -> Option<String> {
+    pub(super) fn selected_profile(&self) -> Option<String> {
         let profile = &self.current_mirror().glance.profile;
 
         (!profile.is_empty()).then(|| profile.clone())
@@ -285,7 +285,7 @@ impl Coordinator {
 
     /// The files a prompt may send along now: the shown profile's, once they
     /// have arrived, and nothing of another profile's.
-    fn loadables(&self) -> Vec<FileOut> {
+    pub(super) fn loadables(&self) -> Vec<FileOut> {
         let wanted = self.selected_profile();
         let arrived =
             self.loadable_tag.is_none() && wanted.is_some() && wanted == self.loadable_profile;
@@ -301,6 +301,14 @@ impl Coordinator {
                 about: file.about.clone(),
             })
             .collect()
+    }
+
+    /// Whether the profile's files were read: with none listed, the profile
+    /// has none rather than not having been asked yet.
+    pub(super) fn loadable_known(&self) -> bool {
+        let wanted = self.selected_profile();
+
+        self.loadable_tag.is_none() && wanted.is_some() && wanted == self.loadable_profile
     }
 
     /// What the session the next send makes is to be, where none is shown:
@@ -573,6 +581,8 @@ impl Coordinator {
                     .collect()
             }),
             loadable: self.loadable_dirty.then(|| self.loadables()),
+            loadable_known: self.loadable_known(),
+            inert: self.inert(),
             creating: self.creating.is_some(),
             ready: self.ready(),
             notice: self.notice.clone(),
