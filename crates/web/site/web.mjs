@@ -92,6 +92,7 @@ function lossSentence(kind) {
 
 const dom = {
   app: byId('app'),
+  sidebarHome: byId('sidebar-home'),
   sidebarCommands: byId('sidebar-commands'),
   sidebarFold: byId('sidebar-fold'),
   newSessionOpen: byId('new-session-open'),
@@ -197,6 +198,10 @@ let saveDraftTimer = 0;
 let draftSaveFailed = false;
 let frame = 0;
 let wantedSession = hashSession();
+// A roster entry being taken back by the head's own control: the popstate that
+// restores it must not save the pane it is restoring into, and a second press
+// before it lands must not take a second entry with it.
+let leavingRoster = false;
 // The session the draft written with none selected is going to: null, or
 // `{ phase: 'making' }` while the owner makes it, then `{ phase: 'made',
 // session }` until it can take the draft. Its first send makes it.
@@ -518,6 +523,7 @@ function setRailWidth(px) {
 const sidebarView = new SidebarView(dom, {
   onSelect: (id) => selectSession(id),
   onNewSession: () => startNewSession(),
+  onHome: () => returnToConversation(),
   onRailWidth: (px) => setRailWidth(px),
   onBack: () => {
     // `display: none` resets scrollTop: keep the reading position first.
@@ -841,6 +847,42 @@ function cycleSession(way) {
 }
 
 /**
+ * Back to the conversation the roster stands in front of: the session the list
+ * was left from, or the new-session composer where none is shown. It is the
+ * other half of the phone's `sessions` button, so where that button left an
+ * entry behind, this takes the entry back rather than writing a second one in
+ * front of it.
+ */
+function returnToConversation() {
+  // The pane that holds the reading position is about to go: keep it first, as
+  // the way into the roster does.
+  snapshotCurrentSession();
+
+  if (history.state?.view === 'roster') {
+    if (leavingRoster) return;
+    leavingRoster = true;
+    // The popstate that restores the entry puts the conversation back, at the
+    // place it was read.
+    history.back();
+    return;
+  }
+
+  sidebarView.showConversation();
+
+  if (state?.selected) {
+    const hash = `#${encodeURIComponent(state.selected)}`;
+
+    if (location.hash !== hash) history.pushState({ session: state.selected }, '', hash);
+    transcriptView.restoreReading(drafts.get(state.selected));
+    focusConversation();
+  } else {
+    transcriptView.restoreReading(drafts.get(NEW_SESSION));
+  }
+
+  schedule();
+}
+
+/**
  * The page of a session not made yet: nothing selected, the draft written for
  * it, and the composer. The first send makes the session.
  */
@@ -1132,14 +1174,11 @@ function apply(answer, sent) {
     composerView.setDraftText(entry?.draft ?? '', entry?.start ?? 0, entry?.end ?? 0);
 
     if (next.selected) {
-      transcriptView.followTail = entry ? entry.followTail : true;
-      transcriptView.pendingScrollTop =
-        entry && !entry.followTail && typeof entry.scrollTop === 'number' ? entry.scrollTop : null;
+      transcriptView.restoreReading(entry);
       sidebarView.showConversation();
       focusConversation();
     } else {
-      transcriptView.followTail = true;
-      transcriptView.pendingScrollTop = null;
+      transcriptView.restoreReading(null);
     }
   }
 
@@ -1208,7 +1247,11 @@ function apply(answer, sent) {
       dispatch({ type: 'select', session: target });
       return;
     }
+    // The address names a session the list does not hold: the list is where a
+    // person sees what there is.
     wantedSession = null;
+    sidebarView.showRoster();
+    schedule();
   }
 }
 
@@ -1391,14 +1434,26 @@ window.addEventListener('hashchange', () => {
 
 window.addEventListener('popstate', () => {
   const next = hashSession();
+  const restoring = leavingRoster;
 
-  snapshotCurrentSession();
+  leavingRoster = false;
+  // The entry being restored was written from the roster, where the conversation
+  // was already saved and drawn by nothing: there is no reading position in it
+  // to take again.
+  if (!restoring) snapshotCurrentSession();
   if (next) {
+    // An address that names a session is the conversation, whichever entry the
+    // gesture came from, and a session already shown keeps the place it was
+    // read at.
+    sidebarView.showConversation();
     if (next !== state?.selected) {
       wantedSession = next;
-      sidebarView.showConversation();
       dispatch({ type: 'select', session: next });
+    } else {
+      transcriptView.restoreReading(drafts.get(next));
+      focusConversation();
     }
+    schedule();
     return;
   }
   sidebarView.showRoster();
@@ -1577,23 +1632,25 @@ const dockWatch = new ResizeObserver(() => {
 dockWatch.observe(dom.dock);
 
 /**
- * An address with `?new` — what a home screen opens — asks for a new session:
- * the page opens on its composer instead of the list, and the address loses
- * the word, so a reload stays where the person went. A session the address
- * names (`#id`) is the one it opens on.
+ * The address the page opens on: one that names a session (`#id`) opens on it,
+ * and every other opens on a new session's composer, since the first thing the
+ * chat is for is a chat. `?new` — what a home screen opens — asks for the same
+ * composer and takes the caret there, and the address loses the word, so a
+ * reload stays where the person went.
  */
-function openNewSessionAsked() {
+function openAskedSession() {
   const url = new URL(location.href);
+  const asked = url.searchParams.has('new');
 
-  if (!url.searchParams.has('new')) return;
-
-  url.searchParams.delete('new');
-  history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+  if (asked) {
+    url.searchParams.delete('new');
+    history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+  }
 
   if (wantedSession) return;
 
   sidebarView.showConversation();
-  dom.draft.focus({ preventScroll: true });
+  if (asked) dom.draft.focus({ preventScroll: true });
 }
 
 async function boot() {
@@ -1626,7 +1683,7 @@ async function boot() {
   paletteView.setCommands(bridge.commands);
   drafts.load(bridge.draftLimit);
 
-  openNewSessionAsked();
+  openAskedSession();
 
   // A page that opens on no session opens on the draft written for a new one.
   if (!wantedSession) {

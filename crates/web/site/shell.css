@@ -188,6 +188,14 @@ main {
 #sidebar > .head .mark { width: 32px; height: 32px; margin: 0 4px 0 1px; }
 .wordmark { font: 400 var(--lv-pixel-size)/1 var(--lv-font-pixel); letter-spacing: 0; white-space: nowrap; }
 
+/* The mark and the wordmark stand together as one thing: a control where the
+   pane is the page (`app.css` gives it a thumb's height there), and the pane's
+   own identity where both panes show, where it is inert and draws no box of its
+   own. The pair asks for no air, so the head is drawn where it always was. */
+#sidebar-home { display: flex; align-items: center; color: inherit; }
+/* Inert there: the pointer finds the pane's own ground, not a control's hand. */
+#sidebar-home[inert] { cursor: default; }
+
 /* A plain control: one target square, its icon centred, the ink under the
    pointer. What a control fills, and how its word is set, belongs to the sheet
    that owns the control. It stands `--lv-inset` inside a corner of

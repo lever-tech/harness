@@ -552,6 +552,16 @@ export class TranscriptView {
   }
 
   /**
+   * Where a conversation is read again when the page shows it once more: the
+   * tail it was following, or the place it was left at, from the draft's own
+   * record of the session.
+   */
+  restoreReading(entry) {
+    this.followTail = entry ? entry.followTail : true;
+    this.pendingScrollTop = entry && !entry.followTail && typeof entry.scrollTop === 'number' ? entry.scrollTop : null;
+  }
+
+  /**
    * After a fold or the ledger opens or closes under the reader: one who was
    * at the tail keeps it, since what they opened is what is newest, and the
    * way back to it follows what now shows.
