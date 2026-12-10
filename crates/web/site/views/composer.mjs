@@ -660,11 +660,14 @@ export class ComposerView {
     this.renderApproval(question, approvalHadFocus, !prevQuestion && question !== null, rest);
     this.renderNotes(state, selected, refusalText, online);
 
-    const phaseText = selected ? retryLabel || state.phase?.label || '' : '';
+    // The first send of a new session makes it first: the row says so while the
+    // owner makes it, so a press that takes a round trip is answered visibly.
+    const making = !selected && state?.creating === true;
+    const phaseText = selected ? retryLabel || state.phase?.label || '' : (making ? 'making the session' : '');
 
     this.dom.phase.hidden = phaseText === '';
     setText(this.dom.phase, phaseText);
-    this.dom.phase.dataset.active = String(Boolean(selected && state.phase?.active));
+    this.dom.phase.dataset.active = String(Boolean((selected && state.phase?.active) || making));
 
     // A file is only taken by a stream that is up. With no session shown it
     // is held here, and goes up once the first send has made one.
