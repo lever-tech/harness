@@ -469,7 +469,10 @@ export class ComposerView {
     if (key !== this.mentionKey || this.mentionEmpty) {
       const frag = document.createDocumentFragment();
 
-      this.mentionMatches.forEach((file, index) => {
+      // Drawn bottom up, as the palette is: the first match sits on the
+      // draft, where the eye already is, and the rest climb away from it.
+      for (let index = this.mentionMatches.length - 1; index >= 0; index -= 1) {
+        const file = this.mentionMatches[index];
         const li = document.createElement('li');
         const name = document.createElement('span');
         const about = document.createElement('span');
@@ -484,7 +487,7 @@ export class ComposerView {
         about.textContent = String(file?.about ?? '');
         li.append(name, about);
         frag.append(li);
-      });
+      }
 
       this.mentionKey = key;
       this.mentionEmpty = false;
@@ -494,11 +497,16 @@ export class ComposerView {
     list.hidden = false;
     this.dom.draft.setAttribute('aria-controls', 'mention-list');
 
-    for (const [index, item] of [...list.children].entries()) {
-      item.setAttribute('aria-selected', String(index === this.mentionIndex));
+    // The rows are drawn bottom up: the one a row is stands on its own
+    // `data-mention`, never on where it happens to sit in the list.
+    for (const item of list.children) {
+      item.setAttribute(
+        'aria-selected',
+        String(item.dataset.mention === String(this.mentionIndex)),
+      );
     }
 
-    const active = list.children[this.mentionIndex];
+    const active = list.querySelector(`[data-mention="${this.mentionIndex}"]`);
 
     if (active) this.dom.draft.setAttribute('aria-activedescendant', active.id);
   }
@@ -528,7 +536,9 @@ export class ComposerView {
 
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      const step = event.key === 'ArrowDown' ? 1 : this.mentionMatches.length - 1;
+      // The list reads upward from the draft, as the palette does: up is
+      // the next match.
+      const step = event.key === 'ArrowUp' ? 1 : this.mentionMatches.length - 1;
 
       this.mentionIndex = (this.mentionIndex + step) % this.mentionMatches.length;
       this.paintMentions();

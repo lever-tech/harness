@@ -340,10 +340,20 @@ fn a_press_on_a_chevron_folds_a_row_and_a_press_on_the_row_shows_the_session() {
     );
     press(&mut app, control('s'));
 
-    // The chevron stands in the first two columns of a row that has one.
+    // A branch opens closed: the chevron stands in the first two columns of
+    // a row that has one, and opens what it holds.
     let parent = row(&mut app, "other");
     assert!(point(&mut app, MouseKind::Press, 0, parent).is_empty());
     assert_eq!(app.focus(), Focus::Menu);
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▾ other") && screen.contains("helper"),
+        "{screen}"
+    );
+
+    // The same press closes it again, over what it holds.
+    let parent = row(&mut app, "other");
+    assert!(point(&mut app, MouseKind::Press, 0, parent).is_empty());
     let screen = text(&mut app);
     assert!(
         screen.contains("▸ other") && !screen.contains("helper"),

@@ -341,7 +341,14 @@ impl App {
                     })
                     .collect();
 
-                listed("effort", items)
+                // The menu opens on what the session has now, wherever the
+                // offer stands it.
+                let mut stage = listed("effort", items);
+                if let Some(place) = offered.iter().position(|effort| *effort == now) {
+                    stage.menu.opens_on(place);
+                }
+
+                stage
             }
 
             // What the grant holds of the tool, each as it is now. With
@@ -712,6 +719,9 @@ impl App {
         };
 
         let pending = pending.filter(|&next| next != now);
+        let place = (!now.is_empty())
+            .then(|| profiles.iter().position(|name| name == now))
+            .flatten();
         let items = profiles
             .into_iter()
             .map(|name| {
@@ -727,6 +737,10 @@ impl App {
             })
             .collect();
 
+        // The list opens on the profile the session has now.
+        if let Some(place) = place {
+            stage.menu.opens_on(place);
+        }
         stage.menu.relist(
             items,
             |a, b| matches!((a, b), (Choice::Profile(a), Choice::Profile(b)) if a == b),

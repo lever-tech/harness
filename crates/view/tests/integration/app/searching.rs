@@ -11,15 +11,16 @@ fn a_line_is_found_by_its_words_and_gone_to() {
     assert_eq!(app.focus(), Focus::Menu);
     assert!(border(&mut app).starts_with("─ search ─"));
 
-    // The latest block first, and a block's lines in their order.
+    // The latest block against the query, a block's lines in their order,
+    // and the ones before climbing away above.
     assert_eq!(
         listed(&mut app),
         [
-            "answer  second",
-            "you     two",
-            "you     lines",
-            "answer  first",
             "you     one",
+            "answer  first",
+            "you     lines",
+            "you     two",
+            "answer  second",
         ]
     );
 
@@ -233,7 +234,7 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
     let (tag, before) = read(&press(&mut app, control('r'))).expect("the rest is asked for");
     assert_eq!(before, 4);
     assert!(border(&mut app).starts_with("─ search · reading back, at record 4 ─"));
-    assert_eq!(listed(&mut app), ["answer  second", "you     two"]);
+    assert_eq!(listed(&mut app), ["you     two", "answer  second"]);
 
     // What is typed meanwhile stays, and the list grows under it.
     kind(&mut app, "you");
