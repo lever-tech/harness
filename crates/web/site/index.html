@@ -21,7 +21,7 @@
 <script type="module" src="web.mjs"></script>
 </head>
 <body>
-<div id="app" data-view="roster" data-fold="open" data-connection="offline">
+<div id="app" data-view="conversation" data-fold="open" data-connection="offline">
 
   <!-- The pane's edge, and the strip that pulls it. It stands outside both
        panes, before them, so its hit area can lie where the frame says the
@@ -32,8 +32,13 @@
 
   <aside id="sidebar" aria-label="Sessions">
     <div class="head">
-      <svg class="mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/></svg>
-      <span class="wordmark">lever harness</span>
+      <!-- The mark and the wordmark are the way back to the conversation where
+           the pane is the page; on a wide frame the same pair is the pane's
+           identity and not a control. -->
+      <button class="home" id="sidebar-home" type="button" inert aria-label="conversation">
+        <svg class="mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/></svg>
+        <span class="wordmark">lever harness</span>
+      </button>
       <span class="grow"></span>
       <!-- The phone's way to the commands: the pane's head is the page there,
            and the pane beside it is gone. Every other frame asks the chat's
@@ -164,7 +169,7 @@
           <ul class="mentions" id="mention-list" role="listbox" aria-label="files" hidden></ul>
 
           <form id="composer">
-            <label for="draft" class="sr-only">Prompt</label>
+            <label for="draft" class="sr-only">prompt</label>
             <textarea id="draft" rows="1" spellcheck="true" placeholder="Reply" readonly></textarea>
           </form>
 
@@ -176,7 +181,9 @@
                 <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9"/></svg>
               </button>
               <input id="file-upload" type="file" multiple hidden>
-              <button class="chip" id="settings-chip" type="button" hidden>
+              <!-- The chip's words are what the session runs on and at; its name
+                   is what pressing it opens, for whoever cannot see it. -->
+              <button class="chip" id="settings-chip" type="button" aria-label="settings" title="settings" hidden>
                 <span id="chip-profile"></span><span id="chip-effort"></span>
               </button>
               <span class="ctx" id="context" hidden></span>

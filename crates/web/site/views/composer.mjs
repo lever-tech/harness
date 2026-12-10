@@ -36,6 +36,9 @@ export class ComposerView {
     this.fatal = false;
     this.noSlot = false;
     this.loadable = [];
+    // Whether the profile's files were read at all: read and none is a page
+    // that has nothing to mention, which is not the same as not read yet.
+    this.loadableKnown = false;
     this.lastValid = { text: '', start: 0, end: 0 };
     this.mentionMatches = [];
     this.mentionRange = null;
@@ -409,6 +412,13 @@ export class ComposerView {
       return;
     }
 
+    // A profile whose files are read and hold none has nothing to mention: the
+    // list stays away rather than opening on one row that cannot be taken.
+    if (this.loadableKnown && this.loadable.length === 0) {
+      this.hideMentions();
+      return;
+    }
+
     const query = range.query.toLowerCase();
     const matches = [];
 
@@ -610,6 +620,7 @@ export class ComposerView {
       : online && !state?.creating && !opening;
     this.uploading = selected ? state.uploading === true : false;
     this.loadable = selected && Array.isArray(state.loadable) ? state.loadable : [];
+    this.loadableKnown = Boolean(selected) && state?.loadable_known === true;
     this.offers = {
       stop: Boolean(selected && state.stop_token),
       steer: Boolean(selected && state.can_steer),
@@ -649,11 +660,14 @@ export class ComposerView {
     this.renderApproval(question, approvalHadFocus, !prevQuestion && question !== null, rest);
     this.renderNotes(state, selected, refusalText, online);
 
-    const phaseText = selected ? retryLabel || state.phase?.label || '' : '';
+    // The first send of a new session makes it first: the row says so while the
+    // owner makes it, so a press that takes a round trip is answered visibly.
+    const making = !selected && state?.creating === true;
+    const phaseText = selected ? retryLabel || state.phase?.label || '' : (making ? 'making the session' : '');
 
     this.dom.phase.hidden = phaseText === '';
     setText(this.dom.phase, phaseText);
-    this.dom.phase.dataset.active = String(Boolean(selected && state.phase?.active));
+    this.dom.phase.dataset.active = String(Boolean((selected && state.phase?.active) || making));
 
     // A file is only taken by a stream that is up. With no session shown it
     // is held here, and goes up once the first send has made one.
@@ -812,12 +826,19 @@ export class ComposerView {
   /**
    * What the session runs on and at, as one chip: its profile and effort,
    * each with what a mid-turn change staged (`→ next`). A click opens the
-   * palette at them.
+   * palette at them. A setting the person cannot change is no readout: one
+   * profile is the only one there is, and one effort is what the session runs
+   * at whatever the menu says. A list not yet read is not a fact either way,
+   * and its word stands as it did.
    */
   renderSettings(state) {
     const settings = state?.settings ?? null;
-    const profile = word(settings?.profile);
-    const effort = word(settings?.effort);
+    const profiles = state?.profiles;
+    const efforts = settings?.efforts;
+    const manyProfiles = !Array.isArray(profiles) || profiles.length > 1;
+    const manyEfforts = !Array.isArray(efforts) || efforts.length > 1;
+    const profile = manyProfiles ? word(settings?.profile) : '';
+    const effort = manyEfforts ? word(settings?.effort) : '';
 
     setText(this.dom.chipProfile, profile);
     setText(this.dom.chipEffort, effort);

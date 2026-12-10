@@ -15,6 +15,12 @@ const GLOBAL = new Set(['before', 'profile', 'effort', 'shell']);
 const FIRST = ['zoom', 'effort', 'profile', 'appearance', 'rewind', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
 
 /**
+ * The two words one row can carry: the sidebar's fold is named by what pressing
+ * it does now, and both words are the same row in this order.
+ */
+const RANK_NAME = { 'unfold sidebar': 'fold sidebar' };
+
+/**
  * What the palette does not offer, whatever the server keeps: the clear ground
  * is a desktop host's, whose window draws the page over its own wallpaper. A
  * browser tab has nothing behind the page, so a clear ground there is a hole
@@ -23,6 +29,29 @@ const FIRST = ['zoom', 'effort', 'profile', 'appearance', 'rewind', 'compact', '
  * already holds is still listed, so the row that is `now` is never lost.
  */
 const NOT_OFFERED = { ground: new Set(['clear']) };
+
+/**
+ * The palette commands the coordinator says cannot act now, by name. A state
+ * without the field — a page and an owner that do not know each other's fields
+ * — hides nothing: a row is never lost to a fact not yet stated.
+ */
+function inertNames(state) {
+  return new Set(Array.isArray(state?.inert) ? state.inert : []);
+}
+
+/**
+ * The values one setting offers: what the server says there is, less the ones
+ * this page is never given to choose. A value the server already holds is still
+ * listed, so the row that is `now` is never lost.
+ */
+function offered(setting, values) {
+  const held = values[setting.key] ?? '';
+  const off = NOT_OFFERED[setting.key] ?? null;
+
+  if (off === null) return setting.values ?? [];
+
+  return (setting.values ?? []).filter((value) => value === held || !off.has(value));
+}
 
 /**
  * A choice's label as its columns: the coordinator marks the one the session
@@ -83,10 +112,7 @@ export class PaletteView {
     this.back.className = 'path-back';
     this.back.textContent = 'commands ›';
     this.back.hidden = true;
-    this.back.addEventListener('click', () => {
-      if (this.setting !== null) this.openSetting(null);
-      else this.open(null, 'commands');
-    });
+    this.back.addEventListener('click', () => this.backOut());
     this.dom.paletteHeading.before(this.back);
 
     // The three ways to the same list: the pane's head where a pointer is, the
@@ -111,9 +137,7 @@ export class PaletteView {
 
       if (event.key === 'Escape') {
         event.preventDefault();
-        if (this.setting !== null) this.openSetting(null);
-        else if (this.backTo !== null) this.open(null, this.backTo);
-        else this.close();
+        this.backOut();
         return;
       }
 
@@ -201,22 +225,28 @@ export class PaletteView {
     this.previewRow(null);
   }
 
-  /** Opens at `mode`; an `ask` of the coordinator's opens at what it asks. */
-  open(ask = null, mode = ask ? 'ask' : 'commands') {
+  /**
+   * Opens at `mode`; an `ask` of the coordinator's opens at what it asks.
+   * `back` is where Escape goes, where the caller knows: a list a chosen row
+   * opens is reached from the list it was chosen in, and one the page opened on
+   * its own (the chip, a rewind's word) has nothing behind it and closes.
+   */
+  open(ask = null, mode = ask ? 'ask' : 'commands', back = undefined) {
     // A list reached from another is not the walk that was showing a value.
     this.previewEnd();
-    if (!this.isOpen()) {
+
+    const opened = this.isOpen();
+
+    if (!opened) {
       this.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      // A list a chosen command opens is reached from the commands, and Escape
-      // there goes back to them; one the page opened on its own (the chip, a
-      // rewind's word) has nothing behind it and closes.
-      this.backTo = this.pendingBack;
-      this.pendingBack = null;
-    } else if (mode !== 'commands' && this.mode === 'commands') {
-      this.backTo = 'commands';
     }
 
-    if (mode === 'commands') this.backTo = null;
+    if (back !== undefined) this.backTo = back;
+    else if (mode === 'commands') this.backTo = null;
+    else if (opened && mode !== this.mode) this.backTo = this.mode;
+    else if (!opened) this.backTo = this.pendingBack;
+
+    this.pendingBack = null;
 
     this.mode = mode;
     this.ask = ask;
@@ -247,6 +277,16 @@ export class PaletteView {
     }
 
     this.dom.paletteQuery.focus();
+  }
+
+  /**
+   * One step out: a setting's values to its settings, a list to the one it was
+   * reached from, and the top of that path closes the palette.
+   */
+  backOut() {
+    if (this.setting !== null) this.openSetting(null);
+    else if (this.backTo !== null) this.open(null, this.backTo, null);
+    else this.close();
   }
 
   /** Whether the open ask takes a text, typed in the filter. */
@@ -291,6 +331,22 @@ export class PaletteView {
   }
 
   /**
+   * The chip's list: the settings themselves, or — where exactly one of them
+   * can change — that setting's values, since a list of one row is not a list
+   * and the one setting there is is one press nearer.
+   */
+  openSettings() {
+    const rows = this.settingRows();
+
+    if (rows.length === 1) {
+      rows[0].act();
+      return;
+    }
+
+    this.open(null, 'settings');
+  }
+
+  /**
    * Lists one setting's values, or the settings themselves where `key` is
    * null. Nothing new is opened: the palette is where a setting is changed,
    * and this is where it says which of its values it has.
@@ -319,20 +375,16 @@ export class PaletteView {
   }
 
   /**
-   * Names the list, and keeps the way back to the commands it was reached
-   * from beside that name: `commands › effort`, the first part a control.
+   * Names the list, and keeps the way back to the list it was reached from
+   * beside that name: `settings › effort`, the first part a control.
    */
   paintHeading() {
     const name = this.heading();
+    const back = this.setting !== null ? 'appearance' : this.backTo;
 
     setText(this.dom.paletteHeading, name);
-    if (this.setting !== null) {
-      setText(this.back, 'appearance ›');
-      this.back.hidden = false;
-    } else {
-      setText(this.back, 'commands ›');
-      this.back.hidden = !(this.backTo === 'commands' && name !== '');
-    }
+    setText(this.back, back === null ? '' : `${back} ›`);
+    this.back.hidden = back === null || name === '';
   }
 
   /** Keeps Tab inside the palette: the page behind it is not what is open. */
@@ -410,64 +462,30 @@ export class PaletteView {
       );
     }
 
-    if (this.mode === 'settings') {
-      // One row per shell, saying what its commands run through: where a
-      // change staged it will run them from the next request, with `next` for
-      // that. Choosing one opens the ask with the shell already named.
-      const shells = (state?.settings?.shells ?? []).map((shell) =>
-        item(shell.name, () => this.run('shell', `${shell.name} `), {
-          now: shell.next ? 'next' : '',
-          about: shell.next ?? shell.now,
-        }),
-      );
-
-      return [
-        item('profile', () => this.run('profile', null), { now: state?.settings?.profile?.now ?? '', about: 'the model and its tools' }),
-        item('effort', () => this.run('effort', null), { now: state?.settings?.effort?.now ?? '', about: 'how hard the model thinks' }),
-        ...shells,
-      ];
-    }
+    if (this.mode === 'settings') return this.settingRows();
 
     if (this.mode === 'appearance') {
       // One row a setting, from what the server says there is: the menu cannot
       // drift from the settings the server keeps, since it is made of them.
       const preferences = this.handlers.preferences();
 
-      if (!preferences) {
-        return [
-          item('appearance', () => {}, {
-            about: 'this server did not say what it keeps',
-          }),
-        ];
-      }
+      if (!preferences) return [];
+
+      if (this.setting === null) return this.appearanceRows();
 
       const schema = preferences.schema ?? [];
       const values = preferences.values ?? {};
+      const setting = schema.find((row) => row.key === this.setting);
 
-      if (this.setting !== null) {
-        const setting = schema.find((row) => row.key === this.setting);
+      if (!setting) return [];
 
-        if (!setting) return [];
+      const held = values[setting.key] ?? '';
 
-        const held = values[setting.key] ?? '';
-        const off = NOT_OFFERED[setting.key] ?? null;
-        const choices = off === null
-          ? setting.values ?? []
-          : (setting.values ?? []).filter((value) => value === held || !off.has(value));
-
-        return choices.map((value) =>
-          item(value, () => this.handlers.onPreference(setting.key, value), {
-            now: held === value ? 'now' : '',
-            about: setting.default === value ? 'the default' : '',
-            preview: { key: setting.key, value },
-          }),
-        );
-      }
-
-      return schema.map((setting) =>
-        item(setting.key, () => this.openSetting(setting.key), {
-          now: values[setting.key] ?? setting.default ?? '',
-          about: setting.about ?? '',
+      return offered(setting, values).map((value) =>
+        item(value, () => this.handlers.onPreference(setting.key, value), {
+          now: held === value ? 'now' : '',
+          about: setting.default === value ? 'the default' : '',
+          preview: { key: setting.key, value },
         }),
       );
     }
@@ -476,13 +494,76 @@ export class PaletteView {
   }
 
   /**
+   * The settings list: the profile, the effort, and one row per shell, saying
+   * what its commands run through — where a change staged it will run them
+   * from the next request, with `next` for that. A row the coordinator says
+   * cannot act is not listed, and neither is a shell whose `where` would run it
+   * in the place it already runs: naming it changes nothing.
+   */
+  settingRows() {
+    const state = this.state;
+    const inert = inertNames(state);
+    const shells = state?.settings?.shells ?? [];
+    const listed = shells.filter((shell) => shell.moves !== false);
+    // A row's name in the ask says which shell the row was; one shell needs no
+    // saying, and the field is left empty for what it is the field takes.
+    const named = shells.length > 1;
+    const rows = [
+      item('profile', () => this.run('profile', null), { now: state?.settings?.profile?.now ?? '', about: 'the model and its tools' }),
+      item('effort', () => this.run('effort', null), { now: state?.settings?.effort?.now ?? '', about: 'how hard the model thinks' }),
+      ...listed.map((shell) =>
+        item(shell.name, () => this.run('shell', named ? `${shell.name} ` : null), {
+          now: shell.next ? 'next' : '',
+          about: shell.next ?? shell.now ?? '',
+        }),
+      ),
+    ];
+
+    return rows.filter((row) => !inert.has(row.name));
+  }
+
+  /**
+   * The `appearance` list: one row a setting that has more than one value to
+   * take. A setting with one value cannot change and is not a row, and a server
+   * that said nothing of what it keeps has no list at all.
+   */
+  appearanceRows() {
+    const preferences = this.handlers.preferences();
+
+    if (!preferences) return [];
+
+    const schema = preferences.schema ?? [];
+    const values = preferences.values ?? {};
+
+    return schema
+      .filter((setting) => offered(setting, values).length > 1)
+      .map((setting) =>
+        item(setting.key, () => this.openSetting(setting.key), {
+          now: values[setting.key] ?? setting.default ?? '',
+          about: setting.about ?? '',
+        }),
+      );
+  }
+
+  /**
    * The commands that apply now, the ones reached for most first: the
    * coordinator's, then the page's own, each once. What cannot run here (a
-   * stop with no turn, a session's command with no session) is not listed.
+   * stop with no turn, a session's command with no session, a command the
+   * coordinator says is inert) is not listed, and neither is a row that would
+   * step between fewer than two sessions or prompts, or fold what is already
+   * folded.
    */
   commandRows() {
     const state = this.state;
     const session = Boolean(state?.selected);
+    const inert = inertNames(state);
+    // One session is the one on screen already, and one prompt is where the
+    // page already stands: a step between them moves nothing. An absent list is
+    // not a fact, and the rows stand as they did.
+    const sessions = Array.isArray(state?.sessions) ? state.sessions.length : null;
+    const several = sessions === null || sessions > 1;
+    const prompts = this.handlers.promptCount();
+    const folds = this.handlers.foldCounts();
     const now = {
       zoom: session ? state.zoom : '',
       effort: state?.settings?.effort?.now ?? '',
@@ -494,29 +575,51 @@ export class PaletteView {
       withdraw: session && this.handlers.hasQueued(),
     };
     const rows = this.commands
-      .filter(([name]) => (session || GLOBAL.has(name)) && (applies[name] ?? true))
+      .filter(([name]) => (session || GLOBAL.has(name)) && (applies[name] ?? true) && !inert.has(name))
       .map(([name, about]) => item(name, () => this.run(name, null), { now: now[name] ?? '', about }));
     const named = new Set(rows.map((row) => row.name));
-    const own = [
-      item('appearance', () => this.open(null, 'appearance'), { now: this.handlers.themeNow(), about: 'how a session is titled, the colours, the ground, the frame' }),
-      item('go to session', () => this.open(null, 'sessions'), { about: 'every session, in the order it is listed' }),
-      item('new session', () => this.handlers.onNewSession(), { about: 'a session of the default profile' }),
-      item('next session', () => this.handlers.onStepSession('next'), { about: 'the next session the list ranks, wrapping', key: 'alt+↓' }),
-      item('previous session', () => this.handlers.onStepSession('prev'), { about: 'the one above it, wrapping', key: 'alt+↑' }),
-    ];
+    const own = [];
 
-    if (session) {
+    // A server that said nothing of what it keeps, or keeps nothing this page
+    // may choose between, has no settings list to open.
+    if (this.handlers.preferences() !== null && this.appearanceRows().length > 0) {
+      own.push(item('appearance', () => this.open(null, 'appearance'), { now: this.handlers.themeNow(), about: 'how a session is titled, the colours, the ground, the frame' }));
+    }
+
+    if (several) {
       own.push(
-        item('next prompt', () => this.handlers.onNextPrompt(), { about: 'the prompt after this one', key: 'alt+shift+↓' }),
-        item('previous prompt', () => this.handlers.onPreviousPrompt(), { about: 'the prompt before this one', key: 'alt+shift+↑' }),
-        item('fold all', () => this.handlers.onFoldAll(), { about: 'close every fold on the page' }),
-        item('unfold all', () => this.handlers.onUnfoldAll(), { about: 'open every fold on the page' }),
+        item('go to session', () => this.open(null, 'sessions'), { about: 'every session, in the order it is listed' }),
+        item('next session', () => this.handlers.onStepSession('next'), { about: 'the next session the list ranks, wrapping', key: 'alt+↓' }),
+        item('previous session', () => this.handlers.onStepSession('prev'), { about: 'the one above it, wrapping', key: 'alt+↑' }),
       );
     }
 
-    // The sidebar folds only where it stands beside the page.
+    own.push(item('new session', () => this.handlers.onNewSession(), { about: 'a session of the default profile' }));
+
+    if (session && prompts > 1) {
+      own.push(
+        item('next prompt', () => this.handlers.onNextPrompt(), { about: 'the prompt after this one', key: 'alt+shift+↓' }),
+        item('previous prompt', () => this.handlers.onPreviousPrompt(), { about: 'the prompt before this one', key: 'alt+shift+↑' }),
+      );
+    }
+
+    if (session && folds.open > 0) {
+      own.push(item('fold all', () => this.handlers.onFoldAll(), { about: 'close every fold on the page' }));
+    }
+
+    if (session && folds.closed > 0) {
+      own.push(item('unfold all', () => this.handlers.onUnfoldAll(), { about: 'open every fold on the page' }));
+    }
+
+    // The sidebar folds only where it stands beside the page, and the row is
+    // named by what pressing it does now.
     if (!NARROW.matches) {
-      own.push(item('fold sidebar', () => this.handlers.onFoldSidebar(), { about: 'the page edge to edge', key: 'ctrl+b' }));
+      const folded = this.handlers.folded();
+
+      own.push(item(folded ? 'unfold sidebar' : 'fold sidebar', () => this.handlers.onFoldSidebar(), {
+        about: folded ? 'the sessions beside the page' : 'the page edge to edge',
+        key: 'ctrl+b',
+      }));
     }
 
     if (this.handlers.onStats) {
@@ -544,9 +647,9 @@ export class PaletteView {
       own.push(item('notifications', () => this.handlers.onNotifications(), { now: 'off', about: 'tell me when a session asks' }));
     }
 
-    const all = [...rows, ...own.filter((row) => !named.has(row.name))];
+    const all = [...rows, ...own.filter((row) => !named.has(row.name) && !inert.has(row.name))];
     const rank = (row) => {
-      const at = FIRST.indexOf(row.name);
+      const at = FIRST.indexOf(RANK_NAME[row.name] ?? row.name);
 
       return at < 0 ? FIRST.length : at;
     };
@@ -630,12 +733,15 @@ export class PaletteView {
     li.dataset.index = String(index);
     li.setAttribute('role', 'option');
     if (entry.state) li.dataset.state = entry.state;
+    // A row's about is cut at its column's edge: the whole of what it says is
+    // the row's own title, so a launcher line is read by resting on it.
+    if (entry.about) li.title = entry.about;
 
     for (const [cls, text] of [['name', entry.name], ['now', entry.now], ['about', entry.about], ['key', entry.key]]) {
       const span = document.createElement('span');
 
       span.className = cls;
-      span.textContent = text;
+      span.textContent = text ?? '';
       li.append(span);
     }
 
@@ -689,18 +795,19 @@ export class PaletteView {
 
     if (entry === null) return;
 
-    const fromCommands = this.mode === 'commands';
-    const opensSetting = this.mode === 'appearance' && this.setting === null && this.handlers.preferences() != null;
+    const from = this.mode;
+    const fromCommands = from === 'commands';
+    const opensSetting = from === 'appearance' && this.setting === null && this.handlers.preferences() != null;
     const opensList =
       (fromCommands && (entry.name === 'appearance' || entry.name === 'go to session')) ||
       opensSetting;
     const kept = entry.preview ?? null;
 
     if (!opensList) this.close();
-    // Whatever this row opens is reached from the commands, where that is
-    // where it was chosen. It runs before it returns, so the open that follows
-    // is the one that reads this.
-    this.pendingBack = fromCommands ? 'commands' : null;
+    // Whatever this row opens is reached from the list it was chosen in, and
+    // Escape there comes back to it. It runs before it returns, so the open
+    // that follows is the one that reads this.
+    this.pendingBack = from;
     entry.act();
     this.pendingBack = null;
     // The row taken is the person's: the page keeps drawing it while the owner
