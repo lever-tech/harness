@@ -198,7 +198,8 @@ fn a_keymap_set_on_the_app_binds_a_key_that_was_not_bound() {
         },
     );
 
-    assert!(text(&mut app).contains("every output and thought"));
+    // One press from the level a client opens at: the one that names calls.
+    assert!(text(&mut app).contains("steps: a line for each call"));
 }
 
 #[test]
@@ -213,7 +214,7 @@ fn an_edited_draft_comes_back_to_the_composer() {
 
 #[test]
 fn context_command_fetches_context_opens_editor_and_applies_edit() {
-    let mut app = following();
+    let mut app = talked();
     kind(&mut app, "/context");
     let intents = enter(&mut app);
     let tag = match &intents[..] {
@@ -276,7 +277,7 @@ fn context_command_fetches_context_opens_editor_and_applies_edit() {
 
 #[test]
 fn context_command_refuses_when_empty_cancelled_or_offline() {
-    let mut app = following();
+    let mut app = talked();
 
     kind(&mut app, "/context");
     let intents = enter(&mut app);

@@ -7,6 +7,7 @@ pub mod markdown;
 pub mod source;
 pub mod theme;
 pub mod width;
+pub mod zoom;
 
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use line::Line;

@@ -5,7 +5,7 @@ use super::App;
 use crate::{
     command::{Action, Focus},
     composer_paint::left_room,
-    page::{self, Zoom, lines::live::Live},
+    page::{self, lines::live::Live},
 };
 use lh_front::{
     Line,
@@ -175,7 +175,7 @@ impl App {
         let pending = &self.view.mirror.runtime.pending;
 
         let says = |part: &Part| match part {
-            Part::Zoom => (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
+            Part::Zoom => (self.zoom != self.usual).then(|| self.zoom.name().to_owned()),
             Part::Profile => crate::profile_status(&self.view.mirror),
             Part::Model => (!glance.model.is_empty()).then(|| glance.model.clone()),
             Part::Effort => crate::effort_status(&self.view.mirror),

@@ -10,6 +10,7 @@ use super::sessions::{at, brief, known};
 use super::*;
 use lh_core::usage::UsageTotal;
 use lh_session::protocol::Runtime;
+use lh_view::page::Zoom;
 use std::collections::BTreeSet;
 
 /// The glyphs of `row` that no word or number carries: what a border spends
@@ -37,6 +38,17 @@ fn edge(app: &mut App) -> String {
     assert_eq!(rows.last().map(String::as_str), Some(""), "an empty draft");
 
     rows[at].trim_end().to_owned()
+}
+
+/// The level the border's right names, where it names one. Its word is the
+/// last on the row, ahead of the rule that closes it.
+fn named(app: &mut App) -> Option<Zoom> {
+    let row = border(app);
+    let row = row.trim_end_matches(['─', ' ']);
+
+    [Zoom::Story, Zoom::Steps, Zoom::All]
+        .into_iter()
+        .find(|level| row.ends_with(level.name()))
 }
 
 /// A brief that spent `usd` on priced responses.
@@ -166,4 +178,44 @@ fn the_frame_is_a_rule_and_a_space_at_each_end_and_gives_way_to_the_text() {
     );
     let row = app.screen(0).lines[16].text();
     assert_eq!(row, "root $1.24 ──── fake max");
+}
+
+/// The zoom a client was opened at by its own file is the level the border
+/// keeps silent about: it says a level only once the person has moved off it,
+/// and falls silent again when they come back around.
+#[test]
+fn a_zoom_says_itself_only_off_the_level_the_client_opened_at() {
+    let mut app = following();
+    app.set_zoom(Zoom::Steps);
+
+    // Here is where this client opened: nothing to say.
+    assert_eq!(named(&mut app), None);
+
+    press(&mut app, control('t'));
+    assert_eq!(named(&mut app), Some(Zoom::All));
+
+    press(&mut app, control('t'));
+    assert_eq!(named(&mut app), Some(Zoom::Story));
+
+    // One more goes around back to the level the file chose.
+    press(&mut app, control('t'));
+    assert_eq!(named(&mut app), None);
+}
+
+/// A file that says no `zoom` opens at the story, which is therefore the
+/// level its border never names.
+#[test]
+fn a_zoom_says_nothing_at_the_level_a_file_with_no_zoom_opens_at() {
+    let mut app = following();
+
+    assert_eq!(named(&mut app), None);
+
+    press(&mut app, control('t'));
+    assert_eq!(named(&mut app), Some(Zoom::Steps));
+
+    press(&mut app, control('t'));
+    assert_eq!(named(&mut app), Some(Zoom::All));
+
+    press(&mut app, control('t'));
+    assert_eq!(named(&mut app), None);
 }
