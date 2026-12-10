@@ -3901,15 +3901,20 @@ fn the_settings_a_composer_offers_are_structured_and_every_effort_runs() {
     let away = page.act(json!({"type": "select", "session": null}));
     assert!(away["state"].get("settings").is_none());
 
-    // Every label a control offers is one `run effort` takes.
+    // Every label a control offers is one `run effort` takes, and the
+    // effort the session will run at is no change: it sends nothing.
     page.act(json!({"type": "select", "session": SESSION}));
     for effort in Effort::ALL {
         let label = effort.label();
         let answer = run(&mut page, "effort", Some(label));
         let set = sent(&answer, "set");
-        assert_eq!(set.len(), 1, "{label}");
-        assert_eq!(set[0]["effort"], label, "{label}");
+        let expected = usize::from(effort != Effort::High);
+        assert_eq!(set.len(), expected, "{label}");
         assert_eq!(Effort::parse(label), Some(effort), "{label}");
+
+        if let Some(set) = set.first() {
+            assert_eq!(set["effort"], label, "{label}");
+        }
     }
 }
 
@@ -4791,3 +4796,43 @@ fn an_owner_that_does_not_state_a_fact_leaves_the_command_offered() {
     assert_eq!(shells[0]["moves"], true, "{shells:?}");
 }
 
+#[test]
+fn an_effort_staged_for_the_next_request_is_what_a_choice_compares_with() {
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let mut page = Page::new();
+    reach_online(&mut page);
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                profile: "p".into(),
+                model: "m".into(),
+                effort: Some(Effort::High),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Runtime {
+                efforts: Some(vec![Effort::Low, Effort::High]),
+                defers_settings: true,
+                pending_settings: true,
+                pending: PendingGlance {
+                    effort: Some(Some(Effort::Low)),
+                    ..PendingGlance::default()
+                },
+                ..Default::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+
+    // The effort staged for the next request: choosing it again is no change.
+    let answer = run(&mut page, "effort", Some("low"));
+    assert!(lines(&answer).is_empty(), "{answer}");
+
+    // The effort in force: choosing it takes the staged change back.
+    let answer = run(&mut page, "effort", Some("high"));
+    assert_eq!(sent(&answer, "set")[0]["effort"], "high");
+}
