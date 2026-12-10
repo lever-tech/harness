@@ -52,6 +52,7 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
         timeout_s: shell.timeout_s.0,
         max_timeout_s: shell.max_timeout_s.0,
         output_bytes: shell.output_bytes.0 as usize,
+        moves: lh_host::config::moves(shell),
     };
     let machine = machine::Config {
         grant: root(config),

@@ -332,6 +332,12 @@ impl Coordinator {
             shells: (offer.shells.iter())
                 .map(|name| ShellOut {
                     name: name.clone(),
+                    // A profile not read now has said nothing of what its
+                    // shells take: the command is offered.
+                    moves: offer
+                        .moving_shells
+                        .as_ref()
+                        .is_none_or(|moving| moving.contains(name)),
                     runs: SettingOut {
                         now: self.fresh.shells.get(name).cloned(),
                         next: None,
@@ -787,6 +793,13 @@ fn shell_rows(mirror: &Mirror) -> Vec<ShellOut> {
 
             ShellOut {
                 name: shell.name.clone(),
+                // A session that has not said which of its shells take a
+                // target has said nothing to hide the command on.
+                moves: mirror
+                    .runtime
+                    .moving_shells
+                    .as_ref()
+                    .is_none_or(|moving| moving.contains(&shell.name)),
                 runs: SettingOut {
                     now: Some(now),
                     next,

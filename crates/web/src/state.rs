@@ -286,6 +286,9 @@ pub struct SettingsOut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShellOut {
     pub name: String,
+    /// Whether naming a `where` changes where this shell runs: its record
+    /// takes a target. True where that is not known yet.
+    pub moves: bool,
     #[serde(flatten)]
     pub runs: SettingOut,
 }

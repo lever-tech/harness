@@ -50,6 +50,9 @@ pub fn error_words(error: &WireError) -> String {
         "NothingToContinue" => "nothing to go on with: the last answer was finished".into(),
         "NothingToRewind" => "that is where the session is".into(),
         "NothingToWarm" => "nothing to warm: the conversation has not begun".into(),
+        "ShellUnchangeable" => {
+            "that shell runs where its record says: a where changes nothing".into()
+        }
         _ => error.summary.clone(),
     }
 }

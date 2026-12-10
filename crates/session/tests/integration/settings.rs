@@ -1607,3 +1607,47 @@ fn runtime_defers_settings_matches_machine_deferral_across_stages() {
     assert!(session.machine.deadline().is_some());
     assert!(session.machine.runtime().defers_settings);
 }
+
+/// The shells a target moves are the profile's the session would run now, a
+/// switch of profile included.
+#[test]
+fn the_runtime_names_the_shells_a_target_moves_as_the_profile_now_is() {
+    use lh_session::machine::ShellLimits;
+
+    let mut session = Session::new(auto());
+    assert_eq!(
+        session.machine.runtime().moving_shells,
+        Some(Vec::<String>::new())
+    );
+
+    let mut profile = auto();
+    profile.shells = vec![
+        ShellLimits {
+            name: "shell".into(),
+            moves: true,
+            ..ShellLimits::default()
+        },
+        ShellLimits {
+            name: "box".into(),
+            ..ShellLimits::default()
+        },
+    ];
+
+    // Staged under a turn in flight: the shells the next request runs.
+    session.prompt("hello");
+    let _ = session.request();
+    let frame = session.machine.state().frame().unwrap().clone();
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("default".into()),
+            frame: Some(frame),
+            config: Some(profile),
+            ..SettingsChange::default()
+        },
+    );
+    assert_eq!(
+        session.machine.runtime().moving_shells,
+        Some(vec!["shell".to_owned()])
+    );
+}

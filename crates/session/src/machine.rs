@@ -97,6 +97,9 @@ pub struct ShellLimits {
     pub timeout_s: u32,
     pub max_timeout_s: u32,
     pub output_bytes: usize,
+    /// Whether the shell's record takes a target: naming a where moves where
+    /// its commands run, or changes nothing.
+    pub moves: bool,
 }
 
 impl Default for ShellLimits {
@@ -108,6 +111,7 @@ impl Default for ShellLimits {
             timeout_s: lh_core::argv::SHELL_TIMEOUT_S,
             max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
             output_bytes: lh_core::argv::SHELL_OUTPUT_BYTES as usize,
+            moves: false,
         }
     }
 }
@@ -516,6 +520,10 @@ impl Machine {
             .efforts
             .clone()
             .or_else(|| frame.map(|frame| frame.wire.efforts().to_vec()));
+        let moving_shells = (config.shells.iter())
+            .filter(|limits| limits.moves)
+            .map(|limits| limits.name.clone())
+            .collect();
         Runtime {
             ended: self.state.ended().cloned(),
             can_continue: self.is_idle() && self.resumable(),
@@ -526,6 +534,7 @@ impl Machine {
             pending_settings: self.settings_pending(),
             pending: self.pending_settings.glance(self.pending_compact.is_some()),
             efforts,
+            moving_shells: Some(moving_shells),
         }
     }
 
