@@ -819,6 +819,10 @@ summary:hover,
   main { grid-column: 1; }
   #app[data-view="roster"] main { display: none; }
   #sidebar > .head .fold, .corner { display: none !important; }
+  /* The mark and the wordmark are the way back to the conversation here, where
+     the sessions pane is the page: one target for a thumb, no corner of its
+     own. */
+  #sidebar-home { min-height: var(--lv-target); }
 
   /* The sessions pane reads from the bottom: newest nearest the thumb, then
      new session, then the mark and commands. Only the top level turns over:

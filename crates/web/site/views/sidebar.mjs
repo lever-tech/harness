@@ -134,6 +134,20 @@ export class SidebarView {
     this.dom.newSessionOpen.addEventListener('click', () => this.handlers.onNewSession());
     this.dom.newSessionCorner.addEventListener('click', () => this.handlers.onNewSession());
     this.dom.back.addEventListener('click', () => this.handlers.onBack());
+    this.dom.sidebarHome.addEventListener('click', () => {
+      if (NARROW.matches) this.handlers.onHome();
+    });
+
+    // The head's mark and wordmark are a control where the pane is the page and
+    // the pane's own identity where both panes show: inert takes the pair out
+    // of the tab order and the pointer's reach there, and it is drawn the same
+    // either way.
+    const syncHome = () => {
+      this.dom.sidebarHome.inert = !NARROW.matches;
+    };
+
+    NARROW.addEventListener('change', syncHome);
+    syncHome();
     this.dom.roster.addEventListener('keydown', (event) => this.moveFocus(event));
     this.dom.newSessionOpen.addEventListener('keydown', (event) => this.moveFocus(event));
 
@@ -660,11 +674,18 @@ export class SidebarView {
       asks === '' ? 'unfold the sidebar' : `unfold the sidebar, ${asking} asking`,
     );
 
+    // The tab is the session it shows, and the word of what that session wants
+    // of the person where it wants anything: a strip of tabs is then a list of
+    // what needs one. Written only where it changed, since a draw runs many
+    // times a second.
     const current = selected === null ? null : this.rows.get(selected);
     const title = current?.title.textContent ?? '';
-    const label = title ? `${title} · lever harness` : 'lever harness';
+    const attention = current?.row.dataset.state ?? '';
+    const word = WAITING_ATTENTION.has(attention) ? STATE_WORDS[attention] ?? '' : '';
+    const named = title === '' ? 'lever harness' : `${title}${word === '' ? '' : ` · ${word}`} · lever harness`;
+    const next = (waiting > 0 ? `(${waiting}) ` : '') + named;
 
-    document.title = (waiting > 0 ? `(${waiting}) ` : '') + label;
+    if (document.title !== next) document.title = next;
   }
 
   renderRecovery(state, refusals, drafts, sessions) {
