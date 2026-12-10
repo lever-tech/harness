@@ -709,6 +709,60 @@ summary:hover,
 .path:not(:empty) + .filter { padding-left: 8px; }
 .kept { padding: 0 8px; }
 
+/* ---- the stats dialog ----
+   The one surface that stands over the whole page. It is a plane in the brand's
+   inner corner, drawn opaque because words scroll beneath it, and every value
+   it uses is a token: the ground's own line round it, the two paint roles for
+   what is raised and what is under the pointer, and the app's two faces for its
+   words and its numbers. The backdrop is the ground, so a clear-ground host
+   dims the page with its own wallpaper. */
+.stats {
+  width: min(960px, 94vw);
+  max-width: 960px;
+  max-height: 90vh;
+  /* The reset takes the user agent's centring margin with every other one; a
+     modal's own place is that margin. */
+  margin: auto;
+  padding: 16px 18px;
+  border: 1px solid var(--lv-rule);
+  border-radius: var(--lv-r-inner);
+  background: var(--lv-pane);
+  color: var(--lv-body);
+  font: inherit;
+}
+/* A plane is opaque even over the clear ground, as the composer's plane is. */
+:root[data-ground="clear"] .stats { background: var(--lv-surface); }
+.stats::backdrop { background: var(--lv-ground); opacity: 0.72; }
+
+.stats-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.stats-title { color: var(--lv-ink); font-size: 15px; font-weight: 600; }
+.stats-close { height: var(--lv-target-plane); padding: 0 10px; border-radius: var(--lv-r-control); color: var(--lv-muted); }
+
+/* The two rows of choices and the filter stand apart by their own air: a
+   painted `|` between them is a third thing to read. */
+.stats-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 8px; }
+.stats-choices { display: flex; flex-wrap: wrap; gap: 4px; }
+.stats-choice { height: var(--lv-target-plane); padding: 0 9px; border-radius: var(--lv-r-control); color: var(--lv-muted); font-variant-numeric: tabular-nums; }
+.stats-close:hover, .stats-choice:hover { background: var(--lv-plane-hover); color: var(--lv-ink); }
+.stats-choice[data-active="true"], .stats-choice[data-active="true"]:hover { background: var(--lv-plane); color: var(--lv-ink); }
+.stats-filter { height: var(--lv-target-plane); min-width: 140px; padding: 0 8px; border-radius: var(--lv-r-control); background: var(--lv-plane); color: var(--lv-ink); }
+.stats-filter::placeholder { color: var(--lv-muted); }
+
+.stats-status { min-height: 18px; margin: 8px 0; color: var(--lv-muted); font-size: 12px; }
+.stats-body { max-height: 68vh; overflow: auto; }
+.stats-cards { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.stats-card { flex: 1; min-width: 140px; padding: 10px 12px; border: 1px solid var(--lv-rule); border-radius: var(--lv-r-inner); }
+.stats-card-label { color: var(--lv-muted); font-size: 11px; }
+.stats-card-value { margin-top: 3px; color: var(--lv-ink); font: 600 18px/1.3 var(--lv-font-mono); }
+.stats-card-sub { margin-top: 2px; color: var(--lv-muted); font-size: 11px; }
+.stats-empty { color: var(--lv-muted); }
+
+.stats-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.stats-head-cell { padding: 6px 8px; border-bottom: 1px solid var(--lv-rule); color: var(--lv-muted); font-size: 11px; font-weight: 400; text-align: right; white-space: nowrap; }
+.stats-cell { padding: 6px 8px; border-bottom: 1px solid var(--lv-rule); text-align: right; white-space: nowrap; }
+.stats-head-cell[data-num="false"], .stats-cell[data-num="false"] { text-align: left; }
+.stats-cell[data-num="true"] { font-family: var(--lv-font-mono); font-variant-numeric: tabular-nums; }
+
 /* Phone only: the connection when there is none, the sessions, and the
    commands, under the thumb. The row sits outside the pane, so the roster
    shows the connection too. */

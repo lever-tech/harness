@@ -233,7 +233,13 @@ impl App {
                 Choice::None,
             ),
         ];
-        for b in &report.buckets {
+        // One bucket is the summary said again: only a split of two or more
+        // says something the rows above do not.
+        let buckets = match report.buckets.len() > 1 {
+            true => report.buckets.as_slice(),
+            false => &[],
+        };
+        for b in buckets {
             let detail = format!(
                 "{} reqs · {} tok ({:.1}%) · cache {:.1}% · ttft {} · dec {}",
                 b.requests,
