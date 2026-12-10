@@ -27,7 +27,12 @@ pub mod settings;
 /// What a drag over the history selects, and the text it copies.
 mod selection;
 
-use lh_core::{argv::Shell, conversation::Message, model::Effort, usage::dollars};
+use lh_core::{
+    argv::{InputMode, Shell},
+    conversation::Message,
+    model::Effort,
+    usage::dollars,
+};
 use lh_front::line::{token_window, tokens};
 use lh_session::{
     client::Mirror,
@@ -202,6 +207,36 @@ pub fn effort_status(mirror: &Mirror) -> Option<String> {
         (Some(now), _) => Some(now.label().to_owned()),
         (None, _) => None,
     }
+}
+
+/// Where a shell runs, in the words the banner says it: its directory, its
+/// variables and whether it reads its commands from stdin, and nothing where
+/// its record says none of them.
+pub fn shell_about(shell: &Shell) -> String {
+    let vars = shell_vars(shell);
+
+    if vars.is_empty() {
+        return "where its launcher says".into();
+    }
+
+    vars.join(", ")
+}
+
+/// The variables a shell runs with: its directory, its own environment, and
+/// stdin where it reads its commands from there.
+pub(crate) fn shell_vars(shell: &Shell) -> Vec<String> {
+    let mut vars = Vec::new();
+    if let Some(cwd) = &shell.cwd {
+        vars.push(format!("cwd={}", cwd.display()));
+    }
+    for (key, value) in &shell.env {
+        vars.push(format!("{key}={value}"));
+    }
+    if shell.input == InputMode::Stdin {
+        vars.push("stdin".into());
+    }
+
+    vars
 }
 
 /// The shells a session runs with, including any a mid-turn change staged

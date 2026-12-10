@@ -206,7 +206,8 @@ fn a_session_with_no_shells_and_no_servers_says_so_beside_the_mark() {
         0,
     );
 
-    // All three rows beside the 3-row mark are said, the last two as none.
+    // A line that would say only `none` is left out, and its row stands
+    // empty beside the whole mark.
     let screen = rows(&mut app, 80, 18);
 
     assert_eq!(
@@ -214,8 +215,8 @@ fn a_session_with_no_shells_and_no_servers_says_so_beside_the_mark() {
         [
             "",
             "      ▄█    ▄█  lever harness v1",
-            "    ▄███  ▄███  shells: none",
-            "  ▄█████▄█████  mcp: none",
+            "    ▄███  ▄███",
+            "  ▄█████▄█████",
             "",
         ]
     );
@@ -247,16 +248,17 @@ fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
     app.open();
     app.handle(event(head), 0);
 
-    // Before any message: banner at top, every row beside the mark said,
-    // the third one saying there are no MCP servers.
+    // Before any message: banner at top, with the shells it runs, no line
+    // for the MCP servers it has none of, and the whole mark beside them.
     let before = rows(&mut app, 80, 12);
     assert_eq!(
-        before[0..4],
+        before[0..5],
         [
             "",
             "      ▄█    ▄█  lever harness v1",
             "    ▄███  ▄███  shell: cwd=/work",
-            "  ▄█████▄█████  mcp: none",
+            "  ▄█████▄█████",
+            "",
         ]
     );
 
@@ -265,7 +267,7 @@ fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
     app.handle(recorded(1, user("hello there")), 0);
     let after_first = rows(&mut app, 80, 12);
     assert_eq!(after_first[1], "      ▄█    ▄█  lever harness v1");
-    assert_eq!(after_first[4], "");
+    assert_eq!(after_first[3], "  ▄█████▄█████");
     assert_eq!(after_first[5], "hello there");
 
     // Conversation grows past the viewport: the banner scrolls off the top.
@@ -325,7 +327,7 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
 
     let screen = rows(&mut app, 60, 12).join("\n");
 
-    assert!(screen.contains("shells: none"), "{screen}");
+    assert!(!screen.contains("shells"), "{screen}");
     assert!(screen.contains("mcp: github"), "{screen}");
     assert!(!screen.contains("lead"), "{screen}");
 }
