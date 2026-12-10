@@ -374,7 +374,12 @@ impl App {
     /// the whole tree, each with how far beneath its root it stands, so
     /// that what is beneath a session can be closed under it.
     fn listing(&self) -> Vec<Item<Choice>> {
-        let rows = roster::tree(&self.briefs, Some(&self.view.session), self.wall_ms());
+        let rows = roster::tree(
+            &self.briefs,
+            Some(&self.view.session),
+            self.wall_ms(),
+            self.listed_profiles(),
+        );
 
         let listed = rows.into_iter().map(|row| {
             let session = Choice::Session(row.id);

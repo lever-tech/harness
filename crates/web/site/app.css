@@ -589,6 +589,8 @@ summary > .head { user-select: text; }
 /* A long profile is cut with an ellipsis; what it is set to stays whole. */
 .chip #chip-profile { min-width: 0; }
 #chip-effort { flex: none; }
+/* A word that is not there is not an air either: one setting to read, one gap. */
+.chip :is(#chip-profile, #chip-effort):empty { display: none; }
 
 .ctx { font-variant-numeric: tabular-nums; }
 

@@ -24,13 +24,20 @@ pub struct Row {
 }
 
 /// The list at `now_unix_ms`, in the order of `roster::list`, as read from
-/// within the session `shown`.
-pub fn rows(briefs: &BTreeMap<String, Brief>, shown: Option<&str>, now_unix_ms: u64) -> Vec<Row> {
+/// within the session `shown`. `profiles` is how many the owner lists a
+/// person may choose from, where it has said: with one, a row has no profile
+/// to tell it from the others.
+pub fn rows(
+    briefs: &BTreeMap<String, Brief>,
+    shown: Option<&str>,
+    now_unix_ms: u64,
+    profiles: Option<usize>,
+) -> Vec<Row> {
     let listed = roster::list(briefs.values(), shown);
 
     listed
         .into_iter()
-        .map(|(_, brief)| row(briefs, brief, shown, now_unix_ms))
+        .map(|(_, brief)| row(briefs, brief, shown, now_unix_ms, profiles))
         .collect()
 }
 
@@ -38,12 +45,17 @@ pub fn rows(briefs: &BTreeMap<String, Brief>, shown: Option<&str>, now_unix_ms: 
 /// saved session, each with how far beneath its root it stands and the
 /// name it is called. Where a list sets a name in by that depth is the
 /// list's to decide.
-pub fn tree(briefs: &BTreeMap<String, Brief>, shown: Option<&str>, now_unix_ms: u64) -> Vec<Row> {
+pub fn tree(
+    briefs: &BTreeMap<String, Brief>,
+    shown: Option<&str>,
+    now_unix_ms: u64,
+    profiles: Option<usize>,
+) -> Vec<Row> {
     let listed = roster::tree(briefs.values());
 
     listed
         .into_iter()
-        .map(|(_, brief)| worded(briefs, brief, shown, now_unix_ms))
+        .map(|(_, brief)| worded(briefs, brief, shown, now_unix_ms, profiles))
         .collect()
 }
 
@@ -54,8 +66,9 @@ pub fn row(
     brief: &Brief,
     shown: Option<&str>,
     now_unix_ms: u64,
+    profiles: Option<usize>,
 ) -> Row {
-    let mut row = worded(briefs, brief, shown, now_unix_ms);
+    let mut row = worded(briefs, brief, shown, now_unix_ms, profiles);
 
     row.name = format!("{}{}", "  ".repeat(row.depth), row.name);
     row
@@ -68,6 +81,7 @@ fn worded(
     brief: &Brief,
     shown: Option<&str>,
     now_unix_ms: u64,
+    profiles: Option<usize>,
 ) -> Row {
     let depth = brief.id.matches('/').count();
     let name = label(briefs, &brief.id);
@@ -75,10 +89,21 @@ fn worded(
     let unseen =
         matches!(brief.attention(), Attention::Failed | Attention::Unseen) && brief.fault.is_none();
     let here = (Some(brief.id.as_str()) == shown).then_some("here");
-    let about: Vec<&str> = [here, Some(state(brief)), unseen.then_some("unseen")]
-        .into_iter()
-        .flatten()
-        .collect();
+    // A session's profile tells it from its others only where there is
+    // another to be of.
+    let profile = profiles
+        .filter(|profiles| *profiles > 1)
+        .map(|_| brief.profile.as_str())
+        .filter(|profile| !profile.is_empty());
+    let about: Vec<&str> = [
+        here,
+        Some(state(brief)),
+        unseen.then_some("unseen"),
+        profile,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
     let since = since(now_unix_ms.saturating_sub(brief.active_ms));
     let id = short(briefs, &brief.id);

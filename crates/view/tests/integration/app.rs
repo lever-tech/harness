@@ -377,6 +377,17 @@ fn states_with(app: &mut App, status: Option<Status>, runtime: Runtime) {
     app.handle(event(Event::Status { status, runtime }), 0);
 }
 
+/// The profiles the owner lists a person may choose from.
+fn profiles(app: &mut App, offers: Vec<Offer>) {
+    app.handle(
+        Occurrence::Down(Down::Profiles {
+            tag: 0,
+            profiles: offers,
+        }),
+        0,
+    );
+}
+
 /// The owner asks whether `command` may run.
 fn ask_to_run(app: &mut App, command: &str) {
     let [_, asked] = asking("c1");
@@ -394,6 +405,7 @@ fn it_opens_by_watching_and_following_once() {
         app.open(),
         [
             Intent::Send(Up::Watch),
+            Intent::Send(Up::Profiles { tag: 0 }),
             Intent::Send(Up::Recall { tag: 1 }),
             Intent::Send(Up::Subscribe {
                 session: session(),

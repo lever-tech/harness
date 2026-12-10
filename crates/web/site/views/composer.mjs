@@ -812,12 +812,19 @@ export class ComposerView {
   /**
    * What the session runs on and at, as one chip: its profile and effort,
    * each with what a mid-turn change staged (`→ next`). A click opens the
-   * palette at them.
+   * palette at them. A setting the person cannot change is no readout: one
+   * profile is the only one there is, and one effort is what the session runs
+   * at whatever the menu says. A list not yet read is not a fact either way,
+   * and its word stands as it did.
    */
   renderSettings(state) {
     const settings = state?.settings ?? null;
-    const profile = word(settings?.profile);
-    const effort = word(settings?.effort);
+    const profiles = state?.profiles;
+    const efforts = settings?.efforts;
+    const manyProfiles = !Array.isArray(profiles) || profiles.length > 1;
+    const manyEfforts = !Array.isArray(efforts) || efforts.length > 1;
+    const profile = manyProfiles ? word(settings?.profile) : '';
+    const effort = manyEfforts ? word(settings?.effort) : '';
 
     setText(this.dom.chipProfile, profile);
     setText(this.dom.chipEffort, effort);

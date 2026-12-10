@@ -44,7 +44,7 @@ use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
     approvals::{Approvals, relative_child},
     history::{Called, Kind},
-    protocol::{Down, Up},
+    protocol::{Down, Offer, Up},
     record::{Entry, Seq, Source},
     roster::{Attention, Brief},
 };
@@ -273,6 +273,10 @@ pub struct App {
     /// The owner was asked for its whole list and has not answered yet: the
     /// next `Briefs` is all of it, and what it leaves out is gone.
     watching: bool,
+    /// The profiles the owner lists a person may choose from, and whether it
+    /// has said: one profile is no choice, and none listed yet is unknown.
+    profiles: Vec<Offer>,
+    profiles_known: bool,
     origin: Origin,
     /// Who this client's prompts are from, as it said in its `Hello`.
     client: String,
@@ -381,6 +385,8 @@ impl App {
             briefs: BTreeMap::new(),
             approvals: Approvals::default(),
             watching: false,
+            profiles: Vec::new(),
+            profiles_known: false,
             origin,
             client,
             keymap: Keymap::new()?,
@@ -453,10 +459,24 @@ impl App {
     pub fn open(&mut self) -> Vec<Intent> {
         self.watching = true;
 
-        let mut intents = vec![Intent::Send(Up::Watch), Intent::Send(Up::Recall { tag: 1 })];
+        // What it offers to choose from is asked once, as the list is: one
+        // profile, one effort or a shell that cannot move is no choice, and a
+        // command to make one is not offered. Its answer is no `Done`, so its
+        // tag is none of this client's own count.
+        let mut intents = vec![
+            Intent::Send(Up::Watch),
+            Intent::Send(Up::Profiles { tag: 0 }),
+            Intent::Send(Up::Recall { tag: 1 }),
+        ];
 
         self.want(&mut intents);
         intents
+    }
+
+    /// How many profiles the owner lists a person may choose from, where it
+    /// has said.
+    pub(super) fn listed_profiles(&self) -> Option<usize> {
+        self.profiles_known.then_some(self.profiles.len())
     }
 
     /// Sends the prompt the person gave on the way in, as if they had
@@ -1292,7 +1312,10 @@ impl App {
             }
 
             Down::Profiles { profiles, .. } => {
-                self.offer(profiles.into_iter().map(|offer| offer.name).collect())
+                self.profiles_known = true;
+                let names = (profiles.iter()).map(|offer| offer.name.clone()).collect();
+                self.profiles = profiles;
+                self.offer(names)
             }
 
             Down::Uploaded { tag, session, file } => {
