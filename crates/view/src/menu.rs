@@ -7,8 +7,11 @@
 //! screen. A tree can fold under its chevrons, and the arrows go out of a
 //! row's branch or in under what it holds; a query searches the whole tree
 //! and lists its matches directly, the best against it at the foot of the
-//! list, where the arrows stay the query's own. The cursor opens at the
-//! foot of the list and is browsed upward from there.
+//! list, where the arrows stay the query's own. A list that is no tree grows
+//! up from the query: the first of it stands against the query, the rest climb
+//! away from it, and the cursor opens on that first one, browsed upward. A
+//! tree reads downward instead, each branch hanging what it holds under it,
+//! and every branch opens closed.
 use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
 use lh_front::{Line, keys::Key, line::Style, width::columns};
 use std::collections::BTreeSet;
@@ -85,8 +88,12 @@ pub struct Menu<T> {
     /// The first query row on the last screen, and how many rows it took.
     query_top: usize,
     query_rows: usize,
-    /// Those closed by the person, by their place in `items`.
-    folded: BTreeSet<usize>,
+    /// Those the person opened, by their place in `items`: a branch that
+    /// holds anything is closed until it is opened.
+    open: BTreeSet<usize>,
+    /// The item the cursor is to open on, by its place in `items`, where the
+    /// surface names one: the row a session has now. The foot otherwise.
+    now: Option<usize>,
     /// What stands under the list of a surface that has something to say
     /// besides it: a question that waits on the person. It takes a row, and
     /// nothing else: the query and the list stay the person's.
@@ -106,12 +113,26 @@ impl<T> Menu<T> {
             item_top: 0,
             query_top: 0,
             query_rows: 0,
-            folded: BTreeSet::new(),
+            open: BTreeSet::new(),
+            now: None,
             indicator: None,
         };
 
         menu.filter();
         menu
+    }
+
+    /// The item the cursor opens on, at `place` of `items`: the row the
+    /// session has now, wherever the list stands it. One that stands at the
+    /// foot otherwise. A list that does not hold it yet keeps the place for
+    /// what fills it: the profile a session has is named before the owner has
+    /// said what there is.
+    pub fn opens_on(&mut self, place: usize) {
+        self.now = Some(place);
+        if let Some(at) = self.left.iter().position(|item| *item == place) {
+            self.now = None;
+            self.at = at;
+        }
     }
 
     /// Allow multiple lines in the query, for free-form text arguments.
@@ -136,7 +157,8 @@ impl<T> Menu<T> {
         let _ = self.query.set(String::new());
 
         self.filter();
-        self.at = (self.left.iter().position(|item| Some(*item) == was)).unwrap_or(0);
+        self.at = (self.left.iter().position(|item| Some(*item) == was))
+            .unwrap_or(self.left.len().saturating_sub(1));
     }
 
     /// Empty the query as one undo step, from any caret, and list what
@@ -197,30 +219,41 @@ impl<T> Menu<T> {
 
     /// Lists `items` instead, under the query as it is typed. The cursor
     /// stays on the item that is the `same` as the one it was on, if that
-    /// is still listed, and what was closed stays closed where it is still
-    /// a parent.
+    /// is still listed, and what was opened stays open where it is still a
+    /// parent.
     pub fn relist(&mut self, items: Vec<Item<T>>, same: impl Fn(&T, &T) -> bool) {
         let old = std::mem::replace(&mut self.items, items);
         let was = self.left.get(self.at).map(|item| &old[*item].value);
+        let empty = self.left.is_empty();
         let (at, top) = (self.at, self.top);
 
-        let folded: BTreeSet<usize> = (self.folded.iter())
+        let open: BTreeSet<usize> = (self.open.iter())
             .filter_map(|index| {
-                let closed = &old.get(*index)?.value;
-                let at = (self.items.iter()).position(|item| same(&item.value, closed))?;
+                let opened = &old.get(*index)?.value;
+                let at = (self.items.iter()).position(|item| same(&item.value, opened))?;
 
                 self.has_children(at).then_some(at)
             })
             .collect();
 
-        self.folded = folded;
+        self.open = open;
         self.filter();
 
-        let now = was.and_then(|was| {
+        let kept = was.and_then(|was| {
             let mut left = self.left.iter();
             left.position(|item| same(&self.items[*item].value, was))
         });
-        self.at = now.unwrap_or(at.min(self.left.len().saturating_sub(1)));
+        // A list that was empty until now opens where its surface said, or at
+        // its foot; one that held the item it was on stays on it.
+        let named = self
+            .now
+            .take()
+            .and_then(|place| self.left.iter().position(|item| *item == place));
+        self.at = match kept {
+            Some(kept) => kept,
+            None if empty => named.unwrap_or(self.left.len().saturating_sub(1)),
+            None => at.min(self.left.len().saturating_sub(1)),
+        };
         self.top = top;
     }
 
@@ -258,7 +291,7 @@ impl<T> Menu<T> {
         };
 
         let branch = self.has_children(index);
-        let closed = branch && self.folded.contains(&index);
+        let closed = branch && !self.open.contains(&index);
         let to = match way {
             Way::Back if branch && !closed => {
                 self.toggle(index);
@@ -400,11 +433,11 @@ impl<T> Menu<T> {
             .find(|place| self.items[self.left[*place]].depth <= depth)
     }
 
-    /// Closes the branch at `index` over what it holds, or opens it. The
-    /// list stays, the row chosen with it.
+    /// Opens the branch at `index` over what it holds, or closes it again.
+    /// The list stays, the row chosen with it.
     fn toggle(&mut self, index: usize) {
-        if !self.folded.remove(&index) {
-            self.folded.insert(index);
+        if !self.open.remove(&index) {
+            self.open.insert(index);
         }
         let top = self.top;
 
@@ -435,7 +468,7 @@ impl<T> Menu<T> {
         }
         let glyph = match self.has_children(index) {
             false => Glyph::Blank,
-            true if self.folded.contains(&index) => Glyph::Closed,
+            true if !self.open.contains(&index) => Glyph::Closed,
             true => Glyph::Open,
         };
 
@@ -445,8 +478,9 @@ impl<T> Menu<T> {
     /// An item is left when it holds every word typed, whatever the case.
     /// Those whose name begins with the first word stand last, against the
     /// query; the order is otherwise the one given, above them. Nothing
-    /// typed lists the tree as it stands. Either way the cursor stands at
-    /// the foot of the list, against the query.
+    /// typed lists the tree as it stands, every branch closed. Either way the
+    /// cursor stands at the foot of the list, against the query, unless the
+    /// surface named the item it opens on.
     fn filter(&mut self) {
         let query = self.query.text().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
@@ -465,12 +499,20 @@ impl<T> Menu<T> {
         }
 
         begins.extend(holds);
-        if !self.whole() {
+        // A list that is no tree grows up from the query: one within reach of
+        // the query stands against it and is read first, and the weaker
+        // matches climb away above it. A tree reads downward, and the best
+        // match of a query comes first of all.
+        if !self.tree() {
             begins.reverse();
         }
 
         self.left = self.shown(begins);
-        self.at = self.left.len().saturating_sub(1);
+        self.at = self
+            .now
+            .take()
+            .and_then(|place| self.left.iter().position(|item| *item == place))
+            .unwrap_or(self.left.len().saturating_sub(1));
         self.top = 0;
         self.shown = 0;
     }
@@ -495,7 +537,7 @@ impl<T> Menu<T> {
                 }
                 closed = None;
             }
-            if self.folded.contains(&index) && self.has_children(index) {
+            if self.has_children(index) && !self.open.contains(&index) {
                 closed = Some(depth);
             }
             shown.push(index);
@@ -744,19 +786,20 @@ mod tests {
 
         // Ten rows: the query takes its border and its row, the last two,
         // and the items stand against them, not from the top of the screen.
+        // The first of them is the one against the query, the rest above it.
         let (lines, _) = menu.screen(40, 10, None);
         assert_eq!(lines.len(), 10);
         assert!(lines[..6].iter().all(|line| line.text().is_empty()));
-        assert!(lines[6].text().starts_with("alpha"));
-        assert!(lines[7].text().starts_with("beta"));
+        assert!(lines[6].text().starts_with("beta"));
+        assert!(lines[7].text().starts_with("alpha"));
 
         // A press lands on what is painted: the blanks above are no choice.
         assert!(menu.hit(0, 0, 40).is_none());
         assert!(menu.hit(5, 0, 40).is_none());
         assert_eq!(menu.hit(6, 0, 40), Some(Hit::Item));
-        assert_eq!(menu.chosen(), Some(&1));
-        assert_eq!(menu.hit(7, 3, 40), Some(Hit::Item));
         assert_eq!(menu.chosen(), Some(&2));
+        assert_eq!(menu.hit(7, 3, 40), Some(Hit::Item));
+        assert_eq!(menu.chosen(), Some(&1));
         assert!(menu.hit(8, 0, 40).is_none());
     }
 
@@ -771,13 +814,13 @@ mod tests {
         };
         let items = || vec![item("alpha", 1), item("azure", 2), item("beta", 3)];
 
-        // Nothing typed: the list stands as it was given, the last chosen,
-        // at the foot against the query.
+        // Nothing typed: the first of the list stands against the query and
+        // is chosen, the rest climb away above it.
         let mut plain = Menu::new("pick", items());
         let (lines, _) = plain.screen(40, 10, None);
-        assert_eq!(plain.chosen(), Some(&3));
-        assert!(lines[5].text().starts_with("alpha"));
-        assert!(lines[7].text().starts_with("beta"));
+        assert_eq!(plain.chosen(), Some(&1));
+        assert!(lines[5].text().starts_with("beta"));
+        assert!(lines[7].text().starts_with("alpha"));
         assert!(lines[8].text().starts_with('─'));
 
         // Typed: the best of the matches stands at the foot of them against

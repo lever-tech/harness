@@ -53,9 +53,11 @@ fn the_command_lists_them_and_the_one_chosen_goes_in_the_draft() {
     );
     assert!(top.ends_with(" 2/2 ─"), "{top}");
 
+    // The list grows up from the query: the newest prompt is the one
+    // against it, and the one before climbs away above.
     let listed = listed(&mut app);
-    assert_eq!(listed[0], "go on");
-    assert!(listed[1].starts_with("fix the") && listed[1].ends_with("2 lines"));
+    assert!(listed[0].starts_with("fix the") && listed[0].ends_with("2 lines"));
+    assert_eq!(listed[1], "go on");
 
     // Any word of it finds it.
     kind(&mut app, "login");
@@ -112,9 +114,9 @@ fn recall_from_the_palette_comes_back_to_the_draft() {
     press(&mut app, control('p'));
     kind(&mut app, "recall");
     enter(&mut app);
-    // The prompt at the foot of the list is the one chosen: the last.
+    // The prompt against the query is the one chosen: the first of them.
     enter(&mut app);
 
     assert_eq!(app.focus(), Focus::Composer);
-    assert_eq!(draft(&mut app, 2), ["fix the", "login"]);
+    assert_eq!(draft(&mut app, 1), ["go on"]);
 }

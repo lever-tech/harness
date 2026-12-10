@@ -252,8 +252,7 @@ fn attach_command_at_completion_and_detach_menu() {
     press(&mut app, char('@'));
     assert_eq!(app.focus(), Focus::Menu);
     assert!(text(&mut app).contains("mockup.png"));
-    // The cursor opens at the foot, on the newest file; up to the first.
-    press(&mut app, Key::new(Code::Up));
+    // The cursor opens at the foot, on the first of them.
     press(&mut app, Key::new(Code::Enter));
     assert_eq!(app.focus(), Focus::Composer);
     assert!(
@@ -271,10 +270,7 @@ fn attach_command_at_completion_and_detach_menu() {
     assert!(menu_screen.contains("all"));
 
     // Detach the first item (`mockup.png`), then single Esc exits detach
-    // back to composer. The cursor opens at the foot, on `all`; up twice
-    // to the first file.
-    press(&mut app, Key::new(Code::Up));
-    press(&mut app, Key::new(Code::Up));
+    // back to composer. The cursor opens at the foot, on that first file.
     press(&mut app, Key::new(Code::Enter));
     press(&mut app, Key::new(Code::Esc));
     assert_eq!(app.focus(), Focus::Composer);

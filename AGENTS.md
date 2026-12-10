@@ -22,6 +22,7 @@
 - No perpetual teaching. The interface never spends permanent or recurring space on how to operate it: no line that repeats a key or a command the user learns in the first few uses (`press enter again to send the queue`). Operation is learned on demand, from one place that shows the effective bindings (help, palette). What may appear unasked is state and consequence: what is happening, what a destructive or consent-giving action will do, what was lost or is uncertain. The test: does the line still inform on the user's thousandth day? If not, it belongs in help.
 - History holds what was said and done. Lifecycle chatter goes nowhere, transient feedback goes to the status line and expires.
 - A client renders what the runtime states. It does not invent a phase, a clock or a history.
+- A menu grows up from its query, and the cursor opens on the row against it: the first command, the best match, the setting the session has now. The arrows read upward from there. A tree is the exception: it reads downward, each branch hanging what it holds under it, and every branch opens closed.
 
 ## Style
 

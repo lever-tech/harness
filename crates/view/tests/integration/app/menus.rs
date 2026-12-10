@@ -176,10 +176,8 @@ fn a_rewind_from_the_palette_is_confirmed_and_gives_a_prompt_back() {
     let rows = listed(&mut app);
     assert_eq!(rows.len(), 2, "{rows:?}");
 
-    // The cursor opens at the foot, on the earliest of them; up to the
-    // newest, which is the one this rewinds.
-    press(&mut app, Key::new(Code::Up));
-
+    // The cursor opens at the foot, on the newest of them: the one this
+    // rewinds.
     // Choosing one asks once more, and says what it does.
     assert!(enter(&mut app).is_empty());
     assert!(text(&mut app).contains("back to before this prompt"));
@@ -237,9 +235,10 @@ fn a_rewind_from_the_palette_lists_the_prompts_and_a_refusal_gives_nothing_back(
     let mut app = talked();
 
     kind(&mut app, "/rewind ");
-    assert_eq!(listed(&mut app), ["two", "one"]);
+    assert_eq!(listed(&mut app), ["one", "two"]);
 
-    press(&mut app, Key::new(Code::Down));
+    // Up from the newest, against the query, to the earliest.
+    press(&mut app, Key::new(Code::Up));
     assert!(enter(&mut app).is_empty());
     assert!(text(&mut app).contains("back to before this prompt"));
     assert_eq!(enter(&mut app), rewind(1, 0));
@@ -329,12 +328,11 @@ fn help_lists_every_key_by_where_it_is_one() {
 
     assert!(border(&mut app).starts_with("─ keys ─"));
 
-    // The list stands against the foot of the screen, a page at a time up
-    // to its first row: the key every session begins with.
-    for _ in 0..8 {
-        press(&mut app, Key::new(Code::PageUp));
-    }
-    let first = listed(&mut app)[0].clone();
+    // The list stands against the foot of the screen, and the key every
+    // session begins with is the one against the query, where the cursor
+    // opens: the rest climb away above it.
+    let foot = listed(&mut app);
+    let first = foot.last().cloned().unwrap();
     assert!(first.starts_with("enter  ") && first.contains("  send the draft  "));
     assert!(first.ends_with("  in the draft"));
 
@@ -536,9 +534,10 @@ fn a_shell_is_asked_for_by_name_with_where_it_runs() {
     kind(&mut app, "db test db");
     assert_eq!(enter(&mut app), change(3, None, Some(("db", "test db"))));
 
-    // With nothing typed, the shell the cursor is on: where it runs now.
+    // With nothing typed, the shell the cursor is on: the first of them,
+    // against the query, and up to the one after it.
     asked(&mut app);
-    press(&mut app, Key::new(Code::Down));
+    press(&mut app, Key::new(Code::Up));
     assert_eq!(enter(&mut app), change(4, None, Some(("db", ""))));
 
     // Whoever asked, the session says what the shell runs through now.
@@ -694,17 +693,23 @@ fn ctrl_u_empties_what_a_menu_was_asked_for() {
 
     // The list stands against the foot of the screen; up the pages to its
     // first row, which is the one this chooses.
-    let foot = listed(&mut app);
-    assert!(
-        foot.iter().any(|row| row.starts_with("review approval")),
-        "{foot:?}"
-    );
+    assert!(text(&mut app).contains(asked), "{}", text(&mut app));
+
+    // Up the pages to the other end of it: the last command there is.
     for _ in 0..8 {
         press(&mut app, Key::new(Code::PageUp));
     }
-    assert!(text(&mut app).contains(asked), "{}", text(&mut app));
+    let top = listed(&mut app);
+    assert!(
+        top.first().is_some_and(|row| row.starts_with("review approval")),
+        "{top:?}"
+    );
 
-    // The cursor is on the first of everything listed, which is edit.
+    // And back to the foot, where it opened: the first of everything
+    // listed, which is edit.
+    for _ in 0..8 {
+        press(&mut app, Key::new(Code::PageDown));
+    }
     let told = app.handle(Occurrence::Key(Key::new(Code::Enter)), 0);
     assert_eq!(did(&told), [("root", "edit")]);
     assert_eq!(app.focus(), Focus::Composer);
@@ -911,9 +916,7 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
         "{items:?}"
     );
 
-    // The cursor opens at the foot, on the last of them; up to `docs`.
-    press(&mut app, Key::new(Code::Up));
-
+    // The cursor opens at the foot, on `docs`, the first of them.
     // Selecting `docs` (committed on, staged off) toggles against effective off -> sends on: true!
     let sent = enter(&mut app);
     let [Intent::Send(Up::Set { switch, .. })] = &sent[..] else {
