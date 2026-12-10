@@ -11,7 +11,7 @@ use lh_front::Line;
 use lh_front::keys::{Code, Key, MouseKind};
 use lh_session::{
     machine::Live,
-    protocol::{Down, Event, Glance, Launch, Offer, Up},
+    protocol::{Down, Event, Glance, Launch, Offer, Runtime, Up},
     record::Record,
     roster::Brief,
 };
@@ -358,6 +358,17 @@ fn status(app: &mut App, phase: Phase, call: Option<&str>) {
         }),
         0,
     );
+}
+
+/// What the session states of its own runtime: what it can do, and which of
+/// its shells a where moves.
+fn states(app: &mut App, runtime: Runtime) {
+    states_with(app, None, runtime);
+}
+
+/// What the session states of its runtime and of the turn it runs, if any.
+fn states_with(app: &mut App, status: Option<Status>, runtime: Runtime) {
+    app.handle(event(Event::Status { status, runtime }), 0);
 }
 
 /// The owner asks whether `command` may run.

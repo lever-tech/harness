@@ -223,6 +223,13 @@ pub struct Runtime {
     pub pending: PendingGlance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<Vec<Effort>>,
+    /// The names of the shells whose record takes a target: naming a where
+    /// for one of them moves where its commands run, and for any other it
+    /// changes nothing. The shells the session runs now, those a staged
+    /// change would run included. An owner that predates this says nothing,
+    /// which is not the same as "none moves".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_shells: Option<Vec<String>>,
 }
 
 /// What every version reads of a first message, up or down, whatever else
@@ -621,6 +628,11 @@ pub struct Offer {
     /// not read now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shells: Vec<String>,
+    /// Those of its shells whose record takes a target, as
+    /// [`Runtime::moving_shells`]: naming a where for any other changes
+    /// nothing. An owner that predates this says nothing of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_shells: Option<Vec<String>>,
 }
 
 impl Offer {
@@ -632,6 +644,7 @@ impl Offer {
             effort: None,
             context_tokens: None,
             shells: Vec::new(),
+            moving_shells: None,
         }
     }
 }

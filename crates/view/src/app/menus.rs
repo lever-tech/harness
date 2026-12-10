@@ -275,30 +275,20 @@ impl App {
             }
 
             // The words typed say where the shell runs: the session's
-            // shells are listed, each with what it runs commands through now
-            // and any staged target waiting for the next request.
+            // shells are listed, each with where it runs now, in the words
+            // the banner says it, and any staged move waiting for the next
+            // request.
             (Argument::Text, Action::Shell) => {
                 let effective = crate::effective_shells(&self.view.mirror);
                 let shell = |shell: &Shell| {
                     let choice = Choice::Shell(shell.name.clone());
-                    let next = shell.display();
+                    let about = crate::shell_about(shell);
                     let committed = glance.shells.iter().find(|s| s.name == shell.name);
+                    let moved = committed != Some(shell);
 
-                    match committed {
-                        Some(committed) => {
-                            let current = committed.display();
-                            if next != current {
-                                item(
-                                    &shell.name,
-                                    &format!("{current} → {next}"),
-                                    "next".into(),
-                                    choice,
-                                )
-                            } else {
-                                item(&shell.name, &current, String::new(), choice)
-                            }
-                        }
-                        None => item(&shell.name, &next, "next".into(), choice),
+                    match moved {
+                        true => item(&shell.name, &about, "next".into(), choice),
+                        false => item(&shell.name, &about, String::new(), choice),
                     }
                 };
                 let items = effective.iter().map(shell).collect();

@@ -62,6 +62,7 @@ pub fn limits(name: &str, timeout_s: u32, output_bytes: usize) -> ShellLimits {
         timeout_s,
         max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
         output_bytes,
+        moves: false,
     }
 }
 

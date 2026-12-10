@@ -526,6 +526,16 @@ fn a_session_resolves_a_shell_by_its_name_where_it_already_runs() {
     let error = shell_for(&cfg, "sh", None, None, None, &root).unwrap_err();
     assert_eq!(error.name(), "UnknownShell");
     assert!(located(&error, "sh"), "{error}");
+    // A shell whose record takes no target runs where it says: a where
+    // named for it changes nothing, and is refused rather than recorded.
+    assert!(!moves(spec_of(&cfg, "box")));
+    let error = shell_for(&cfg, "box", Some("work"), None, None, &root).unwrap_err();
+    assert_eq!(error.name(), "ShellUnchangeable");
+    assert!(located(&error, "box"), "{error}");
+    // The one that does take one runs there.
+    assert!(moves(spec_of(&cfg, "here")));
+    let moved = shell_for(&cfg, "here", Some("work"), None, None, &root).unwrap();
+    assert_eq!(moved.cwd, Some(root.join("work")));
 }
 
 #[test]

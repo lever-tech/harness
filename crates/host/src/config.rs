@@ -18,6 +18,7 @@ use lh_core::conversation::PROMPT_LIMIT;
 use lh_core::error::{Error, Result};
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     io::Read,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
@@ -337,7 +338,35 @@ pub fn shell_for(
         .ok_or_else(|| shell_error(cfg, name, Error::new("UnknownShell")))?;
     let base_dir = current_cwd.unwrap_or(launch_dir);
 
+    movable(cfg, spec, target)?;
     resolve_shell(cfg, spec, target, base_dir, previous_cwd)
+}
+
+/// Whether the record of `spec` takes a target: where its commands run is
+/// read from `$target`, or one of the words it runs is.
+pub fn moves(spec: &ShellSpec) -> bool {
+    let target = TARGET;
+    if spec.cwd.as_deref() == Some(target) {
+        return true;
+    }
+    let program = spec.command.program.as_os_str();
+    let words = std::iter::once(program).chain((spec.command.args.iter()).map(OsStr::new));
+
+    words.into_iter().any(|word| word == OsStr::new(target))
+}
+
+/// Refuses a target named for a shell whose record takes none: it runs where
+/// its record says, and a where that changes nothing is said, not recorded.
+fn movable(cfg: &Config, spec: &ShellSpec, target: Option<&str>) -> Result<()> {
+    if target.is_some() && !moves(spec) {
+        return Err(shell_error(
+            cfg,
+            &spec.name,
+            Error::new("ShellUnchangeable"),
+        ));
+    }
+
+    Ok(())
 }
 
 /// The shells of a session of the profile, in the profile's order: a shell an
@@ -359,7 +388,10 @@ pub fn shells(
     for (index, spec) in (cfg.profile.shells.iter()).enumerate() {
         let given = override_for(overrides, index, &spec.name);
         let shell = match (given, kept_of(kept, &spec.name)) {
-            (Some(target), _) => resolve_shell(cfg, spec, Some(target), directory, None)?,
+            (Some(target), _) => {
+                movable(cfg, spec, Some(target))?;
+                resolve_shell(cfg, spec, Some(target), directory, None)?
+            }
             (None, Some(shell)) => shell.clone(),
             (None, None) => resolve_shell(cfg, spec, None, directory, None)?,
         };

@@ -450,6 +450,7 @@ fn every_message_down_reads_back_as_it_was() {
                 effort: Some(Effort::High),
                 context_tokens: Some(200_000),
                 shells: vec!["shell".into(), "box".into()],
+                moving_shells: Some(vec!["box".into()]),
             },
             Offer::named("luna"),
         ],
@@ -586,6 +587,7 @@ fn every_message_down_reads_back_as_it_was() {
                 "effort": "high",
                 "context_tokens": 200000,
                 "shells": ["shell", "box"],
+                "moving_shells": ["box"],
             },
             {"name": "luna"},
         ]})

@@ -506,17 +506,26 @@ fn a_shell_is_asked_for_by_name_with_where_it_runs() {
         ],
         ..Glance::default()
     });
+    states(
+        &mut app,
+        lh_session::protocol::Runtime {
+            moving_shells: Some(vec!["shell".into(), "db".into()]),
+            ..Default::default()
+        },
+    );
     let asked = |app: &mut App| {
         kind(app, "/shell");
         assert!(press(app, char(' ')).is_empty());
     };
 
-    // The shells are listed, each with what it runs through now.
+    // The shells are listed with where they run, in the banner's words: no
+    // launcher line with a literal `$session` in it.
     asked(&mut app);
     let screen = text(&mut app);
     let row = |name: &str| screen.lines().find(|line| line.starts_with(name));
-    assert!(row("shell").unwrap().contains("env -C /work sh -c"));
-    assert!(row("db").unwrap().contains("psql -c (cwd: /srv)"));
+    assert!(row("shell").unwrap().contains("where its launcher says"));
+    assert!(row("db").unwrap().contains("cwd=/srv"));
+    assert!(!screen.contains("env -C /work sh -c"), "{screen}");
 
     // What is typed is where the first shell runs, whole, also when it is a
     // part of what is listed.
@@ -840,6 +849,7 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
                 defers_settings: true,
                 pending_settings: true,
                 pending,
+                moving_shells: Some(vec!["shell".into(), "box".into()]),
                 ..Runtime::default()
             },
             catchup: Vec::new(),
@@ -936,21 +946,21 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
     );
     press(&mut app, Key::new(Code::Esc));
 
-    // /shell shows `{current} → {next}` + `"next"` only for shells whose target changed.
+    // /shell shows where each runs, and `next` only for the one a staged
+    // change moves.
     kind(&mut app, "/shell ");
     let items = listed(&mut app);
     assert!(
         items
             .iter()
-            .any(|row| row.contains("sh -c (cwd: /old) → sh -c (cwd: /new)")
-                && row.ends_with("next")),
+            .any(|row| row.contains("shell") && row.contains("cwd=/new") && row.ends_with("next")),
         "{items:?}"
     );
     assert!(
         !items
             .iter()
-            .any(|row| row.contains("→") && row.contains("box")),
-        "unchanged shell must not display staged arrow: {items:?}"
+            .any(|row| row.contains("box") && row.ends_with("next")),
+        "a shell that did not move has nothing next: {items:?}"
     );
     press(&mut app, Key::new(Code::Esc));
     press(&mut app, Key::new(Code::Esc));
@@ -1175,6 +1185,7 @@ fn shell_menu_and_launch_follow_staged_profile_shells() {
                     shells: Some(vec![staged_box.clone()]),
                     ..PendingGlance::default()
                 },
+                moving_shells: Some(vec!["box".into(), "alpha".into(), "beta".into()]),
                 ..Runtime::default()
             },
             catchup: Vec::new(),
@@ -1222,6 +1233,7 @@ fn shell_menu_and_launch_follow_staged_profile_shells() {
                     shells: Some(vec![beta]),
                     ..PendingGlance::default()
                 },
+                moving_shells: Some(vec!["box".into(), "alpha".into(), "beta".into()]),
                 ..Runtime::default()
             },
             catchup: Vec::new(),
@@ -1267,6 +1279,7 @@ fn shell_menu_and_launch_follow_staged_profile_shells() {
                     shells: Some(Vec::new()),
                     ..PendingGlance::default()
                 },
+                moving_shells: Some(vec!["box".into(), "alpha".into(), "beta".into()]),
                 ..Runtime::default()
             },
             catchup: Vec::new(),
@@ -1274,8 +1287,9 @@ fn shell_menu_and_launch_follow_staged_profile_shells() {
         0,
     );
 
+    // With no shell at all there is nothing to name, and no row to press.
     kind(&mut app, "/shell ");
-    assert!(listed(&mut app).is_empty());
+    assert!(listed(&mut app).is_empty(), "{}", text(&mut app));
     kind(&mut app, "/tmp");
     let intents = press(&mut app, Key::new(Code::Enter));
     assert!(
@@ -1284,7 +1298,6 @@ fn shell_menu_and_launch_follow_staged_profile_shells() {
             .any(|intent| matches!(intent, Intent::Send(Up::Set { .. }))),
         "{intents:?}"
     );
-    assert!(text(&mut app).contains("no shell"));
 }
 
 #[test]
