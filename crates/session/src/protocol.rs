@@ -211,6 +211,11 @@ pub struct Runtime {
     pub can_continue: bool,
     #[serde(default)]
     pub can_compact: bool,
+    /// Whether `Warm` would be taken now: a prefix to keep, and no turn or
+    /// call of the session's own in the way. An owner that predates this
+    /// says nothing, which is not the same as "cannot".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_warm: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_used: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

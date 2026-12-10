@@ -55,7 +55,13 @@ fn head(next: u64) -> Occurrence {
         next,
         glance: Box::new(Glance::default()),
         status: None,
-        runtime: Default::default(),
+        // What an owner of this build says of a session at rest: neither can
+        // warm nor a shell that takes a target.
+        runtime: Runtime {
+            can_warm: Some(false),
+            moving_shells: Some(Vec::new()),
+            ..Runtime::default()
+        },
         catchup: Vec::new(),
     })
 }

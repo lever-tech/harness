@@ -528,6 +528,7 @@ impl Machine {
             ended: self.state.ended().cloned(),
             can_continue: self.is_idle() && self.resumable(),
             can_compact: self.can_compact(),
+            can_warm: Some(self.is_idle() && self.warmable()),
             context_used: self.compaction_context(),
             context_tokens: self.compaction_threshold(),
             defers_settings: !self.can_apply_settings_now(),
