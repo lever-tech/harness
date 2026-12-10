@@ -829,11 +829,26 @@ impl App {
         // Deferred changes asked for while a request or call runs apply at the next request.
         let deferred =
             self.lost.is_none() && change.deferred() && self.view.mirror.runtime.defers_settings;
-        if deferred {
+        // What a part of the border already says needs no notice: the notice
+        // is for a change nothing on the screen shows.
+        if deferred && self.change_unshown(&change) {
             self.tell("taken on the next request".into());
         }
 
         self.tagged(|session, tag| change.into_up(session, tag), intents);
+    }
+
+    /// Whether no part of the border carries `change`: a profile and an
+    /// effort it says have a part, and a shell and a switch have none.
+    fn change_unshown(&self, change: &Change) -> bool {
+        if change.profile.is_some() {
+            return !self.shows_profile();
+        }
+        if change.effort.is_some() {
+            return !self.shows_effort();
+        }
+
+        change.shell.is_some() || change.switch.is_some()
     }
 }
 

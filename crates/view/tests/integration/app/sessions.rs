@@ -187,10 +187,7 @@ fn the_list_is_a_tree_with_what_needs_the_person_first() {
     let order = [
         "build", "lint", "docs", "tests", "recent", "quiet", "older", "root", "helper",
     ];
-    assert!(
-        order.map(|name| row(&screen, name)).is_sorted(),
-        "{screen}"
-    );
+    assert!(order.map(|name| row(&screen, name)).is_sorted(), "{screen}");
     assert!(
         screen
             .lines()
@@ -1089,4 +1086,30 @@ fn opening_the_session_already_on_screen_closes_the_menu() {
     assert!(enter(&mut app).is_empty());
     assert_eq!(app.session(), "root");
     assert_eq!(app.focus(), Focus::Composer);
+}
+
+/// A row says which profile a session is of only where there is another to
+/// be of: with one listed, every session of the owner runs on it.
+#[test]
+fn a_session_row_names_its_profile_only_where_the_owner_lists_another() {
+    let mut app = following();
+    known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
+
+    // Nothing is read yet: the row says what it always did.
+    let rows = rows_of(&mut app);
+    assert!(!rows.iter().any(|row| row.contains(" p ")), "{rows:?}");
+
+    // One profile is no choice.
+    profiles(&mut app, vec![Offer::named("p")]);
+    let rows = rows_of(&mut app);
+    assert!(!rows.iter().any(|row| row.contains(" p ")), "{rows:?}");
+
+    // Another, and each row says which one it is.
+    profiles(&mut app, vec![Offer::named("p"), Offer::named("work")]);
+    let rows = rows_of(&mut app);
+    assert_eq!(
+        rows.iter().filter(|row| row.contains(" p ")).count(),
+        2,
+        "{rows:?}"
+    );
 }

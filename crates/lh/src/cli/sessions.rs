@@ -423,8 +423,8 @@ fn print(
     }
 
     let rows = match changed {
-        Some(brief) => vec![lh_view::roster::row(briefs, brief, None, now)],
-        None => lh_view::roster::rows(briefs, None, now),
+        Some(brief) => vec![lh_view::roster::row(briefs, brief, None, now, None)],
+        None => lh_view::roster::rows(briefs, None, now, None),
     };
 
     let name = rows

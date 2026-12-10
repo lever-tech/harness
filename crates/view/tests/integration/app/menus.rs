@@ -157,9 +157,11 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
     enter(&mut app);
     assert!(!text(&mut app).contains("taken on the next request"));
 
+    // The effort is a part of the border, which says what is in force and
+    // what waits for the next request: no notice repeats it.
     kind(&mut app, "/effort high");
     enter(&mut app);
-    assert!(text(&mut app).contains("taken on the next request"));
+    assert!(!text(&mut app).contains("taken on the next request"));
 }
 
 #[test]
@@ -685,6 +687,113 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
     assert_eq!(app.focus(), Focus::Composer);
 }
 
+#[test]
+fn the_border_leaves_out_a_profile_or_an_effort_that_cannot_change() {
+    let mut app = settled(Glance {
+        profile: "p".into(),
+        model: "m".into(),
+        effort: Some(Effort::High),
+        ..Glance::default()
+    });
+    profiles(&mut app, vec![Offer::named("p")]);
+    states(
+        &mut app,
+        lh_session::protocol::Runtime {
+            efforts: Some(vec![Effort::High]),
+            ..Default::default()
+        },
+    );
+
+    // One profile and one effort are no change: neither part stands. The
+    // model still does.
+    let line = border(&mut app);
+    assert!(!line.contains(" p "), "{line}");
+    assert!(!line.contains("high"), "{line}");
+    assert!(line.contains(" m "), "{line}");
+
+    // Another of each, and both stand again.
+    profiles(&mut app, vec![Offer::named("p"), Offer::named("work")]);
+    states(
+        &mut app,
+        lh_session::protocol::Runtime {
+            efforts: Some(vec![Effort::Low, Effort::High]),
+            ..Default::default()
+        },
+    );
+    let line = border(&mut app);
+    assert!(line.contains(" p "), "{line}");
+    assert!(line.contains("high"), "{line}");
+}
+
+#[test]
+fn new_begins_at_once_with_the_one_profile_listed() {
+    let mut app = following();
+    profiles(&mut app, vec![Offer::named("p")]);
+
+    press(&mut app, control('p'));
+    let mut sent = Vec::new();
+    for ch in "new".chars() {
+        sent.extend(press(&mut app, char(ch)));
+    }
+    sent.extend(press(&mut app, char(' ')));
+
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Create { profile, .. })] if profile.is_empty()),
+        "{sent:?}"
+    );
+    assert_eq!(app.focus(), Focus::Composer);
+
+    // With another to choose, the ask stands, as it always did.
+    let mut app = following();
+    profiles(&mut app, vec![Offer::named("p"), Offer::named("work")]);
+    press(&mut app, control('p'));
+    for ch in "new".chars() {
+        let _ = press(&mut app, char(ch));
+    }
+    let _ = press(&mut app, char(' '));
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(
+        border(&mut app).starts_with("─ new"),
+        "{}",
+        border(&mut app)
+    );
+}
+
+#[test]
+fn the_border_says_a_deferred_change_it_shows_and_no_notice_repeats_it() {
+    use lh_front::border::Part;
+    use lh_session::protocol::Runtime;
+
+    // A border of the model alone has no part that says the effort.
+    let origin = Origin {
+        border: vec![Part::Model],
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 80, 18).unwrap();
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Runtime {
+                defers_settings: true,
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    kind(&mut app, "/effort high");
+    enter(&mut app);
+    assert!(
+        text(&mut app).contains("taken on the next request"),
+        "{}",
+        text(&mut app)
+    );
+}
+
 /// Ctrl+U empties what a menu was asked for, from any caret, and the list
 /// is whole again; one undo is what it was.
 #[test]
@@ -1038,10 +1147,10 @@ fn multiline_empty_list_menus_support_alt_enter_and_vertical_cursor_motion() {
 fn compact_and_settings_notices_follow_authoritative_runtime_deferral_and_connection() {
     use lh_session::protocol::Runtime;
 
-    for (can_compact, defers_settings, expect_compact, expect_settings) in [
-        (true, false, false, false),
-        (false, true, false, true),
-        (true, true, true, true),
+    for (can_compact, defers_settings, expect_compact) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
     ] {
         let mut app = following();
         app.handle(
@@ -1066,12 +1175,13 @@ fn compact_and_settings_notices_follow_authoritative_runtime_deferral_and_connec
             "compact notice mismatch for can_compact={can_compact}, defers_settings={defers_settings}"
         );
 
+        // The effort is a part of the border, which says what is staged:
+        // no notice repeats it.
         kind(&mut app, "/effort high");
         let _ = enter(&mut app);
-        assert_eq!(
-            text(&mut app).contains("taken on the next request"),
-            expect_settings,
-            "settings notice mismatch for defers_settings={defers_settings}"
+        assert!(
+            !text(&mut app).contains("taken on the next request"),
+            "a change the border shows is not told again"
         );
     }
 

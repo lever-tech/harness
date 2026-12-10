@@ -176,7 +176,9 @@
                 <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9"/></svg>
               </button>
               <input id="file-upload" type="file" multiple hidden>
-              <button class="chip" id="settings-chip" type="button" hidden>
+              <!-- The chip's words are what the session runs on and at; its name
+                   is what pressing it opens, for whoever cannot see it. -->
+              <button class="chip" id="settings-chip" type="button" aria-label="settings" title="settings" hidden>
                 <span id="chip-profile"></span><span id="chip-effort"></span>
               </button>
               <span class="ctx" id="context" hidden></span>
