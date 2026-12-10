@@ -33,6 +33,15 @@ const newSessionCurrent = `document.getElementById('new-session-open').getAttrib
 // A finished turn's reply is copied from the telemetry line that closes it.
 const copyReply = '#blocks > .block[data-kind="footer"] .tele [data-act="copy"]';
 const slot = `[...document.querySelectorAll('#dock .slot > button')].filter(button => button.checkVisibility())`;
+// The tab is the session it shows, its word when that session wants a person,
+// and the page's name after: a strip of tabs is then a list of what needs one.
+const titleNames = `(() => {
+  const row = document.querySelector(${JSON.stringify(roster + '[aria-current=true]')});
+  if (row === null) return document.title === 'lever harness';
+  const word = {asking:'asks', failed:'failed', unseen:'new'}[row.dataset.state] ?? '';
+  return document.title.replace(/^\\(\\d+\\) /, '') ===
+    row.querySelector('.title').textContent + (word === '' ? '' : ' · ' + word) + ' · lever harness';
+})()`;
 
 // A new session is a blank composer: nothing is made until its first send.
 async function createSession(page) {
@@ -792,11 +801,13 @@ async function checkAppearance(page) {
   assert.equal(await page.js(`document.documentElement.dataset.layout ?? ''`), '',
     'leaving the list without taking a value puts the page back');
 
-  await page.js(`[...document.querySelectorAll('#palette-list .palette-item')]
-    .find(item => item.querySelector('.name').textContent === 'ground').click()`);
-  await page.wait(`document.getElementById('palette-heading').textContent === 'ground'`);
-  assert.deepEqual(await page.js(`[...document.querySelectorAll('#palette-list .palette-item .name')].map(name => name.textContent)`),
-    ['solid'], 'the browser is offered the painted ground and not the clear one');
+  // A setting with one value to take is no choice: the clear ground is a
+  // desktop host's, so a browser tab keeps only the painted one, which is a
+  // value it already has. The row goes with it.
+  assert.deepEqual(await page.js(`[...document.querySelectorAll('#palette-list .palette-item')]
+    .sort((a, b) => Number(a.dataset.index) - Number(b.dataset.index))
+    .map(item => item.querySelector('.name').textContent)`),
+    ['title', 'theme', 'layout'], 'the appearance list holds only the settings this browser can choose between');
   await page.click('#palette-close');
   await page.wait(`!(${paletteOpen})`);
 }
@@ -808,9 +819,18 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   assert.equal(await desktop.js(visible('empty')), true, 'a page with nothing open shows the mark');
   assert.equal(await desktop.js(visible('draft')), true, 'and the composer, where a new session starts');
   assert.equal(await desktop.js(newSessionCurrent), true, 'the new-session row is the one on screen');
-  await desktop.wait(`document.getElementById('chip-profile').textContent === 'fixture'`);
-  assert.equal(await desktop.js(`document.getElementById('chip-effort').textContent`), 'high',
-    'the blank composer runs at the effort its profile names');
+  assert.deepEqual(await desktop.js(`(() => {
+    const home = document.getElementById('sidebar-home');
+    home.focus();
+    return {inert: home.inert, focused: document.activeElement === home};
+  })()`), {inert: true, focused: false},
+  "the head is the pane's identity on a wide frame, not a control");
+  await desktop.wait(`document.getElementById('chip-effort').textContent === 'high'`);
+  assert.deepEqual(await desktop.js(`(() => {
+    const chip = document.getElementById('settings-chip');
+    return {shown: chip.checkVisibility(), profile: document.getElementById('chip-profile').textContent};
+  })()`), {shown: true, profile: ''},
+  'the blank composer runs at the effort its profile names, and the one profile is not a word on the chip');
   assert.equal(await desktop.js(`document.getElementById('context').textContent`), '0/64k',
     'and counts against the window its session will have');
   await createSession(desktop);
@@ -851,6 +871,12 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   let mobile = await viaProxy();
   await mobile.wait(online);
   await mobile.wait(`document.querySelector(${JSON.stringify(roster)})`);
+  // A phone opens on a new session's composer, not on the list of sessions.
+  assert.equal(await mobile.js(`${view('conversation')} && !${active} && ${visible('draft')}`), true,
+    'a phone opening a bare address lands on the composer of a new session');
+  assert.equal(await mobile.js(visible('sidebar')), false);
+  await mobile.click('#back');
+  await mobile.wait(`${view('roster')} && ${visible('sidebar')}`);
   assert.equal(await mobile.js(visible('sidebar')), true);
   assert.equal(await mobile.js(visible('rail-strip')), false,
     'the phone is one column, so there is no edge to pull and no strip on it');
@@ -866,16 +892,38 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait(`!(${paletteOpen}) && ${view('roster')} && ${visible('sidebar')}`);
   await mobile.click(roster);
   await mobile.wait(`${active} && document.activeElement.id === 'transcript'`);
-  assert.equal(await mobile.js(`(() => {
-    // A waiting count may stand in front of the name, and nothing else may.
-    const title = document.title.replace(/^\\(\\d+\\) /, '');
-    return title === ${active}.querySelector('.title').textContent + ' · lever harness';
-  })()`), true, 'the tab names the conversation under the harness');
+  assert.equal(await mobile.js(titleNames), true,
+    'the tab names the conversation under the harness, with its word when it wants a person');
   assert.equal(await mobile.js(visible('sidebar')), false);
   await checkViewport(mobile);
   const first = await mobile.js(active + '.dataset.session');
   await mobile.wait(contains('blocks', 'First fixture chunk.'));
   await checkPinned(mobile);
+
+  // The head's mark and wordmark return to the conversation where the pane is
+  // the page, at the place it was read, and take back the entry the `sessions`
+  // button wrote rather than leaving a second one in front of it.
+  await mobile.js(`(() => {
+    const transcript = document.getElementById('transcript');
+    transcript.scrollTop = 120;
+    transcript.dispatchEvent(new Event('scroll'));
+  })()`);
+  await mobile.click('#back');
+  await mobile.wait(`${view('roster')} && ${visible('sidebar')}`);
+  await mobile.click('#sidebar-home');
+  await mobile.wait(`${view('conversation')} && document.activeElement.id === 'transcript'`);
+  // The place is put back by the draw that follows the switch.
+  await mobile.js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
+  assert.equal(await mobile.js(active + '.dataset.session'), first,
+    'a tap on the head returns to the session the list was left from');
+  assert.equal(await mobile.js('document.getElementById("transcript").scrollTop'), 120,
+    'at the place it was read');
+  assert.deepEqual(await mobile.js(`(() => {
+    const entry = history.state ?? {};
+    return {hash: decodeURIComponent(location.hash.slice(1)), session: entry.session ?? null, view: entry.view ?? null};
+  })()`), {hash: first, session: first, view: null},
+  'and the entry the sessions button wrote is taken back, not written in front of it');
+
   await checkDock(mobile);
   assert.equal(requests(),1);
   await drop();
@@ -934,6 +982,8 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   mobile = await viaProxy();
   await mobile.wait(online);
   await mobile.wait(`document.querySelector(${JSON.stringify(roster)})`);
+  await mobile.click('#back');
+  await mobile.wait(`${view('roster')} && ${visible('sidebar')}`);
   await mobile.click(`${roster}[data-session=${JSON.stringify(first)}]`);
   await mobile.wait(contains('blocks', 'Second fixture chunk.'));
   assert.equal(await mobile.js(`document.querySelector('#blocks').textContent.split('A single handheld prompt').length`),2);
@@ -1594,12 +1644,12 @@ try {
     };
   })()`;
 
-  assert.equal(await zoomName(), 'steps', 'a conversation opens at the level that names each call');
+  assert.equal(await zoomName(), 'story', 'a conversation opens at the level that says only what was asked and answered');
+  assert.deepEqual(await wide.js(folds), {work: true, open: false, nested: 2, nestedOpen: 0},
+    'at story the group a turn made is closed, so what it did is one line');
+  await zoomTo('steps');
   assert.deepEqual(await wide.js(folds), {work: true, open: true, nested: 2, nestedOpen: 0},
     'at steps a turn is one open group of the calls it made, each call a line');
-  await zoomTo('story');
-  assert.deepEqual(await wide.js(folds), {work: true, open: false, nested: 2, nestedOpen: 0},
-    'at story the same group is closed, so the calls it made are one line');
   await zoomTo('everything');
   assert.deepEqual(await wide.js(folds), {work: true, open: true, nested: 2, nestedOpen: 2},
     'at everything the group and each call in it are open, holding what they ran');
@@ -1649,6 +1699,64 @@ try {
   // ── The appearance menu: what a walk shows, and what it does not offer ──
   stage = 'appearance preview';
   await checkAppearance(wide);
+
+  // ── One profile: the chip keeps the word that can change, and the settings
+  //    list keeps only the settings that can ──
+  stage = 'one profile';
+  assert.deepEqual(await wide.js(`(() => {
+    const chip = document.getElementById('settings-chip');
+    return {
+      shown: chip.checkVisibility(),
+      profile: document.getElementById('chip-profile').textContent,
+      effort: document.getElementById('chip-effort').textContent.endsWith('max'),
+      name: chip.getAttribute('aria-label'),
+    };
+  })()`), {shown: true, profile: '', effort: true, name: 'settings'},
+  'the one profile is not a word on the chip, which is named for what it opens');
+
+  await wide.click('#settings-chip');
+  await wide.wait(`${paletteOpen} && document.getElementById('palette-heading').textContent === 'settings'`);
+  assert.deepEqual(await wide.js(`[...document.querySelectorAll('#palette-list .palette-item')]
+    .sort((a, b) => Number(a.dataset.index) - Number(b.dataset.index))
+    .map(item => item.querySelector('.name').textContent)`),
+    ['effort', 'shell', 'direct'],
+    'the settings list holds what can change: no profile, and the two shells that can move');
+  assert.equal(await wide.js(`document.getElementById('palette-list').textContent.includes('undefined')`), false,
+    'no row of the settings list prints `undefined` where a shell has no where yet');
+  await wide.click('#palette-close');
+  await wide.wait(`!(${paletteOpen})`);
+
+  await wide.click('#chat-commands');
+  await wide.wait(paletteOpen);
+  assert.equal(await wide.js(`(() => {
+    const list = document.getElementById('palette-list');
+    return list.textContent.includes('undefined') ||
+      [...list.querySelectorAll('.name')].some(name => name.textContent === 'profile');
+  })()`), false, 'a palette with one profile offers no profile picker and prints no `undefined`');
+  await wide.click('#palette-close');
+  await wide.wait(`!(${paletteOpen})`);
+
+  // ── The usage dialog: the page's words, drawn by the app's own sheet ──
+  stage = 'stats dialog';
+  await paletteRun('stats');
+  await wide.wait(`document.querySelector('dialog.stats')?.open === true`);
+  assert.deepEqual(await wide.js(`(() => {
+    const dialog = document.querySelector('dialog.stats');
+    const style = getComputedStyle(dialog);
+    const words = [dialog.querySelector('.stats-title').textContent, dialog.querySelector('.stats-close').textContent,
+      ...Array.from(dialog.querySelectorAll('.stats-choice'), button => button.textContent)];
+    return {
+      upper: words.filter(word => /^[A-Z]/.test(word)),
+      bar: dialog.textContent.includes('|'),
+      filter: dialog.querySelector('.stats-filter').placeholder,
+      radius: style.borderTopLeftRadius,
+      opaque: style.backgroundColor !== 'rgba(0, 0, 0, 0)',
+      inline: dialog.querySelectorAll('[style]').length,
+    };
+  })()`), {upper: [], bar: false, filter: 'model', radius: '12px', opaque: true, inline: 0},
+  'the usage dialog speaks the page voice on the page tokens, with no style of its own');
+  await wide.js(`document.querySelector('dialog.stats').close()`);
+  await wide.wait(`document.querySelector('dialog.stats')?.open === false`);
 
   // ── A title that is the way to the sessions, and the sessions themselves ──
   stage = 'session switcher';
@@ -1885,6 +1993,10 @@ try {
   await touch.wait(online);
   await touch.wait(`document.querySelector(${JSON.stringify(roster)})`);
   await checkViewport(touch);
+  assert.equal(await touch.js(view('conversation')), true,
+    'a phone opening a bare address opens on the composer');
+  await touch.click('#back');
+  await touch.wait(`${view('roster')} && ${visible('sidebar')}`);
   const order = await touch.js(`Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session)`);
   const at = order.indexOf(first);
   assert.ok(at >= 0 && order.length >= 3, 'the sessions a swipe can reach');
@@ -1928,8 +2040,7 @@ try {
   await touch.wait(`${nowShowing} === ${JSON.stringify(nextId)}`);
   assert.equal(await touch.js(`document.getElementById('swipe-peek').hidden`), true,
     'the peek goes with the gesture that showed it');
-  assert.equal(await touch.js(`document.title.replace(/^\\(\\d+\\) /, '')`), await nameOf(nextId) + ' · lever harness',
-    'the conversation the swipe landed on names itself');
+  assert.equal(await touch.js(titleNames), true, 'the conversation the swipe landed on names itself');
 
   await touch.touch({type:'touchStart', x:60, y:320});
   for (const x of [120, 200, 300, 360]) await touch.touch({type:'touchMove', x, y:320});
@@ -1975,6 +2086,20 @@ try {
   assert.equal(await touch.js(nowShowing), first, 'a swipe that starts at the edge turns nothing');
   await checkViewport(touch);
   await touch.close();
+
+  // ── A home screen opens `?new`: the composer, the caret, and the word gone ──
+  stage = 'home screen open';
+  const start = await page(`${address}?new`, true);
+  await start.wait(online);
+  await start.wait(`document.querySelector(${JSON.stringify(roster)})`);
+  assert.deepEqual(await start.js(`({
+    view: document.getElementById('app').dataset.view,
+    chosen: document.querySelector(${JSON.stringify(roster + '[aria-current=true]')}) !== null,
+    caret: document.activeElement.id,
+    search: location.search,
+  })`), {view: 'conversation', chosen: false, caret: 'draft', search: ''},
+  "a home screen's `?new` opens the composer with the caret there, and the address keeps no `new`");
+  await start.close();
 
   assert.deepEqual(errors,[]);
   assert.equal(count, 23, 'the fixture answered every request the page made, and none twice');
