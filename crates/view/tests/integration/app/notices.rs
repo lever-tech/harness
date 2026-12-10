@@ -87,8 +87,8 @@ fn the_zoom_notice_uses_the_key_occurrences_clock() {
     assert!(asked(app.handle(Occurrence::Key(control('t')), 250)).is_empty());
 
     assert_eq!(app.due(250), Some(6_250));
-    assert!(shown(&mut app, 6_249).contains("every output and thought"));
-    assert!(!shown(&mut app, 6_250).contains("every output and thought"));
+    assert!(shown(&mut app, 6_249).contains("steps: a line for each call"));
+    assert!(!shown(&mut app, 6_250).contains("steps: a line for each call"));
     assert_eq!(app.due(6_250), None);
 }
 

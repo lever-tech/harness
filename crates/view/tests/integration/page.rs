@@ -500,16 +500,16 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
 
 #[test]
 fn a_zoom_goes_around_its_three_views() {
-    assert_eq!(Zoom::default(), Zoom::Steps);
+    assert_eq!(Zoom::default(), Zoom::Story);
 
-    let mut zoom = Zoom::Steps;
+    let mut zoom = Zoom::default();
     let around: Vec<Zoom> = (0..3)
         .map(|_| {
             zoom = zoom.next();
             zoom
         })
         .collect();
-    assert_eq!(around, [Zoom::All, Zoom::Story, Zoom::Steps]);
+    assert_eq!(around, [Zoom::Steps, Zoom::All, Zoom::Story]);
 }
 
 fn words(lines: Vec<Line>) -> Vec<String> {

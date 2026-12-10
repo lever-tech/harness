@@ -5,7 +5,7 @@
 /// One thing the right of the border says of the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// How the history is shown, when not the usual way.
+    /// How the history is shown, when not the level this client opens at.
     Zoom,
     Profile,
     Model,

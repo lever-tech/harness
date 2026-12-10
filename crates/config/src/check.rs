@@ -153,6 +153,9 @@ pub fn check(
     if let Err(error) = crate::notify::notify(tree) {
         record(error);
     }
+    if let Err(error) = crate::zoom::zoom(tree) {
+        record(error);
+    }
     let keys = match crate::keys::keys(tree) {
         Ok(keys) => keys,
         Err(error) => {

@@ -1594,12 +1594,12 @@ try {
     };
   })()`;
 
-  assert.equal(await zoomName(), 'steps', 'a conversation opens at the level that names each call');
+  assert.equal(await zoomName(), 'story', 'a conversation opens at the level that says only what was asked and answered');
+  assert.deepEqual(await wide.js(folds), {work: true, open: false, nested: 2, nestedOpen: 0},
+    'at story the group a turn made is closed, so what it did is one line');
+  await zoomTo('steps');
   assert.deepEqual(await wide.js(folds), {work: true, open: true, nested: 2, nestedOpen: 0},
     'at steps a turn is one open group of the calls it made, each call a line');
-  await zoomTo('story');
-  assert.deepEqual(await wide.js(folds), {work: true, open: false, nested: 2, nestedOpen: 0},
-    'at story the same group is closed, so the calls it made are one line');
   await zoomTo('everything');
   assert.deepEqual(await wide.js(folds), {work: true, open: true, nested: 2, nestedOpen: 2},
     'at everything the group and each call in it are open, holding what they ran');

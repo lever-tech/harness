@@ -478,7 +478,7 @@ impl Coordinator {
             lh_view::context(mirror),
             self.wall_ms
                 .and_then(|now| lh_view::cache_warmth(mirror, now)),
-            (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
+            (self.zoom != Zoom::default()).then(|| self.zoom.name().to_owned()),
             pending_settings.then(|| "settings pending".to_owned()),
             pending.compact.then(|| "compacting next".to_owned()),
         ];

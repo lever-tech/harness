@@ -198,7 +198,8 @@ fn a_keymap_set_on_the_app_binds_a_key_that_was_not_bound() {
         },
     );
 
-    assert!(text(&mut app).contains("every output and thought"));
+    // One press from the level a client opens at: the one that names calls.
+    assert!(text(&mut app).contains("steps: a line for each call"));
 }
 
 #[test]

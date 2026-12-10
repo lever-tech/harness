@@ -2176,7 +2176,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         format!("{line} · cold $0.12 · settings pending")
     );
 
-    for zoom in [" · everything", " · story", ""] {
+    for zoom in [" · steps", " · everything", ""] {
         let zoomed = run(&mut page, "zoom", None);
         assert!(zoomed["state"].get("blocks").is_some());
         assert_eq!(
@@ -3665,12 +3665,12 @@ fn the_zoom_and_how_full_the_context_is_are_said_apart_from_the_line() {
     let shown = page.act(json!({"type": "select", "session": SESSION}));
 
     assert_eq!(
-        shown["state"]["zoom"], "steps",
+        shown["state"]["zoom"], "story",
         "the level a page begins at"
     );
 
     // The widest level carries the one name the line and the page share.
-    for level in ["everything", "story", "steps"] {
+    for level in ["steps", "everything", "story"] {
         assert_eq!(run(&mut page, "zoom", None)["state"]["zoom"], level);
     }
 
@@ -3757,14 +3757,24 @@ fn a_block_says_whether_it_folds_and_what_it_holds() {
         ));
     }
 
-    // Steps, the level a page begins at: a list is open, a call's body is not.
-    let steps = page.down(&record(6, done(1)));
+    // Story, the level a page begins at: the list a turn made folds what it
+    // holds, and a call stands as a closed leaf.
+    let story = page.down(&record(6, done(1)));
+    assert_eq!(story["state"]["zoom"], "story");
+    assert!(block(&story, "3:work1").get("open").is_none());
+    assert_eq!(block(&story, "3:work1")["group"], json!(true));
+    assert!(block(&story, "3:call0").get("open").is_none());
+    assert!(block(&story, "3:call0").get("group").is_none());
+    assert!(block(&story, "2:user").get("open").is_none());
+    assert!(block(&story, "2:user").get("group").is_none());
+
+    // Steps: the list opens and says what it did, a call's body still shut.
+    let steps = run(&mut page, "zoom", None);
+    assert_eq!(steps["state"]["zoom"], "steps");
     assert_eq!(block(&steps, "3:work1")["open"], json!(true));
     assert_eq!(block(&steps, "3:work1")["group"], json!(true));
     assert!(block(&steps, "3:call0").get("open").is_none());
     assert!(block(&steps, "3:call0").get("group").is_none());
-    assert!(block(&steps, "2:user").get("open").is_none());
-    assert!(block(&steps, "2:user").get("group").is_none());
 
     // Everything: what each call holds shows too, and the end of the turn.
     let everything = run(&mut page, "zoom", None);
@@ -3775,17 +3785,11 @@ fn a_block_says_whether_it_folds_and_what_it_holds() {
     assert_eq!(block(&everything, "footer:1:turn")["open"], json!(true));
     assert!(block(&everything, "footer:1:turn").get("group").is_none());
 
-    // Story: the list folds what it holds, and a call stays a closed leaf.
-    let story = run(&mut page, "zoom", None);
-    assert_eq!(story["state"]["zoom"], "story");
-    assert!(block(&story, "3:work1").get("open").is_none());
-    assert_eq!(block(&story, "3:work1")["group"], json!(true));
-    assert!(block(&story, "3:call0").get("open").is_none());
-
-    // Back around: the same flags as the first pass.
+    // Back around to the level it began at: the same flags as the first pass.
     let again = run(&mut page, "zoom", None);
-    assert_eq!(again["state"]["zoom"], "steps");
-    assert_eq!(block(&again, "3:work1")["open"], json!(true));
+    assert_eq!(again["state"]["zoom"], "story");
+    assert!(block(&again, "3:work1").get("open").is_none());
+    assert_eq!(block(&again, "3:work1")["group"], json!(true));
     assert!(block(&again, "3:call0").get("open").is_none());
 }
 

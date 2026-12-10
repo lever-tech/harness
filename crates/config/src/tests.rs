@@ -1178,3 +1178,5 @@ mod notify;
 mod shells;
 #[path = "tests/theme.rs"]
 mod theme;
+#[path = "tests/zoom.rs"]
+mod zoom;

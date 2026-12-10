@@ -256,6 +256,9 @@ pub struct App {
     view: View,
     /// How much of every session shows.
     zoom: Zoom,
+    /// The level this client opens at, as its own file said: what the
+    /// border's `zoom` part says the person is not seeing.
+    usual: Zoom,
     /// Those shown before, each as it was left, by id.
     hidden: BTreeMap<String, View>,
     /// The session on screen was put away: it is left for good.
@@ -371,6 +374,7 @@ impl App {
         Ok(Self {
             view: View::new(session),
             zoom: Zoom::default(),
+            usual: Zoom::default(),
             hidden: BTreeMap::new(),
             orphan: false,
             leavings: 0,
@@ -436,6 +440,13 @@ impl App {
     /// Say whether a session that begins to need the person may ring.
     pub fn set_notify(&mut self, enabled: bool) {
         self.notify = enabled;
+    }
+
+    /// Show at `zoom`, and remember it as the way this client opens: the
+    /// border says the level only when the person has moved off it.
+    pub fn set_zoom(&mut self, zoom: Zoom) {
+        self.zoom = zoom;
+        self.usual = zoom;
     }
 
     /// What to ask of the owner first.

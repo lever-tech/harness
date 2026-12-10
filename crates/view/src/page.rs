@@ -22,6 +22,11 @@
 //! knows to paint it again and no surface keeps a frame past its time.
 pub mod lines;
 
+/// How much of a session shows. The levels are `lh_front`'s, so the
+/// configuration of a client reads the name its view is drawn at.
+#[allow(clippy::useless_attribute, clippy::pub_use)]
+pub use lh_front::zoom::Zoom;
+
 use crate::{
     outline::{Block, Shape},
     spinner::FRAME_MS,
@@ -104,47 +109,6 @@ pub(crate) fn count(number: usize, what: &str) -> String {
     match number {
         1 => format!("1 {what}"),
         _ => format!("{number} {what}s"),
-    }
-}
-
-/// How much of a session shows before the person opens anything.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Zoom {
-    /// What was asked and what was answered. Everything a turn did in
-    /// between is one line.
-    Story,
-    /// And a line for each thing done: a call, a thought, a note.
-    #[default]
-    Steps,
-    /// And what each of them holds: output, reasoning, the turn's ledger.
-    All,
-}
-
-impl Zoom {
-    /// The next level, around: one key reaches all three.
-    pub fn next(self) -> Self {
-        match self {
-            Self::Story => Self::Steps,
-            Self::Steps => Self::All,
-            Self::All => Self::Story,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Story => "story",
-            Self::Steps => "steps",
-            Self::All => "everything",
-        }
-    }
-
-    /// What shows at this level, for whoever just chose it.
-    pub fn about(self) -> &'static str {
-        match self {
-            Self::Story => "prompts and answers",
-            Self::Steps => "a line for each call",
-            Self::All => "every output and thought",
-        }
     }
 }
 

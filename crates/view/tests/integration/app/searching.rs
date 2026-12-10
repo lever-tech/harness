@@ -83,9 +83,7 @@ fn what_is_found_in_a_closed_list_is_opened_to() {
         app.handle(recorded(seq as u64, record), 0);
     }
 
-    // In the story, what the turn did is one closed line.
-    press(&mut app, control('t'));
-    press(&mut app, control('t'));
+    // A client opens at the story, where what the turn did is one closed line.
     assert!(!text(&mut app).contains("cargo test"));
 
     press(&mut app, control('r'));
@@ -262,4 +260,61 @@ fn a_block_is_found_by_its_kind_and_its_words_in_any_case() {
     press(&mut app, Key::new(Code::Up));
     enter(&mut app);
     assert_eq!(read_here(&mut app).as_deref(), Some("first"));
+}
+
+/// A search made after the level changes goes to what the new level lays out:
+/// the call a hit stands in is what is opened, and what is read.
+#[test]
+fn what_is_found_after_a_zoom_change_is_gone_to_at_the_new_level() {
+    let mut app = following();
+    let call = |id: &str, command: &str| {
+        let arguments = json!({ "command": command }).to_string();
+
+        json!({"id": id, "type": "function", "function": {"name": "shell", "arguments": arguments}})
+    };
+    let records = [
+        started(1),
+        user("go"),
+        message(json!({
+            "role": "assistant",
+            "tool_calls": [call("a", "cargo test"), call("b", "ls target")],
+        })),
+        message(json!({
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "6 tests passed",
+            "result": {"status": "exited", "exit_code": 0},
+        })),
+        result("b"),
+        answer("all green"),
+        done(1),
+    ];
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+    text(&mut app);
+
+    // Off the level this client opened at: what the turn did is a line for
+    // each call, every one of them still folded.
+    press(&mut app, control('t'));
+    let at_steps = text(&mut app);
+    assert!(
+        at_steps.contains("steps: a line for each call"),
+        "{at_steps}"
+    );
+    assert!(!at_steps.contains("6 tests passed"), "{at_steps}");
+
+    press(&mut app, control('r'));
+    kind(&mut app, "cargo");
+    assert_eq!(listed(&mut app), ["call  cargo test"]);
+    enter(&mut app);
+
+    assert_eq!(app.focus(), Focus::Composer);
+    let gone_to = text(&mut app);
+    assert!(gone_to.contains("▾ cargo test"), "{gone_to}");
+    assert!(gone_to.contains("6 tests passed"), "{gone_to}");
+    assert!(
+        read_here(&mut app).is_some_and(|read| read.contains("6 tests passed")),
+        "the call gone to is the one read"
+    );
 }
