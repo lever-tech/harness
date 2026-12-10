@@ -1,5 +1,7 @@
-// Analytics modal powered by GET /api/stats. Uses native <dialog> and the
-// existing theme tokens so it adds zero markup to index.html until opened.
+// The usage dialog: what the owner's stats endpoint says, drawn on the page's
+// own surface. It is opened from the palette and adds no markup to index.html
+// until then; its words are the page's, and `.stats` in app.css draws it on the
+// tokens rather than on a fill and a corner of its own.
 
 const RANGES = ['24h', '7d', '30d', '90d', 'all'];
 const GROUPS = ['model', 'provider', 'profile', 'day', 'week', 'month'];
@@ -24,17 +26,28 @@ function fmtRate(r) {
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === 'class') node.className = v;
-    else if (k === 'style') node.setAttribute('style', v);
-    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
-    else node.setAttribute(k, v);
+
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
   }
+
   for (const child of children) {
     if (child == null) continue;
     node.append(typeof child === 'string' ? document.createTextNode(child) : child);
   }
+
   return node;
+}
+
+/** One choice of the dialog's two rows: a range, or a grouping. */
+function choice(text, active, pick) {
+  const button = el('button', { type: 'button', class: 'stats-choice', onclick: pick }, text);
+
+  button.dataset.active = String(active);
+
+  return button;
 }
 
 export class StatsView {
@@ -51,88 +64,62 @@ export class StatsView {
 
   ensureDialog() {
     if (this.dialog) return;
-    const closeBtn = el('button', {
-      type: 'button',
-      style: 'border:1px solid var(--border, #444);background:transparent;color:inherit;padding:4px 10px;border-radius:6px;cursor:pointer;',
-      onclick: () => this.close(),
-    }, 'Close');
 
-    const rangeWrap = el('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;' });
-    this.rangeBtns = new Map();
-    for (const r of RANGES) {
-      const btn = el('button', {
-        type: 'button',
-        onclick: () => { this.since = r; this.syncButtons(); this.load(); },
-      }, r);
-      this.rangeBtns.set(r, btn);
-      rangeWrap.append(btn);
-    }
-
-    const groupWrap = el('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;' });
-    this.groupBtns = new Map();
-    for (const g of GROUPS) {
-      const btn = el('button', {
-        type: 'button',
-        onclick: () => { this.groupBy = g; this.syncButtons(); this.load(); },
-      }, g);
-      this.groupBtns.set(g, btn);
-      groupWrap.append(btn);
-    }
-
-    const filterInput = el('input', {
+    const close = el('button', { type: 'button', class: 'stats-close', onclick: () => this.close() }, 'close');
+    const ranges = el('div', { class: 'stats-choices' });
+    const groups = el('div', { class: 'stats-choices' });
+    const filter = el('input', {
       type: 'search',
-      placeholder: 'Filter model…',
-      style: 'padding:4px 8px;border:1px solid var(--border, #444);border-radius:6px;background:transparent;color:inherit;font:inherit;min-width:140px;',
-      oninput: (ev) => { this.model = ev.target.value.trim(); this.load(); },
+      class: 'stats-filter',
+      placeholder: 'model',
+      'aria-label': 'model',
+      oninput: (event) => {
+        this.model = event.target.value.trim();
+        this.load();
+      },
     });
 
-    this.status = el('div', { style: 'font-size:12px;opacity:0.75;margin:8px 0;' }, '');
-    this.body = el('div', { style: 'overflow:auto;max-height:68vh;' });
+    this.rangeBtns = new Map();
+    for (const range of RANGES) {
+      const button = choice(range, range === this.since, () => {
+        this.since = range;
+        this.syncButtons();
+        this.load();
+      });
 
-    const header = el(
-      'div',
-      { style: 'display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;' },
-      el('strong', { style: 'font-size:15px;' }, 'Usage & Cost Analytics'),
-      closeBtn,
-    );
-    const controls = el(
-      'div',
-      { style: 'display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px;' },
-      rangeWrap,
-      el('span', { style: 'opacity:0.4;' }, '|'),
-      groupWrap,
-      filterInput,
-    );
+      this.rangeBtns.set(range, button);
+      ranges.append(button);
+    }
 
-    this.dialog = el(
-      'dialog',
-      {
-        style: 'width:min(960px, 94vw);max-width:960px;padding:16px 18px;border-radius:10px;border:1px solid var(--border, #444);background:var(--surface, var(--bg, #111));color:var(--fg, #eee);font-family:var(--font-sans, system-ui, sans-serif);',
-      },
-      header,
-      controls,
-      this.status,
-      this.body,
-    );
-    this.dialog.addEventListener('click', (ev) => {
-      if (ev.target === this.dialog) this.close();
+    this.groupBtns = new Map();
+    for (const group of GROUPS) {
+      const button = choice(group, group === this.groupBy, () => {
+        this.groupBy = group;
+        this.syncButtons();
+        this.load();
+      });
+
+      this.groupBtns.set(group, button);
+      groups.append(button);
+    }
+
+    this.status = el('p', { class: 'stats-status' }, '');
+    this.body = el('div', { class: 'stats-body' });
+
+    const header = el('header', { class: 'stats-head' }, el('h2', { class: 'stats-title', id: 'stats-title' }, 'usage'), close);
+    const controls = el('div', { class: 'stats-controls' }, ranges, groups, filter);
+
+    this.dialog = el('dialog', { class: 'stats', 'aria-labelledby': 'stats-title' }, header, controls, this.status, this.body);
+    this.dialog.addEventListener('click', (event) => {
+      if (event.target === this.dialog) this.close();
     });
     document.body.append(this.dialog);
     this.syncButtons();
   }
 
   syncButtons() {
-    const styleBtn = (btn, active) => {
-      btn.setAttribute(
-        'style',
-        `padding:3px 9px;border-radius:6px;cursor:pointer;font-size:12px;border:1px solid var(--border, #444);` +
-        (active
-          ? 'background:var(--accent, #5b8cff);color:#fff;border-color:transparent;'
-          : 'background:transparent;color:inherit;'),
-      );
-    };
-    for (const [k, btn] of this.rangeBtns) styleBtn(btn, k === this.since);
-    for (const [k, btn] of this.groupBtns) styleBtn(btn, k === this.groupBy);
+    for (const [key, button] of this.rangeBtns) button.dataset.active = String(key === this.since);
+    for (const [key, button] of this.groupBtns) button.dataset.active = String(key === this.groupBy);
   }
 
   open() {
@@ -147,56 +134,58 @@ export class StatsView {
 
   async load() {
     const id = ++this.seq;
-    this.status.textContent = 'Loading analytics…';
+
+    this.status.textContent = 'loading';
+
     const params = new URLSearchParams();
+
     if (this.since && this.since !== 'all') params.set('since', this.since);
     params.set('group_by', this.groupBy);
     if (this.model) params.set('model', this.model);
+
     try {
       const report = await this.fetchStats(params.toString());
+
       if (id !== this.seq) return;
       this.render(report);
-    } catch (err) {
+    } catch (error) {
       if (id !== this.seq) return;
-      this.status.textContent = `Failed to load stats: ${err?.message ?? err}`;
+      this.status.textContent = `the stats were not read: ${error?.message ?? error}`;
       this.body.replaceChildren();
     }
   }
 
   render(report) {
     const s = report.summary;
+
     this.status.textContent =
       `${report.sessions_scanned} sessions scanned (${s.sessions} matched) · ${s.requests} requests (${s.failed_requests} failed, ${s.retried_requests} retried) · ${s.tool_calls} tool calls (${s.tool_failures} failed)`;
 
     const card = (label, value, sub = '') => el(
       'div',
-      { style: 'padding:10px 12px;border:1px solid var(--border, #333);border-radius:8px;min-width:140px;flex:1;' },
-      el('div', { style: 'font-size:11px;opacity:0.7;text-transform:uppercase;letter-spacing:0.04em;' }, label),
-      el('div', { style: 'font-size:18px;font-weight:600;margin-top:3px;font-family:var(--font-mono, monospace);' }, value),
-      sub ? el('div', { style: 'font-size:11px;opacity:0.7;margin-top:2px;' }, sub) : null,
+      { class: 'stats-card' },
+      el('div', { class: 'stats-card-label' }, label),
+      el('div', { class: 'stats-card-value' }, value),
+      sub ? el('div', { class: 'stats-card-sub' }, sub) : null,
     );
 
-    const kpis = el(
+    const cards = el(
       'div',
-      { style: 'display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;' },
-      card('Total Spend', `$${s.cost_usd.toFixed(4)}`, `cache saved ~$${s.cache_saved_usd.toFixed(4)}`),
-      card('Tokens', fmtCount(s.total_tokens), `${fmtCount(s.prompt_tokens)} in · ${fmtCount(s.completion_tokens)} out`),
-      card('Cache Hit Rate', `${s.cache_hit_pct.toFixed(1)}%`, `${fmtCount(s.cached_tokens)} cached · ${fmtCount(s.cache_write_tokens)} write`),
-      card('TTFT p50 / p95', `${fmtMs(s.ttft_p50_ms)} / ${fmtMs(s.ttft_p95_ms)}`, `answer p50 ${fmtMs(s.answer_ttft_p50_ms)}`),
-      card('Speed enc / dec', `${fmtRate(s.avg_encode_tok_s)} / ${fmtRate(s.avg_decode_tok_s)}`, 'tok/s'),
+      { class: 'stats-cards' },
+      card('total spend', `$${s.cost_usd.toFixed(4)}`, `cache saved ~$${s.cache_saved_usd.toFixed(4)}`),
+      card('tokens', fmtCount(s.total_tokens), `${fmtCount(s.prompt_tokens)} in · ${fmtCount(s.completion_tokens)} out`),
+      card('cache hit rate', `${s.cache_hit_pct.toFixed(1)}%`, `${fmtCount(s.cached_tokens)} cached · ${fmtCount(s.cache_write_tokens)} write`),
+      card('ttft p50 / p95', `${fmtMs(s.ttft_p50_ms)} / ${fmtMs(s.ttft_p95_ms)}`, `answer p50 ${fmtMs(s.answer_ttft_p50_ms)}`),
+      card('speed enc / dec', `${fmtRate(s.avg_encode_tok_s)} / ${fmtRate(s.avg_decode_tok_s)}`, 'tok/s'),
     );
 
     if (!report.buckets?.length) {
-      this.body.replaceChildren(kpis, el('p', { style: 'opacity:0.7;' }, 'No matching requests in this range.'));
+      this.body.replaceChildren(cards, el('p', { class: 'stats-empty' }, 'nothing in this range'));
       return;
     }
 
-    const th = (text, right = true) => el('th', {
-      style: `padding:6px 8px;border-bottom:1px solid var(--border, #444);text-align:${right ? 'right' : 'left'};font-size:11px;opacity:0.75;white-space:nowrap;`,
-    }, text);
-    const td = (text, right = true) => el('td', {
-      style: `padding:6px 8px;border-bottom:1px solid var(--border, #2a2a2a);text-align:${right ? 'right' : 'left'};font-family:${right ? 'var(--font-mono, monospace)' : 'inherit'};white-space:nowrap;`,
-    }, text);
+    const th = (text, numeric = true) => el('th', { class: 'stats-head-cell', 'data-num': String(numeric) }, text);
+    const td = (text, numeric = true) => el('td', { class: 'stats-cell', 'data-num': String(numeric) }, text);
 
     const head = el('tr', {},
       th(report.group_by, false),
@@ -225,10 +214,11 @@ export class StatsView {
 
     const table = el(
       'table',
-      { style: 'width:100%;border-collapse:collapse;font-size:12.5px;' },
+      { class: 'stats-table' },
       el('thead', {}, head),
       el('tbody', {}, ...rows),
     );
-    this.body.replaceChildren(kpis, table);
+
+    this.body.replaceChildren(cards, table);
   }
 }

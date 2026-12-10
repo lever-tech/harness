@@ -1019,6 +1019,39 @@ fn the_border_says_a_deferred_change_it_shows_and_no_notice_repeats_it() {
     );
 }
 
+#[test]
+fn stats_says_a_bucket_only_where_there_is_more_than_one() {
+    use lh_session::stats::{GroupBy, StatsBucket, StatsReport};
+
+    let bucket = |key: &str| StatsBucket {
+        key: key.into(),
+        ..StatsBucket::default()
+    };
+    let report = |keys: &[&str]| StatsReport {
+        group_by: GroupBy::Model,
+        sessions_scanned: 1,
+        summary: bucket("all"),
+        buckets: keys.iter().map(|key| bucket(key)).collect(),
+    };
+    let mut app = following();
+
+    // One bucket repeats the summary: only the four rows above it stand.
+    app.handle(Occurrence::Stats(Ok(report(&["qwen4"]))), 0);
+    let rows = listed(&mut app);
+    assert!(!rows.iter().any(|row| row.starts_with("qwen4")), "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row.starts_with("total spend")),
+        "{rows:?}"
+    );
+    press(&mut app, Key::new(Code::Esc));
+
+    // Two buckets say what the summary cannot.
+    app.handle(Occurrence::Stats(Ok(report(&["qwen4", "opus"]))), 0);
+    let rows = listed(&mut app);
+    assert!(rows.iter().any(|row| row.starts_with("qwen4")), "{rows:?}");
+    assert!(rows.iter().any(|row| row.starts_with("opus")), "{rows:?}");
+}
+
 /// Ctrl+U empties what a menu was asked for, from any caret, and the list
 /// is whole again; one undo is what it was.
 #[test]
