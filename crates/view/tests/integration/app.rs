@@ -388,6 +388,21 @@ fn profiles(app: &mut App, offers: Vec<Offer>) {
     );
 }
 
+/// A session with a frame and a conversation behind it: it can compact, go
+/// on and warm, and its shells take a target.
+fn can_act(app: &mut App) {
+    states(
+        app,
+        Runtime {
+            can_compact: true,
+            can_continue: true,
+            can_warm: Some(true),
+            moving_shells: Some(vec!["shell".into(), "box".into()]),
+            ..Runtime::default()
+        },
+    );
+}
+
 /// The owner asks whether `command` may run.
 fn ask_to_run(app: &mut App, command: &str) {
     let [_, asked] = asking("c1");

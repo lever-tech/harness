@@ -10,6 +10,7 @@
 //! do, and [`keys::Keymap`] is how keys reach it.
 #![deny(unreachable_pub, clippy::pub_use)]
 
+pub mod acts;
 pub mod app;
 pub mod attachments;
 pub mod command;

@@ -388,6 +388,7 @@ fn clicking_in_single_line_and_multiline_menu_queries_positions_the_caret() {
 
     // Multiline menu query (`/compact`).
     let mut app = following();
+    can_act(&mut app);
     kind(&mut app, "/compact ");
     kind(&mut app, "one");
     press(&mut app, control('j'));

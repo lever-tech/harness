@@ -31,6 +31,15 @@ pub(super) struct Along {
 }
 
 impl Along {
+    /// How many files of `profile` are read, where they have been: none
+    /// listed is a profile with none, rather than one not asked yet.
+    pub(super) fn read(&self, profile: &str) -> Option<usize> {
+        let read =
+            self.asked.is_none() && self.profile.as_ref().is_some_and(|asked| asked == profile);
+
+        read.then_some(self.files.len())
+    }
+
     /// The connection went: what was asked will not be answered.
     pub(super) fn lose(&mut self) {
         self.asked = None;
