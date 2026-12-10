@@ -98,6 +98,10 @@ impl Host {
             shells: (profile.shells.iter())
                 .map(|spec| spec.name.clone())
                 .collect(),
+            moving_shells: (profile.shells.iter())
+                .filter(|spec| lh_host::config::moves(spec))
+                .map(|spec| spec.name.clone())
+                .collect(),
             name,
             efforts: Some(efforts),
             effort: profile.effort,

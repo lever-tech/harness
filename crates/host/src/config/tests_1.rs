@@ -1,5 +1,3 @@
-
-
 use lh_core::argv::InputMode;
 
 #[test]
@@ -9,7 +7,8 @@ fn a_profiles_shells_are_records_selected_by_name_and_shown_with_their_origin() 
     assert_eq!(default, [lh_config::layer::ShellSpec::default_shell()]);
 
     // A profile keeps the records it selects, and two profiles keep two.
-    let selected = json!({"shell": {"command": ["ssh", "-T", "box"], "input": "stdin"}, "name": "box"});
+    let selected =
+        json!({"shell": {"command": ["ssh", "-T", "box"], "input": "stdin"}, "name": "box"});
     let mut places = profile(json!({"shells": [selected]}));
     places["default"] = json!("a");
     let dev = json!({"shell": {"command": ["/bin/bash", "-c"]}, "name": "dev"});
@@ -94,8 +93,6 @@ fn xdg_paths_win_over_home_relative_values_are_ignored_and_state_needs_no_config
         "ordinary full discovery still requires a config location"
     );
 }
-
-
 
 #[test]
 fn invocation_variables_start_as_host_bytes_and_clones_share_the_snapshot() {
@@ -267,7 +264,11 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
         "---\ndescription: No fence.\n---oops\n",
     ] {
         put(&root.join("strict/SKILL.md"), text);
-        fails(Config::load(&path, None, None), "InvalidSkill", "strict/SKILL.md");
+        fails(
+            Config::load(&path, None, None),
+            "InvalidSkill",
+            "strict/SKILL.md",
+        );
     }
     let prefix = "---\ndescription: Flat boundary.\npadding: ";
     let tail = "\n---";
@@ -326,7 +327,13 @@ fn a_shell_describes_itself_by_the_file_its_record_names() {
     // version brings anew.
     let plain = json!([{"shell": {"command": ["/bin/sh", "-c"]}, "name": "sh"}]);
     put(&path, profile(json!({"shells": plain})));
-    assert!(Config::load(&path, None, None).unwrap().prompts.shells.is_empty());
+    assert!(
+        Config::load(&path, None, None)
+            .unwrap()
+            .prompts
+            .shells
+            .is_empty()
+    );
 }
 
 /// A config whose one profile `a` selects `values`'s shells, with `home` as
@@ -397,7 +404,8 @@ fn a_shell_runs_where_its_target_says_and_a_relative_directory_from_the_session(
     let error = resolve_shell(&bare, spec_of(&bare, "home"), None, &root, None).unwrap_err();
     assert_eq!(error.name(), "MissingHome");
     // Where the session already runs is what its relative directories read.
-    let dot = json!({"shells": [{"shell": {"command": ["/bin/sh", "-c"], "cwd": "."}, "name": "dot"}]});
+    let dot =
+        json!({"shells": [{"shell": {"command": ["/bin/sh", "-c"], "cwd": "."}, "name": "dot"}]});
     let cfg = with_home(&root, dot);
     let later = resolve_shell(&cfg, spec_of(&cfg, "dot"), None, &root.join("work"), None);
     assert_eq!(later.unwrap().cwd, Some(root.join("work")));
@@ -484,18 +492,30 @@ fn a_directory_a_shell_cannot_reach_names_the_shell_and_the_field() {
     assert!(
         error
             .facts()
-            .contains(&lh_core::error::Fact::Path(crate::error::home(&root.join("absent"))))
+            .contains(&lh_core::error::Fact::Path(crate::error::home(
+                &root.join("absent")
+            )))
     );
     let error = resolve_shell(&cfg, spec_of(&cfg, "flat"), None, &root, None).unwrap_err();
     assert_eq!(error.name(), "IoError");
-    assert!(error.facts().contains(&lh_core::error::Fact::Os(libc::ENOTDIR)));
+    assert!(
+        error
+            .facts()
+            .contains(&lh_core::error::Fact::Os(libc::ENOTDIR))
+    );
     assert!(located(&error, "flat"), "{error}");
     // A target of `-` is the directory the shell ran in before, and one
     // session has none yet.
     let error = resolve_shell(&cfg, spec_of(&cfg, "back"), None, &root, None).unwrap_err();
     assert_eq!(error.name(), "MissingPrevious");
     assert!(located(&error, "back"), "{error}");
-    let back = resolve_shell(&cfg, spec_of(&cfg, "back"), None, &root, Some(&root.join("file")));
+    let back = resolve_shell(
+        &cfg,
+        spec_of(&cfg, "back"),
+        None,
+        &root,
+        Some(&root.join("file")),
+    );
     assert_eq!(back.err().unwrap().name(), "IoError");
     let back = resolve_shell(&cfg, spec_of(&cfg, "back"), None, &root, Some(&root));
     assert_eq!(back.unwrap().cwd, Some(root.clone()));
@@ -526,6 +546,16 @@ fn a_session_resolves_a_shell_by_its_name_where_it_already_runs() {
     let error = shell_for(&cfg, "sh", None, None, None, &root).unwrap_err();
     assert_eq!(error.name(), "UnknownShell");
     assert!(located(&error, "sh"), "{error}");
+    // A shell whose record takes no target runs where it says: a where
+    // named for it changes nothing, and is refused rather than recorded.
+    assert!(!moves(spec_of(&cfg, "box")));
+    let error = shell_for(&cfg, "box", Some("work"), None, None, &root).unwrap_err();
+    assert_eq!(error.name(), "ShellUnchangeable");
+    assert!(located(&error, "box"), "{error}");
+    // The one that does take one runs there.
+    assert!(moves(spec_of(&cfg, "here")));
+    let moved = shell_for(&cfg, "here", Some("work"), None, None, &root).unwrap();
+    assert_eq!(moved.cwd, Some(root.join("work")));
 }
 
 #[test]
@@ -559,12 +589,18 @@ fn a_sessions_shells_keep_what_it_has_and_an_override_names_one() {
     // An override names a shell by the name of its tool, and the last of two
     // says where it runs.
     let over = [(Some("sh".to_owned()), "work".to_owned())];
-    assert_eq!(shells(&cfg, &kept, &over, &root).unwrap()[0].cwd, Some(root.join("work")));
+    assert_eq!(
+        shells(&cfg, &kept, &over, &root).unwrap()[0].cwd,
+        Some(root.join("work"))
+    );
     let twice = [
         (Some("sh".to_owned()), "work".to_owned()),
         (Some("sh".to_owned()), "sub".to_owned()),
     ];
-    assert_eq!(shells(&cfg, &kept, &twice, &root).unwrap()[0].cwd, Some(root.join("sub")));
+    assert_eq!(
+        shells(&cfg, &kept, &twice, &root).unwrap()[0].cwd,
+        Some(root.join("sub"))
+    );
     // One that names none is the first shell's.
     let first = [(None, "sub".to_owned())];
     let all = shells(&cfg, &kept, &first, &root).unwrap();
@@ -575,7 +611,12 @@ fn a_sessions_shells_keep_what_it_has_and_an_override_names_one() {
     assert_eq!(all[1].launcher.words(), ["ssh", "-T", "work"]);
     // An override naming what the profile has no shell of is refused, and so
     // is the default shell of a profile that has none.
-    let error = shells(&cfg, &[], &[(Some("gone".to_owned()), "work".to_owned())], &root);
+    let error = shells(
+        &cfg,
+        &[],
+        &[(Some("gone".to_owned()), "work".to_owned())],
+        &root,
+    );
     assert_eq!(error.unwrap_err().name(), "UnknownShell");
     let none = with_home(&root, json!({"shells": []}));
     let error = shells(&none, &[], &[(None, "work".to_owned())], &root);
@@ -718,11 +759,15 @@ fn loaded_files_detects_symlink_retarget_and_mount_skill_changes() {
     let skills = tmp.path().join("skills");
     std::fs::create_dir(&skills).unwrap();
     let skill = skills.join("alpha.md");
-    std::fs::write(&skill, "---
+    std::fs::write(
+        &skill,
+        "---
 description: alpha v1
 ---
 body
-").unwrap();
+",
+    )
+    .unwrap();
 
     let yaml = |model: &str| {
         format!(
@@ -750,22 +795,30 @@ profiles:
     assert!(!cfg.loaded_files().changed());
 
     // Editing a skill's description invalidates freshness.
-    std::fs::write(&skill, "---
+    std::fs::write(
+        &skill,
+        "---
 description: alpha v2 updated
 ---
 body
-").unwrap();
+",
+    )
+    .unwrap();
     assert!(cfg.loaded_files().changed());
     let cfg = Config::load(&link, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());
 
     // Adding a new skill file to a tracked mount directory invalidates freshness.
     let beta = skills.join("beta.md");
-    std::fs::write(&beta, "---
+    std::fs::write(
+        &beta,
+        "---
 description: beta skill
 ---
 body
-").unwrap();
+",
+    )
+    .unwrap();
     assert!(cfg.loaded_files().changed());
     let cfg = Config::load(&link, None, None).unwrap();
     assert!(!cfg.loaded_files().changed());

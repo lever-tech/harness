@@ -211,6 +211,10 @@ pub struct Runtime {
     pub can_continue: bool,
     #[serde(default)]
     pub can_compact: bool,
+    /// Whether `Warm` would be taken now: a prefix to keep, and no turn or
+    /// call of the session's own in the way.
+    #[serde(default)]
+    pub can_warm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_used: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +227,12 @@ pub struct Runtime {
     pub pending: PendingGlance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<Vec<Effort>>,
+    /// The names of the shells whose record takes a target: naming a where
+    /// for one of them moves where its commands run, and for any other it
+    /// changes nothing. The shells the session runs now, those a staged
+    /// change would run included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moving_shells: Vec<String>,
 }
 
 /// What every version reads of a first message, up or down, whatever else
@@ -621,6 +631,11 @@ pub struct Offer {
     /// not read now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shells: Vec<String>,
+    /// Those of its shells whose record takes a target, as
+    /// [`Runtime::moving_shells`]: naming a where for any other changes
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moving_shells: Vec<String>,
 }
 
 impl Offer {
@@ -632,6 +647,7 @@ impl Offer {
             effort: None,
             context_tokens: None,
             shells: Vec::new(),
+            moving_shells: Vec::new(),
         }
     }
 }

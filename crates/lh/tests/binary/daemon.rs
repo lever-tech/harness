@@ -506,6 +506,7 @@ fn the_owner_offers_each_profile_with_what_a_session_of_it_starts_with() {
         effort: Some(Effort::High),
         context_tokens: Some(8000),
         shells: vec!["shell".into(), "box".into()],
+        moving_shells: vec!["shell".into(), "box".into()],
     };
     assert_eq!(profiles, [offer]);
 

@@ -785,3 +785,24 @@ fn compact_staged_during_warm_runs_on_success_drops_on_stop_and_carries_on_steer
     });
     assert_eq!(steered.phase(), None);
 }
+
+/// Whether a warm would be taken: a prefix to keep, and no turn of the
+/// session's own in the way.
+#[test]
+fn can_warm_is_the_prefix_a_turn_has_written() {
+    let mut session = Session::new(auto());
+    assert!(!session.machine.runtime().can_warm);
+
+    session.prompt("hello");
+    let id = session.request();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("world"), usage(50, 10))),
+    });
+    assert!(session.machine.runtime().can_warm);
+
+    // A turn at work is no time to ask the provider to keep anything.
+    session.prompt("again");
+    let _ = session.request();
+    assert!(!session.machine.runtime().can_warm);
+}

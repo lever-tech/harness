@@ -11,7 +11,7 @@ use lh_front::Line;
 use lh_front::keys::{Code, Key, MouseKind};
 use lh_session::{
     machine::Live,
-    protocol::{Down, Event, Glance, Launch, Offer, Up},
+    protocol::{Down, Event, Glance, Launch, Offer, Runtime, Up},
     record::Record,
     roster::Brief,
 };
@@ -360,6 +360,43 @@ fn status(app: &mut App, phase: Phase, call: Option<&str>) {
     );
 }
 
+/// What the session states of its own runtime: what it can do, and which of
+/// its shells a where moves.
+fn states(app: &mut App, runtime: Runtime) {
+    states_with(app, None, runtime);
+}
+
+/// What the session states of its runtime and of the turn it runs, if any.
+fn states_with(app: &mut App, status: Option<Status>, runtime: Runtime) {
+    app.handle(event(Event::Status { status, runtime }), 0);
+}
+
+/// The profiles the owner lists a person may choose from.
+fn profiles(app: &mut App, offers: Vec<Offer>) {
+    app.handle(
+        Occurrence::Down(Down::Profiles {
+            tag: 0,
+            profiles: offers,
+        }),
+        0,
+    );
+}
+
+/// A session with a frame and a conversation behind it: it can compact, go
+/// on and warm, and its shells take a target.
+fn can_act(app: &mut App) {
+    states(
+        app,
+        Runtime {
+            can_compact: true,
+            can_continue: true,
+            can_warm: true,
+            moving_shells: vec!["shell".into(), "box".into()],
+            ..Runtime::default()
+        },
+    );
+}
+
 /// The owner asks whether `command` may run.
 fn ask_to_run(app: &mut App, command: &str) {
     let [_, asked] = asking("c1");
@@ -377,6 +414,7 @@ fn it_opens_by_watching_and_following_once() {
         app.open(),
         [
             Intent::Send(Up::Watch),
+            Intent::Send(Up::Profiles { tag: 0 }),
             Intent::Send(Up::Recall { tag: 1 }),
             Intent::Send(Up::Subscribe {
                 session: session(),

@@ -119,10 +119,17 @@ pub(super) fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
 }
 
 impl App {
-    /// Every command with a name, and the keys that reach it from where the
-    /// person is.
+    /// Every command with a name that can act here, and the keys that reach
+    /// it from where the person is. One that cannot act is not offered: a row
+    /// that could only refuse or do nothing is not a choice.
     pub(super) fn palette(&self) -> Stage {
-        let named = COMMANDS.iter().filter(|command| !command.name.is_empty());
+        let facts = crate::acts::Facts::of(&self.view.mirror, self.listed_profiles());
+        let attached = !self.detach_items().is_empty();
+        let named = COMMANDS.iter().filter(|command| {
+            let local = command.action != Action::Detach || attached;
+
+            !command.name.is_empty() && local && crate::acts::acts(command, &facts)
+        });
 
         let items = named.map(|command| {
             let keys = self.keymap.keys(command, Focus::Composer).join(" · ");
@@ -221,7 +228,13 @@ impl App {
                 Choice::None,
             ),
         ];
-        for b in &report.buckets {
+        // One bucket is the summary said again: only a split of two or more
+        // says something the rows above do not.
+        let buckets = match report.buckets.len() > 1 {
+            true => report.buckets.as_slice(),
+            false => &[],
+        };
+        for b in buckets {
             let detail = format!(
                 "{} reqs · {} tok ({:.1}%) · cache {:.1}% · ttft {} · dec {}",
                 b.requests,
@@ -275,30 +288,20 @@ impl App {
             }
 
             // The words typed say where the shell runs: the session's
-            // shells are listed, each with what it runs commands through now
-            // and any staged target waiting for the next request.
+            // shells are listed, each with where it runs now, in the words
+            // the banner says it, and any staged move waiting for the next
+            // request.
             (Argument::Text, Action::Shell) => {
                 let effective = crate::effective_shells(&self.view.mirror);
                 let shell = |shell: &Shell| {
                     let choice = Choice::Shell(shell.name.clone());
-                    let next = shell.display();
+                    let about = crate::shell_about(shell);
                     let committed = glance.shells.iter().find(|s| s.name == shell.name);
+                    let moved = committed != Some(shell);
 
-                    match committed {
-                        Some(committed) => {
-                            let current = committed.display();
-                            if next != current {
-                                item(
-                                    &shell.name,
-                                    &format!("{current} → {next}"),
-                                    "next".into(),
-                                    choice,
-                                )
-                            } else {
-                                item(&shell.name, &current, String::new(), choice)
-                            }
-                        }
-                        None => item(&shell.name, &next, "next".into(), choice),
+                    match moved {
+                        true => item(&shell.name, &about, "next".into(), choice),
+                        false => item(&shell.name, &about, String::new(), choice),
                     }
                 };
                 let items = effective.iter().map(shell).collect();
@@ -555,6 +558,14 @@ impl App {
                 if self.menus.len() <= open {
                     self.menus.clear();
                 }
+            }
+
+            // The effort the session already runs at is no change: the menu
+            // closes, and nothing goes to the owner.
+            Some(Choice::Effort(effort))
+                if effort == self.view.mirror.glance.effort.unwrap_or(Effort::Default) =>
+            {
+                self.menus.clear();
             }
 
             Some(Choice::Effort(effort)) => {
@@ -839,11 +850,26 @@ impl App {
         // Deferred changes asked for while a request or call runs apply at the next request.
         let deferred =
             self.lost.is_none() && change.deferred() && self.view.mirror.runtime.defers_settings;
-        if deferred {
+        // What a part of the border already says needs no notice: the notice
+        // is for a change nothing on the screen shows.
+        if deferred && self.change_unshown(&change) {
             self.tell("taken on the next request".into());
         }
 
         self.tagged(|session, tag| change.into_up(session, tag), intents);
+    }
+
+    /// Whether no part of the border carries `change`: a profile and an
+    /// effort it says have a part, and a shell and a switch have none.
+    fn change_unshown(&self, change: &Change) -> bool {
+        if change.profile.is_some() {
+            return !self.shows_profile();
+        }
+        if change.effort.is_some() {
+            return !self.shows_effort();
+        }
+
+        change.shell.is_some() || change.switch.is_some()
     }
 }
 

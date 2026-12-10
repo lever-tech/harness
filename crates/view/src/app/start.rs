@@ -2,7 +2,7 @@
 //! name and version, shells, and MCP servers. It sits at the top of the
 //! scrollable history and stays there as the conversation grows.
 use super::App;
-use lh_core::argv::{InputMode, Shell};
+use lh_core::argv::Shell;
 use lh_front::{
     Line,
     line::{Span, Style},
@@ -48,15 +48,17 @@ impl App {
         let marked = inner >= MARK_WIDTH + BESIDE;
         let room = if marked { inner - MARK_WIDTH } else { width };
 
-        // The mark stands in three rows, and so does what is beside it: the
-        // program (with muted version), the shells' variables, and the MCP
-        // servers, the last two said even when the session has none of them.
-        let title = title_line(&self.origin.program, !marked);
-        let lines = [
-            title,
-            Line::new(Style::Muted, &shells(&mirror.glance.shells, room)),
-            Line::new(Style::Muted, &mcp(&mirror.glance, room)),
-        ];
+        // The mark stands beside the program (with muted version) and what
+        // the session has: its shells' variables and its MCP servers, each
+        // said where it has one. A line that would only read `none` is left
+        // out: it says nothing that can change.
+        let mut lines = vec![title_line(&self.origin.program, !marked)];
+        if let Some(shells) = shells(&mirror.glance.shells, room) {
+            lines.push(Line::new(Style::Muted, &shells));
+        }
+        if let Some(mcp) = mcp(&mirror.glance, room) {
+            lines.push(Line::new(Style::Muted, &mcp));
+        }
 
         if !marked {
             return lines.into_iter().map(|line| clip(line, width)).collect();
@@ -68,13 +70,15 @@ impl App {
         for _ in 0..PAD_TOP {
             out.push(Line::default());
         }
-        for (mark, line) in MARK.iter().zip(lines) {
+        for (at, line) in lines.into_iter().enumerate() {
             let mut line = clip(line, room);
 
-            line.spans.insert(
-                0,
-                Span::of(Style::Text, format!("{pad}{mark:<MARK_WIDTH$}")),
-            );
+            if let Some(mark) = MARK.get(at) {
+                line.spans.insert(
+                    0,
+                    Span::of(Style::Text, format!("{pad}{mark:<MARK_WIDTH$}")),
+                );
+            }
             out.push(line);
         }
 
@@ -105,24 +109,24 @@ fn title_line(program: &str, small: bool) -> Line {
 
 /// Every shell of the session on one line showing only its variables (`cwd`,
 /// `env`, `stdin`), omitting the verbose launcher command; fits into `width`
-/// with `[N more]` when items overflow.
-fn shells(shells: &[Shell], width: usize) -> String {
+/// with `[N more]` when items overflow. Nothing where the session runs none.
+fn shells(shells: &[Shell], width: usize) -> Option<String> {
     if shells.is_empty() {
-        return "shells: none".into();
+        return None;
     }
 
     if let [only] = shells {
-        let vars = shell_vars(only);
+        let vars = crate::shell_vars(only);
         if vars.is_empty() {
-            return only.name.clone();
+            return Some(only.name.clone());
         }
-        return fit_list(&format!("{}: ", only.name), &vars, ", ", width);
+        return Some(fit_list(&format!("{}: ", only.name), &vars, ", ", width));
     }
 
     let parts: Vec<String> = shells
         .iter()
         .map(|shell| {
-            let vars = shell_vars(shell);
+            let vars = crate::shell_vars(shell);
             if vars.is_empty() {
                 shell.name.clone()
             } else {
@@ -131,26 +135,13 @@ fn shells(shells: &[Shell], width: usize) -> String {
         })
         .collect();
 
-    fit_list("", &parts, " · ", width)
+    Some(fit_list("", &parts, " · ", width))
 }
 
-fn shell_vars(shell: &Shell) -> Vec<String> {
-    let mut vars = Vec::new();
-    if let Some(cwd) = &shell.cwd {
-        vars.push(format!("cwd={}", cwd.display()));
-    }
-    for (key, value) in &shell.env {
-        vars.push(format!("{key}={value}"));
-    }
-    if shell.input == InputMode::Stdin {
-        vars.push("stdin".into());
-    }
-    vars
-}
-
-/// The MCP servers the conversation holds, and those turned off, or that it
-/// has none; fits into `width` with `[N more]` when servers overflow.
-fn mcp(glance: &Glance, width: usize) -> String {
+/// The MCP servers the conversation holds, and those turned off; fits into
+/// `width` with `[N more]` when servers overflow. Nothing where it holds
+/// none.
+fn mcp(glance: &Glance, width: usize) -> Option<String> {
     let held = glance
         .held
         .get("mcp")
@@ -158,7 +149,7 @@ fn mcp(glance: &Glance, width: usize) -> String {
         .unwrap_or_default();
 
     if held.is_empty() {
-        return "mcp: none".into();
+        return None;
     }
 
     let is_off = |name: &&String| glance.off.get("mcp").is_some_and(|off| off.contains(*name));
@@ -166,7 +157,7 @@ fn mcp(glance: &Glance, width: usize) -> String {
 
     if off.is_empty() {
         let items: Vec<String> = on.into_iter().cloned().collect();
-        return fit_list("mcp: ", &items, ", ", width);
+        return Some(fit_list("mcp: ", &items, ", ", width));
     }
 
     let join = |names: &[&String]| match names {
@@ -179,12 +170,12 @@ fn mcp(glance: &Glance, width: usize) -> String {
     };
     let full = format!("mcp: {} · off: {}", join(&on), join(&off));
     if columns(&full) <= width {
-        return full;
+        return Some(full);
     }
 
     let mut items: Vec<String> = on.into_iter().cloned().collect();
     items.extend(off.into_iter().map(|name| format!("{name} (off)")));
-    fit_list("mcp: ", &items, ", ", width)
+    Some(fit_list("mcp: ", &items, ", ", width))
 }
 
 /// Joins `items` after `prefix` separated by `sep` within `width` columns,

@@ -60,6 +60,55 @@ pub(crate) fn commands() -> Vec<u8> {
 }
 
 impl Coordinator {
+    /// The palette commands that cannot act now, exactly as [`commands`]
+    /// names them: for the session shown, or for the one the next send makes
+    /// where none is shown. What is not known yet is not named: the page
+    /// offers it as it always did.
+    pub(super) fn inert(&self) -> Vec<String> {
+        let facts = self.facts();
+        let unable = COMMANDS
+            .iter()
+            .filter(|command| offered(command) && !facts.acts(command));
+
+        (unable.map(|command| command.name.to_owned())).collect()
+    }
+
+    /// What the page knows of the session a command would act on: the one
+    /// shown, or the one the next send makes, and the two facts only this
+    /// client keeps.
+    fn facts(&self) -> lh_view::acts::Facts {
+        let profiles = self.listed_profiles();
+        let mut facts = match self.selected.is_some() {
+            true => lh_view::acts::Facts::of(self.current_mirror(), profiles),
+            false => match self.fresh_profile() {
+                Some(offer) => lh_view::acts::Facts::offer(offer, profiles),
+                None => lh_view::acts::Facts::none(),
+            },
+        };
+
+        facts.previous = Some(self.previous_listed());
+        facts.loadable = self
+            .loadable_known()
+            .then(|| self.loadables().len());
+
+        facts
+    }
+
+    /// How many profiles the owner lists a person may choose from, where it
+    /// has said.
+    fn listed_profiles(&self) -> Option<usize> {
+        let read = self.profiles_tag.is_none() && !self.profiles.is_empty();
+
+        read.then_some(self.profiles.len())
+    }
+
+    /// Whether the session shown before this one is still listed.
+    fn previous_listed(&self) -> bool {
+        let previous = self.previous_selected.as_ref();
+
+        previous.is_some_and(|id| self.briefs.contains_key(id))
+    }
+
     /// Runs the command `name`, or asks for what it needs.
     pub(super) fn run(&mut self, name: &str, arg: Option<String>) {
         let Some(command) = COMMANDS

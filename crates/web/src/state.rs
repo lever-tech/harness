@@ -61,10 +61,18 @@ pub struct State {
     /// Profiles available to create or switch to. Omitted when unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<String>>,
+    /// The palette commands that cannot act now, exactly as `commands()`
+    /// names them: for the session shown, or for the one the next send
+    /// makes where none is. A fact not yet stated names nothing here, and
+    /// the page offers the command as it always did.
+    pub inert: Vec<String>,
     /// Loadable `@` files for the selected session's profile; omitted when
     /// unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loadable: Option<Vec<FileOut>>,
+    /// The profile's files were read: with an empty `loadable`, it has none,
+    /// rather than not having been asked yet.
+    pub loadable_known: bool,
     /// A session was asked for and is not made yet.
     pub creating: bool,
     /// The session shown has said where its records begin and could take a
@@ -286,6 +294,9 @@ pub struct SettingsOut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShellOut {
     pub name: String,
+    /// Whether naming a `where` changes where this shell runs: its record
+    /// takes a target. True where that is not known yet.
+    pub moves: bool,
     #[serde(flatten)]
     pub runs: SettingOut,
 }

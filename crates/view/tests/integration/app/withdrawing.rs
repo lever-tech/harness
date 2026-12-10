@@ -23,7 +23,7 @@ fn queue_input_from(app: &mut App, seq: u64, id: u64, client: &str, text: &str) 
     );
 }
 
-fn queue_input(app: &mut App, seq: u64, id: u64, text: &str) {
+pub(super) fn queue_input(app: &mut App, seq: u64, id: u64, text: &str) {
     queue_input_from(app, seq, id, ME, text);
 }
 
@@ -113,16 +113,22 @@ fn withdraw_does_not_overwrite_a_non_empty_composer() {
 }
 
 #[test]
-fn withdraw_with_no_queued_prompt_tells_the_person() {
+fn withdraw_is_offered_only_while_a_queued_prompt_waits() {
     let mut app = following();
 
-    kind(&mut app, "/withdraw");
+    // Nothing waits: the command is not in the palette at all.
+    press(&mut app, control('p'));
+    kind(&mut app, "withdraw");
+    assert!(listed(&mut app).is_empty(), "{}", text(&mut app));
     assert!(enter(&mut app).is_empty());
-    assert!(
-        text(&mut app).contains("there is no queued prompt to withdraw"),
-        "{}",
-        text(&mut app)
-    );
+    assert_eq!(app.focus(), Focus::Menu);
+
+    // A prompt in the queue is one to take back.
+    press(&mut app, Key::new(Code::Esc));
+    queue_input(&mut app, 0, 1, "queued text");
+    press(&mut app, control('p'));
+    kind(&mut app, "withdraw");
+    assert_eq!(listed(&mut app).len(), 1, "{}", text(&mut app));
 }
 
 #[test]

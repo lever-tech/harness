@@ -2484,6 +2484,7 @@ fn a_shell_move_names_its_shell_and_waits_its_turn() {
 fn offer(name: &str, shells: &[&str]) -> Offer {
     Offer {
         shells: (shells.iter()).map(|shell| (*shell).to_owned()).collect(),
+        moving_shells: Vec::new(),
         name: name.into(),
         efforts: None,
         effort: None,
@@ -2541,7 +2542,10 @@ fn a_new_session_runs_where_the_page_said_its_shells_run() {
     assert_eq!(held["state"]["notice"], "the next session starts there");
     assert_eq!(
         held["state"]["settings"]["shells"],
-        json!([{"name": "shell", "now": "/srv/my work"}, {"name": "db"}])
+        json!([
+            {"name": "shell", "moves": true, "now": "/srv/my work"},
+            {"name": "db", "moves": true},
+        ])
     );
 
     // A word that names a shell holds that one's where.
@@ -2599,7 +2603,7 @@ fn a_new_session_runs_where_the_page_said_its_shells_run() {
     let clean = page.act(json!({"type": "select", "session": null}));
     assert_eq!(
         clean["state"]["settings"]["shells"],
-        json!([{"name": "shell"}, {"name": "db"}])
+        json!([{"name": "shell", "moves": true}, {"name": "db", "moves": true}])
     );
 }
 
@@ -2618,7 +2622,7 @@ fn a_held_shell_where_goes_with_a_profile_that_has_not_got_it() {
     let other = run(&mut page, "profile", Some("thin"));
     assert_eq!(
         other["state"]["settings"]["shells"],
-        json!([{"name": "shell", "now": "/srv/my work"}])
+        json!([{"name": "shell", "moves": true, "now": "/srv/my work"}])
     );
 
     // Coming back to the profile that has the shell does not bring the
@@ -2626,7 +2630,10 @@ fn a_held_shell_where_goes_with_a_profile_that_has_not_got_it() {
     let back = run(&mut page, "profile", Some("main"));
     assert_eq!(
         back["state"]["settings"]["shells"],
-        json!([{"name": "shell", "now": "/srv/my work"}, {"name": "db"}])
+        json!([
+            {"name": "shell", "moves": true, "now": "/srv/my work"},
+            {"name": "db", "moves": true},
+        ])
     );
 }
 
@@ -2674,8 +2681,8 @@ fn the_settings_say_where_each_shell_runs() {
     assert_eq!(
         answer["state"]["settings"]["shells"],
         json!([
-            {"name": "shell", "now": "/bin/sh -c (cwd: /home)"},
-            {"name": "db", "now": "/bin/sh -c (cwd: /srv)"},
+            {"name": "shell", "moves": false, "now": "/bin/sh -c (cwd: /home)"},
+            {"name": "db", "moves": false, "now": "/bin/sh -c (cwd: /srv)"},
         ])
     );
 
@@ -2700,10 +2707,11 @@ fn the_settings_say_where_each_shell_runs() {
         json!([
             {
                 "name": "shell",
+                "moves": false,
                 "now": "/bin/sh -c (cwd: /home)",
                 "next": "/bin/sh -c (cwd: /work)",
             },
-            {"name": "db", "now": "/bin/sh -c (cwd: /srv)"},
+            {"name": "db", "moves": false, "now": "/bin/sh -c (cwd: /srv)"},
         ])
     );
 }
@@ -4424,6 +4432,7 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     // only the efforts it allows, with the window its session will have.
     let main = Offer {
         shells: vec!["shell".into()],
+        moving_shells: Vec::new(),
         name: "main".into(),
         efforts: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
         effort: Some(Effort::Medium),
@@ -4431,6 +4440,7 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     };
     let fast = Offer {
         shells: vec!["shell".into()],
+        moving_shells: Vec::new(),
         name: "fast".into(),
         efforts: Some(vec![Effort::Minimal, Effort::High]),
         effort: None,
@@ -4445,7 +4455,10 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     assert_eq!(state["settings"]["effort"]["now"], "medium");
     // A session not made has shells to name, and no directory of its own:
     // the owner reads the profile's own where when it makes one.
-    assert_eq!(state["settings"]["shells"], json!([{"name": "shell"}]));
+    assert_eq!(
+        state["settings"]["shells"],
+        json!([{"name": "shell", "moves": false}])
+    );
     assert_eq!(
         state["settings"]["efforts"],
         json!(["low", "medium", "high"])
@@ -4500,4 +4513,206 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     let answer = page.act(json!({"type": "select", "session": null}));
     assert_eq!(answer["state"]["settings"]["profile"]["now"], "main");
     assert_eq!(answer["state"]["settings"]["effort"]["now"], "medium");
+}
+
+#[test]
+fn the_page_is_told_which_commands_cannot_act_before_a_session_exists() {
+    use lh_core::model::Effort;
+
+    // Nothing of the owner is read yet, so no command about it is inert. The
+    // one fact a page has of itself is that no session was shown before.
+    let mut page = Page::new();
+    let read = [
+        page.act(json!({"type": "connect", "client": CLIENT})),
+        page.down(&hello()),
+        page.down(&briefs(vec![brief(SESSION)])),
+    ];
+    assert_eq!(read[0]["state"]["inert"], json!(["before"]));
+    let asked: Vec<_> = read
+        .iter()
+        .flat_map(|answer| sent(answer, "profiles"))
+        .collect();
+    let tag = asked[0]["tag"].as_u64().unwrap();
+
+    // One profile, one effort and a shell that takes no target: no command
+    // about them could change anything the next send makes.
+    let only = Offer {
+        name: "main".into(),
+        efforts: Some(vec![Effort::High]),
+        effort: Some(Effort::High),
+        context_tokens: None,
+        shells: vec!["box".into()],
+        moving_shells: Vec::new(),
+    };
+    let answer = page.down(&Down::Profiles {
+        tag,
+        profiles: vec![only.clone()],
+    });
+    assert_eq!(
+        answer["state"]["inert"],
+        json!(["effort", "profile", "shell", "before"])
+    );
+
+    // Another of each is a choice, and the commands stand.
+    let mut other = only.clone();
+    other.name = "work".into();
+    other.efforts = Some(vec![Effort::Low, Effort::High]);
+    other.moving_shells = vec!["box".into()];
+    // Another profile is one to choose; the effort and the shell are still
+    // the default profile's, which offers one of each.
+    let mut page = offered(vec![only, other]);
+    let answer = page.act(json!({"type": "select", "session": null}));
+    assert_eq!(
+        answer["state"]["inert"],
+        json!(["effort", "shell", "before"])
+    );
+}
+
+/// The names of the commands an answer says cannot act.
+fn inert(answer: &Value) -> Vec<&str> {
+    let named = answer["state"]["inert"].as_array().expect("inert always");
+
+    named
+        .iter()
+        .map(|name| name.as_str().expect("a name"))
+        .collect()
+}
+
+#[test]
+fn a_session_that_cannot_act_says_which_commands_are_inert() {
+    let mut page = Page::new();
+    let glance = Glance {
+        profile: "p".into(),
+        model: "m".into(),
+        ..Glance::default()
+    };
+    let answer = reach_head(&mut page, glance, None);
+    let names = inert(&answer);
+
+    for name in [
+        "stop", "continue", "warm", "withdraw", "compact", "rewind", "shell", "mcp", "agent",
+        "before",
+    ] {
+        assert!(names.contains(&name), "{name} is not inert: {names:?}");
+    }
+
+    // A command no fact speaks of is always offered.
+    for name in ["edit", "name", "load", "new", "zoom", "recall"] {
+        assert!(!names.contains(&name), "{name} is inert: {names:?}");
+    }
+}
+
+#[test]
+fn a_session_that_can_act_says_no_command_is_inert() {
+    let mut page = Page::new();
+    reach_online(&mut page);
+    page.act(json!({"type": "select", "session": SESSION}));
+    let answer = page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                profile: "p".into(),
+                model: "m".into(),
+                shells: vec![shell("shell", "/home")],
+                queue: vec![accepted(CLIENT, 1, "wait")],
+                ..Glance::default()
+            }),
+            status: Some(status_of(Phase::Generating)),
+            runtime: lh_session::protocol::Runtime {
+                can_continue: true,
+                can_compact: true,
+                can_warm: true,
+                moving_shells: vec!["shell".into()],
+                ..Default::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+
+    let names = inert(&answer);
+    for name in [
+        "stop", "continue", "warm", "withdraw", "compact", "shell", "profile", "effort",
+    ] {
+        assert!(!names.contains(&name), "{name} is inert: {names:?}");
+    }
+}
+
+#[test]
+fn the_page_says_whether_the_profile_s_files_were_read() {
+    use lh_session::protocol::Loadable;
+
+    let mut page = Page::new();
+    let glance = Glance {
+        profile: "dev".into(),
+        ..Glance::default()
+    };
+    let head = reach_head(&mut page, glance, None);
+    assert_eq!(head["state"]["loadable_known"], false);
+
+    // Read, and empty: the profile has none, rather than not having said.
+    let tag = sent(&head, "loadable")[0]["tag"].as_u64().unwrap();
+    let listed = page.down(&Down::Loadable {
+        tag,
+        files: Vec::<Loadable>::new(),
+    });
+    assert_eq!(listed["state"]["loadable_known"], true);
+    assert_eq!(listed["state"]["loadable"], json!([]));
+}
+
+#[test]
+fn a_shell_says_whether_a_where_moves_it() {
+    let glance = Glance {
+        profile: "p".into(),
+        model: "m".into(),
+        shells: vec![shell("shell", "/home"), shell("db", "/srv")],
+        ..Glance::default()
+    };
+
+    let mut page = Page::new();
+    reach_online(&mut page);
+    page.act(json!({"type": "select", "session": SESSION}));
+    let answer = page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                moving_shells: vec!["db".into()],
+                ..Default::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+
+    let shells = answer["state"]["settings"]["shells"].as_array().unwrap();
+    assert_eq!(shells[0]["moves"], false, "{shells:?}");
+    assert_eq!(shells[1]["moves"], true, "{shells:?}");
+}
+
+#[test]
+fn a_profile_not_read_says_a_where_may_move_its_shells() {
+    // A profile the owner could not read: nothing is known of what its shells
+    // take, so the command is offered.
+    let unread = Offer {
+        name: "thin".into(),
+        efforts: None,
+        effort: None,
+        context_tokens: None,
+        shells: vec!["box".into()],
+        moving_shells: Vec::new(),
+    };
+
+    let mut page = Page::new();
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    page.down(&briefs(vec![brief(SESSION)]));
+    let answer = page.down(&Down::Profiles {
+        tag: 1,
+        profiles: vec![unread],
+    });
+
+    let shells = answer["state"]["settings"]["shells"].as_array().unwrap();
+    assert_eq!(shells[0]["moves"], true, "{shells:?}");
 }

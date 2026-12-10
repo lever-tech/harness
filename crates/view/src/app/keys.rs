@@ -81,6 +81,13 @@ impl App {
     pub(super) fn invoke(&mut self, command: &'static Command, intents: &mut Vec<Intent>) {
         self.did(command, intents);
 
+        // One listed profile is no question: a session of it is the owner's
+        // default, and begins at once.
+        if command.action == Action::New && self.listed_profiles() == Some(1) {
+            self.create(String::new(), intents);
+            return;
+        }
+
         // What a command needs first, the menu asks for.
         if let Some(stage) = self.argument(command) {
             self.menus.push(stage);

@@ -214,7 +214,7 @@ fn an_edited_draft_comes_back_to_the_composer() {
 
 #[test]
 fn context_command_fetches_context_opens_editor_and_applies_edit() {
-    let mut app = following();
+    let mut app = talked();
     kind(&mut app, "/context");
     let intents = enter(&mut app);
     let tag = match &intents[..] {
@@ -277,7 +277,7 @@ fn context_command_fetches_context_opens_editor_and_applies_edit() {
 
 #[test]
 fn context_command_refuses_when_empty_cancelled_or_offline() {
-    let mut app = following();
+    let mut app = talked();
 
     kind(&mut app, "/context");
     let intents = enter(&mut app);

@@ -5,6 +5,17 @@ use super::{
     *,
 };
 
+/// The session says it has a prefix worth keeping: `warm` can act.
+fn warmable(app: &mut App) {
+    states(
+        app,
+        lh_session::protocol::Runtime {
+            can_warm: true,
+            ..Default::default()
+        },
+    );
+}
+
 fn warm_tag(intents: &[Intent], expected_session: &str) -> u64 {
     intents
         .iter()
@@ -21,6 +32,7 @@ fn warm_tag(intents: &[Intent], expected_session: &str) -> u64 {
 #[test]
 fn warm_sends_up_warm_and_reports_done_only_for_its_own_tag() {
     let mut app = following();
+    warmable(&mut app);
 
     kind(&mut app, "/warm");
     let tag = warm_tag(&enter(&mut app), "root");
@@ -41,6 +53,7 @@ fn warm_sends_up_warm_and_reports_done_only_for_its_own_tag() {
 #[test]
 fn a_warm_that_fails_or_is_lost_with_the_connection_is_not_called_done() {
     let mut app = following();
+    warmable(&mut app);
     kind(&mut app, "/warm");
     let tag = warm_tag(&enter(&mut app), "root");
 
@@ -49,6 +62,7 @@ fn a_warm_that_fails_or_is_lost_with_the_connection_is_not_called_done() {
     assert!(!text(&mut app).contains("cache warmed"));
 
     let mut app = following();
+    warmable(&mut app);
     kind(&mut app, "/warm");
     let tag = warm_tag(&enter(&mut app), "root");
 
@@ -88,6 +102,7 @@ fn a_warm_that_fails_or_is_lost_with_the_connection_is_not_called_done() {
 #[test]
 fn repeated_warm_while_in_flight_does_not_clobber_the_pending_tag() {
     let mut app = following();
+    warmable(&mut app);
     kind(&mut app, "/warm");
     let tag = warm_tag(&enter(&mut app), "root");
 
@@ -110,6 +125,7 @@ fn repeated_warm_while_in_flight_does_not_clobber_the_pending_tag() {
 #[test]
 fn warm_on_a_background_session_names_that_session_on_done_and_failure() {
     let mut app = following();
+    warmable(&mut app);
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
 
     // Warm `root`, switch to `other`, then `root` finishes.
@@ -124,7 +140,10 @@ fn warm_on_a_background_session_names_that_session_on_done_and_failure() {
                 next: 0,
                 glance: Box::new(Glance::default()),
                 status: None,
-                runtime: Default::default(),
+                runtime: lh_session::protocol::Runtime {
+                    can_warm: true,
+                    ..Default::default()
+                },
                 catchup: Vec::new(),
             },
         }),
@@ -154,6 +173,7 @@ fn warm_on_a_background_session_names_that_session_on_done_and_failure() {
 #[test]
 fn warm_without_a_connection_is_refused_locally() {
     let mut app = following();
+    warmable(&mut app);
     app.handle(Occurrence::Lost(None), 0);
 
     kind(&mut app, "/warm");

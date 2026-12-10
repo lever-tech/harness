@@ -176,9 +176,15 @@ impl App {
 
         let says = |part: &Part| match part {
             Part::Zoom => (self.zoom != self.usual).then(|| self.zoom.name().to_owned()),
-            Part::Profile => crate::profile_status(&self.view.mirror),
+            Part::Profile => match self.shows_profile() {
+                true => crate::profile_status(&self.view.mirror),
+                false => None,
+            },
             Part::Model => (!glance.model.is_empty()).then(|| glance.model.clone()),
-            Part::Effort => crate::effort_status(&self.view.mirror),
+            Part::Effort => match self.shows_effort() {
+                true => crate::effort_status(&self.view.mirror),
+                false => None,
+            },
             Part::Cache => self.cache(),
         };
 
@@ -187,12 +193,34 @@ impl App {
             parts.push("compacting next".into());
         }
         parts.extend(self.origin.border.iter().filter_map(says));
-        let shows_profile = self.origin.border.contains(&Part::Profile);
-        let shows_effort = self.origin.border.contains(&Part::Effort);
-        if crate::has_unshown_pending_settings(&self.view.mirror, shows_profile, shows_effort) {
+        if crate::has_unshown_pending_settings(
+            &self.view.mirror,
+            self.shows_profile(),
+            self.shows_effort(),
+        ) {
             parts.push("settings pending".into());
         }
         parts
+    }
+
+    /// Whether the border says the profile: only where it lists another to
+    /// choose. One profile is what every session of this owner runs, and the
+    /// part would say the same thing on the thousandth day.
+    pub(super) fn shows_profile(&self) -> bool {
+        let listed = self.origin.border.contains(&Part::Profile);
+        let many = self.listed_profiles().is_none_or(|profiles| profiles > 1);
+
+        listed && many
+    }
+
+    /// Whether the border says the effort: only where the session offers
+    /// another to run at.
+    pub(super) fn shows_effort(&self) -> bool {
+        let listed = self.origin.border.contains(&Part::Effort);
+        let efforts = self.view.mirror.runtime.efforts.as_ref();
+        let many = efforts.is_none_or(|efforts| efforts.len() > 1);
+
+        listed && many
     }
 
     /// For how long the provider still has the context, to the minute, or

@@ -450,6 +450,7 @@ fn every_message_down_reads_back_as_it_was() {
                 effort: Some(Effort::High),
                 context_tokens: Some(200_000),
                 shells: vec!["shell".into(), "box".into()],
+                moving_shells: vec!["box".into()],
             },
             Offer::named("luna"),
         ],
@@ -571,7 +572,7 @@ fn every_message_down_reads_back_as_it_was() {
     );
     assert_eq!(
         written[12]["event"],
-        json!({"type": "status", "data": {"status": null, "runtime": {"can_continue": false, "can_compact": false, "defers_settings": false, "pending_settings": false}}})
+        json!({"type": "status", "data": {"status": null, "runtime": {"can_continue": false, "can_compact": false, "can_warm": false, "defers_settings": false, "pending_settings": false}}})
     );
     assert_eq!(
         written[14]["event"],
@@ -586,6 +587,7 @@ fn every_message_down_reads_back_as_it_was() {
                 "effort": "high",
                 "context_tokens": 200000,
                 "shells": ["shell", "box"],
+                "moving_shells": ["box"],
             },
             {"name": "luna"},
         ]})
