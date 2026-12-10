@@ -559,6 +559,17 @@ impl App {
                 }
             }
 
+            // The effort the session will run at is no change: the one
+            // staged for its next request where one waits, else the one in
+            // force. The menu closes, and nothing goes to the owner. Choosing
+            // the one in force over a staged change sends it, and takes the
+            // change back.
+            Some(Choice::Effort(effort))
+                if effort == crate::settings::effort_next(&self.view.mirror) =>
+            {
+                self.menus.clear();
+            }
+
             Some(Choice::Effort(effort)) => {
                 self.menus.clear();
 

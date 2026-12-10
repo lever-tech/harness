@@ -5,10 +5,26 @@
 //! request, are the same answer in the terminal and on the page.
 
 use lh_core::{model::Effort, record::Switch};
-use lh_session::protocol::{Launch, Up};
+use lh_session::{
+    client::Mirror,
+    protocol::{Launch, Up},
+};
 
 /// What a client says of a session whose profile offers no shell to move.
 pub const NO_SHELL: &str = "the session has no shell";
+
+/// The effort the session will run at: the one staged for its next request
+/// where one waits, else the one in force. Choosing it is no change, and
+/// choosing the one in force over a staged change takes the change back.
+pub fn effort_next(mirror: &Mirror) -> Effort {
+    let staged = mirror
+        .runtime
+        .pending
+        .effort
+        .map(|effort| effort.unwrap_or(Effort::Default));
+
+    staged.unwrap_or_else(|| mirror.glance.effort.unwrap_or(Effort::Default))
+}
 
 /// One change of a session's settings, each part absent where it stays.
 #[derive(Default)]

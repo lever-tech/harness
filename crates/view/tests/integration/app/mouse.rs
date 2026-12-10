@@ -305,17 +305,18 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
     );
 
     // The list stands against the border: a press on the row a thing is
-    // painted on is the choice, wherever that row stands.
+    // painted on is the choice, wherever that row stands. The effort in
+    // force is no choice, so the one pressed is another.
     let mut app = following();
     kind(&mut app, "/effort ");
-    let first = row(&mut app, "default");
+    let medium = row(&mut app, "medium");
     assert_eq!(
-        point(&mut app, MouseKind::Press, 3, first),
+        point(&mut app, MouseKind::Press, 3, medium),
         [Intent::Send(Up::Set {
             session: "root".into(),
             tag: 3,
             name: None,
-            effort: Some(Effort::Default),
+            effort: Some(Effort::Medium),
             profile: None,
             shell: None,
             switch: None,

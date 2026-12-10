@@ -916,6 +916,75 @@ fn new_begins_at_once_with_the_one_profile_listed() {
 }
 
 #[test]
+fn the_effort_the_session_runs_at_is_chosen_and_changes_nothing() {
+    let mut app = settled(Glance {
+        profile: "p".into(),
+        model: "m".into(),
+        effort: Some(Effort::High),
+        ..Glance::default()
+    });
+    states(
+        &mut app,
+        lh_session::protocol::Runtime {
+            efforts: Some(vec![Effort::Low, Effort::High]),
+            ..Default::default()
+        },
+    );
+
+    // The menu opens on the effort in force: choosing it closes the menu
+    // and sends nothing.
+    kind(&mut app, "/effort ");
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
+}
+
+/// The effort the session will run at is the staged one where a change
+/// waits: choosing it is no change, and choosing the one in force sends the
+/// change that takes the staged one back.
+#[test]
+fn an_effort_staged_for_the_next_request_is_what_a_choice_compares_with() {
+    use lh_session::protocol::{PendingGlance, Runtime};
+
+    let mut app = settled(Glance {
+        profile: "p".into(),
+        model: "m".into(),
+        effort: Some(Effort::High),
+        ..Glance::default()
+    });
+    states(
+        &mut app,
+        Runtime {
+            efforts: Some(vec![Effort::Low, Effort::High]),
+            defers_settings: true,
+            pending_settings: true,
+            pending: PendingGlance {
+                effort: Some(Some(Effort::Low)),
+                ..PendingGlance::default()
+            },
+            ..Runtime::default()
+        },
+    );
+
+    kind(&mut app, "/effort ");
+    kind(&mut app, "low");
+    assert!(enter(&mut app).is_empty(), "low is what it will run at");
+
+    kind(&mut app, "/effort ");
+    kind(&mut app, "high");
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            &sent[..],
+            [Intent::Send(Up::Set {
+                effort: Some(Effort::High),
+                ..
+            })]
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
 fn the_border_says_a_deferred_change_it_shows_and_no_notice_repeats_it() {
     use lh_front::border::Part;
     use lh_session::protocol::Runtime;
