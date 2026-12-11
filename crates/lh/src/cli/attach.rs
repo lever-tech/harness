@@ -15,7 +15,7 @@ use lh_host::{
     clock::Clock,
     config::{Config, Looks},
 };
-use lh_session::protocol::UPLOAD_LIMIT;
+use lh_session::protocol::{Down, Event, UPLOAD_LIMIT, Up};
 use lh_terminal::{Input, Terminal};
 use lh_view::{
     app::{App, ClipboardOutcome, ContextEdit, Intent, LocalFile, Occurrence, Origin},
@@ -42,6 +42,12 @@ const RECONNECT_MS: u64 = 80;
 
 /// How long the loop waits while a local clipboard/file worker is running.
 const WORKER_MS: u64 = 25;
+
+/// How long a client that is going waits for the owner to say it kept the
+/// drafts it sent on the way out. Past it the client goes anyway: the bytes
+/// are already the owner's to read, and the bound is said once the terminal
+/// is the shell's again.
+const KEEP_MS: u64 = 400;
 
 /// The time a person lived through since a client began. A machine that
 /// sleeps does not count the time, and its wall does: what the wall has
@@ -248,6 +254,9 @@ fn open(
     let mut now = || lived.millis(&clock);
 
     let mut connection = Some(connection);
+    // The last draft sent for each session, and not heard kept yet: what a
+    // client going waits for, a bounded while.
+    let mut saved: BTreeMap<String, u64> = BTreeMap::new();
     let mut intents = VecDeque::from(app.open());
     // What the person wrote on the way in goes as if written here first.
     intents.extend(prompt.into_iter().flat_map(|prompt| app.begin(prompt)));
@@ -299,6 +308,13 @@ fn open(
                     // connection was left to send it on: a prompt is never
                     // dropped in silence.
                     Intent::Send(up) => {
+                        if let Up::Draft {
+                            session, revision, ..
+                        } = &up
+                        {
+                            saved.insert(session.clone(), *revision);
+                        }
+
                         let sent = connection
                             .as_mut()
                             .is_some_and(|connection| connection.send(&up).is_ok());
@@ -495,7 +511,17 @@ fn open(
                         }
                     }
 
-                    Intent::Quit => return Ok(0),
+                    // What is typed goes before the client does, and the
+                    // owner says whether it kept it.
+                    Intent::Quit => {
+                        return leave(
+                            &mut terminal,
+                            &mut app,
+                            &mut connection,
+                            &client,
+                            &mut saved,
+                        );
+                    }
                 }
             }
 
@@ -540,7 +566,22 @@ fn open(
         let wait = named.into_iter().chain(tick).min();
         let wake = connection.as_ref().map(Connection::wake_fd);
 
-        let inputs = terminal.wait(wake, wait)?;
+        let inputs = match terminal.wait(wake, wait) {
+            Ok(inputs) => inputs,
+            // A hangup is not a reason to lose what is typed: what the
+            // person has is kept first, a bounded while, and the signal goes
+            // on once it is.
+            Err(error) if error.name() == "TerminalInterrupted" => {
+                return leave(
+                    &mut terminal,
+                    &mut app,
+                    &mut connection,
+                    &client,
+                    &mut saved,
+                );
+            }
+            Err(error) => return Err(error),
+        };
 
         // Nothing came: the time the view named did, unless the loop came
         // back sooner only to hear a reconnect.
@@ -583,6 +624,112 @@ fn open(
             }
         }
     }
+}
+
+/// The client is going: every draft typed and not saved is sent, and the
+/// owner is given a bounded while to say it kept each of them. The terminal
+/// is given back before anything is said of it, and a signal that ended the
+/// loop goes on after that.
+fn leave(
+    terminal: &mut Terminal,
+    app: &mut App,
+    connection: &mut Option<Connection>,
+    client: &str,
+    saved: &mut BTreeMap<String, u64>,
+) -> Result<u8> {
+    let kept = keep(app, connection, client, saved);
+
+    terminal.end();
+    let draft = format!("the draft of {}", names(saved));
+    match kept {
+        Kept::All => {}
+        Kept::Unconfirmed => {
+            eprintln!("lh: {draft} was sent, and the owner did not say it kept it")
+        }
+        Kept::Unsent => eprintln!("lh: {draft} could not be sent: there is no owner to keep it"),
+    }
+
+    Ok(0)
+}
+
+/// What became of the drafts a client sent on its way out.
+enum Kept {
+    /// The owner said it kept every one of them.
+    All,
+    /// The owner was sent them, and said nothing before the bound passed.
+    Unconfirmed,
+    /// There was nowhere to send them.
+    Unsent,
+}
+
+/// The sessions whose drafts the owner has not said it kept, named.
+fn names(saved: &BTreeMap<String, u64>) -> String {
+    let names: Vec<&str> = (saved.keys()).map(String::as_str).collect();
+
+    match names.len() {
+        0 | 1 => names.join(""),
+        _ => format!("{} and {} more", names[0], names.len() - 1),
+    }
+}
+
+/// Sends the drafts typed and not saved, then waits at most [`KEEP_MS`] for
+/// the owner to say it kept every draft sent and not answered.
+fn keep(
+    app: &mut App,
+    connection: &mut Option<Connection>,
+    client: &str,
+    saved: &mut BTreeMap<String, u64>,
+) -> Kept {
+    for up in app.flush().into_iter().filter_map(|intent| match intent {
+        Intent::Send(up) => Some(up),
+        _ => None,
+    }) {
+        if let Up::Draft {
+            session, revision, ..
+        } = &up
+        {
+            saved.insert(session.clone(), *revision);
+        }
+
+        let sent = connection
+            .as_mut()
+            .is_some_and(|connection| connection.send(&up).is_ok());
+
+        if !sent {
+            return Kept::Unsent;
+        }
+    }
+
+    if saved.is_empty() {
+        return Kept::All;
+    }
+    let Some(connection) = connection else {
+        return Kept::Unsent;
+    };
+    let until = Instant::now() + Duration::from_millis(KEEP_MS);
+
+    while !saved.is_empty() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Kept::Unconfirmed;
+        }
+
+        let Ok(down) = connection.events.recv_timeout(left) else {
+            return Kept::Unconfirmed;
+        };
+        // The owner's own word that it kept the draft this client saved.
+        if let Down::Event {
+            session,
+            event: Event::Draft { revision, by, .. },
+        } = &down
+            && by == client
+            && saved.get(session) == Some(revision)
+        {
+            saved.remove(session);
+        }
+    }
+
+    Kept::All
 }
 
 /// The size of a terminal that was away, which may have changed unseen.
