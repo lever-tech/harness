@@ -203,3 +203,8 @@ the research files and commit messages can point at it.
 - Unnumbered — Observers and session export
   If needed, compare an event-stream service with daemon hooks, not a plugin
   API. `lh show ID` could reuse `crates/view` for plain/Markdown export.
+- Unnumbered — Tell a dropped prefix from a changed one
+  A miss the records do not explain says `cold · dropped`, which covers both
+  a provider that let go and a prefix that changed where lh cannot see it
+  (`Glance::cache_outcome`). Persisting the prefix the request sent — its
+  `Sent.prefix` — would let a later attempt compare it and say which.
