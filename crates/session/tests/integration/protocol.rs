@@ -10,8 +10,8 @@ use lh_core::{
 use lh_session::{
     machine::{Delta, Live},
     protocol::{
-        Asked, Attached, Down, Event, Glance, Launch, Loadable, Offer, Runtime, Up, Uploaded,
-        UploadedKind, VERSION, WireError,
+        Asked, Attached, Down, Event, Glance, Launch, Loadable, Offer, Recalled, Runtime, Up,
+        Uploaded, UploadedKind, VERSION, WireError,
     },
     record::{Outcome, Record},
     roster::{Brief, Ended},
@@ -186,6 +186,17 @@ fn every_message_up_reads_back_as_it_was() {
             data: "iVBORw0KGgo=".into(),
         },
         Up::Archived { tag: 22 },
+        Up::Draft {
+            tag: 23,
+            session: session(),
+            text: "half a thought".into(),
+            caret: 4,
+            from: 7,
+        },
+        Up::Unsent {
+            session: session(),
+            text: "never sent".into(),
+        },
     ];
 
     for up in &ups {
@@ -281,6 +292,15 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[29]).unwrap(),
         json!({"type": "archived", "tag": 22})
+    );
+    assert_eq!(
+        to_value(&ups[30]).unwrap(),
+        json!({"type": "draft", "tag": 23, "session": "abcd1234/review",
+               "text": "half a thought", "caret": 4, "from": 7})
+    );
+    assert_eq!(
+        to_value(&ups[31]).unwrap(),
+        json!({"type": "unsent", "session": "abcd1234/review", "text": "never sent"})
     );
 
     // What a client leaves out is absent.
@@ -388,6 +408,12 @@ fn every_message_down_reads_back_as_it_was() {
             runtime: Runtime::default(),
         },
         Event::Fault(WireError::code("IoError")),
+        Event::Draft {
+            text: "half a thought".into(),
+            caret: 4,
+            revision: 7,
+            by: "abcdef0123456789".into(),
+        },
     ];
 
     let brief = Brief {
@@ -469,7 +495,13 @@ fn every_message_down_reads_back_as_it_was() {
     });
     downs.push(Down::Recall {
         tag: 6,
-        prompts: vec!["go on".into(), "fix the\nlogin".into()],
+        prompts: vec![
+            Recalled::sent("go on"),
+            Recalled {
+                text: "fix the\nlogin".into(),
+                unsent: true,
+            },
+        ],
     });
     downs.push(Down::Deleted {
         sessions: vec!["abcd1234".into(), "abcd1234/review".into()],
@@ -503,6 +535,12 @@ fn every_message_down_reads_back_as_it_was() {
         error: WireError::new("SessionUnreadable", "NotALog: the first line", None),
     });
     downs.push(Down::Unnamed { tag: 11, count: 2 });
+    downs.push(Down::DraftConflict {
+        session: "abcd1234".into(),
+        text: "mine".into(),
+        caret: 4,
+        revision: 7,
+    });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -525,9 +563,17 @@ fn every_message_down_reads_back_as_it_was() {
     );
 
     // One session of the shelf arrives as the list would have shown it.
-    let archived = written.len() - 3;
-    let unreadable = written.len() - 2;
-    let unnamed = written.len() - 1;
+    let archived = written.len() - 4;
+    let unreadable = written.len() - 3;
+    let unnamed = written.len() - 2;
+
+    // A save written from another draft is answered with the one held,
+    // which is a message of its own and not a failure.
+    assert_eq!(
+        written[written.len() - 1],
+        json!({"type": "draft_conflict", "session": "abcd1234", "text": "mine",
+               "caret": 4, "revision": 7})
+    );
 
     assert_eq!(written[archived]["type"], json!("archived"));
     assert_eq!(written[archived]["tag"], json!(11));
@@ -580,7 +626,7 @@ fn every_message_down_reads_back_as_it_was() {
         json!({"type": "fault", "data": {"code": "IoError", "summary": "IoError"}})
     );
     assert_eq!(
-        written[15],
+        written[16],
         json!({"type": "profiles", "tag": 3, "profiles": [
             {
                 "name": "sol",
@@ -594,26 +640,29 @@ fn every_message_down_reads_back_as_it_was() {
         ]})
     );
     assert_eq!(
-        written[16],
+        written[17],
         json!({"type": "gone", "sessions": ["abcd1234", "abcd1234/review"]})
     );
-    assert_eq!(written[17], json!({"type": "done", "tag": 4}));
+    assert_eq!(written[18], json!({"type": "done", "tag": 4}));
     assert_eq!(
-        written[18],
+        written[19],
         json!({"type": "loadable", "tag": 5, "files": [
             {"name": "skill/review/SKILL.md", "about": "How a change is reviewed."}
         ]})
     );
     assert_eq!(
-        written[19],
-        json!({"type": "recall", "tag": 6, "prompts": ["go on", "fix the\nlogin"]})
+        written[20],
+        json!({"type": "recall", "tag": 6, "prompts": [
+            {"text": "go on"},
+            {"text": "fix the\nlogin", "unsent": true}
+        ]})
     );
     assert_eq!(
-        written[20],
+        written[21],
         json!({"type": "deleted", "sessions": ["abcd1234", "abcd1234/review"]})
     );
     assert_eq!(
-        written[23],
+        written[24],
         json!({"type": "uploaded", "tag": 4, "session": "abcd1234",
                "file": {"id": "b".repeat(64), "name": "shot.png", "kind": "media", "bytes": 1024}})
     );
@@ -814,7 +863,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 31);
+    assert_eq!(VERSION, 33);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -823,7 +872,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 31})
+        json!({"type": "hello", "version": 33})
     );
 
     let hello_some = Down::Hello {
@@ -832,7 +881,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 31, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 33, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

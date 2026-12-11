@@ -357,9 +357,9 @@ test('switching target strips stale pair/hash and draftsKey isolates cross-origi
   assert.equal(Link.target('tauri://localhost/', 'javascript:alert(1)'), null);
 
   const remote = new Link({ base: address('https://other.example/k/'), fetch: async () => ({}) });
-  assert.equal(remote.draftsKey('/'), 'lh.drafts.v1:https://other.example/k/');
+  assert.equal(remote.newDraftKey('/'), 'lh.new-draft.v1:https://other.example/k/');
 
   place('https://other.example/k/');
   const own = new Link({ base: address('https://other.example/k/'), fetch: async () => ({}) });
-  assert.equal(own.draftsKey('/k/'), 'lh.drafts.v1:/k/');
+  assert.equal(own.newDraftKey('/k/'), 'lh.new-draft.v1:/k/');
 });

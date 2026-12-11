@@ -8,6 +8,7 @@ use lh_session::{
 };
 use lh_testkit::{HANG, Peer, TempDir, call, chat, response, tempdir, write};
 use serde_json::{Value, json};
+use std::os::unix::process::ExitStatusExt;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -447,6 +448,46 @@ impl Pty {
         self.send(b"\x11");
         self.exit();
     }
+
+    /// The machine is going: the client is ended by `signal`, as a hangup or
+    /// a shutdown ends it.
+    fn signal(&mut self, signal: libc::c_int) {
+        // SAFETY: this process's own child, by the pid it was given.
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, signal);
+        }
+    }
+
+    /// Waits for the client to be ended by `signal`, and reads what it wrote
+    /// to its terminal before it was.
+    fn ended_by(&mut self, signal: libc::c_int) {
+        let deadline = Instant::now() + HANG;
+        let status = loop {
+            self.read();
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waiting for the signal to end the client; screen:\n{}",
+                self.screen.text()
+            );
+            self.poll(deadline);
+        };
+        self.read();
+        assert_eq!(
+            status.signal(),
+            Some(signal),
+            "the signal goes on: {:?}",
+            String::from_utf8_lossy(&self.output)
+        );
+        // The terminal is the person's again before anything is said of it.
+        let after = modes(&self.master);
+        assert_eq!(
+            after.c_lflag & !libc::PENDIN,
+            self.before.c_lflag & !libc::PENDIN
+        );
+    }
 }
 
 impl Drop for Pty {
@@ -700,6 +741,37 @@ fn attach_goes_on_as_the_same_client_when_the_owner_is_replaced() {
 
     daemon::end(&owner.state, another.unwrap());
     assert_eq!(provider.finish().len(), 2);
+}
+
+/// A hangup ends the client, and what was typed in it is the owner's before
+/// it goes: the screen is the person's again first, so anything said of the
+/// draft is a line they can read.
+#[test]
+fn a_hangup_keeps_what_is_typed_before_the_signal_ends_the_client() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let (owner, _connection) = Owner::start(root.path());
+    let mut tty = Pty::attach(root.path(), &owner.state, None);
+    let session = tty.session(&owner.state);
+
+    tty.send(b"half a thought");
+    tty.shown("half a thought");
+
+    tty.signal(libc::SIGHUP);
+    tty.ended_by(libc::SIGHUP);
+
+    // Nothing of it was left only in the client that went.
+    let draft = owner.state.join("sessions").join(&session).join("draft");
+    let kept = fs::read(&draft).unwrap_or_else(|error| panic!("{}: {error}", draft.display()));
+    let kept = String::from_utf8_lossy(&kept);
+    assert!(kept.contains("half a thought"), "{kept:?}");
+
+    // The owner kept it, and said so: there is nothing to report.
+    let said = String::from_utf8_lossy(&tty.output);
+    assert!(
+        !said.contains("did not say it kept it"),
+        "a draft the owner kept is not reported as unkept: {said:?}"
+    );
 }
 
 #[test]

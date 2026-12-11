@@ -756,6 +756,10 @@ impl App {
                     self.menus.clear();
                 }
 
+                // A draft the person gives up with the session is kept with
+                // the prompts written before, as one nobody sent.
+                self.unsent(&session, intents);
+
                 self.tag += 1;
                 intents.push(Intent::Send(Up::Archive {
                     tag: self.tag,
@@ -767,6 +771,10 @@ impl App {
                 // The name it had when it was asked for, while it is still
                 // known: only this request's own `Done` speaks of its files.
                 let label = self.label(&session);
+
+                // Its files go, and the draft among them: what was typed is
+                // kept with the prompts written before.
+                self.unsent(&session, intents);
 
                 if listed {
                     self.menus.pop();
