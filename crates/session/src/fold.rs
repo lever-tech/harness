@@ -365,8 +365,10 @@ impl State {
         self.transcript.check(message)
     }
 
-    /// The context as it was after record `to`, if a request could send it:
-    /// what `Rewind { to }` restores.
+    /// The context as it was after record `to`: what `Rewind { to }`
+    /// restores. A request sends it where it ends a reply whole; where it
+    /// ends with calls the reply made whose results are still to come, the
+    /// turn goes on with them.
     pub fn context_at(&self, to: Seq) -> Option<Vec<Slot>> {
         if to >= self.next {
             return None;
@@ -379,8 +381,30 @@ impl State {
             .cloned()
             .collect();
 
-        let sendable = Transcript::sendable(slots.iter().map(|slot| &*slot.message)).is_ok();
-        sendable.then_some(slots)
+        let messages = slots.iter().map(|slot| &*slot.message);
+        Transcript::new(messages).ok().map(|_| slots)
+    }
+
+    /// The calls of the last reply whose results are still to come, in the
+    /// order the model made them: what a turn goes on with where the context
+    /// it stands in ends with them.
+    pub fn pending_calls(&self) -> Vec<Call> {
+        let pending = self.transcript.pending();
+        if pending.is_empty() {
+            return Vec::new();
+        }
+
+        let reply = (self.context().iter().rev())
+            .map(|slot| &slot.message)
+            .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty());
+        let Some(reply) = reply else {
+            return Vec::new();
+        };
+
+        (reply.tool_calls.iter())
+            .filter(|call| pending.contains(&call.id))
+            .cloned()
+            .collect()
     }
 
     pub fn apply(&mut self, record: &Record) -> Result<()> {
@@ -596,8 +620,8 @@ impl State {
             })
             .collect();
 
-        self.transcript = Transcript::sendable(slots.iter().map(|slot| &*slot.message))
-            .expect("the caller checked that the context is sendable");
+        self.transcript = Transcript::new(slots.iter().map(|slot| &*slot.message))
+            .expect("the caller checked that the context is a transcript");
         self.contexts.push(Context { from: seq, slots });
         self.decided = None;
         self.measured_len = 0;
@@ -800,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rewind_needs_a_point_where_no_call_is_open() {
+    fn a_rewind_may_stand_before_a_call_whose_result_is_still_to_come() {
         let mut log = opening().as_array().unwrap().clone();
 
         log.extend([
@@ -819,12 +843,23 @@ mod tests {
             done(1),
         ]);
 
-        let state = State::replay(&records(Value::Array(log))).unwrap();
+        let state = State::replay(&records(Value::Array(log.clone()))).unwrap();
 
         assert!(state.context_at(3).is_some(), "after the prompt");
-        assert!(state.context_at(4).is_none(), "the call has no result yet");
         assert!(state.context_at(6).is_some(), "after its result");
         assert!(state.context_at(9).is_none(), "not written yet");
+
+        // A point before the call's result keeps the reply and drops what
+        // came after it: no request sends that, and the turn goes on with
+        // the call the reply made.
+        let mut rewound = State::replay(&records(Value::Array(log))).unwrap();
+        let rewind = records(json!([{"type": "rewind", "to": 4}]));
+        rewound.apply(&rewind[0]).unwrap();
+
+        assert_eq!(texts(rewound.context()), ["run it", ""]);
+        let pending = rewound.pending_calls();
+        let ids: Vec<&str> = (pending.iter()).map(|call| &*call.id).collect();
+        assert_eq!(ids, ["c1"]);
     }
 
     #[test]

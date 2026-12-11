@@ -315,7 +315,7 @@ fn check_rejects_untypable_key_aliases_and_accepts_valid_chord_overrides() {
         "profiles: {p: {model: models/m}}\n",
         "keys:\n",
         "  'ctrl+b s': stop\n",
-        "  'alt+g g': rewind\n",
+        "  'alt+g g': timeline\n",
         "  'alt+space': help\n",
         "  'alt+S': sessions\n",
     ));

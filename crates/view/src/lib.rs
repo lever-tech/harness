@@ -37,9 +37,8 @@ use lh_core::{
 use lh_front::line::{token_window, tokens};
 use lh_session::{
     client::Mirror,
-    history::{Kind, Node},
+    history::{Point, What},
     protocol::WireError,
-    record::Seq,
 };
 use std::{collections::BTreeSet, path::Path};
 
@@ -50,7 +49,13 @@ pub fn error_words(error: &WireError) -> String {
         "SessionBusy" => "the session is at work".into(),
         "NothingToContinue" => "nothing to go on with: the last answer was finished".into(),
         "NothingToRewind" => "that is where the session is".into(),
+        "NotAPoint" => "that is no place the conversation can stand".into(),
+        "NothingToCompact" => "nothing to summarize now".into(),
         "NothingToWarm" => "nothing to warm: the conversation has not begun".into(),
+        // The one reason a summary or a warm is refused where the
+        // conversation has everything it needs: a call the reply made has no
+        // result yet, and the turn goes on with it.
+        "CallsPending" => "a call is still to come: send to go on".into(),
         "ShellUnchangeable" => {
             "that shell runs where its record says: a where changes nothing".into()
         }
@@ -58,30 +63,42 @@ pub fn error_words(error: &WireError) -> String {
     }
 }
 
-/// The point before each prompt the model got, with what the person wrote
-/// of it, newest first.
-pub fn prompts(nodes: &[Node]) -> Vec<(Seq, &str)> {
-    fn walk<'a>(nodes: &'a [Node], points: &mut Vec<(Seq, &'a str)>) {
-        for node in nodes {
-            // What a rewind left behind is no longer the session's: going
-            // back to it again would go nowhere.
-            if matches!(node.kind, Kind::Rewind { .. }) {
-                continue;
-            }
-            if let Kind::User(said) = &node.kind
-                && let Some(text) = said.content.as_deref()
-                && let Some(to) = node.id.seq.checked_sub(1)
-            {
-                points.push((to, Message::written(text, said.own)));
-            }
-            walk(&node.children, points);
-        }
-    }
+/// What a point of the timeline says in a list: what stands there, what it
+/// is, and what the right of its row holds — `now` where the conversation is
+/// on it, and how a call went otherwise.
+pub fn point_words(point: &Point, now: bool) -> (String, String, String) {
+    let aside = |went: String| match now {
+        true => "now".into(),
+        false => went,
+    };
 
-    let mut points = Vec::new();
-    walk(nodes, &mut points);
-    points.reverse();
-    points
+    match &point.what {
+        What::Prompt(text) => (text.clone(), String::new(), aside(String::new())),
+        // The end of a branch the conversation is on needs no words: nothing
+        // else of it is now.
+        What::End if now => ("end".into(), String::new(), "now".into()),
+        What::End => (
+            "end".into(),
+            "where that branch ended".into(),
+            aside(String::new()),
+        ),
+        What::Call(called) => (
+            "call".into(),
+            crate::page::lines::calls::one_row(&called.call),
+            aside(crate::page::lines::calls::went(called.result.as_ref())),
+        ),
+    }
+}
+
+/// What going to a point stands before: the person's own words where a
+/// prompt stands there, and what a call asks for where one stands before it.
+/// None where the point is the end of a branch.
+pub fn point_before(point: &Point) -> Option<String> {
+    match &point.what {
+        What::Prompt(text) => Some(text.clone()),
+        What::Call(called) => Some(crate::page::lines::calls::one_row(&called.call)),
+        What::End => None,
+    }
 }
 
 /// Withdrawn prompts belonging to this client (or explicitly withdrawn by it),
@@ -404,6 +421,18 @@ mod tests {
         assert_eq!(
             error_words(&WireError::code("NothingToContinue")),
             "nothing to go on with: the last answer was finished"
+        );
+        assert_eq!(
+            error_words(&WireError::code("NothingToCompact")),
+            "nothing to summarize now"
+        );
+        assert_eq!(
+            error_words(&WireError::code("NothingToWarm")),
+            "nothing to warm: the conversation has not begun"
+        );
+        assert_eq!(
+            error_words(&WireError::code("CallsPending")),
+            "a call is still to come: send to go on"
         );
         assert_eq!(
             error_words(&WireError::new("Other", "custom summary", None)),
