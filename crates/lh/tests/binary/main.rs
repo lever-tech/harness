@@ -41,6 +41,8 @@ mod daemon;
 
 mod attach;
 
+mod clock;
+
 mod command;
 
 mod config_output;
