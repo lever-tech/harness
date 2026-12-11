@@ -358,6 +358,24 @@ impl Coordinator {
         if warming {
             self.warming_tag = None;
         }
+        // A save of the draft the owner did not keep: what is typed is the
+        // page's still, so it hears why, and it is saved again.
+        if let Some((session, _)) = self
+            .drafting
+            .iter()
+            .find(|(_, written)| **written == tag)
+            .map(|(session, written)| (session.clone(), *written))
+        {
+            self.drafting.remove(&session);
+            self.draft_failed.insert(session);
+            self.notice = Some(match error {
+                Some(error) => format!("draft not saved: {error}"),
+                None => "draft not saved".into(),
+            });
+
+            return;
+        }
+
         let Some(error) = error else {
             for hot in self.mirrors.values_mut() {
                 if hot.mirror.settle(tag).is_some() {

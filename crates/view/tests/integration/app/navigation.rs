@@ -603,7 +603,8 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
         "Scroll::Follow was broken by sticky probe: {bottom}"
     );
 
-    // 5. Unfolded Kind::Rewind in Zoom::All never pins a rewound user prompt.
+    // 5. What a rewind left is not on the page at all, at any zoom, so no
+    // line of it is ever pinned.
     let mut rewound = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
     rewound.open();
     rewound.handle(head(0), 0);
@@ -623,16 +624,19 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
     {
         rewound.handle(recorded(seq as u64, record), 0);
     }
-    // Cycle zoom to Zoom::All so the rewind group unfolds.
-    press(&mut rewound, key("ctrl+t"));
-    press(&mut rewound, key("ctrl+t"));
-    let screen = rewound.screen(0);
-    assert_ne!(
-        screen.lines[0].text(),
-        "abandoned prompt",
-        "rewound prompt must not become sticky: {:?}",
-        screen.lines.iter().map(Line::text).collect::<Vec<_>>()
-    );
+    // Through every zoom, the page is the path the conversation is on.
+    for _ in 0..3 {
+        let screen = rewound.screen(0);
+        assert!(
+            !screen
+                .lines
+                .iter()
+                .any(|line| line.text().contains("abandoned prompt")),
+            "a rewound prompt is drawn: {:?}",
+            screen.lines.iter().map(Line::text).collect::<Vec<_>>()
+        );
+        press(&mut rewound, key("ctrl+t"));
+    }
 }
 
 #[test]

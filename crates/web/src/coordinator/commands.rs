@@ -7,7 +7,7 @@ use super::{CHOICES_MOST, Connection, Coordinator};
 use crate::state::Ask;
 use lh_core::{conversation::PROMPT_LIMIT, model::Effort, record::Switch, text::prefix};
 use lh_session::{
-    protocol::{Offer, Up},
+    protocol::{Offer, Recalled, Up},
     record::Seq,
 };
 use lh_view::{
@@ -87,7 +87,6 @@ impl Coordinator {
         };
 
         facts.previous = Some(self.previous_listed());
-        facts.loadable = self.loadable_known().then(|| self.loadables().len());
 
         facts
     }
@@ -138,10 +137,6 @@ impl Coordinator {
             (Action::Stop, _) => match self.stop_token() {
                 Some(token) => self.stop(&session, &token),
                 None => self.notice = Some("nothing runs to stop".into()),
-            },
-            (Action::Continue, _) => match self.continue_token() {
-                Some(token) => self.continue_turn(&session, &token),
-                None => self.notice = Some("there is no turn to go on with".into()),
             },
             (Action::Warm, _) => {
                 if self.warming_tag.is_some() {
@@ -222,15 +217,36 @@ impl Coordinator {
                 None => self.notice = Some(format!("there is no effort {label}")),
             },
 
-            (Action::Rewind, None) => {
-                let points = lh_view::prompts(self.current_mirror().history().nodes());
-                let points = points.into_iter();
-                let points = points.map(|(to, text)| (shortened(text), format!("{session}:{to}")));
+            // Every point of the session's timeline is a point to go back
+            // to: before a prompt, or where a branch ended.
+            (Action::Timeline, None) => {
+                let timeline = self.current_mirror().history().timeline();
+                let current = timeline.current();
+                let points = timeline.points().iter().enumerate();
+                // The point the conversation is in is no point to go back
+                // to, and neither is one the window cannot place: what going
+                // there leaves is not for it to say.
+                let points =
+                    points.filter(|(index, _)| Some(*index) != current && timeline.placed(*index));
+                let points = points.map(|(_, point)| {
+                    let (name, about, went) = lh_view::point_words(point, false);
+                    let said = match about.is_empty() {
+                        true => name,
+                        false => format!("{name} · {about}"),
+                    };
+                    let said = match went.is_empty() {
+                        true => said,
+                        false => format!("{said} · {went}"),
+                    };
+
+                    (shortened(&said), format!("{session}:{}", point.to))
+                });
+
                 self.ask(command, None, points.collect());
             }
             // A point of the session shown is chosen, then confirmed: `!`
             // marks the confirmation.
-            (Action::Rewind, Some(point)) => {
+            (Action::Timeline, Some(point)) => {
                 let (to, sure) = match point.strip_suffix('!') {
                     Some(to) => (to, true),
                     None => (point.as_str(), false),
@@ -241,16 +257,26 @@ impl Coordinator {
                     return;
                 };
                 if sure {
+                    // The prompt leaves the transcript: it is the person's
+                    // again once the session went back, and no earlier.
+                    let timeline = self.current_mirror().history().timeline();
+                    let text = timeline
+                        .points()
+                        .iter()
+                        .find(|point| point.to == to)
+                        .and_then(lh_view::point_before);
+                    self.rewinding = Some((session.clone(), to, text.unwrap_or_default()));
                     self.tagged("rewound", |tag| Up::Rewind { tag, session, to });
                     return;
                 }
-                let points = lh_view::prompts(self.current_mirror().history().nodes());
-                let text = points
-                    .into_iter()
-                    .find(|(at, _)| *at == to)
-                    .map_or_else(String::new, |(_, text)| text.to_owned());
+                let timeline = self.current_mirror().history().timeline();
+                let text = timeline
+                    .points()
+                    .iter()
+                    .find(|point| point.to == to)
+                    .and_then(lh_view::point_before);
 
-                self.rewind_confirm(&session, to, &text);
+                self.rewind_confirm(&session, to, text.as_deref());
             }
 
             (Action::Switch(tool), None) => {
@@ -284,15 +310,13 @@ impl Coordinator {
             (Action::Shell, None) => self.ask_shell(command),
             (Action::Shell, Some(text)) => self.move_shell(command, &session, &text),
 
-            (Action::Load, None) => self.load(command),
-            (Action::Load, Some(name)) => self.insert = Some(format!("@{name} ")),
             (Action::Recall, None) => {
                 let tag = self.tagged("read", |tag| Up::Recall { tag });
                 self.asking = tag.map(|tag| (tag, command));
             }
             (Action::Recall, Some(at)) => {
                 let text = at.parse::<usize>().ok().and_then(|at| self.recall.get(at));
-                self.insert = text.cloned();
+                self.insert = text.map(|prompt| prompt.text.clone());
             }
 
             (Action::Fork, _) => {
@@ -508,44 +532,32 @@ impl Coordinator {
         });
     }
 
-    /// Asks the person to confirm going back to before the prompt whose text
-    /// is `text`: the one the palette's own `rewind` asks, said once for
-    /// both it and a prompt of the transcript.
-    pub(super) fn rewind_confirm(&mut self, session: &str, to: Seq, text: &str) {
+    /// Asks the person to confirm going back to the point `to` of the
+    /// session shown: the one the palette's own `timeline` asks, said once
+    /// for both it and a prompt of the transcript. `text` is what was
+    /// written at the point, where a prompt stood there.
+    pub(super) fn rewind_confirm(&mut self, session: &str, to: Seq, text: Option<&str>) {
         let Some(command) = COMMANDS
             .iter()
-            .find(|command| command.action == Action::Rewind)
+            .find(|command| command.action == Action::Timeline)
         else {
-            self.notice = Some("not rewound: there is no rewind command".into());
+            self.notice = Some("not rewound: there is no timeline command".into());
             return;
         };
-        let sure = (
-            format!("back to before: {}", shortened(text)),
-            format!("{session}:{to}!"),
-        );
+        let what = match text {
+            Some(text) => format!("back to before: {}", shortened(text)),
+            None => "back to where that branch ended".into(),
+        };
+        let sure = (what, format!("{session}:{to}!"));
 
         self.ask(command, None, vec![sure]);
     }
 
-    /// Asks which file of the profile to load, once they are read.
-    pub(super) fn load(&mut self, command: &'static Command) {
-        if let Some(tag) = self.loadable_tag {
-            self.asking = Some((tag, command));
-            return;
-        }
-        let files = self.loadable.iter().map(|file| match file.about.as_str() {
-            "" => (file.name.clone(), file.name.clone()),
-            about => (format!("{} · {about}", file.name), file.name.clone()),
-        });
-        let files = files.collect();
-        self.ask(command, None, files);
-    }
-
     /// Asks which of the prompts written before goes into the draft.
-    pub(super) fn recalled(&mut self, command: &'static Command, mut prompts: Vec<String>) {
+    pub(super) fn recalled(&mut self, command: &'static Command, mut prompts: Vec<Recalled>) {
         prompts.truncate(CHOICES_MOST);
         let choices = prompts.iter().enumerate();
-        let choices = choices.map(|(at, text)| (shortened(text), at.to_string()));
+        let choices = choices.map(|(at, prompt)| (recalled_row(prompt), at.to_string()));
         self.ask(command, None, choices.collect());
         self.recall = prompts;
     }
@@ -684,6 +696,17 @@ fn shortened(text: &str) -> String {
         format!("{shown}…")
     } else {
         shown.to_owned()
+    }
+}
+
+/// A prompt written before, in one row: its first line, and that nothing
+/// ever sent it where nothing did.
+fn recalled_row(prompt: &Recalled) -> String {
+    let row = shortened(&prompt.text);
+
+    match prompt.unsent {
+        true => format!("{row} · unsent"),
+        false => row,
     }
 }
 

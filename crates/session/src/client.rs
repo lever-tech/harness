@@ -468,6 +468,9 @@ impl Mirror {
                 self.fault = Some(error);
                 None
             }
+            // The draft of the session is the view's: a client of this
+            // library keeps no copy of what a person typed.
+            Event::Draft { .. } => None,
         };
 
         self.trim(self.max_bytes);

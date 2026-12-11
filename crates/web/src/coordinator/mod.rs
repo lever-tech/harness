@@ -16,12 +16,12 @@
 //! with the fact that it may have arrived, and the page's one slot is free.
 use crate::{
     action::Action,
-    state::{Ask, QuestionOut, Recovered, Refused, Withdrawn},
+    state::{Ask, ConflictOut, DraftOut, QuestionOut, Recovered, Refused, Returned},
 };
 use lh_core::model::Effort;
 use lh_session::{
     client::{Mirror, Pending},
-    protocol::{Loadable, Offer, Up},
+    protocol::{Loadable, Offer, Recalled, Up},
     record::Seq,
     roster::Brief,
 };
@@ -189,7 +189,7 @@ pub struct Coordinator {
     /// The command whose choices the reply to this tag brings.
     asking: Option<(u64, &'static Command)>,
     /// The prompts written before that the last recall offered.
-    recall: Vec<String>,
+    recall: Vec<Recalled>,
     /// In-flight `Up::Warm` tag.
     warming_tag: Option<u64>,
     /// Dirty flags: only changed heavy sections are serialized into `State`.
@@ -215,7 +215,11 @@ pub struct Coordinator {
     up: VecDeque<Up>,
     submitted: bool,
     refused: Option<Refused>,
-    withdrawn: Option<Withdrawn>,
+    returned: Option<Returned>,
+    /// The session and point this page asked to go back to before, and the
+    /// prompt that stood there: given back to the draft once the session
+    /// went back to that point.
+    rewinding: Option<(String, Seq, String)>,
     /// Per-session staged and in-flight uploads, shared with the terminal view.
     tray: lh_view::attachments::Tray,
     /// The tag the next answer carries for the file a page is to upload.
@@ -224,6 +228,18 @@ pub struct Coordinator {
     ask: Option<Ask>,
     /// Text for the draft at its caret, for the next answer.
     insert: Option<String>,
+    /// The drafts the owner holds, by session, as the page is to be told
+    /// them: another connection's only for the session shown, and this
+    /// page's own wherever it is.
+    drafts: BTreeMap<String, DraftOut>,
+    /// The drafts the owner holds where this page's save was written from
+    /// another one, by session: the page joins the two and saves the join.
+    conflicts: BTreeMap<String, ConflictOut>,
+    /// The sessions whose saves the owner did not keep, by session: what is
+    /// typed there is the page's still, and goes again.
+    draft_failed: BTreeSet<String>,
+    /// The tag of each session's draft save the owner has not answered yet.
+    drafting: BTreeMap<String, u64>,
 }
 
 impl Default for Coordinator {
@@ -274,11 +290,16 @@ impl Default for Coordinator {
             up: VecDeque::new(),
             submitted: false,
             refused: None,
-            withdrawn: None,
+            returned: None,
+            rewinding: None,
             tray: lh_view::attachments::Tray::new(),
             upload_tag: None,
             ask: None,
             insert: None,
+            drafts: BTreeMap::new(),
+            conflicts: BTreeMap::new(),
+            draft_failed: BTreeSet::new(),
+            drafting: BTreeMap::new(),
         }
     }
 }
@@ -340,11 +361,16 @@ impl Coordinator {
             Action::Profiles => self.profiles(),
             Action::Create => self.create(),
             Action::Send { session, text } => self.send_prompt(&session, text),
+            Action::Draft {
+                session,
+                text,
+                caret,
+                from,
+            } => self.save_draft(&session, text, caret, from),
             Action::StartUpload { session, name } => self.start_upload(&session, &name),
             Action::CancelUpload { tag } => self.cancel_upload(tag),
             Action::Detach { session, id, slot } => self.detach(&session, id.as_deref(), slot),
             Action::Stop { session, token } => self.stop(&session, &token),
-            Action::Continue { session, token } => self.continue_turn(&session, &token),
             Action::Answer {
                 session,
                 token,

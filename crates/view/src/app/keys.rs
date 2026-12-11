@@ -40,44 +40,64 @@ impl App {
             self.last_ctrl_c = None;
         }
 
-        match self.keymap.press(&mut self.pending, focus, key) {
+        // What the keys pressed before this one had begun: a key that ends
+        // such a sequence ends it instead of typing.
+        let begun = (!self.pending.is_empty()).then(|| self.pending.said());
+
+        match self
+            .keymap
+            .press(&mut self.pending, focus, key, self.now_ms)
+        {
             Press::Run { command } => self.invoke(command, intents),
 
             Press::More => {}
 
-            Press::Miss => {
-                let bound = key.for_binding();
-                match self.focus() {
-                    // A command is typed as `/name`: on an empty draft the
-                    // slash opens the palette.
-                    Focus::Composer
-                        if bound == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
-                    {
-                        // The same command as its chord, and told the same way.
-                        if let Some(command) = COMMANDS
-                            .iter()
-                            .find(|command| command.action == Action::Palette)
-                        {
-                            self.did(command, intents);
-                        }
-                        self.menus.push(self.slash_palette());
-                    }
-                    // And a file to send along as `@name`, where a word begins.
-                    Focus::Composer
-                        if bound == Key::new(Code::Char(along::SIGIL)) && self.mention(intents) => {
-                    }
-                    Focus::Composer => {
-                        self.view.composer.key(key);
-                        self.full();
-                    }
-                    Focus::Menu => self.typed(key, intents),
-                    Focus::Question => {}
+            Press::Miss => match begun {
+                // `esc` puts a sequence down, as it puts down a gesture.
+                Some(_) if key.for_binding() == Key::new(Code::Esc) => {}
+                // A key no sequence names reaches nothing, and is no text.
+                Some(said) => {
+                    let key = crate::keys::name(&[key.for_binding()]);
+
+                    self.tell(format!("{said} {key}: no command"));
                 }
-            }
+                None => self.unbound(key, intents),
+            },
         }
 
         // The dispatch is spent: a menu run outside a key is no Ctrl+C's.
         self.via_ctrl_c = false;
+    }
+
+    /// Takes a key that no binding reaches: in the draft it is text, and
+    /// elsewhere it is nothing.
+    fn unbound(&mut self, key: Key, intents: &mut Vec<Intent>) {
+        let bound = key.for_binding();
+        match self.focus() {
+            // A command is typed as `/name`: on an empty draft the
+            // slash opens the palette.
+            Focus::Composer
+                if bound == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
+            {
+                // The same command as its chord, and told the same way.
+                if let Some(command) = COMMANDS
+                    .iter()
+                    .find(|command| command.action == Action::Palette)
+                {
+                    self.did(command, intents);
+                }
+                self.menus.push(self.slash_palette());
+            }
+            // And a file to send along as `@name`, where a word begins.
+            Focus::Composer
+                if bound == Key::new(Code::Char(along::SIGIL)) && self.mention(intents) => {}
+            Focus::Composer => {
+                self.view.composer.key(key);
+                self.full();
+            }
+            Focus::Menu => self.typed(key, intents),
+            Focus::Question => {}
+        }
     }
 
     /// Runs a command from a key or the palette, asking for its argument first
@@ -159,7 +179,7 @@ impl App {
                         stage.menu.clear_query();
                     }
                 }
-                _ => self.view.composer.clear(),
+                _ => self.discard(intents),
             },
 
             Action::Edit => {
@@ -172,7 +192,11 @@ impl App {
 
             Action::Stop => self.stop(intents),
 
-            Action::Quit => intents.push(Intent::Quit),
+            // What is typed goes before the client does.
+            Action::Quit => {
+                intents.extend(self.flush());
+                intents.push(Intent::Quit);
+            }
 
             Action::Escape => self.escape(intents),
 
@@ -324,10 +348,6 @@ impl App {
                 }
             }
 
-            Action::Continue => {
-                self.tagged(|session, tag| Up::Continue { tag, session }, intents);
-            }
-
             Action::Warm => self.warm(intents),
             Action::Withdraw => self.withdraw(intents),
 
@@ -340,9 +360,18 @@ impl App {
             Action::Delete { listed } => self.delete(listed),
             Action::Waiting(way) => self.waiting(way),
 
-            // These say what they need in the menu, and run from there. A
-            // rewind that is offered no menu has no point to go back to.
-            Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
+            // These say what they need in the menu, and run from there.
+            Action::Timeline => match self.timeline() {
+                Some(stage) => {
+                    // The conversation stands before what the window holds:
+                    // read the rest of the log, so that the next look has it.
+                    if self.view.mirror.history().timeline().earlier() {
+                        self.view.fetch = Fetch::First;
+                    }
+                    self.menus.push(stage);
+                }
+                None => self.tell("there is no prompt to go back to yet".into()),
+            },
             Action::Switch("mcp") => self.tell("this session has no MCP server".into()),
             Action::Switch(_) => self.tell("this session has no profile for agents".into()),
             Action::Explain => {}
@@ -354,11 +383,20 @@ impl App {
             | Action::Attach
             | Action::New => debug_assert!(false, "handled by argument(): {action:?}"),
 
-            Action::Load => self.load(intents),
             Action::Paste => self.paste_clipboard(intents),
             Action::Detach => self.detach_menu(),
             Action::Recall => self.recall(),
         }
+    }
+
+    /// Clears the draft, keeping what was typed in recall as a prompt nobody
+    /// sent: a clear is not a way to lose words.
+    fn discard(&mut self, intents: &mut Vec<Intent>) {
+        let session = self.view.session.clone();
+        let typed = self.view.composer.text().to_owned();
+
+        self.view.composer.clear();
+        self.dropped(&session, typed, intents);
     }
 
     /// Sends the draft (and any staged attachments) as a prompt, or
@@ -380,6 +418,19 @@ impl App {
 
                 intents.push(Intent::Send(Up::Steer { session }));
                 self.view.outline.follow();
+                return;
+            }
+
+            // Nothing typed says what nothing typed means: a session that
+            // waits on the model goes on, and one that does not has nothing
+            // to do.
+            if self.view.mirror.runtime.can_continue {
+                if self.lost.is_some() {
+                    self.tell("not sent: there is no connection to lh yet".into());
+                    return;
+                }
+
+                self.tagged(|session, tag| Up::Continue { tag, session }, intents);
             }
             return;
         }
@@ -441,7 +492,7 @@ impl App {
         let on_transcript = self.focus() == Focus::Composer;
 
         if on_transcript && !self.view.composer.is_empty() {
-            self.view.composer.clear();
+            self.discard(intents);
             return;
         }
 
@@ -662,8 +713,8 @@ impl App {
 
         self.last_esc = None;
 
-        if let Some(rewind) = (COMMANDS.iter()).find(|command| command.action == Action::Rewind) {
-            self.invoke(rewind, intents);
+        if let Some(timeline) = (COMMANDS.iter()).find(|c| c.action == Action::Timeline) {
+            self.invoke(timeline, intents);
         }
     }
 }

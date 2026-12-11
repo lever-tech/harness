@@ -6,9 +6,9 @@
 //! it needs, which keys reach it from where, and what it does as a value
 //! the app acts on.
 //!
-//! Two things are named and reachable only through the palette, because a
-//! key for them would spend a chord that reading history wants more: what
-//! is rare is a name in the palette, not a chord in the draft.
+//! What a person does rarely is two keys: `alt+g` begins a sequence, and a
+//! letter completes it (`alt+g t` is the timeline). The letter is spent only
+//! while the first key waits, so a rare command costs the draft no chord.
 
 /// What the keys go to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,8 +28,6 @@ pub enum Argument {
     /// Free text, which may be empty.
     Text,
     Effort,
-    /// A point of the history a rewind can go back to.
-    Point,
     /// One of what the session's grant holds of a tool.
     Held,
 }
@@ -63,14 +61,13 @@ pub enum Action {
     /// Edit the conversation's context in the person's own editor.
     EditContext,
     Stop,
-    /// Go on with a turn that did not end well.
-    Continue,
     /// Warm the provider's cache for this session's prefix.
     Warm,
     /// Take a queued prompt back before the turn runs it.
     Withdraw,
     Compact,
-    Rewind,
+    /// Stand the conversation where a branch of it was, or before a prompt.
+    Timeline,
     Name,
     Effort,
     /// Go on as another profile of the owner's.
@@ -80,8 +77,6 @@ pub enum Action {
     /// Turn off for this conversation, or on again, one thing its grant
     /// holds of this tool: `mcp` or `agent`.
     Switch(&'static str),
-    /// Name a file of a mount in the draft, to send along with it.
-    Load,
     /// Paste an image, file, or text from the local clipboard.
     Paste,
     /// Attach a local file from the client machine to the prompt.
@@ -117,7 +112,7 @@ pub enum Action {
     Help,
     Stats,
     /// A lone `esc` in the draft: nothing yet. A second one within the
-    /// window is the rewind.
+    /// window opens the timeline.
     Escape,
     Quit,
 
@@ -218,11 +213,9 @@ use Focus::{Composer as C, Menu as M, Question as Q};
 pub static COMMANDS: &[Command] = &[
     // The session.
     key("send the draft", Action::Send, &[(C, "enter")]),
-    key(
-        "break the line",
-        Action::Newline,
-        &[(C, "shift+enter"), (C, "alt+enter"), (C, "ctrl+j")],
-    ),
+    // Alt+Enter and Ctrl+J break the line too, and are the draft's own: a
+    // binding may not take them, so they are the composer's and not a row.
+    key("break the line", Action::Newline, &[(C, "shift+enter")]),
     key(
         "empty the draft: undo brings it back",
         Action::Clear,
@@ -240,7 +233,7 @@ pub static COMMANDS: &[Command] = &[
         "edit the conversation in your editor",
         Action::EditContext,
         Argument::None,
-        &[],
+        &[(C, "alt+g x")],
     ),
     named(
         "stop",
@@ -250,88 +243,74 @@ pub static COMMANDS: &[Command] = &[
         &[(C, "ctrl+c"), (Q, "ctrl+c")],
     ),
     named(
-        "continue",
-        "go on with a turn that failed or was stopped, as if it had not",
-        Action::Continue,
-        Argument::None,
-        &[],
-    ),
-    named(
         "warm",
         "warm the provider's cache for this session",
         Action::Warm,
         Argument::None,
-        &[],
+        &[(C, "alt+g k")],
     ),
     named(
         "withdraw",
         "take the newest queued prompt back",
         Action::Withdraw,
         Argument::None,
-        &[],
+        &[(C, "alt+g w")],
     ),
     named(
         "compact",
         "summarize the context now, with a focus if given",
         Action::Compact,
         Argument::Text,
-        &[],
+        &[(C, "alt+g c")],
     ),
     named(
-        "rewind",
-        "take the context back to a point",
-        Action::Rewind,
-        Argument::Point,
-        &[],
+        "timeline",
+        "the conversation's branches, to stand in one again",
+        Action::Timeline,
+        Argument::None,
+        &[(C, "alt+g t")],
     ),
     named(
         "name",
         "name the session",
         Action::Name,
         Argument::Text,
-        &[],
+        &[(C, "alt+g i")],
     ),
     named(
         "effort",
         "change the effort",
         Action::Effort,
         Argument::Effort,
-        &[],
+        &[(C, "alt+g e")],
     ),
     named(
         "profile",
         "go on as another profile, or as this one read again",
         Action::Profile,
         Argument::Text,
-        &[],
+        &[(C, "alt+g p")],
     ),
     named(
         "shell",
         "change what a shell's commands run through: the directory, the host",
         Action::Shell,
         Argument::Text,
-        &[],
+        &[(C, "alt+g o")],
     ),
     named(
         "mcp",
         "turn an MCP server off for this conversation, or on again",
         Action::Switch("mcp"),
         Argument::Held,
-        &[],
+        &[(C, "alt+g m")],
     ),
     named(
         "agent",
         "turn a profile for agents off for this conversation, or on again",
         Action::Switch("agent"),
         Argument::Held,
-        &[],
-    ),
-    named(
-        "load",
-        "send a file of a mount along with the prompt: @ in a draft",
-        Action::Load,
-        Argument::None,
-        &[],
+        &[(C, "alt+g a")],
     ),
     named(
         "paste",
@@ -345,14 +324,14 @@ pub static COMMANDS: &[Command] = &[
         "attach a local file to the prompt",
         Action::Attach,
         Argument::Text,
-        &[],
+        &[(C, "alt+g l")],
     ),
     named(
         "detach",
         "remove an attached file from the prompt",
         Action::Detach,
         Argument::None,
-        &[],
+        &[(C, "alt+g u")],
     ),
     named(
         "recall",
@@ -374,14 +353,14 @@ pub static COMMANDS: &[Command] = &[
         "a new session, of a profile if one is given",
         Action::New,
         Argument::Text,
-        &[],
+        &[(C, "alt+n")],
     ),
     named(
         "fork",
         "go on in a copy of this session: this one stays as it is",
         Action::Fork,
         Argument::None,
-        &[],
+        &[(C, "alt+g f")],
     ),
     named(
         "before",
@@ -395,7 +374,7 @@ pub static COMMANDS: &[Command] = &[
         "put the session away: out of the list, kept on disk",
         Action::Archive { listed: false },
         Argument::None,
-        &[],
+        &[(C, "alt+g b")],
     ),
     key(
         "put the session under the cursor away",
@@ -407,22 +386,25 @@ pub static COMMANDS: &[Command] = &[
         "delete the session on screen, with its files and its agents",
         Action::Delete { listed: false },
         Argument::None,
-        &[],
+        &[(C, "alt+g d")],
     ),
     key(
         "delete the session under the cursor",
         Action::Delete { listed: true },
         &[(M, "ctrl+d")],
     ),
-    key(
-        "the next session that needs you",
-        Action::Waiting(Way::On),
-        &[(C, "alt+]")],
-    ),
+    // The pair reads left to right, and neither key is one the draft
+    // answers: a chord after `ESC` is Alt with that key. `alt+[` cannot be
+    // one of them, since `ESC [` begins every arrow and function key.
     key(
         "the previous session that needs you",
         Action::Waiting(Way::Back),
-        &[(C, "alt+[")],
+        &[(C, "alt+,")],
+    ),
+    key(
+        "the next session that needs you",
+        Action::Waiting(Way::On),
+        &[(C, "alt+.")],
     ),
     // Where the keys go.
     key(
@@ -430,13 +412,19 @@ pub static COMMANDS: &[Command] = &[
         Action::Palette,
         &[(C, "ctrl+p"), (Q, "ctrl+p")],
     ),
-    named("help", "every key", Action::Help, Argument::None, &[]),
+    named(
+        "help",
+        "every key",
+        Action::Help,
+        Argument::None,
+        &[(C, "alt+g h")],
+    ),
     named(
         "stats",
         "usage, cost, cache, TTFT, speeds",
         Action::Stats,
         Argument::Text,
-        &[],
+        &[(C, "alt+g s")],
     ),
     key(
         "twice, go back to a point of the conversation",
@@ -497,7 +485,7 @@ pub static COMMANDS: &[Command] = &[
         "copy the last answer as it was recorded",
         Action::Copy,
         Argument::None,
-        &[],
+        &[(C, "alt+y")],
     ),
     named(
         "read",

@@ -6,14 +6,15 @@
 use super::{App, Intent, along};
 use crate::{
     command::{Action, Argument, COMMANDS, Command, Focus},
-    menu::{Item, Menu},
+    composer::{self, Chord},
+    menu::{Item, Menu, Reading},
     page,
     settings::Change,
 };
 use lh_core::{argv::Shell, model::Effort, policy::Approval, record::Switch};
 use lh_front::keys::{Code, Key};
 use lh_session::{
-    history::{Id, Node},
+    history::{Id, Node, Point},
     protocol::Up,
     record::Seq,
 };
@@ -34,10 +35,9 @@ pub(super) enum StageKind {
         session: String,
         call: String,
     },
-    /// It lists files of a mount to send along with the prompt.
-    Load {
-        inline: bool,
-    },
+    /// It lists files of a mount to send along with the prompt, as `@`
+    /// typed in the draft asks for one.
+    Load,
     /// It lists the sessions, and is kept up to what is known of them.
     Sessions,
     /// It lists the session's lines, from `listed` on: see `search`.
@@ -90,14 +90,11 @@ pub(super) enum Choice {
         session: String,
         listed: bool,
     },
-    /// Go back to the context after record `to`. `draft` is the prompt that
-    /// stood right after it, which comes back to be sent again. Nothing
-    /// that loses work is one key away: only a point the person is `sure`
-    /// of is gone back to.
+    /// Stand the conversation at a point of the timeline, by its place in
+    /// it: the prompt that was written there comes back to be sent again,
+    /// where one stood there.
     Point {
-        to: Seq,
-        draft: Option<String>,
-        sure: bool,
+        at: usize,
     },
 }
 
@@ -108,6 +105,73 @@ pub(super) fn item(name: &str, about: &str, aside: String, value: Choice) -> Ite
         aside,
         depth: 0,
         value,
+    }
+}
+
+/// The keys the draft answers itself, as help lists them: what a terminal can
+/// tell apart, since it sends Ctrl+H as Backspace and Ctrl+M as Enter where it
+/// cannot, and the named key's own row says what the key does then.
+fn answers() -> impl Iterator<Item = (Key, Chord)> {
+    (composer::chords().iter())
+        .filter(|(key, _)| !crate::keys::legacy_control_alias(key))
+        .map(|(key, what)| (*key, *what))
+}
+
+/// The draft's keys for what `chord` does, as a binding reads them.
+fn draft(chord: Chord) -> impl Iterator<Item = String> {
+    answers()
+        .filter(move |(_, what)| *what == chord)
+        .map(|(key, _)| crate::keys::name(std::slice::from_ref(&key)))
+}
+
+/// The chords of the draft that reach no command, under one branch: the ones
+/// that break the line are left to the row that says so. Nothing is listed
+/// where the draft answers nothing of its own.
+fn draft_keys() -> Vec<Item<Choice>> {
+    let mut keys = answers()
+        .filter(|(_, what)| *what != Chord::Newline)
+        .peekable();
+
+    if keys.peek().is_none() {
+        return Vec::new();
+    }
+
+    let mut items = vec![item(
+        "draft keys",
+        "the chords the draft answers itself",
+        String::new(),
+        Choice::None,
+    )];
+
+    items.extend(keys.map(|(key, what)| {
+        let name = crate::keys::name(std::slice::from_ref(&key));
+
+        item(&name, about(what), String::new(), Choice::None).at(1)
+    }));
+
+    items
+}
+
+/// What a chord does, in the words help uses for it.
+fn about(chord: Chord) -> &'static str {
+    match chord {
+        Chord::Start => "the start of the line",
+        Chord::End => "the end of the line",
+        Chord::Before => "one character back",
+        Chord::After => "one character forward",
+        Chord::WordBack => "one word back",
+        Chord::WordForward => "one word forward",
+        Chord::Up => "the row above",
+        Chord::Down => "the row below",
+        Chord::EraseBefore => "the character before, gone",
+        Chord::EraseAfter => "the character after, gone",
+        Chord::EraseWordBack => "the word before, gone",
+        Chord::EraseWordAfter => "the word after, gone",
+        Chord::Kill => "the rest of the line, gone",
+        Chord::Yank => "what the kill took, back",
+        Chord::Undo => "one step back",
+        Chord::Redo => "one step forward",
+        Chord::Newline => "the line broken",
     }
 }
 
@@ -125,10 +189,8 @@ impl App {
     pub(super) fn palette(&self) -> Stage {
         let mut facts = crate::acts::Facts::of(&self.view.mirror, self.listed_profiles());
 
-        // The two facts only this client keeps: the session it left last, and
-        // the files of the profile it has read.
+        // The one fact only this client keeps: the session it left last.
         facts.previous = Some(self.last_shown().is_some());
-        facts.loadable = self.along.read(&self.view.mirror.glance.profile);
         let attached = !self.detach_items().is_empty();
         let named = COMMANDS.iter().filter(|command| {
             let local = command.action != Action::Detach || attached;
@@ -154,9 +216,10 @@ impl App {
     }
 
     /// Every key, by where it is one, and what the status slot has said of
-    /// late. The keys come first: they are what is looked for, and what a
+    /// late. The commands come first: they are what is looked for, and what a
     /// narrow screen must not cut. The notices hang under one branch at the
-    /// foot of the list, closed: they are read when they are asked for.
+    /// foot of the list, and the draft's own chords under another at its top,
+    /// each closed: they are read when they are asked for.
     pub(super) fn help(&self) -> Stage {
         let places = [
             (Focus::Composer, "in the draft"),
@@ -169,7 +232,14 @@ impl App {
 
         for (focus, place) in places {
             for command in COMMANDS {
-                let keys = self.keymap.keys(command, focus);
+                let mut keys = self.keymap.keys(command, focus);
+
+                // The draft breaks the line with chords of its own, which no
+                // binding may take: the row that says how says which, and no
+                // other names them.
+                if focus == Focus::Composer && command.action == Action::Newline {
+                    keys.extend(draft(Chord::Newline));
+                }
 
                 if !keys.is_empty() {
                     let keys = keys.join(" · ");
@@ -178,6 +248,10 @@ impl App {
             }
         }
 
+        // The draft's other chords reach no command, so no row of the table
+        // above has anywhere to say them: one branch at the top of the list
+        // holds them all, closed, and the commands keep the foot.
+        items.extend(draft_keys());
         listed("keys", items)
     }
 
@@ -397,29 +471,87 @@ impl App {
                 }
             }
             (Argument::Held, _) => return None,
-
-            // Every prompt is a point to go back to, newest first.
-            (Argument::Point, _) => {
-                let points = crate::prompts(self.view.mirror.history().nodes());
-                let items: Vec<_> = points
-                    .into_iter()
-                    .map(|(to, text)| {
-                        let draft = Some(text.to_owned());
-                        let point = Choice::Point {
-                            to,
-                            draft,
-                            sure: false,
-                        };
-                        item(text, "", String::new(), point)
-                    })
-                    .collect();
-
-                if items.is_empty() {
-                    return None;
-                }
-                listed("rewind · to before a prompt", items)
-            }
         })
+    }
+
+    /// The points of the conversation a person can stand at again, as the
+    /// tree they make: a prompt under the state it was sent from, the calls of
+    /// a reply under the prompt that made it, and where a branch ended under
+    /// the last of them. It reads as the chat does,
+    /// oldest first, with the way to the point the conversation is in open;
+    /// the cursor is on that point, and a state before what the window holds
+    /// is a row of its own. A state that is no point's opens on the point
+    /// before it, and on nothing where it stands before the window's own.
+    pub(super) fn timeline(&self) -> Option<Stage> {
+        let timeline = self.view.mirror.history().timeline();
+        let points = timeline.points();
+        let current = timeline.current();
+
+        if points.is_empty() && !timeline.earlier() {
+            return None;
+        }
+
+        let mut items: Vec<Item<Choice>> = (points.iter().enumerate())
+            .map(|(index, point)| {
+                let (name, about, aside) = crate::point_words(point, current == Some(index));
+
+                item(&name, &about, aside, Choice::Point { at: index }).at(point.depth)
+            })
+            .collect();
+
+        // The conversation is before the first record the window holds: no
+        // point of it says where it is, and the row that does stands where
+        // the history begins.
+        let earlier = timeline.earlier();
+        if earlier {
+            let before = "before the history this window holds";
+            items.insert(0, item("earlier…", before, "now".to_owned(), Choice::None));
+        }
+
+        let mut stage = Stage {
+            menu: Menu::new("timeline", items).reads(Reading::Down),
+            kind: StageKind::List,
+        };
+
+        // Where the conversation is no point's state, the row it opens on is
+        // the end of the way to it: the point before it.
+        if let Some(at) = current.or(timeline.tip()) {
+            stage.menu.opening(&way_to(points, at));
+            stage.menu.opens_on(at);
+        }
+        if earlier {
+            stage.menu.opens_on(0);
+        }
+        Some(stage)
+    }
+
+    /// Stands the conversation where a point of the timeline is. Nothing is
+    /// lost by it, so nothing is asked: a turn at work refuses it, and the
+    /// point the conversation is on changes nothing, whether it is in that
+    /// state or on the way past it.
+    fn back_to(&mut self, at: usize, intents: &mut Vec<Intent>) {
+        self.menus.clear();
+
+        let timeline = self.view.mirror.history().timeline();
+        let Some(point) = timeline.points().get(at) else {
+            return;
+        };
+        let to = point.to;
+        let draft = point.prompt().map(str::to_owned);
+        // The row the conversation is on is the row it opens on, and going
+        // there is going nowhere: where the state is no point's, the point
+        // before it is that row.
+        let on = timeline.here(at) || timeline.tip() == Some(at);
+
+        if on {
+            return self.tell("already here".into());
+        }
+        if self.view.mirror.status.is_some() {
+            return self.tell("a turn runs: go back when it ends".into());
+        }
+
+        let tag = self.tagged(|session, tag| Up::Rewind { tag, session, to }, intents);
+        self.view.rewinding = draft.map(|draft| (tag, draft));
     }
 
     /// What the grant holds of `tool`, each as it is now (or staged for the
@@ -506,12 +638,10 @@ impl App {
 
         stage.menu.key(key);
 
-        // In an inline `@` mention, Space ends the token and inserts literal
-        // text into the draft; zero-match letters stay open so Backspace can
-        // fix typos in place. Explicit `/load` never auto-ejects.
-        if matches!(stage.kind, StageKind::Load { inline: true })
-            && bound == Key::new(Code::Char(' '))
-        {
+        // In an `@` mention, Space ends the token and inserts literal text
+        // into the draft; zero-match letters stay open so Backspace can fix
+        // typos in place.
+        if matches!(stage.kind, StageKind::Load) && bound == Key::new(Code::Char(' ')) {
             let typed = format!("{}{}", along::SIGIL, stage.menu.query());
 
             self.menus.clear();
@@ -544,6 +674,15 @@ impl App {
         // the text is the choice only when it names nothing listed.
         let chosen = stage.menu.chosen().cloned();
 
+        // A mention that names no file listed is the text it was: `@` and
+        // what was typed after it go into the draft.
+        if matches!(stage.kind, StageKind::Load) && chosen.is_none() {
+            let typed = format!("{}{}", along::SIGIL, stage.menu.query());
+
+            self.menus.clear();
+            return self.write(&typed);
+        }
+
         // A shell runs where any text says, a word of what is listed too: a
         // shell is chosen from the list only while nothing is typed.
         let typed = !stage.menu.query().trim().is_empty();
@@ -564,8 +703,7 @@ impl App {
 
         let text_action = match stage.kind {
             StageKind::Text(action) => Some(action),
-            StageKind::Load { inline: true } => Some(Action::Load),
-            StageKind::Load { inline: false }
+            StageKind::Load
             | StageKind::Explain { .. }
             | StageKind::List
             | StageKind::SlashPalette
@@ -689,22 +827,7 @@ impl App {
                 self.detach_all();
             }
 
-            Some(Choice::Point {
-                to,
-                draft,
-                sure: false,
-            }) => self.menus.push(rewind_confirm(to, draft)),
-
-            Some(Choice::Point {
-                to,
-                draft,
-                sure: true,
-            }) => {
-                self.menus.clear();
-
-                let tag = self.tagged(|session, tag| Up::Rewind { tag, session, to }, intents);
-                self.view.rewinding = draft.map(|draft| (tag, draft));
-            }
+            Some(Choice::Point { at }) => self.back_to(at, intents),
 
             Some(Choice::Archive { session, listed }) => {
                 if listed {
@@ -712,6 +835,10 @@ impl App {
                 } else {
                     self.menus.clear();
                 }
+
+                // A draft the person gives up with the session is kept with
+                // the prompts written before, as one nobody sent.
+                self.unsent(&session, intents);
 
                 self.tag += 1;
                 intents.push(Intent::Send(Up::Archive {
@@ -724,6 +851,10 @@ impl App {
                 // The name it had when it was asked for, while it is still
                 // known: only this request's own `Done` speaks of its files.
                 let label = self.label(&session);
+
+                // Its files go, and the draft among them: what was typed is
+                // kept with the prompts written before.
+                self.unsent(&session, intents);
 
                 if listed {
                     self.menus.pop();
@@ -841,13 +972,6 @@ impl App {
 
             Action::Stats => intents.push(Intent::Stats(text.unwrap_or_default())),
 
-            // No file is named so: it is text.
-            Action::Load => {
-                let typed = format!("{}{}", along::SIGIL, text.unwrap_or_default());
-
-                self.write(&typed);
-            }
-
             _ => {}
         }
     }
@@ -919,22 +1043,17 @@ pub(super) fn confirm(
     listed(title, vec![item(name, about, aside, choice)])
 }
 
-/// The one stage between a point and going back to it.
-fn rewind_confirm(to: Seq, draft: Option<String>) -> Stage {
-    let (name, about) = match draft {
-        Some(_) => (
-            "back to before this prompt",
-            "it returns to the draft, and what came after leaves the context",
-        ),
-        None => ("back to here", "what came after leaves the context"),
-    };
-    let sure = Choice::Point {
-        to,
-        draft,
-        sure: true,
-    };
+/// The places of the points the way to `current` passes through: the
+/// branches that must be open for it to show.
+fn way_to(points: &[Point], current: usize) -> Vec<usize> {
+    let mut places = Vec::new();
+    let mut at = points[current].parent;
 
-    confirm("rewind", name, about, String::new(), sure)
+    while let Some(parent) = at {
+        places.push(parent);
+        at = points[parent].parent;
+    }
+    places
 }
 
 /// Find a history node by its stable identity.

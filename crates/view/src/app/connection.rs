@@ -21,6 +21,9 @@ impl App {
         self.again = Some(now_ms.saturating_add(wait));
 
         self.notice = None;
+        // Half a sequence is no state to keep across a connection that went:
+        // its second key would run a command the person began before it.
+        self.pending.clear();
         self.lost = Some(match why {
             Some(why) => format!("no connection to lh ({why}): trying again"),
             None => "the connection to lh is gone: connecting again".into(),
@@ -45,6 +48,9 @@ impl App {
     /// The surface is connected again.
     pub(super) fn find(&mut self, intents: &mut Vec<Intent>) {
         self.lost = None;
+        // Whatever was typed while there was no connection has a way to go
+        // now: the saves that could not fall due fall due at once.
+        self.resave();
         self.again = None;
         self.tries = 0;
         self.connections += 1;

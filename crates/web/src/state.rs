@@ -24,15 +24,24 @@ pub struct Answer<'a> {
     /// One-line notification when a session transitions to needing attention.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
-    /// A queued prompt of this page's withdrawn back to the draft.
+    /// A prompt of this page's given back to the draft: something of it was
+    /// asked for again, and it is not lost by leaving it unsaid.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub withdrawn: Option<&'a Withdrawn>,
+    pub returned: Option<&'a Returned>,
     /// What a command the person ran asks of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<&'a Ask>,
     /// Text for the draft, at its caret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insert: Option<&'a str>,
+    /// The drafts the owner holds, as they changed: one per session, this
+    /// page's own save answered as much as another connection's.
+    pub drafts: Vec<DraftOut>,
+    /// The owner's drafts where this page's save was written from another
+    /// one.
+    pub conflicts: Vec<ConflictOut>,
+    /// The sessions whose saves the owner did not keep.
+    pub draft_failed: Vec<String>,
     /// This page's own number for the file it is to upload for
     /// [`Action::StartUpload`](crate::action::Action::StartUpload): the page
     /// sends the bytes under it, and the owner answers them by it.
@@ -128,10 +137,11 @@ pub struct State {
     pub uploading: bool,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
-    /// What a Continue must say to be about the turn the log ended last and
-    /// no other, where that turn failed or was stopped, nothing runs, and no
-    /// prompt of this page's is in flight.
-    pub continue_token: Option<String>,
+    /// Whether nothing typed would go on with the turn the log ended last:
+    /// the session is idle, it waits on the model, and no prompt of this
+    /// page's is in flight. An empty send is the one way to say it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_continue: bool,
     /// The call waiting for the person, with everything it would run, or
     /// nothing where the call is not on screen whole.
     pub question: Option<QuestionOut>,
@@ -208,8 +218,7 @@ pub struct BlockOut {
     /// The same name for the same thing, whatever else moves.
     pub id: String,
     /// What it is: `you`, `answer`, `call`, `thought`, `failed`, `note`,
-    /// `queued`, `work`, `rewound`, or nothing where the block is a turn's
-    /// own line.
+    /// `queued`, `work`, or nothing where the block is a turn's own line.
     pub kind: String,
     /// What it is and what the log recorded of it, in one bounded row: how
     /// a call went, what a list holds. Empty where the block's words are
@@ -383,6 +392,32 @@ pub struct Recovered {
     pub text: String,
 }
 
+/// The draft the owner holds, as the page reads it.
+#[derive(Serialize, Clone)]
+pub struct DraftOut {
+    pub session: String,
+    pub text: String,
+    /// Where the caret was left, in the units the page counts: the same ones
+    /// it sent.
+    pub caret: usize,
+    /// The draft's revision: what a save of it is written from.
+    pub revision: u64,
+    /// Whether this page's own save is what came back. Its own answer says
+    /// what the owner holds and is no draft to take.
+    pub own: bool,
+}
+
+/// The draft the owner holds where a save was written from another one:
+/// nothing was replaced, and the page joins its text after this.
+#[derive(Serialize, Clone)]
+pub struct ConflictOut {
+    pub session: String,
+    pub text: String,
+    /// Where the caret was left, in the units the page counts.
+    pub caret: usize,
+    pub revision: u64,
+}
+
 /// A prompt of this page's the owner did not take.
 #[derive(Serialize, Clone)]
 pub struct Refused {
@@ -405,9 +440,22 @@ pub struct RetryOut {
     pub in_ms: u64,
 }
 
-/// A queued prompt of this page's that was withdrawn and returned to the draft.
+/// A prompt of this page's that was given back to the draft, and why: a
+/// queued prompt withdrawn, one the owner would not take, or a prompt a
+/// rewind took out of the transcript.
 #[derive(Serialize)]
-pub struct Withdrawn {
+pub struct Returned {
     pub session: String,
     pub text: String,
+    /// `withdrawn`, `not sent` or `rewound`: text given back unsent is added
+    /// below what is already written and said so there, and a prompt the
+    /// session went back before is in recall where a draft is begun and the
+    /// owner's recall holds it.
+    pub why: &'static str,
+    /// Whether the recall the owner last sent holds this text, where that
+    /// decides anything: a prompt the session went back before is in recall
+    /// only where it is, and what is past that window is nowhere else, so it
+    /// is added to the draft rather than said to be somewhere it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recalled: Option<bool>,
 }
