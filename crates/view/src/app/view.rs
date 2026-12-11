@@ -455,15 +455,10 @@ impl View {
         // The owner's is part of what is typed here, or says nothing: what is
         // typed stands, and is saved from the draft the owner named.
         if held.trim().is_empty() || mine.starts_with(&held) {
-            self.draft.kept = held;
-            self.draft.due = Some(now_ms);
-
             // The same text on both sides is nothing to save: the revision it
             // was saved from is the owner's already.
-            if mine != self.draft.kept {
-                return (None, None);
-            }
-            self.draft.due = None;
+            self.draft.due = (mine != held).then_some(now_ms);
+            self.draft.kept = held;
 
             return (None, None);
         }
