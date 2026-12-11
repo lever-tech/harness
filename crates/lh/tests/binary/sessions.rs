@@ -633,6 +633,30 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
 }
 
 #[test]
+fn a_filtered_delete_reaches_the_sessions_put_away() {
+    let provider = Peer::start(vec![]);
+    let (root, mut owner, connection) = inventory(&provider, &["alpha001"]);
+    lh_testkit::succeeded(&lh_at(root.path(), &["archive", "alpha001"]));
+
+    // The list holds it no more, and the filter reaches it anyway.
+    let deleted = lh_at(root.path(), &["delete", "--headless", "--yes"]);
+    lh_testkit::succeeded(&deleted);
+    assert_eq!(
+        String::from_utf8(deleted.stdout).unwrap(),
+        "deleted 1: alpha001\n"
+    );
+    assert!(!owner.state.join("archive/alpha001").exists());
+
+    let shelf = lh_at(root.path(), &["sessions", "--archived", "--json"]);
+    lh_testkit::succeeded(&shelf);
+    assert!(shelf.stdout.is_empty());
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}
+
+#[test]
 fn a_change_of_many_goes_on_past_a_refusal_and_names_what_it_left() {
     let provider = Peer::start(vec![]);
     let (root, mut owner, connection) = inventory(&provider, &["alpha001", "alpha002"]);
