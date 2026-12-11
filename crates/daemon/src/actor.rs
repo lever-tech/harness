@@ -41,6 +41,13 @@ use std::{
     },
 };
 
+/// What became of a save of the draft: the owner took it, or it was written
+/// from another draft than the one held, which is answered instead.
+pub enum Save {
+    Kept,
+    Behind(Draft),
+}
+
 /// A profile read again for a session: what its requests carry, what the
 /// machine holds it to, and its shells.
 pub struct Remade {
@@ -263,13 +270,19 @@ pub enum Mail {
         reply: Sink<Result<ContextSnapshot>>,
     },
     /// The person's draft of this session changed: it is kept beside the log
-    /// before a view is told, and `reply` hears whether it was. The last
-    /// writer wins: no draft is refused for what it would replace.
+    /// under the next revision, then every view is told it. A save written
+    /// from another draft than the one held is not taken: `reply` hears which
+    /// draft was held instead, so that two connections typing at once join
+    /// their texts rather than replace one another.
     Draft {
-        draft: Draft,
+        /// What is typed, and where the caret is in it, in bytes.
+        text: String,
+        caret: usize,
+        /// The revision of the draft this save was written from.
+        from: u64,
         /// The connection whose save it is, which the views are told as `by`.
         by: String,
-        reply: Sink<Result<()>>,
+        reply: Sink<Result<Save>>,
     },
     /// A point in the mail: the next report names it, and so says that it
     /// holds everything mailed before.
@@ -838,10 +851,24 @@ impl<W: Workers> Actor<W> {
             Mail::Warm { input, done } => self.warm(input, done, now),
 
             Mail::Draft {
-                draft,
+                text,
+                caret,
+                from,
                 by,
                 mut reply,
             } => {
+                if from != self.draft.revision {
+                    let held = self.draft.clone();
+                    reply.send(Ok(Save::Behind(held)));
+                    return true;
+                }
+
+                let caret = crate::draft::caret(&text, caret);
+                let draft = Draft {
+                    text,
+                    caret,
+                    revision: self.draft.revision.saturating_add(1),
+                };
                 let kept = self
                     .log
                     .dir()
@@ -852,7 +879,7 @@ impl<W: Workers> Actor<W> {
                     let event = self.draft_event();
                     self.publish(event);
                 }
-                reply.send(kept);
+                reply.send(kept.map(|()| Save::Kept));
             }
 
             Mail::Subscribe { after, mut view } => {

@@ -32,7 +32,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -503,18 +503,20 @@ pub enum Up {
     Archived { tag: u64 },
     /// What the person has typed in `session` and not sent, kept beside the
     /// session so that nothing typed is lost when the client goes: the text,
-    /// `caret` in bytes from its beginning, and `revision`, this client's own
-    /// count of its saves, which the owner keeps as it is given. The last
-    /// writer wins, whatever the revision. A draft longer than
-    /// [`DRAFT_LIMIT`] is refused, and `Failed` answers one by `tag`; one that
-    /// is taken is answered by the `draft` that every client following the
-    /// session is told, this one included.
+    /// `caret` in bytes from its beginning, and `from`, the revision of the
+    /// draft this text was written from. The owner takes a save only from the
+    /// draft it holds, and keeps it under the next revision; one written from
+    /// another draft is answered by [`Down::DraftConflict`], so that two
+    /// connections typing at once join their texts rather than replace one
+    /// another. A draft longer than [`DRAFT_LIMIT`] is refused, and `Failed`
+    /// answers one by `tag`; one that is taken is answered by the `draft` that
+    /// every client following the session is told, this one included.
     Draft {
         tag: u64,
         session: String,
         text: String,
         caret: usize,
-        revision: u64,
+        from: u64,
     },
     /// `text` was dropped from the draft of `session` before it was sent,
     /// and kept with the prompts written before: one nobody sent, which
@@ -633,6 +635,16 @@ pub enum Down {
     Unnamed {
         tag: u64,
         count: u64,
+    },
+    /// The save was written from a draft the owner does not hold: here is the
+    /// one it holds, text and caret, at its revision. Nothing was replaced:
+    /// what the client sent is the person's still, and it is joined with this
+    /// rather than written over it, then saved again from this revision.
+    DraftConflict {
+        session: String,
+        text: String,
+        caret: usize,
+        revision: u64,
     },
 }
 

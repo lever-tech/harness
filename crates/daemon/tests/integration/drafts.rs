@@ -138,15 +138,24 @@ impl Owner {
         }
     }
 
-    /// Keeps `text` as the draft of `session`, as a client's save does.
-    fn keep(&mut self, session: &str, text: &str, caret: usize) {
+    /// Keeps `text` as the draft of `session`, as a client's save does, from
+    /// the revision `from` of the draft it was written from.
+    fn keep(&mut self, session: &str, text: &str, caret: usize, from: u64) {
         self.connection.take(Up::Draft {
             tag: 9,
             session: session.into(),
             text: text.into(),
             caret,
-            revision: 1,
+            from,
         });
+    }
+
+    /// The revision the owner holds the draft of `session` under.
+    fn revision(&self, session: &str) -> u64 {
+        let dir = lh_host::file::Directory::open(&self.dir.0.path().join("sessions").join(session))
+            .unwrap();
+
+        lh_daemon::draft::read(&dir).map_or(0, |draft| draft.revision)
     }
 
     /// The draft every client following `session` is told it holds, once
@@ -184,16 +193,17 @@ fn a_draft_is_kept_beside_the_session_and_is_there_after_the_owner_dies() {
     owner.follow(&session);
     assert_eq!(owner.held(), None, "a session nobody typed in holds none");
 
-    owner.keep(&session, "half a thought", 4);
+    owner.keep(&session, "half a thought", 4, 0);
 
     // The client that saved it is told what the owner keeps, as every client
     // following the session is.
     assert_eq!(owner.drafted(), ("half a thought".into(), 4, CLIENT.into()));
 
-    let kept = std::fs::read_to_string(draft_of(&owner, &session)).unwrap();
-    let kept: lh_daemon::draft::Draft = serde_json::from_str(&kept).unwrap();
+    let dir = lh_host::file::Directory::open(draft_of(&owner, &session).parent().unwrap()).unwrap();
+    let kept = lh_daemon::draft::read(&dir).unwrap();
     assert_eq!(kept.text, "half a thought");
     assert_eq!(kept.caret, 4);
+    assert_eq!(kept.revision, 1);
 
     // The owner dies: what it held is on disk, and the next one reads it and
     // tells a client that opens the session.
@@ -221,9 +231,9 @@ fn nothing_of_the_session_is_a_record_and_a_session_is_not_told_of_a_draft_it_ha
     assert_eq!(owner.held(), None);
 
     // Typing, then clearing, leaves none behind either.
-    owner.keep(&session, "gone", 4);
+    owner.keep(&session, "gone", 4, 0);
     assert_eq!(owner.drafted().0, "gone");
-    owner.keep(&session, "", 0);
+    owner.keep(&session, "", 0, 1);
     assert_eq!(owner.drafted().0, "");
     assert!(!draft_of(&owner, &session).exists());
 }
@@ -233,7 +243,7 @@ fn a_draft_over_what_a_prompt_holds_is_refused_and_the_one_kept_stays() {
     let mut owner = Owner::new(Dir::new());
     let session = owner.created();
     owner.follow(&session);
-    owner.keep(&session, "the one kept", 3);
+    owner.keep(&session, "the one kept", 3, 0);
     assert_eq!(owner.drafted().0, "the one kept");
 
     // The most a prompt holds is the most a draft holds.
@@ -243,7 +253,7 @@ fn a_draft_over_what_a_prompt_holds_is_refused_and_the_one_kept_stays() {
         session: session.clone(),
         text: too_long,
         caret: 0,
-        revision: 2,
+        from: 1,
     });
 
     let Down::Failed { tag, error } = owner.next() else {
@@ -263,7 +273,7 @@ fn a_draft_over_what_a_prompt_holds_is_refused_and_the_one_kept_stays() {
         session: session.clone(),
         text: longest.clone(),
         caret: DRAFT_LIMIT,
-        revision: 3,
+        from: 1,
     });
     assert_eq!(owner.drafted(), (longest, DRAFT_LIMIT, CLIENT.into()));
 }
@@ -273,7 +283,7 @@ fn a_session_put_away_keeps_its_draft_and_a_deleted_one_loses_it() {
     let mut owner = Owner::new(Dir::new());
     let (away, gone) = (owner.created(), owner.created());
     owner.follow(&away);
-    owner.keep(&away, "for later", 9);
+    owner.keep(&away, "for later", 9, 0);
     assert_eq!(owner.drafted().0, "for later");
 
     // A draft is told only to whoever follows that session.
@@ -284,7 +294,7 @@ fn a_session_put_away_keeps_its_draft_and_a_deleted_one_loses_it() {
         session: gone.clone(),
         after: None,
     });
-    owner.keep(&gone, "for never", 0);
+    owner.keep(&gone, "for never", 0, 0);
     assert_eq!(owner.drafted().0, "for never");
 
     let (reply, done) = channel();
@@ -329,12 +339,94 @@ fn a_session_put_away_keeps_its_draft_and_a_deleted_one_loses_it() {
     assert!(!owner.dir.0.path().join("sessions").join(&gone).exists());
 }
 
+#[test]
+fn a_save_from_another_draft_is_answered_with_the_one_held_and_replaces_nothing() {
+    let mut owner = Owner::new(Dir::new());
+    let session = owner.created();
+    owner.follow(&session);
+
+    // One connection types and saves: the owner holds it under revision 1.
+    owner.keep(&session, "mine", 4, 0);
+    assert_eq!(
+        owner.drafted(),
+        ("mine".into(), 4, CLIENT.into()),
+        "the save is taken"
+    );
+    assert_eq!(owner.revision(&session), 1);
+
+    // Another one, that never saw it, saves from the draft it knows: none.
+    owner.keep(&session, "theirs", 6, 0);
+    let Down::DraftConflict {
+        session: told,
+        text,
+        caret,
+        revision,
+    } = owner.next()
+    else {
+        panic!("a save from another draft is answered with the one held");
+    };
+    assert_eq!(told, session);
+    assert_eq!((text.as_str(), caret, revision), ("mine", 4, 1));
+
+    // Nothing was replaced, and nothing of what the second one typed is lost:
+    // the two are joined, and the join is a save from the revision it was
+    // sent the held draft under.
+    assert_eq!(owner.draft_of_text(&session).as_deref(), Some("mine"));
+    owner.keep(&session, "mine\n\ntheirs", 11, 1);
+    assert_eq!(owner.drafted().0, "mine\n\ntheirs");
+    assert_eq!(owner.revision(&session), 2);
+
+    // A save from the revision the owner does not hold is answered the same,
+    // however old it is: nothing is taken on a draft that moved.
+    owner.keep(&session, "stale", 5, 1);
+    let Down::DraftConflict { text, revision, .. } = owner.next() else {
+        panic!("a stale save is answered");
+    };
+    assert_eq!((text.as_str(), revision), ("mine\n\ntheirs", 2));
+    assert_eq!(
+        owner.draft_of_text(&session).as_deref(),
+        Some("mine\n\ntheirs")
+    );
+}
+
+#[test]
+fn a_draft_no_session_takes_is_answered_as_not_kept() {
+    let mut owner = Owner::new(Dir::new());
+    owner.created();
+
+    // Nowhere to keep it: the client is told it was not kept, and nothing is
+    // written where no session is.
+    owner.connection.take(Up::Draft {
+        tag: 31,
+        session: "aaaa0000bbbb1111".into(),
+        text: "where does this go".into(),
+        caret: 0,
+        from: 0,
+    });
+
+    let Down::Failed { tag, error } = owner.next() else {
+        panic!("a draft no session took is answered");
+    };
+    assert_eq!(tag, 31);
+    assert!(
+        !owner
+            .dir
+            .0
+            .path()
+            .join("sessions")
+            .join("aaaa0000bbbb1111")
+            .exists(),
+        "no session, no draft"
+    );
+    assert!(!error.code.is_empty());
+}
+
 impl Owner {
     /// The text the session's draft file holds, if it holds one.
     fn draft_of_text(&self, session: &str) -> Option<String> {
-        let bytes = std::fs::read(draft_of(self, session)).ok()?;
-        let kept: lh_daemon::draft::Draft = serde_json::from_slice(&bytes).ok()?;
+        let dir = lh_host::file::Directory::open(&self.dir.0.path().join("sessions").join(session))
+            .ok()?;
 
-        Some(kept.text)
+        Some(lh_daemon::draft::read(&dir)?.text)
     }
 }

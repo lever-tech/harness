@@ -280,7 +280,7 @@ impl Stage {
             Mail::Input(Input::Rested { key }) => format!("rested {key}"),
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
             Mail::Warm { .. } => "warm".into(),
-            Mail::Draft { draft, .. } => format!("draft {}", draft.text),
+            Mail::Draft { text, .. } => format!("draft {text}"),
             Mail::Upload { name, .. } => format!("upload {name}"),
             Mail::Subscribe { .. } => "subscribe".into(),
             Mail::Leave => "leave".into(),
