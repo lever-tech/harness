@@ -189,7 +189,7 @@ impl Http {
             "params": {
                 "protocolVersion": VERSIONS[0],
                 "capabilities": {},
-                "clientInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
+                "clientInfo": {"name": NAME, "version": VERSION},
             }
         });
         let headers = self.request_headers(&init, "initialize", creds.to_vec())?;

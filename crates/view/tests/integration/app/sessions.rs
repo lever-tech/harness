@@ -1,6 +1,7 @@
 //! Many sessions behind one screen: the list, the ways between them, and
 //! what the owner is told was looked at.
 use super::*;
+use lh_front::line::Style;
 use lh_session::{
     record::Outcome,
     roster::{Brief, Ended},
@@ -131,119 +132,169 @@ fn before_any_other_session_was_shown_there_is_none_to_go_back_to() {
 }
 
 #[test]
-fn the_list_is_a_tree_with_what_needs_the_person_first() {
-    let mut app = following();
-    known(
-        &mut app,
-        vec![
-            brief("root", 1),
-            brief("root/helper", 1),
-            brief("older", 5),
-            brief("recent", 9),
-            brief("recent/quiet", 9),
-            at(brief("tests", 2), Phase::Tool),
-            done(brief("docs", 3), 4),
-            at(brief("build", 3), Phase::Agents),
-            at(brief("build/lint", 3), Phase::Approval),
-        ],
-        0,
-    );
+fn the_list_is_a_tree_read_upward_from_the_branch_that_comes_first() {
+    // The roots, as the roster ranks them: one that asks, an end nobody saw,
+    // what runs, and the rest by how lately each was active. The list is
+    // read upward like every other menu, so the first of them stands last,
+    // on the row against the query, and the rest climb away above it.
+    let first = ["build", "docs", "tests", "recent", "older", "root"];
+    let mut climbing = first;
+    climbing.reverse();
 
-    press(&mut app, control('s'));
+    // A fork hangs under what it forked, and whether one is listed is no
+    // matter to the order: each is idle, so nothing a fork holds moves the
+    // branch it is in.
+    let forks = || {
+        [
+            brief("build/lint", 3),
+            brief("recent/quiet", 9),
+            brief("root/helper", 1),
+        ]
+    };
+
+    // The row the cursor stands on: the one the menu paints as chosen.
+    let chosen = |app: &mut App| {
+        let line = app
+            .screen(0)
+            .lines
+            .into_iter()
+            .find(|line| line.paper == Some(Style::Selection))
+            .expect("a row is chosen");
+
+        line.text()
+    };
     let row = |screen: &str, name: &str| {
         let found = screen.lines().position(|line| line.contains(name));
 
         found.unwrap_or_else(|| panic!("{name} is not listed in:\n{screen}"))
     };
 
-    // Every branch opens closed: the roots alone show, in the order the
-    // roster keeps — an agent that asks brings its parent up with it, an end
-    // nobody saw comes before what runs, the rest by when it was last active
-    // — and only what has something beneath it has a chevron.
-    let screen = text(&mut app);
-    let roots = ["build", "docs", "tests", "recent", "older", "root"];
-    assert!(roots.map(|name| row(&screen, name)).is_sorted(), "{screen}");
-    for branch in ["build", "recent", "root"] {
-        let line = screen.lines().nth(row(&screen, branch)).unwrap();
+    for forked in [false, true] {
+        let mut app = following();
+        let mut roots = vec![
+            at(brief("build", 3), Phase::Approval),
+            done(brief("docs", 3), 4),
+            at(brief("tests", 2), Phase::Tool),
+            brief("recent", 9),
+            brief("older", 5),
+            brief("root", 1),
+        ];
+        if forked {
+            roots.extend(forks());
+        }
+        known(&mut app, roots, 0);
 
-        assert!(line.starts_with(&format!("▸ {branch}")), "{line}");
-    }
-    assert!(
-        !screen.contains("lint") && !screen.contains("quiet") && !screen.contains("helper"),
-        "{screen}"
-    );
+        press(&mut app, control('s'));
+        let screen = text(&mut app);
 
-    // Opened from the foot up, the whole tree is listed: every root is a
-    // branch of its own, and an agent that needs nobody stands under its
-    // parent though it is another session's.
-    for key in [Code::Right, Code::Up, Code::Up, Code::Right] {
-        press(&mut app, Key::new(key));
-    }
-    for key in [Code::Up, Code::Up, Code::Up, Code::Right] {
-        press(&mut app, Key::new(key));
-    }
+        // Every branch opens closed: the roots alone show, the first of them
+        // on the row against the query and the cursor on it. A fork listed
+        // under one of them changes nothing of that.
+        assert!(
+            climbing.map(|name| row(&screen, name)).is_sorted(),
+            "forked {forked}:\n{screen}"
+        );
+        let cursor = chosen(&mut app);
+        let mark = match forked {
+            true => "▸ build",
+            false => "build",
+        };
+        assert!(cursor.starts_with(mark), "forked {forked}: {cursor:?}");
+        assert_eq!(
+            listed(&mut app).last().map(|row| row.trim_end()),
+            Some(cursor.trim_end()),
+            "forked {forked}:\n{screen}"
+        );
+        assert!(
+            !screen.contains("lint") && !screen.contains("quiet") && !screen.contains("helper"),
+            "{screen}"
+        );
 
-    let screen = text(&mut app);
-    let order = [
-        "build", "lint", "docs", "tests", "recent", "quiet", "older", "root", "helper",
-    ];
-    assert!(order.map(|name| row(&screen, name)).is_sorted(), "{screen}");
-    assert!(
-        screen
-            .lines()
-            .nth(row(&screen, "quiet"))
-            .unwrap()
-            .contains("  quiet")
-    );
-    assert!(
-        screen
-            .lines()
-            .nth(row(&screen, "build"))
-            .unwrap()
-            .starts_with("▾ build")
-    );
-    assert!(
-        screen
-            .lines()
-            .nth(row(&screen, "recent"))
-            .unwrap()
-            .starts_with("▾ recent")
-    );
-    assert!(
-        screen
-            .lines()
-            .nth(row(&screen, "root"))
-            .unwrap()
-            .starts_with("▾ root")
-    );
-    assert!(
-        screen
-            .lines()
-            .nth(row(&screen, "lint"))
-            .unwrap()
-            .starts_with("    lint")
-    );
-    assert!(
-        screen
-            .lines()
-            .nth(row(&screen, "lint"))
-            .unwrap()
-            .contains("asks you")
-    );
-    assert!(
-        screen
-            .lines()
-            .nth(row(&screen, "docs"))
-            .unwrap()
-            .contains("done · unseen")
-    );
-    assert!(
-        screen
-            .lines()
-            .nth(row(&screen, "root"))
-            .unwrap()
-            .contains("here · idle")
-    );
+        if !forked {
+            continue;
+        }
+
+        // The branch the cursor opens on opens under it: what it holds hangs
+        // right below it, nearest it, and climbs with it. The cursor stays on
+        // the branch's own row, though what it holds stands against the
+        // query.
+        assert!(press(&mut app, Key::new(Code::Right)).is_empty());
+        let screen = text(&mut app);
+        assert!(
+            screen.contains("▾ build") && screen.contains("    lint"),
+            "{screen}"
+        );
+        assert_eq!(row(&screen, "lint"), row(&screen, "build") + 1, "{screen}");
+        let cursor = chosen(&mut app);
+        assert!(cursor.starts_with("▾ build"), "{cursor:?}");
+        assert!(
+            listed(&mut app)
+                .last()
+                .is_some_and(|row| row.contains("lint")),
+            "{screen}"
+        );
+
+        // Opened from there, up the list: every root is a branch of its own,
+        // an agent that needs nobody stands under its parent though it is
+        // another session's, and what needs the person most is nearest the
+        // query.
+        for key in [
+            Code::Up,
+            Code::Up,
+            Code::Up,
+            Code::Right,
+            Code::Up,
+            Code::Up,
+            Code::Right,
+        ] {
+            press(&mut app, Key::new(key));
+        }
+
+        let screen = text(&mut app);
+        let whole = [
+            "root", "helper", "older", "recent", "quiet", "tests", "docs", "build", "lint",
+        ];
+        assert!(whole.map(|name| row(&screen, name)).is_sorted(), "{screen}");
+        for (parent, held) in [("root", "helper"), ("recent", "quiet"), ("build", "lint")] {
+            assert_eq!(
+                row(&screen, held),
+                row(&screen, parent) + 1,
+                "{parent} over {held}:\n{screen}"
+            );
+            assert!(
+                screen
+                    .lines()
+                    .nth(row(&screen, parent))
+                    .unwrap()
+                    .starts_with(&format!("▾ {parent}")),
+                "{screen}"
+            );
+        }
+        assert!(
+            screen
+                .lines()
+                .nth(row(&screen, "lint"))
+                .unwrap()
+                .starts_with("    lint"),
+            "{screen}"
+        );
+        assert!(
+            screen
+                .lines()
+                .nth(row(&screen, "docs"))
+                .unwrap()
+                .contains("done · unseen"),
+            "{screen}"
+        );
+        assert!(
+            screen
+                .lines()
+                .nth(row(&screen, "root"))
+                .unwrap()
+                .contains("here · idle"),
+            "{screen}"
+        );
+    }
 }
 
 #[test]
@@ -823,8 +874,8 @@ fn closing() -> App {
 #[test]
 fn enter_opens_the_session_under_the_cursor_even_over_its_agents() {
     let mut app = closing();
-    // Up from the foot to `other`, opened over the agent beneath it.
-    press(&mut app, Key::new(Code::Up));
+    // The cursor opens on `other`, the branch against the query, opened
+    // over the agent beneath it.
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
     let screen = text(&mut app);
     assert!(
@@ -839,7 +890,6 @@ fn enter_opens_the_session_under_the_cursor_even_over_its_agents() {
 
     // A row with nothing beneath it is the session itself, as it was.
     let mut app = closing();
-    press(&mut app, Key::new(Code::Up));
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
     press(&mut app, Key::new(Code::Down));
     assert_eq!(enter(&mut app), [subscribe("other/helper")]);
@@ -848,9 +898,7 @@ fn enter_opens_the_session_under_the_cursor_even_over_its_agents() {
 #[test]
 fn left_closes_the_branch_the_cursor_is_on_and_right_opens_it_again() {
     let mut app = closing();
-    // Up from the foot to `other`, the branch the arrows act on.
-    press(&mut app, Key::new(Code::Up));
-
+    // The cursor opens on `other`, the branch the arrows act on.
     // Opened where it stands: the agent shows, and the list stays with the
     // row still chosen.
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
@@ -875,10 +923,8 @@ fn left_closes_the_branch_the_cursor_is_on_and_right_opens_it_again() {
 #[test]
 fn right_goes_in_under_a_branch_and_left_comes_back_out_to_it() {
     let mut app = closing();
-    // Up from the foot to `other`, opened over the agent it holds, and down
-    // onto the agent, which holds nothing of its own: out of it is the
-    // branch it stands under.
-    press(&mut app, Key::new(Code::Up));
+    // `other` opens over the agent it holds, and down onto the agent, which
+    // holds nothing of its own: out of it is the branch it stands under.
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
     assert!(press(&mut app, Key::new(Code::Down)).is_empty());
     assert!(press(&mut app, Key::new(Code::Left)).is_empty());
@@ -886,7 +932,6 @@ fn right_goes_in_under_a_branch_and_left_comes_back_out_to_it() {
 
     // In again and down: the agent is the row, and choosing it shows it.
     let mut app = closing();
-    press(&mut app, Key::new(Code::Up));
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
     press(&mut app, Key::new(Code::Down));
     assert_eq!(enter(&mut app), [subscribe("other/helper")]);
@@ -907,10 +952,9 @@ fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
     );
     press(&mut app, control('s'));
 
-    // Up from the foot to `other`, opened, and in under the agent it holds
-    // to the agent's own agent; then out of it to the branch it is in, not
-    // to the root above that.
-    press(&mut app, Key::new(Code::Up));
+    // `other` opens, and in under the agent it holds to the agent's own
+    // agent; then out of it to the branch it is in, not to the root above
+    // that.
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
     press(&mut app, Key::new(Code::Down));
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
@@ -931,7 +975,6 @@ fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
         0,
     );
     press(&mut app, control('s'));
-    press(&mut app, Key::new(Code::Up));
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
     press(&mut app, Key::new(Code::Down));
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
@@ -949,8 +992,7 @@ fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
 #[test]
 fn alt_enter_is_no_key_of_the_list_and_its_row_is_unchanged() {
     let mut app = closing();
-    // Up from the foot to `other`, opened over the agent it holds.
-    press(&mut app, Key::new(Code::Up));
+    // `other`, the branch against the query, opened over the agent it holds.
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
 
     // Nothing opens, and nothing folds: what the row holds stands as it

@@ -184,7 +184,10 @@ fn a_parents_prompt_carves_the_session_before_the_prompt_is_taken() {
     sent(&mut session, 9, Some(narrowed));
     assert_eq!(grants(&session).len(), 3);
     let held = session.machine.state().grant().unwrap();
-    assert!(held.layers[1].mounts.is_empty(), "the lead's own is as it is");
+    assert!(
+        held.layers[1].mounts.is_empty(),
+        "the lead's own is as it is"
+    );
     assert_eq!(held.mounts(), ["ROOT", "private"], "the child's own is");
     assert!(held.reads("ROOT") && held.reads("private"));
     assert!(held.shows("slack", None));
@@ -249,7 +252,10 @@ fn the_decision_names_the_sessions_own_layer_and_rule() {
         (status.layer, status.rule, status.decision),
         (0, Some(1), Some(Action::Allow))
     );
-    assert_eq!(status.why.as_deref(), Some("shell rule 1 \"git .*\": allow"));
+    assert_eq!(
+        status.why.as_deref(),
+        Some("shell rule 1 \"git .*\": allow")
+    );
     let job = session.effects.iter().find_map(|effect| match effect {
         Effect::Run(job) => Some(job),
         _ => None,
@@ -362,7 +368,9 @@ fn only_the_own_layers_program_is_asked() {
     assert_eq!(consulted(&session), ["/bin/own"]);
     rule(&mut session, "a", Action::Allow);
     assert!(
-        !consulted(&session).iter().any(|program| program == "/bin/lead"),
+        !consulted(&session)
+            .iter()
+            .any(|program| program == "/bin/lead"),
         "no program of the lead's is asked"
     );
 
@@ -424,7 +432,10 @@ fn what_the_own_layer_offers_is_there_and_what_it_lacks_is_not() {
         said("notes"),
         "nothing is mounted as \"notes\" here; the mounts are ROOT, private"
     );
-    assert_eq!(said("jira"), "unknown server \"jira\"; the servers are slack");
+    assert_eq!(
+        said("jira"),
+        "unknown server \"jira\"; the servers are slack"
+    );
 
     for id in ["notes", "jira"] {
         assert_eq!(result(&session, id).reason, Some(Skip::Invalid));
@@ -459,7 +470,10 @@ fn what_a_child_offers_reaches_no_further_than_its_own_layer() {
         ..config(json!({}))
     });
     sent(&mut session, 7, Some(lead()));
-    reply(&mut session, vec![("ls", "shell", json!({"command": "ls"}))]);
+    reply(
+        &mut session,
+        vec![("ls", "shell", json!({"command": "ls"}))],
+    );
 
     assert!(policy(&session, "ls").is_none(), "not decided yet");
     let asked = session.effects.iter().any(|effect| {

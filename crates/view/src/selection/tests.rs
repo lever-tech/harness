@@ -16,7 +16,7 @@ struct Bodies(BTreeMap<Key, Vec<Line>>);
 impl Content<Key> for Bodies {
     type Line = Line;
 
-    fn head(&self, _key: &Key, _width: usize) -> Vec<Line> {
+    fn head(&self, _key: &Key, _width: usize, _mover: bool) -> Vec<Line> {
         Vec::new()
     }
 

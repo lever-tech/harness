@@ -17,7 +17,7 @@ use lh_session::{
 use lh_view::{
     outline::Shape,
     page::{
-        self, Key, Zoom,
+        self, Key, Motion, Zoom,
         lines::{Env, Held, Lines},
     },
 };
@@ -57,7 +57,7 @@ pub fn project(
             head: lines.statement(&block.key),
             text: lines.detail(&block.key),
             depth: block.depth,
-            active: lines.active(&block.key),
+            motion: lines.motion(&block.key).map(Motion::name),
             open,
             group,
             tone: lines.tone(&block.key).into(),
@@ -105,8 +105,8 @@ fn file(held: Held<'_>) -> HeldOut {
 pub(crate) fn json_block_size(block: &BlockOut) -> usize {
     // {"id":,"kind":,"head":,"text":,"depth":} = 40 bytes, plus 1 for comma.
     const FIXED: usize = 40 + 1;
-    // ,"active":true = 14 bytes when active is true.
-    const ACTIVE: usize = 14;
+    // ,"motion": before the word when one is said: 12 bytes around it.
+    const MOTION: usize = 12;
     // ,"open":true = 12 bytes when open is true.
     const OPEN: usize = 12;
     // ,"group":true = 13 bytes when group is true.
@@ -127,7 +127,7 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
         + json_string_size(&block.head)
         + json_string_size(&block.text)
         + decimal_digits(block.depth)
-        + usize::from(block.active) * ACTIVE
+        + block.motion.map_or(0, |motion| MOTION + motion.len())
         + usize::from(block.open) * OPEN
         + usize::from(block.group) * GROUP
         + if block.tone.is_empty() {
@@ -324,7 +324,7 @@ mod tests {
                 head: String::new(),
                 text: "hello world".into(),
                 depth: 0,
-                active: false,
+                motion: None,
                 open: false,
                 group: false,
                 tone: String::new(),
@@ -336,7 +336,7 @@ mod tests {
                 head: "shell \"echo \\hi\"".into(),
                 text: "line1\nline2\r\t\x08\x0c\x00\x1f emoji 🚀 日本語".into(),
                 depth: 123,
-                active: true,
+                motion: Some("shine"),
                 open: true,
                 group: false,
                 tone: "fault".into(),
@@ -348,7 +348,7 @@ mod tests {
                 head: String::new(),
                 text: String::new(),
                 depth: 9,
-                active: false,
+                motion: None,
                 open: false,
                 group: true,
                 tone: String::new(),
@@ -360,7 +360,7 @@ mod tests {
                 head: "thinking".into(),
                 text: "\u{0001}\u{001e}\"".repeat(10),
                 depth: 10,
-                active: true,
+                motion: Some("breathe"),
                 open: true,
                 group: true,
                 tone: String::new(),
@@ -376,7 +376,7 @@ mod tests {
                 head: "2 calls".into(),
                 text: String::new(),
                 depth: 0,
-                active: false,
+                motion: None,
                 open: true,
                 group: false,
                 tone: String::new(),
@@ -388,7 +388,7 @@ mod tests {
                 head: "1 call".into(),
                 text: String::new(),
                 depth: 1,
-                active: false,
+                motion: None,
                 open: false,
                 group: true,
                 tone: "ask".into(),
@@ -400,7 +400,7 @@ mod tests {
                 head: String::new(),
                 text: String::new(),
                 depth: 2,
-                active: false,
+                motion: None,
                 open: true,
                 group: true,
                 tone: String::new(),
@@ -412,7 +412,7 @@ mod tests {
                 head: String::new(),
                 text: String::new(),
                 depth: 2,
-                active: false,
+                motion: None,
                 open: false,
                 group: false,
                 tone: String::new(),

@@ -576,7 +576,11 @@ mod tests {
         // it has no rule for.
         for text in ["git push", "make", "git status"] {
             let decided = child.gate("shell", text, false).decision();
-            assert_eq!((decided.layer, decided.action), (0, Action::Allow), "{text}");
+            assert_eq!(
+                (decided.layer, decided.action),
+                (0, Action::Allow),
+                "{text}"
+            );
         }
         assert_eq!(
             child.gate("shell", "make", false).decision().why.as_deref(),
@@ -591,7 +595,10 @@ mod tests {
         let own = layer(json!({"profile": "dev", "policy": {"shell": {"rm .*": "deny"}}}));
         let child = lead().carve(own).unwrap();
         let denied = child.gate("shell", "rm -rf /", false).decision();
-        assert_eq!((denied.layer, denied.rule, denied.action), (0, Some(1), Action::Deny));
+        assert_eq!(
+            (denied.layer, denied.rule, denied.action),
+            (0, Some(1), Action::Deny)
+        );
 
         // A tool only the child has: no rule of the lead's for `db` reaches it.
         let mut lead = lead();
@@ -661,10 +668,7 @@ mod tests {
         let mut gate = grant.gate("shell", "ls", false);
         assert_eq!(gate.program().unwrap().words(), ["/bin/own"]);
         gate.ruled(Action::Ask, Some("look at it".into()));
-        assert!(
-            gate.program().is_none(),
-            "no program of the lead's follows"
-        );
+        assert!(gate.program().is_none(), "no program of the lead's follows");
 
         let decision = gate.decision();
         assert_eq!((decision.layer, decision.action), (0, Action::Ask));
@@ -741,9 +745,7 @@ mod tests {
         assert_eq!((decision.layer, decision.action), (0, Action::Allow));
         assert_eq!(
             decision.why.as_deref(),
-            Some(
-                "shell rule 1 \".*\": program [\"/bin/own\"]; look at it; allowed by --auto"
-            )
+            Some("shell rule 1 \".*\": program [\"/bin/own\"]; look at it; allowed by --auto")
         );
 
         // A program's deny is never lifted.

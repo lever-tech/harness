@@ -210,8 +210,8 @@ impl Coordinator {
                 // The effort the session will run at is no change: the one
                 // staged for its next request where one waits, else the one
                 // in force. Nothing goes to the owner, as in the terminal.
-                Some(effort)
-                    if effort == lh_view::settings::effort_next(self.current_mirror()) => {}
+                Some(effort) if effort == lh_view::settings::effort_next(self.current_mirror()) => {
+                }
                 Some(effort) => {
                     let change = Change {
                         effort: Some(effort),
