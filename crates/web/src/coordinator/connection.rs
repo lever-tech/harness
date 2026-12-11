@@ -392,6 +392,11 @@ impl Coordinator {
             return;
         }
 
+        // A jump the owner did not take is no jump this page waits on: the
+        // prompt at that point stays where it was, and a rewind of another
+        // client's to the same one puts nothing in this page's draft.
+        self.rewinding.take_if(|(asked, _, _, _)| *asked == tag);
+
         let why = error_words(&error);
         self.notice = Some(match making {
             true => format!("the session was not made: {why}"),

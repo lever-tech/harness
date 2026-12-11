@@ -337,6 +337,9 @@ export class TranscriptView {
     this.earlier = { wanted: false, ready: false };
     this.earlierSeen = false;
     this.earlierAsked = false;
+    // The prompts the state says can go back, by block name: the only rows
+    // that draw the way back.
+    this.rewindable = new Set();
 
     // The way back through the history is the scroll position's own: a sentinel
     // above the first block, and one observer on the scroller. It is not a
@@ -703,6 +706,10 @@ export class TranscriptView {
     const hasSession = Boolean(state?.selected);
     const blocks = state?.blocks ?? null;
 
+    // The prompts that can go back: the state names them, because whether a
+    // jump changes anything is the log's to say and no part of a block's own.
+    this.rewindable = new Set(state?.rewindable ?? []);
+
     this.questionActive = Boolean(state?.question);
 
     // The list the owner sent is the list a swipe reads: kept verbatim, and
@@ -1019,6 +1026,10 @@ export class TranscriptView {
 
       rewind.addEventListener('click', () => this.handlers.onRewindBlock(entry.id));
       acts.append(rewind);
+      entry.rewind = rewind;
+      // One drawn before the state said it could go back stays, and is shown
+      // only while the state still says so.
+      rewind.hidden = !this.rewindable.has(entry.id);
     }
 
     copy.addEventListener('click', () => this.copy(entry.lastText ?? '', bubble, copy));
@@ -1334,6 +1345,9 @@ export class TranscriptView {
         entry.lastText = content;
         setText(entry.body, content);
       }
+      // The way back is drawn where going back changes something, and shown
+      // for as long as that is so: the state is asked each time.
+      if (entry.rewind !== undefined) entry.rewind.hidden = !this.rewindable.has(entry.id);
       return;
     }
 

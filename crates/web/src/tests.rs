@@ -1050,6 +1050,42 @@ fn the_page_says_when_nothing_typed_would_go_on() {
 }
 
 #[test]
+fn a_page_that_lags_the_owner_offers_to_go_on_as_the_terminal_does() {
+    let mut page = page([]);
+
+    // The owner said it would take a turn to go on with, and a status of a
+    // turn it runs came in the same breath. The terminal asks the owner's own
+    // verdict and nothing else, so the page does too: a go-on it cannot take
+    // is the owner's to refuse, and the page is told why.
+    let answer = page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: Some(status_of(Phase::Thinking)),
+            runtime: lh_session::protocol::Runtime {
+                can_continue: true,
+                ..Default::default()
+            },
+        },
+    });
+
+    assert_eq!(answer["state"]["can_continue"], json!(true));
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": ""}));
+    let continued = sent(&answer, "continue");
+    assert_eq!(continued.len(), 1);
+    let tag = continued[0]["tag"].as_u64().expect("a tag");
+    let refused = page.down(&Down::Failed {
+        tag,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("Busy")),
+    });
+    assert!(
+        refused["state"]["notice"]
+            .as_str()
+            .is_some_and(|line| line.starts_with("not done")),
+        "the owner's refusal is the page's to say"
+    );
+}
+
+#[test]
 fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
     let mut page = page([]);
 
@@ -2483,9 +2519,11 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     glance.held.insert("mcp".into(), vec!["slack".into()]);
     glance.off.insert("mcp".into(), ["slack".to_owned()].into());
     reach_head(&mut page, glance, None);
+    page.down(&record(0, started(1)));
+    page.down(&record(1, told("first prompt")));
 
     let switch = json!({"tool": "mcp", "name": "slack", "on": true});
-    let point = format!("{SESSION}:4!");
+    let point = format!("{SESSION}:0!");
     let cases = [
         ("withdraw", None, json!({"type": "withdraw", "inputs": [7]})),
         (
@@ -2496,7 +2534,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
         (
             "timeline",
             Some(&*point),
-            json!({"type": "rewind", "to": 4}),
+            json!({"type": "rewind", "to": 0}),
         ),
         (
             "name",
@@ -2636,10 +2674,18 @@ fn a_command_that_needs_something_asks_for_it() {
         ask("timeline", None)["choices"],
         json!([["first prompt", point]])
     );
-    let sure = json!([["back to before: first prompt", format!("{point}!")]]);
-    assert_eq!(ask("timeline", Some(&point))["choices"], sure);
     let delete = json!([[format!("delete {SESSION}"), SESSION]]);
     assert_eq!(ask("delete", None)["choices"], delete);
+    drop(ask);
+
+    // A row of the palette's own goes back at once: nothing of it is lost,
+    // so nothing is asked. The mark is the word of a jump the transcript
+    // confirmed, and the same jump goes either way.
+    for value in [point.clone(), format!("{point}!")] {
+        let rewound = run(&mut page, "timeline", Some(&value));
+        assert_eq!(sent(&rewound, "rewind")[0]["to"], 0, "{value}");
+        assert!(rewound["ask"].is_null(), "{value}");
+    }
 }
 
 #[test]
@@ -2673,25 +2719,31 @@ fn the_timeline_offers_the_point_before_each_call_of_a_turn() {
     }
     page.down(&record(5, done(1)));
 
-    // The prompt, then the point before each call with what running it left.
-    // The state the conversation stands at is no choice of its own.
+    // The prompt, then the point before each call with what running it left,
+    // set in under the prompt that made it. The state the conversation stands
+    // at is no choice of its own.
     let choices = run(&mut page, "timeline", None)["ask"]["choices"].clone();
     assert_eq!(
         choices,
         json!([
             ["go", format!("{SESSION}:0")],
-            ["call · shell: ls · ok", format!("{SESSION}:2")],
-            ["call · shell: cargo test · exit 1", format!("{SESSION}:3")],
+            [
+                "\u{a0}\u{a0}go › call · shell: ls · ok",
+                format!("{SESSION}:2")
+            ],
+            [
+                "\u{a0}\u{a0}go › call · shell: cargo test · exit 1",
+                format!("{SESSION}:3")
+            ],
         ])
     );
 
-    // Choosing one goes back to the state before that call.
+    // Choosing one goes back to the state before that call, at once: nothing
+    // is lost by it.
     let point = format!("{SESSION}:3");
-    let sure = json!([["back to before: shell: cargo test", format!("{point}!")]]);
-    assert_eq!(
-        run(&mut page, "timeline", Some(&point))["ask"]["choices"],
-        sure
-    );
+    let rewound = run(&mut page, "timeline", Some(&point));
+    assert_eq!(sent(&rewound, "rewind")[0]["to"], 3);
+    assert!(rewound["ask"].is_null());
 }
 
 #[test]
@@ -3960,6 +4012,303 @@ fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
     assert!(
         branch.get("ask").is_some(),
         "the prompt the rewind left behind is still a point"
+    );
+}
+
+/// A page that followed a turn with a prompt and the calls of its reply: the
+/// records the timeline below is made of.
+fn a_turn_with_calls(page: &mut Page) {
+    page.down(&record(0, started(1)));
+    page.down(&record(
+        1,
+        record_of(
+            json!({"type": "message", "input": 1, "message": {"role": "user", "content": "go"}}),
+        ),
+    ));
+    page.down(&record(
+        2,
+        record_of(json!({"type": "message", "message": {"role": "assistant", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"ls\"}"}},
+            {"id": "b", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"cargo test\"}"}},
+        ]}})),
+    ));
+    for (seq, id, code) in [(3, "a", 0), (4, "b", 1)] {
+        page.down(&record(
+            seq,
+            record_of(json!({"type": "message", "message": {
+                "role": "tool",
+                "tool_call_id": id,
+                "content": "said",
+                "result": {"status": "exited", "exit_code": code},
+            }})),
+        ));
+    }
+    page.down(&record(5, done(1)));
+}
+
+#[test]
+fn the_timeline_reads_as_the_tree_the_points_make() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    a_turn_with_calls(&mut page);
+    page.down(&record(6, started(2)));
+    page.down(&record(7, told("again")));
+
+    // A call hangs under the prompt that made it, set in by how deep it
+    // stands and named by that prompt: a list has no branch of its own to
+    // read it from. The state the conversation stands at is no row at all.
+    let choices = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    assert_eq!(
+        choices,
+        json!([
+            ["go", format!("{SESSION}:0")],
+            [
+                "\u{a0}\u{a0}go › call · shell: ls · ok",
+                format!("{SESSION}:2")
+            ],
+            [
+                "\u{a0}\u{a0}go › call · shell: cargo test · exit 1",
+                format!("{SESSION}:3")
+            ],
+            ["\u{a0}\u{a0}\u{a0}\u{a0}again", format!("{SESSION}:6")],
+        ])
+    );
+}
+
+#[test]
+fn prompts_that_read_alike_are_told_apart_by_the_order_they_were_written_in() {
+    // One prompt sent from the state the first was sent from: the two read
+    // alike, and stand where the tree makes them siblings.
+    let records = [
+        started(1),
+        told("same"),
+        said("one"),
+        done(1),
+        record_of(json!({"type": "rewind", "to": 1})),
+        started(2),
+        told("same"),
+        said("two"),
+        done(2),
+    ];
+    let mut page = page(records);
+
+    let choices = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    assert_eq!(
+        choices,
+        json!([
+            ["same (1 of 2)", format!("{SESSION}:1")],
+            [
+                "\u{a0}\u{a0}end · where that branch ended",
+                format!("{SESSION}:3")
+            ],
+            ["same (2 of 2)", format!("{SESSION}:6")],
+        ])
+    );
+}
+
+#[test]
+fn every_row_the_timeline_offers_goes_back_at_once() {
+    let records = [
+        started(1),
+        told("same"),
+        said("one"),
+        done(1),
+        record_of(json!({"type": "rewind", "to": 1})),
+        started(2),
+        told("same"),
+        said("two"),
+        done(2),
+    ];
+    let mut page = page(records);
+
+    // Nothing is lost by going back, so nothing is confirmed: a row of the
+    // palette's own goes at once, as it does in the terminal.
+    let rows = run(&mut page, "timeline", None)["ask"]["choices"]
+        .as_array()
+        .cloned()
+        .expect("rows to choose");
+    assert!(!rows.is_empty());
+
+    for row in rows {
+        let value = row[1].as_str().expect("a value").to_owned();
+        let answer = run(&mut page, "timeline", Some(&value));
+        let rewound = sent(&answer, "rewind");
+
+        assert_eq!(rewound.len(), 1, "{value} goes back");
+        assert_eq!(format!("{SESSION}:{}", rewound[0]["to"]), value);
+        assert!(answer["ask"].is_null(), "{value} asks nothing");
+        assert_eq!(answer["state"]["notice"], "going back…");
+    }
+}
+
+#[test]
+fn a_jump_before_a_call_leaves_the_draft_alone() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    a_turn_with_calls(&mut page);
+
+    // Before a prompt, the prompt is the person's again once the session went
+    // back, and no earlier.
+    let answer = run(&mut page, "timeline", Some(&format!("{SESSION}:0")));
+    assert_eq!(sent(&answer, "rewind")[0]["to"], 0);
+    let back = page.down(&record(6, record_of(json!({"type": "rewind", "to": 0}))));
+    assert_eq!(back["returned"]["text"], "go");
+    assert_eq!(back["state"]["notice"], Value::Null, "the log has it now");
+
+    // Before a call, what going there runs is the call's own: the row it
+    // stands before is no prompt to put in the draft.
+    let answer = run(&mut page, "timeline", Some(&format!("{SESSION}:3")));
+    assert_eq!(sent(&answer, "rewind")[0]["to"], 3);
+    let back = page.down(&record(7, record_of(json!({"type": "rewind", "to": 3}))));
+    assert_eq!(back["returned"], Value::Null, "no prompt of the person's");
+    assert!(back.get("insert").is_none(), "nothing typed for them");
+}
+
+#[test]
+fn a_jump_the_owner_refused_puts_no_prompt_in_the_draft() {
+    let mut page = page([started(1), told("first prompt"), said("an answer"), done(1)]);
+
+    let rows = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    assert_eq!(rows, json!([["first prompt", format!("{SESSION}:1")]]));
+
+    let answer = run(&mut page, "timeline", Some(&format!("{SESSION}:1")));
+    let tag = sent(&answer, "rewind")[0]["tag"].as_u64().expect("a tag");
+    let refused = page.down(&Down::Failed {
+        tag,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("CallsPending")),
+    });
+    assert!(
+        refused["state"]["notice"]
+            .as_str()
+            .is_some_and(|line| line.starts_with("not done")),
+        "the page is told why"
+    );
+
+    // Another client goes back to the same point: this page's ask was
+    // refused, so nothing of that point is this page's to put in the draft.
+    let theirs = page.down(&record(5, record_of(json!({"type": "rewind", "to": 1}))));
+    assert_eq!(theirs["returned"], Value::Null);
+    assert!(theirs.get("insert").is_none());
+
+    // A jump of its own, taken, still puts the prompt back.
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "second"}));
+    assert_eq!(sent(&answer, "prompt").len(), 1);
+    page.down(&record(6, told("second")));
+    let answer = run(&mut page, "timeline", Some(&format!("{SESSION}:5")));
+    let tag = sent(&answer, "rewind")[0]["tag"].as_u64().expect("a tag");
+    let back = page.down(&Down::Done { tag });
+    assert!(back.get("returned").is_none(), "not before the record");
+    let back = page.down(&record(7, record_of(json!({"type": "rewind", "to": 5}))));
+    assert_eq!(back["returned"]["text"], "second");
+}
+
+#[test]
+fn the_timeline_offers_the_page_before_when_the_window_begins_mid_log() {
+    let mut page = page([]);
+    let head = page.down(&head_of(SESSION, 13));
+    let read = sent(&head, "read").pop().expect("a page of the log");
+    let tag = read["tag"].as_u64().expect("a tag");
+    page.down(&page_of(SESSION, tag, 11, vec![started(2), done(2)]));
+
+    // The conversation stands before what the window holds: a row says so,
+    // and the page before is read now, so that the next look has it.
+    let asked = run(&mut page, "timeline", None);
+    let choices = asked["ask"]["choices"].clone();
+    assert_eq!(
+        choices[0],
+        json!(["earlier… · before the history this window holds", "earlier"])
+    );
+    let before = sent(&asked, "read").pop().expect("the page before");
+    assert_eq!(before["before"], 11);
+
+    // The row reads it too, where nothing else has.
+    let mut page = crate::tests::page([]);
+    let head = page.down(&head_of(SESSION, 13));
+    let read = sent(&head, "read").pop().expect("a page of the log");
+    let tag = read["tag"].as_u64().expect("a tag");
+    page.down(&page_of(SESSION, tag, 11, vec![started(2), done(2)]));
+    let answer = run(&mut page, "timeline", Some("earlier"));
+    let before = sent(&answer, "read").pop().expect("the page before");
+    assert_eq!(before["before"], 11);
+}
+
+#[test]
+fn the_timeline_that_changes_nothing_is_said_in_the_terminals_words() {
+    // The only point of this log is the one the conversation stands on.
+    let mut page = page([started(1)]);
+
+    let answer = run(&mut page, "timeline", None);
+
+    assert!(answer["ask"].is_null(), "no row to choose");
+    assert_eq!(
+        answer["state"]["notice"],
+        "there is no prompt to go back to yet"
+    );
+}
+
+#[test]
+fn the_way_back_is_drawn_only_where_a_jump_changes_something() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    a_turn_with_calls(&mut page);
+    page.down(&record(6, started(2)));
+    page.down(&record(7, told("again")));
+
+    // Each prompt before the point the conversation stands on can go back.
+    let answer = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert_eq!(answer["state"]["rewindable"], json!(["1:user", "7:user"]));
+
+    // A turn at work refuses a jump, and a control that is no way back is no
+    // control.
+    let running = page.down(&status(Phase::Thinking));
+    assert!(running["state"].get("rewindable").is_none());
+
+    let refused = raw(
+        &mut page,
+        &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"1:user"}}"#),
+    );
+    assert!(refused.get("ask").is_none());
+    assert_eq!(
+        refused["state"]["notice"],
+        "a turn runs: rewind when it ends"
+    );
+
+    let stopped = Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: Default::default(),
+        },
+    };
+    page.down(&stopped);
+    page.down(&record(8, said("answer")));
+    page.down(&record(9, done(2)));
+
+    // The point the conversation stands on is no way back, and no row of the
+    // palette's either.
+    let back = run(&mut page, "timeline", Some(&format!("{SESSION}:8")));
+    assert!(back.get("ask").is_none());
+    assert_eq!(back["state"]["notice"], "already here");
+
+    // A prompt of another session's is no jump this page asks about.
+    let elsewhere = raw(
+        &mut page,
+        r#"{"type":"rewind","session":"other","block":"7:user"}"#,
+    );
+    assert!(elsewhere.get("ask").is_none());
+    assert_eq!(
+        elsewhere["state"]["notice"],
+        "not rewound: that is not the session on screen"
+    );
+
+    // What is no prompt of the session shown is no jump either.
+    let not_prompt = raw(
+        &mut page,
+        &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"8:text"}}"#),
+    );
+    assert_eq!(
+        not_prompt["state"]["notice"],
+        "not rewound: that is not a prompt"
     );
 }
 
