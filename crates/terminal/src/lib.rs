@@ -72,6 +72,11 @@ pub struct Terminal {
     title: Option<String>,
     theme: Theme,
     signals: Option<Signals>,
+    /// The signal that ended the loop, if one did: the terminal is given
+    /// back first and the process ends with it once whoever holds it has
+    /// finished, which is how what is typed is kept before a hangup takes
+    /// the client.
+    ended: Option<i32>,
 }
 
 impl Terminal {
@@ -129,6 +134,7 @@ impl Terminal {
             title: None,
             theme: Env::from_env().theme(&Theme::default()),
             signals,
+            ended: None,
         };
         terminal.raw()?;
         terminal.size = terminal.dimensions()?;
@@ -375,21 +381,36 @@ impl Terminal {
     }
 
     /// A signal to end among `flags`: the terminal is given back, and the
-    /// signal goes on to what the process had for it.
+    /// signal waits for whoever holds it, which ends the process with
+    /// [`Terminal::end`] once it has kept what it holds. Nothing of a person's
+    /// is dropped for a hangup that arrives with the terminal still theirs.
     fn ended(&mut self, flags: u64) -> Result<()> {
         for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
             if signals::has(flags, signal) {
                 self.restore();
                 self.signals.as_mut().expect("installed signals").restore();
-                // SAFETY: forwards to the process's saved signal disposition, after restore.
-                unsafe {
-                    libc::raise(signal);
-                }
+                self.ended = Some(signal);
                 return Err(Error::new("TerminalInterrupted"));
             }
         }
 
         Ok(())
+    }
+
+    /// Ends the process with the signal that ended the loop, if one did: the
+    /// signal goes on to what the process had for it, as ending always has.
+    /// A signal that was not dispatched by `wait` is no part of this.
+    pub fn end(&mut self) {
+        let signal = self.ended.take();
+
+        self.restore();
+        if let Some(signal) = signal {
+            // SAFETY: the terminal is given back, and the disposition the
+            // process had for this signal is the one restored above.
+            unsafe {
+                libc::raise(signal);
+            }
+        }
     }
 
     /// Writes all of `bytes`. A terminal that takes nothing for a while (a
@@ -505,7 +526,9 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        self.restore();
+        // A caller that went without ending is ended as it would have been:
+        // a signal is never swallowed by the terminal being given back.
+        self.end();
     }
 }
 

@@ -668,6 +668,9 @@ fn wait_reports_wake_and_resize_and_keeps_batch_bounded() {
     );
 }
 
+/// A signal to end gives the terminal back and waits: what the caller holds
+/// is kept before the process ends with it, and nothing is dropped for a
+/// hangup that arrives while the terminal is still the person's.
 #[test]
 fn handled_termination_restores_before_forwarding_to_process() {
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -704,8 +707,13 @@ fn handled_termination_restores_before_forwarding_to_process() {
         assert!(
             matches!(terminal.wait(Some(wake.as_fd()), None), Err(error) if error.name() == "TerminalInterrupted")
         );
-        assert_eq!(FORWARDED.load(Ordering::SeqCst), signal);
+        // The terminal is the shell's again, and the signal has not gone on:
+        // whoever holds it keeps what it has first.
         same_modes(before, pty.modes());
+        assert_eq!(FORWARDED.load(Ordering::SeqCst), 0);
+
+        terminal.end();
+        assert_eq!(FORWARDED.load(Ordering::SeqCst), signal);
         drop(terminal);
         modes_balanced(&pty, 1);
         drop(previous);
