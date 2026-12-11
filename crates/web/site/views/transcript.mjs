@@ -110,6 +110,18 @@ export function rowCut(row) {
 }
 
 /**
+ * Whether a fold's row is due to be measured in this batch. A row no page
+ * measures — one inside a fold that is closed, or one out of the page — is no
+ * claim on the fold: it says nothing, and stops asking. A row whose head, text
+ * and width are what they were last measured at says nothing new either.
+ */
+export function rowDue(state, row) {
+  if (row === null) return false;
+
+  return state.foldDue || state.cutWidth !== row.width;
+}
+
+/**
  * Whether a block shows as a `<details>`: every group the log folds, and the
  * leaf kinds that hold detail of their own. `saying` is a plain block and
  * never folds, so a growing answer is never inside a closed one.
@@ -1448,8 +1460,12 @@ export class TranscriptView {
 
       const row = rowCut(entry.summaryText);
 
-      if (row === null) continue;
-      if (!entry.foldDue && entry.cutWidth === row.width) continue;
+      // Nothing to read of it now: the fold stops asking, and the row's own
+      // width — or a fold opening over it — asks again.
+      if (!rowDue(entry, row)) {
+        entry.foldDue = false;
+        continue;
+      }
 
       due.push({ entry, width: row.width, cut: REQUESTING.has(entry.kind) && row.cut });
     }
