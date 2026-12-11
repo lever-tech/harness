@@ -395,14 +395,15 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
     let mut connection = connect(invocation)?;
     let ids = taken(&mut connection, taking)?;
     let mut done: Vec<&str> = Vec::new();
-    let mut failed = None;
+    let mut undone: Vec<&str> = Vec::new();
+    let mut first = None;
 
     for session in &ids {
         match apply_on(&mut connection, how, session) {
             Ok(_) => done.push(session),
             Err(error) => {
-                failed = Some(error);
-                break;
+                undone.push(session);
+                first = first.or(Some(error));
             }
         }
     }
@@ -411,10 +412,15 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
         did(out, how.done(), &done)?;
     }
 
-    match failed {
-        Some(error) => Err(error),
-        None => Ok(0),
+    // One refusal does not stop the rest, and what it left undone is named:
+    // whoever reads the error knows which sessions are still as they were.
+    if let Some(error) = first {
+        let not_done = undone.join(", ");
+
+        return Err(error.with(Fact::Detail("not done", not_done)));
     }
+
+    Ok(0)
 }
 
 /// Connects and asks the owner to `change` the session `text` names.

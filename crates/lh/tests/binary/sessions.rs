@@ -633,6 +633,36 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
 }
 
 #[test]
+fn a_change_of_many_goes_on_past_a_refusal_and_names_what_it_left() {
+    let provider = Peer::start(vec![]);
+    let (root, mut owner, connection) = inventory(&provider, &["alpha001", "alpha002"]);
+
+    // One is put away, and then named again beside one that is still here.
+    lh_testkit::succeeded(&lh_at(root.path(), &["archive", "alpha001"]));
+
+    let mixed = lh_at(root.path(), &["archive", "alpha001", "alpha002"]);
+    let said = String::from_utf8(mixed.stderr).unwrap();
+    assert_eq!(mixed.status.code(), Some(1));
+    assert!(said.contains("SessionArchived"), "{said}");
+    assert!(said.contains("not done: alpha001"), "{said}");
+    assert_eq!(
+        String::from_utf8(mixed.stdout).unwrap(),
+        "archived 1: alpha002\n"
+    );
+
+    // The one that refused is where it was, and the other is away.
+    assert!(listed(root.path()).is_empty());
+    let shelf = lh_at(root.path(), &["sessions", "--archived", "--json"]);
+    lh_testkit::succeeded(&shelf);
+    let shelf = String::from_utf8(shelf.stdout).unwrap();
+    assert_eq!(shelf.lines().count(), 2, "{shelf}");
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}
+
+#[test]
 fn a_session_is_deleted_with_its_agents_from_the_command_line() {
     let provider = Peer::start(vec![]);
     let (root, owner, connection) = inventory_with(
