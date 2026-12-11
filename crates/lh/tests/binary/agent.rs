@@ -17,9 +17,17 @@ use std::{
 const RETRIES: usize = 1;
 const WIRES: [&str; 3] = ["chat_completions", "openai_responses", "anthropic_messages"];
 
-fn checkpoint(summary: &str) -> (String, String) {
+/// The checkpoint a compaction keeps, as the wire sends it. The log records it
+/// as the assistant's message; Claude takes no first message that is not the
+/// user's, so that one wire says it as the user's.
+fn checkpoint(wire: &str, summary: &str) -> (String, String) {
+    let role = match wire {
+        "anthropic_messages" => "user",
+        _ => "assistant",
+    };
+
     said(
-        "assistant",
+        role,
         &format!(
             "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again. Outputs of earlier calls remain stored: `load` of `/` lists them.\n\n{summary}"
         ),

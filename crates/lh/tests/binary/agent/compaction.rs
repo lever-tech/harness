@@ -32,7 +32,7 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
         // The turn goes on after the resume prompt, and the second turn
         // carries none of what the edit deleted.
         let mut expected = sent(wire, &requests[0])[..1].to_vec();
-        expected.push(checkpoint("the summary"));
+        expected.push(checkpoint(wire, "the summary"));
         let prior = sent(wire, &requests[1]);
         expected.extend_from_slice(&prior[1..prior.len() - 1]);
         assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
@@ -278,12 +278,11 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
             1,
             "the next prompt must survive verbatim exactly once: {wire}: {continued:?}"
         );
-        assert!(
-            continued
-                .iter()
-                .any(|(role, text)| role == "assistant" && text.ends_with("\n\nthe summary")),
-            "{wire}: {continued:?}"
-        );
+        // The summary the edit kept is sent whole, under the role its wire
+        // gives a checkpoint.
+        let kept = checkpoint(wire, "the summary");
+
+        assert!(continued.contains(&kept), "{wire}: {continued:?}");
         let log = log(tmp.path());
         let has = |key: &str, value: &str| log.iter().any(|r| r["message"][key] == value);
         assert!(
