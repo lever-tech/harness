@@ -548,13 +548,23 @@ impl Coordinator {
                 in_ms: retry.in_ms,
             });
         let fault = mirror.fault.as_ref().map(|fault| fault.summary.clone());
+        // What the plan has left, and when the page is to look again: a
+        // window that resets is dropped by the sight this answers, not by
+        // one the owner has to make.
         let limits = hot
             .filter(|hot| hot.mirror.head().is_some())
             .zip(self.wall_ms)
-            .and_then(|(hot, now)| lh_view::limits(&hot.mirror, now))
-            .map(|plan| LimitsOut {
-                text: plan.text,
-                level: plan.word,
+            .and_then(|(hot, wall)| {
+                let plan = lh_view::limits(&hot.mirror, wall)?;
+                let due = lh_view::next_reset(&hot.mirror, wall)
+                    .zip(self.now_ms)
+                    .map(|(left, now)| now.saturating_add(left));
+
+                Some(LimitsOut {
+                    text: plan.text,
+                    level: plan.word,
+                    due,
+                })
             });
 
         let reading = hot.is_some_and(|hot| hot.mirror.reading());
