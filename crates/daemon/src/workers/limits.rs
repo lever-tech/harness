@@ -5,7 +5,8 @@
 //! may print, whose reading reaches the session as mail when it ends. A run
 //! that fails, times out, prints too much, or prints anything but the JSON
 //! says nothing at all: the border keeps what it last had. What it wrote to
-//! stderr is bounded and kept out of every surface but a diagnostic's.
+//! stderr is captured, bounded, and dropped: neither a border, a model nor a
+//! log hears it.
 use super::Settings;
 use crate::actor::{Handle, Mail};
 use lh_core::{conversation::Status, limits, limits::Limits};
