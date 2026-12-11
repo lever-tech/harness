@@ -48,6 +48,12 @@ pub struct Brief {
     /// draft, and is in no list, until its first record.
     #[serde(default = "saved")]
     pub saved: bool,
+    /// A person is at its client, as its tree's `attended` says. A headless
+    /// client, as `lh run` is, begins one with nobody there: its turn
+    /// ending is no news, though a failure still is. A prompt from an
+    /// attended client makes the tree attended, and the session usual.
+    #[serde(default = "watched")]
+    pub attended: bool,
     pub name: Option<String>,
     /// How its first prompt begins: what it is called by while it has no
     /// name. See [`opening`].
@@ -92,7 +98,8 @@ impl Brief {
     }
 
     /// A child's turns end for its parent, which is told by its `wait`: of
-    /// a child, only a question is the person's.
+    /// a child, only a question is the person's. Of a root nobody attends,
+    /// only a failure is.
     pub fn attention(&self) -> Attention {
         if let Some(phase) = self.phase {
             return match phase {
@@ -109,6 +116,9 @@ impl Brief {
             Some(ended) if self.parent().is_none() && self.seen < Some(ended.seq) => {
                 match ended.outcome {
                     Outcome::Failed | Outcome::ApprovalRequired => Attention::Failed,
+                    // A headless session ended with nobody there to look at
+                    // how: its turn is no more news than one nobody stopped.
+                    Outcome::Completed if !self.attended => Attention::Idle,
                     Outcome::Completed => Attention::Unseen,
                     // The person stopped it: that is no news to them.
                     Outcome::Cancelled => Attention::Idle,
@@ -161,6 +171,12 @@ pub fn opening_files(files: &[lh_core::media::Media]) -> Option<String> {
 
 /// What a brief of an older owner says of a session: it had a log.
 fn saved() -> bool {
+    true
+}
+
+/// What a brief of an older owner says of a session: a person was at it,
+/// as every session was counted before its owner said otherwise.
+fn watched() -> bool {
     true
 }
 
@@ -268,6 +284,7 @@ mod tests {
         Brief {
             id: id.into(),
             saved: true,
+            attended: true,
             name: None,
             opening: None,
             profile: "default".into(),
@@ -345,6 +362,34 @@ mod tests {
         let mut stopped = brief("c", 1);
         stopped.ended = ended(9, Outcome::Cancelled);
         assert_eq!(stopped.attention(), Attention::Idle);
+    }
+
+    #[test]
+    fn a_headless_session_that_finished_is_no_news_and_one_that_failed_is() {
+        let mut done = brief("tool", 1);
+        done.attended = false;
+        done.ended = ended(9, Outcome::Completed);
+        assert_eq!(done.attention(), Attention::Idle);
+
+        let mut failed = brief("tool", 1);
+        failed.attended = false;
+        failed.ended = ended(9, Outcome::Failed);
+        assert_eq!(failed.attention(), Attention::Failed);
+
+        let mut asked = brief("tool", 1);
+        asked.attended = false;
+        asked.ended = ended(9, Outcome::ApprovalRequired);
+        assert_eq!(asked.attention(), Attention::Failed);
+    }
+
+    #[test]
+    fn an_attended_session_that_finished_is_unseen_until_it_is_seen() {
+        let mut done = brief("here", 1);
+        done.ended = ended(9, Outcome::Completed);
+        assert_eq!(done.attention(), Attention::Unseen);
+
+        done.seen = Some(9);
+        assert_eq!(done.attention(), Attention::Idle);
     }
 
     #[test]

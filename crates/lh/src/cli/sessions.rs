@@ -2,7 +2,7 @@
 //! and the sessions put away from it, brought back, deleted, made again, or
 //! warmed: their present prefix sent to the provider, so that it keeps it.
 use super::{
-    Invocation,
+    Invocation, Spec, groups, positionals,
     resolve::{self, Wanted},
 };
 use lh_core::error::{Error, Fact, Result};
@@ -11,7 +11,8 @@ use lh_front::{line::safe, width::columns};
 use lh_host::{clock::Clock, output, session::id};
 use lh_session::{
     protocol::{Down, Up, WireError},
-    roster::{self, Brief},
+    record::Seq,
+    roster::{self, Attention, Brief},
 };
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, sync::mpsc::Receiver, time::Duration};
@@ -35,16 +36,59 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     }
 }
 
-/// `archive`: puts a session away, named as anywhere else.
-pub(super) fn archive(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
-    change(invocation, Change::Archive, invocation.values[0])?;
-    Ok(0)
+/// `archive`: puts a session away, named as anywhere else, or those a filter
+/// picks.
+pub(super) fn archive(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    change_many(invocation, Change::Archive, out)
 }
 
-/// `delete`: removes a session and its agents, files and all.
-pub(super) fn delete(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
-    change(invocation, Change::Delete, invocation.values[0])?;
-    Ok(0)
+/// `delete`: removes a session and its agents, files and all, or those a
+/// filter picks.
+pub(super) fn delete(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    change_many(invocation, Change::Delete, out)
+}
+
+/// `sessions seen`: says the turn each chosen session ended was looked at, so
+/// that it stops asking for the person.
+pub(super) fn seen(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let taking = Taking::read(invocation)?;
+    let mut connection = connect(invocation)?;
+    let chosen = ending(&mut connection, taking)?;
+
+    for (session, seq) in &chosen {
+        connection.send(&Up::Seen {
+            session: session.clone(),
+            seq: *seq,
+        })?;
+    }
+
+    // The owner writes a mark in the order it was asked: its list, read
+    // after them, says which took, and which another writer had already
+    // said.
+    let briefs = resolve::watch(&mut connection)?;
+    let wrote = |(session, seq): &(String, Seq)| {
+        (briefs.iter()).any(|brief| &brief.id == session && brief.seen >= Some(*seq))
+    };
+    let marked: Vec<&str> = (chosen.iter())
+        .filter(|chosen| wrote(chosen))
+        .map(|(session, _)| session.as_str())
+        .collect();
+
+    did(out, "seen", &marked)?;
+
+    if marked.len() == chosen.len() {
+        return Ok(0);
+    }
+
+    let missed: Vec<&str> = (chosen.iter())
+        .filter(|chosen| !wrote(chosen))
+        .map(|(session, _)| session.as_str())
+        .collect();
+    let why = "the owner kept no mark for them";
+
+    Err(Error::new("SessionNotSeen")
+        .with(Fact::Detail("sessions", missed.join(", ")))
+        .with(Fact::Reason(why.into())))
 }
 
 /// `restore`: brings back a session that was put away. No list holds it,
@@ -128,6 +172,17 @@ impl Change {
         }
     }
 
+    /// What the command did, for the report of a change that took many.
+    fn done(self) -> &'static str {
+        match self {
+            Self::Archive => "archived",
+            Self::Delete => "deleted",
+            Self::Restore => "restored",
+            Self::Fork => "forked",
+            Self::Warm => "warmed",
+        }
+    }
+
     /// What a refusal is called, as the error this command reports.
     fn refused(self) -> &'static str {
         match self {
@@ -138,6 +193,280 @@ impl Change {
             Self::Warm => "SessionNotWarmed",
         }
     }
+}
+
+/// A way of picking sessions out of the list, for the commands that take
+/// many at once: what stands so, rather than an id.
+#[derive(Clone, Copy)]
+enum Filter {
+    All,
+    Unseen,
+    Failed,
+    Idle,
+    Headless,
+}
+
+/// Every filter, with the option that gives it.
+const FILTERS: [(&str, Filter); 5] = [
+    ("all", Filter::All),
+    ("unseen", Filter::Unseen),
+    ("failed", Filter::Failed),
+    ("idle", Filter::Idle),
+    ("headless", Filter::Headless),
+];
+
+/// What a command takes: one of the filters, or the ids written.
+#[derive(Clone, Copy)]
+enum Taking<'a> {
+    Filter(Filter),
+    Named(&'a [&'a str]),
+}
+
+impl Filter {
+    /// The filter the invocation gives, if it gives one: the grammar holds it
+    /// to at most one.
+    fn read(invocation: &Invocation<'_>) -> Option<Self> {
+        (FILTERS.into_iter())
+            .find(|(name, _)| invocation.has(name))
+            .map(|(_, filter)| filter)
+    }
+
+    /// Whether `brief` stands as this filter says.
+    fn takes(self, brief: &Brief) -> bool {
+        match self {
+            Self::All => true,
+            Self::Unseen => brief.attention() == Attention::Unseen,
+            Self::Failed => brief.attention() == Attention::Failed,
+            Self::Idle => brief.attention() == Attention::Idle,
+            // A session nobody is at: one `lh run` or another tool began.
+            Self::Headless => !brief.attended,
+        }
+    }
+}
+
+impl<'a> Taking<'a> {
+    /// What the invocation takes: one of a filter and the ids written, never
+    /// both and never neither.
+    fn read(invocation: &'a Invocation<'a>) -> Result<Self> {
+        match (Filter::read(invocation), invocation.values.as_slice()) {
+            (Some(filter), []) => Ok(Self::Filter(filter)),
+            (None, ids) if !ids.is_empty() => Ok(Self::Named(ids)),
+            (Some(_), _) => Err(super::invalid("a filter with an id", Some(invocation.spec))),
+            (None, _) => Err(super::invalid(
+                &offered(invocation.spec),
+                Some(invocation.spec),
+            )),
+        }
+    }
+}
+
+/// What a command offers to say what it takes, in the words of its own usage
+/// line: the filters it holds, and the name of the values it takes.
+fn offered(spec: &Spec) -> String {
+    let holds = |option: &str| {
+        (groups(spec.1))
+            .iter()
+            .any(|(_, _, options)| (options.iter()).any(|(name, _)| *name == option))
+    };
+    let filters: Vec<String> = (FILTERS.iter())
+        .filter(|(name, _)| holds(name))
+        .map(|(name, _)| format!("--{name}"))
+        .collect();
+    let value = (positionals(spec.1).first())
+        .map(|(meta, ..)| (*meta).to_owned())
+        .unwrap_or_default();
+
+    match (filters.is_empty(), value.is_empty()) {
+        (true, _) => value,
+        (false, true) => filters.join(", "),
+        (false, false) => format!("{} or {value}", filters.join(", ")),
+    }
+}
+
+/// The session that keeps `brief` from being taken: it, or an agent beneath
+/// it, has a turn running, and the owner moves no tree while one does.
+fn running<'a>(briefs: &'a [Brief], brief: &'a Brief) -> Option<&'a str> {
+    let beneath = format!("{}/", brief.id);
+
+    (briefs.iter())
+        .find(|other| {
+            (other.id == brief.id || other.id.starts_with(&beneath)) && other.phase.is_some()
+        })
+        .map(|other| other.id.as_str())
+}
+
+/// Whether a name that matched nothing is still a session the owner decides
+/// on: a whole root id, which one put away keeps and no list holds.
+fn as_written(error: &Error, text: &str) -> bool {
+    error.name() == "SessionNotOpened" && id::valid_id(text) && !text.contains('/')
+}
+
+/// The ids a command takes: the roots a filter picks, leaving out those
+/// anything runs in, or the ids written, each named as anywhere else.
+fn taken(connection: &mut Connection, taking: Taking<'_>) -> Result<Vec<String>> {
+    let briefs = resolve::watch(connection)?;
+
+    match taking {
+        Taking::Filter(filter) => Ok((briefs.iter())
+            .filter(|brief| brief.parent().is_none() && filter.takes(brief))
+            .filter(|brief| running(&briefs, brief).is_none())
+            .map(|brief| brief.id.clone())
+            .collect()),
+
+        Taking::Named(ids) => (ids.iter())
+            .map(|text| match resolve::matched(&briefs, text) {
+                Ok(brief) => Ok(brief.id),
+                Err(error) if as_written(&error, text) => Ok((*text).to_owned()),
+                Err(error) => Err(error),
+            })
+            .collect(),
+    }
+}
+
+/// The turn each chosen session ended, and nobody has seen: what
+/// `sessions seen` tells the owner of. A session nothing has ended in is
+/// left out, as is one anything runs in, whose last end another turn has
+/// taken the place of.
+fn ending(connection: &mut Connection, taking: Taking<'_>) -> Result<Vec<(String, Seq)>> {
+    let briefs = resolve::watch(connection)?;
+    let ended = |brief: &Brief| {
+        let ended = brief
+            .ended
+            .as_ref()
+            .filter(|ended| brief.seen < Some(ended.seq))?;
+
+        Some((brief.id.clone(), ended.seq))
+    };
+
+    match taking {
+        Taking::Filter(filter) => Ok((briefs.iter())
+            .filter(|brief| brief.parent().is_none() && filter.takes(brief))
+            .filter(|brief| running(&briefs, brief).is_none())
+            .filter_map(ended)
+            .collect()),
+
+        // One named outright is answered with what keeps it: a turn at work
+        // is no end to look at, and saying so names it.
+        Taking::Named(ids) => (ids.iter())
+            .map(|text| {
+                let brief = resolve::matched(&briefs, text)?;
+
+                if let Some(running) = running(&briefs, &brief) {
+                    let why = format!("{running} is running; stop it first");
+
+                    return Err(Error::new("SessionRuns").with(Fact::Reason(why)));
+                }
+
+                ended(&brief).ok_or_else(no_news)
+            })
+            .collect(),
+    }
+}
+
+/// What a session named outright has to show for `sessions seen`: a turn that
+/// ended and that nobody has seen.
+fn no_news() -> Error {
+    let why = "nothing has ended in it that nobody has seen";
+
+    Error::new("NothingToSee").with(Fact::Reason(why.into()))
+}
+
+/// Says what a command did to the sessions it took: how many, and which.
+fn did(out: &mut dyn Write, word: &str, ids: &[&str]) -> Result<()> {
+    if ids.is_empty() {
+        writeln!(out, "{word} 0")?;
+        return Ok(());
+    }
+
+    writeln!(out, "{word} {}: {}", ids.len(), ids.join(" "))?;
+    Ok(())
+}
+
+/// `archive` or `delete`, of the sessions a filter picks or the ids named.
+/// What each changed is said when a filter chose them, or when more than one
+/// was named: one id written alone is answered by the exit status.
+fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) -> Result<u8> {
+    let taking = Taking::read(invocation)?;
+    let picked = matches!(taking, Taking::Filter(_));
+    let mut connection = connect(invocation)?;
+    let mut ids = taken(&mut connection, taking)?;
+    let mut put_away: Vec<String> = Vec::new();
+
+    // A session put away is out of the list, and `delete` is the one command
+    // that takes it from there: a filter reaches the shelf too.
+    if let (Change::Delete, Taking::Filter(filter)) = (how, taking) {
+        let shelf = shelf(&mut connection)?;
+
+        // A sweep that cannot see every session on the shelf does not start:
+        // the one it cannot read may be the one the filter picks.
+        if !shelf.unreadable.is_empty() || shelf.unnamed > 0 {
+            unreadable(&shelf)?;
+            let left = shelf.unreadable.len() as u64 + shelf.unnamed;
+            let why = format!("{left} sessions put away could not be read: nothing was deleted");
+
+            return Err(Error::new("SessionsNotListed").with(Fact::Reason(why)));
+        }
+
+        put_away = (shelf.briefs.values())
+            .filter(|brief| brief.parent().is_none() && filter.takes(brief))
+            .map(|brief| brief.id.clone())
+            .collect();
+
+        ids.extend(put_away.iter().cloned());
+        ids.sort();
+        ids.dedup();
+    }
+
+    // A filter deletes every session it picks, so it is said with --yes, and
+    // a refusal says how many it would take. One named outright is explicit
+    // enough on its own.
+    if picked && matches!(how, Change::Delete) && !invocation.has("yes") {
+        let why = match ids.len() {
+            0 => "a filter deletes every session it picks, and --yes says so".to_owned(),
+            1 => "1 session stands so, and --yes says to delete it".to_owned(),
+            n => format!("{n} sessions stand so, and --yes says to delete them"),
+        };
+
+        return Err(super::invalid("--yes", Some(invocation.spec)).with(Fact::Reason(why)));
+    }
+
+    let mut done: Vec<&str> = Vec::new();
+    let mut undone: Vec<&str> = Vec::new();
+    let mut first = None;
+
+    for session in &ids {
+        let from_shelf = put_away.iter().any(|id| id == session);
+
+        // The owner deletes what is in the list: one put away comes back for
+        // the moment it takes to delete it.
+        let changed = match from_shelf {
+            true => apply_on(&mut connection, Change::Restore, session)
+                .and_then(|_| apply_on(&mut connection, how, session)),
+            false => apply_on(&mut connection, how, session),
+        };
+
+        match changed {
+            Ok(_) => done.push(session),
+            Err(error) => {
+                undone.push(session);
+                first = first.or(Some(error));
+            }
+        }
+    }
+
+    if picked || ids.len() > 1 {
+        did(out, how.done(), &done)?;
+    }
+
+    // One refusal does not stop the rest, and what it left undone is named:
+    // whoever reads the error knows which sessions are still as they were.
+    if let Some(error) = first {
+        let not_done = undone.join(", ");
+
+        return Err(error.with(Fact::Detail("not done", not_done)));
+    }
+
+    Ok(0)
 }
 
 /// Connects and asks the owner to `change` the session `text` names.
@@ -218,11 +547,7 @@ fn named(connection: &mut Connection, how: Change, text: &str) -> Result<String>
 
     match resolve::session(connection, text) {
         Ok(session) => Ok(session),
-        Err(error)
-            if error.name() == "SessionNotOpened" && id::valid_id(text) && !text.contains('/') =>
-        {
-            Ok(text.to_owned())
-        }
+        Err(error) if as_written(&error, text) => Ok(text.to_owned()),
         Err(error) => Err(error),
     }
 }
@@ -295,29 +620,38 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     }
 }
 
-/// `--archived`: the sessions put away, each printed once by the list's own
-/// rules. Nothing of them runs, so the owner reads their logs, and what only a
-/// running configuration gives — the context window a summary fills — is not
-/// there to print.
-fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let mut connection = connect(invocation)?;
-    let mut briefs: BTreeMap<String, Brief> = BTreeMap::new();
-    let mut unreadable: Vec<(String, WireError)> = Vec::new();
-    let mut unnamed = 0;
+/// What the owner has put away: the sessions it read, the ones it could not,
+/// and how many more it could not name.
+struct Shelf {
+    briefs: BTreeMap<String, Brief>,
+    unreadable: Vec<(String, WireError)>,
+    unnamed: u64,
+}
+
+/// Asks the owner what it has put away. Nothing of a session on the shelf
+/// runs, so the owner reads its log and says what the log says.
+fn shelf(connection: &mut Connection) -> Result<Shelf> {
+    let mut shelf = Shelf {
+        briefs: BTreeMap::new(),
+        unreadable: Vec::new(),
+        unnamed: 0,
+    };
     let mut keep = |down: &Down| {
         match down {
             Down::Archived { brief, .. } => {
-                briefs.insert(brief.id.clone(), brief.clone());
+                shelf.briefs.insert(brief.id.clone(), brief.clone());
             }
-            Down::Unreadable { id, error, .. } => unreadable.push((id.clone(), error.clone())),
-            Down::Unnamed { count, .. } => unnamed = *count,
+            Down::Unreadable { id, error, .. } => {
+                shelf.unreadable.push((id.clone(), error.clone()));
+            }
+            Down::Unnamed { count, .. } => shelf.unnamed = *count,
             _ => {}
         }
         Ok(())
     };
 
     resolve::ask(
-        &mut connection,
+        connection,
         &Up::Archived { tag: ASKED },
         Some(SLOW),
         &mut keep,
@@ -334,35 +668,56 @@ fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     )
     .map_err(|error| resolve::slow(error, "the listing of the archive", SLOW))?;
 
+    Ok(shelf)
+}
+
+/// Names the sessions on the shelf the owner could not read, and why, so that
+/// nothing is dropped without a word.
+fn unreadable(shelf: &Shelf) -> Result<()> {
+    for (id, error) in &shelf.unreadable {
+        let why = error.display_detail();
+
+        writeln!(std::io::stderr(), "lh: {}: {id}: {why}", error.code)?;
+    }
+    if shelf.unnamed > 0 {
+        writeln!(
+            std::io::stderr(),
+            "lh: SessionUnreadable: {} more could not be named",
+            shelf.unnamed
+        )?;
+    }
+
+    Ok(())
+}
+
+/// `--archived`: the sessions put away, each printed once by the list's own
+/// rules. Nothing of them runs, so the owner reads their logs, and what only a
+/// running configuration gives — the context window a summary fills — is not
+/// there to print.
+fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let shelf = shelf(&mut connection)?;
     let json = invocation.has("json");
-    print(out, &briefs, None, json, Clock::from_env().wall_ms())?;
+
+    print(out, &shelf.briefs, None, json, Clock::from_env().wall_ms())?;
 
     // Nothing on the shelf is dropped without a word: each one the owner could
     // not read is named, and the command says it did not print the whole shelf.
-    for (id, error) in &unreadable {
-        if json {
+    if json {
+        for (id, error) in &shelf.unreadable {
             output::json(
                 out,
                 &json!({"type": "unreadable", "id": id, "error": error}),
             )?;
-        } else {
-            let why = error.display_detail();
+        }
+        if shelf.unnamed > 0 {
+            output::json(out, &json!({"type": "unnamed", "count": shelf.unnamed}))?;
+        }
+    } else {
+        unreadable(&shelf)?;
+    }
 
-            writeln!(std::io::stderr(), "lh: {}: {id}: {why}", error.code)?;
-        }
-    }
-    // The owner names a bounded number of them; the rest is said as a count.
-    if unnamed > 0 {
-        if json {
-            output::json(out, &json!({"type": "unnamed", "count": unnamed}))?;
-        } else {
-            writeln!(
-                std::io::stderr(),
-                "lh: SessionUnreadable: {unnamed} more could not be named"
-            )?;
-        }
-    }
-    if unreadable.is_empty() && unnamed == 0 {
+    if shelf.unreadable.is_empty() && shelf.unnamed == 0 {
         return Ok(0);
     }
 

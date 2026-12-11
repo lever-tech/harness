@@ -2,15 +2,16 @@
 use lh_core::record::InputOrigin;
 use lh_daemon::{
     actor::Mail,
-    registry::{Post, Registry},
+    registry::{Post, Registry, scan},
     sessions::{Host, LIVE_BUDGET, Options},
 };
 use lh_host::clock::Clock;
 use lh_session::machine::settings::SettingsChange;
 use lh_session::{
     machine::Input,
-    protocol::{Event, Glance},
+    protocol::{Down, Event, Glance},
     record::{Outcome, Record},
+    roster::{Attention, Brief},
 };
 use lh_testkit::{
     Captured, Peer, body, chat, default_shell, events, merge_profile, profile, response, sh,
@@ -88,6 +89,72 @@ impl Running {
             origin: InputOrigin::View,
         }));
         events
+    }
+
+    /// Creates the root `id` as a client asked, attended when a person is
+    /// at that client, and follows it.
+    fn root(&self, id: &str, attended: bool) -> Receiver<Event> {
+        let (reply, made) = mpsc::channel();
+        self.inbox
+            .send(Post::Create {
+                tree: Some((false, attended)),
+                directory: None,
+                id: Some(id.into()),
+                profile: "parent".into(),
+                shells: Vec::new(),
+                reply: reply.into(),
+                model: None,
+            })
+            .unwrap();
+        assert_eq!(made.recv_timeout(lh_testkit::HANG).unwrap().unwrap(), id);
+
+        let (view, events) = mpsc::sync_channel(256);
+        self.inbox
+            .send(Post::Mail {
+                id: id.into(),
+                mail: Mail::Subscribe {
+                    after: None,
+                    view: view.into(),
+                },
+            })
+            .unwrap();
+        events
+    }
+
+    /// Says `text` to the session `id`, as a client nobody is at does.
+    fn say(&self, id: &str, key: u64, text: &str) {
+        let (sender, taken) = mpsc::channel();
+        self.inbox
+            .send(Post::Mail {
+                id: id.into(),
+                mail: Mail::Submit {
+                    input: Input::Prompt {
+                        own: None,
+                        attended: false,
+                        grant: None,
+                        client: "0123456789abcdef".into(),
+                        key,
+                        text: text.into(),
+                        files: Vec::new(),
+                        origin: InputOrigin::View,
+                    },
+                    load: Vec::new(),
+                    attached: Vec::new(),
+                    taken: sender.into(),
+                    uploads: Vec::new(),
+                    mark: 0,
+                },
+            })
+            .unwrap();
+        taken.recv_timeout(lh_testkit::HANG).unwrap().unwrap();
+    }
+
+    /// Follows the list: what the owner says of each session as it changes.
+    fn follow(&self) -> Receiver<Down> {
+        let (sender, list) = mpsc::channel();
+        self.inbox.send(Post::Watch(sender.into())).unwrap();
+
+        list
     }
 
     /// Starts the parent as `Up::Create` asks, without prompting it.
@@ -595,6 +662,86 @@ fn shell_dirs(running: &Running) -> BTreeMap<String, Option<PathBuf>> {
     let placed = |shell: &lh_core::argv::Shell| (shell.name.clone(), shell.cwd.clone());
 
     (shells.iter()).map(placed).collect()
+}
+
+/// How a session's turn is worth telling a person about, out of the list.
+fn attention(briefs: &[Brief], id: &str) -> Attention {
+    let brief = briefs
+        .iter()
+        .find(|brief| brief.id == id)
+        .unwrap_or_else(|| panic!("no brief for {id}"));
+
+    brief.attention()
+}
+
+/// The list's last word on each of `ids`, once each has ended a turn and
+/// nothing runs in it.
+fn settled(list: &Receiver<Down>, ids: &[&str]) -> Vec<Brief> {
+    let mut last: BTreeMap<String, Brief> = BTreeMap::new();
+    let done = |last: &BTreeMap<String, Brief>| {
+        ids.iter().all(|id| {
+            last.get(*id)
+                .is_some_and(|brief| brief.phase.is_none() && brief.ended.is_some())
+        })
+    };
+
+    while !done(&last) {
+        if let Down::Briefs { briefs } = list.recv_timeout(lh_testkit::HANG).unwrap() {
+            for brief in briefs {
+                last.insert(brief.id.clone(), brief);
+            }
+        }
+    }
+
+    (ids.iter()).map(|id| last.remove(*id).unwrap()).collect()
+}
+
+#[test]
+fn a_roots_attendance_outlives_the_owner_that_began_it() {
+    let root = tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {"parent": profile("model", &peer.url)}}),
+    );
+
+    // Two roots of the same profile: one a person's client began, one a
+    // headless client began, each finishing a turn nobody watched.
+    let running = Running::new(root.path(), &config);
+    let list = running.follow();
+    let here = running.root("here", true);
+    let tool = running.root("tool", false);
+    running.say("here", 1, "go");
+    running.say("tool", 1, "go");
+    wait_completed(&here);
+    wait_completed(&tool);
+
+    let listed = settled(&list, &["here", "tool"]);
+    assert_eq!(attention(&listed, "here"), Attention::Unseen);
+    assert_eq!(attention(&listed, "tool"), Attention::Idle);
+    drop(running);
+
+    // What each began with is in its log, so a new owner reads it and says
+    // the same of their ends.
+    let running = Running::new(root.path(), &config);
+    let list = running.follow();
+    assert_eq!(scan::scan(root.path(), &running.inbox).found, 2);
+    let listed = settled(&list, &["here", "tool"]);
+    assert_eq!(attention(&listed, "here"), Attention::Unseen);
+    assert_eq!(attention(&listed, "tool"), Attention::Idle);
+    drop(running);
+
+    // A `.brief` cache written by that owner says it too.
+    let running = Running::new(root.path(), &config);
+    let list = running.follow();
+    assert_eq!(scan::scan(root.path(), &running.inbox).found, 2);
+    let listed = settled(&list, &["here", "tool"]);
+    assert_eq!(attention(&listed, "here"), Attention::Unseen);
+    assert_eq!(attention(&listed, "tool"), Attention::Idle);
+
+    drop(running);
+    assert_eq!(peer.finish().len(), 2);
 }
 
 #[test]
