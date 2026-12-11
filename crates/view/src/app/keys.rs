@@ -669,10 +669,11 @@ impl App {
 }
 
 /// The keys the draft reads as motion in its rows: the arrows, and the Ctrl+P
-/// and Ctrl+N that stand for them.
+/// and Ctrl+N that stand for them. A Ctrl or Alt arrow is a command of its own
+/// and never the draft's.
 fn vertical(key: &Key) -> bool {
     match key.code {
-        Code::Up | Code::Down => true,
+        Code::Up | Code::Down => !key.control && !key.alt,
         Code::Char('p' | 'n') => key.control && !key.alt,
         _ => false,
     }
