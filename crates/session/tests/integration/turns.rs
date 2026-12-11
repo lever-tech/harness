@@ -433,26 +433,38 @@ fn a_stopped_turn_gives_queued_prompts_back_and_a_prompt_is_taken_once() {
     assert!(session.machine.fault().is_none());
 }
 
-/// A prompt taken back after the turn took it ends the turn: the person asked
-/// for an answer they no longer want, and nothing of it is answered. Waiting
-/// ones still go back as they did, and a prompt no turn has is nothing.
+/// A prompt taken back after the turn took it takes nothing away: a withdraw
+/// names what still waits, and a view that shows an old queue must end no
+/// turn by it. The turn ends by the stop, whoever sends it.
 #[test]
-fn a_prompt_taken_back_after_its_turn_took_it_ends_the_turn() {
+fn a_prompt_taken_back_after_its_turn_took_it_takes_nothing_away() {
     let mut session = Session::new(auto());
 
     session.prompt("task");
     let request = session.request();
     session.effects.clear();
 
-    // The turn took the prompt: ending it is what taking the prompt back does.
+    // The turn took the prompt: no queue holds it, and the view that still
+    // names it ends nothing.
     session.feed(Input::Withdraw { inputs: vec![1] });
     assert!(
-        session.has(|effect| matches!(effect, Effect::Abort { id } if *id == request)),
-        "the request the prompt began is aborted"
+        !session.has(|effect| matches!(effect, Effect::Abort { .. })),
+        "a stale view's withdraw ends no turn"
     );
     assert!(
         !session.has(|effect| matches!(effect, Effect::Append(record) if matches!(**record, Record::Withdrawn { .. }))),
         "nothing of it waits, so nothing is withdrawn"
+    );
+    assert!(
+        session.machine.status(session.now().at).is_some(),
+        "the turn is still the session's to end"
+    );
+
+    // The stop is what ends it, and the request it began is aborted.
+    session.feed(Input::Stop);
+    assert!(
+        session.has(|effect| matches!(effect, Effect::Abort { id } if *id == request)),
+        "the request the turn began is aborted"
     );
 
     session.feed(Input::Replied {
