@@ -114,7 +114,7 @@ fn another_session_is_shown_and_each_keeps_its_draft() {
         session: "root".into(),
         text: "for the first".into(),
         caret: 13,
-        revision: 1,
+        from: 0,
     });
     assert_eq!(choose(&mut app, "other"), [saved, subscribe("other")]);
     assert_eq!(app.focus(), Focus::Composer);
@@ -130,7 +130,7 @@ fn another_session_is_shown_and_each_keeps_its_draft() {
         session: "other".into(),
         text: "for the second".into(),
         caret: 14,
-        revision: 1,
+        from: 0,
     });
     assert_eq!(press(&mut app, control('o')), [saved]);
     assert!(text(&mut app).contains("for the first"));
@@ -468,7 +468,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
         session: "root".into(),
         text: "kept".into(),
         caret: 4,
-        revision: 1,
+        from: 0,
     });
     let sent = asked(app.handle(Occurrence::Down(made), 0));
     assert_eq!(sent, [saved, subscribe("copy")]);
