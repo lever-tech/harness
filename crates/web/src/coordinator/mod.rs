@@ -219,10 +219,11 @@ pub struct Coordinator {
     submitted: bool,
     refused: Option<Refused>,
     returned: Option<Returned>,
-    /// The session and point this page asked to go back to before, and the
-    /// prompt that stood there: given back to the draft once the session
-    /// went back to that point.
-    rewinding: Option<(String, Seq, String)>,
+    /// The tag of this page's ask to go back before a point of a session's
+    /// timeline, that session and the point, and the prompt that stood there:
+    /// given back to the draft once the session went back to that point, and
+    /// let go where the ask failed.
+    rewinding: Option<(u64, String, Seq, String)>,
     /// Per-session staged and in-flight uploads, shared with the terminal view.
     tray: lh_view::attachments::Tray,
     /// The tag the next answer carries for the file a page is to upload.

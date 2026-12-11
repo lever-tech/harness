@@ -5,7 +5,7 @@
 //! follows from the state it holds, never from what a page says the owner
 //! should hear.
 
-use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror};
+use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror, commands::point_at};
 use crate::{action::ReviewWay, blocks, state::Refused};
 use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
 use lh_session::{
@@ -415,9 +415,15 @@ impl Coordinator {
 
     /// Goes back to before the prompt `block` names, once the person
     /// confirms: the control the transcript draws on a prompt of this
-    /// session.
+    /// session. A click that is no longer the control's says why it did
+    /// nothing, rather than nothing at all.
     pub(super) fn rewind_block(&mut self, session: &str, block: &str) {
-        if self.selected.as_deref() != Some(session) || !self.ready() {
+        if self.selected.as_deref() != Some(session) {
+            self.notice = Some("not rewound: that is not the session on screen".into());
+            return;
+        }
+        if !self.ready() {
+            self.notice = Some("not rewound: there is no connection".into());
             return;
         }
         if self.current_mirror().status.is_some() {
@@ -431,18 +437,22 @@ impl Coordinator {
             self.notice = Some("not rewound: that is not a prompt".into());
             return;
         };
-        let timeline = self.current_mirror().history().timeline();
-        let text = timeline
-            .points()
-            .iter()
-            .find(|point| point.to == to)
-            .and_then(lh_view::point_before);
-        let Some(text) = text else {
-            self.notice = Some("not rewound: that is no point of the session shown".into());
-            return;
+        // What stands at the point before the prompt is what the confirmation
+        // says: the person's own words, or what a call asks for. A branch end
+        // stands before nothing, and the confirmation says that too.
+        let text = {
+            let timeline = self.current_mirror().history().timeline();
+            point_at(timeline, to).map(|at| lh_view::point_before(&timeline.points()[at]))
+        };
+        let text = match text {
+            Ok(text) => text,
+            Err(why) => {
+                self.notice = Some(why.into());
+                return;
+            }
         };
 
-        self.rewind_confirm(session, to, Some(&text));
+        self.rewind_confirm(session, to, text.as_deref());
     }
 
     /// Asks the session to go on with the turn that failed or was stopped,

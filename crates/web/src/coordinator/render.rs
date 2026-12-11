@@ -7,10 +7,10 @@
 //! when an answer is too large, oldest first, so that what is happening now
 //! is what a page is told.
 
-use super::{Asking, Connection, Coordinator};
+use super::{Asking, Connection, Coordinator, commands::point_at};
 use crate::{
     abi::ANSWER_MOST,
-    blocks::{name, project},
+    blocks::{BLOCKS_MOST, name, project},
     state::{
         Answer, AttachmentOut, BlockOut, FileOut, LimitsOut, PendingOut, PhaseOut, QuestionOut,
         RetryOut, Row, SettingOut, SettingsOut, ShellOut, State,
@@ -100,19 +100,41 @@ impl Coordinator {
     }
 
     /// Whether nothing typed would go on with the session as it stands now,
-    /// on this connection: nothing runs, no prompt of this page's is in
-    /// flight, and the owner's runtime reports `can_continue`.
+    /// on this connection: nothing of this page's is in flight, and the
+    /// owner's runtime reports `can_continue`.
+    ///
+    /// That report is the owner's own verdict, and it says what the two
+    /// checks the terminal keeps elsewhere would say: it is the machine's
+    /// idle and resumable at once, and a window that has said nothing of
+    /// itself has no runtime to report it. A page that lagged the owner by a
+    /// round trip sends a go-on the owner refuses, as the terminal does.
     pub(super) fn can_continue(&self) -> bool {
-        let Some(hot) = self.current() else {
-            return false;
-        };
-        let mirror = &hot.mirror;
-
         self.connection == Connection::Online
-            && hot.mirror.head().is_some()
-            && mirror.status.is_none()
             && self.pending().is_none()
-            && mirror.runtime.can_continue
+            && self.current_mirror().runtime.can_continue
+    }
+
+    /// The prompts of the transcript whose going back changes something: the
+    /// rows that draw the way back to the point before them, on the one rule
+    /// the palette's own rows keep. A turn at work or a window that has said
+    /// nothing draws none: a control that is no way back is no control.
+    fn rewindable(&self) -> Vec<String> {
+        if !self.ready() || self.current_mirror().status.is_some() {
+            return Vec::new();
+        }
+        let timeline = self.current_mirror().history().timeline();
+        let ids = (timeline.points().iter().enumerate())
+            .filter(|(at, point)| {
+                point.prompt().is_some() && point_at(timeline, point.to) == Ok(*at)
+            })
+            .filter_map(|(_, point)| Some(format!("{}:user", point.to.checked_add(1)?)));
+        // A page draws the newest blocks and no older one: a prompt past them
+        // is no row this list is read for, and the state says no more than
+        // the blocks it is sent beside can use.
+        let ids: Vec<String> = ids.collect();
+        let past = ids.len().saturating_sub(BLOCKS_MOST);
+
+        (ids.into_iter()).skip(past).collect()
     }
 
     /// Every approval waiting beneath the session on screen, in the order
@@ -611,6 +633,7 @@ impl Coordinator {
             recovered: self.recovered.clone(),
             blocks,
             meta: self.meta(),
+            rewindable: self.rewindable(),
             zoom: self.zoom.name(),
             settings: self.settings(),
             attachments: self.attachments(),

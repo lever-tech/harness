@@ -98,6 +98,9 @@ impl Coordinator {
         self.loadable_profile = None;
         self.asking = None;
         self.warming_tag = None;
+        // A jump the owner took but did not write is one nothing here can
+        // settle: the page waits on it no longer.
+        self.rewinding = None;
         self.review_focus = None;
         self.tray.lost();
         self.blocks_dirty = true;
@@ -391,6 +394,11 @@ impl Coordinator {
         if self.refused_prompt(tag, &error) {
             return;
         }
+
+        // A jump the owner did not take is no jump this page waits on: the
+        // prompt at that point stays where it was, and a rewind of another
+        // client's to the same one puts nothing in this page's draft.
+        self.rewinding.take_if(|(asked, _, _, _)| *asked == tag);
 
         let why = error_words(&error);
         self.notice = Some(match making {
