@@ -177,15 +177,22 @@ fn the_timeline_lists_the_points_and_going_back_sends_one() {
     timeline(&mut app);
     assert!(border(&mut app).starts_with("─ timeline ─"));
     let rows = listed(&mut app);
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(rows[0].contains("one"), "{rows:?}");
     assert!(rows[1].contains("two"), "{rows:?}");
+    assert!(rows[2].starts_with("      end"), "{rows:?}");
+    assert!(rows[2].ends_with("now"), "{rows:?}");
 
-    // The cursor opens on the point the conversation stands at, and the
-    // point before the first prompt is one step up from it.
-    assert!(rows[1].ends_with("now"), "{rows:?}");
+    // The cursor opens on the end of the branch, which is where the
+    // conversation is: going there sends nothing.
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("already here"));
+
+    // The prompt before it is one step up from it, and going there is going
+    // back before that prompt.
+    timeline(&mut app);
     press(&mut app, Key::new(Code::Up));
-    assert_eq!(enter(&mut app), rewind(1, 0));
+    assert_eq!(enter(&mut app), rewind(1, 4));
     assert_eq!(app.focus(), Focus::Composer);
 
     // The prompt comes back when the session has gone back, not before.
@@ -203,6 +210,37 @@ fn the_timeline_lists_the_points_and_going_back_sends_one() {
     assert!(enter(&mut app).is_empty());
     assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("already here"));
+}
+
+#[test]
+fn a_state_between_points_opens_on_the_point_before_it_and_goes_nowhere() {
+    // A rewind into the middle of a turn: the conversation stands at a state
+    // no point does, and the point before it is the one the way ends at.
+    let mut app = talked();
+    app.handle(
+        recorded(8, serde_json::json!({"type": "rewind", "to": 1})),
+        0,
+    );
+
+    timeline(&mut app);
+    let rows = listed(&mut app);
+    assert_eq!(rows, ["▸ one"], "{rows:?}");
+
+    // The cursor opens on the point before the state, and no row says the
+    // conversation is on it: going to it would change the conversation.
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("already here"));
+
+    // The branches it holds are still there to open, and where the last one
+    // ended is a point to go to.
+    timeline(&mut app);
+    press(&mut app, Key::new(Code::Right));
+    press(&mut app, Key::new(Code::Down));
+    press(&mut app, Key::new(Code::Right));
+    press(&mut app, Key::new(Code::Down));
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(pointed(&enter(&mut app)), Some(6));
 }
 
 /// A conversation that went two ways: `one`, `two`, and back to before `two`
@@ -238,23 +276,27 @@ fn the_timeline_hangs_each_branch_under_the_point_it_was_sent_from() {
     // branch it was sent from hangs under the point before it. The branch
     // the rewind left is closed, and its end with it.
     let rows = listed(&mut app);
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows.len(), 4, "{rows:?}");
     assert_eq!(rows[0], "▾ one");
     assert_eq!(rows[1], "  ▸ two");
-    assert!(rows[2].starts_with("    another"), "{rows:?}");
-    assert!(rows[2].ends_with("now"), "{rows:?}");
+    assert_eq!(rows[2], "  ▾ another");
+    assert!(rows[3].starts_with("      end"), "{rows:?}");
+    assert!(rows[3].ends_with("now"), "{rows:?}");
 
-    // Up to the branch, and in under it: what it holds stands under it.
+    // Up to the branch the rewind left, and in under it: what it holds
+    // stands under it, its own end with it.
+    press(&mut app, Key::new(Code::Up));
     press(&mut app, Key::new(Code::Up));
     press(&mut app, Key::new(Code::Right));
     let rows = listed(&mut app);
-    assert!(rows.iter().any(|row| row == "  ▾ two"), "{rows:?}");
-    let end = (rows.iter()).position(|row| row.starts_with("      end"));
-    assert!(end.is_some(), "{rows:?}");
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert_eq!(rows[1], "  ▾ two");
+    assert!(rows[2].starts_with("      end"), "{rows:?}");
+    assert!(!rows[2].ends_with("now"), "{rows:?}");
 
-    // Its end is a point of its own, and going there is going back to it.
+    // That end is a point of its own, and going there is going back to it.
     press(&mut app, Key::new(Code::Down));
-    assert_eq!(pointed(&enter(&mut app)), Some(7));
+    assert_eq!(pointed(&enter(&mut app)), Some(6));
 }
 
 #[test]
@@ -263,6 +305,7 @@ fn a_prompt_that_does_not_fit_a_draft_already_begun_is_in_recall() {
     kind(&mut app, "kept");
 
     timeline(&mut app);
+    press(&mut app, Key::new(Code::Up));
     press(&mut app, Key::new(Code::Up));
     assert_eq!(rewind(1, 0), enter(&mut app));
 
@@ -315,9 +358,11 @@ fn a_timeline_at_work_is_refused_and_one_with_no_prompt_is_not_offered() {
 
     timeline(&mut app);
     let rows = listed(&mut app);
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
 
-    // Up from the point the conversation stands at, to the earliest.
+    // Up from the end the conversation is in, past the newest prompt, to the
+    // earliest.
+    press(&mut app, Key::new(Code::Up));
     press(&mut app, Key::new(Code::Up));
     assert_eq!(pointed(&enter(&mut app)), Some(0));
 

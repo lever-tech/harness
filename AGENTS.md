@@ -23,6 +23,7 @@
 - History holds what was said and done. Lifecycle chatter goes nowhere, transient feedback goes to the status line and expires.
 - A client renders what the runtime states. It does not invent a phase, a clock or a history.
 - A menu grows up from its query, and the cursor opens on the row against it: the first command, the best match, the setting the session has now. The arrows read upward from there. A tree's roots read upward like any menu's list, the first of them against the query; what a branch holds hangs under it, and every branch opens closed.
+- A timeline reads as the chat does, oldest first, with the path to where the conversation stands open.
 
 ## Style
 
