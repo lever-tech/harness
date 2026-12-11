@@ -177,6 +177,51 @@ impl Drop for Peer {
         }
     }
 }
+/// A loopback address that refuses every connection, and that nobody else can
+/// answer on: the port is held by a socket that never listens. A listener
+/// dropped and left free is not that: the next socket to bind may take the
+/// port and answer, which is what a test asking for a failure to connect must
+/// never race.
+pub struct Refused {
+    /// What holds the port: given up with the address.
+    _held: std::os::fd::OwnedFd,
+    url: String,
+}
+impl Refused {
+    /// Binds a port on the loopback address, and never listens on it. What
+    /// connects is refused, as it is by a port nothing was bound to.
+    pub fn open() -> Self {
+        use std::{io::Error, mem, os::fd::FromRawFd};
+        // SAFETY: a stream socket of this process's own, taken into a
+        // descriptor that closes it when the address goes; bind and
+        // getsockname write only the address they are given.
+        unsafe {
+            let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(socket >= 0, "{}", Error::last_os_error());
+            let held = std::os::fd::OwnedFd::from_raw_fd(socket);
+
+            let mut address: libc::sockaddr_in = mem::zeroed();
+            address.sin_family = libc::AF_INET as _;
+            address.sin_addr.s_addr = libc::INADDR_LOOPBACK.to_be();
+            let mut length = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let pointed = (&raw mut address).cast();
+
+            let bound = libc::bind(socket, pointed, length);
+            assert_eq!(bound, 0, "{}", Error::last_os_error());
+            let named = libc::getsockname(socket, pointed, &mut length);
+            assert_eq!(named, 0, "{}", Error::last_os_error());
+
+            Self {
+                _held: held,
+                url: format!("http://127.0.0.1:{}", u16::from_be(address.sin_port)),
+            }
+        }
+    }
+    /// The address to send a request to, which never leaves.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
 pub fn accept(listener: &TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let mut taken = None;
