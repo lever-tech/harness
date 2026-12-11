@@ -1151,7 +1151,7 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait('document.getElementById("stop").hidden && document.getElementById("phase").hidden');
   assert.equal(requests(),4);
   await checkDraftBounds(mobile);
-  await checkLocalRecovery(mobile, owner);
+  await checkLocalRecovery(mobile, owner, viaProxy);
   await mobile.close();
   assert.equal(requests(),19);
 
@@ -1196,7 +1196,8 @@ async function checkDraftBounds(page) {
     'an accepted paste is the browser\'s to insert, not the page\'s');
   await fill(page, 'draft', '');
 
-  // Seed saved sessions so the roster remains a way back to every draft.
+  // Seed saved sessions so the roster stays a list with more than one way
+  // back in it.
   for (let index = 0; index < 15; index += 1) {
     await page.click('#back');
     await createSession(page);
@@ -1207,39 +1208,18 @@ async function checkDraftBounds(page) {
   }
   const ids = await page.js(`Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session)`);
   assert.equal(ids.length, 17);
-  const choose = async id => {
-    await page.click('#back');
-    const selector = `${roster}[data-session=${JSON.stringify(id)}]`;
-    await page.click(selector);
-    await page.wait(`document.querySelector(${JSON.stringify(selector)}).getAttribute('aria-current') === 'true'`);
-  };
-  for (const id of ids.slice(0,16)) {
-    await choose(id);
-    await fill(page, 'draft', 'Unsent ' + id);
-    assert.equal(await page.js('document.getElementById("draft").value'), 'Unsent ' + id);
-  }
-  await choose(ids[16]);
-  await page.wait(contains('draft-limit', '16 sessions hold drafts.'));
-  assert.equal(await page.js('document.getElementById("draft").readOnly'), true);
-  await choose(ids[0]);
-  assert.equal(await page.js('document.getElementById("draft").value'), 'Unsent ' + ids[0]);
-  await fill(page, 'draft', '');
-  await choose(ids[16]);
-  assert.equal(await page.js('document.getElementById("draft").readOnly'), false);
-  await fill(page, 'draft', 'A freed slot');
-  assert.equal(await page.js('document.getElementById("draft").value'), 'A freed slot');
 }
 
-// A session that leaves the list takes its row, not its draft: the text is
-// held in the page under the id it had, and comes back with it. A deleted
-// session has no id to return to, so its text is the person's to copy or
-// discard, and a session nothing was sent to has no row and still a way back.
-async function checkLocalRecovery(page, owner) {
-  const heldText = `document.querySelector('#recovery-items [data-kind="draft"] .held-text')?.textContent ?? null`;
-  const heldSession = `document.querySelector('#recovery-items [data-kind="draft"] .held-session')?.textContent ?? null`;
-  const openShown = `document.querySelectorAll('#recovery-items [data-kind="draft"] button[data-act=open]:not([hidden])').length`;
+// A draft is the owner's, kept beside that session's log: what is typed here
+// is there in another document, and a session put away and brought back has
+// it. A session deleted has no log to come back to, so nothing of it is held,
+// and a session nothing was sent to is not made yet: its text is the page's
+// own, held under the new-session row until its first send makes the session.
+async function checkLocalRecovery(page, owner, viaProxy) {
   const listed = id => `document.querySelector(${JSON.stringify(roster + '[data-session=' + JSON.stringify(id) + ']')})`;
   const ids = await page.js(`Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session)`);
+  assert.ok(ids.length >= 2, 'the seeded sessions are the list');
+
   const back = async () => {
     if (await page.js(view('conversation'))) await page.click('#back');
   };
@@ -1248,56 +1228,55 @@ async function checkLocalRecovery(page, owner) {
     await page.click(`${roster}[data-session=${JSON.stringify(id)}]`);
     await page.wait(`${active}?.dataset.session === ${JSON.stringify(id)}`);
   };
-  const seeded = [];
+  const [kept, gone] = ids;
+  const keptName = await page.js(`document.querySelector('#roster .row[data-session="${kept}"] .title').textContent`);
+  const keptDraft = 'a draft the owner keeps';
 
-  for (const id of ids) {
-    await choose(id);
+  // Typed here, kept there: another document of the same session is told the
+  // text without a word of it being typed in it.
+  await choose(kept);
+  await fill(page, 'draft', keptDraft);
+  await choose(gone);
 
-    const value = await page.js('document.getElementById("draft").value');
+  const twin = await viaProxy();
+  await twin.wait(online);
+  await twin.wait(`document.querySelector(${JSON.stringify(roster)})`);
+  await twin.click('#back');
+  await twin.wait(`${view('roster')} && ${visible('sidebar')}`);
+  await twin.click(`${roster}[data-session=${JSON.stringify(kept)}]`);
+  await twin.wait(`document.getElementById('draft').value === ${JSON.stringify(keptDraft)}`);
+  assert.equal(await twin.js(`document.title.includes(${JSON.stringify(keptName)})`), true,
+    'a draft is the session\'s own, and a page that never typed it is told it');
+  await twin.close();
 
-    if (value !== '') seeded.push({ id, value });
-  }
+  // Put away: its row leaves the list and its draft goes with the session,
+  // which the page keeps nothing of: the text comes back from the owner.
+  await choose(kept);
+  await owner('archive', kept);
+  await page.wait(`${view('roster')} && !${listed(kept)}`);
+  assert.equal(await page.js(visible('recovery')), false,
+    'a session put away holds no text of its own: the owner has it');
+  await owner('restore', kept);
+  await page.wait(listed(kept));
+  await choose(kept);
+  await page.wait(`document.getElementById('draft').value === ${JSON.stringify(keptDraft)}`);
 
-  assert.ok(seeded.length >= 2, 'the drafts above are still in their sessions');
-
-  const [kept, gone] = seeded;
-
-  // Put away: out of the list and back with the draft it had, under the name
-  // it was listed by.
-  await choose(kept.id);
-  const keptName = await page.js(`document.querySelector('#roster .row[data-session="${kept.id}"] .title').textContent`);
-  await owner('archive', kept.id);
-  await page.wait(`${view('roster')} && ${visible('recovery')}`);
-  assert.equal(await page.js(heldSession), keptName, 'the held draft says which session it was');
-  assert.equal(await page.js(heldText), kept.value);
-  assert.equal(await page.js(openShown), 0, 'a session the list does not hold is none to open');
-  await owner('restore', kept.id);
-  await page.wait(listed(kept.id));
-  await choose(kept.id);
-  assert.equal(await page.js('document.getElementById("draft").value'), kept.value);
-
-  // Deleted: no id to return to, and the text is still the person's.
-  await choose(gone.id);
-  await owner('delete', gone.id);
-  await page.wait(`${view('roster')} && ${visible('recovery')}`);
-  assert.equal(await page.js(heldText), gone.value);
-  assert.equal(await page.js(openShown), 0);
-  await page.click('#recovery-items [data-kind="draft"] button[data-act=copy]');
-  await page.wait(`/(copied|selected)/i.test(document.getElementById('transport').textContent)`);
-  await page.click('#recovery-items [data-kind="draft"] button[data-act=discard]');
-  await page.wait(`!${visible('recovery')}`);
+  // Deleted: no log to come back to, and nothing held for it.
+  await choose(gone);
+  await fill(page, 'draft', 'a draft a deletion takes with it');
+  await owner('delete', gone);
+  await page.wait(`${view('roster')} && !${listed(gone)}`);
+  assert.equal(await page.js(visible('recovery')), false,
+    'a session deleted takes its draft with it, and no text is held here for it');
 
   // A session nothing was sent to is not made yet: its draft is the
-  // new-session row's, held there and no text to recover.
+  // new-session row's, kept by the page itself, and no text to recover.
   await back();
   await createSession(page);
   await fill(page, 'draft', 'Created but not sent');
   await page.wait(enable('send'));
   await page.click('#back');
   assert.equal(await page.js(visible('recovery')), false, 'a draft for a session not made yet is held by its row');
-  await choose(kept.id);
-  assert.equal(await page.js('document.getElementById("draft").value'), kept.value);
-  await back();
   await createSession(page);
   await page.wait(`document.getElementById('draft').value === 'Created but not sent'`);
   await fill(page, 'draft', '');
@@ -1986,6 +1965,13 @@ try {
       next: ids[(at + 1) % ids.length]};
   })()`).then(pair => pair.now === pair.next), true, 'Alt+] opens the session after this one');
   await wide.press('[', 1, 'BracketLeft');
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(before)}`);
+
+  // The terminal's two chords for that step are the page's as well: one hand
+  // moving between the two clients keeps what it learned in either.
+  await wide.press('.', 1, 'Period');
+  await wide.wait(`${active}?.dataset.session !== ${JSON.stringify(before)}`);
+  await wide.press(',', 1, 'Comma');
   await wide.wait(`${active}?.dataset.session === ${JSON.stringify(before)}`);
 
   // Alt+arrow is the same step from anywhere, the composer included: another
