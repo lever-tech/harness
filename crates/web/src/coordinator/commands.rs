@@ -751,9 +751,11 @@ fn cut(text: &str, most: usize) -> String {
 /// that is. The palette's rows and the transcript's control keep one rule, so
 /// that neither offers a jump the other refuses.
 ///
-/// Two points can share a state: where a prompt was sent from, the end of the
-/// branch it went on with stands at the same one. Going there is one jump,
-/// and any of them makes it.
+/// Every point that names the state is asked, not the first of them alone.
+/// That is defensive: no log written today gives two points one `to` — a
+/// prompt sent where a branch ended takes that end's row rather than standing
+/// beside it — and the walk is what keeps a jump open where one was written
+/// that did.
 pub(super) fn point_at(timeline: &Timeline, to: Seq) -> Result<usize, &'static str> {
     let mut why = "not rewound: that is no point of the session shown";
 

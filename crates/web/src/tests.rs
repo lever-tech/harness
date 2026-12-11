@@ -5829,6 +5829,34 @@ fn the_timeline_gives_up_its_oldest_rows_first() {
 }
 
 #[test]
+fn the_way_back_is_named_for_the_newest_prompts_a_page_can_draw() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    page.down(&record(0, started(1)));
+    for at in 1..=300u64 {
+        page.down(&record(at, told(&format!("prompt {at}"))));
+    }
+
+    let answer = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    let listed = answer["state"]["rewindable"]
+        .as_array()
+        .cloned()
+        .expect("the prompts a page draws a way back from");
+    let ids: Vec<&str> = listed
+        .iter()
+        .map(|id| id.as_str().unwrap_or_default())
+        .collect();
+
+    // A page draws the newest blocks and no older one, so the state names the
+    // prompts of those and gives up the oldest of them: a list longer than the
+    // blocks beside it would be a list nothing draws.
+    assert_eq!(ids.len(), crate::blocks::BLOCKS_MOST);
+    assert_eq!(ids.first(), Some(&"45:user"));
+    assert_eq!(ids.last(), Some(&"300:user"));
+    assert!(!ids.contains(&"44:user"));
+}
+
+#[test]
 fn the_timeline_keeps_the_rows_nearest_where_the_conversation_went_back_to() {
     let mut page = Page::new();
     reach_head(&mut page, Glance::default(), None);
