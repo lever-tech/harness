@@ -294,6 +294,9 @@ pub fn mailbox() -> (Handle, Receiver<Mail>) {
 #[derive(Clone, Debug)]
 pub struct Report {
     pub glance: Glance,
+    /// A person is at its client: what its tree's `attended` says, and so
+    /// whether its turn ending is news. See `roster::Brief::attended`.
+    pub attended: bool,
     /// The automatic compaction trigger, not the hard request limit.
     pub context_tokens: Option<u64>,
     /// The owner's input count against that trigger. A log-only report has
@@ -328,7 +331,7 @@ const BRIEF_LIMIT: usize = crate::log::RECORD_LIMIT + 64 * 1024;
 /// What a `.brief` holds: one more each time what it holds changes, so
 /// that a cache written before is read as stale and replayed rather than
 /// taken without what it lacks.
-const BRIEF_SHAPE: u32 = 1;
+const BRIEF_SHAPE: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct BriefKey {
@@ -346,6 +349,7 @@ struct BriefCache {
     #[serde(flatten)]
     key: BriefKey,
     glance: Glance,
+    attended: bool,
     ended: Option<Ended>,
     answer: Option<String>,
 }
@@ -384,6 +388,7 @@ fn read_brief(dir: &Directory, expected: BriefKey) -> Option<Report> {
 
     Some(Report {
         glance: cached.glance,
+        attended: cached.attended,
         context_tokens: None,
         context_used: None,
         phase: None,
@@ -408,6 +413,7 @@ fn write_brief(dir: &Directory, key: BriefKey, report: &Report) {
     let cache = BriefCache {
         key,
         glance: report.glance.clone(),
+        attended: report.attended,
         ended: report.ended.clone(),
         answer: report.answer.as_deref().map(str::to_owned),
     };
@@ -428,6 +434,7 @@ impl Report {
         Brief {
             id: id.to_owned(),
             saved: self.saved,
+            attended: self.attended,
             name: glance.name.clone(),
             opening: glance.opening.clone(),
             profile: glance.profile.clone(),
@@ -465,6 +472,9 @@ impl Report {
 
         let report = Self {
             glance: state.glance().clone(),
+            // What the log's grant says a person is at its client: recorded
+            // when the session began, and by any attended prompt since.
+            attended: state.grant().is_some_and(|grant| grant.tree.attended),
             context_tokens: None,
             context_used: None,
             phase: None,
@@ -1326,6 +1336,7 @@ impl<W: Workers> Actor<W> {
 
         watcher(Report {
             glance: self.glance(),
+            attended: state.grant().is_some_and(|grant| grant.tree.attended),
             context_tokens: self.machine.compaction_threshold(),
             context_used: self.machine.compaction_context(),
             phase,

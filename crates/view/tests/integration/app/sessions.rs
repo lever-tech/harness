@@ -11,6 +11,7 @@ pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
     Brief {
         id: id.into(),
         saved: true,
+        attended: true,
         name: None,
         opening: None,
         profile: "p".into(),
