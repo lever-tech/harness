@@ -671,6 +671,52 @@ fn a_created_draft_opens_before_it_is_saved_in_the_roster() {
     assert_eq!(answer["state"]["ready"], json!(true));
 }
 
+/// A page with nothing open types its first prompt: the session it makes
+/// takes the draft written for it, and then the prompt, before it has a
+/// record. The roster is no help here — a session with no record is no row
+/// until its brief is read — so nothing of the draft may wait on it.
+#[test]
+fn a_session_a_page_just_made_takes_the_draft_written_for_it_and_the_prompt() {
+    let mut page = online();
+    let answer = page.act(json!({"type": "create"}));
+    let tag = sent(&answer, "create")[0]["tag"].as_u64().expect("a tag");
+
+    let answer = page.down(&Down::Created {
+        tag,
+        session: "made".into(),
+    });
+    assert_eq!(answer["state"]["selected"], "made");
+
+    // The draft written with no session is that session's, saved from the
+    // empty draft the owner holds of a session with none.
+    let answer = page.act(json!({
+        "type": "draft",
+        "session": "made",
+        "text": "A single handheld prompt",
+        "caret": 24,
+        "from": 0,
+    }));
+    let draft = sent(&answer, "draft");
+    assert_eq!(draft.len(), 1);
+    assert_eq!(draft[0]["session"], "made");
+    assert_eq!(draft[0]["from"], 0, "the empty draft it is written from");
+
+    // The session is made, and has no record: it is not a row of the roster,
+    // and it takes the prompt all the same.
+    let answer = page.down(&head_of("made", 1));
+    assert_eq!(answer["state"]["ready"], json!(true));
+    let answer = page.act(json!({
+        "type": "send",
+        "session": "made",
+        "text": "A single handheld prompt",
+    }));
+    let prompt = sent(&answer, "prompt");
+    assert_eq!(prompt.len(), 1);
+    assert_eq!(prompt[0]["session"], "made");
+    assert_eq!(prompt[0]["text"], "A single handheld prompt");
+    assert_eq!(answer["submitted"], json!(true), "the draft went with it");
+}
+
 #[test]
 fn a_prompt_is_one_line_under_one_key_and_the_record_that_takes_it_settles_it() {
     let mut page = page([]);

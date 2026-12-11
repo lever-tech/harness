@@ -18,6 +18,21 @@ export function utf8Length(text) {
 }
 
 /**
+ * A new session on its way: what the page is told of the owner decides
+ * whether the session it asked for was made. The first selection after the
+ * ask is that session — the answer that carries it may be any answer, since
+ * the page answers its own saves while it works — and an owner that made
+ * nothing says so, leaving the draft the person's.
+ */
+export function makeOpening(opening, selected, creating) {
+  if (opening?.phase !== 'making') return opening;
+  if (selected !== null && selected !== undefined) return { phase: 'made', session: selected };
+  if (creating) return opening;
+
+  return null;
+}
+
+/**
  * What a prompt handed back to a session's draft becomes: the draft and
  * whether it follows what was written, or `null` where the prompt is to stay
  * where it is and the draft is not to be touched.
@@ -115,13 +130,26 @@ export class Visits {
     this.visits.delete(id);
   }
 
-  /** Keeps what the list still holds, and the draft that has no session yet. */
-  tidy(knownIds) {
+  /**
+   * Keeps what the list still holds, and the draft that has no session yet.
+   * What the list has not caught up with is kept too: a session made a
+   * moment ago is not in it until the owner's roster is read again, and what
+   * is typed for it is the page's alone until its save comes back. `kept`
+   * names the session on screen, which no list takes.
+   */
+  tidy(knownIds, kept = null) {
     const known = new Set(knownIds);
 
     for (const id of [...this.visits.keys()]) {
-      if (id === NEW_SESSION) continue;
-      if (!known.has(id)) this.visits.delete(id);
+      if (id === NEW_SESSION || id === kept) continue;
+      if (known.has(id)) continue;
+
+      const entry = this.visits.get(id);
+
+      // The owner does not hold what is written here: it is the only copy.
+      if (entry.saved !== entry.draft) continue;
+
+      this.visits.delete(id);
     }
   }
 
