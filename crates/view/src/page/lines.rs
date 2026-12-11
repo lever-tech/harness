@@ -1,5 +1,5 @@
 //! The words of each session block, borrowed from the owner's mirror.
-mod calendar;
+pub(crate) mod calendar;
 pub mod calls;
 mod format;
 mod index;
