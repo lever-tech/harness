@@ -420,16 +420,16 @@ fn unrun(reason: Option<Skip>) -> &'static str {
     }
 }
 
-/// Whether the head's one row, given `width`, cuts the request short: what is
-/// wider than the room its facts leave loses its end.
-fn clipped(called: &Called, what: &str, width: usize) -> bool {
-    let first = what
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_default();
-    let room = room(width, columns(&facts(called)));
+/// Whether the head's one row, given `width`, cuts the request short: the row
+/// it draws — a named shell's name, and the escaped text it reads — is wider
+/// than the room the facts beside it leave. What is asked beside the request
+/// is in the same row, and a call that asks for anything carries the request
+/// under its head already.
+fn clipped(called: &Called, width: usize) -> bool {
+    let (said, _) = asked_line(called);
+    let facts = Line::new(Style::Muted, &facts(called));
 
-    columns(first) > room
+    columns(&said.text()) > room(width, columns(&facts.text()))
 }
 
 /// What a call holds below its head: why policy asked, the request whole
@@ -468,8 +468,7 @@ fn pieces(called: &Called, width: usize) -> Vec<String> {
             }
             _ => {
                 let (what, extra) = agent(&args);
-                let held =
-                    !extra.is_empty() || what.contains('\n') || clipped(called, &what, width);
+                let held = !extra.is_empty() || what.contains('\n') || clipped(called, width);
 
                 held.then(|| what + &extra)
             }
@@ -478,10 +477,8 @@ fn pieces(called: &Called, width: usize) -> Vec<String> {
             let (what, extra) = request(&tool);
             let arguments =
                 matches!(&tool, Tool::Mcp(args) if args.arguments.is_some() || args.from.is_some());
-            let held = !extra.is_empty()
-                || what.contains('\n')
-                || arguments
-                || clipped(called, &what, width);
+            let held =
+                !extra.is_empty() || what.contains('\n') || arguments || clipped(called, width);
 
             held.then(|| what + &extra)
         }
