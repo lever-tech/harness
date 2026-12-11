@@ -3,16 +3,16 @@ use super::{
     daemon::{self, Owner},
     scripted::Script,
 };
-use lh_daemon::client::Connection;
+use lh_daemon::client::{self, Connection};
 use lh_host::file::{self, Directory};
 use lh_session::{
     client::Mirror,
     protocol::{Down, Up},
     record::Outcome,
-    roster::Brief,
+    roster::{Attention, Brief},
 };
-use lh_testkit::{Peer, TempDir, chat, response, tempdir};
-use std::{collections::BTreeSet, fs, path::Path, process::Output};
+use lh_testkit::{HANG, Peer, TempDir, chat, response, tempdir};
+use std::{collections::BTreeSet, fs, io::Write, path::Path, process::Output, sync::mpsc};
 
 /// Copies one real empty log to deterministic ids without changing the id generator.
 fn inventory(provider: &Peer, ids: &[&str]) -> (TempDir, Owner, Connection) {
@@ -483,6 +483,124 @@ fn fork_prints_the_id_of_a_copy_that_goes_on_alone_from_what_the_first_held() {
     let unknown = lh(&["fork", "nosuch"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(unknown.stdout.is_empty());
+}
+
+/// The list as the owner has it, each brief as the command printed it.
+fn briefs(root: &Path) -> Vec<Brief> {
+    let listed = lh_at(root, &["sessions", "--json"]);
+    lh_testkit::succeeded(&listed);
+
+    (listed.stdout.split(|byte| *byte == b'\n'))
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+
+/// How the list ranks the session `id`.
+fn standing(listed: &[Brief], id: &str) -> Attention {
+    let brief = (listed.iter())
+        .find(|brief| brief.id == id)
+        .unwrap_or_else(|| panic!("no brief for {id}"));
+
+    brief.attention()
+}
+
+/// Runs `lh` with `words` as the owner at the state directory of the daemon
+/// beside `root` has it.
+fn lh_at(root: &Path, words: &[&str]) -> Output {
+    let mut command = crate::lh(root);
+    command.args(words).args(["--state-dir", "daemon"]);
+
+    super::command::output(&mut command)
+}
+
+/// The ids of the sessions in the list, in the order it holds them.
+fn listed(root: &Path) -> Vec<String> {
+    (briefs(root).iter())
+        .map(|brief| brief.id.clone())
+        .collect()
+}
+
+#[test]
+fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
+    let root = tempdir();
+    let (started, observed) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    // The last turn is held open, so one session is at work while the
+    // commands that take many look at the list.
+    let provider = Peer::serve(3, move |request, stream| {
+        if request == 2 {
+            started.send(()).unwrap();
+            waiting.recv_timeout(HANG).unwrap();
+        }
+        stream.write_all(&response(&chat(None))).unwrap();
+    });
+    daemon::settings(root.path(), &provider);
+    let (mut owner, mut tool) = Owner::start(root.path());
+    let mut person = client::open(&owner.state.join("daemon.sock"), true).unwrap();
+
+    // Two roots: one a tool's client began, one a person's, each finishing a
+    // turn nobody watched.
+    let tool_root = daemon::create(&mut tool, false);
+    let person_root = daemon::create(&mut person, false);
+    lh_testkit::succeeded(&run(root.path(), &tool_root));
+    lh_testkit::succeeded(&run(root.path(), &person_root));
+
+    // What nobody was at ended without asking for the person.
+    let list = briefs(root.path());
+    assert_eq!(standing(&list, &tool_root), Attention::Idle);
+    assert_eq!(standing(&list, &person_root), Attention::Unseen);
+
+    // Marking what is unseen says what it marked, and leaves nothing.
+    let marked = lh_at(root.path(), &["sessions", "seen", "--unseen"]);
+    lh_testkit::succeeded(&marked);
+    assert_eq!(
+        String::from_utf8(marked.stdout).unwrap(),
+        format!("seen 1: {person_root}\n")
+    );
+
+    let again = lh_at(root.path(), &["sessions", "seen", "--unseen"]);
+    lh_testkit::succeeded(&again);
+    assert_eq!(String::from_utf8(again.stdout).unwrap(), "seen 0\n");
+
+    // A filter that deletes every session it picks says so outright.
+    let refused = lh_at(root.path(), &["delete", "--failed"]);
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(said.contains("--yes"), "{said}");
+
+    // A turn held open: the list says so, and nothing is put away in it.
+    let busy = daemon::create(&mut tool, false);
+    daemon::prompt(&mut tool, &busy, 2);
+    observed.recv_timeout(HANG).unwrap();
+    daemon::brief(&mut tool, |brief| brief.id == busy && brief.phase.is_some());
+
+    let archived = lh_at(root.path(), &["archive", "--all"]);
+    lh_testkit::succeeded(&archived);
+    let mut expected = [tool_root.clone(), person_root.clone()];
+    expected.sort();
+    assert_eq!(
+        String::from_utf8(archived.stdout).unwrap(),
+        format!("archived 2: {} {}\n", expected[0], expected[1])
+    );
+    assert_eq!(listed(root.path()), [busy.as_str()]);
+
+    // Once the turn ends, nothing is left to keep it where it is.
+    release.send(()).unwrap();
+    daemon::brief(&mut tool, |brief| brief.id == busy && brief.phase.is_none());
+
+    let deleted = lh_at(root.path(), &["delete", "--all", "--yes"]);
+    lh_testkit::succeeded(&deleted);
+    assert_eq!(
+        String::from_utf8(deleted.stdout).unwrap(),
+        format!("deleted 1: {busy}\n")
+    );
+    assert!(listed(root.path()).is_empty());
+
+    drop(tool);
+    drop(person);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 3);
 }
 
 #[test]

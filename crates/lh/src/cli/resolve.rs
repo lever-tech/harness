@@ -270,7 +270,7 @@ pub(super) fn delete(connection: &mut Connection, session: &str) -> Result<()> {
 pub(super) fn brief(connection: &mut Connection, text: &str) -> Result<Brief> {
     let briefs = watch(connection)?;
 
-    match_brief(&briefs, text)
+    matched(&briefs, text)
 }
 
 fn exact(briefs: &[Brief], query: &str) -> Option<Brief> {
@@ -303,7 +303,9 @@ fn prefix(briefs: &[Brief], query: &str) -> Result<Option<Brief>> {
     }
 }
 
-fn match_brief(briefs: &[Brief], text: &str) -> Result<Brief> {
+/// The brief of the session `text` names, out of a list the caller holds: an
+/// exact id first, then a unique beginning at the same tree depth.
+pub(super) fn matched(briefs: &[Brief], text: &str) -> Result<Brief> {
     if let Some(found) = exact(briefs, text) {
         return Ok(found);
     }
@@ -422,30 +424,30 @@ mod tests {
         ];
 
         // Exact match wins over Crockford folding (`1o` stays `1o`, not `10...`).
-        assert_eq!(match_brief(&briefs, "1o").unwrap().id, "1o");
+        assert_eq!(matched(&briefs, "1o").unwrap().id, "1o");
 
         // Case and i/l -> 1, o -> 0 folding match exact and prefix root ids.
-        assert_eq!(match_brief(&briefs, "K7M2X9QD").unwrap().id, "k7m2x9qd");
-        assert_eq!(match_brief(&briefs, "K7M2").unwrap().id, "k7m2x9qd");
-        assert_eq!(match_brief(&briefs, "lOAoBICD").unwrap().id, "10a0b1cd");
-        assert_eq!(match_brief(&briefs, "iOaObL").unwrap().id, "10a0b1cd");
+        assert_eq!(matched(&briefs, "K7M2X9QD").unwrap().id, "k7m2x9qd");
+        assert_eq!(matched(&briefs, "K7M2").unwrap().id, "k7m2x9qd");
+        assert_eq!(matched(&briefs, "lOAoBICD").unwrap().id, "10a0b1cd");
+        assert_eq!(matched(&briefs, "iOaObL").unwrap().id, "10a0b1cd");
 
         // Child segments remain case-sensitive while the root folds.
         assert_eq!(
-            match_brief(&briefs, "lOAoBICD/Review").unwrap().id,
+            matched(&briefs, "lOAoBICD/Review").unwrap().id,
             "10a0b1cd/Review"
         );
         assert_eq!(
-            match_brief(&briefs, "lOAoBICD/Rev").unwrap().id,
+            matched(&briefs, "lOAoBICD/Rev").unwrap().id,
             "10a0b1cd/Review"
         );
         assert_eq!(
-            match_brief(&briefs, "10a0b1cd/review").unwrap_err().name(),
+            matched(&briefs, "10a0b1cd/review").unwrap_err().name(),
             "SessionNotOpened"
         );
 
         // Ambiguous folded prefix reports SessionAmbiguous.
-        let ambiguous = match_brief(&briefs, "IO").unwrap_err();
+        let ambiguous = matched(&briefs, "IO").unwrap_err();
         assert_eq!(ambiguous.name(), "SessionAmbiguous");
         assert!(ambiguous.report(false).contains("10a0b1cd"));
         assert!(ambiguous.report(false).contains("10z9x8wv"));
@@ -457,9 +459,9 @@ mod tests {
             sample_brief("10a0b1cd/Review"),
             sample_brief("1Oa0b1cd/Review2"),
         ];
-        assert_eq!(match_brief(&shadowed, "1O").unwrap().id, "10");
+        assert_eq!(matched(&shadowed, "1O").unwrap().id, "10");
         assert_eq!(
-            match_brief(&shadowed, "1Oa0b1cd/Review").unwrap().id,
+            matched(&shadowed, "1Oa0b1cd/Review").unwrap().id,
             "10a0b1cd/Review"
         );
 
@@ -468,6 +470,6 @@ mod tests {
             sample_brief("1Oabcdef"),
             sample_brief("1O123456"),
         ];
-        assert_eq!(match_brief(&ambiguous_raw, "1O").unwrap().id, "10");
+        assert_eq!(matched(&ambiguous_raw, "1O").unwrap().id, "10");
     }
 }
