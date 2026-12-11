@@ -470,12 +470,18 @@ impl UsageTotal {
     /// a failed exchange may have, so the sum is a lower bound. Nothing when
     /// no response had a price.
     pub fn cost(&self) -> Option<String> {
-        let dollars = dollars(self.cost_usd);
-        match (self.priced, self.unpriced) {
-            (false, _) => None,
-            (true, true) => Some(format!("≥ {dollars}")),
-            (true, false) => Some(dollars),
-        }
+        money(self.cost_usd, self.priced, self.unpriced)
+    }
+}
+/// A spend as a person reads it: `dollars`, and `≥ ` where some of it had no
+/// price, so the sum is only a lower bound. Nothing where no part of it had
+/// one. The one form of a price, for a status line and for `lh stats` alike.
+pub fn money(cost_usd: f64, priced: bool, unpriced: bool) -> Option<String> {
+    let dollars = dollars(cost_usd);
+    match (priced, unpriced) {
+        (false, _) => None,
+        (true, true) => Some(format!("≥ {dollars}")),
+        (true, false) => Some(dollars),
     }
 }
 /// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`), and below
@@ -981,6 +987,22 @@ mod tests {
             (usage(1_000, 40, 0.5), Some(9.0), Some("$0.50")),
         ] {
             assert_eq!(total(&[(usage, estimate)]).cost().as_deref(), cost);
+        }
+    }
+
+    #[test]
+    fn a_spend_is_written_one_way_and_says_when_it_is_a_floor() {
+        // Another crate's report of a spend reads exactly as a status line's:
+        // the same dollars, the same `≥` for a price nobody reported.
+        for (cost, priced, unpriced, text) in [
+            (0.0, false, false, None),
+            (0.0, false, true, None),
+            (0.0, true, false, Some("$0.00")),
+            (0.005, true, true, Some("≥ $0.01")),
+            (12.346, true, false, Some("$12.35")),
+            (1234.5, true, false, Some("$1234.50")),
+        ] {
+            assert_eq!(money(cost, priced, unpriced).as_deref(), text, "{cost}");
         }
     }
 
