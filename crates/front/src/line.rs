@@ -98,7 +98,8 @@ pub enum RowKind {
     },
     FenceBody,
     FenceClose,
-    /// One row of a table. The grid draws the box, and a page gets a `<table>`.
+    /// One row of a table. The grid draws its columns, and a page gets a
+    /// `<table>`.
     Table {
         header: bool,
         cells: Vec<Cell>,
@@ -148,7 +149,7 @@ impl Row {
 pub struct Span {
     pub style: Style,
     pub text: String,
-    /// `None` for chrome: a gutter, a box's edge, padding, a spinner mark.
+    /// `None` for chrome: a gutter, a rule, padding, a spinner mark.
     pub slot: Option<Slot>,
 }
 impl Span {
@@ -393,7 +394,7 @@ impl Line {
     }
     /// The logical row this screen row draws, and the bytes of its drawn text
     /// covered here, when every byte of it comes from one row. A screen row
-    /// that draws several rows' columns, as a boxed table does, reports none:
+    /// that draws several rows' columns, as a table row does, reports none:
     /// `runs` is the exact answer there.
     pub fn coverage(&self) -> Option<(u32, Range<u32>)> {
         let mut row: Option<&Arc<RowSource>> = None;

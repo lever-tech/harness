@@ -84,8 +84,9 @@ fn rule(index: u32) -> Line {
     drawn(Style::Text, "", &row, 0)
 }
 
-/// One row of a boxed table: its borders are chrome, its cell is not.
-fn boxed(row: u32, col: u32, columns: u32, index: u32, text: &str) -> Line {
+/// One row of a table: the padding either side of its cell is chrome, and
+/// the cell is not.
+fn cell_row(row: u32, col: u32, columns: u32, index: u32, text: &str) -> Line {
     let place = Place::Cell {
         row,
         col,
@@ -96,9 +97,9 @@ fn boxed(row: u32, col: u32, columns: u32, index: u32, text: &str) -> Line {
 
     Line {
         spans: vec![
-            Span::of(Style::Muted, "│ "),
+            Span::of(Style::Muted, "  "),
             Span::at(Style::Text, text, &source, 0),
-            Span::of(Style::Muted, " │"),
+            Span::of(Style::Muted, "  "),
         ],
         ..Line::default()
     }
@@ -232,12 +233,12 @@ fn a_key_that_left_the_layout_copies_nothing() {
 }
 
 #[test]
-fn a_row_the_selection_ended_on_marks_its_content_and_not_its_border() {
+fn a_row_the_selection_ended_on_marks_its_content_and_not_the_padding() {
     let block = key(0);
-    let outline = laid(vec![(block, vec![boxed(0, 0, 1, 0, "cell")])]);
+    let outline = laid(vec![(block, vec![cell_row(0, 0, 1, 0, "cell")])]);
     let marks = marks(&outline, point(block, 0, 0), point(block, 0, 4), 40);
 
-    // `│ ` is two columns of chrome: the mark begins after it.
+    // Two columns of padding are chrome: the mark begins after them.
     assert_eq!(marks[0], Some(2..6));
 }
 
@@ -257,10 +258,10 @@ fn one_cell_copies_as_its_own_text_without_borders() {
     let outline = laid(vec![(
         block,
         vec![
-            boxed(0, 0, 2, 0, "one"),
-            boxed(0, 1, 2, 1, "two"),
-            boxed(1, 0, 2, 2, "three"),
-            boxed(1, 1, 2, 3, "four"),
+            cell_row(0, 0, 2, 0, "one"),
+            cell_row(0, 1, 2, 1, "two"),
+            cell_row(1, 0, 2, 2, "three"),
+            cell_row(1, 1, 2, 3, "four"),
         ],
     )]);
 
@@ -276,10 +277,10 @@ fn a_row_of_cells_copies_as_a_table_row() {
     let outline = laid(vec![(
         block,
         vec![
-            boxed(0, 0, 2, 0, "one"),
-            boxed(0, 1, 2, 1, "two"),
-            boxed(1, 0, 2, 2, "three"),
-            boxed(1, 1, 2, 3, "four"),
+            cell_row(0, 0, 2, 0, "one"),
+            cell_row(0, 1, 2, 1, "two"),
+            cell_row(1, 0, 2, 2, "three"),
+            cell_row(1, 1, 2, 3, "four"),
         ],
     )]);
 
@@ -295,10 +296,10 @@ fn two_rows_of_cells_copy_as_a_table_a_reader_can_paste() {
     let outline = laid(vec![(
         block,
         vec![
-            boxed(0, 0, 2, 0, "one"),
-            boxed(0, 1, 2, 1, "two"),
-            boxed(1, 0, 2, 2, "three"),
-            boxed(1, 1, 2, 3, "four"),
+            cell_row(0, 0, 2, 0, "one"),
+            cell_row(0, 1, 2, 1, "two"),
+            cell_row(1, 0, 2, 2, "three"),
+            cell_row(1, 1, 2, 3, "four"),
         ],
     )]);
 
@@ -314,10 +315,10 @@ fn a_cell_that_holds_a_pipe_keeps_it_inside_its_own_cell() {
     let outline = laid(vec![(
         block,
         vec![
-            boxed(0, 0, 2, 0, "one"),
-            boxed(0, 1, 2, 1, "a | b"),
-            boxed(1, 0, 2, 2, "three"),
-            boxed(1, 1, 2, 3, "four"),
+            cell_row(0, 0, 2, 0, "one"),
+            cell_row(0, 1, 2, 1, "a | b"),
+            cell_row(1, 0, 2, 2, "three"),
+            cell_row(1, 1, 2, 3, "four"),
         ],
     )]);
 

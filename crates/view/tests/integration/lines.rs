@@ -492,6 +492,40 @@ fn width_bound() {
     }
 }
 
+/// A table is told by what stands between its cells: a `│` between two
+/// columns and a rule between two rows, and nothing along its edges.
+#[test]
+fn a_table_is_drawn_with_no_frame_around_it() {
+    let mirror = mirror(vec![
+        started(1),
+        answer("| name | value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |"),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let table = words(lines.head(&node(1, Part::Text), 40));
+
+    assert_eq!(
+        table,
+        [
+            " name  │ value ",
+            "───────┼───────",
+            " alpha │ 1     ",
+            "───────┼───────",
+            " beta  │ 2     ",
+        ]
+    );
+    for line in &table {
+        for frame in ['┌', '┐', '└', '┘', '├', '┤', '┬', '┴'] {
+            assert!(!line.contains(frame), "{line:?} carries {frame:?}");
+        }
+        assert!(
+            !line.starts_with('│') && !line.ends_with('│'),
+            "{line:?} is fenced by a │"
+        );
+    }
+}
+
 /// Known prices remain exact even when the tree lacks an unpriced-token subtotal.
 #[test]
 fn mixed_prices() {
