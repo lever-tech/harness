@@ -376,9 +376,10 @@ mod motion {
 
         // A turn comes within one period of the motion, and the period after
         // that is the one it began in: a row that paints the same through it
-        // all paints that for ever.
+        // all paints that for ever. A clock at its end has no frame past it,
+        // and saturates rather than wrapping round to one it has been in.
         for ahead in 1..=FRAMES + 1 {
-            let then = (at + ahead) * FRAME_MS;
+            let then = at.saturating_add(ahead).saturating_mul(FRAME_MS);
 
             if across(row, motion, then) != painted {
                 return Some(then);
