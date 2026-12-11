@@ -230,12 +230,17 @@ impl Coordinator {
                 let points =
                     points.filter(|(index, _)| Some(*index) != current && timeline.placed(*index));
                 let points = points.map(|(_, point)| {
-                    let what = match &point.prompt {
-                        Some(text) => shortened(text),
-                        None => "end".to_owned(),
+                    let (name, about, went) = lh_view::point_words(point, false);
+                    let said = match about.is_empty() {
+                        true => name,
+                        false => format!("{name} · {about}"),
+                    };
+                    let said = match went.is_empty() {
+                        true => said,
+                        false => format!("{said} · {went}"),
                     };
 
-                    (what, format!("{session}:{}", point.to))
+                    (shortened(&said), format!("{session}:{}", point.to))
                 });
 
                 self.ask(command, None, points.collect());
@@ -261,7 +266,7 @@ impl Coordinator {
                     .points()
                     .iter()
                     .find(|point| point.to == to)
-                    .and_then(|point| point.prompt.clone());
+                    .and_then(lh_view::point_before);
 
                 self.rewind_confirm(&session, to, text.as_deref());
             }

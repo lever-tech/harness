@@ -7,7 +7,7 @@ use lh_core::{
     usage::Usage,
 };
 use lh_session::{
-    history::{End, History, Id, Kind, Node},
+    history::{End, History, Id, Kind, Node, What},
     record::{Done, Edit, EditKind, Entry, Outcome, Record, Source},
 };
 use serde_json::json;
@@ -184,9 +184,20 @@ fn timeline(history: &History) -> Vec<String> {
 
     (points.iter().enumerate())
         .map(|(index, point)| {
-            let what = match &point.prompt {
-                Some(text) => format!("{text:?}"),
-                None => "end".to_owned(),
+            let what = match &point.what {
+                What::Prompt(text) => format!("{text:?}"),
+                What::End => "end".to_owned(),
+                What::Call(called) => {
+                    let state = called
+                        .result
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), |result| result.headline());
+
+                    format!(
+                        "call {}:{} {state}",
+                        called.call.id, called.call.function.name
+                    )
+                }
             };
             let under = point
                 .parent
@@ -203,7 +214,11 @@ fn current(history: &History) -> Option<&str> {
     let points = history.timeline().points();
     let current = history.timeline().current()?;
 
-    Some(points[current].prompt.as_deref().unwrap_or("end"))
+    Some(match &points[current].what {
+        What::Prompt(text) => text.as_str(),
+        What::End => "end",
+        What::Call(called) => called.call.id.as_str(),
+    })
 }
 
 fn two_turns() -> Vec<Arc<Record>> {
@@ -357,16 +372,20 @@ fn a_rewind_leaves_the_path_the_conversation_is_on() {
     );
     named(&history);
 
-    // The timeline keeps it: where the branch it left ended, under the last
-    // prompt of that branch, and the prompt that went another way.
+    // The timeline keeps it: the calls of the turn as points of their own
+    // under its prompt, where the branch it left ended, and the prompt that
+    // went another way from the call before it.
     assert_eq!(
         timeline(&history),
         [
             "0 \"list\" under -",
-            "  1 \"thanks\" under 0",
-            "    2 end under 1",
-            "  3 \"other way\" under 0",
-            "    4 end under 3",
+            "  1 call a:shell exit -1 under 0",
+            "  2 call b:shell exit -1 under 0",
+            "  3 call c:shell exit -1 under 0",
+            "    4 \"thanks\" under 3",
+            "      5 end under 4",
+            "    6 \"other way\" under 2",
+            "      7 end under 6",
         ]
     );
     // The end the branch it left stood at is no end of the conversation's:
@@ -393,19 +412,22 @@ fn going_back_to_the_end_of_a_branch_stands_the_conversation_there() {
         timeline(&history),
         [
             "0 \"list\" under -",
-            "  1 \"thanks\" under 0",
-            "    2 end under 1",
-            "  3 \"other way\" under 0",
-            "    4 end under 3",
+            "  1 call a:shell exit -1 under 0",
+            "  2 call b:shell exit -1 under 0",
+            "  3 call c:shell exit -1 under 0",
+            "    4 \"thanks\" under 3",
+            "      5 end under 4",
+            "    6 \"other way\" under 2",
+            "      7 end under 6",
         ]
     );
     // The point it went to is the one the conversation stands at, and the
     // state it left is a branch of its own.
-    assert_eq!(history.timeline().current(), Some(2));
+    assert_eq!(history.timeline().current(), Some(5));
     assert_eq!(current(&history), Some("end"));
     // The end it stands at is a point of the timeline already: the one the
     // conversation went to, and no other.
-    assert_eq!(history.timeline().points().len(), 5);
+    assert_eq!(history.timeline().points().len(), 8);
     assert_eq!(
         outline(history.nodes()),
         [
@@ -568,28 +590,73 @@ fn a_branch_that_goes_on_takes_the_row_its_end_stood_at() {
     // branch's last prompt, at the depth that end had.
     let again = &history.timeline().points()[2];
     assert_eq!(
-        (again.prompt.as_deref(), again.parent, again.depth),
+        (again.prompt(), again.parent, again.depth),
         (Some("again"), Some(1), 2)
     );
 }
 
 #[test]
-fn a_conversation_with_no_rewind_is_one_line_of_points() {
+fn a_turn_s_calls_are_points_of_their_own_under_its_prompt() {
     let history = History::of(0, &two_turns());
     let timeline = history.timeline();
 
-    // The branch ends where the conversation stands: a row of its own, which
-    // is the one the conversation is in.
+    // Each call the reply made is a point before it, hung at one depth under
+    // the prompt: the first at the state the reply left, and each after it at
+    // the state the call before left. The branch ends where the conversation
+    // stands, a row of its own under the last of them.
     assert_eq!(
         self::timeline(&history),
         [
             "0 \"list\" under -",
-            "  1 \"thanks\" under 0",
-            "    2 end under 1",
+            "  1 call a:shell exit -1 under 0",
+            "  2 call b:shell exit -1 under 0",
+            "  3 call c:shell exit -1 under 0",
+            "    4 \"thanks\" under 3",
+            "      5 end under 4",
         ]
     );
     assert_eq!(current(&history), Some("end"));
-    assert!(timeline.here(2));
+    assert!(timeline.here(5));
+
+    // The call a point stands before comes back with what it left.
+    let called = timeline.points()[3].call().expect("a point before a call");
+    assert_eq!(called.call.id.as_str(), "c");
+    assert_eq!(
+        called.result.as_ref().map(|result| result.headline()),
+        Some("exit -1".into())
+    );
+}
+
+#[test]
+fn going_back_before_a_call_stands_the_conversation_there() {
+    // The first reply made two calls, and a rewind goes back to the reply: the
+    // point before its first call is where the conversation stands, and the
+    // ones after it are still rows to go to.
+    let mut records = two_turns();
+    records.push(Arc::new(Record::Rewind { to: 4 }));
+
+    let history = History::of(0, &records);
+
+    assert_eq!(
+        timeline(&history),
+        [
+            "0 \"list\" under -",
+            "  1 call a:shell exit -1 under 0",
+            "  2 call b:shell exit -1 under 0",
+            "  3 call c:shell exit -1 under 0",
+            "    4 \"thanks\" under 3",
+            "      5 end under 4",
+        ]
+    );
+    assert_eq!(current(&history), Some("a"));
+    assert!(history.timeline().here(1));
+    // The call it stands before is the one the turn goes on with, and its
+    // result is what the log says came of it.
+    let called = history.timeline().points()[1]
+        .call()
+        .expect("a point before a call");
+    assert_eq!(called.call.id.as_str(), "a");
+    assert!(called.result.is_some());
 }
 
 #[test]
@@ -602,15 +669,18 @@ fn a_state_between_points_stands_the_point_before_it() {
     let history = History::of(0, &records);
     let timeline = history.timeline();
 
-    assert_eq!(timeline.points().len(), 3);
+    assert_eq!(timeline.points().len(), 6);
 
     // No row says the conversation is on it: it is past the point before it,
-    // and going there would change the conversation. `here` and `current`
-    // agree of every row there is, and the row the way ends at is the one
-    // the timeline opens on.
+    // the last call the reply made, and going there would change the
+    // conversation. `here` and `current` agree of every row there is, and
+    // that row is the one the timeline opens on.
     assert_eq!(timeline.current(), None);
     let tip = timeline.tip().unwrap();
-    assert_eq!(timeline.points()[tip].prompt.as_deref(), Some("list"));
+    let called = timeline.points()[tip]
+        .call()
+        .expect("a point before a call");
+    assert_eq!(called.call.id.as_str(), "b");
     for index in 0..timeline.points().len() {
         assert!(!timeline.here(index), "point {index} is where it stands");
         assert_ne!(timeline.current(), Some(index), "point {index}");

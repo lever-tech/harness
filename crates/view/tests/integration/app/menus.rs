@@ -243,6 +243,83 @@ fn a_state_between_points_opens_on_the_point_before_it_and_goes_nowhere() {
     assert_eq!(pointed(&enter(&mut app)), Some(6));
 }
 
+/// A conversation whose second call failed: `one`, a reply that ran `ls` and
+/// then `cargo test`, what each left, and the answer after them.
+fn ran() -> App {
+    let mut app = following();
+    let call = |id: &str, command: &str| {
+        serde_json::json!({
+            "id": id, "type": "function",
+            "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+        })
+    };
+    let records = [
+        started(1),
+        user("one"),
+        serde_json::json!({
+            "type": "message",
+            "message": {"role": "assistant", "tool_calls": [call("a", "ls"), call("b", "cargo test")]},
+        }),
+        serde_json::json!({"type": "policy", "tool_call_id": "a", "decision": "allow", "approval": null}),
+        serde_json::json!({
+            "type": "message",
+            "message": {"role": "tool", "tool_call_id": "a", "content": "ok",
+                        "result": {"status": "exited", "exit_code": 0}},
+        }),
+        serde_json::json!({"type": "policy", "tool_call_id": "b", "decision": "allow", "approval": null}),
+        serde_json::json!({
+            "type": "message",
+            "message": {"role": "tool", "tool_call_id": "b", "content": "boom",
+                        "result": {"status": "exited", "exit_code": 1}},
+        }),
+        answer("done"),
+        done(1),
+    ];
+
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+    app
+}
+
+#[test]
+fn the_timeline_lists_the_calls_of_a_turn_and_going_before_one_sends_that_point() {
+    let mut app = ran();
+    timeline(&mut app);
+
+    // The calls of the reply stand under the prompt that made it, each with
+    // what running it left, and the end of the branch under the last.
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0], "▾ one");
+    assert!(rows[1].contains("call  shell: ls"), "{rows:?}");
+    assert!(rows[1].ends_with("ok"), "{rows:?}");
+    assert!(rows[2].contains("call  shell: cargo test"), "{rows:?}");
+    assert!(rows[2].ends_with("exit 1"), "{rows:?}");
+    assert!(rows[3].contains("end"), "{rows:?}");
+    assert!(rows[3].ends_with("now"), "{rows:?}");
+
+    // Up from the end to the call that failed: going there is going back to
+    // the state before it, which is the result of the call before.
+    press(&mut app, Key::new(Code::Up));
+    assert_eq!(pointed(&enter(&mut app)), Some(4));
+
+    // Nothing typed goes on from there: the call runs again with no prompt of
+    // the person's.
+    states(
+        &mut app,
+        lh_session::protocol::Runtime {
+            can_continue: true,
+            ..Default::default()
+        },
+    );
+    let going = enter(&mut app);
+    assert!(
+        matches!(going.as_slice(), [Intent::Send(Up::Continue { .. })]),
+        "{going:?}"
+    );
+}
+
 /// A conversation that went two ways: `one`, `two`, and back to before `two`
 /// to send `another`.
 fn branched() -> App {
