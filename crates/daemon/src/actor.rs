@@ -292,6 +292,13 @@ pub enum Mail {
     /// A point in the mail: the next report names it, and so says that it
     /// holds everything mailed before.
     Mark(u64),
+    /// What a provider said of its plan's rate windows, from an exchange its
+    /// session made: kept where `endpoint` is still the one the session runs
+    /// at, and told to every view as the runtime changes.
+    Limits {
+        endpoint: String,
+        reading: Box<lh_core::limits::Limits>,
+    },
     /// Leave if no turn runs. Either way the next report answers.
     Retire,
     Close,
@@ -541,8 +548,16 @@ fn at(status: Status) -> At {
     (status.phase, status.call)
 }
 
+/// What a provider said of its plan's rate windows, and which provider said
+/// it: a session that goes on as another profile shows none of it.
+#[derive(Clone)]
+struct Latest {
+    endpoint: String,
+    reading: lh_core::limits::Limits,
+}
+
 /// What of a status or runtime affordances a view cannot count by itself.
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct Shown {
     status: Option<(u64, lh_core::status::Phase, u32, Option<String>)>,
     retry: Option<u32>,
@@ -592,6 +607,9 @@ pub struct Actor<W> {
     home: Option<PathBuf>,
     /// The directory each shell currently runs in, by name.
     current_cwd: BTreeMap<String, PathBuf>,
+    /// What the provider last said of its plan's rate windows, and which
+    /// provider said it.
+    latest: Option<Latest>,
     /// The directory each shell ran in before, by name: where a target of
     /// `-` goes back to.
     previous_cwd: BTreeMap<String, PathBuf>,
@@ -740,6 +758,7 @@ impl<W: Workers> Actor<W> {
             fault: None,
             home,
             current_cwd,
+            latest: None,
             previous_cwd: BTreeMap::new(),
             draft,
             draft_by: String::new(),
@@ -937,7 +956,7 @@ impl<W: Workers> Actor<W> {
                     next: self.log.len(),
                     glance: Box::new(self.glance()),
                     status: self.machine.status(now.at),
-                    runtime: self.machine.runtime(),
+                    runtime: self.runtime(),
                     catchup,
                 };
                 if let Event::Head { catchup, .. } = &head
@@ -998,6 +1017,13 @@ impl<W: Workers> Actor<W> {
 
             Mail::Mark(mark) => self.mark = mark,
 
+            Mail::Limits { endpoint, reading } => {
+                self.latest = Some(Latest {
+                    endpoint,
+                    reading: *reading,
+                })
+            }
+
             Mail::Retire => {
                 asked = true;
                 self.subscribers.retain(Sink::is_alive);
@@ -1007,7 +1033,7 @@ impl<W: Workers> Actor<W> {
                 let idle = status.is_none();
                 self.publish(Event::Status {
                     status,
-                    runtime: self.machine.runtime(),
+                    runtime: self.runtime(),
                 });
 
                 leaves = idle && self.subscribers.is_empty();
@@ -1409,11 +1435,26 @@ impl<W: Workers> Actor<W> {
         Ok(())
     }
 
+    /// What a view is told of the runtime, with what the provider says of its
+    /// plan's windows where the session still runs at that provider.
+    fn runtime(&self) -> Runtime {
+        let mut runtime = self.machine.runtime();
+        let endpoint = self.machine.state().frame().map(|frame| &frame.endpoint);
+        let latest = self
+            .latest
+            .as_ref()
+            .filter(|latest| endpoint == Some(&latest.endpoint));
+
+        runtime.limits = latest.map(|latest| latest.reading.clone());
+
+        runtime
+    }
+
     /// Tells the views a status they have not been told, and returns where
     /// it says the turn is.
     fn show_status(&mut self, now: Now) -> Option<At> {
         let status = self.machine.status(now.at);
-        let runtime = self.machine.runtime();
+        let runtime = self.runtime();
         let shown = Shown::of(&status, self.machine.deadline(), runtime.clone());
 
         if shown != self.shown {
