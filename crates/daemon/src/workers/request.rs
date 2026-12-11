@@ -1,6 +1,6 @@
 //! One provider request, with no retry or session state.
 use super::{Job, Settings};
-use crate::actor::Handle;
+use crate::actor::{Handle, Mail};
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
@@ -76,6 +76,28 @@ pub(super) fn start(
     )
 }
 
+/// Keeps what a provider says of its plan's rate windows, where the file
+/// declares headers to read them from. Only those headers are looked at, and
+/// nothing else of the response is kept.
+fn capture(settings: &Settings, endpoint: &str, response: &http::Response<'_>, back: &Handle) {
+    let Some(spec) = &settings.config.profile.limits else {
+        return;
+    };
+    if spec.headers.is_empty() {
+        return;
+    }
+    let reading = spec.read(settings.clock.wall_ms(), |name| {
+        inference::header(response, name)
+    });
+
+    // A reading with nothing in it is still the latest: what the provider no
+    // longer says is not said from what it said before.
+    let _ = back.mail(Mail::Limits {
+        endpoint: endpoint.to_owned(),
+        reading: Box::new(reading),
+    });
+}
+
 /// Gives even a failure before encoding truthful absent transport evidence.
 fn empty(error: Error) -> Exchange {
     Exchange {
@@ -122,7 +144,7 @@ pub(super) fn key(born: &Record) -> String {
 
 /// Encodes, fetches a credential, sends and reconciles exactly one exchange.
 fn perform(
-    settings: &Settings,
+    settings: &Arc<Settings>,
     id: u64,
     request: Request,
     flag: &Flag,
@@ -174,6 +196,9 @@ fn perform(
         secret.as_deref(),
         key,
     );
+    // The declared `limits` command, when its interval has passed: it runs
+    // beside this request in a thread of its own, so no turn waits for it.
+    super::limits::start(settings, &request.frame.endpoint, back);
     let client = settings.client()?;
     let started = settings.clock.moment();
     let response = client.post(
@@ -181,6 +206,9 @@ fn perform(
         http_request(&encoded.bytes, &headers),
         flag,
     )?;
+    // What the provider says of its plan's rate windows, where the file says
+    // where to read them: only the declared headers are looked at.
+    capture(settings, &request.frame.endpoint, &response, back);
     let head = Head {
         status: response.status,
         event_stream: inference::event_stream(&response),
