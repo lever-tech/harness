@@ -36,7 +36,7 @@ impl Machine {
         let error = if !self.is_idle() {
             Some(Error::new("SessionBusy"))
         } else if !self.warmable() {
-            Some(Error::new("NothingToWarm"))
+            Some(self.refusal("NothingToWarm"))
         } else {
             None
         };

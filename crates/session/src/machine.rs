@@ -489,9 +489,19 @@ impl Machine {
         )
     }
 
+    /// What refuses a summary or a warm now: a context that waits on a call
+    /// goes on with that call first, and one with nothing in it has nothing to
+    /// read of what `nothing` names.
+    fn refusal(&self, nothing: &'static str) -> Error {
+        match self.state.pending_calls().is_empty() {
+            true => Error::new(nothing),
+            false => Error::new("CallsPending"),
+        }
+    }
+
     /// Whether `input` will start new work from an idle session, rather than
-    /// being refused immediately (`NothingToWarm`, `NothingToCompact`, or
-    /// `NothingToContinue`).
+    /// being refused immediately (`NothingToWarm`, `NothingToCompact`,
+    /// `CallsPending` or `NothingToContinue`).
     pub fn will_start(&self, input: &Input) -> bool {
         if !self.is_idle() {
             return false;
@@ -1008,8 +1018,6 @@ impl Machine {
         if self.state.turn().is_none() {
             return Ok(());
         }
-
-        self.conclude_calls()?;
 
         self.finish(Outcome::Failed, Some(Error::new("Interrupted")), now)
     }

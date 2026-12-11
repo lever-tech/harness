@@ -764,6 +764,37 @@ fn a_prompt_whose_outcome_cannot_be_told_is_kept_and_sent_again_by_hand() {
 }
 
 #[test]
+fn a_refused_summary_is_said_in_the_words_the_terminal_uses() {
+    let mut page = page([]);
+
+    reach_head(&mut page, Glance::default(), None);
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                can_compact: true,
+                ..Default::default()
+            },
+        },
+    });
+
+    // The palette's `compact`, refused because the reply's call has no result
+    // yet: the page says what the terminal says about it.
+    let answer = run(&mut page, "compact", Some("the tests"));
+    let tag = sent(&answer, "compact")[0]["tag"].as_u64().unwrap();
+    let answer = page.down(&Down::Failed {
+        tag,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("CallsPending")),
+    });
+
+    assert_eq!(
+        answer["state"]["notice"],
+        json!("not done: a call is still to come: send to go on")
+    );
+}
+
+#[test]
 fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
     let mut page = page([]);
     let sent_answer = page.act(json!({"type": "send", "session": SESSION, "text": "all of it"}));

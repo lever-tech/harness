@@ -189,8 +189,8 @@ impl Machine {
     /// reply, and otherwise stages it for the next step boundary.
     pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
         if !self.can_compact() {
-            self.effects
-                .push(Effect::Refused(Error::new("NothingToCompact")));
+            let error = self.refusal("NothingToCompact");
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
