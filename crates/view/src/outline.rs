@@ -48,11 +48,59 @@ pub enum Shape {
 pub trait Content<K> {
     type Line;
 
-    /// A plain block's lines; a leaf's header; a group's summary.
-    fn head(&self, key: &K, width: usize) -> Vec<Self::Line>;
+    /// Whether the block's work is not done: its own, or what a closed group
+    /// stands for. The outline moves one of these per chain, the deepest the
+    /// person can see.
+    fn moving(&self, _key: &K) -> bool {
+        false
+    }
+
+    /// A plain block's lines; a leaf's header; a group's summary. `mover` is
+    /// whether this block is the one that moves on the screen: the deepest of
+    /// its chain whose work is going, or the closed group standing in for it.
+    fn head(&self, key: &K, width: usize, mover: bool) -> Vec<Self::Line>;
 
     /// What an open leaf shows under its header.
     fn body(&self, key: &K, width: usize) -> Vec<Self::Line>;
+}
+
+/// One mover per chain: of the blocks the person can see, the deepest whose
+/// work is not done. A closed group is the deepest of what it hides, so the
+/// blocks under it never move in its place.
+fn movers<K>(blocks: &[Block<K>], open: &[bool], moving: impl Fn(&K) -> bool) -> Vec<bool> {
+    // What the person can see: no block deeper than a group they closed.
+    let mut visible = vec![false; blocks.len()];
+    let mut closed: Option<usize> = None;
+
+    for (at, block) in blocks.iter().enumerate() {
+        if closed.is_some_and(|depth| block.depth > depth) {
+            continue;
+        }
+        closed = None;
+        visible[at] = true;
+        if !open[at] {
+            closed = Some(block.depth);
+        }
+    }
+
+    // Read back to front: every block already read that is deeper than this
+    // one is under it, so a mover there leaves this one still.
+    let mut mover = vec![false; blocks.len()];
+    let mut deepest: Option<usize> = None;
+
+    for at in (0..blocks.len()).rev() {
+        if !visible[at] || !moving(&blocks[at].key) {
+            continue;
+        }
+        let depth = blocks[at].depth;
+        if deepest.is_some_and(|moved| moved > depth) {
+            continue;
+        }
+        mover[at] = true;
+        deepest = Some(depth);
+    }
+
+    mover
 }
 
 /// What stands in a row's first column.
@@ -157,6 +205,9 @@ pub struct ScrollState<K>(Scroll<K>);
 struct Lines<L> {
     stamp: u64,
     width: usize,
+    /// Whether these rows were drawn as the one that moves on their chain: a
+    /// fold that gives the motion to another block draws them anew.
+    mover: bool,
     head: Rc<[L]>,
     body: Option<Rc<[L]>>,
 }
@@ -274,6 +325,11 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             }
         }
 
+        // Which block of a chain moves: the deepest the person can see whose
+        // work is not done, while a closed group stands for what it hides.
+        let open: Vec<bool> = blocks.iter().map(|block| self.is_open(block)).collect();
+        let mover = movers(blocks, &open, |key| content.moving(key));
+
         // The group each depth is under, and the closed one that hides
         // everything deeper than it.
         let mut groups: Vec<K> = Vec::new();
@@ -305,13 +361,16 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
             let room = width.saturating_sub(gutter);
 
-            let fresh = |lines: &Lines<L>| lines.stamp == block.stamp && lines.width == room;
+            let fresh = |lines: &Lines<L>| {
+                lines.stamp == block.stamp && lines.width == room && lines.mover == mover[index]
+            };
             let mut lines = match self.lines.remove(&block.key) {
                 Some(lines) if fresh(&lines) => lines,
                 _ => Lines {
                     stamp: block.stamp,
                     width: room,
-                    head: content.head(&block.key, room).into(),
+                    mover: mover[index],
+                    head: content.head(&block.key, room, mover[index]).into(),
                     body: None,
                 },
             };

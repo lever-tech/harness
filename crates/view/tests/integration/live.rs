@@ -164,10 +164,10 @@ fn animated_phases_schedule_and_waiting_phases_do_not() {
         let current = live.phase(1030);
 
         // The border is still on both frames: nothing animates it.
-        assert_eq!(current, live.phase(1125));
+        assert_eq!(current, live.phase(1050));
         assert_eq!(current, live.phase(9000));
         if matches!(phase, Phase::Requested | Phase::Thinking) {
-            assert_eq!(live.due(1030), Some(1125));
+            assert_eq!(live.due(1030), Some(1050));
             assert_eq!(live.due(u64::MAX), None);
         } else {
             assert_eq!(live.due(1030), None);

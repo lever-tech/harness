@@ -324,10 +324,14 @@ mod tests {
             cwd: "/tmp".into(),
         };
         let flag = Flag::new(false);
+        // The meter runs its command with the host's variables and no other
+        // environment; `read` and `printf` are the shell's own, so the copy
+        // this asks for needs no program the test would have to find.
+        let copy = "read -r payload; printf %s \"$payload\"";
         let ok_spec = MeterSpec {
             template: Some("[t] {tool}".into()),
             command: Some(
-                Argv::try_from(vec!["/bin/sh".into(), "-c".into(), "cat".into()]).unwrap(),
+                Argv::try_from(vec!["/bin/sh".into(), "-c".into(), copy.into()]).unwrap(),
             ),
             timeout_s: Int(2),
             max_bytes: Int(512),

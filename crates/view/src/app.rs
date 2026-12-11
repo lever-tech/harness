@@ -11,6 +11,7 @@ mod copying;
 mod keys;
 mod menus;
 mod mouse;
+mod notice;
 mod recall;
 mod review;
 mod search;
@@ -28,7 +29,7 @@ use crate::{
         self, Zoom,
         lines::{
             Env, Lines,
-            live::{self, Fact, Live, Waiting, Weight},
+            live::{self, Live, Waiting},
         },
     },
     paint, roster,
@@ -51,15 +52,11 @@ use lh_session::{
 use std::collections::{BTreeMap, VecDeque};
 use view::View;
 
-/// How long transient feedback stays on the screen.
-const NOTICE_MS: u64 = 6_000;
-
 /// How long after the last edit what is typed is saved to the owner: the
 /// most a client that dies, or a machine that goes, can lose. A view left
 /// for another, and a client leaving, save at once. A page holds the same
 /// bound, in its own hand.
 pub const SAVE_MS: u64 = 300;
-
 /// The window in which a second `esc` makes the rewind gesture. It is the
 /// window of the keys the surface decoded: a terminal holds a lone `esc`
 /// back for a moment of its own first, so the person's real budget is this
@@ -344,10 +341,12 @@ pub struct App {
     sticky_prompt: Option<(usize, page::Key)>,
     /// The left badge's visible display columns on the last screen.
     badge: usize,
-    /// One line the person should read: a refusal, what a key did.
-    notice: Option<String>,
-    /// When that line leaves.
+    /// The last thing said, while the status slot says it.
+    notice: Option<notice::Notice>,
+    /// When that leaves the status slot.
     notice_until: Option<u64>,
+    /// The notices said, oldest first: what is read again on demand.
+    notices: notice::Log,
     /// While there is no connection to the owner: what the person reads
     /// of it.
     lost: Option<String>,
@@ -429,6 +428,7 @@ impl App {
             badge: 0,
             notice: None,
             notice_until: None,
+            notices: notice::Log::default(),
             lost: None,
             again: None,
             tries: 0,
@@ -505,7 +505,7 @@ impl App {
         match self.view.composer.set(prompt) {
             Ok(()) if waits => self.along.waits = true,
             Ok(()) => self.act(Action::Send, &mut intents),
-            Err(_) => self.tell("not sent: that is too long for a prompt".into()),
+            Err(_) => self.tell_problem("not sent: that is too long for a prompt".into()),
         }
         intents
     }
@@ -556,7 +556,9 @@ impl App {
                         {
                             self.probe_media_paste(path, text, &mut intents);
                         } else if self.view.composer.paste(&text).is_err() {
-                            self.tell("that would put the draft over its size limit".into());
+                            self.tell_problem(
+                                "that would put the draft over its size limit".into(),
+                            );
                         }
                     }
                 }
@@ -587,7 +589,7 @@ impl App {
                 self.menus.push(self.stats_menu(&report));
             }
             Occurrence::Stats(Err(error)) => {
-                self.tell(error);
+                self.tell_problem(error);
             }
             Occurrence::Due => {}
 
@@ -619,7 +621,9 @@ impl App {
                         summary,
                     } => {
                         if self.lost.is_some() {
-                            self.tell("not edited: there is no connection to lh yet".into());
+                            self.tell_problem(
+                                "not edited: there is no connection to lh yet".into(),
+                            );
                         } else {
                             self.tag += 1;
                             self.applying_edit = Some((self.tag, summary));
@@ -635,7 +639,7 @@ impl App {
                         self.tell("edit cancelled".into());
                     }
                     ContextEdit::Failed(why) => {
-                        self.tell(why);
+                        self.tell_problem(why);
                     }
                 }
             }
@@ -667,7 +671,7 @@ impl App {
             self.notice_until = None;
         } else {
             self.notice_until
-                .get_or_insert(now_ms.saturating_add(NOTICE_MS));
+                .get_or_insert(now_ms.saturating_add(notice::NOTICE_MS));
         }
 
         if self.again.is_some_and(|at| now_ms >= at) {
@@ -805,11 +809,12 @@ impl App {
 
         if !self.menus.is_empty() {
             // What the person should read stays in sight over the border of
-            // the query, as it does over the draft's, and so does a question
-            // that waits: neither takes the query the person types in.
-            let notice = self.notice.as_ref().or(self.lost.as_ref());
-            let notice =
-                notice.map(|notice| Line::new(Style::Notice, notice).clip(usize::from(self.width)));
+            // the query — the draft's own border is not on the screen — and
+            // so does a question that waits: neither takes the query the
+            // person types in.
+            let notice = self.saying().map(|(severity, text)| {
+                Line::new(severity.style(), text).clip(usize::from(self.width))
+            });
             let waits = self.waits();
 
             if let Some(stage) = self.menus.last_mut() {
@@ -843,25 +848,22 @@ impl App {
             .flatten();
         let strip_rows = usize::from(strip.is_some());
 
-        // Consent and feedback are transient header rows. There is nothing
-        // between the transcript and the draft border except an active strip.
+        // Consent is a transient header row. Feedback is not: it says its
+        // piece on the draft's border, and takes no row of the history.
+        // There is nothing between the transcript and the draft border
+        // except an active strip.
         let above = height.saturating_sub(draft.lines.len() + strip_rows);
         let most = above.min(height / 2);
         let waiting_view = self.waiting_view();
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
-        let mut facts = if self.review.is_some() {
+        let facts = if self.review.is_some() {
             live.fault(width).into_iter().collect()
         } else {
             live.facts_with(width, waiting_view.as_ref())
         };
-        if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
-            let lines = Line::new(Style::Notice, notice).wrap(width);
 
-            facts.push(Fact::new(Weight::Told, lines));
-        }
-
-        // Fit faults and notices before a full-height approval review so long
-        // reviews never starve errors or disconnect banners to zero rows.
+        // Fit faults before a full-height approval review so long reviews
+        // never starve errors to zero rows.
         let review_lines = self
             .review
             .is_some()
@@ -1073,17 +1075,48 @@ impl App {
         self.origin.started_unix_ms.saturating_add(self.now_ms)
     }
 
-    /// Replaces feedback; `handle` gives it the occurrence's deadline.
+    /// Tells the person what happened; `handle` gives it the occurrence's
+    /// deadline.
     fn tell(&mut self, text: String) {
-        self.notice = Some(text);
+        self.tell_as(notice::Severity::Info, text);
+    }
+
+    /// Tells the person what did not happen: it reads as a problem.
+    fn tell_problem(&mut self, text: String) {
+        self.tell_as(notice::Severity::Problem, text);
+    }
+
+    /// Says one thing in the status slot, and keeps it in the log. A
+    /// notice is text on a row, so what a terminal would take as something
+    /// else is escaped once, here.
+    fn tell_as(&mut self, severity: notice::Severity, text: String) {
+        let said = notice::Notice {
+            text: lh_front::line::safe_borrowed(&text).into_owned(),
+            severity,
+            at_unix_ms: self.wall_ms(),
+        };
+
+        self.notices.push(said.clone());
+        self.notice = Some(said);
         self.notice_until = None;
     }
 
-    /// Drops feedback once its time is up.
+    /// Drops a notice once its time is up.
     fn expire(&mut self, now_ms: u64) {
         if self.notice_until.is_some_and(|until| now_ms >= until) {
             self.notice = None;
             self.notice_until = None;
+        }
+    }
+
+    /// What the status slot says, and how it reads: a notice while it is
+    /// live, and otherwise a problem that is not resolved yet. Nothing
+    /// where neither is.
+    fn saying(&self) -> Option<(notice::Severity, &str)> {
+        match (&self.notice, &self.lost) {
+            (Some(notice), _) => Some((notice.severity, notice.text.as_str())),
+            (None, Some(lost)) => Some((notice::Severity::Problem, lost.as_str())),
+            (None, None) => None,
         }
     }
 
@@ -1266,8 +1299,8 @@ impl App {
         });
 
         match set {
-            Ok(Err(_)) => self.tell("too long for a draft: it is as it was".into()),
-            Err(why) => self.tell(format!("not edited: {why}")),
+            Ok(Err(_)) => self.tell_problem("too long for a draft: it is as it was".into()),
+            Err(why) => self.tell_problem(format!("not edited: {why}")),
             Ok(Ok(())) => {}
         }
     }
@@ -1275,7 +1308,7 @@ impl App {
     /// Says so when the last key did not fit the draft.
     fn full(&mut self) {
         if self.view.composer.refusal().is_some() {
-            self.tell("the draft is at its size limit".into());
+            self.tell_problem("the draft is at its size limit".into());
         }
     }
 
@@ -1375,7 +1408,7 @@ impl App {
 
             Down::Failed { tag, error } if self.creating == Some(tag) => {
                 self.creating = None;
-                self.tell(format!("no new session: {}", error.summary));
+                self.tell_problem(format!("no new session: {}", error.summary));
             }
 
             Down::Profiles { profiles, .. } => {
@@ -1492,7 +1525,7 @@ impl App {
                     }
                     None => crate::error_words(&error),
                 };
-                self.tell(message);
+                self.tell_problem(message);
             }
 
             Down::Asked { session, asked } => {

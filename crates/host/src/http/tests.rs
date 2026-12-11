@@ -73,11 +73,7 @@ fn exact_body_headers_no_redirects_truncation_and_response_limit() {
         let requests = peer.finish();
         assert_eq!(requests[0].body, b"\x00binary\xff");
         assert!(requests[0].head.contains("Bearer synthetic"));
-        assert!(
-            requests[0]
-                .head
-                .contains(&format!("lh/{}", env!("CARGO_PKG_VERSION")))
-        );
+        assert!(requests[0].head.contains(&format!("lh/{VERSION}")));
     }
 }
 
