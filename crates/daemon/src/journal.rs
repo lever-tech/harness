@@ -20,13 +20,13 @@ use lh_host::{
     clock::Clock,
     file::{self, Directory, Open},
 };
-use lh_session::protocol::{Down, Event, Up};
+use lh_session::protocol::{Down, Event, Recalled, Up};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 pub const NAME: &str = "journal.jsonl";
@@ -58,10 +58,11 @@ struct Kept {
     clock: Clock,
 }
 
-/// The journal of one owner. The default keeps nothing.
-#[derive(Default)]
+/// The journal of one owner. The default keeps nothing. A handle to it is as
+/// good as the journal itself: every line of it goes through one file.
+#[derive(Default, Clone)]
 pub struct Journal {
-    kept: Option<Kept>,
+    kept: Option<Arc<Kept>>,
 }
 
 impl Journal {
@@ -90,11 +91,11 @@ impl Journal {
     pub fn open(state: &Directory, clock: Clock) -> Self {
         let kept = state.try_clone().ok().and_then(|dir| {
             let file = dir.file(NAME, Open::Either).ok()?;
-            Some(Kept {
+            Some(Arc::new(Kept {
                 dir,
                 file: Mutex::new(file),
                 clock,
-            })
+            }))
         });
 
         Self { kept }
@@ -140,6 +141,28 @@ impl Journal {
         keep(&kept.file, &kept.clock, client, "up", line);
     }
 
+    /// Keeps `text` as a prompt nobody sent: one dropped from a draft before
+    /// it was sent, or one the owner holds no more because another save said
+    /// nothing of it. Nothing a person typed is dropped without a copy here.
+    pub fn unsent(&self, client: &str, session: &str, text: &str) {
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+
+        let up = Up::Unsent {
+            session: session.to_owned(),
+            text: text.to_owned(),
+        };
+        let Ok(line) = serde_json::to_vec(&up) else {
+            return;
+        };
+
+        keep(&kept.file, &kept.clock, client, "up", &line);
+    }
+
     /// Keeps `down`, what `client` is told, when it says that something
     /// could not be done.
     pub fn told(&self, client: &str, down: &Down) {
@@ -173,11 +196,12 @@ impl Journal {
         }
     }
 
-    /// The prompts written before, the newest first, each once.
+    /// The prompts written before, the newest first, each once: those a
+    /// session took, and those dropped from a draft before one did.
     ///
     /// Opens a separate read-only file handle via the held directory fd so
     /// recall never contends with the write mutex held by `took`/`told`/`fault`.
-    pub fn prompts(&self) -> Vec<String> {
+    pub fn prompts(&self) -> Vec<Recalled> {
         let mut seen = BTreeSet::new();
         let mut bytes = 0;
 
@@ -186,15 +210,18 @@ impl Journal {
         let prompts = lines.filter_map(|line| match serde_json::from_slice(line) {
             Ok(Entry {
                 up: Up::Prompt { text, .. },
-            }) => Some(text),
+            }) => Some(Recalled::sent(text)),
+            Ok(Entry {
+                up: Up::Unsent { text, .. },
+            }) => Some(Recalled { text, unsent: true }),
             _ => None,
         });
 
         prompts
-            .filter(|text| seen.insert(text.clone()))
+            .filter(|prompt| seen.insert(prompt.text.clone()))
             .take(PROMPTS)
-            .take_while(|text| {
-                bytes += text.len();
+            .take_while(|prompt| {
+                bytes += prompt.text.len();
                 bytes <= BYTES
             })
             .collect()
@@ -282,6 +309,10 @@ fn looks(up: &Up) -> bool {
             | Up::Profiles { .. }
             | Up::Loadable { .. }
             | Up::Recall { .. }
+            // What is typed and not sent is kept beside its session, whole:
+            // a journal line for every pause would hold a person's draft
+            // twice, and this is not where the person's unsent text lives.
+            | Up::Draft { .. }
     )
 }
 
@@ -309,7 +340,7 @@ mod tests {
 
         // Holding the write mutex must not block `prompts()`.
         let _guard = journal.kept.as_ref().unwrap().file.lock().unwrap();
-        assert_eq!(journal.prompts(), vec!["remembered"]);
+        assert_eq!(journal.prompts(), vec![Recalled::sent("remembered")]);
     }
 
     #[test]
@@ -396,7 +427,7 @@ mod tests {
         assert!(after.ends_with(prompt_line.as_bytes()));
 
         let journal = Journal::open(&state, Clock::test(None));
-        assert_eq!(journal.prompts(), vec!["survives-cap"]);
+        assert_eq!(journal.prompts(), vec![Recalled::sent("survives-cap")]);
     }
 
     #[test]

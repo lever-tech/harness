@@ -70,7 +70,8 @@ fn an_editor_that_failed_or_wrote_too_much_leaves_the_draft_as_it_was() {
 }
 
 /// Ctrl+U empties the whole draft from wherever the caret is, and one undo
-/// brings it back; a cleared draft is no one's to recall.
+/// brings it back; what a clear takes is kept with the prompts written
+/// before, as one nobody sent, so that a clear never loses words.
 #[test]
 fn ctrl_u_empties_the_draft_and_undo_brings_it_back() {
     let mut app = following();
@@ -82,7 +83,15 @@ fn ctrl_u_empties_the_draft_and_undo_brings_it_back() {
     press(&mut app, Key::new(Code::Up));
     press(&mut app, Key::new(Code::Home));
 
-    assert!(press(&mut app, control('u')).is_empty());
+    let intents = press(&mut app, control('u'));
+    assert!(
+        matches!(
+            intents.as_slice(),
+            [Intent::Send(Up::Unsent { session, text })]
+                if session == "root" && text == "a first line\na second line"
+        ),
+        "{intents:?}"
+    );
     let cleared = text(&mut app);
     assert!(!cleared.contains("a first line"), "{cleared}");
     assert!(!cleared.contains("a second line"), "{cleared}");
@@ -93,12 +102,20 @@ fn ctrl_u_empties_the_draft_and_undo_brings_it_back() {
     assert!(back.contains("a first line"), "{back}");
     assert!(back.contains("a second line"), "{back}");
 
-    // Nothing was sent, so nothing was kept to recall, and typing goes on.
+    // What the clear took is recall's, and only recall's: the draft is
+    // empty until the person takes it again.
     press(&mut app, control('u'));
     press(&mut app, Key::new(Code::Up));
     let recalled = text(&mut app);
-    assert!(!recalled.contains("a first line"), "{recalled}");
-    assert!(!recalled.contains("a second line"), "{recalled}");
+    assert!(recalled.contains("a first line"), "{recalled}");
+    assert!(recalled.contains("a second line"), "{recalled}");
+
+    // And it is listed as one nobody sent.
+    press(&mut app, control('u'));
+    kind(&mut app, "/recall");
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("unsent"), "{}", text(&mut app));
+    press(&mut app, Key::new(Code::Esc));
 
     kind(&mut app, "another");
     let typed = text(&mut app);
@@ -113,7 +130,11 @@ fn ctrl_underscore_takes_back_the_last_edit_of_the_draft() {
     let mut app = following();
     kind(&mut app, "a draft");
 
-    assert!(press(&mut app, control('u')).is_empty());
+    let cleared = press(&mut app, control('u'));
+    assert!(
+        matches!(cleared.as_slice(), [Intent::Send(Up::Unsent { .. })]),
+        "{cleared:?}"
+    );
     assert!(!text(&mut app).contains("a draft"));
 
     // One undo, and what the clear took is back.

@@ -31,10 +31,15 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      `node --test crates/web/tests/reveal.test.mjs`.
    - `bridge.mjs`: the Wasm C-ABI (`lh_room`, `lh_take`, `lh_commands`,
      `lh_markdown` and the limits), bounded both ways.
-   - `drafts.mjs`: drafts per session, the new session's under `NEW_SESSION`,
-     in `localStorage` under `lh.drafts.v1:<path>`. Capped at 256 KiB and 16
-     visits, and a draft with text is never evicted. Also the held drafts of
-     sessions that left.
+   - `drafts.mjs`: what one document holds of each session while it lives —
+     its draft, its caret, where it was left reading. A session's draft is the
+     owner's, kept beside that session's log, so nothing here is the only copy
+     of anything. The draft with no session yet (`NEW_SESSION`) is the page's
+     alone, in storage under `lh.new-draft.v1:<path>`. It owns `giveBack`: what
+     a prompt handed back to a draft becomes — the draft when it has nothing
+     written, `null` where a prompt the owner recalls is in the person's hands
+     there, and otherwise the text below a blank line. Tested by
+     `node --test crates/web/tests/drafts.test.mjs`.
    - `markdown.mjs`: the DOM for `lh_markdown` tokens, over an allow-list of
      tags.
    - `icons.mjs`: 14px monochrome icons, 1.5px strokes, square caps, miter

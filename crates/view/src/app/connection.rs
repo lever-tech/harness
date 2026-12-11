@@ -48,6 +48,9 @@ impl App {
     /// The surface is connected again.
     pub(super) fn find(&mut self, intents: &mut Vec<Intent>) {
         self.lost = None;
+        // Whatever was typed while there was no connection has a way to go
+        // now: the saves that could not fall due fall due at once.
+        self.resave();
         self.again = None;
         self.tries = 0;
         self.connections += 1;
