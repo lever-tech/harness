@@ -124,6 +124,9 @@ impl Log {
     /// input that writes is synced as it ends.
     pub fn close(&mut self) {
         self.file = None;
+        // Nothing is left to promote: the rename a draft waits for is the
+        // file it still holds, and a closed log holds none.
+        self.promote = false;
     }
 
     /// The file while the log holds it.
@@ -164,6 +167,10 @@ impl Log {
     }
 
     pub fn sync(&mut self) -> Result<()> {
+        // A closed log writes nothing, and renames nothing: what it holds is
+        // on disk already, and a sync of it is a caller that has lost it.
+        self.held()?;
+
         if self.dirty {
             file::sync(self.held()?)?;
             self.dirty = false;
@@ -303,4 +310,38 @@ fn parse(file: &File, mut each: impl FnMut(Seq, Record, u64) -> Result<()>) -> R
 /// One writer per log: a second owner fails here instead of interleaving.
 fn lock(file: File) -> Result<Locked> {
     Locked::take(file)?.map_err(|_| Error::new("SessionBusy"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record() -> Record {
+        serde_json::from_value(json!({"type": "started", "turn": 1, "at_ms": 0})).unwrap()
+    }
+
+    /// A log gives its file back once, and a caller that writes or syncs it
+    /// after is told it holds nothing: the records it wrote are on disk, and
+    /// nothing it says goes in behind the next holder of the session.
+    #[test]
+    fn a_write_after_close_is_refused() {
+        let root = lh_testkit::tempdir();
+        let dir = Directory::open(root.path()).unwrap();
+        let mut log = Log::draft(&dir).unwrap();
+        log.append(&record()).unwrap();
+        log.sync().unwrap();
+        log.promote();
+        log.close();
+
+        let written = log.append(&record()).unwrap_err();
+        assert_eq!(written.name(), "LogClosed", "{written}");
+
+        // A sync of a closed log is refused too, and an armed promotion goes
+        // with the file: nothing is renamed by a log that holds nothing.
+        let synced = log.sync().unwrap_err();
+        assert_eq!(synced.name(), "LogClosed", "{synced}");
+        assert!(log.is_draft(), "a closed log promoted nothing");
+        assert!(!dir.path().join(NAME).exists(), "nothing was renamed");
+    }
 }
