@@ -285,17 +285,11 @@ fn the_count_runs_from_when_the_provider_got_the_prefix() {
 }
 
 #[test]
-fn a_request_that_found_the_cache_says_how_much_of_the_prompt_it_read() {
+fn a_request_that_found_the_cache_is_a_hit() {
     let mut log = stated();
     log.push(tried(100, Some(40), None, 1_000, 500));
 
-    assert_eq!(
-        Glance::of(&log).cache_outcome,
-        Some(CacheOutcome::Hit {
-            read: 40,
-            prompt: 100
-        })
-    );
+    assert_eq!(Glance::of(&log).cache_outcome, Some(CacheOutcome::Hit));
 }
 
 #[test]
@@ -303,10 +297,7 @@ fn a_request_that_wrote_the_prefix_again_leaves_a_warm_one() {
     let mut log = stated();
     log.push(tried(100, Some(0), Some(100), 1_000, 500));
 
-    assert_eq!(
-        Glance::of(&log).cache_outcome,
-        Some(CacheOutcome::Wrote { wrote: 100 })
-    );
+    assert_eq!(Glance::of(&log).cache_outcome, Some(CacheOutcome::Wrote));
 }
 
 #[test]
@@ -338,20 +329,43 @@ fn a_miss_after_the_countdown_ran_out_is_lapsed() {
 }
 
 #[test]
-fn a_miss_with_nothing_changed_before_it_is_dropped() {
+fn a_miss_with_nothing_changed_before_it_is_unexplained() {
     let mut log = stated();
     log.push(tried(100, Some(40), None, 1_000, 500));
     log.push(tried(100, Some(0), None, 1_000 + 299_999, 500));
 
-    assert_eq!(Glance::of(&log).cache_outcome, Some(CacheOutcome::Dropped));
+    assert_eq!(
+        Glance::of(&log).cache_outcome,
+        Some(CacheOutcome::Unexplained)
+    );
+}
 
-    // A session's first request has nothing before it that lh saw dropped.
+#[test]
+fn the_first_request_of_a_session_has_no_cache_it_could_have_missed() {
+    // OpenAI's shape: the cache is counted, a write is not, and the first
+    // request of a session reads nothing because there is nothing yet to
+    // read. That is a cold start, not a cache lh saw go.
     let mut first = stated();
     first.push(tried(100, Some(0), None, 1_000, 500));
     assert_eq!(
         Glance::of(&first).cache_outcome,
-        Some(CacheOutcome::Dropped)
+        Some(CacheOutcome::Unknown)
     );
+
+    // The same shape after a request that measured the cache is a miss with
+    // no cause lh's records hold.
+    let mut later = stated();
+    later.push(tried(100, Some(40), None, 1_000, 500));
+    later.push(tried(100, Some(0), None, 2_000, 500));
+    assert_eq!(
+        Glance::of(&later).cache_outcome,
+        Some(CacheOutcome::Unexplained)
+    );
+
+    // A write counted at the first request is a prefix kept for the next.
+    let mut wrote = stated();
+    wrote.push(tried(100, Some(0), Some(100), 1_000, 500));
+    assert_eq!(Glance::of(&wrote).cache_outcome, Some(CacheOutcome::Wrote));
 }
 
 #[test]

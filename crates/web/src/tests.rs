@@ -2615,7 +2615,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     // terminal's border does.
     assert_eq!(
         at(1_500_000),
-        format!("{line} · lapsed $0.12 · settings pending")
+        format!("{line} · stale $0.12 · settings pending")
     );
 
     for zoom in [" · steps", " · everything", ""] {
@@ -2623,20 +2623,20 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         assert!(zoomed["state"].get("blocks").is_some());
         assert_eq!(
             meta(zoomed),
-            format!("{line} · lapsed $0.12{zoom} · settings pending")
+            format!("{line} · stale $0.12{zoom} · settings pending")
         );
     }
 
-    // A request that read nothing of the cache says why, and the countdown
-    // says nothing against it: one line, one wording, both surfaces.
+    // A request that read nothing of the cache says why, and no minute of
+    // the countdown says otherwise: one line, one wording, both surfaces.
     for (why, said) in [
-        (lh_session::protocol::CacheOutcome::Rebuilt, "rebuilt"),
-        (lh_session::protocol::CacheOutcome::Lapsed, "lapsed"),
-        (lh_session::protocol::CacheOutcome::Dropped, "dropped"),
+        (lh_session::protocol::CacheOutcome::Rebuilt, "miss:new"),
+        (lh_session::protocol::CacheOutcome::Lapsed, "miss:timer"),
+        (lh_session::protocol::CacheOutcome::Unexplained, "miss"),
     ] {
         let mut missed = glance.clone();
         missed.cache_outcome = Some(why);
-        let sight = page.down(&event(
+        page.down(&event(
             SESSION,
             Event::Head {
                 next: 0,
@@ -2646,14 +2646,18 @@ fn the_meta_line_says_what_the_terminal_border_does() {
                 catchup: Vec::new(),
             },
         ));
+
+        let sight = |page: &mut Page, wall_ms: u64| {
+            meta(page.act(json!({"type": "sight", "now_ms": 1.0, "wall_ms": wall_ms})))
+        };
         assert_eq!(
-            meta(sight),
-            format!("{line} · cold · {said} · settings pending")
+            sight(&mut page, 1_060_000),
+            format!("{line} · {said} · settings pending")
         );
-        // A minute of lh's countdown later says the same: nothing it counts
-        // changes what the provider answered.
-        let later = meta(page.act(json!({"type": "sight", "now_ms": 1.0, "wall_ms": 1_060_000})));
-        assert_eq!(later, format!("{line} · cold · {said} · settings pending"));
+        assert_eq!(
+            sight(&mut page, 1_120_000),
+            format!("{line} · {said} · settings pending")
+        );
     }
 
     // Staged mid-turn compaction surfaces in meta alongside pending settings.

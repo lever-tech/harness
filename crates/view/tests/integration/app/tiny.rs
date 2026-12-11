@@ -529,7 +529,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     // request that finds none says: the row says which clock ran out.
     assert_eq!(
         border(&mut app, 43 * minute),
-        format!("{spent}{} fake m lapsed $0.34 ─", rule(11))
+        format!("{spent}{} fake m stale $0.34 ─", rule(12))
     );
     assert_eq!(app.due(43 * minute), None);
 
@@ -540,7 +540,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
         ..glance.clone()
     };
     app.handle(head(&unpriced), 43 * minute);
-    assert!(border(&mut app, 43 * minute).contains("fake m lapsed"));
+    assert!(border(&mut app, 43 * minute).contains("fake m stale"));
 
     let unstated = Glance {
         cache_ttl: None,
@@ -907,12 +907,10 @@ fn the_border_says_why_the_cache_is_cold() {
     // the minute the provider was given the prompt. So does one that wrote the
     // prefix again: the next request finds a cache either way.
     for found in [
-        CacheOutcome::Hit {
-            read: 39_000,
-            prompt: 41_000,
-        },
-        CacheOutcome::Wrote { wrote: 41_000 },
-        // A wire that counts no cache leaves lh's countdown alone.
+        CacheOutcome::Hit,
+        CacheOutcome::Wrote,
+        // A wire that counts no cache, or a session's first request, leaves
+        // lh's countdown alone.
         CacheOutcome::Unknown,
     ] {
         let row = at(&mut app, &glance(Some(found)), 50, 0);
@@ -921,40 +919,58 @@ fn the_border_says_why_the_cache_is_cold() {
     }
 
     // One that found none says so, and why, whatever lh's countdown says: the
-    // provider's own count is the fact, and a minute of the countdown changes
-    // nothing of it.
+    // provider's own count is the fact, and no minute of the countdown changes
+    // it. The end of that countdown does, and is when the border turns.
     for (miss, said) in [
-        (CacheOutcome::Rebuilt, "cold · rebuilt"),
-        (CacheOutcome::Lapsed, "cold · lapsed"),
-        (CacheOutcome::Dropped, "cold · dropped"),
+        (CacheOutcome::Rebuilt, "miss:new"),
+        (CacheOutcome::Lapsed, "miss:timer"),
+        (CacheOutcome::Unexplained, "miss"),
     ] {
         let row = at(&mut app, &glance(Some(miss)), 50, 0);
         assert_eq!(
             row,
             format!("{spent}{} fake m {said} ─", rule(23 - columns(said)))
         );
-        assert_eq!(app.due(0), None);
+        // lh's countdown for that request was 17 minutes old, of the hour it
+        // counted: the part turns when the rest of it is out.
+        assert_eq!(app.due(0), Some(43 * 60_000));
+        assert_eq!(
+            at(&mut app, &glance(Some(miss)), 50, 60_000),
+            format!("{spent}{} fake m {said} ─", rule(23 - columns(said)))
+        );
+        assert_eq!(app.due(60_000), Some(43 * 60_000));
+
+        // Past it, the miss is older than the lifetime lh counted for it, and
+        // the part says what the countdown says.
+        assert_eq!(
+            at(&mut app, &glance(Some(miss)), 50, 43 * 60_000),
+            format!("{spent}{} fake m stale $0.34 ─", rule(12))
+        );
+        assert_eq!(app.due(43 * 60_000), None);
     }
 
-    // The reason is a part of the right like any other: whole or not at all,
-    // and never cut into a word that says something else.
-    let dropped = glance(Some(CacheOutcome::Dropped));
+    // A reason is a part of the right like any other: whole or not at all, and
+    // never cut into a word that says something else.
+    let miss = glance(Some(CacheOutcome::Unexplained));
     assert_eq!(
-        at(&mut app, &dropped, 44, 0),
-        format!("{spent}{} fake m cold · dropped ─", rule(3))
+        at(&mut app, &miss, 44, 0),
+        format!("{spent}{} fake m miss ─", rule(13))
+    );
+    assert_eq!(at(&mut app, &miss, 30, 0), "root $1.50 42k ─── fake m miss");
+    assert_eq!(at(&mut app, &miss, 18, 0), "root ─ fake m miss");
+
+    let rebuilt = glance(Some(CacheOutcome::Rebuilt));
+    assert_eq!(
+        at(&mut app, &rebuilt, 36, 0),
+        format!("{spent}{} fake m miss:new ─", rule(1))
     );
     assert_eq!(
-        at(&mut app, &dropped, 40, 0),
-        "root $1.50 42k ─── fake m cold · dropped"
+        at(&mut app, &rebuilt, 32, 0),
+        "root $1.50 42k ─ fake m miss:new"
     );
-    assert_eq!(
-        at(&mut app, &dropped, 30, 0),
-        "root ─── fake m cold · dropped"
-    );
-    // Narrow enough for the count alone: what is left whole says that, and
-    // the reason goes rather than a part of it standing for the whole.
-    assert_eq!(at(&mut app, &dropped, 26, 0), "root $1.50 42k ──── fake m");
-    assert_eq!(at(&mut app, &dropped, 18, 0), "─ root ── fake m ─");
+    // Narrow enough for the count alone: what is left whole says that, and the
+    // reason goes rather than a part of it standing for the whole.
+    assert_eq!(at(&mut app, &rebuilt, 18, 0), "─ root ── fake m ─");
 
     // With nothing measured of the cache, the row is the one it always was.
     let unstated = glance(None);
@@ -962,9 +978,91 @@ fn the_border_says_why_the_cache_is_cold() {
         at(&mut app, &unstated, 50, 0),
         format!("{spent}{} fake m warm 43m ─", rule(15))
     );
-    let lapsed = 43 * 60_000;
+    let stale = 43 * 60_000;
     assert_eq!(
-        at(&mut app, &unstated, 50, lapsed),
-        format!("{spent}{} fake m lapsed $0.34 ─", rule(11))
+        at(&mut app, &unstated, 50, stale),
+        format!("{spent}{} fake m stale $0.34 ─", rule(12))
+    );
+}
+
+#[test]
+fn a_sessions_first_request_says_what_the_countdown_says() {
+    use lh_session::record::Record;
+
+    // OpenAI's shape: a cache read counted, no write counted. The first
+    // request of a session reads nothing because nothing is there yet, and lh
+    // has no cache of its own to have seen go: the border keeps its countdown.
+    let log = |read: u64| {
+        let log: Vec<Record> = vec![
+            serde_json::from_value(json!({"type": "session", "version": lh_session::record::VERSION,
+                "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+                "directory": "/", "created_ms": 1}))
+            .unwrap(),
+            serde_json::from_value(json!({"type": "frame", "endpoint": "https://example.test/v1",
+                "wire": "chat_completions", "model": "gpt", "max_tokens": null,
+                "instructions": "be brief", "tools": [{"name": "shell", "parameters": {"properties": {}}}],
+                "extra_body": null, "cache_ttl": "1h"}))
+            .unwrap(),
+            serde_json::from_value(json!({"type": "attempt", "attempt": 1, "http_status": 200,
+                "error": null, "bytes": 10, "ms": 0, "retry_ms": null, "output_ms": null,
+                "answer_ms": null, "timings": null,
+                "usage": {"prompt_tokens": 41_000, "completion_tokens": 1_400, "cached_tokens": read},
+                "cold_usd_estimate": 0.34, "ended_unix_ms": 10 * DAY_MS - 17 * 60_000}))
+            .unwrap(),
+        ];
+        log
+    };
+    let from = |records: &[Record]| {
+        let mut glance = Glance::of(records);
+        glance.profile = "fake".into();
+        glance.usage = UsageTotal {
+            cost_usd: 1.5,
+            reported: 1,
+            ..UsageTotal::default()
+        };
+
+        glance
+    };
+    let mut app = app();
+    let head = |glance: &Glance| {
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        })
+    };
+    let row = |app: &mut App, glance: &Glance| {
+        app.handle(head(glance), 0);
+        app.handle(
+            Occurrence::Resize {
+                width: 50,
+                height: 6,
+            },
+            0,
+        );
+        app.screen(0).lines[4].text().trim_end().to_owned()
+    };
+    let spent = "─ root $1.50 42k ";
+    let rule = |columns: usize| "─".repeat(columns);
+
+    app.open();
+
+    // Read nothing, nothing measured before it: no cache of lh's went.
+    let first = from(&log(0));
+    assert_eq!(first.cache_outcome, Some(CacheOutcome::Unknown));
+    assert_eq!(
+        row(&mut app, &first),
+        format!("{spent}{} fake gpt warm 43m ─", rule(13))
+    );
+    assert_eq!(app.due(0), Some(60_000));
+
+    // Read some of it: a hit, and warm, as any other.
+    let found = from(&log(39_000));
+    assert_eq!(found.cache_outcome, Some(CacheOutcome::Hit));
+    assert_eq!(
+        row(&mut app, &found),
+        format!("{spent}{} fake gpt warm 43m ─", rule(13))
     );
 }

@@ -32,7 +32,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -817,11 +817,11 @@ pub struct Launch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "what", rename_all = "snake_case")]
 pub enum CacheOutcome {
-    /// The provider served this much of the prompt from what it kept.
-    Hit { read: u64, prompt: u64 },
+    /// The provider served some of the prompt from what it kept.
+    Hit,
     /// It served none of it and wrote the prefix anew, so the next request
     /// finds one it keeps, however it got there.
-    Wrote { wrote: u64 },
+    Wrote,
     /// It served none and kept none, after what is sent was made anew between
     /// this request and the last one that measured it: an edit, a rewind, a
     /// new frame, or a prompt that came back shorter.
@@ -829,12 +829,12 @@ pub enum CacheOutcome {
     /// It served none and kept none, and lh's own countdown for the previous
     /// request had run out before this one began.
     Lapsed,
-    /// It served none and kept none, and no record lh holds says why: the
-    /// provider let go of it early, never had it, or keys the same prefix in
-    /// a way lh cannot see.
-    Dropped,
-    /// The provider counts no cache at all, so lh's own countdown is all it
-    /// has to go by.
+    /// It served none and kept none, with a request before it that measured
+    /// the cache and no record lh holds saying why: the provider let go of it
+    /// early, or keys the same prefix in a way lh cannot see.
+    Unexplained,
+    /// Nothing says: the provider counts no cache at all, or no request
+    /// measured one before this one, which is no loss but a cold start.
     Unknown,
 }
 
@@ -1010,17 +1010,19 @@ impl Glance {
             return CacheOutcome::Unknown;
         }
 
-        let read = read.unwrap_or(0);
-        if read > 0 {
-            return CacheOutcome::Hit {
-                read,
-                prompt: usage.prompt_tokens,
-            };
+        if read.unwrap_or(0) > 0 {
+            return CacheOutcome::Hit;
+        }
+        if wrote.unwrap_or(0) > 0 {
+            return CacheOutcome::Wrote;
         }
 
-        let wrote = wrote.unwrap_or(0);
-        if wrote > 0 {
-            return CacheOutcome::Wrote { wrote };
+        // Nothing measured this session's cache before this request: there was
+        // nothing here for it to fall out of. A wire that keeps a prefix
+        // without counting writes leaves the next request a warm one whether
+        // it says so or not, and lh cannot see which.
+        if self.measured_ms == 0 {
+            return CacheOutcome::Unknown;
         }
 
         // A rebuild is what lh's own records say for certain, and a lapse is
@@ -1030,17 +1032,19 @@ impl Glance {
         match (rebuilt, !rebuilt && self.lapsed(started)) {
             (true, _) => CacheOutcome::Rebuilt,
             (false, true) => CacheOutcome::Lapsed,
-            (false, false) => CacheOutcome::Dropped,
+            (false, false) => CacheOutcome::Unexplained,
         }
     }
 
     /// Whether what the context sends was made anew since the last request
     /// that measured it: each record that does it lets go of the measurement,
-    /// and a prompt that came back shorter is the same thing in the count.
+    /// and a prompt that came back shorter is the same thing in the count. A
+    /// request that measured none was let go of, the session having measured
+    /// one: see [`Self::read`].
     fn rebuilt(&self, usage: &Usage) -> bool {
         match self.measured {
             Some(measured) => usage.prompt_tokens < measured.prompt_tokens,
-            None => self.measured_ms > 0,
+            None => true,
         }
     }
 
