@@ -896,6 +896,14 @@ fn limits(provider: &Record<'_>, paths: &mut Paths) -> Result<Option<limits::Spe
             let interval_s = record
                 .typed::<Int<10, 3600>>("interval_s")?
                 .unwrap_or(Int(limits::INTERVAL_S));
+            // Two runs never overlap: a deadline longer than the interval
+            // between run beginnings would have them carry on into each other.
+            if interval_s.0 < timeout_s.0 {
+                let reason = "an interval is at least the deadline, or two runs would overlap";
+                let at = record.get("interval_s").unwrap_or(command_at);
+
+                return Err(tree.fail(at, "InvalidConfig", reason).field("interval_s"));
+            }
 
             Some(limits::Command {
                 argv,

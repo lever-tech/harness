@@ -185,6 +185,11 @@ fn a_limits_block_is_closed_and_keeps_its_lines() {
             7,
             "in 512..=65536",
         ),
+        (
+            "        limits: {command: [/home/limits], timeout_s: 30, interval_s: 10}",
+            7,
+            "an interval is at least the deadline, or two runs would overlap",
+        ),
     ] {
         let body = format!(
             "profiles:\n  a:\n    model:\n      id: m\n      provider:\n        endpoint: https://provider.invalid/x\n{body}\n"
