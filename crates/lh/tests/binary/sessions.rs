@@ -11,7 +11,8 @@ use lh_session::{
     record::Outcome,
     roster::{Attention, Brief},
 };
-use lh_testkit::{HANG, Peer, TempDir, chat, response, tempdir};
+use lh_testkit::{HANG, Peer, TempDir, chat, response, tempdir, tool_call};
+use serde_json::json;
 use std::{collections::BTreeSet, fs, io::Write, path::Path, process::Output, sync::mpsc};
 
 /// Copies one real empty log to deterministic ids without changing the id generator.
@@ -639,6 +640,135 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     drop(person);
     owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 4);
+}
+
+/// A turn whose one call is a shell's, which the test profile asks about.
+fn asks() -> Vec<u8> {
+    let call = tool_call(0, "one", "shell", json!({"command": "true"}));
+
+    response(&chat(Some(json!([call]))))
+}
+
+#[test]
+fn a_filter_of_failed_or_idle_sessions_takes_them() {
+    let root = tempdir();
+    let provider = Peer::start(vec![asks(), response(&chat(None))]);
+    daemon::settings(root.path(), &provider);
+    let (mut owner, mut tool) = Owner::start(root.path());
+
+    // One turn asks a call nobody is there to allow, and one simply ends.
+    let failed = daemon::create(&mut tool, false);
+    let idle = daemon::create(&mut tool, false);
+    let asked = run(root.path(), &failed);
+    assert_eq!(
+        asked.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&asked.stderr)
+    );
+    lh_testkit::succeeded(&run(root.path(), &idle));
+
+    let list = briefs(root.path());
+    assert_eq!(standing(&list, &failed), Attention::Failed);
+    assert_eq!(standing(&list, &idle), Attention::Idle);
+
+    // Each filter takes what stands so, and nothing else.
+    let failures = lh_at(root.path(), &["archive", "--failed"]);
+    lh_testkit::succeeded(&failures);
+    assert_eq!(
+        String::from_utf8(failures.stdout).unwrap(),
+        format!("archived 1: {failed}\n")
+    );
+
+    let idles = lh_at(root.path(), &["archive", "--idle"]);
+    lh_testkit::succeeded(&idles);
+    assert_eq!(
+        String::from_utf8(idles.stdout).unwrap(),
+        format!("archived 1: {idle}\n")
+    );
+
+    drop(tool);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 2);
+}
+
+#[test]
+fn a_person_prompting_a_headless_session_makes_it_attended() {
+    let root = tempdir();
+    let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    daemon::settings(root.path(), &provider);
+    let (mut owner, mut tool) = Owner::start(root.path());
+    let mut person = client::open(&owner.state.join("daemon.sock"), true).unwrap();
+
+    let session = daemon::create(&mut tool, false);
+    lh_testkit::succeeded(&run(root.path(), &session));
+    let first = daemon::brief(&mut person, |brief| {
+        brief.id == session && brief.ended.is_some()
+    });
+    let seq = first.ended.unwrap().seq;
+    assert_eq!(standing(&briefs(root.path()), &session), Attention::Idle);
+
+    // A person says something in it: its next turn is news, and it is
+    // headless no more.
+    daemon::prompt(&mut person, &session, 2);
+    daemon::brief(&mut person, |brief| {
+        brief.id == session
+            && brief.phase.is_none()
+            && brief.ended.as_ref().is_some_and(|ended| ended.seq > seq)
+    });
+    assert_eq!(standing(&briefs(root.path()), &session), Attention::Unseen);
+
+    let headless = lh_at(root.path(), &["archive", "--headless"]);
+    lh_testkit::succeeded(&headless);
+    assert_eq!(String::from_utf8(headless.stdout).unwrap(), "archived 0\n");
+
+    // Naming it marks the turn that ended, and then there is nothing to mark.
+    let marked = lh_at(root.path(), &["sessions", "seen", &session]);
+    lh_testkit::succeeded(&marked);
+    assert_eq!(
+        String::from_utf8(marked.stdout).unwrap(),
+        format!("seen 1: {session}\n")
+    );
+
+    let again = lh_at(root.path(), &["sessions", "seen", &session]);
+    let said = String::from_utf8(again.stderr).unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    assert!(said.contains("NothingToSee"), "{said}");
+
+    drop(person);
+    drop(tool);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 2);
+}
+
+#[test]
+fn a_mark_that_cannot_be_written_is_not_kept() {
+    let root = tempdir();
+    let provider = Peer::start(vec![response(&chat(None))]);
+    daemon::settings(root.path(), &provider);
+    let (mut owner, tool) = Owner::start(root.path());
+    let mut person = client::open(&owner.state.join("daemon.sock"), true).unwrap();
+
+    let session = daemon::create(&mut person, false);
+    lh_testkit::succeeded(&run(root.path(), &session));
+    assert_eq!(standing(&briefs(root.path()), &session), Attention::Unseen);
+
+    // Where the mark is kept is a directory, so no mark can be.
+    let place = owner.state.join("sessions").join(&session).join(".seen");
+    fs::create_dir(&place).unwrap();
+
+    let marked = lh_at(root.path(), &["sessions", "seen", &session]);
+    let said = String::from_utf8(marked.stderr).unwrap();
+    assert_eq!(marked.status.code(), Some(1));
+    assert!(said.contains("SessionNotSeen"), "{said}");
+    assert!(said.contains(&session), "{said}");
+    assert_eq!(String::from_utf8(marked.stdout).unwrap(), "seen 0\n");
+
+    fs::remove_dir(&place).unwrap();
+    drop(person);
+    drop(tool);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 1);
 }
 
 #[test]
