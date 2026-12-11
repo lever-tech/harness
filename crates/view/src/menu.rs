@@ -1,9 +1,9 @@
 //! The one menu: a line to type on, and a list it filters.
 //!
 //! The palette, a command's argument, the timeline's points and a
-//! confirmation are all this one thing, and differ only in what they list. It takes the whole screen for one choice: the query where the
-//! draft was, and the results standing up from it at the foot of the
-//! screen. A tree can fold under its chevrons, and the arrows go out of a
+//! confirmation are all this one thing, and differ only in what they list.
+//! It takes the whole screen for one choice: the query where the draft was,
+//! and the results standing up from it at the foot of the screen. A tree can fold under its chevrons, and the arrows go out of a
 //! row's branch or in under what it holds; a query searches the whole tree
 //! and lists its matches directly, the best against it at the foot of the
 //! list, where the arrows stay the query's own. A list that is no tree grows
