@@ -1544,12 +1544,12 @@ fn edges(crown: usize, cells: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Work still going shines across the header's words rather than beside them:
-/// no glyph is added to them, no cell either, and the window is somewhere else
-/// half a sweep on. Its crown is one cell, an edge two either side of it, and
-/// the words it leaves are the base it comes back to.
+/// Work still going shines across a header's own words rather than beside
+/// them: no glyph is added to them, no cell either, and the window is
+/// somewhere else half a sweep on. Its crown is one cell, an edge two either
+/// side of it, and the words it leaves are the base it comes back to.
 #[test]
-fn a_running_headers_words_shine_and_the_window_moves() {
+fn a_header_whose_work_goes_shines_and_the_window_moves() {
     let mut mirror = mirror(vec![started(1), user("go")]);
     mirror.apply(
         Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
@@ -1580,7 +1580,7 @@ fn a_running_headers_words_shine_and_the_window_moves() {
     let row = &start[0];
 
     // The words of a shining header are the words of a settled one: the mark
-    // costs no cell, and it is no frame of an animation standing beside them.
+    // costs no cell, and no frame of an animation stands beside them.
     assert_eq!(words(start.clone()), ["thinking · hm"]);
     assert_eq!(words(half.clone()), ["thinking · hm"]);
     assert_eq!(columns(&row.text()), 13);
@@ -1597,7 +1597,8 @@ fn a_running_headers_words_shine_and_the_window_moves() {
     assert_eq!(styled_at(&half[0], Style::ShineEdge), edges(11, 13));
     assert!(shines(row) && shines(&half[0]));
 
-    // Only the header's first row wears it.
+    // What a block says under its header is its own: the shine is no mark of
+    // a body.
     let body = Lines::new(&mirror, &env).at(0).body(&Key::Thinking, 40);
     assert!(!body.iter().any(shines));
 }
