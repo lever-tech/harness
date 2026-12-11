@@ -620,6 +620,26 @@ fn positionals_handles_repeated_flags_and_union_metavars() {
 }
 
 #[test]
+fn a_positional_is_read_by_the_same_rule_as_a_value() {
+    for word in [
+        "POS",
+        "[POS]",
+        "POS...",
+        "[POS]...",
+        "ID|new",
+        "DATE|Nd|Nh",
+        "[NAME=]VALUE",
+        "|",
+        "lower",
+        "",
+    ] {
+        let found = positionals(word);
+
+        assert_eq!(found.len(), usize::from(metavar(word).is_some()), "{word}");
+    }
+}
+
+#[test]
 fn a_union_of_flags_takes_no_value_and_a_union_of_words_names_one() {
     // `|` between two options separates them: each is a flag with no value.
     let line = args("stats --json");
