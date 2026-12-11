@@ -781,6 +781,44 @@ mod calls {
         assert_eq!(head, ["docs find < \"args.json\" → \"res\" · timeout 45s"]);
     }
 
+    /// A call that asks what a tool takes says so, beside its request and
+    /// under it, as it says where its output goes.
+    #[test]
+    fn an_mcp_call_that_asks_for_a_schema_shows_it() {
+        let (head, source) = shown(
+            vec![
+                started(1),
+                call(
+                    "mcp",
+                    json!({"server": "docs", "tool": "find", "schema": true}),
+                ),
+                tool_result(json!({"status": "exited", "exit_code": 0})),
+            ],
+            40,
+        );
+
+        assert_eq!(head, ["docs find · schema"]);
+        assert_eq!(source, "docs find · schema\nmodel saw this");
+
+        // What the request holds below the row says it again, with the
+        // schema the tool answered with.
+        let mirror = mirror(vec![
+            started(1),
+            call(
+                "mcp",
+                json!({"server": "docs", "tool": "find", "schema": true}),
+            ),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+
+        assert_eq!(
+            words(lines.body(&node(1, Part::Call(0)), 40)),
+            ["request · docs find · schema", "model saw this"]
+        );
+    }
+
     /// A child's send names what was added to its prompt.
     #[test]
     fn an_agent_send_shows_the_value_added_to_its_prompt() {
