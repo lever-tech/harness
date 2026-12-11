@@ -103,6 +103,38 @@ fn a_warm_asks_for_the_least_answer_each_wire_takes() {
 }
 
 #[test]
+fn a_session_left_quiet_sends_no_warm_of_its_own() {
+    let mut session = wired(Wire::AnthropicMessages);
+    session.effects.clear();
+
+    // No wake is asked for: nothing is scheduled against the hour a prompt
+    // is kept.
+    assert!(session.machine.deadline().is_none());
+
+    // Two hours of quiet, past that hour, and the tick a machine asks for:
+    // no request, no record, nothing. A warm pays the whole prefix read to
+    // keep a cache the hour usually keeps anyway, so it is only ever the one
+    // a person asks for.
+    session.pass(2 * 60 * 60 * 1000);
+    session.feed(Input::Tick);
+
+    assert!(session.machine.deadline().is_none());
+    assert!(
+        session.effects.is_empty(),
+        "{} effects",
+        session.effects.len()
+    );
+    assert!(!session.log.iter().any(
+        |record| matches!(record, Record::Attempt(attempt) if attempt.purpose == Purpose::Warm)
+    ));
+
+    // The prefix was there all along for a warm someone does ask for.
+    warm(&mut session, 7);
+    let (_, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Warm);
+}
+
+#[test]
 fn a_warm_sends_the_present_prefix_and_writes_only_the_exchange() {
     let mut session = answered();
     let context: Vec<Message> = session
@@ -605,7 +637,7 @@ fn a_cut_warm_keeps_usage_clean_and_updates_measured_len_after_rewind() {
     assert_eq!(glance.measured.unwrap().prompt_tokens, 80);
     assert_eq!(glance.measured_ms, attempt.ended_unix_ms);
     assert!(glance.usage.complete);
-    assert!(!glance.usage.unpriced);
+    assert_eq!(glance.usage.unknown, 0);
     assert_eq!(
         session.machine.state().measured_len(),
         session.machine.state().context().len()

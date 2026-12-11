@@ -398,7 +398,8 @@ fn footer() {
     );
 }
 
-/// Non-completed outcomes lead the footer; unpriced usage stays tokens, never a bound.
+/// Non-completed outcomes lead the footer; a response nobody priced is said
+/// to be unknown, never given a bound or a dollar it did not have.
 #[test]
 fn footer_outcomes_and_unpriced_usage() {
     let key = Key::Footer(Id {
@@ -425,7 +426,7 @@ fn footer_outcomes_and_unpriced_usage() {
 
         assert_eq!(
             words(lines.head(&key, 80, true)),
-            [format!("{prefix} · 0s · 23:00 · 1.5k tok")]
+            [format!("{prefix} · 0s · 23:00 · 1 unknown")]
         );
         assert_eq!(
             words(lines.body(&key, 80)),
@@ -539,7 +540,8 @@ fn a_table_is_drawn_with_no_frame_around_it() {
     }
 }
 
-/// Known prices remain exact even when the tree lacks an unpriced-token subtotal.
+/// Known prices remain exact, and what nobody priced is counted beside them,
+/// never folded in.
 #[test]
 fn mixed_prices() {
     let mirror = mirror(vec![
@@ -561,7 +563,7 @@ fn mixed_prices() {
 
     assert_eq!(
         words(lines.head(&key, 80, true)),
-        ["0s · 00:00 · $0.12 + unpriced tokens"]
+        ["0s · 00:00 · $0.12 · 1 unknown"]
     );
 }
 

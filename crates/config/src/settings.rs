@@ -17,7 +17,7 @@ use lh_core::{
     policy::Policy,
     text,
     url::Url,
-    usage::Cost,
+    usage::{Billing, Cost},
 };
 use serde_json::{Map, Value};
 use std::{
@@ -75,6 +75,9 @@ pub struct Profile {
     pub effort: Option<Effort>,
     pub efforts: Option<Vec<Effort>>,
     pub cost: Option<Cost>,
+    /// How the provider charges for this model: a plan has no dollars at all,
+    /// and no estimate is made for one.
+    pub billing: Billing,
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
     pub compact_reserve: Int<1, 1_000_000_000>,

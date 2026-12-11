@@ -28,7 +28,12 @@ pub struct MeterSnapshot {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
-    pub cost_usd: f64,
+    /// What the session has spent that a provider priced, as a bare number:
+    /// a plan has no dollars at all, and nothing priced is no number either.
+    pub cost_usd: Option<f64>,
+    /// The whole spend in the one form every surface shows, an estimate named
+    /// as one, and empty for a plan.
+    pub cost: String,
 }
 
 #[derive(Serialize)]
@@ -45,7 +50,8 @@ struct MeterData<'a> {
     input_tokens: u64,
     cached_tokens: u64,
     output_tokens: u64,
-    cost_usd: String,
+    cost_usd: Option<f64>,
+    cost: String,
     elapsed_ms: u64,
     cwd: String,
 }
@@ -94,7 +100,8 @@ pub(super) fn append(
         input_tokens: snap.input_tokens,
         cached_tokens: snap.cached_tokens,
         output_tokens: snap.output_tokens,
-        cost_usd: format!("{:.4}", snap.cost_usd),
+        cost_usd: snap.cost_usd,
+        cost: snap.cost.clone(),
         elapsed_ms,
         cwd: cwd_text,
     };
@@ -166,6 +173,8 @@ fn expand_template(template: &str, data: &MeterData<'_>) -> String {
     let cached_tokens = data.cached_tokens.to_string();
     let output_tokens = data.output_tokens.to_string();
     let elapsed_ms = data.elapsed_ms.to_string();
+    let cost_usd = data.cost_usd.map(|usd| format!("{usd:.4}"));
+    let cost_usd = cost_usd.as_deref().unwrap_or_default();
 
     let lookup = |key: &str| -> Option<&str> {
         match key {
@@ -181,7 +190,11 @@ fn expand_template(template: &str, data: &MeterData<'_>) -> String {
             "input_tokens" => Some(&input_tokens),
             "cached_tokens" => Some(&cached_tokens),
             "output_tokens" => Some(&output_tokens),
-            "cost_usd" => Some(&data.cost_usd),
+            // The number a template formats itself, and the money as every
+            // surface writes it: a template that writes `${cost_usd}` and the
+            // one that writes `{cost}` both read right.
+            "cost_usd" => Some(cost_usd),
+            "cost" => Some(&data.cost),
             "elapsed_ms" => Some(&elapsed_ms),
             "cwd" => Some(&data.cwd),
             _ => None,
@@ -289,17 +302,18 @@ mod tests {
             input_tokens: 12000,
             cached_tokens: 8000,
             output_tokens: 1500,
-            cost_usd: "0.0420".into(),
+            cost_usd: Some(0.05),
+            cost: "$0.05".into(),
             elapsed_ms: 250,
             cwd: "/tmp".into(),
         };
         let rendered = expand_template(
-            "[meter] {tool} #{calls} turn {turn} ctx {context_tokens}/{context_window} ({context_pct}%) ${cost_usd} {unknown}",
+            "[meter] {tool} #{calls} turn {turn} ctx {context_tokens}/{context_window} ({context_pct}%) {cost} ${cost_usd} {unknown}",
             &data,
         );
         assert_eq!(
             rendered,
-            "[meter] shell #7 turn 3 ctx 5000/10000 (50%) $0.0420 {unknown}"
+            "[meter] shell #7 turn 3 ctx 5000/10000 (50%) $0.05 $0.0500 {unknown}"
         );
     }
 
@@ -319,7 +333,8 @@ mod tests {
             input_tokens: 200,
             cached_tokens: 50,
             output_tokens: 30,
-            cost_usd: "0.0010".into(),
+            cost_usd: Some(0.01),
+            cost: "$0.01".into(),
             elapsed_ms: 12,
             cwd: "/tmp".into(),
         };

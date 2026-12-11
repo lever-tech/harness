@@ -379,7 +379,9 @@ impl Attempt {
         let cancelled = self.error.as_deref() == Some(Error::CANCELLED);
         if self.error.is_some() && !(cancelled && self.usage.is_some()) {
             total.complete = false;
-            total.unpriced = true;
+            // What it spent is not pinned down: it may have metered less than
+            // it used, so its spend is unknown like a price nobody gave.
+            total.unknown += 1;
         }
         if self.error.is_none() || self.usage.is_some() {
             total.add(self.usage, self.cost_usd_estimate);
@@ -446,13 +448,25 @@ mod tests {
             "prompt_tokens": 100, "completion_tokens": 1, "cost": 0.25
         }))
         .unwrap();
-        for (error, metered, complete, cost) in [
+        for (error, metered, complete, money) in [
             (None, true, true, Some("$0.25")),
             (Some("Cancelled"), true, true, Some("$0.25")),
-            (Some("IncompleteResponse"), true, false, Some("≥ $0.25")),
-            (Some("IncompleteStream"), true, false, Some("≥ $0.25")),
-            (Some("Cancelled"), false, false, None),
-            (Some("ConnectFailed"), false, false, None),
+            // A reply that broke after it metered may have spent more than
+            // it said: its spend is unknown, and the price it gave stands.
+            (
+                Some("IncompleteResponse"),
+                true,
+                false,
+                Some("$0.25 · 1 unknown"),
+            ),
+            (
+                Some("IncompleteStream"),
+                true,
+                false,
+                Some("$0.25 · 1 unknown"),
+            ),
+            (Some("Cancelled"), false, false, Some("1 unknown")),
+            (Some("ConnectFailed"), false, false, Some("1 unknown")),
         ] {
             let attempt = Attempt {
                 error: error.map(Into::into),
@@ -462,7 +476,7 @@ mod tests {
             let mut total = UsageTotal::default();
             total.count(&attempt);
             assert_eq!(total.complete, complete, "{error:?}");
-            assert_eq!(total.cost().as_deref(), cost, "{error:?}");
+            assert_eq!(total.money().as_deref(), money, "{error:?}");
             assert_eq!(total.prompt, if metered { 100 } else { 0 });
             assert_eq!(total.completion, u64::from(metered));
         }
