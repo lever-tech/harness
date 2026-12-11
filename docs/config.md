@@ -117,7 +117,8 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
     its own file, the crew may not reach out.
 12. **Nothing runs early.** Loading, checking and showing a configuration run no command. A
     provider's key command runs at the first request to it; a server starts at the first list or
-    call by a session that holds it.
+    call by a session that holds it; a provider's declared `limits` command runs at a request a
+    session on that provider makes, and no more than once an interval.
 
 ## Not built yet
 
