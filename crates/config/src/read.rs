@@ -208,31 +208,58 @@ fn billing(model: &Record<'_>, provider: &Record<'_>) -> Result<Billing> {
 }
 
 /// How every provider and model a file holds bills, keyed by the endpoint and
-/// model id a session log keeps: `lh stats` reads the logs it already has, so
-/// it can only ask the file what those names mean now.
+/// the model id a session log keeps of them: `lh stats` reads the logs it
+/// already has, so it can only ask the file what those names mean now.
 pub(crate) fn billings(tree: &Tree) -> Result<Billings> {
     let mut billings = Billings::default();
 
     if let Some(found) = tree.find("providers")? {
         for (_, at) in tree.members(tree.input(found.at)?)? {
             let provider = Record::read(tree, at, schema::PROVIDER)?;
-            let endpoint: String = tree.typed(provider.need("endpoint")?)?;
-            let own: Option<Billing> = provider.typed("billing")?;
 
-            billings.endpoint(&endpoint, own.unwrap_or_default());
+            add_endpoint(tree, &mut billings, &provider)?;
         }
     }
     if let Some(found) = tree.find("models")? {
         for (_, at) in tree.members(tree.input(found.at)?)? {
-            let model = Record::read(tree, at, schema::MODEL)?;
-            let provider = Record::read(tree, model.need("provider")?, schema::PROVIDER)?;
-            let id: String = tree.typed(model.need("id")?)?;
-
-            billings.model(&id, billing(&model, &provider)?);
+            add_model(tree, &mut billings, &Record::read(tree, at, schema::MODEL)?)?;
         }
+    }
+    // A profile may write its model and its provider in place rather than
+    // name them, and the daemon honours that record as it is: the log then
+    // holds an endpoint and a model id that are in no `models` map at all.
+    for (_, found) in tree.profiles()? {
+        let profile = Record::read(tree, found.at, schema::PROFILE)?;
+
+        if profile.get("model").is_none() {
+            continue;
+        }
+        add_model(tree, &mut billings, &model_record(tree, &profile, None)?)?;
     }
 
     Ok(billings)
+}
+
+/// What a provider record says of itself: the endpoint and, unless a model
+/// says otherwise, every model served there.
+fn add_endpoint(tree: &Tree, billings: &mut Billings, provider: &Record<'_>) -> Result<()> {
+    let endpoint: String = tree.typed(provider.need("endpoint")?)?;
+    let own: Option<Billing> = provider.typed("billing")?;
+
+    billings.endpoint(&endpoint, own.unwrap_or_default());
+
+    Ok(())
+}
+
+/// What one model record says of itself, under the endpoint it is served at.
+fn add_model(tree: &Tree, billings: &mut Billings, model: &Record<'_>) -> Result<()> {
+    let provider = Record::read(tree, model.need("provider")?, schema::PROVIDER)?;
+    let endpoint: String = tree.typed(provider.need("endpoint")?)?;
+    let id: String = tree.typed(model.need("id")?)?;
+
+    billings.model(&endpoint, &id, billing(model, &provider)?);
+
+    Ok(())
 }
 
 /// The models the file's root `models` map offers, in written order.

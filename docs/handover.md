@@ -116,8 +116,16 @@ His words are in `decisions.md`; these are the patterns that matter.
 - A provider or a model may say `billing: metered | plan` (`config.md`, rule 13). A plan is not
   billed per token: its rows show `plan` where the money would be, it is left out of every
   dollar total and every saving, and the summary says what it spent in tokens. `lh stats` reads
-  billing from the current file by the endpoint a log names; an endpoint the file no longer
-  names is read as metered and counted apart, and the report says how many attempts that was.
+  billing from the current file, a model by the endpoint it was served at and its id, so one id
+  served by two endpoints bills as each says; a model written in place in a profile counts as
+  the daemon counts it. An endpoint the file no longer names is read as metered and counted
+  apart, and the report says how many attempts that was.
+- A cache saving is booked in the class of the attempt it was made on: what a provider priced is
+  `~$X saved`, and what only a local rate priced is `est. ~$Y saved`, never added to it.
+- Known residual: the daemon reads a session's billing once, when the session opens, so a
+  session that is plan and becomes metered (or the reverse) mid-log has the rest of its attempts
+  counted under the billing it opened with. `lh stats` reads the file as it is now and has no
+  such hold. Closing it means carrying the billing in the record, which is a `VERSION` change.
 - `--jsonl` renamed a field, and changed what one holds: `priced: bool` is now `price` with one
   of `"reported" | "included" | "estimated" | "unknown"`, and `wire` is the wire's own name
   (`"chat_completions"`, `"openai_responses"`, `"anthropic_messages"`,
@@ -129,7 +137,9 @@ His words are in `decisions.md`; these are the patterns that matter.
   `plan_tokens` and `unmapped`; and the money is `cost` (exact, absent where nothing was priced)
   beside `estimated_cost`, never folded into it.
 - The daemon reads the same classes for a live session: a plan's border shows no dollar at all,
-  and the meter's `{cost_usd}` is the money as every surface writes it, empty on a plan.
+  and the meter has two placeholders — `{cost}` is the money as every surface writes it, an
+  estimate named as one and empty on a plan, and `{cost_usd}` is the exact spend as a bare
+  number with four decimals, empty where nothing was priced, so `${cost_usd}` prints one `$`.
 
 ## The state at the merge
 

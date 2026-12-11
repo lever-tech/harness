@@ -298,14 +298,16 @@ impl Price {
 }
 
 /// How a configuration says each provider and model bills, keyed by what a
-/// session log keeps of them: the endpoint a frame names, and the model id.
-/// A model's own record wins over its provider's, as it does in the file.
+/// session log keeps of them: the endpoint a frame names, and the model id it
+/// names there. A model is keyed by both, since one id may be served by two
+/// providers that bill differently, and its own record wins over its
+/// provider's, as it does in the file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Billings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     endpoints: BTreeMap<String, Billing>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    models: BTreeMap<String, Billing>,
+    models: BTreeMap<String, BTreeMap<String, Billing>>,
 }
 
 impl Billings {
@@ -313,16 +315,22 @@ impl Billings {
         self.endpoints.insert(endpoint.to_owned(), billing);
     }
 
-    pub fn model(&mut self, id: &str, billing: Billing) {
-        self.models.insert(id.to_owned(), billing);
+    /// What the model `id` of `endpoint` says of itself: the same id may be
+    /// served by another provider that bills differently.
+    pub fn model(&mut self, endpoint: &str, id: &str, billing: Billing) {
+        self.models
+            .entry(endpoint.to_owned())
+            .or_default()
+            .insert(id.to_owned(), billing);
     }
 
-    /// How the provider of a frame bills: by the model it names, else by
-    /// where the request went. Nothing when the file no longer holds either,
-    /// which is what a provider renamed or dropped after the fact leaves.
+    /// How the provider of a frame bills: by the model it names at that
+    /// endpoint, else by the endpoint, else nothing at all. Nothing is what a
+    /// provider renamed or dropped after the fact leaves.
     pub fn of(&self, endpoint: &str, model: &str) -> Option<Billing> {
         self.models
-            .get(model)
+            .get(endpoint)
+            .and_then(|models| models.get(model))
             .or_else(|| self.endpoints.get(endpoint))
             .copied()
     }
@@ -582,6 +590,14 @@ impl UsageTotal {
             self.estimated,
             self.unknown,
         )
+    }
+    /// The exact spend as a bare number, for a template that formats one: a
+    /// plan has none at all, and neither has a session nothing priced.
+    pub fn cost_number(&self) -> Option<f64> {
+        match self.billing {
+            Billing::Plan => None,
+            Billing::Metered => (self.reported + self.included > 0).then_some(self.cost_usd),
+        }
     }
 }
 /// A spend in parts: the exact sum the provider gave, the estimate beside it

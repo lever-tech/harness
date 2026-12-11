@@ -191,6 +191,16 @@ test('an estimate is named as one, and a plan is no dollar at all', () => {
   assert.ok(words(plan.body).includes('not billed per token'), words(plan.body));
 });
 
+test('a saving only a local rate priced is said to be an estimate', () => {
+  const view = drawn(
+    report({
+      summary: attempt({ cache_saved: '$1.00', estimated_cache_saved: '$0.50' }),
+    }),
+  );
+
+  assert.ok(words(view.body).includes('$1.00 · est. $0.50'), words(view.body));
+});
+
 test('a provider the configuration no longer names is said, not billed', () => {
   const view = drawn(report({ summary: attempt({ unmapped: 12 }) }));
 

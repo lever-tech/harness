@@ -1170,8 +1170,9 @@ fn provider_dialect_auto_detects_accepts_explicit_and_rejects_mismatched_wires()
     );
 }
 
-#[path = "tests/agents.rs"]
 mod agents;
+#[path = "tests/billing.rs"]
+mod billing;
 #[path = "tests/border.rs"]
 mod border;
 #[path = "tests/closed.rs"]

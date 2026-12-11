@@ -237,7 +237,12 @@ export class StatsView {
       plan,
       card('tokens', fmtCount(s.total_tokens), `${fmtCount(s.prompt_tokens)} in · ${fmtCount(s.completion_tokens)} out`),
       card('cache hit rate', `${s.cache_hit_pct.toFixed(0)}%`, `${fmtCount(s.cached_tokens)} read · ${fmtCount(s.cache_write_1h_tokens)} 1h · ${fmtCount(s.cache_write_5m_tokens)} 5m write`),
-      card('cache saved', s.cache_saved ?? '-', `${plural(s.cache_misses, 'miss', 'misses')} · ${fmtCount(s.recached_tokens)} re-cached`),
+      card(
+        'cache saved',
+        // An estimate is named as one: the two are never added together.
+        [s.cache_saved, s.estimated_cache_saved ? `est. ${s.estimated_cache_saved}` : null].filter(Boolean).join(' · ') || '-',
+        `${plural(s.cache_misses, 'miss', 'misses')} · ${fmtCount(s.recached_tokens)} re-cached`,
+      ),
       card('ttft p50 / p95', `${fmtMs(s.ttft_p50_ms)} / ${fmtMs(s.ttft_p95_ms)}`, `answer p50 ${fmtMs(s.answer_ttft_p50_ms)}`),
       card('speed enc / dec', `${fmtRate(s.avg_encode_tok_s)} / ${fmtRate(s.avg_decode_tok_s)}`, 'tok/s'),
     );

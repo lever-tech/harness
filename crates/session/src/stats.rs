@@ -19,6 +19,9 @@ const MS_PER_DAY: u64 = 86_400_000;
 const CACHE_MISS_MIN_TOKENS: u64 = 1_024;
 /// The widest a bucket key may be in the table.
 const KEY_MAX: usize = 36;
+/// How narrow a key column may be cut before the page is simply too narrow:
+/// three characters and the mark that says a name was cut.
+const KEY_MIN: usize = 4;
 /// Where a wrapped summary line begins: under its own body, past the label.
 const HANGING: usize = 12;
 
@@ -177,12 +180,20 @@ pub struct StatsBucket {
     /// needed an estimate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_cost: Option<String>,
-    /// What the provider's cache saved against sending the prefix cold, at
-    /// local rates.
+    /// What the cache saved on attempts a provider priced, against sending
+    /// the prefix cold at local rates.
     pub cache_saved_usd: f64,
-    /// That saving as `money` writes it, absent where nothing was saved.
+    /// That saving as `dollars` writes it, absent where nothing was saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_saved: Option<String>,
+    /// What it saved on attempts nobody priced: both sides of that one are a
+    /// local rate's, so it is an estimate and is never added to the line
+    /// above.
+    #[serde(default)]
+    pub estimated_cache_saved_usd: f64,
+    /// That estimate as `dollars` writes it, absent where there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cache_saved: Option<String>,
     /// How many attempts fell in each class, so the four add up to the
     /// attempts priced here: the provider's own price, its exact zero, a
     /// local rate's, or nobody's.
@@ -275,6 +286,7 @@ struct Accumulator {
     cost_usd: f64,
     estimated_usd: f64,
     cache_saved_usd: f64,
+    estimated_cache_saved_usd: f64,
     /// The last request group counted, so a group is counted once.
     last_request: Option<(String, u64)>,
     ttft_ms: Vec<u64>,
@@ -377,8 +389,9 @@ impl Accumulator {
     }
 
     /// One attempt's price, in its class. Savings are the difference between
-    /// the prompt sent cold and what it cost: an attempt nobody priced has
-    /// neither side, so it books none.
+    /// the prompt sent cold and what it cost, and they are booked in the
+    /// class the attempt is in: one nobody priced has neither side, and one
+    /// a local rate priced saves a local rate's money.
     fn add_price(&mut self, row: &AttemptRow) {
         match row.price {
             Price::Reported => {
@@ -395,10 +408,15 @@ impl Accumulator {
             }
             Price::Unknown => self.unknown += 1,
         }
-        let priced = !matches!(row.price, Price::Unknown);
+        if row.cold_usd <= row.cost_usd {
+            return;
+        }
+        let saved = row.cold_usd - row.cost_usd;
 
-        if priced && row.cold_usd > row.cost_usd {
-            self.cache_saved_usd += row.cold_usd - row.cost_usd;
+        match row.price {
+            Price::Reported | Price::Included => self.cache_saved_usd += saved,
+            Price::Estimated => self.estimated_cache_saved_usd += saved,
+            Price::Unknown => {}
         }
     }
 
@@ -456,6 +474,8 @@ impl Accumulator {
         let cost = (priced > 0).then(|| dollars(self.cost_usd));
         let estimated_cost = (self.estimated > 0).then(|| dollars(self.estimated_usd));
         let cache_saved = (self.cache_saved_usd > 0.0).then(|| dollars(self.cache_saved_usd));
+        let estimated_cache_saved =
+            (self.estimated_cache_saved_usd > 0.0).then(|| dollars(self.estimated_cache_saved_usd));
 
         StatsBucket {
             key,
@@ -489,6 +509,8 @@ impl Accumulator {
             estimated_cost,
             cache_saved_usd: self.cache_saved_usd,
             cache_saved,
+            estimated_cache_saved_usd: self.estimated_cache_saved_usd,
+            estimated_cache_saved,
             reported: self.reported,
             included: self.included,
             estimated: self.estimated,
@@ -1202,7 +1224,7 @@ impl Table {
         }
 
         let head = cell_row(
-            report.group_by.label(),
+            &clipped(report.group_by.label(), key_w),
             key_w,
             columns.iter().map(|c| (c.head.to_owned(), c.width)),
         );
@@ -1382,6 +1404,11 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
     if let Some(saved) = &s.cache_saved {
         cache.push(format!("~{saved} saved"));
     }
+    // A saving nobody priced against is an estimate through and through, and
+    // says so: it is never added to the one above.
+    if let Some(estimated) = &s.estimated_cache_saved {
+        cache.push(format!("est. ~{estimated} saved"));
+    }
     let misses = plural(s.cache_misses, "miss", "misses");
     cache.push(match s.last_miss_age_ms {
         Some(age) => format!(
@@ -1430,25 +1457,31 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
         .min(KEY_MAX);
 
     // The whole table, and then one column fewer at a time: the speed, then
-    // the cache share, until what is left fits the page.
+    // the cache share, and then the key column itself, cut with `…` down to
+    // what a name still reads as, until what is left fits the page.
     let (mut speed, mut cache) = (true, true);
+    let mut key_w = key_w;
     let mut table = Table::build(report, key_w, speed, cache);
     while table.width() > width {
         if speed {
             speed = false;
         } else if cache {
             cache = false;
+        } else if key_w > KEY_MIN {
+            key_w -= 1;
         } else {
             break;
         }
         table = Table::build(report, key_w, speed, cache);
     }
 
+    // Below the narrowest table the columns can make, the lines are cut: no
+    // row runs past the page at any width.
     let _ = writeln!(out);
-    let _ = writeln!(out, "{}", table.head);
-    let _ = writeln!(out, "{}", "-".repeat(table.width()));
+    let _ = writeln!(out, "{}", no_past(&table.head, width));
+    let _ = writeln!(out, "{}", "-".repeat(table.width().min(width)));
     for line in &table.rows {
-        let _ = writeln!(out, "{line}");
+        let _ = writeln!(out, "{}", no_past(line, width));
     }
     out
 }
@@ -2349,6 +2382,76 @@ mod tests {
 
     fn head_of(page: &str) -> String {
         table_of(page)[0].to_owned()
+    }
+
+    #[test]
+    fn a_saving_is_booked_in_the_class_of_the_attempt_it_was_made_on() {
+        let saved = |price: Option<f64>, estimate: Option<f64>| {
+            with(attempt(Some(usage(1_000, 900, 0, price)), NOW), |attempt| {
+                attempt.cost_usd_estimate = estimate;
+                attempt.cold_usd_estimate = Some(0.50);
+            })
+        };
+        let report = report_of(&[
+            frame("claude-opus"),
+            // The provider priced this one, so what it saved is against a
+            // price the provider gave.
+            saved(Some(0.10), None),
+            // Nobody priced this one: both sides of its saving are a local
+            // rate's, and so is the saving.
+            saved(None, Some(0.20)),
+            // Nobody priced it and no rate could: it saves nothing, since
+            // there is no side of a saving to know.
+            with(attempt(Some(usage(1_000, 900, 0, None)), NOW), |attempt| {
+                attempt.cold_usd_estimate = Some(0.50);
+            }),
+        ]);
+        let s = &report.summary;
+
+        assert!((s.cache_saved_usd - 0.40).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.cache_saved.as_deref(), Some("$0.40"));
+        assert!((s.estimated_cache_saved_usd - 0.30).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.estimated_cache_saved.as_deref(), Some("$0.30"));
+
+        // The page names the estimate as one and never adds it to the sum.
+        let page = render_text(&report, 80);
+
+        assert!(page.contains("~$0.40 saved · est. ~$0.30 saved"), "{page}");
+    }
+
+    #[test]
+    fn the_key_column_is_cut_where_the_page_has_no_room_for_it() {
+        // Narrower than the whole table and its dropped columns: the key
+        // column itself is cut with `…` down to what a name still reads as,
+        // and no line runs past the page at any width.
+        for width in [60, 40, 32, 24] {
+            let page = render_text(&wide(), width);
+
+            for line in page.lines() {
+                assert!(line.chars().count() <= width, "{width}: {line:?}\n{page}");
+            }
+        }
+
+        // Room for the long name goes first, and the short one stands whole
+        // beside it.
+        let page = render_text(&wide(), 60);
+
+        assert!(page.contains("claude-sonnet-4-5-with-…"), "{page}");
+        assert!(page.contains("qwen4"), "{page}");
+
+        // Narrower, and the heading is cut as the keys are.
+        let page = render_text(&wide(), 40);
+
+        assert!(page.lines().any(|line| line.starts_with("mod…")), "{page}");
+
+        // Narrower than any table can be, and what is left is cut rather than
+        // let past the page.
+        let page = render_text(&wide(), 24);
+
+        assert!(
+            page.lines().all(|line| line.chars().count() <= 24),
+            "{page}"
+        );
     }
 
     #[test]
