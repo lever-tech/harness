@@ -204,6 +204,7 @@ fn perform(
         started,
         progress: None,
         receiving: None,
+        settled: 0,
         shown: evidence,
     };
     let decoded = match request.frame.wire {
@@ -348,6 +349,10 @@ struct Response<'a, 'http> {
     /// When the framer started reading an unfinished SSE event (or draining
     /// trailing bytes after the stream's end marker), if it is doing so.
     receiving: Option<lh_core::time::Moment>,
+    /// Transport bytes read when the reply last advanced, or when the framer
+    /// began the event it reads: the bytes past it are the ones that arrived
+    /// and did not advance the reply.
+    settled: usize,
     shown: &'a mut Exchange,
 }
 
@@ -387,12 +392,16 @@ impl Reply for Response<'_, '_> {
     }
     fn progressed(&mut self, now: lh_core::time::Moment) {
         self.progress = Some(now);
+        self.settled = self.response.bytes;
     }
     fn framing(&mut self, active: bool) {
-        if active {
-            self.receiving.get_or_insert_with(|| self.clock.moment());
-        } else {
+        if !active {
             self.receiving = None;
+            return;
+        }
+        if self.receiving.is_none() {
+            self.receiving = Some(self.clock.moment());
+            self.settled = self.response.bytes;
         }
     }
     /// Reports transport bytes actually read, not decoded text length.
@@ -436,7 +445,15 @@ impl Response<'_, '_> {
     /// `IDLE_TIMEOUT_S` from the start before any, or `STALL_S` to finish an
     /// event once its first bytes have arrived. A server that only sends
     /// keepalives is waiting on something, and says nothing of what.
+    ///
+    /// Only bytes that arrived and did not advance the reply are what this
+    /// fails: a wait that reads nothing is the transport's idle bound to end,
+    /// so no answer here turns on where the thread that reads happened to be
+    /// when the clock moved.
     fn alive(&self) -> Result<()> {
+        if self.response.bytes == self.settled {
+            return Ok(());
+        }
         let (since, limit_s, how) = match (self.receiving, self.progress) {
             (Some(at), _) => (at, lh_config::settings::STALL_S, "for an unfinished event"),
             (None, Some(at)) => (
