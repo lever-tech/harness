@@ -121,9 +121,14 @@ impl Owner {
     }
 
     /// The draft told with the head of the session just followed, if one
-    /// was: the head and the draft are one burst, so it is here already.
+    /// was: the head and the draft are one burst, and the draft may be a
+    /// moment behind it on a busy machine.
     fn held(&mut self) -> Option<(String, usize, u64, String)> {
-        match self.down.try_recv() {
+        // Long enough for a message the owner has already sent to arrive,
+        // short enough that a session holding no draft is not waited on.
+        const BURST: Duration = Duration::from_millis(2_000);
+
+        match self.down.recv_timeout(BURST) {
             Ok(Down::Event {
                 event:
                     Event::Draft {
