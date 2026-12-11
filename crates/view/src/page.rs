@@ -29,7 +29,7 @@ pub use lh_front::zoom::Zoom;
 
 use crate::{
     outline::{Block, Shape},
-    spinner::FRAME_MS,
+    shine,
 };
 use lh_core::{conversation::Role, status::Phase};
 use lh_session::{
@@ -43,11 +43,6 @@ use std::{
     hash::{Hash, Hasher},
     mem::discriminant,
 };
-
-/// Which frame `now_ms` is in: a number that moves when a mark turns.
-fn frame(now_ms: u64) -> u64 {
-    now_ms / FRAME_MS
-}
 
 /// What a block of the page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -236,7 +231,7 @@ pub fn blocks_at(mirror: &Mirror, zoom: Zoom, now_ms: u64, shown: &Shown) -> Vec
     let fresh = Fresh {
         running: actions_active(mirror),
         thinking: thought_active(mirror),
-        frame: frame(now_ms),
+        frame: shine::frame(now_ms),
         reasoning: shown.reasoning as u64,
         text: shown.text as u64,
         calls: calls.finish(),

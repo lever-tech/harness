@@ -99,11 +99,11 @@ fn feedback_and_live_status_share_the_earliest_repaint_deadline() {
     status(&mut app, Phase::Thinking, None);
     failed(&mut app, 1);
 
-    assert_eq!(app.due(1), Some(125));
+    assert_eq!(app.due(1), Some(75));
     assert_eq!(app.due(6_000), Some(6_001));
     assert!(shown(&mut app, 6_000).contains("cannot do that"));
     assert!(!shown(&mut app, 6_001).contains("cannot do that"));
-    assert_eq!(app.due(6_001), Some(6_125));
+    assert_eq!(app.due(6_001), Some(6_075));
 }
 
 #[test]
