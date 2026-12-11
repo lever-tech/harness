@@ -51,7 +51,7 @@ export class ComposerView {
     this.attachKey = '';
     // What the slot offers besides send, from the last state: typing decides
     // between them, so they are kept for the keystrokes between states.
-    this.offers = { stop: false, steer: false, continue: false, online: false };
+    this.offers = { stop: false, steer: false, goOn: false, online: false };
 
     this.dom.draft.addEventListener('compositionstart', () => {
       this.composing = true;
@@ -96,7 +96,6 @@ export class ComposerView {
     this.dom.approvalNext.addEventListener('click', () => this.pageApproval('next'));
     this.dom.stop.addEventListener('click', () => this.handlers.onStop());
     this.dom.steer.addEventListener('click', () => this.handlers.onSteer());
-    this.dom.continue.addEventListener('click', () => this.handlers.onContinue());
     this.dom.retry.addEventListener('click', () => this.handlers.onRetryPrompt());
     this.dom.settingsChip.addEventListener('click', () => this.handlers.onSettings());
 
@@ -275,8 +274,9 @@ export class ComposerView {
 
   /**
    * The slot: allow and deny while a call waits; otherwise stop while a turn
-   * runs and nothing is typed, continue after a turn that failed or was
-   * stopped, and send once there is something to send.
+   * runs and nothing is typed, and send once there is something to send — or
+   * nothing at all, where the session waits on the model and nothing typed is
+   * how a person says to go on.
    */
   syncControls() {
     const text = this.dom.draft.value;
@@ -286,17 +286,24 @@ export class ComposerView {
     const asking = this.activeQuestion !== null;
     const { online } = this.offers;
     const stop = !asking && this.offers.stop && online && !hasContent;
-    const resume = !asking && this.offers.continue && online && !hasContent && !stop;
     const steer = !asking && this.offers.steer && online && !hasContent;
+    // Nothing typed, and the session waits on the model: the send button is
+    // the way on, and says so.
+    const goOn = !asking && this.offers.goOn && online && !hasContent && !stop;
     // A prompt waits for its file: the owner is not asked to send what it has
     // not received. And a note too long to send cannot go with a denial.
     const canSend =
-      !asking && !this.fatal && this.ready && hasContent && fault === '' && !this.uploading;
+      !asking &&
+      !this.fatal &&
+      this.ready &&
+      (hasContent || goOn) &&
+      fault === '' &&
+      !this.uploading;
     const denyOk = !asking || fault === '';
     // Typing runs through here on every keystroke, and a stream's frame on
     // every exchange: what the slot offers is written when it changed, so a
     // control that is already in its place is never touched.
-    const key = `${asking}\u0000${stop}\u0000${resume}\u0000${steer}\u0000${canSend}\u0000${denyOk}`;
+    const key = `${asking}\u0000${stop}\u0000${goOn}\u0000${steer}\u0000${canSend}\u0000${denyOk}`;
 
     if (key === this.slotKey) return;
 
@@ -304,9 +311,8 @@ export class ComposerView {
     this.dom.approvalDeny.hidden = !asking;
     this.dom.approvalAllow.hidden = !asking;
     this.dom.stop.hidden = !stop;
-    this.dom.continue.hidden = !resume;
     this.dom.steer.hidden = !steer;
-    this.dom.send.hidden = asking || stop || resume;
+    this.dom.send.hidden = asking || stop;
 
     if (asking) {
       this.dom.approvalDeny.disabled = !denyOk;
@@ -314,6 +320,10 @@ export class ComposerView {
       return;
     }
 
+    const label = goOn ? 'go on' : 'send';
+
+    this.dom.send.setAttribute('aria-label', label);
+    this.dom.send.title = label;
     this.dom.send.disabled = !canSend;
     this.dom.send.classList.toggle('primary', canSend);
   }
@@ -353,9 +363,12 @@ export class ComposerView {
     const text = this.dom.draft.value;
     const hasContent = text.trim().length > 0 || this.hasAttachments;
 
-    if (!hasContent || this.validateDraft(text) !== '') return;
+    // Nothing typed is a way on where the session waits on the model, and
+    // nothing anywhere else.
+    if (!hasContent && !this.offers.goOn) return;
+    if (this.validateDraft(text) !== '') return;
     this.hideMentions();
-    this.handlers.onSend(text);
+    this.handlers.onSend(hasContent ? text : '');
   }
 
   submitApproval(allow) {
@@ -619,7 +632,7 @@ export class ComposerView {
     this.offers = {
       stop: Boolean(selected && state.stop_token),
       steer: Boolean(selected && state.can_steer),
-      continue: Boolean(selected && state.continue_token),
+      goOn: Boolean(selected && state.can_continue),
       online,
     };
 

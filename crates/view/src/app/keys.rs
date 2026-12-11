@@ -328,10 +328,6 @@ impl App {
                 }
             }
 
-            Action::Continue => {
-                self.tagged(|session, tag| Up::Continue { tag, session }, intents);
-            }
-
             Action::Warm => self.warm(intents),
             Action::Withdraw => self.withdraw(intents),
 
@@ -344,9 +340,18 @@ impl App {
             Action::Delete { listed } => self.delete(listed),
             Action::Waiting(way) => self.waiting(way),
 
-            // These say what they need in the menu, and run from there. A
-            // rewind that is offered no menu has no point to go back to.
-            Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
+            // These say what they need in the menu, and run from there.
+            Action::Timeline => match self.timeline() {
+                Some(stage) => {
+                    // The conversation stands before what the window holds:
+                    // read the rest of the log, so that the next look has it.
+                    if self.view.mirror.history().timeline().earlier() {
+                        self.view.fetch = Fetch::First;
+                    }
+                    self.menus.push(stage);
+                }
+                None => self.tell("there is no prompt to go back to yet".into()),
+            },
             Action::Switch("mcp") => self.tell("this session has no MCP server".into()),
             Action::Switch(_) => self.tell("this session has no profile for agents".into()),
             Action::Explain => {}
@@ -394,6 +399,19 @@ impl App {
 
                 intents.push(Intent::Send(Up::Steer { session }));
                 self.view.outline.follow();
+                return;
+            }
+
+            // Nothing typed says what nothing typed means: a session that
+            // waits on the model goes on, and one that does not has nothing
+            // to do.
+            if self.view.mirror.runtime.can_continue {
+                if self.lost.is_some() {
+                    self.tell("not sent: there is no connection to lh yet".into());
+                    return;
+                }
+
+                self.tagged(|session, tag| Up::Continue { tag, session }, intents);
             }
             return;
         }
@@ -676,8 +694,8 @@ impl App {
 
         self.last_esc = None;
 
-        if let Some(rewind) = (COMMANDS.iter()).find(|command| command.action == Action::Rewind) {
-            self.invoke(rewind, intents);
+        if let Some(timeline) = (COMMANDS.iter()).find(|c| c.action == Action::Timeline) {
+            self.invoke(timeline, intents);
         }
     }
 }

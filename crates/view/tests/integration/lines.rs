@@ -331,7 +331,7 @@ fn edit() {
     );
 }
 
-/// Closed work counts failed results and thoughts, and rewinds count abandoned turns.
+/// Closed work counts failed results and thoughts.
 #[test]
 fn groups() {
     let mirror = mirror(vec![
@@ -346,7 +346,6 @@ fn groups() {
         started(2),
         user("next"),
         done(2),
-        json!({"type": "rewind", "to": 7}),
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
@@ -358,10 +357,6 @@ fn groups() {
     assert_eq!(
         words(lines.head(&node(6, Part::Work(0)), 40, true)),
         ["1 thought"]
-    );
-    assert_eq!(
-        words(lines.head(&node(11, Part::Rewind), 40, true)),
-        ["rewound · 1 turn left behind"]
     );
 }
 
@@ -697,6 +692,12 @@ mod calls {
         (words(lines.head(&key, width, true)), lines.source(&key))
     }
 
+    /// Every character rows say, spaces aside: a wrap point stands where a gap
+    /// was or inside a long word, and takes nothing of what it broke.
+    fn unwrapped(rows: &[String]) -> String {
+        rows.concat().split_whitespace().collect()
+    }
+
     /// A shell that runs no command names the value it reads, not only that it reads one.
     #[test]
     fn a_read_alone_names_the_value_it_reads() {
@@ -893,6 +894,190 @@ mod calls {
             ["request · {\"timeout\":30}", "model saw this"]
         );
         assert_eq!(lines.source(&key), "shell\nmodel saw this");
+    }
+
+    /// A head keeps one row: what a command holds past it is read under the
+    /// head, wrapped, so no character of what a call runs is out of reach.
+    #[test]
+    fn a_command_the_head_clips_is_read_whole_under_it() {
+        let command = "printf 'the whole of a command that runs past the one row a head keeps'";
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({ "command": command })),
+            tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+        let width = 24;
+
+        // The head is the one row it is, clipped where its room ends.
+        let head = words(lines.head(&key, width, true));
+        assert_eq!(head.len(), 1, "{head:?}");
+        assert!(!head[0].contains(command), "{head:?}");
+
+        let body = words(lines.body(&key, width));
+        for row in &body {
+            assert!(columns(row) <= width, "{row:?} runs past {width} columns");
+        }
+        assert_eq!(
+            unwrapped(&body),
+            unwrapped(&[format!("request · {command} model saw this")])
+        );
+    }
+
+    /// What a row clips is no shell's alone: a server's name runs past it the
+    /// same way, and is read whole under the head alike.
+    #[test]
+    fn a_request_the_head_clips_is_read_whole_under_it() {
+        let server = "a-server-whose-name-runs-past-the-one-row-a-head-keeps";
+        let mirror = mirror(vec![
+            started(1),
+            call("mcp", json!({ "server": server, "tool": "find" })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(
+            words(lines.head(&key, 24, true)),
+            ["a-server-whose-name-runs"]
+        );
+        assert_eq!(
+            unwrapped(&words(lines.body(&key, 24))),
+            unwrapped(&[format!("request · {server} find model saw this")])
+        );
+    }
+
+    /// A child's wait names what it waits for, and the row that clips the
+    /// names is read whole under it as a command's is.
+    #[test]
+    fn a_wait_the_head_clips_names_every_child_under_it() {
+        let names = ["alpha-whose-name-runs-past", "beta-whose-name-runs-past"];
+        let mirror = mirror(vec![
+            started(1),
+            call("agent", json!({ "action": "wait", "names": names })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(
+            words(lines.head(&key, 24, true)),
+            ["wait for alpha-whose-nam"]
+        );
+        assert_eq!(
+            unwrapped(&words(lines.body(&key, 24))),
+            unwrapped(&[format!(
+                "request · wait for {} model saw this",
+                names.join(", ")
+            )])
+        );
+    }
+
+    /// A row a shell names is that much narrower for the command: one that
+    /// fills the width alone does not fill the row, and is read under it.
+    #[test]
+    fn a_named_shells_row_is_as_narrow_as_the_name_it_draws() {
+        let command = "x".repeat(20);
+        let mirror = mirror(vec![
+            started(1),
+            call("db", json!({ "command": command })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        // `db ` takes three of the row's twenty columns, so the command is
+        // cut in it where the bare command would have ended at its edge.
+        assert_eq!(words(lines.head(&key, 20, true)), ["db xxxxxxxxxxxxxxxxx"]);
+        assert_eq!(
+            unwrapped(&words(lines.body(&key, 20))),
+            unwrapped(&[format!("request · {command} model saw this")])
+        );
+    }
+
+    /// The row draws the escaped command, a tab taking four cells: what fits
+    /// as the log has it does not fit as the row shows it.
+    #[test]
+    fn a_tabs_four_cells_count_in_the_row() {
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({ "command": "printf\txyz" })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(words(lines.head(&key, 12, true)), ["printf    xy"]);
+        assert_eq!(
+            unwrapped(&words(lines.body(&key, 12))),
+            unwrapped(&["request · printf\txyz model saw this".to_owned()])
+        );
+    }
+
+    /// A row the request fills to its last column holds all of it: nothing
+    /// under the head says it again.
+    #[test]
+    fn a_request_that_fills_its_row_exactly_is_not_said_again() {
+        let command = "x".repeat(20);
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({ "command": command })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(words(lines.head(&key, 20, true)), [command]);
+        assert_eq!(words(lines.body(&key, 20)), ["model saw this"]);
+    }
+
+    /// A surface with no width of its own is told where the detail carries
+    /// the request, rather than reading the words it holds for it.
+    #[test]
+    fn a_detail_says_where_it_carries_the_request() {
+        let long = "y".repeat(240);
+
+        for (command, carried) in [
+            ("ls -l", false),
+            ("printf first\nprintf second", true),
+            (long.as_str(), true),
+        ] {
+            let mirror = mirror(vec![
+                started(1),
+                call("shell", json!({ "command": command })),
+                tool_result(json!({"status": "exited", "exit_code": 0})),
+            ]);
+            let env = Env::default();
+            let lines = Lines::new(&mirror, &env);
+
+            assert_eq!(lines.carried(&node(1, Part::Call(0))), carried, "{command}");
+            // A block whose words are its own carries nothing.
+            assert!(!lines.carried(&node(1, Part::User)), "{command}");
+        }
+    }
+
+    /// A command the head holds whole is said once: nothing under the head
+    /// says it again.
+    #[test]
+    fn a_command_the_head_holds_whole_is_not_said_again() {
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({"command": "ls -l"})),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(words(lines.head(&key, 24, true)), ["ls -l"]);
+        assert_eq!(words(lines.body(&key, 24)), ["model saw this"]);
     }
 }
 

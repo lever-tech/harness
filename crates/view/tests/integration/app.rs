@@ -185,11 +185,12 @@ fn what_the_person_does_here_is_told_and_how_they_read_and_type_is_not() {
     // and from the palette alike.
     assert_eq!(did(&key(&mut app, control('t'))), [("root", "zoom")]);
 
-    // A lone `esc` is how a person reads; twice it is the rewind, and told.
+    // A lone `esc` is how a person reads; twice it opens the timeline, and
+    // that is told.
     assert!(did(&key(&mut app, Key::new(Code::Esc))).is_empty());
     assert_eq!(
         did(&key(&mut app, Key::new(Code::Esc))),
-        [("root", "rewind")]
+        [("root", "timeline")]
     );
 
     assert_eq!(did(&key(&mut app, char('/'))), [("root", "every command")]);
@@ -217,8 +218,8 @@ fn what_the_person_does_here_is_told_and_how_they_read_and_type_is_not() {
     );
 }
 
-/// A second `esc` is the rewind only when it follows the first closely: the
-/// gesture is timing, and nothing else begins it.
+/// A second `esc` opens the timeline only when it follows the first closely:
+/// the gesture is timing, and nothing else begins it.
 #[test]
 fn a_second_esc_goes_back_only_when_it_follows_the_first() {
     let esc = |app: &mut App, at: u64| app.handle(Occurrence::Key(Key::new(Code::Esc)), at);
@@ -227,7 +228,7 @@ fn a_second_esc_goes_back_only_when_it_follows_the_first() {
     // 400ms apart is still the gesture.
     let mut app = following();
     esc(&mut app, 1_000);
-    assert_eq!(did(&esc(&mut app, 1_400)), [("root", "rewind")]);
+    assert_eq!(did(&esc(&mut app, 1_400)), [("root", "timeline")]);
 
     // One millisecond more, and the first is over: this one begins afresh.
     let mut app = following();

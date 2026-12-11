@@ -489,9 +489,19 @@ impl Machine {
         )
     }
 
+    /// What refuses a summary or a warm now: a context that waits on a call
+    /// goes on with that call first, and one with nothing in it has nothing to
+    /// read of what `nothing` names.
+    fn refusal(&self, nothing: &'static str) -> Error {
+        match self.state.pending_calls().is_empty() {
+            true => Error::new(nothing),
+            false => Error::new("CallsPending"),
+        }
+    }
+
     /// Whether `input` will start new work from an idle session, rather than
-    /// being refused immediately (`NothingToWarm`, `NothingToCompact`, or
-    /// `NothingToContinue`).
+    /// being refused immediately (`NothingToWarm`, `NothingToCompact`,
+    /// `CallsPending` or `NothingToContinue`).
     pub fn will_start(&self, input: &Input) -> bool {
         if !self.is_idle() {
             return false;
@@ -788,11 +798,18 @@ impl Machine {
         self.append(Record::Withdrawn { inputs })
     }
 
-    /// Starts a prompt-driven turn and enters its request loop.
+    /// Starts a turn and enters its loop: where the context ends with the
+    /// calls a reply made and their results are still to come, they run
+    /// first, and the request that follows reads what they said.
     fn begin(&mut self, now: Now) -> Result<()> {
         self.start_turn(now)?;
 
-        self.step(now)
+        let pending = self.state.pending_calls();
+        if pending.is_empty() {
+            return self.step(now);
+        }
+
+        self.calls(pending, Vec::new(), now)
     }
 
     /// Says in the conversation what it works with, where it does not say
@@ -872,6 +889,11 @@ impl Machine {
 
     fn finish(&mut self, outcome: Outcome, error: Option<Error>, now: Now) -> Result<()> {
         let turn = self.state.turn().expect("only a running turn ends");
+        // A turn cannot end with calls the reply made unanswered: the record
+        // that ended it would be one no log folds. What became of them is
+        // theirs to say, as a log read back says it.
+        self.conclude_calls()?;
+
         let timing = match self.ledger.take() {
             Some(ledger) => ledger.finish(now.at, now.wall.millis()),
             None => Timing {
@@ -997,9 +1019,14 @@ impl Machine {
             return Ok(());
         }
 
-        // A call without a decision never started. A call its decision let
-        // through may have run, and there is at most one. Any other decision
-        // ends as it says.
+        self.finish(Outcome::Failed, Some(Error::new("Interrupted")), now)
+    }
+
+    /// Writes what became of the calls the reply made and no result answers,
+    /// in the order the model made them. A call without a decision never
+    /// started. A call its decision let through may have run, and there is at
+    /// most one. Any other decision ends as it says.
+    fn conclude_calls(&mut self) -> Result<()> {
         let open: Vec<(String, Option<Skip>)> = (self.state.open_calls().iter())
             .map(|call| {
                 let skip = match self.state.decision(&call.id) {
@@ -1024,6 +1051,6 @@ impl Machine {
             self.message(message)?;
         }
 
-        self.finish(Outcome::Failed, Some(Error::new("Interrupted")), now)
+        Ok(())
     }
 }

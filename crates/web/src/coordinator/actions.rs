@@ -203,6 +203,13 @@ impl Coordinator {
         }
         let has_files = !self.tray.staged(session).is_empty();
         if text.trim().is_empty() && !has_files {
+            // Nothing written says what nothing written means: a session
+            // that waits on the model goes on, and one that does not has
+            // nothing to send.
+            if self.can_continue() {
+                return self.go_on(session);
+            }
+
             self.notice = Some("not sent: nothing was written".into());
             return;
         }
@@ -424,26 +431,27 @@ impl Coordinator {
             self.notice = Some("not rewound: that is not a prompt".into());
             return;
         };
-        let points = lh_view::prompts(self.current_mirror().history().nodes());
-        let Some(text) = points
-            .into_iter()
-            .find(|(at, _)| *at == to)
-            .map(|(_, text)| text.to_owned())
-        else {
+        let timeline = self.current_mirror().history().timeline();
+        let text = timeline
+            .points()
+            .iter()
+            .find(|point| point.to == to)
+            .and_then(lh_view::point_before);
+        let Some(text) = text else {
             self.notice = Some("not rewound: that is no point of the session shown".into());
             return;
         };
 
-        self.rewind_confirm(session, to, &text);
+        self.rewind_confirm(session, to, Some(&text));
     }
 
     /// Asks the session to go on with the turn that failed or was stopped,
     /// with no new prompt, if the control is the one showing now.
-    pub(super) fn continue_turn(&mut self, session: &str, token: &str) {
-        if self.selected.as_deref() != Some(session)
-            || self.continue_token().as_deref() != Some(token)
-        {
-            self.notice = Some("that continue is out of date".into());
+    /// Goes on with the turn the log ended last, with nothing of the person's
+    /// written: what the state said was there to go on with.
+    fn go_on(&mut self, session: &str) {
+        if self.selected.as_deref() != Some(session) {
+            self.notice = Some("that is not the session on screen".into());
             return;
         }
 
