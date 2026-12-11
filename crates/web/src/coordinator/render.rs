@@ -576,6 +576,7 @@ impl Coordinator {
             inert: self.inert(),
             creating: self.creating.is_some(),
             ready: self.ready(),
+            blank: self.blank(),
             notice: self.notice.clone(),
             pending: self.pending().map(|(session, pending)| PendingOut {
                 session: session.to_owned(),
