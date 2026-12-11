@@ -5,7 +5,7 @@
 //! whether it is shown or not, so coming back asks the owner for nothing.
 use super::Intent;
 use crate::{
-    composer::Composer,
+    composer::{Composer, Given},
     error_words,
     outline::Outline,
     page::{self, Key},
@@ -19,6 +19,53 @@ use lh_session::{
     protocol::{Attached, Event, WireError},
     record::{Record, Seq},
 };
+
+/// Where a prompt given back to the draft came to stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Restored {
+    /// The draft was empty, and is the text now.
+    Alone,
+    /// The draft had text: the text follows it, a blank line between.
+    After,
+    /// The two together would be over what a prompt may hold: the text is
+    /// the person's to take from recall, and the draft is untouched.
+    Unfit,
+}
+
+/// What this client knows of the session's draft: the text the owner holds
+/// at which revision, and when the save of what is typed now falls due.
+///
+/// The owner holds one draft per session and takes a save only from that
+/// draft: two connections typing at once join their texts instead of
+/// replacing one another, and a draft another connection saved is taken here
+/// only where nothing of this client's is unsaved.
+#[derive(Default)]
+pub(super) struct Drafted {
+    /// The text the owner holds, as this client last knew it, and the
+    /// revision it holds it under: what a save is written from.
+    kept: String,
+    revision: u64,
+    /// The text of a save the owner has not answered yet. It is not sent
+    /// twice for being unanswered, and an answer that did not keep it clears
+    /// it so that it goes again.
+    sent: Option<String>,
+    /// The text the owner last refused, and how many times in a row: a draft
+    /// it keeps refusing is tried again, further apart each time, and given
+    /// up on rather than asked a thousand times.
+    tried: String,
+    tries: u32,
+    /// When the save of what is typed now falls due, once it does.
+    pub(super) due: Option<u64>,
+}
+
+/// What a save of the draft carries.
+pub(super) struct Save {
+    pub(super) text: String,
+    /// Bytes from the beginning of the text.
+    pub(super) caret: usize,
+    /// The revision of the draft it was written from.
+    pub(super) from: u64,
+}
 
 /// Side effects from applying one session `Event` that `App` handles.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -58,6 +105,8 @@ pub(super) struct View {
     /// A rewind asked for under this key, and the prompt that comes back
     /// to the draft once the session has gone back.
     pub(super) rewinding: Option<(u64, String)>,
+    /// What the owner holds of the draft, and when what is typed is saved.
+    pub(super) draft: Drafted,
     /// The warm asked for this session and not answered yet.
     pub(super) warming: Option<u64>,
     /// The queued prompts this client asked to take back.
@@ -89,6 +138,7 @@ impl View {
             composer: Composer::new(),
             deferred: BTreeMap::new(),
             rewinding: None,
+            draft: Drafted::default(),
             warming: None,
             withdrawing: BTreeSet::new(),
             stopped_run: None,
@@ -100,15 +150,37 @@ impl View {
         }
     }
 
-    /// Takes what the owner says of the session, at `now_ms`. What comes
-    /// back is for the person to read, plus any withdrawn media attachments.
+    /// Takes what the owner says of the session, at `now_ms`, as a client
+    /// that recalls nothing takes it. What comes back is for the person to
+    /// read, plus any withdrawn media attachments.
+    #[cfg(test)]
     pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> EventEffect {
+        self.event_recalling(event, client, now_ms, &|_| false)
+    }
+
+    /// Takes what the owner says of the session, at `now_ms`. What comes back
+    /// is for the person to read, plus any withdrawn media attachments.
+    /// `recalled` says whether a prompt is one the owner recalls, which a
+    /// rewind reads before it decides where the prompt goes.
+    pub(super) fn event_recalling(
+        &mut self,
+        event: Event,
+        client: &str,
+        now_ms: u64,
+        recalled: &dyn Fn(&str) -> bool,
+    ) -> EventEffect {
+        // A prompt the person is owed comes back to the draft only if they
+        // have not begun another: what they wrote is not taken from them,
+        // and recall holds the prompt.
+        let mut owed = None;
+
         if let Event::Head { catchup, .. } = &event {
             for record in catchup {
                 if matches!(**record, Record::Rewind { .. })
                     && let Some((_, draft)) = self.rewinding.take()
+                    && self.restore_rewound(draft, recalled) == Restored::Unfit
                 {
-                    self.restore(draft);
+                    owed = Some("the prompt is in recall".to_owned());
                 }
             }
         }
@@ -120,12 +192,14 @@ impl View {
         );
 
         // The session went back: the prompt that stood there is the
-        // person's to send again, unless they have begun another.
+        // person's to send again, unless they have begun another. It was
+        // journalled when it was sent, so recall reads it there.
         let rewound = in_order_record
             && matches!(&event, Event::Record { record, .. }
                 if matches!(**record, Record::Rewind { .. }));
+        let mut rewind = None;
         if rewound && let Some((_, draft)) = self.rewinding.take() {
-            self.restore(draft);
+            rewind = Some(self.restore_rewound(draft, recalled));
         }
 
         // Prompts that waited were given back: this client's, or any this
@@ -133,29 +207,33 @@ impl View {
         let mut withdrawn_files = Vec::new();
         let told = match &event {
             Event::Record { record, .. } if in_order_record => match &**record {
+                Record::Rewind { .. } => match rewind {
+                    Some(Restored::After) => Some("rewound: added after the draft".into()),
+                    Some(Restored::Unfit) => Some("the prompt is in recall".into()),
+                    Some(Restored::Alone) | None => None,
+                },
                 Record::Withdrawn { inputs } => {
                     let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
 
                     given.map(|given| {
-                        let text_restored = if given.text.is_empty() {
-                            false
-                        } else {
-                            self.restore(given.text)
+                        let restored = match given.text.is_empty() {
+                            true => Restored::Unfit,
+                            false => self.restore(given.text),
                         };
                         let had_files = !given.files.is_empty();
                         withdrawn_files = given.files;
-                        let restored = text_restored || had_files;
-                        let manual = given.manual;
-                        match (manual, restored) {
-                            (true, true) => "withdrawn: back in the draft".into(),
-                            (true, false) => "withdrawn".into(),
-                            (false, true) => {
-                                "not sent, the turn did not end well: back in the draft".into()
-                            }
-                            (false, false) => {
-                                "not sent, the turn did not end well: recall has it".into()
-                            }
-                        }
+                        let why = match given.manual {
+                            true => "withdrawn",
+                            false => "not sent, the turn did not end well",
+                        };
+                        let where_to = match (restored, had_files) {
+                            (Restored::Alone, _) => ": back in the draft",
+                            (Restored::After, _) => ": added after the draft",
+                            (Restored::Unfit, true) => "",
+                            (Restored::Unfit, false) => ": recall has it",
+                        };
+
+                        format!("{why}{where_to}")
                     })
                 }
                 _ => None,
@@ -170,6 +248,17 @@ impl View {
 
         let live_reply = !self.mirror.stream.is_empty();
         let recorded = page::recorded(&self.mirror, &event);
+        // What the owner says of the draft is the person's, not the
+        // session's: it is taken here, before the mirror consumes the event.
+        let drafted = match &event {
+            Event::Draft {
+                text,
+                caret,
+                revision,
+                by,
+            } => Some((text.clone(), *caret, *revision, by.clone())),
+            _ => None,
+        };
 
         let bytes = match &event {
             Event::Record { record, .. } => encoded_bytes(record),
@@ -225,6 +314,11 @@ impl View {
             _ => told,
         };
 
+        let told = match drafted {
+            Some((text, caret, revision, by)) => self.drafted(&text, caret, revision, &by, client),
+            None => told,
+        };
+
         // A later call may bear the same name: only the question still
         // standing is the one answered or put off.
         if self.mirror.question.is_none() {
@@ -232,7 +326,7 @@ impl View {
         }
 
         EventEffect {
-            told,
+            told: owed.or(told),
             withdrawn_files,
         }
     }
@@ -253,10 +347,20 @@ impl View {
         let why = error_words(error);
 
         if let Some(sent) = self.mirror.settle(tag) {
-            if !sent.text.is_empty() {
-                self.restore(sent.text);
-            }
-            return Some((format!("not sent: {why}"), sent.files));
+            // What was refused is the person's again: the draft where there
+            // is none, and after it where something is typed, so that no
+            // word of theirs is ever taken away by a refusal.
+            let restored = match sent.text.is_empty() {
+                true => Restored::Unfit,
+                false => self.restore(sent.text),
+            };
+            let where_to = match restored {
+                Restored::Alone => "",
+                Restored::After => ": added after the draft",
+                Restored::Unfit => ": recall has it",
+            };
+
+            return Some((format!("not sent: {why}{where_to}"), sent.files));
         }
         if self.rewinding.take_if(|(asked, _)| *asked == tag).is_some() {
             return Some((format!("not done: {why}"), Vec::new()));
@@ -268,13 +372,258 @@ impl View {
         None
     }
 
-    /// Gives a prompt back to the draft, unless another was begun or it does not fit.
-    fn restore(&mut self, text: String) -> bool {
-        if self.composer.is_empty() && self.composer.set(text).is_ok() {
-            return true;
+    /// Gives a prompt the session went back before back to the draft. One
+    /// the owner's recall holds is in the person's hands there: it fills an
+    /// empty draft, and where something is already typed the draft is left as
+    /// it is and the prompt is said to be in recall. One past the recall
+    /// window is nowhere else, so it follows what is typed, as text that was
+    /// never sent does: nothing a person typed is dropped, and nothing is
+    /// said to be somewhere it is not.
+    fn restore_rewound(&mut self, text: String, recalled: &dyn Fn(&str) -> bool) -> Restored {
+        match self.composer.is_empty() || !recalled(&text) {
+            true => self.restore(text),
+            false => Restored::Unfit,
+        }
+    }
+
+    /// Gives text that was never sent back to the draft: it becomes an empty
+    /// one, and where something is already typed it follows a blank line, as
+    /// one step of undo. What the two together cannot hold is the whole of it
+    /// or none: text given back is never partly dropped.
+    fn restore(&mut self, text: String) -> Restored {
+        match self.composer.give(&text) {
+            Ok(Given::Alone) => Restored::Alone,
+            Ok(Given::After) => Restored::After,
+            Err(_) => Restored::Unfit,
+        }
+    }
+
+    /// Takes the session's draft as the owner told it, and what the person
+    /// is to read of that: its own save says what the owner holds, and one of
+    /// another connection's is taken only where nothing of this client's is
+    /// unsaved.
+    fn drafted(
+        &mut self,
+        text: &str,
+        caret: usize,
+        revision: u64,
+        by: &str,
+        client: &str,
+    ) -> Option<String> {
+        if by == client {
+            // This client's own save, come back as the owner keeps it: what
+            // it typed since is another save, and stays unsaved.
+            self.draft.kept = text.to_owned();
+            self.draft.revision = revision;
+            self.draft.sent = None;
+            self.draft.tries = 0;
+            self.draft.tried.clear();
+            if !self.unsaved() {
+                self.draft.due = None;
+            }
+            return None;
         }
 
-        false
+        // What another connection saved is taken only where this composer
+        // still holds what this client last knew the owner had: nothing of
+        // this client's is replaced under it, and a draft it went on from is
+        // followed to where the other one took it.
+        if self.unsaved() {
+            return Some("draft also changed elsewhere".into());
+        }
+
+        // What the owner held is said nowhere in what it holds now: the text
+        // that was here is in recall, because the owner does not drop what a
+        // person typed to make room for what another one did.
+        let replaced = !self.draft.kept.trim().is_empty() && !text.contains(&self.draft.kept);
+
+        if self.composer.adopt(text.to_owned(), caret).is_ok() {
+            self.draft.kept = text.to_owned();
+            self.draft.revision = revision;
+            if replaced {
+                return Some("draft changed elsewhere; the previous one is in recall".to_owned());
+            }
+        } else {
+            return Some("draft also changed elsewhere".into());
+        }
+
+        None
+    }
+
+    /// The owner holds a draft this save was not written from: nothing was
+    /// replaced, and what was sent is the person's still.
+    ///
+    /// What the owner holds and what is typed here are put together by their
+    /// text alone, so that no word of anyone's is dropped: a draft that says
+    /// what this client typed is kept as it is, one this client's text is part
+    /// of is taken whole, and two that say different things are joined, the
+    /// owner's first, as one step of the draft's undo. Whichever it is, the
+    /// save that follows is written from the revision the owner named.
+    pub(super) fn conflicted(
+        &mut self,
+        text: &str,
+        caret: usize,
+        revision: u64,
+        now_ms: u64,
+    ) -> (Option<String>, Option<String>) {
+        let held = text.to_owned();
+        let mine = self.composer.text().to_owned();
+        self.draft.revision = revision;
+        self.draft.sent = None;
+        self.draft.tries = 0;
+
+        // The owner's is part of what is typed here, or says nothing: what is
+        // typed stands, and is saved from the draft the owner named.
+        if held.trim().is_empty() || mine.starts_with(&held) {
+            // The same text on both sides is nothing to save: the revision it
+            // was saved from is the owner's already.
+            self.draft.due = (mine != held).then_some(now_ms);
+            self.draft.kept = held;
+
+            return (None, None);
+        }
+
+        // What is typed here is already in the owner's draft: there is
+        // nothing of this client's to add, and the owner's is taken whole,
+        // caret and all.
+        if held.contains(&mine) {
+            return match self.composer.adopt(held.clone(), caret) {
+                Ok(()) => {
+                    self.draft.kept = held;
+                    self.draft.due = None;
+
+                    (None, None)
+                }
+                Err(_) => {
+                    self.draft.kept = String::new();
+
+                    (
+                        Some("draft changed elsewhere: too long to take, recall has it".to_owned()),
+                        (!held.is_empty()).then_some(held),
+                    )
+                }
+            };
+        }
+
+        // Neither says what the other does: both are kept, the owner's first,
+        // a blank line between, with the caret where it was in what the
+        // person typed.
+        match self.composer.join(&held) {
+            Ok(()) => {
+                self.draft.kept = held;
+                self.draft.due = Some(now_ms);
+
+                (
+                    Some("draft changed elsewhere: both are kept".to_owned()),
+                    None,
+                )
+            }
+            // The two together are more than a draft holds: the owner's is
+            // the person's to take again from recall rather than be dropped
+            // with nothing said.
+            Err(_) => {
+                self.draft.kept = String::new();
+                self.draft.due = Some(now_ms);
+
+                (
+                    Some("draft changed elsewhere: too long to join, recall has it".to_owned()),
+                    (!held.is_empty()).then_some(held),
+                )
+            }
+        }
+    }
+
+    /// Whether what is typed here is not what the owner holds.
+    fn unsaved(&self) -> bool {
+        self.draft.kept != self.composer.text()
+    }
+
+    /// What is to be saved as the clock reads `now_ms`: nothing while what is
+    /// typed is on disk, and nothing before it falls due, unless `now` is
+    /// asked for — a view being left or a client parting has no later.
+    pub(super) fn save_due(&mut self, now_ms: u64, now: bool) -> Option<Save> {
+        // Nothing new to say: what is typed is the owner's, or it is on its
+        // way there and has not been answered yet.
+        if !self.unsaved() || self.draft.sent.as_deref() == Some(self.composer.text()) {
+            self.draft.due = None;
+            return None;
+        }
+        // A save refused as often as a client tries is not asked again for
+        // the same words: what the person types next is a new save, and a
+        // connection come back is a new try.
+        if self.draft.tries >= super::TRIES && self.draft.tried == self.composer.text() {
+            self.draft.due = None;
+            return None;
+        }
+        if !now {
+            let due = *self
+                .draft
+                .due
+                .get_or_insert(now_ms.saturating_add(super::SAVE_MS));
+
+            if now_ms < due {
+                return None;
+            }
+        }
+
+        let save = Save {
+            caret: self.composer.caret(),
+            from: self.draft.revision,
+            text: self.composer.text().to_owned(),
+        };
+
+        // What the owner holds is what the echo of this save says: until it
+        // comes, what was sent is not sent again, and a save the owner does
+        // not keep is saved again when it says so.
+        self.draft.due = None;
+        self.draft.sent = Some(save.text.clone());
+
+        Some(save)
+    }
+
+    /// The save falls due now: the view is left, or the client is going.
+    pub(super) fn haste(&mut self) {
+        self.draft.due = Some(0);
+    }
+
+    /// What was typed and not saved falls due at once: a connection came
+    /// back, and it has a way to go now, as if it had never been refused.
+    pub(super) fn resave(&mut self) {
+        if self.unsaved() {
+            self.draft.sent = None;
+            self.draft.tried.clear();
+            self.draft.tries = 0;
+            self.haste();
+        }
+    }
+
+    /// A save of this session's draft was not kept: what is typed goes again,
+    /// further away each time, and is said to be here alone once the owner has
+    /// refused it as many times as a client tries. What the person types next
+    /// is a new save, and a connection come back is a new try.
+    pub(super) fn unsaved_again(&mut self, now_ms: u64) -> Option<String> {
+        let text = self.composer.text().to_owned();
+        self.draft.sent = None;
+
+        if self.draft.tried != text {
+            self.draft.tried = text;
+            self.draft.tries = 0;
+        }
+        self.draft.tries = self.draft.tries.saturating_add(1);
+
+        match self.draft.tries {
+            tries if tries < super::TRIES => {
+                let backoff = super::BACKOFF_MS << (tries - 1);
+                self.draft.due = Some(now_ms.saturating_add(backoff));
+
+                None
+            }
+            _ => {
+                self.draft.due = None;
+
+                Some("draft not saved: the draft is kept only here".to_owned())
+            }
+        }
     }
 
     fn finish_reply(&mut self, recorded: &[(Key, Key)]) {

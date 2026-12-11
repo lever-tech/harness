@@ -1,5 +1,5 @@
 //! The one menu as the app fills it: the palette, a command's argument,
-//! the points a rewind goes back to, a denial's words, and help.
+//! the timeline's points, a denial's words, and help.
 use super::{
     sessions::{brief, choose, known},
     withdrawing::queue_input,
@@ -170,49 +170,238 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
 }
 
 #[test]
-fn a_rewind_from_the_palette_is_confirmed_and_gives_a_prompt_back() {
+fn the_timeline_lists_the_points_and_going_back_sends_one() {
     let mut app = talked();
 
-    // A rewind is a name in the palette: what it lists is every prompt the
-    // session was given, the newest first.
-    press(&mut app, control('p'));
-    kind(&mut app, "rewind");
-    press(&mut app, Key::new(Code::Tab));
-    assert_eq!(app.focus(), Focus::Menu);
-    assert!(border(&mut app).starts_with("─ rewind · to before a prompt ─"));
+    // The timeline is a name in the palette, and the list it opens says so.
+    timeline(&mut app);
+    assert!(border(&mut app).starts_with("─ timeline ─"));
     let rows = listed(&mut app);
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows[0].contains("one"), "{rows:?}");
+    assert!(rows[1].contains("two"), "{rows:?}");
+    assert!(rows[2].starts_with("      end"), "{rows:?}");
+    assert!(rows[2].ends_with("now"), "{rows:?}");
 
-    // The cursor opens at the foot, on the newest of them: the one this
-    // rewinds.
-    // Choosing one asks once more, and says what it does.
+    // The cursor opens on the end of the branch, which is where the
+    // conversation is: going there sends nothing.
     assert!(enter(&mut app).is_empty());
-    assert!(text(&mut app).contains("back to before this prompt"));
-    assert_eq!(app.focus(), Focus::Menu);
+    assert!(text(&mut app).contains("already here"));
 
-    // Confirmed, the session goes back.
+    // The prompt before it is one step up from it, and going there is going
+    // back before that prompt.
+    timeline(&mut app);
+    press(&mut app, Key::new(Code::Up));
     assert_eq!(enter(&mut app), rewind(1, 4));
     assert_eq!(app.focus(), Focus::Composer);
 
     // The prompt comes back when the session has gone back, not before.
     app.handle(
-        recorded(8, serde_json::json!({"type": "rewind", "to": 4})),
+        recorded(8, serde_json::json!({"type": "rewind", "to": 0})),
         0,
     );
     assert_eq!(enter(&mut app).len(), 1, "the draft holds the prompt");
 
-    // From there the rewind lists what is left: the earlier prompt, only.
-    press(&mut app, control('p'));
-    kind(&mut app, "rewind");
-    press(&mut app, Key::new(Code::Tab));
+    // Where the conversation went is where it stands now: going there again
+    // changes nothing, and says so.
+    timeline(&mut app);
     let rows = listed(&mut app);
-    assert_eq!(rows, ["one"], "{rows:?}");
-    enter(&mut app);
-    assert_eq!(pointed(&enter(&mut app)), Some(0));
+    assert!(rows[0].ends_with("now"), "{rows:?}");
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(text(&mut app).contains("already here"));
 }
 
 #[test]
-fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
+fn a_state_between_points_opens_on_the_point_before_it_and_goes_nowhere() {
+    // A rewind into the middle of a turn: the conversation stands at a state
+    // no point does, and the point before it is the one the way ends at.
+    let mut app = talked();
+    app.handle(
+        recorded(8, serde_json::json!({"type": "rewind", "to": 1})),
+        0,
+    );
+
+    timeline(&mut app);
+    let rows = listed(&mut app);
+    assert_eq!(rows, ["▸ one"], "{rows:?}");
+
+    // The cursor opens on the point before the state, and no row says the
+    // conversation is on it: going to it would change the conversation.
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("already here"));
+
+    // The branches it holds are still there to open, and where the last one
+    // ended is a point to go to.
+    timeline(&mut app);
+    press(&mut app, Key::new(Code::Right));
+    press(&mut app, Key::new(Code::Down));
+    press(&mut app, Key::new(Code::Right));
+    press(&mut app, Key::new(Code::Down));
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(pointed(&enter(&mut app)), Some(6));
+}
+
+/// A conversation whose second call failed: `one`, a reply that ran `ls` and
+/// then `cargo test`, what each left, and the answer after them.
+fn ran() -> App {
+    let mut app = following();
+    let call = |id: &str, command: &str| {
+        serde_json::json!({
+            "id": id, "type": "function",
+            "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+        })
+    };
+    let records = [
+        started(1),
+        user("one"),
+        serde_json::json!({
+            "type": "message",
+            "message": {"role": "assistant", "tool_calls": [call("a", "ls"), call("b", "cargo test")]},
+        }),
+        serde_json::json!({"type": "policy", "tool_call_id": "a", "decision": "allow", "approval": null}),
+        serde_json::json!({
+            "type": "message",
+            "message": {"role": "tool", "tool_call_id": "a", "content": "ok",
+                        "result": {"status": "exited", "exit_code": 0}},
+        }),
+        serde_json::json!({"type": "policy", "tool_call_id": "b", "decision": "allow", "approval": null}),
+        serde_json::json!({
+            "type": "message",
+            "message": {"role": "tool", "tool_call_id": "b", "content": "boom",
+                        "result": {"status": "exited", "exit_code": 1}},
+        }),
+        answer("done"),
+        done(1),
+    ];
+
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+    app
+}
+
+#[test]
+fn the_timeline_lists_the_calls_of_a_turn_and_going_before_one_sends_that_point() {
+    let mut app = ran();
+    timeline(&mut app);
+
+    // The calls of the reply stand under the prompt that made it, each with
+    // what running it left, and the end of the branch under the last.
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0], "▾ one");
+    assert!(rows[1].contains("call  shell: ls"), "{rows:?}");
+    assert!(rows[1].ends_with("ok"), "{rows:?}");
+    assert!(rows[2].contains("call  shell: cargo test"), "{rows:?}");
+    assert!(rows[2].ends_with("exit 1"), "{rows:?}");
+    assert!(rows[3].contains("end"), "{rows:?}");
+    assert!(rows[3].ends_with("now"), "{rows:?}");
+
+    // Up from the end to the call that failed: going there is going back to
+    // the state before it, which is the result of the call before.
+    press(&mut app, Key::new(Code::Up));
+    assert_eq!(pointed(&enter(&mut app)), Some(4));
+
+    // Nothing typed goes on from there: the call runs again with no prompt of
+    // the person's.
+    states(
+        &mut app,
+        lh_session::protocol::Runtime {
+            can_continue: true,
+            ..Default::default()
+        },
+    );
+    let going = enter(&mut app);
+    assert!(
+        matches!(going.as_slice(), [Intent::Send(Up::Continue { .. })]),
+        "{going:?}"
+    );
+}
+
+/// A conversation that went two ways: `one`, `two`, and back to before `two`
+/// to send `another`.
+fn branched() -> App {
+    let mut app = talked();
+    let records = [
+        serde_json::json!({"type": "rewind", "to": 4}),
+        started(3),
+        user("another"),
+    ];
+
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(8 + seq as u64, record), 0);
+    }
+    app
+}
+
+/// The timeline, open.
+fn timeline(app: &mut App) {
+    press(app, control('p'));
+    kind(app, "timeline");
+    enter(app);
+    assert_eq!(app.focus(), Focus::Menu);
+}
+
+#[test]
+fn the_timeline_hangs_each_branch_under_the_point_it_was_sent_from() {
+    let mut app = branched();
+    timeline(&mut app);
+
+    // The way to the point the conversation stands at is open, and the
+    // branch it was sent from hangs under the point before it. The branch
+    // the rewind left is closed, and its end with it.
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0], "▾ one");
+    assert_eq!(rows[1], "  ▸ two");
+    assert_eq!(rows[2], "  ▾ another");
+    assert!(rows[3].starts_with("      end"), "{rows:?}");
+    assert!(rows[3].ends_with("now"), "{rows:?}");
+
+    // Up to the branch the rewind left, and in under it: what it holds
+    // stands under it, its own end with it.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Right));
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert_eq!(rows[1], "  ▾ two");
+    assert!(rows[2].starts_with("      end"), "{rows:?}");
+    assert!(!rows[2].ends_with("now"), "{rows:?}");
+
+    // That end is a point of its own, and going there is going back to it.
+    press(&mut app, Key::new(Code::Down));
+    assert_eq!(pointed(&enter(&mut app)), Some(6));
+}
+
+#[test]
+fn a_prompt_that_does_not_fit_a_draft_already_begun_is_in_recall() {
+    let mut app = talked();
+
+    // The owner recalls the prompt the rewind gives back, so recall holds it.
+    let prompts = vec![lh_session::protocol::Recalled::sent("one")];
+    app.handle(Occurrence::Down(Down::Recall { tag: 9, prompts }), 0);
+    kind(&mut app, "kept");
+
+    timeline(&mut app);
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
+    assert_eq!(rewind(1, 0), enter(&mut app));
+
+    // The session went back, and the prompt it is owed would take the words
+    // the person has begun: it stays in recall, and they are told so.
+    app.handle(
+        recorded(8, serde_json::json!({"type": "rewind", "to": 0})),
+        0,
+    );
+    assert!(text(&mut app).contains("the prompt is in recall"));
+    assert_eq!(enter(&mut app).len(), 1, "the draft is the person's own");
+}
+
+#[test]
+fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
     let going = |key: u64| {
         vec![Intent::Send(Up::Continue {
             tag: key + 2,
@@ -228,7 +417,8 @@ fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
         },
     );
 
-    kind(&mut app, "/continue");
+    // Nothing written, and the session waits on the model: going on is what
+    // an empty draft says.
     assert_eq!(enter(&mut app), going(1));
 
     let refused = Occurrence::Down(Down::Failed {
@@ -238,24 +428,27 @@ fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
     app.handle(refused, 0);
     assert!(text(&mut app).contains("nothing to go on with"));
 
-    // And a name in the palette.
-    press(&mut app, control('p'));
-    kind(&mut app, "continue");
-    assert_eq!(enter(&mut app), going(2));
+    // There is no command for it: the draft is the one way to say it.
+    assert!(!offered(&mut app, "continue"));
+
+    // A session that waits on nothing sends nothing.
+    states(&mut app, lh_session::protocol::Runtime::default());
+    assert!(enter(&mut app).is_empty());
 }
 
 #[test]
-fn a_rewind_from_the_palette_lists_the_prompts_and_a_refusal_gives_nothing_back() {
+fn a_timeline_at_work_is_refused_and_one_with_no_prompt_is_not_offered() {
     let mut app = talked();
 
-    kind(&mut app, "/rewind ");
-    assert_eq!(listed(&mut app), ["one", "two"]);
+    timeline(&mut app);
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 3, "{rows:?}");
 
-    // Up from the newest, against the query, to the earliest.
+    // Up from the end the conversation is in, past the newest prompt, to the
+    // earliest.
     press(&mut app, Key::new(Code::Up));
-    assert!(enter(&mut app).is_empty());
-    assert!(text(&mut app).contains("back to before this prompt"));
-    assert_eq!(enter(&mut app), rewind(1, 0));
+    press(&mut app, Key::new(Code::Up));
+    assert_eq!(pointed(&enter(&mut app)), Some(0));
 
     let refused = Occurrence::Down(Down::Failed {
         tag: 3,
@@ -275,7 +468,7 @@ fn a_rewind_from_the_palette_lists_the_prompts_and_a_refusal_gives_nothing_back(
     // empty list, and no refusal for a row nobody can press.
     let mut empty = following();
     press(&mut empty, control('p'));
-    kind(&mut empty, "rewind");
+    kind(&mut empty, "timeline");
     assert!(listed(&mut empty).is_empty(), "{}", text(&mut empty));
 }
 
@@ -345,10 +538,14 @@ fn help_lists_every_key_by_where_it_is_one() {
 
     // The list stands against the foot of the screen, and the key every
     // session begins with is the one against the query, where the cursor
-    // opens: the rest climb away above it.
+    // opens: the rest climb away above it. Every row gives way to the
+    // gutter of the tree, in which the draft's own keys hang.
     let foot = listed(&mut app);
     let first = foot.last().cloned().unwrap();
-    assert!(first.starts_with("enter  ") && first.contains("  send the draft  "));
+    assert!(
+        first.trim_start().starts_with("enter  ") && first.contains("  send the draft  "),
+        "{first:?}"
+    );
     assert!(first.ends_with("  in the draft"));
 
     kind(&mut app, "question deny");
@@ -717,32 +914,14 @@ fn offered(app: &mut App, name: &str) -> bool {
     found
 }
 
-/// `before` and `load` are the two commands whose facts only this client
-/// keeps: a session it left behind, and the profile's files once read.
+/// `before` is the one command whose fact only this client keeps: the
+/// session it left behind.
 #[test]
-fn before_and_load_are_offered_only_where_the_app_holds_what_they_act_on() {
-    let mut app = app();
-    app.open();
-    let intents = app.handle(head(0), 0);
-    let tag = intents
-        .iter()
-        .find_map(|intent| match intent {
-            Intent::Send(Up::Loadable { tag, .. }) => Some(*tag),
-            _ => None,
-        })
-        .expect("the profile's files are asked for");
-    app.handle(
-        Occurrence::Down(Down::Loadable {
-            tag,
-            files: Vec::new(),
-        }),
-        0,
-    );
+fn before_is_offered_only_where_the_app_holds_the_session_it_left() {
+    let mut app = following();
 
-    // Files read, and the profile has none; and no session was left behind.
-    for name in ["load", "before"] {
-        assert!(!offered(&mut app, name), "{name} is offered");
-    }
+    // No session was left behind.
+    assert!(!offered(&mut app, "before"), "before is offered");
 
     // A session shown and left is one to go back to.
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
@@ -793,14 +972,14 @@ fn a_command_that_cannot_act_is_not_offered() {
     // A session at rest, holding nothing and offering one profile and one
     // effort: each of these could only refuse or do nothing.
     for name in [
-        "stop", "continue", "warm", "withdraw", "compact", "rewind", "context", "shell", "mcp",
+        "stop", "continue", "warm", "withdraw", "compact", "timeline", "context", "shell", "mcp",
         "agent", "detach",
     ] {
         assert!(!offered(&mut app, name), "{name} is offered");
     }
 
     // What it can act on stays, so the palette is not simply empty.
-    for name in ["edit", "name", "load", "recall", "new", "zoom"] {
+    for name in ["edit", "name", "recall", "new", "zoom"] {
         assert!(offered(&mut app, name), "{name} is not offered");
     }
 }
@@ -831,9 +1010,7 @@ fn a_command_is_offered_once_the_session_states_what_it_acts_on() {
     );
     queue_input(&mut app, 2, 1, "wait");
 
-    for name in [
-        "stop", "continue", "warm", "withdraw", "compact", "rewind", "context",
-    ] {
+    for name in ["stop", "warm", "withdraw", "compact", "timeline", "context"] {
         assert!(offered(&mut app, name), "{name} is not offered");
     }
 
@@ -1799,4 +1976,79 @@ fn border_shows_settings_pending_for_unshown_staged_changes() {
     );
     let line = border(&mut custom);
     assert!(line.contains("settings pending"), "{line}");
+}
+
+/// The draft breaks the line with chords no binding may take, so the row that
+/// says how is where help names them; the rest of the draft's chords reach no
+/// command, and stand under one branch of their own, closed.
+#[test]
+fn help_names_the_chords_the_draft_answers_itself() {
+    // A screen tall enough for the list: the branch stands at its top.
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 80, 80).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    press(&mut app, control('p'));
+    kind(&mut app, "help");
+    enter(&mut app);
+
+    let rows = listed(&mut app);
+    let line = rows
+        .iter()
+        .find(|row| row.contains("break the line"))
+        .unwrap_or_else(|| panic!("the row of the line break is not listed: {rows:?}"));
+
+    for keys in ["shift+enter", "alt+enter", "ctrl+j"] {
+        assert!(line.contains(keys), "{keys} is not on the row: {line:?}");
+    }
+
+    // The chords that reach no command stand under one branch, and the
+    // branch is closed: the list is the commands until it is opened.
+    let branch = rows
+        .iter()
+        .position(|row| row.starts_with("▸ draft keys"))
+        .unwrap_or_else(|| panic!("the branch is not listed: {rows:?}"));
+    assert_eq!(branch, 0, "the branch stands first: {rows:?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("one word back")),
+        "a closed branch lists nothing: {rows:?}"
+    );
+
+    // Opened, it lists the draft's keys, and what each does there.
+    for _ in 0..rows.len() {
+        press(&mut app, Key::new(Code::Up));
+    }
+    press(&mut app, Key::new(Code::Right));
+
+    let rows = listed(&mut app);
+    assert!(rows[0].starts_with("▾ draft keys"), "{:?}", rows[0]);
+
+    for (keys, does) in [
+        ("alt+b", "one word back"),
+        ("backspace", "the character before, gone"),
+        ("ctrl+y", "what the kill took, back"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| key_of(row) == keys && row.contains(does)),
+            "{keys} is not listed: {rows:?}"
+        );
+    }
+
+    // The line-break chords are on the row that says how already, and a
+    // terminal sends Ctrl+H and Ctrl+M as Backspace and Enter: the named
+    // key's row says what those do, so none of them is a row here.
+    for gone in ["alt+enter", "ctrl+j", "ctrl+h", "ctrl+m"] {
+        assert!(
+            !rows.iter().any(|row| key_of(row) == gone),
+            "{gone} is listed: {rows:?}"
+        );
+    }
+}
+
+/// The key a row of help stands under, past the gutter of its tree.
+fn key_of(row: &str) -> &str {
+    let rest = row.trim_start();
+    let end = rest.find("  ").unwrap_or(rest.len());
+
+    &rest[..end]
 }

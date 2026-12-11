@@ -275,17 +275,12 @@ fn descendant_approvals_are_not_double_counted_in_title_border_or_next_waiting_j
     // rather than switching sessions when no other session needs attention.
     press(&mut app, Key::new(Code::Esc));
     assert_eq!(app.focus(), Focus::Composer);
-    press(
-        &mut app,
-        Key {
-            alt: true,
-            ..char(']')
-        },
-    );
+    press(&mut app, Key::parse("alt+.").unwrap());
     assert_eq!(app.session(), "root");
     assert_eq!(app.focus(), Focus::Question);
 
-    // Adding an unrelated waiting session counts as (1), and `alt+]` jumps to it.
+    // Adding an unrelated waiting session counts as (1), and the waiting key
+    // jumps to it.
     sessions::known(
         &mut app,
         vec![
@@ -305,12 +300,6 @@ fn descendant_approvals_are_not_double_counted_in_title_border_or_next_waiting_j
 
     // Defer `root/a` again so Composer bindings work, then jump to `other`.
     press(&mut app, Key::new(Code::Esc));
-    press(
-        &mut app,
-        Key {
-            alt: true,
-            ..char(']')
-        },
-    );
+    press(&mut app, Key::parse("alt+.").unwrap());
     assert_eq!(app.session(), "other");
 }

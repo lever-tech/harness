@@ -41,6 +41,20 @@ pub enum Action {
     Create,
     /// Send `text` to `session`.
     Send { session: String, text: String },
+    /// What the person has typed in `session` and not sent: it is kept by the
+    /// owner, beside the session, a moment after the last edit and again when
+    /// the page is left. `caret` is where they left it, in the units a text
+    /// field counts, so that the draft opens where they stopped, and `from`
+    /// is the revision of the draft it was written from: the owner takes a
+    /// save only from the draft it holds.
+    Draft {
+        session: String,
+        text: String,
+        #[serde(default)]
+        caret: usize,
+        #[serde(default)]
+        from: u64,
+    },
     /// Ask for the number the file `name` of `session` is to be uploaded
     /// under: the page sends its bytes under it, and the owner answers
     /// `uploaded` by it.
@@ -59,9 +73,6 @@ pub enum Action {
     },
     /// Stop the turn of `session`, if `token` is the one shown for it.
     Stop { session: String, token: String },
-    /// Go on with the turn that failed or was stopped, if `token` is the one
-    /// shown for it.
-    Continue { session: String, token: String },
     /// Answer the waiting call of `session`, if `token` is the one shown.
     Answer {
         session: String,

@@ -31,10 +31,19 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      `node --test crates/web/tests/reveal.test.mjs`.
    - `bridge.mjs`: the Wasm C-ABI (`lh_room`, `lh_take`, `lh_commands`,
      `lh_markdown` and the limits), bounded both ways.
-   - `drafts.mjs`: drafts per session, the new session's under `NEW_SESSION`,
-     in `localStorage` under `lh.drafts.v1:<path>`. Capped at 256 KiB and 16
-     visits, and a draft with text is never evicted. Also the held drafts of
-     sessions that left.
+   - `drafts.mjs`: what one document holds of each session while it lives —
+     its draft, its caret, where it was left reading. A session's draft is the
+     owner's, kept beside that session's log, so nothing here is the only copy
+     of anything. The draft with no session yet (`NEW_SESSION`) is the page's
+     alone, in storage under `lh.new-draft.v1:<path>`. `tidy` never forgets a
+     session whose text the owner does not hold, nor the one on screen: a
+     session made a moment ago is no row of a roster that has not been read
+     again. It owns `giveBack`: what a prompt handed back to a draft becomes —
+     the draft when it has nothing written, `null` where a prompt the owner
+     recalls is in the person's hands there, and otherwise the text below a
+     blank line — and `makeOpening`: the first session the page is told of
+     while it makes one is the session it made. Tested by
+     `node --test crates/web/tests/drafts.test.mjs`.
    - `markdown.mjs`: the DOM for `lh_markdown` tokens, over an allow-list of
      tags.
    - `icons.mjs`: 14px monochrome icons, 1.5px strokes, square caps, miter
@@ -208,7 +217,8 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   order.** `alt+↑` and `alt+↓` step through the sessions from wherever the
   person is, the composer included; `ctrl+shift+←` and `ctrl+shift+→` do the
   same where the caret is not in a field, so a draft keeps its own word-wise
-  selection; `alt+[` and `alt+]` stay the plain list step; the palette's
+  selection; `alt+[`, `alt+]`, `alt+,` and `alt+.` stay the plain list
+  step, the bracket pair and the pair the terminal client binds; the palette's
   `previous session` / `next session` call the same function, and the phone's
   swipe is its own way to it. That function asks `roster::list`'s order — an ask
   before a fault, a fault before a turn nobody has seen, that before what runs,

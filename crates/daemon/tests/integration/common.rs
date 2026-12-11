@@ -265,7 +265,7 @@ impl Host for Threads {
                 if let Some(parent) = &birth.grant {
                     config.grant = parent.carve(config.grant.own().clone()).unwrap();
                 }
-                Actor::create(dir, &records, config, Echo)?
+                Actor::create(dir, &records, config, Echo, now(0))?
             }
             None => {
                 let saved = lh_daemon::log::read(dir)?;

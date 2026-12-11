@@ -203,6 +203,13 @@ impl Coordinator {
         }
         let has_files = !self.tray.staged(session).is_empty();
         if text.trim().is_empty() && !has_files {
+            // Nothing written says what nothing written means: a session
+            // that waits on the model goes on, and one that does not has
+            // nothing to send.
+            if self.can_continue() {
+                return self.go_on(session);
+            }
+
             self.notice = Some("not sent: nothing was written".into());
             return;
         }
@@ -240,6 +247,34 @@ impl Coordinator {
             .send_prompt(&mut self.tag, key, text, load, files, generation);
         self.send(up);
         self.submitted = true;
+    }
+
+    /// Keeps what is typed in `session` and not sent as the session's draft,
+    /// beside the session's log, so that a page that goes does not take it.
+    /// The save is written from the revision of the draft the page knows; the
+    /// owner takes it only from the one it holds, and a save from another is
+    /// answered by the draft it holds, which the page joins with its own.
+    pub(super) fn save_draft(&mut self, session: &str, text: String, caret: usize, from: u64) {
+        // Nothing is sent over a connection that is not there: the page holds
+        // the text, and saves it when one is.
+        if self.connection != Connection::Online {
+            return;
+        }
+        if text.len() > PROMPT_LIMIT {
+            self.notice = Some("not saved: the draft is longer than a prompt may be".into());
+            return;
+        }
+
+        self.tag = self.tag.saturating_add(1);
+        let tag = self.tag;
+        self.drafting.insert(session.to_owned(), tag);
+        self.send(Up::Draft {
+            tag,
+            session: session.to_owned(),
+            caret: bytes_at(&text, caret),
+            text,
+            from,
+        });
     }
 
     /// Sends the unresolved prompt again, under the key it already has.
@@ -396,26 +431,27 @@ impl Coordinator {
             self.notice = Some("not rewound: that is not a prompt".into());
             return;
         };
-        let points = lh_view::prompts(self.current_mirror().history().nodes());
-        let Some(text) = points
-            .into_iter()
-            .find(|(at, _)| *at == to)
-            .map(|(_, text)| text.to_owned())
-        else {
+        let timeline = self.current_mirror().history().timeline();
+        let text = timeline
+            .points()
+            .iter()
+            .find(|point| point.to == to)
+            .and_then(lh_view::point_before);
+        let Some(text) = text else {
             self.notice = Some("not rewound: that is no point of the session shown".into());
             return;
         };
 
-        self.rewind_confirm(session, to, &text);
+        self.rewind_confirm(session, to, Some(&text));
     }
 
     /// Asks the session to go on with the turn that failed or was stopped,
     /// with no new prompt, if the control is the one showing now.
-    pub(super) fn continue_turn(&mut self, session: &str, token: &str) {
-        if self.selected.as_deref() != Some(session)
-            || self.continue_token().as_deref() != Some(token)
-        {
-            self.notice = Some("that continue is out of date".into());
+    /// Goes on with the turn the log ended last, with nothing of the person's
+    /// written: what the state said was there to go on with.
+    fn go_on(&mut self, session: &str) {
+        if self.selected.as_deref() != Some(session) {
+            self.notice = Some("that is not the session on screen".into());
             return;
         }
 
@@ -521,4 +557,29 @@ impl Coordinator {
         });
         true
     }
+}
+
+/// The byte a text field's caret is at: a page counts the text in the units
+/// its fields do, and the owner counts bytes.
+pub(super) fn bytes_at(text: &str, at: usize) -> usize {
+    let mut units = 0;
+
+    for (index, ch) in text.char_indices() {
+        if units >= at {
+            return index;
+        }
+        units += ch.len_utf16();
+    }
+
+    text.len()
+}
+
+/// The place in the units a text field counts that the byte `at` is at.
+pub(super) fn page_at(text: &str, at: usize) -> usize {
+    let at = at.min(text.len());
+
+    (text.char_indices())
+        .take_while(|(index, _)| *index < at)
+        .map(|(_, ch)| ch.len_utf16())
+        .sum()
 }

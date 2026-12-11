@@ -1,7 +1,7 @@
 //! One client's protocol, independent of the way its bytes travel. Every
 //! reply is a callback; taking an Up never waits for a session or a thread.
 use crate::{
-    actor::{Mail, Sink, Taken},
+    actor::{Mail, Save, Sink, Taken},
     journal::Journal,
     registry::Post,
 };
@@ -13,8 +13,8 @@ use lh_core::{
 use lh_session::{
     machine::{Input, settings::SettingsChange},
     protocol::{
-        Attached, Down, Greeting, LOAD_LIMIT, Launch, UPLOAD_LIMIT, Up, Uploaded, VERSION,
-        WireError, valid_client,
+        Attached, DRAFT_LIMIT, Down, Greeting, LOAD_LIMIT, Launch, UPLOAD_LIMIT, Up, Uploaded,
+        VERSION, WireError, valid_client,
     },
     record::{Record, Seq},
 };
@@ -327,6 +327,18 @@ impl Connection {
                 self.output.send(Down::Recall { tag, prompts });
             }
 
+            // The journal has it already: a prompt dropped from a draft is
+            // one nobody sent, and recall reads it from there.
+            Up::Unsent { .. } => {}
+
+            Up::Draft {
+                tag,
+                session,
+                text,
+                caret,
+                from,
+            } => self.draft(tag, session, text, caret, from, client),
+
             Up::Archive { tag, session } => self.archive(tag, session, false),
             Up::Delete { tag, session } => self.delete(tag, session),
             Up::Restore { tag, session } => self.archive(tag, session, true),
@@ -614,6 +626,69 @@ impl Connection {
             Mail::Read {
                 before,
                 limit,
+                reply,
+            },
+        );
+    }
+
+    /// Keeps what the person has typed in `session` and not sent, beside the
+    /// session, and tells every client following it. A draft over
+    /// [`DRAFT_LIMIT`] is refused here, before any session is asked: the bound
+    /// of a draft is the same for every one.
+    fn draft(&self, tag: u64, session: String, text: String, caret: usize, from: u64, by: String) {
+        if text.len() > DRAFT_LIMIT {
+            let error = Error::new("InvalidDraft").with(Fact::Reason(format!(
+                "a draft is at most {} KiB",
+                DRAFT_LIMIT / 1024
+            )));
+
+            self.output.send(Down::Failed {
+                tag,
+                error: WireError::from(&error),
+            });
+            return;
+        }
+
+        let output = self.output.clone();
+        let told = session.clone();
+        let journal = self.house.journal.clone();
+        let kept_for = session.clone();
+        let saved_by = by.clone();
+        let reply = Sink::new(move |kept: Result<Save>| match kept {
+            // A draft taken is answered by the `draft` every client following
+            // the session is told, this one included.
+            Ok(Save::Kept { replaced }) => {
+                // What the save said nothing of is the person's still: it is
+                // kept with the prompts written before, to be taken again.
+                if let Some(replaced) = &replaced {
+                    journal.unsent(&saved_by, &kept_for, replaced);
+                }
+                true
+            }
+            // Nothing was replaced: the client joins what it sent with this,
+            // and saves the two again from this revision.
+            Ok(Save::Behind(held)) => {
+                output.send(Down::DraftConflict {
+                    session: told.clone(),
+                    text: held.text,
+                    caret: held.caret,
+                    revision: held.revision,
+                });
+                true
+            }
+            Err(error) => output.send(Down::Failed {
+                tag,
+                error: WireError::from(&error),
+            }),
+        });
+
+        self.mail(
+            session,
+            Mail::Draft {
+                text,
+                caret,
+                from,
+                by,
                 reply,
             },
         );

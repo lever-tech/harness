@@ -214,11 +214,14 @@ fn a_draft_under_the_session_or_an_agent_confirms_before_leaving() {
         "{}",
         text(&mut app)
     );
+    // Its files go, and the draft among them: what was typed is kept with
+    // the prompts written before.
     let sent = enter(&mut app);
     assert!(
         matches!(
             sent.as_slice(),
-            [Intent::Send(Up::Delete { session, .. })] if session == "root"
+            [Intent::Send(Up::Unsent { session, text }), Intent::Send(Up::Delete { session: deleted, .. })]
+                if session == "root" && text == "kept" && deleted == "root"
         ),
         "{sent:?}"
     );

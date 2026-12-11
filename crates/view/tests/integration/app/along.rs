@@ -112,18 +112,6 @@ fn an_at_where_a_word_begins_names_a_file_and_the_prompt_goes_with_it() {
         enter(&mut app),
         sent(4, 1, text, &["skill/review/SKILL.md"])
     );
-
-    // The command does the same from anywhere in a draft.
-    kind(&mut app, "do");
-    press(&mut app, control('p'));
-    kind(&mut app, "load");
-    enter(&mut app);
-    kind(&mut app, "fix");
-    enter(&mut app);
-    assert_eq!(
-        enter(&mut app),
-        sent(5, 2, "do @prompts/fix.md ", &["prompts/fix.md"])
-    );
 }
 
 #[test]
@@ -167,10 +155,6 @@ fn what_names_no_file_stays_the_text_it_was_typed_as() {
     let mut bare = following();
     kind(&mut bare, "@prompts/fix.md");
     assert_eq!(enter(&mut bare), sent(3, 1, "@prompts/fix.md", &[]));
-
-    kind(&mut bare, "/load");
-    enter(&mut bare);
-    assert!(super::text(&mut bare).contains("no mount of the profile holds a file"));
 }
 
 #[test]
@@ -234,8 +218,11 @@ fn what_went_along_is_the_detail_of_a_prompt_and_only_the_person_s_part_comes_ba
 
     // Going back to before it gives back what is sent again, to be sent
     // with the file as it then is.
-    kind(&mut app, "/rewind ");
+    kind(&mut app, "/timeline");
     enter(&mut app);
+    // The end the conversation is in comes first: the prompt before it is
+    // the one to go back to.
+    press(&mut app, Key::new(Code::Up));
     assert_eq!(enter(&mut app), rewind(1, 1));
     app.handle(recorded(5, json!({"type": "rewind", "to": 1})), 0);
     assert_eq!(app.focus(), Focus::Composer);
@@ -252,7 +239,7 @@ fn what_went_along_is_the_detail_of_a_prompt_and_only_the_person_s_part_comes_ba
 }
 
 #[test]
-fn inline_at_keeps_typos_editable_and_explicit_load_never_auto_ejects() {
+fn inline_at_keeps_typos_editable_and_space_ejects_to_what_was_typed() {
     let mut app = offered();
 
     // Typo during inline `@`: stays open, Backspace fixes it, Enter picks the file.
@@ -273,24 +260,6 @@ fn inline_at_keeps_typos_editable_and_explicit_load_never_auto_ejects() {
     assert!(enter(&mut app).is_empty());
     assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("@prompts/fix.md @someone"));
-
-    // Explicit `/load` never auto-ejects on typo or Space, and comes back to
-    // the draft once a file is chosen.
-    press(&mut app, control('p'));
-    kind(&mut app, "load");
-    enter(&mut app);
-    assert_eq!(app.focus(), Focus::Menu);
-
-    kind(&mut app, "nope ");
-    assert_eq!(app.focus(), Focus::Menu);
-    assert!(enter(&mut app).is_empty());
-    assert_eq!(app.focus(), Focus::Menu);
-
-    press(&mut app, control('u'));
-    kind(&mut app, "review");
-    enter(&mut app);
-    assert_eq!(app.focus(), Focus::Composer);
-    assert!(text(&mut app).contains("@skill/review/SKILL.md"));
 }
 
 #[test]

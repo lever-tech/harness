@@ -412,24 +412,24 @@ export class SidebarView {
     this.reveal(rows[to]);
   }
 
-  render(state, refusals, drafts) {
+  render(state, visits) {
     if (Array.isArray(state?.sessions)) this.sessions = state.sessions;
 
     const sessions = this.sessions;
     const selected = state?.selected ?? null;
 
-    this.renderNewDraft(drafts);
+    this.renderNewDraft(visits);
 
-    if (sessions !== null) this.renderSessions(sessions, selected, drafts);
+    if (sessions !== null) this.renderSessions(sessions, selected, visits);
 
     this.renderCurrent(selected);
     this.renderCounts(sessions, selected);
-    this.renderRecovery(state, refusals, drafts, sessions);
+    this.renderRecovery(state);
   }
 
   /** The new-session row reads `draft` while a draft waits for a session. */
-  renderNewDraft(drafts) {
-    const drafting = (drafts?.get(NEW_SESSION)?.draft ?? '') !== '';
+  renderNewDraft(visits) {
+    const drafting = (visits?.get(NEW_SESSION)?.draft ?? '') !== '';
 
     setText(this.dom.newWord, drafting ? 'draft' : '');
     this.dom.newWord.hidden = !drafting;
@@ -441,7 +441,7 @@ export class SidebarView {
    * its parent's own list; a parent is closed unless the person opened it, or
    * a child of it waits for them or is the one on screen.
    */
-  renderSessions(sessions, selected, drafts) {
+  renderSessions(sessions, selected, visits) {
     const keep = new Set();
     const open = [];
     const plan = [];
@@ -461,7 +461,7 @@ export class SidebarView {
         this.rows.set(session.id, entry);
       }
 
-      this.paintRow(entry, session, drafts, depth);
+      this.paintRow(entry, session, visits, depth);
       plan.push({ entry, parent });
       open.push({ depth, entry });
 
@@ -595,8 +595,8 @@ export class SidebarView {
   }
 
   /** A row: its title, and the one word of what it wants, or of a draft. */
-  paintRow(entry, session, drafts, depth) {
-    const drafting = (drafts?.get(session.id)?.draft ?? '') !== '';
+  paintRow(entry, session, visits, depth) {
+    const drafting = (visits?.get(session.id)?.draft ?? '') !== '';
     const said = STATE_WORDS[session.attention] ?? '';
     const word = said || (drafting ? 'draft' : '');
     const title = this.titleOf(session);
@@ -688,33 +688,23 @@ export class SidebarView {
     if (document.title !== next) document.title = next;
   }
 
-  renderRecovery(state, refusals, drafts, sessions) {
-    // On the narrow pane the roster is the visible page: the session still
-    // selected behind it holds its draft "here", where the person can see it.
-    const narrow = NARROW.matches;
-    const selected = !narrow || this.dom.app.dataset.view === 'conversation' ? state?.selected ?? null : null;
-    const known = new Set(Array.isArray(state?.known) ? state.known : []);
-    const listed = new Set(sessions ? sessions.map((session) => session.id) : this.rows.keys());
+  /**
+   * The one text of a session's that the session can no longer hold: a
+   * prompt whose session left the list, and whether it arrived is not this
+   * page's to say. A session's draft is the owner's, and comes back with the
+   * session.
+   */
+  renderRecovery(state) {
+    const listed = new Set(this.rows.keys());
     const items = [];
 
     if (state?.recovered) {
-      items.push({ kind: 'recovered', session: state.recovered.session, text: state.recovered.text ?? '' });
-    }
-
-    for (const [session, text] of refusals) {
-      if (session === selected) continue;
-      items.push({ kind: 'refused', session, text });
-    }
-
-    if (drafts && sessions) {
-      for (const held of drafts.heldDrafts(selected, listed)) {
-        items.push({ kind: 'draft', session: held.session, text: held.text });
-      }
-    }
-
-    for (const item of items) {
-      item.open = item.kind === 'draft' && known.has(item.session);
-      item.name = this.names.get(item.session) ?? item.session;
+      items.push({
+        kind: 'recovered',
+        session: state.recovered.session,
+        text: state.recovered.text ?? '',
+        name: this.names.get(state.recovered.session) ?? state.recovered.session,
+      });
     }
 
     // Pruned on every pass, the empty one included: a name outlives its
@@ -774,15 +764,9 @@ export class SidebarView {
     text.textContent = item.text;
     actions.className = 'held-actions';
 
-    if (item.kind === 'draft' && item.open) {
-      actions.append(this.heldButton('open', 'open this session', () => this.handlers.onOpenHeld(item)));
-    }
-
     const copy = this.heldButton('copy', 'copy this text', () => this.handlers.onCopyText(item.text, text, copy));
-    const discard = this.heldButton(
-      item.kind === 'draft' ? 'discard' : 'dismiss',
-      item.kind === 'draft' ? 'discard this draft' : 'dismiss this text',
-      () => this.handlers.onDiscardHeld(item),
+    const discard = this.heldButton('dismiss', 'dismiss this text', () =>
+      this.handlers.onDiscardHeld(item),
     );
 
     discard.dataset.act = 'discard';

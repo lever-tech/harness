@@ -107,6 +107,12 @@ impl Log {
     }
 
     /// Whether the session has no record yet: only its draft exists.
+    /// The session's directory, as a handle to what stands beside the log:
+    /// the draft a person typed and no prompt took.
+    pub fn dir(&self) -> Result<Directory> {
+        Directory::open(&self.path)
+    }
+
     pub fn is_draft(&self) -> bool {
         self.draft
     }
