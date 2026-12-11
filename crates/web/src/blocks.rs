@@ -56,6 +56,7 @@ pub fn project(
             kind: kind(&block.key, &lines),
             head: lines.statement(&block.key),
             text: lines.detail(&block.key),
+            carried: lines.carried(&block.key),
             depth: block.depth,
             motion: lines.motion(&block.key).map(Motion::name),
             open,
@@ -107,6 +108,8 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
     const FIXED: usize = 40 + 1;
     // ,"motion": before the word when one is said: 12 bytes around it.
     const MOTION: usize = 12;
+    // ,"carried":true = 15 bytes when the detail carries the request.
+    const CARRIED: usize = 15;
     // ,"open":true = 12 bytes when open is true.
     const OPEN: usize = 12;
     // ,"group":true = 13 bytes when group is true.
@@ -128,6 +131,7 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
         + json_string_size(&block.text)
         + decimal_digits(block.depth)
         + block.motion.map_or(0, |motion| MOTION + motion.len())
+        + usize::from(block.carried) * CARRIED
         + usize::from(block.open) * OPEN
         + usize::from(block.group) * GROUP
         + if block.tone.is_empty() {
@@ -185,7 +189,6 @@ fn node(id: &Id) -> String {
         Part::Call(index) => format!("call{index}"),
         Part::Failure => "failure".into(),
         Part::Edit => "edit".into(),
-        Part::Rewind => "rewind".into(),
     };
 
     format!("{}:{part}", id.seq)
@@ -230,7 +233,6 @@ fn part_of(name: &str) -> Option<Part> {
         "text" => return Some(Part::Text),
         "failure" => return Some(Part::Failure),
         "edit" => return Some(Part::Edit),
-        "rewind" => return Some(Part::Rewind),
         _ => {}
     }
 
@@ -275,7 +277,6 @@ mod tests {
             id(7, Part::Call(12)),
             id(8, Part::Failure),
             id(9, Part::Edit),
-            id(10, Part::Rewind),
             id(Seq::MAX, Part::Work(u32::MAX)),
         ];
 
@@ -326,6 +327,7 @@ mod tests {
                 kind: "you".into(),
                 head: String::new(),
                 text: "hello world".into(),
+                carried: false,
                 depth: 0,
                 motion: None,
                 open: false,
@@ -338,6 +340,7 @@ mod tests {
                 kind: "call".into(),
                 head: "shell \"echo \\hi\"".into(),
                 text: "line1\nline2\r\t\x08\x0c\x00\x1f emoji 🚀 日本語".into(),
+                carried: true,
                 depth: 123,
                 motion: Some("shine"),
                 open: true,
@@ -350,6 +353,7 @@ mod tests {
                 kind: String::new(),
                 head: String::new(),
                 text: String::new(),
+                carried: false,
                 depth: 9,
                 motion: None,
                 open: false,
@@ -362,6 +366,7 @@ mod tests {
                 kind: "thought".into(),
                 head: "thinking".into(),
                 text: "\u{0001}\u{001e}\"".repeat(10),
+                carried: true,
                 depth: 10,
                 motion: Some("breathe"),
                 open: true,
@@ -378,6 +383,7 @@ mod tests {
                 kind: "work".into(),
                 head: "2 calls".into(),
                 text: String::new(),
+                carried: false,
                 depth: 0,
                 motion: None,
                 open: true,
@@ -390,6 +396,7 @@ mod tests {
                 kind: "group".into(),
                 head: "1 call".into(),
                 text: String::new(),
+                carried: true,
                 depth: 1,
                 motion: None,
                 open: false,
@@ -402,6 +409,7 @@ mod tests {
                 kind: "answer".into(),
                 head: String::new(),
                 text: String::new(),
+                carried: false,
                 depth: 2,
                 motion: None,
                 open: true,
@@ -414,6 +422,7 @@ mod tests {
                 kind: "you".into(),
                 head: String::new(),
                 text: String::new(),
+                carried: false,
                 depth: 2,
                 motion: None,
                 open: false,

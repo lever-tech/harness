@@ -17,6 +17,24 @@ export function utf8Length(text) {
   return ENCODER.encode(text).length;
 }
 
+/**
+ * What a prompt handed back to a session's draft becomes: the draft and
+ * whether it follows what was written, or `null` where the prompt is to stay
+ * where it is and the draft is not to be touched.
+ *
+ * Text given back unsent — withdrawn, or a send the owner refused — is
+ * nowhere else, and follows what is written below a blank line. A prompt the
+ * session was given before and has gone back before was journalled when it
+ * was sent, and recall reads it from there: it is put nowhere while the draft
+ * has something of the person's in it.
+ */
+export function giveBack(current, text, why) {
+  if (current.trim() === '') return { draft: text, added: false };
+  if (why === 'rewound') return null;
+
+  return { draft: `${current}\n\n${text}`, added: true };
+}
+
 export function wellFormed(text) {
   if (typeof text !== 'string') return false;
   if (typeof text.isWellFormed === 'function') return text.isWellFormed();

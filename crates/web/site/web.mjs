@@ -4,7 +4,7 @@ import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Link } from './link.mjs';
 import { Objects, objectPath } from './objects.mjs';
 import { Bridge } from './bridge.mjs';
-import { Visits, NEW_SESSION } from './drafts.mjs';
+import { Visits, NEW_SESSION, giveBack } from './drafts.mjs';
 import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
@@ -152,7 +152,6 @@ const dom = {
   reconnect: byId('reconnect'),
   navConnection: byId('nav-connection'),
   navReconnect: byId('nav-reconnect'),
-  continue: byId('continue'),
   steer: byId('steer'),
   stop: byId('stop'),
   send: byId('send'),
@@ -275,16 +274,20 @@ function putBack(session, text, why) {
   if (!text) return;
 
   const entry = visits.touch(session);
-  const current = entry.draft;
-  const appended = current.trim() !== '';
-  const next = appended ? `${current}\n\n${text}` : text;
+  const put = giveBack(entry.draft, text, why);
 
-  entry.draft = next;
-  entry.start = next.length;
-  entry.end = next.length;
+  // Nowhere to put it: recall has it, and what is written stays as it is.
+  if (put === null) {
+    if (session === state?.selected) flashStatus('the prompt is in recall');
+    return;
+  }
+
+  entry.draft = put.draft;
+  entry.start = put.draft.length;
+  entry.end = put.draft.length;
   if (session === state?.selected) {
-    composerView.setDraftText(next, next.length, next.length);
-    if (appended) flashStatus(`${why}: added after the draft`);
+    composerView.setDraftText(put.draft, put.end, put.end);
+    if (put.added) flashStatus(`${why}: added after the draft`);
   }
   scheduleDraftSave();
 }
@@ -832,11 +835,6 @@ const composerView = new ComposerView(dom, {
   onStop: () => {
     if (state?.selected && state.stop_token) {
       dispatch({ type: 'stop', session: state.selected, token: state.stop_token });
-    }
-  },
-  onContinue: () => {
-    if (state?.selected && state.continue_token) {
-      dispatch({ type: 'continue', session: state.selected, token: state.continue_token });
     }
   },
   onRetryPrompt: () => dispatch({ type: 'retry_prompt' }),

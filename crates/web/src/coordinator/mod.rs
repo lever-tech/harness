@@ -371,7 +371,6 @@ impl Coordinator {
             Action::CancelUpload { tag } => self.cancel_upload(tag),
             Action::Detach { session, id, slot } => self.detach(&session, id.as_deref(), slot),
             Action::Stop { session, token } => self.stop(&session, &token),
-            Action::Continue { session, token } => self.continue_turn(&session, &token),
             Action::Answer {
                 session,
                 token,

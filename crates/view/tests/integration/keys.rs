@@ -159,9 +159,9 @@ fn the_palette_can_say_which_keys_reach_a_command() {
             .unwrap()
     };
 
-    // What has no chord is a name in the palette: `rewind` and `copy` wait
+    // What has no chord is a name in the palette: `timeline` and `copy` wait
     // there, so no chord of the draft is spent on them.
-    assert!(map.keys(named("rewind"), Focus::Composer).is_empty());
+    assert!(map.keys(named("timeline"), Focus::Composer).is_empty());
     assert!(map.keys(named("copy"), Focus::Composer).is_empty());
 
     let palette = acting(Action::Palette);

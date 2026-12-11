@@ -99,29 +99,20 @@ impl Coordinator {
         ]))
     }
 
-    /// What a Continue must carry to be about the session as it stands now,
+    /// Whether nothing typed would go on with the session as it stands now,
     /// on this connection: nothing runs, no prompt of this page's is in
     /// flight, and the owner's runtime reports `can_continue`.
-    pub(super) fn continue_token(&self) -> Option<String> {
-        let session = self.selected.as_ref()?;
-        let hot = self.current()?;
+    pub(super) fn can_continue(&self) -> bool {
+        let Some(hot) = self.current() else {
+            return false;
+        };
         let mirror = &hot.mirror;
 
-        if self.connection != Connection::Online
-            || hot.mirror.head().is_none()
-            || mirror.status.is_some()
-            || self.pending().is_some()
-            || !mirror.runtime.can_continue
-        {
-            return None;
-        }
-
-        Some(token(&[
-            "continue",
-            &self.generation.to_string(),
-            session,
-            &mirror.history().next().to_string(),
-        ]))
+        self.connection == Connection::Online
+            && hot.mirror.head().is_some()
+            && mirror.status.is_none()
+            && self.pending().is_none()
+            && mirror.runtime.can_continue
     }
 
     /// Every approval waiting beneath the session on screen, in the order
@@ -608,7 +599,7 @@ impl Coordinator {
             retry,
             fault,
             stop_token: self.stop_token(),
-            continue_token: self.continue_token(),
+            can_continue: self.can_continue(),
             question,
             can_steer,
             older: self.older(),

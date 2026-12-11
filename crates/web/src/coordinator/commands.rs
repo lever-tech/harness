@@ -139,10 +139,6 @@ impl Coordinator {
                 Some(token) => self.stop(&session, &token),
                 None => self.notice = Some("nothing runs to stop".into()),
             },
-            (Action::Continue, _) => match self.continue_token() {
-                Some(token) => self.continue_turn(&session, &token),
-                None => self.notice = Some("there is no turn to go on with".into()),
-            },
             (Action::Warm, _) => {
                 if self.warming_tag.is_some() {
                     self.notice = Some("already warming".into());
@@ -222,15 +218,36 @@ impl Coordinator {
                 None => self.notice = Some(format!("there is no effort {label}")),
             },
 
-            (Action::Rewind, None) => {
-                let points = lh_view::prompts(self.current_mirror().history().nodes());
-                let points = points.into_iter();
-                let points = points.map(|(to, text)| (shortened(text), format!("{session}:{to}")));
+            // Every point of the session's timeline is a point to go back
+            // to: before a prompt, or where a branch ended.
+            (Action::Timeline, None) => {
+                let timeline = self.current_mirror().history().timeline();
+                let current = timeline.current();
+                let points = timeline.points().iter().enumerate();
+                // The point the conversation is in is no point to go back
+                // to, and neither is one the window cannot place: what going
+                // there leaves is not for it to say.
+                let points =
+                    points.filter(|(index, _)| Some(*index) != current && timeline.placed(*index));
+                let points = points.map(|(_, point)| {
+                    let (name, about, went) = lh_view::point_words(point, false);
+                    let said = match about.is_empty() {
+                        true => name,
+                        false => format!("{name} · {about}"),
+                    };
+                    let said = match went.is_empty() {
+                        true => said,
+                        false => format!("{said} · {went}"),
+                    };
+
+                    (shortened(&said), format!("{session}:{}", point.to))
+                });
+
                 self.ask(command, None, points.collect());
             }
             // A point of the session shown is chosen, then confirmed: `!`
             // marks the confirmation.
-            (Action::Rewind, Some(point)) => {
+            (Action::Timeline, Some(point)) => {
                 let (to, sure) = match point.strip_suffix('!') {
                     Some(to) => (to, true),
                     None => (point.as_str(), false),
@@ -243,21 +260,24 @@ impl Coordinator {
                 if sure {
                     // The prompt leaves the transcript: it is the person's
                     // again once the session went back, and no earlier.
-                    let text = lh_view::prompts(self.current_mirror().history().nodes())
-                        .into_iter()
-                        .find(|(at, _)| *at == to)
-                        .map_or_else(String::new, |(_, text)| text.to_owned());
-                    self.rewinding = Some((session.clone(), to, text));
+                    let timeline = self.current_mirror().history().timeline();
+                    let text = timeline
+                        .points()
+                        .iter()
+                        .find(|point| point.to == to)
+                        .and_then(lh_view::point_before);
+                    self.rewinding = Some((session.clone(), to, text.unwrap_or_default()));
                     self.tagged("rewound", |tag| Up::Rewind { tag, session, to });
                     return;
                 }
-                let points = lh_view::prompts(self.current_mirror().history().nodes());
-                let text = points
-                    .into_iter()
-                    .find(|(at, _)| *at == to)
-                    .map_or_else(String::new, |(_, text)| text.to_owned());
+                let timeline = self.current_mirror().history().timeline();
+                let text = timeline
+                    .points()
+                    .iter()
+                    .find(|point| point.to == to)
+                    .and_then(lh_view::point_before);
 
-                self.rewind_confirm(&session, to, &text);
+                self.rewind_confirm(&session, to, text.as_deref());
             }
 
             (Action::Switch(tool), None) => {
@@ -515,21 +535,23 @@ impl Coordinator {
         });
     }
 
-    /// Asks the person to confirm going back to before the prompt whose text
-    /// is `text`: the one the palette's own `rewind` asks, said once for
-    /// both it and a prompt of the transcript.
-    pub(super) fn rewind_confirm(&mut self, session: &str, to: Seq, text: &str) {
+    /// Asks the person to confirm going back to the point `to` of the
+    /// session shown: the one the palette's own `timeline` asks, said once
+    /// for both it and a prompt of the transcript. `text` is what was
+    /// written at the point, where a prompt stood there.
+    pub(super) fn rewind_confirm(&mut self, session: &str, to: Seq, text: Option<&str>) {
         let Some(command) = COMMANDS
             .iter()
-            .find(|command| command.action == Action::Rewind)
+            .find(|command| command.action == Action::Timeline)
         else {
-            self.notice = Some("not rewound: there is no rewind command".into());
+            self.notice = Some("not rewound: there is no timeline command".into());
             return;
         };
-        let sure = (
-            format!("back to before: {}", shortened(text)),
-            format!("{session}:{to}!"),
-        );
+        let what = match text {
+            Some(text) => format!("back to before: {}", shortened(text)),
+            None => "back to where that branch ended".into(),
+        };
+        let sure = (what, format!("{session}:{to}!"));
 
         self.ask(command, None, vec![sure]);
     }

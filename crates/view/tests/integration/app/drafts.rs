@@ -552,38 +552,37 @@ fn draft_rows(app: &mut App) -> Vec<String> {
 /// A rewind gives the prompt back where the person is now: it becomes an
 /// empty draft, and follows what is typed there rather than replacing it.
 #[test]
-fn a_rewound_prompt_follows_what_is_typed_now() {
+fn a_rewound_prompt_leaves_what_is_typed_where_it_is() {
     let mut app = talked();
 
     // What waits in the draft is the person's, and a rewind is no reason to
     // take it away.
     kind(&mut app, "half a thought");
     press(&mut app, control('p'));
-    kind(&mut app, "rewind");
-    press(&mut app, Key::new(Code::Tab));
-    assert!(enter(&mut app).is_empty(), "the rewind is confirmed first");
+    kind(&mut app, "timeline");
     enter(&mut app);
+    // The point the conversation stands before, confirmed.
+    press(&mut app, Key::new(Code::Up));
+    let asked = enter(&mut app);
+    let to = asked
+        .iter()
+        .find_map(|intent| match intent {
+            Intent::Send(Up::Rewind { to, .. }) => Some(*to),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("a rewind is asked for: {asked:?}"));
+    assert_eq!(to, 4, "the point before the second prompt: {asked:?}");
 
     app.handle(
-        recorded(8, serde_json::json!({"type": "rewind", "to": 4})),
+        recorded(8, serde_json::json!({"type": "rewind", "to": to})),
         0,
     );
 
-    // What was typed is still there, and the prompt the rewind gave back
-    // follows it a blank line below, said over the border.
+    // What was typed is still there, word for word, and the prompt the rewind
+    // gave back is in recall, said over the border: it was sent, so recall
+    // reads it from the journal.
     let shown = text(&mut app);
-    assert!(
-        shown.contains("half a thought\n\ntwo\nlines"),
-        "SCREEN {shown:?}"
-    );
-    assert!(
-        shown.contains("rewound: added after the draft"),
-        "{shown:?}"
-    );
-
-    // One undo takes it back, and leaves what was typed.
-    press(&mut app, control('z'));
-    let shown = text(&mut app);
-    assert!(shown.contains("half a thought"), "{shown:?}");
+    assert!(shown.contains("half a thought"), "SCREEN {shown:?}");
     assert!(!shown.contains("two"), "{shown:?}");
+    assert!(shown.contains("the prompt is in recall"), "{shown:?}");
 }

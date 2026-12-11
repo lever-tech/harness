@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn a_sequence_that_shadows_another_is_refused() {
         let error = match Keymap::with_overrides(&overrides(&[
-            ("alt+g", "rewind"),
+            ("alt+g", "timeline"),
             ("alt+g alt+g", "stop"),
         ])) {
             Ok(_) => panic!("a shadowed sequence was taken"),
@@ -327,7 +327,7 @@ mod tests {
 
         let map = Keymap::with_overrides(&overrides(&[
             ("ctrl+b s", "stop"),
-            ("alt+g g", "rewind"),
+            ("alt+g g", "timeline"),
             ("alt+space", "help"),
             ("alt+S", "sessions"),
         ]))
@@ -348,7 +348,7 @@ mod tests {
         ));
         assert!(matches!(
             map.press(&mut pending, Focus::Composer, Key::new(Code::Char('g'))),
-            Press::Run { command, .. } if command.action == Action::Rewind
+            Press::Run { command, .. } if command.action == Action::Timeline
         ));
         assert_eq!(ran(&map, Focus::Composer, alt(' ')), Some(Action::Help));
         assert_eq!(ran(&map, Focus::Composer, alt('S')), Some(Action::Sessions));

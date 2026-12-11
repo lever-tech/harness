@@ -133,10 +133,11 @@ pub struct State {
     pub uploading: bool,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
-    /// What a Continue must say to be about the turn the log ended last and
-    /// no other, where that turn failed or was stopped, nothing runs, and no
-    /// prompt of this page's is in flight.
-    pub continue_token: Option<String>,
+    /// Whether nothing typed would go on with the turn the log ended last:
+    /// the session is idle, it waits on the model, and no prompt of this
+    /// page's is in flight. An empty send is the one way to say it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_continue: bool,
     /// The call waiting for the person, with everything it would run, or
     /// nothing where the call is not on screen whole.
     pub question: Option<QuestionOut>,
@@ -213,8 +214,7 @@ pub struct BlockOut {
     /// The same name for the same thing, whatever else moves.
     pub id: String,
     /// What it is: `you`, `answer`, `call`, `thought`, `failed`, `note`,
-    /// `queued`, `work`, `rewound`, or nothing where the block is a turn's
-    /// own line.
+    /// `queued`, `work`, or nothing where the block is a turn's own line.
     pub kind: String,
     /// What it is and what the log recorded of it, in one bounded row: how
     /// a call went, what a list holds. Empty where the block's words are
@@ -223,6 +223,11 @@ pub struct BlockOut {
     /// What it holds below that: recorded words and facts, the log's own
     /// lines, never wrapped to a terminal's width.
     pub text: String,
+    /// What it was asked for is in `text` already, because the head the log
+    /// bounded could not hold it: a page needs to say it once, not under the
+    /// head. Left out when it is not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub carried: bool,
     /// 0 at the left edge.
     pub depth: usize,
     /// Its work is not done, and how that reads: `shine` where it goes,
@@ -438,7 +443,8 @@ pub struct RetryOut {
 pub struct Returned {
     pub session: String,
     pub text: String,
-    /// `withdrawn`, `not sent` or `rewound`, said where the text is added
-    /// below what is already written.
+    /// `withdrawn`, `not sent` or `rewound`: text given back unsent is added
+    /// below what is already written and said so there, and a prompt the
+    /// session went back before is in recall where a draft is begun.
     pub why: &'static str,
 }

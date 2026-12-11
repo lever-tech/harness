@@ -12,7 +12,7 @@
 //! - plain: lines that are always there (a prompt, an answer);
 //! - leaf: a header, and a body under it when open (a call and its output);
 //! - group: a summary, then its children when open (the calls between two
-//!   answers, what a rewind left behind).
+//!   answers).
 //!
 //! Branches and rails mark the tree; the rest of a row belongs to its
 //! block, and a press anywhere on a head row is a press on that block.
