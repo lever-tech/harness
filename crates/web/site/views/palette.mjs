@@ -571,7 +571,6 @@ export class PaletteView {
     };
     const applies = {
       stop: Boolean(state?.stop_token),
-      continue: Boolean(state?.continue_token),
       withdraw: session && this.handlers.hasQueued(),
     };
     const rows = this.commands

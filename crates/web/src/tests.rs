@@ -948,12 +948,15 @@ fn a_stop_is_about_the_turn_showing_and_nothing_else() {
 }
 
 #[test]
-fn continue_is_about_the_turn_the_log_ended_last() {
+fn the_page_says_when_nothing_typed_would_go_on() {
     let mut page = page([]);
 
+    // A session with nothing to go on with.
     let answer = page.down(&record(1, started(1)));
-    assert_eq!(answer["state"]["continue_token"], json!(null));
+    assert_eq!(answer["state"]["can_continue"], json!(null));
 
+    // One the owner would take a turn to go on with: nothing typed is the way
+    // to say it, and there is no `continue` act of its own.
     page.down(&record(2, ended(1, "cancelled")));
     let answer = page.down(&Down::Event {
         session: SESSION.into(),
@@ -965,21 +968,8 @@ fn continue_is_about_the_turn_the_log_ended_last() {
             },
         },
     });
-    let token = answer["state"]["continue_token"]
-        .as_str()
-        .expect("a token")
-        .to_owned();
-
-    let answer = page.act(json!({
-        "type": "continue",
-        "session": SESSION,
-        "token": "0000000000000000",
-    }));
-    assert_eq!(sent(&answer, "continue").len(), 0);
-    assert!(answer["state"]["notice"].as_str().is_some());
-
-    let answer = page.act(json!({"type": "continue", "session": SESSION, "token": token}));
-    assert_eq!(sent(&answer, "continue").len(), 1);
+    assert_eq!(answer["state"]["can_continue"], json!(true));
+    assert!(answer["state"].get("continue_token").is_none());
 }
 
 #[test]
@@ -1024,15 +1014,27 @@ fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
 }
 
 #[test]
-fn continue_waits_for_the_prompt_in_flight() {
+fn going_on_waits_for_the_prompt_in_flight() {
     let mut page = page([]);
 
     page.down(&record(1, started(1)));
     page.down(&record(2, ended(1, "failed")));
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                can_continue: true,
+                ..Default::default()
+            },
+        },
+    });
 
+    // A prompt of this page's is unresolved: an empty send is no way to go on
+    // until whatever became of it is said.
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": "again"}));
     assert_eq!(sent(&answer, "prompt").len(), 1);
-    assert_eq!(answer["state"]["continue_token"], json!(null));
+    assert_eq!(answer["state"]["can_continue"], json!(null));
 }
 
 #[test]

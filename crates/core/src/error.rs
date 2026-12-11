@@ -322,7 +322,14 @@ impl Class {
             | "InvalidContentType"
             | "UnsupportedCommand"
             | "InvalidArgv"
+            // A request the session cannot take where it stands: nothing to
+            // go back to, to go on with, to summarize or to warm, and no place
+            // the conversation can stand. A refusal, not a failure.
             | "NothingToRewind"
+            | "NotAPoint"
+            | "NothingToContinue"
+            | "NothingToCompact"
+            | "NothingToWarm"
             | "InvalidSession"
             | "SessionProfileMismatch" => Self::Invalid,
             Error::INVALID_INVOCATION => Self::Invocation,
@@ -524,7 +531,13 @@ mod tests {
             ("SessionChanged", Class::Conflict, 1),
             ("RuntimeChanged", Class::Conflict, 1),
             ("InvalidArgument", Class::Invalid, 1),
+            // A request the session cannot take where it stands is refused,
+            // and is no failure of lh's.
             ("NothingToRewind", Class::Invalid, 1),
+            ("NotAPoint", Class::Invalid, 1),
+            ("NothingToContinue", Class::Invalid, 1),
+            ("NothingToCompact", Class::Invalid, 1),
+            ("NothingToWarm", Class::Invalid, 1),
             ("ViewLimit", Class::Unavailable, 1),
             ("PromptLimit", Class::TooLarge, 1),
             ("InvalidPrompt", Class::Invalid, 1),

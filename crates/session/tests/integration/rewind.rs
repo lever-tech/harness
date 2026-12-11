@@ -123,6 +123,52 @@ fn pending(session: &Session) -> Vec<String> {
     (calls.iter()).map(|call| call.id.to_string()).collect()
 }
 
+/// The same, for a window of the log that begins at record `first`: a point
+/// the window places is where the conversation stands exactly when the fold's
+/// own context there is the one in force, and one it cannot place is never
+/// where it is. How many points the window places.
+fn placed_in_window(session: &Session, first: Seq) -> usize {
+    let state = session.machine.state();
+    let now = sources(state.context());
+    let records: Vec<Arc<Record>> = session.log[first as usize..]
+        .iter()
+        .cloned()
+        .map(Arc::new)
+        .collect();
+    let history = History::of(first, &records);
+    let timeline = history.timeline();
+
+    let mut placed = 0;
+
+    for (index, point) in timeline.points().iter().enumerate() {
+        let then = (state.context_at(point.to)).map(|slots| sources(&slots));
+
+        match timeline.placed(index) {
+            true => {
+                placed += 1;
+
+                assert_eq!(
+                    timeline.here(index),
+                    then.as_ref() == Some(&now),
+                    "point {index} of the window from {first}"
+                );
+            }
+            false => assert!(
+                !timeline.here(index),
+                "point {index} of the window from {first} is where it stands"
+            ),
+        }
+    }
+
+    // A state the window cannot place is on no row: none says it is where the
+    // conversation stands.
+    if timeline.earlier() {
+        assert_eq!(timeline.current(), None);
+    }
+
+    placed
+}
+
 /// The records a context holds, by the record each came from.
 fn sources(slots: &[Slot]) -> Vec<Source> {
     slots.iter().map(|slot| slot.source).collect()
@@ -216,12 +262,19 @@ fn a_point_inside_a_batch_of_calls_goes_on_with_the_calls_still_to_come() {
     assert_eq!(pending(&session), ["a", "b"]);
     assert!(session.machine.runtime().can_continue);
     placed(&session);
+    // The window that holds the reply places the point before the call, and
+    // one that begins at the rewind alone can place nothing.
+    assert!(placed_in_window(&session, 2) > 0);
+    placed_in_window(&session, 3);
+    placed_in_window(&session, 9);
 
     // From the first result: its call is answered, and the second is what
     // the turn goes on with.
     rewind(&mut session, first);
     assert_eq!(context(&session), ["go", "", "exit -1"]);
     assert_eq!(pending(&session), ["b"]);
+    assert!(placed_in_window(&session, 2) > 0);
+    placed_in_window(&session, 4);
 
     // Going on runs it again, with no prompt of the person's: the request
     // that follows carries what it said and nothing else.
@@ -248,6 +301,138 @@ fn a_point_inside_a_batch_of_calls_goes_on_with_the_calls_still_to_come() {
 
     rewind(&mut session, prompt);
     assert_eq!(context(&session), ["go"]);
+}
+
+/// A session standing before the first call its reply made: the two calls,
+/// what each left, the answer after them, and a rewind back to the reply.
+fn before_a_call() -> Session {
+    let mut session = Session::new(auto());
+
+    session.prompt("go");
+    session.reply(calls(&[("a", "one"), ("b", "two")]));
+    session.ran("a", Status::Exited);
+    session.ran("b", Status::Exited);
+    session.reply(answer("done"));
+    session.effects.clear();
+
+    let called = session.log.iter().position(|record| {
+        matches!(record, Record::Message { message, .. } if !message.tool_calls.is_empty())
+    });
+    rewind(&mut session, called.unwrap() as Seq);
+    session.effects.clear();
+
+    session
+}
+
+#[test]
+fn a_compact_at_a_call_still_to_come_is_refused_and_the_call_still_runs() {
+    let mut session = before_a_call();
+    let records = session.log.len();
+
+    // A summary cannot be made of a context that waits on a call: the request
+    // is refused where it stands, and no record is written for it.
+    session.feed(Input::Compact { focus: None });
+    refused(&mut session, "NothingToCompact", records);
+    assert!(!session.machine.runtime().can_compact);
+
+    // The session goes on: nothing typed runs the call the reply made, and
+    // the log it wrote still folds.
+    session.feed(Input::Continue { attended: false });
+    assert!(session.runs("a"));
+
+    session.ran("a", Status::Exited);
+    assert!(session.runs("b"));
+
+    session.ran("b", Status::Exited);
+    assert_eq!(session.machine.fault(), None);
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn a_warm_at_a_call_still_to_come_is_refused() {
+    let mut session = before_a_call();
+    let records = session.log.len();
+
+    // The prefix a warm would keep is no context a provider takes, because
+    // the reply's calls have no results yet.
+    session.feed(Input::Warm);
+    refused(&mut session, "NothingToWarm", records);
+    assert_eq!(session.machine.runtime().can_warm, Some(false));
+}
+
+#[test]
+fn a_copy_of_a_log_that_stands_before_a_call_runs_it_with_the_first_prompt() {
+    // A fork is a copy of the log, read back as a session of its own: it
+    // stands before the call, and the first prompt it is sent runs it.
+    let session = before_a_call();
+    let mut forked = Session::resumed(auto(), session.log.clone());
+
+    forked.prompt("again");
+    assert!(forked.runs("a"));
+
+    forked.ran("a", Status::Exited);
+    assert!(forked.runs("b"));
+
+    forked.ran("b", Status::Exited);
+    let (_, request) = forked.request_body();
+    let said = texts((request.messages.iter()).map(|message| &**message));
+    assert_eq!(said.last().map(String::as_str), Some("again"));
+}
+
+#[test]
+fn a_parent_s_prompt_at_a_call_still_to_come_runs_it_first() {
+    use lh_core::{
+        grant::{Grant, Layer, Tree},
+        record::{Dispatch, InputOrigin},
+    };
+    use std::collections::BTreeSet;
+
+    fn lead() -> Grant {
+        let own = Layer {
+            profile: "lead".into(),
+            mounts: ["ROOT".to_owned()].into_iter().collect::<BTreeSet<_>>(),
+            agents: ["default".to_owned()].into_iter().collect(),
+            ..Layer::default()
+        };
+        let tree = Tree {
+            auto: true,
+            running: 4,
+            attended: true,
+        };
+
+        Grant::root(tree, own)
+    }
+
+    let mut session = before_a_call();
+
+    // What a parent says does not ride over the calls the reply made: they
+    // run first, and its prompt follows their results.
+    session.feed(Input::Prompt {
+        own: None,
+        attended: false,
+        client: "0000000000000000".into(),
+        key: 7,
+        text: "work".into(),
+        files: Vec::new(),
+        origin: InputOrigin::Parent {
+            dispatch: Dispatch {
+                turn: 1,
+                tool_call_id: "send".into(),
+                parent_bytes: 1,
+            },
+        },
+        grant: Some(Box::new(lead())),
+    });
+    assert!(session.runs("a"));
+
+    session.ran("a", Status::Exited);
+    assert!(session.runs("b"));
+
+    session.ran("b", Status::Exited);
+    let (_, request) = session.request_body();
+    let said = texts((request.messages.iter()).map(|message| &**message));
+    assert_eq!(said.last().map(String::as_str), Some("work"));
+    assert_eq!(session.machine.fault(), None);
 }
 
 #[test]
