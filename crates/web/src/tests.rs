@@ -5630,7 +5630,6 @@ fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
     };
     let reading = |used: f64, reset_ms: Option<u64>| {
         Some(Limits {
-            at_ms: 999_000,
             windows: vec![
                 Window {
                     label: "5h".into(),
@@ -5675,7 +5674,6 @@ fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
 
     assert_eq!(half["state"]["limits"]["text"], "7d 12%");
     let stale = answered(Some(Limits {
-        at_ms: 999_000,
         windows: vec![Window {
             label: "5h".into(),
             used: 0.37,
@@ -5685,4 +5683,60 @@ fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
 
     assert!(stale["state"].get("limits").is_none(), "{stale}");
     assert_eq!(stale["state"]["meta"], "dev · m · 12k/200k");
+}
+
+#[test]
+fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
+    use lh_core::limits::{Limits, Window};
+    use lh_session::protocol::Runtime;
+
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    // The page's own clock says where it stands: 1_000 ms since it loaded,
+    // and a wall a reading is counted from.
+    page.act(json!({"type": "sight", "now_ms": 1_000.0, "wall_ms": 1_000_000}));
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(Glance {
+            profile: "dev".into(),
+            model: "m".into(),
+            ..Glance::default()
+        }),
+        status: None,
+        runtime: Runtime {
+            context_used: Some(12_000),
+            context_tokens: Some(200_000),
+            // The window resets thirty seconds after the wall the page said.
+            limits: Some(Limits {
+                windows: vec![Window {
+                    label: "5h".into(),
+                    used: 0.37,
+                    reset_ms: Some(1_030_000),
+                }],
+            }),
+            ..Runtime::default()
+        },
+        catchup: Vec::new(),
+    };
+    let sight = |page: &mut Page, now_ms: f64, wall_ms: u64| {
+        page.act(json!({"type": "sight", "now_ms": now_ms, "wall_ms": wall_ms}))
+    };
+    let headed = page.down(&event(SESSION, head));
+
+    assert_eq!(headed["state"]["limits"]["text"], "5h 37%");
+    // The instant the page is to look again, on its own clock: thirty
+    // seconds after the one it sent.
+    assert_eq!(headed["state"]["limits"]["due"], 31_000);
+
+    // Nothing of the owner's arrives: the page only looks again, and the
+    // window it was told about has reset.
+    let later = sight(&mut page, 31_000.0, 1_030_000);
+
+    assert!(later["state"].get("limits").is_none(), "{later}");
+    assert_eq!(later["state"]["meta"], "dev · m · 12k/200k");
+
+    // A reading whose windows name no reset has no instant to look again at.
+    let quiet = sight(&mut page, 32_000.0, 1_031_000);
+
+    assert!(quiet["state"].get("limits").is_none(), "{quiet}");
 }

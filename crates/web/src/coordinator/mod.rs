@@ -140,6 +140,9 @@ pub struct Coordinator {
     utc_offset_seconds: i32,
     /// Optional wall clock milliseconds supplied by the page for cache warmth.
     wall_ms: Option<u64>,
+    /// When the page last said what it was looking at, on its own clock:
+    /// what a reset is counted from.
+    now_ms: Option<u64>,
     connection: Connection,
     /// A stream this page opened is up.
     connected: bool,
@@ -248,6 +251,7 @@ impl Default for Coordinator {
             client: None,
             utc_offset_seconds: 0,
             wall_ms: None,
+            now_ms: None,
             connection: Connection::Offline,
             connected: false,
             hello: Hello::Unknown,
@@ -397,7 +401,10 @@ impl Coordinator {
                     self.wall_ms = Some(wall_ms);
                 }
                 match moment {
-                    Some(now_ms) => self.sight(session, seq, now_ms),
+                    Some(now_ms) => {
+                        self.now_ms = Some(now_ms);
+                        self.sight(session, seq, now_ms);
+                    }
                     None => self.notice = Some("the page sent a time that is not one".into()),
                 }
             }

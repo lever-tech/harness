@@ -49,13 +49,18 @@ pub struct Answer<'a> {
     pub upload_tag: Option<u64>,
 }
 
-/// A plan's rate windows as the header says them: `5h 37% · 7d 12%`, and the
-/// palette word that says how near the limit they are.
+/// A plan's rate windows as the header says them: `5h 37% · 7d 12%`, the
+/// palette word that says how near the limit they are, and when to look
+/// again.
 #[derive(Serialize)]
 pub struct LimitsOut {
     pub text: String,
     /// `muted`, `ask` near the limit, or `fault` at it.
     pub level: &'static str,
+    /// When the page is to look again, on its own clock, because a window
+    /// resets then: the same instant shape as `seen_due`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<u64>,
 }
 
 /// A session as it stands now.
