@@ -131,10 +131,12 @@ planned 180/240/360 min probes; those gaps are untested.
   X120 Sol/Luna/Haiku live checks cost $0.007: timestamps within 1 s of wall;
   glance matches last attempt. Claude over another wire uses input pricing
   until a write is reported. No cold-request approval threshold is built.
-- No warmer is built. The owner says "measure" and "keep it as explicit and
-  in user control as possible". A user-scheduled, conversation-free one-token
-  request inside an hour may save a cold fill; prove it and the next turn
-  hit under the same key before adding it [D-59, X127].
+- No warmer is built, and nothing warms a session on its own: `lh warm` and
+  `/warm` are the whole of it. The owner's own logs show gaps of at most an
+  hour, so an automatic warm inside Claude's 1h TTL would have fired zero
+  times; a warm pays a full prefix read to keep a cache the TTL usually keeps
+  anyway. The hour is kept rather than split, automatic warming stays out,
+  and one built later is opt-in and off by default [D-59, X127].
 ## Where do programs run, and who confines them?
 - Named shells are launchers, not necessarily UNIX or local. Stored bytes
   arrive as stdin, not shared files. Children resolve their own profile's
