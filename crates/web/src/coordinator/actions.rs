@@ -244,10 +244,10 @@ impl Coordinator {
 
     /// Keeps what is typed in `session` and not sent as the session's draft,
     /// beside the session's log, so that a page that goes does not take it.
-    /// The owner keeps the last writer's, so another connection's draft is
-    /// never refused here: what this page does not take back is said by the
-    /// draft it is told of later.
-    pub(super) fn save_draft(&mut self, session: &str, text: String, caret: usize) {
+    /// The save is written from the revision of the draft the page knows; the
+    /// owner takes it only from the one it holds, and a save from another is
+    /// answered by the draft it holds, which the page joins with its own.
+    pub(super) fn save_draft(&mut self, session: &str, text: String, caret: usize, from: u64) {
         // Nothing is sent over a connection that is not there: the page holds
         // the text, and saves it when one is.
         if self.connection != Connection::Online {
@@ -258,15 +258,15 @@ impl Coordinator {
             return;
         }
 
-        self.saved = self.saved.saturating_add(1);
         self.tag = self.tag.saturating_add(1);
-        let (revision, tag) = (self.saved, self.tag);
+        let tag = self.tag;
+        self.drafting.insert(session.to_owned(), tag);
         self.send(Up::Draft {
             tag,
             session: session.to_owned(),
             caret: bytes_at(&text, caret),
             text,
-            revision,
+            from,
         });
     }
 

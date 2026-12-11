@@ -397,6 +397,14 @@ impl Terminal {
         Ok(())
     }
 
+    /// Gives the terminal back, and leaves the signal that ended the loop
+    /// waiting for [`Terminal::end`]: a client that has something to say of
+    /// what it kept says it with the screen the person's again, and the
+    /// signal goes on after that.
+    pub fn give_back(&mut self) {
+        self.restore();
+    }
+
     /// Ends the process with the signal that ended the loop, if one did: the
     /// signal goes on to what the process had for it, as ending always has.
     /// A signal that was not dispatched by `wait` is no part of this.

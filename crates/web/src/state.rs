@@ -39,6 +39,12 @@ pub struct Answer<'a> {
     /// is unsaved, and says so where it does not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<DraftOut>,
+    /// The owner's draft where the page's save was written from another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<ConflictOut>,
+    /// The session whose save the owner did not keep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_failed: Option<String>,
     /// This page's own number for the file it is to upload for
     /// [`Action::StartUpload`](crate::action::Action::StartUpload): the page
     /// sends the bytes under it, and the owner answers them by it.
@@ -388,6 +394,22 @@ pub struct DraftOut {
     /// Where the caret was left, in the units the page counts: the same ones
     /// it sent.
     pub caret: usize,
+    /// The draft's revision: what a save of it is written from.
+    pub revision: u64,
+    /// Whether this page's own save is what came back. Its own answer says
+    /// what the owner holds and is no draft to take.
+    pub own: bool,
+}
+
+/// The draft the owner holds where a save was written from another one:
+/// nothing was replaced, and the page joins its text after this.
+#[derive(Serialize, Clone)]
+pub struct ConflictOut {
+    pub session: String,
+    pub text: String,
+    /// Where the caret was left, in the units the page counts.
+    pub caret: usize,
+    pub revision: u64,
 }
 
 /// A prompt of this page's the owner did not take.

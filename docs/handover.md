@@ -83,9 +83,16 @@ His words are in `decisions.md`; these are the patterns that matter.
   lines, comments that say why in plain words (read a few files first and
   match them), crates deny `unreachable_pub`.
 - A change of the log's format bumps `session::record::VERSION` (now 32); of
-  the protocol, `protocol::VERSION` (now 32: a draft set, a draft changed, and
-  a recall that says what nobody sent), and new pinned messages go at the END
+  the protocol, `protocol::VERSION` (now 33: a draft set written from a
+  revision, the draft changed, the draft a save was not written from, and a
+  recall that says what nobody sent), and new pinned messages go at the END
   of `downs`/`ups` in `crates/session/tests/integration/protocol.rs`.
+- A page keeps no draft of a session: the owner holds one per session, beside
+  its log, and a save is written from the revision it was written from — the
+  owner answers a save from another draft with the draft it holds, and the
+  client joins the two rather than replace one. The only draft in storage is
+  the one with no session yet, under `lh.new-draft.v1:<path>`; it was
+  `lh.drafts.v1`, which held every session's.
 - A text a model reads changes only after a measured trial on real models:
   `research/model-facing.md`. Such texts are pinned in
   `crates/core/src/conversation/tests_0.rs`, `crates/lh/tests/binary/agent.rs`

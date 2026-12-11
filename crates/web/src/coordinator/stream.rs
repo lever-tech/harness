@@ -9,7 +9,7 @@
 use super::{Connection, Coordinator, Hello, actions::page_at};
 use crate::{
     blocks::name,
-    state::{DraftOut, Returned},
+    state::{ConflictOut, DraftOut, Returned},
 };
 use lh_session::{
     client::{EventOutcome, PageOutcome, WantStep},
@@ -87,6 +87,20 @@ impl Coordinator {
             }
             Down::Done { tag } => self.on_replied(tag, None),
             Down::Failed { tag, error } => self.on_replied(tag, Some(error)),
+            Down::DraftConflict {
+                session,
+                text,
+                caret,
+                revision,
+            } => {
+                self.drafting.remove(&session);
+                self.conflict = Some(ConflictOut {
+                    session,
+                    text: text.clone(),
+                    caret: page_at(&text, caret),
+                    revision,
+                });
+            }
             Down::Event { session, event } => {
                 recorded = self.on_event(session, event, wire_bytes);
             }
@@ -204,9 +218,10 @@ impl Coordinator {
             Vec::new()
         };
 
-        // The draft another connection saved: told to the page for the
-        // session it shows, which takes it only where nothing of its own is
-        // unsaved. This page's own save is its own echo, and no news.
+        // The draft the owner holds, told to the page for the session it
+        // shows: another connection's is taken only where nothing of this
+        // page's is unsaved, and this page's own is the answer to a save,
+        // which is no draft to take.
         if let Event::Draft {
             text,
             caret,
@@ -214,14 +229,18 @@ impl Coordinator {
             by,
         } = &event
             && is_selected
-            && Some(by.as_str()) != client
         {
+            let own = Some(by.as_str()) == client;
+            if own {
+                self.drafting.remove(&session);
+            }
             self.draft = Some(DraftOut {
                 session: session.clone(),
                 text: text.clone(),
                 caret: page_at(text, *caret),
+                revision: *revision,
+                own,
             });
-            let _ = revision;
         }
 
         // The page keeps no status clock: `now_ms` is 0.
