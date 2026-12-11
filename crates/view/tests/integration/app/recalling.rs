@@ -5,7 +5,10 @@ use super::*;
 /// An app whose owner recalls two prompts, the newest first.
 fn recalling() -> App {
     let mut app = following();
-    let prompts = vec!["go on".into(), "fix the\nlogin".into()];
+    let prompts = vec![
+        lh_session::protocol::Recalled::sent("go on"),
+        lh_session::protocol::Recalled::sent("fix the\nlogin"),
+    ];
 
     let recalled = Occurrence::Down(Down::Recall { tag: 1, prompts });
     assert!(app.handle(recalled, 0).is_empty());
@@ -155,4 +158,36 @@ fn recall_from_the_palette_comes_back_to_the_draft() {
 
     assert_eq!(app.focus(), Focus::Composer);
     assert_eq!(draft(&mut app, 1), ["go on"]);
+}
+
+/// A prompt dropped from a draft is listed with the prompts written before,
+/// and the list says it was never sent.
+#[test]
+fn the_list_says_which_prompt_nobody_sent() {
+    let mut app = following();
+    let prompts = vec![
+        lh_session::protocol::Recalled::sent("go on"),
+        lh_session::protocol::Recalled {
+            text: "half a thought".into(),
+            unsent: true,
+        },
+    ];
+    let recalled = Occurrence::Down(Down::Recall { tag: 1, prompts });
+    assert!(app.handle(recalled, 0).is_empty());
+
+    press(&mut app, control('p'));
+    kind(&mut app, "recall");
+    assert!(enter(&mut app).is_empty());
+
+    let listed = listed(&mut app);
+    assert!(listed[0].starts_with("half a thought") && listed[0].ends_with("unsent"));
+    assert_eq!(listed[1], "go on", "{listed:?}");
+
+    // The list grows up from the query, and the row against it is the older
+    // one: a step up is the prompt nobody sent, and it goes into the draft
+    // as any recalled prompt does.
+    press(&mut app, Key::new(Code::Up));
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(draft(&mut app, 1), ["half a thought"]);
 }

@@ -6,8 +6,11 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello};
-use crate::{blocks::name, state::Withdrawn};
+use super::{Connection, Coordinator, Hello, actions::page_at};
+use crate::{
+    blocks::name,
+    state::{ConflictOut, DraftOut, Returned},
+};
 use lh_session::{
     client::{EventOutcome, PageOutcome, WantStep},
     protocol::{Down, Event, Loadable, Up},
@@ -84,6 +87,24 @@ impl Coordinator {
             }
             Down::Done { tag } => self.on_replied(tag, None),
             Down::Failed { tag, error } => self.on_replied(tag, Some(error)),
+            Down::DraftConflict {
+                session,
+                text,
+                caret,
+                revision,
+            } => {
+                self.drafting.remove(&session);
+                let at = page_at(&text, caret);
+                self.conflicts.insert(
+                    session.clone(),
+                    ConflictOut {
+                        session,
+                        text,
+                        caret: at,
+                        revision,
+                    },
+                );
+            }
             Down::Event { session, event } => {
                 recorded = self.on_event(session, event, wire_bytes);
             }
@@ -124,7 +145,7 @@ impl Coordinator {
 
         // Recover queued prompts of this client (or explicitly withdrawn by
         // this page) before `apply` removes them from `glance.queue`.
-        let mut withdrawn = None;
+        let mut returned = None;
         let mut withdrawn_notice = None;
         let mut settled_withdrawing: Vec<u64> = Vec::new();
         if let Event::Record { seq, record } = &event
@@ -141,9 +162,14 @@ impl Coordinator {
                             self.tray.restore_media(&session, &given.files);
                         }
                         if !given.text.is_empty() {
-                            withdrawn = Some(Withdrawn {
+                            returned = Some(Returned {
                                 session: session.clone(),
                                 text: given.text,
+                                why: match given.manual {
+                                    true => "withdrawn",
+                                    false => "not sent",
+                                },
+                                recalled: None,
                             });
                         }
                         withdrawn_notice = Some(if given.manual {
@@ -162,11 +188,75 @@ impl Coordinator {
             }
         }
 
+        // A prompt this page asked to go back to before leaves the
+        // transcript with the rewind, and is the person's to send again: it
+        // is given back the moment the session went back, not before.
+        let went_back = match &event {
+            Event::Record { record, .. } => match **record {
+                Record::Rewind { to } => Some(to),
+                _ => None,
+            },
+            Event::Head { catchup, .. } => catchup.iter().find_map(|record| match **record {
+                Record::Rewind { to } => Some(to),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some(to) = went_back
+            && self
+                .rewinding
+                .as_ref()
+                .is_some_and(|(asked, at, _)| asked == &session && *at == to)
+            && let Some((_, _, text)) = self.rewinding.take()
+            && !text.is_empty()
+        {
+            let recalled = self.recall.iter().any(|held| held.text == text);
+            returned = Some(Returned {
+                session: session.clone(),
+                text,
+                why: "rewound",
+                recalled: Some(recalled),
+            });
+        }
+
         let recorded = if is_selected {
             page::recorded(&hot.mirror, &event)
         } else {
             Vec::new()
         };
+
+        // The draft the owner holds, told to the page for the session it
+        // shows: another connection's is taken only where nothing of this
+        // page's is unsaved, and this page's own is the answer to a save,
+        // which is no draft to take.
+        if let Event::Draft {
+            text,
+            caret,
+            revision,
+            by,
+        } = &event
+        {
+            let own = Some(by.as_str()) == client;
+            if own {
+                self.drafting.remove(&session);
+            }
+
+            // This page's own save is answered wherever the page looks: what
+            // the owner holds of it is the page's bookkeeping, not its
+            // screen. Another connection's is no news of a session not shown.
+            if own || is_selected {
+                self.drafts.insert(
+                    session.clone(),
+                    DraftOut {
+                        session: session.clone(),
+                        text: text.clone(),
+                        caret: page_at(text, *caret),
+                        revision: *revision,
+                        own,
+                    },
+                );
+            }
+        }
 
         // The page keeps no status clock: `now_ms` is 0.
         let had_pending = hot.mirror.pending().is_some();
@@ -201,8 +291,8 @@ impl Coordinator {
             }
         }
 
-        if let Some(withdrawn) = withdrawn {
-            self.withdrawn = Some(withdrawn);
+        if let Some(returned) = returned {
+            self.returned = Some(returned);
         }
         if let Some(notice) = withdrawn_notice {
             self.notice = Some(if is_selected {

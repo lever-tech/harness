@@ -6,7 +6,7 @@ use lh_daemon::{
     journal::Journal,
 };
 use lh_host::{clock::Clock, file::Open};
-use lh_session::protocol::{Down, VERSION};
+use lh_session::protocol::{Down, Recalled, VERSION};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -32,7 +32,12 @@ fn prompt(key: u64, text: &str) -> Value {
     json!({"type": "prompt", "tag": key, "session": "abcd1234", "key": key, "text": text})
 }
 
-fn recalled(connection: &mut Connection, down: &Receiver<Down>) -> Vec<String> {
+/// The words of what was recalled, and nothing of how each came to be.
+fn texts(prompts: Vec<Recalled>) -> Vec<String> {
+    prompts.into_iter().map(|prompt| prompt.text).collect()
+}
+
+fn recalled(connection: &mut Connection, down: &Receiver<Down>) -> Vec<Recalled> {
     connection.read(br#"{"type":"recall","tag":1}"#);
 
     match down.try_iter().last() {
@@ -60,7 +65,10 @@ fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
     }
 
     // The newest first, each once.
-    assert_eq!(recalled(&mut connection, &down), ["fix the login", "go on"]);
+    assert_eq!(
+        texts(recalled(&mut connection, &down)),
+        ["fix the login", "go on"]
+    );
 
     // What only looks is not kept. The rest is, with when and from whom.
     let kept = std::fs::read_to_string(dir.0.path().join("journal.jsonl")).unwrap();
@@ -76,7 +84,10 @@ fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
 
     // Another start of the owner recalls the same.
     let (mut connection, down, _posts) = connected(&dir);
-    assert_eq!(recalled(&mut connection, &down), ["fix the login", "go on"]);
+    assert_eq!(
+        texts(recalled(&mut connection, &down)),
+        ["fix the login", "go on"]
+    );
 }
 
 #[test]
@@ -121,7 +132,7 @@ fn a_line_that_is_no_message_now_is_passed_over() {
     file.write_all(old.as_bytes()).unwrap();
 
     let (mut connection, down, _posts) = connected(&dir);
-    assert_eq!(recalled(&mut connection, &down), ["kept"]);
+    assert_eq!(texts(recalled(&mut connection, &down)), ["kept"]);
 }
 
 #[test]
@@ -135,4 +146,42 @@ fn an_owner_that_keeps_none_recalls_none() {
     connection.read(hello.to_string().as_bytes());
 
     assert!(recalled(&mut connection, &down).is_empty());
+}
+
+/// What a person cleared from a draft, or put away with its session, is kept
+/// like a prompt written and never sent: recall lists it, and says so.
+#[test]
+fn what_was_never_sent_is_recalled_as_one_nobody_sent() {
+    let dir = Dir::new();
+    let (mut connection, down, _posts) = connected(&dir);
+
+    connection.read(prompt(1, "sent once").to_string().as_bytes());
+    let dropped = json!({
+        "type": "unsent",
+        "session": "abcd1234",
+        "text": "half a thought\nand the rest of it",
+    });
+    connection.read(dropped.to_string().as_bytes());
+
+    // The newest first, and the two are told apart.
+    let prompts = recalled(&mut connection, &down);
+    assert_eq!(
+        texts(prompts.clone()),
+        ["half a thought\nand the rest of it", "sent once"]
+    );
+    assert!(prompts[0].unsent && !prompts[1].unsent, "{prompts:?}");
+
+    // It is the journal's, as a prompt is: another start of the owner recalls
+    // the same, and nothing of it needed a session.
+    let kept = std::fs::read_to_string(dir.0.path().join("journal.jsonl")).unwrap();
+    let kept: Vec<Value> = kept
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(kept[1]["up"], dropped);
+
+    let (mut connection, down, _posts) = connected(&dir);
+    let again = recalled(&mut connection, &down);
+    assert_eq!(texts(again.clone()), texts(prompts));
+    assert!(again[0].unsent);
 }
