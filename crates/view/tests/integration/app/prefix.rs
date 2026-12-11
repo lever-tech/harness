@@ -151,7 +151,7 @@ fn the_help_menu_lists_a_sequence_as_the_keys_that_reach_it() {
     for keys in ["alt+g t", "alt+y", "alt+n", "alt+.", "alt+,"] {
         assert!(
             rows.iter()
-                .any(|row| row.starts_with(keys) && row.contains("in the draft")),
+                .any(|row| row.trim_start().starts_with(keys) && row.contains("in the draft")),
             "{keys} is not listed: {rows:?}"
         );
     }

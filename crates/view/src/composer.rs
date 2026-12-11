@@ -11,9 +11,9 @@ use undo::Undo;
 
 pub(crate) const RECALL_BYTES: usize = 1024 * 1024;
 
-/// What one of the draft's own chords does. A chord is a key pressed with a
-/// modifier, which the draft answers itself: the keymap leaves it alone, and
-/// no binding may take it.
+/// What one of the draft's own chords does. A chord is a key the draft answers
+/// itself, one the keymap leaves alone and no binding may take: a key pressed
+/// with a modifier, or the named key its editor moves and erases with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chord {
     /// The start or the end of the line.
@@ -44,47 +44,104 @@ pub enum Chord {
     Newline,
 }
 
-/// The chord `key` is in the draft, where it is one: the one list of what the
-/// draft answers itself, so that the keymap cannot take a key the editor uses.
-pub fn chord(key: &Key) -> Option<Chord> {
-    let key = key.for_binding();
-
-    match (key.control, key.alt) {
-        (true, false) => match key.code {
-            // A terminal says Ctrl with a letter by its code: the letter it
-            // names is the lower one, Shift or not.
-            Code::Char(ch) => match ch.to_ascii_lowercase() {
-                'a' => Some(Chord::Start),
-                'e' => Some(Chord::End),
-                'b' => Some(Chord::Before),
-                'f' => Some(Chord::After),
-                // Ctrl+P is the palette's in this client, and the draft's
-                // rows are the arrows and Ctrl+N.
-                'n' => Some(Chord::Down),
-                'h' => Some(Chord::EraseBefore),
-                'd' => Some(Chord::EraseAfter),
-                'k' => Some(Chord::Kill),
-                'w' => Some(Chord::EraseWordBack),
-                'y' => Some(Chord::Yank),
-                'z' if key.shift => Some(Chord::Redo),
-                'z' | '_' => Some(Chord::Undo),
-                'j' | 'm' => Some(Chord::Newline),
-                _ => None,
-            },
-            Code::Left => Some(Chord::WordBack),
-            Code::Right => Some(Chord::WordForward),
-            _ => None,
-        },
-        (false, true) => match key.code {
-            Code::Char('b') | Code::Left => Some(Chord::WordBack),
-            Code::Char('f') | Code::Right => Some(Chord::WordForward),
-            Code::Char('d') => Some(Chord::EraseWordAfter),
-            Code::Backspace => Some(Chord::EraseWordBack),
-            Code::Enter => Some(Chord::Newline),
-            _ => None,
-        },
-        _ => None,
+/// A key of the table below: a code with the one modifier its row is about,
+/// which `Key::new` leaves clear.
+const fn ctrl(code: Code) -> Key {
+    Key {
+        control: true,
+        ..Key::new(code)
     }
+}
+
+const fn alt(code: Code) -> Key {
+    Key {
+        alt: true,
+        ..Key::new(code)
+    }
+}
+
+const fn shifted(key: Key) -> Key {
+    Key { shift: true, ..key }
+}
+
+/// Every key the draft answers itself, and what each does there: the one list,
+/// which `chord` reads for the editor, `kept` for a binding that would take a
+/// key the editor uses, and help to say what the keys do.
+///
+/// A row is the key as a terminal names it, so a Ctrl letter is the lower one:
+/// Ctrl+Shift+Z is its own row, and Ctrl+Shift+A is the row of Ctrl+A. Enter
+/// and Tab are no rows: the table rules them, and a binding says so. Neither
+/// is Ctrl+P, which is the palette's: the draft gives it up.
+static CHORDS: &[(Key, Chord)] = &[
+    (ctrl(Code::Char('a')), Chord::Start),
+    (Key::new(Code::Home), Chord::Start),
+    (ctrl(Code::Char('e')), Chord::End),
+    (Key::new(Code::End), Chord::End),
+    (ctrl(Code::Char('b')), Chord::Before),
+    (Key::new(Code::Left), Chord::Before),
+    (ctrl(Code::Char('f')), Chord::After),
+    (Key::new(Code::Right), Chord::After),
+    (Key::new(Code::Up), Chord::Up),
+    (ctrl(Code::Char('n')), Chord::Down),
+    (Key::new(Code::Down), Chord::Down),
+    (ctrl(Code::Char('h')), Chord::EraseBefore),
+    (Key::new(Code::Backspace), Chord::EraseBefore),
+    (ctrl(Code::Char('d')), Chord::EraseAfter),
+    (Key::new(Code::Delete), Chord::EraseAfter),
+    (alt(Code::Char('b')), Chord::WordBack),
+    (ctrl(Code::Left), Chord::WordBack),
+    (alt(Code::Left), Chord::WordBack),
+    (alt(Code::Char('f')), Chord::WordForward),
+    (ctrl(Code::Right), Chord::WordForward),
+    (alt(Code::Right), Chord::WordForward),
+    (ctrl(Code::Char('w')), Chord::EraseWordBack),
+    (alt(Code::Backspace), Chord::EraseWordBack),
+    (alt(Code::Char('d')), Chord::EraseWordAfter),
+    (ctrl(Code::Char('k')), Chord::Kill),
+    (ctrl(Code::Char('y')), Chord::Yank),
+    (ctrl(Code::Char('z')), Chord::Undo),
+    (ctrl(Code::Char('_')), Chord::Undo),
+    (shifted(ctrl(Code::Char('z'))), Chord::Redo),
+    (alt(Code::Enter), Chord::Newline),
+    (ctrl(Code::Char('j')), Chord::Newline),
+    // A terminal that sends Ctrl with Enter by its letter sends Ctrl+M, which
+    // is Enter as Ctrl+H is Backspace: the row is here for the one that does.
+    (ctrl(Code::Char('m')), Chord::Newline),
+];
+
+/// The chord `key` is in the draft, where it is one: the table above, so that
+/// the keymap cannot take a key the editor uses.
+pub fn chord(key: &Key) -> Option<Chord> {
+    let key = low(key.for_binding());
+    // Shift says a capital letter more often than a key of its own: a key the
+    // table has without it is the one the draft answers.
+    let mut plain = key;
+    plain.shift = false;
+
+    found(&key).or_else(|| found(&plain))
+}
+
+/// Every key the draft answers itself, and what each does there, as the table
+/// has them: what help lists, since no command reaches them.
+pub fn chords() -> &'static [(Key, Chord)] {
+    CHORDS
+}
+
+/// `key` as the table names it: a terminal says Ctrl with a letter by its
+/// code, and the letter it names is the lower one, Shift or not.
+fn low(mut key: Key) -> Key {
+    if let (true, Code::Char(ch)) = (key.control, key.code) {
+        key.code = Code::Char(ch.to_ascii_lowercase());
+    }
+
+    key
+}
+
+/// The chord the table has for `key`, which is spelled as a row is.
+fn found(key: &Key) -> Option<Chord> {
+    (CHORDS.iter())
+        .find(|(row, _)| row == key)
+        .map(|(_, chord)| *chord)
 }
 
 /// Why an atomic insertion was refused; the existing text and caret are unchanged.
@@ -354,14 +411,6 @@ impl Composer {
                 self.stop();
                 let _ = self.insert("\t", false);
             }
-            Code::Backspace => self.erase(motion::before(&self.text, self.cursor), self.cursor),
-            Code::Delete => self.erase(self.cursor, motion::after(&self.text, self.cursor)),
-            Code::Left => self.focus(motion::before(&self.text, self.cursor)),
-            Code::Right => self.focus(motion::after(&self.text, self.cursor)),
-            Code::Home => self.focus(self.start()),
-            Code::End => self.focus(self.end()),
-            Code::Up => self.vertical(false, !key.repeat),
-            Code::Down => self.vertical(true, !key.repeat),
             _ => return false,
         }
         true
