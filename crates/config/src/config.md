@@ -195,10 +195,33 @@ it there costs a fraction (measured: a twentieth to a tenth). No provider
 says whether it still has one. A model's `cache_ttl` is how long it keeps
 one after it last saw it: Claude is asked for it, and of any other it is
 your word. With it, the border of the draft says for how long the provider
-still has the session's context (`warm 43m`), and then that it has let go
-and what the next request costs for it (`cold $0.34`, with rates): before a
-long session's next prompt you see whether to go on, to `/compact` first
-(with `compaction.summary_model`, by a cheaper model) or to begin anew.
+still has the session's context (`warm 43m`), counted from when the provider
+was given the prompt: the request that measured it began the clock, and its
+own time in flight is already gone from it. `warm` is lh's countdown, not
+the provider's word, so it is right to within a request's length.
+
+When that countdown is out and nothing has measured the cache since, the
+border says `lapsed`, with what the next request costs if the provider has
+let go (`lapsed $0.34`, with rates). That cost is a bound; the lapse is
+lh's own clock, and whether the provider still holds the prompt, nothing
+says.
+
+A request that comes back says what the provider did, and the border repeats
+that in place of the countdown, whatever the countdown says:
+
+- `warm 43m`: it served part of the prompt from what it kept, or wrote the
+  prefix anew (`cache_write_tokens`), so the next request finds one again.
+- `cold · rebuilt`: it served none, after what is sent was made anew between
+  the two requests — an edit, a rewind, a new frame, or a prompt that came
+  back shorter.
+- `cold · lapsed`: it served none, and lh's countdown had run out before the
+  request went.
+- `cold · dropped`: it served none, and no record lh holds says why: the
+  provider let go early, never had the prefix, or keys it another way.
+
+A wire that counts no cache at all leaves the countdown to say what it says.
+Before a long session's next prompt you see whether to go on, to `/compact`
+first (with `compaction.summary_model`, by a cheaper model) or to begin anew.
 Measured in November 2026: the ChatGPT endpoint still had a prompt after an
 hour, and not always after an hour and a half.
 
@@ -574,8 +597,9 @@ border: [profile, model, effort, cache]
   file opens it at; see Zoom.
 - `profile`, `model`, `effort`: what the session runs on; the effort only
   when you or the profile chose one.
-- `cache`: for how long the provider still has it, or that it has let go
-  and what the next request costs for it; see `cache_ttl` under Cost.
+- `cache`: for how long the provider still has it, or why the last request
+  found none of it, or that lh's countdown has run out and what the next
+  request costs for it; see `cache_ttl` under Cost.
 
 A file with no `border` says the profile and the effort it chose, since the
 model is what the profile names; `border: []` says nothing at its right. Like
