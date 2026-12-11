@@ -60,19 +60,19 @@ impl App {
     /// Puts the last answer on the clipboard, as it was recorded.
     pub(super) fn copy(&mut self, intents: &mut Vec<Intent>) {
         if self.arriving() {
-            self.tell("not copied: the answer is still arriving".into());
+            self.tell_problem("not copied: the answer is still arriving".into());
             return;
         }
 
         let text = self.last_answer().and_then(|key| self.whole(key));
 
         let Some(text) = text else {
-            self.tell("nothing to copy: no answer was recorded".into());
+            self.tell_problem("nothing to copy: no answer was recorded".into());
             return;
         };
 
         if text.len() > COPY_LIMIT {
-            self.tell(format!("too large to copy: {} bytes", text.len()));
+            self.tell_problem(format!("too large to copy: {} bytes", text.len()));
             return;
         }
 

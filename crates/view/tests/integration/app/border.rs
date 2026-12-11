@@ -51,6 +51,19 @@ fn named(app: &mut App) -> Option<Zoom> {
         .find(|level| row.ends_with(level.name()))
 }
 
+/// The level the border's right names at `now_ms`. The key that moves it
+/// says so in the status slot for its three seconds, which takes that side
+/// of the border while it is live: what the border itself says is read
+/// once the notice has gone.
+fn named_at(app: &mut App, now_ms: u64) -> Option<Zoom> {
+    let rows: Vec<String> = app.screen(now_ms).lines.iter().map(Line::text).collect();
+    let row = rows[rows.len() - 2].trim_end_matches(['─', ' ']);
+
+    [Zoom::Story, Zoom::Steps, Zoom::All]
+        .into_iter()
+        .find(|level| row.ends_with(level.name()))
+}
+
 /// A brief that spent `usd` on priced responses.
 fn paid(id: &str, usd: f64) -> Brief {
     Brief {
@@ -180,6 +193,47 @@ fn the_frame_is_a_rule_and_a_space_at_each_end_and_gives_way_to_the_text() {
     assert_eq!(row, "root $1.24 ──── fake max");
 }
 
+/// A notice speaks over the right of the border for its three seconds, and
+/// the left keeps every piece it said, in the columns it said it in.
+#[test]
+fn a_notice_takes_the_right_of_the_border_and_no_piece_of_the_left() {
+    let mut app = spent();
+    app.handle(
+        Occurrence::Resize {
+            width: 80,
+            height: 18,
+        },
+        0,
+    );
+    let at_rest = edge(&mut app);
+    let piece = "48k/200k";
+    let at = at_rest.find(piece).expect(&at_rest);
+
+    assert!(at_rest.starts_with("─ root $1.24 "), "{at_rest:?}");
+    assert!(at_rest.ends_with(" fake max ─"), "{at_rest:?}");
+
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 99,
+            error: lh_session::protocol::WireError {
+                code: "Error".into(),
+                summary: "cannot do that".into(),
+                detail: None,
+            },
+        }),
+        0,
+    );
+    let notice = edge(&mut app);
+
+    // The right says the notice where it said what the session runs on.
+    assert!(notice.contains("cannot do that"), "{notice:?}");
+    assert!(!notice.ends_with(" fake max ─"), "{notice:?}");
+
+    // The left says what it said, where it said it.
+    assert!(notice.starts_with("─ root $1.24 "), "{notice:?}");
+    assert!(notice[at..].starts_with(piece), "{notice:?}");
+}
+
 /// The zoom a client was opened at by its own file is the level the border
 /// keeps silent about: it says a level only once the person has moved off it,
 /// and falls silent again when they come back around.
@@ -192,14 +246,14 @@ fn a_zoom_says_itself_only_off_the_level_the_client_opened_at() {
     assert_eq!(named(&mut app), None);
 
     press(&mut app, control('t'));
-    assert_eq!(named(&mut app), Some(Zoom::All));
+    assert_eq!(named_at(&mut app, 3_000), Some(Zoom::All));
 
-    press(&mut app, control('t'));
-    assert_eq!(named(&mut app), Some(Zoom::Story));
+    press_at(&mut app, control('t'), 4_000);
+    assert_eq!(named_at(&mut app, 7_000), Some(Zoom::Story));
 
     // One more goes around back to the level the file chose.
-    press(&mut app, control('t'));
-    assert_eq!(named(&mut app), None);
+    press_at(&mut app, control('t'), 8_000);
+    assert_eq!(named_at(&mut app, 11_000), None);
 }
 
 /// A file that says no `zoom` opens at the story, which is therefore the
@@ -211,11 +265,11 @@ fn a_zoom_says_nothing_at_the_level_a_file_with_no_zoom_opens_at() {
     assert_eq!(named(&mut app), None);
 
     press(&mut app, control('t'));
-    assert_eq!(named(&mut app), Some(Zoom::Steps));
+    assert_eq!(named_at(&mut app, 3_000), Some(Zoom::Steps));
 
-    press(&mut app, control('t'));
-    assert_eq!(named(&mut app), Some(Zoom::All));
+    press_at(&mut app, control('t'), 4_000);
+    assert_eq!(named_at(&mut app, 7_000), Some(Zoom::All));
 
-    press(&mut app, control('t'));
-    assert_eq!(named(&mut app), None);
+    press_at(&mut app, control('t'), 8_000);
+    assert_eq!(named_at(&mut app, 11_000), None);
 }
