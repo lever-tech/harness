@@ -1327,6 +1327,27 @@ const run = (file, args, stdio, env = process.env) => {
   children.push(child);
   return child;
 };
+// What a child of this run said where nothing else reads it — a daemon's
+// complaint, a command's reason for exiting — kept bounded, drained so the
+// pipe never fills, and printed by a run that fails: a one-off exit is then
+// worth what it said rather than its number alone.
+const SAID_MOST = 8 * 1024;
+const said = new Map();
+const heard = (child, streams) => {
+  const kept = [];
+  let bytes = 0;
+  for (const index of streams) {
+    child.stdio[index].setEncoding('utf8');
+    child.stdio[index].on('data', (chunk) => {
+      if (bytes >= SAID_MOST) return;
+      bytes += chunk.length;
+      kept.push(chunk);
+    });
+  }
+  said.set(child, kept);
+  return child;
+};
+const saidBy = child => (said.get(child) ?? []).join('');
 const delta = (delta, finish_reason) => 'data: ' + JSON.stringify({choices:[{index:0,delta,finish_reason}]}) + '\n\n';
 const end = 'data: [DONE]\n\n';
 const listen = async server => {
@@ -1424,10 +1445,10 @@ try {
     check();
   });
   stage = "owner socket";
-  run(resolve(binary), ['daemon', ...common,'--rest','0'], 'ignore', env);
+  heard(run(resolve(binary), ['daemon', ...common,'--rest','0'], ['ignore','pipe','pipe'], env), [1, 2]);
   try { await bounded(ready); } finally { dir.close(); }
   stage = "bridge address";
-  const bridge = run(resolve(binary), ['serve', ...common, '--listen','127.0.0.1:0'], ['ignore','pipe','ignore'], env);
+  const bridge = heard(run(resolve(binary), ['serve', ...common, '--listen','127.0.0.1:0'], ['ignore','pipe','pipe'], env), [1, 2]);
   const outgoing = await bounded(once(bridge.stdout,'data'));
   address = String(outgoing[0]).trim();
   assert(/^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]+\/$/.test(address), 'expected a private loopback address');
@@ -1603,9 +1624,9 @@ try {
   const {first} = await exercise({
     direct:() => page(address,false), viaProxy:() => page(`http://127.0.0.1:${proxy}/workspace/`,true),
     owner: async (command, id) => {
-      const child = run(resolve(binary), [command, ...common, id], 'ignore', env);
+      const child = heard(run(resolve(binary), [command, ...common, id], ['ignore','pipe','pipe'], env), [1, 2]);
       const [code] = await once(child, 'exit');
-      assert.equal(code, 0, `${command} ${id} exited ${code}`);
+      assert.equal(code, 0, `${command} ${id} exited ${code}: ${saidBy(child).trim()}`);
     },
     drop:() => {
       assert(held.size > 0);
@@ -2138,8 +2159,13 @@ try {
   console.log(`Chromium workflow passed; ${count} local provider requests, Wasm ${bytes.byteLength} bytes.`);
 } catch (error) {
   const key = address ? new URL(address).pathname : '';
-  const report = error.message.replaceAll(key || '@__never__@', '[private path]');
-  console.error(stage + ": " + report);
+  const redact = text => text.replaceAll(key || '@__never__@', '[private path]');
+  console.error(stage + ": " + redact(error.message));
+  for (const [child, kept] of said) {
+    const text = redact(kept.join('')).trim();
+
+    if (text !== '') console.error(`${redact(child.spawnargs.slice(0, 3).join(' '))}: ${text}`);
+  }
   process.exitCode = 1;
 } finally {
   for (const socket of held) socket.destroy();
