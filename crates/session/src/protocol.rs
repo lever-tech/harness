@@ -811,6 +811,33 @@ pub struct Launch {
     pub words: Vec<String>,
 }
 
+/// What the last request that measured the context found of the provider's
+/// cache. The counts are the provider's; why it found nothing is lh's own
+/// reading of its records, and says nothing beyond them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum CacheOutcome {
+    /// The provider served this much of the prompt from what it kept.
+    Hit { read: u64, prompt: u64 },
+    /// It served none of it and wrote the prefix anew, so the next request
+    /// finds one it keeps, however it got there.
+    Wrote { wrote: u64 },
+    /// It served none and kept none, after what is sent was made anew between
+    /// this request and the last one that measured it: an edit, a rewind, a
+    /// new frame, or a prompt that came back shorter.
+    Rebuilt,
+    /// It served none and kept none, and lh's own countdown for the previous
+    /// request had run out before this one began.
+    Lapsed,
+    /// It served none and kept none, and no record lh holds says why: the
+    /// provider let go of it early, never had it, or keys the same prefix in
+    /// a way lh cannot see.
+    Dropped,
+    /// The provider counts no cache at all, so lh's own countdown is all it
+    /// has to go by.
+    Unknown,
+}
+
 /// A session at a glance: what a view shows of it besides its history, and
 /// cannot work out from a window of the log.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -851,6 +878,10 @@ pub struct Glance {
     /// is the recorded end less it.
     pub measured_ms: u64,
     pub cold_usd: Option<f64>,
+    /// What that request found of the provider's cache, read from the counts
+    /// it reported and from the records since the one before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_outcome: Option<CacheOutcome>,
     /// How long the provider keeps a prompt it has seen, where the model's
     /// record says: with the two above, whether the next request finds
     /// this one, and what it costs if not.
@@ -873,7 +904,7 @@ impl Glance {
             Record::Frame(frame) => {
                 self.model = frame.model.clone();
                 self.cache_ttl = frame.cache_ttl;
-                self.measured = None;
+                self.forget();
             }
 
             Record::Settings(settings) => {
@@ -935,12 +966,15 @@ impl Glance {
             Record::Attempt(attempt) => {
                 self.usage.count(attempt);
 
-                let measures = attempt.error.is_none()
+                if let Some(usage) = &attempt.usage
+                    && attempt.error.is_none()
                     && attempt.purpose != Purpose::Summary
-                    && attempt.usage.is_some();
-                if measures {
+                {
+                    let started = attempt.ended_unix_ms.saturating_sub(attempt.ms);
+
+                    self.cache_outcome = Some(self.read(usage, started));
                     self.measured = attempt.usage;
-                    self.measured_ms = attempt.ended_unix_ms.saturating_sub(attempt.ms);
+                    self.measured_ms = started;
                     self.cold_usd = attempt.cold_usd_estimate;
                 }
             }
@@ -950,12 +984,78 @@ impl Glance {
                     self.model = frame.model.clone();
                     self.cache_ttl = frame.cache_ttl;
                 }
-                self.measured = None;
+                self.forget();
             }
-            Record::Rewind { .. } => self.measured = None,
+            Record::Rewind { .. } => self.forget(),
 
             _ => {}
         }
+    }
+
+    /// Whether the context was made anew: the count it was measured at, and
+    /// what the provider served of it, are neither of them the next request's.
+    fn forget(&mut self) {
+        self.measured = None;
+        self.cache_outcome = None;
+    }
+
+    /// What a request that measured the context found of the provider's
+    /// cache: the counts it reported, and what the records since the last
+    /// such request say of the prompt this one sent.
+    fn read(&self, usage: &Usage, started: u64) -> CacheOutcome {
+        let (read, wrote) = (usage.cached_tokens, usage.cache_write_tokens);
+
+        // A wire that counts no cache at all says nothing either way.
+        if read.is_none() && wrote.is_none() {
+            return CacheOutcome::Unknown;
+        }
+
+        let read = read.unwrap_or(0);
+        if read > 0 {
+            return CacheOutcome::Hit {
+                read,
+                prompt: usage.prompt_tokens,
+            };
+        }
+
+        let wrote = wrote.unwrap_or(0);
+        if wrote > 0 {
+            return CacheOutcome::Wrote { wrote };
+        }
+
+        // A rebuild is what lh's own records say for certain, and a lapse is
+        // only its countdown: a request that came after both is rebuilt.
+        let rebuilt = self.rebuilt(usage);
+
+        match (rebuilt, !rebuilt && self.lapsed(started)) {
+            (true, _) => CacheOutcome::Rebuilt,
+            (false, true) => CacheOutcome::Lapsed,
+            (false, false) => CacheOutcome::Dropped,
+        }
+    }
+
+    /// Whether what the context sends was made anew since the last request
+    /// that measured it: each record that does it lets go of the measurement,
+    /// and a prompt that came back shorter is the same thing in the count.
+    fn rebuilt(&self, usage: &Usage) -> bool {
+        match self.measured {
+            Some(measured) => usage.prompt_tokens < measured.prompt_tokens,
+            None => self.measured_ms > 0,
+        }
+    }
+
+    /// Whether lh's own countdown for the last request that measured the
+    /// context had run out before this one began.
+    fn lapsed(&self, started: u64) -> bool {
+        if self.measured_ms == 0 {
+            return false;
+        }
+
+        let Some(ttl) = self.cache_ttl else {
+            return false;
+        };
+
+        started >= self.measured_ms.saturating_add(ttl.millis())
     }
 }
 
