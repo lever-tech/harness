@@ -204,8 +204,7 @@ pub struct BlockOut {
     /// The same name for the same thing, whatever else moves.
     pub id: String,
     /// What it is: `you`, `answer`, `call`, `thought`, `failed`, `note`,
-    /// `queued`, `work`, `rewound`, or nothing where the block is a turn's
-    /// own line.
+    /// `queued`, `work`, or nothing where the block is a turn's own line.
     pub kind: String,
     /// What it is and what the log recorded of it, in one bounded row: how
     /// a call went, what a list holds. Empty where the block's words are
