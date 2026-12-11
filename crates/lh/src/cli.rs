@@ -93,7 +93,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "sessions seen",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--all | --unseen | --failed | --headless] [ID]...",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--all | --unseen | --failed | --headless] [SESSION]...",
         "mark what the sessions a filter picks, or the ids named, ended as seen",
         sessions::seen,
     ),
