@@ -2429,7 +2429,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         ..Glance::default()
     };
     glance.usage.cost_usd = 0.42;
-    glance.usage.priced = true;
+    glance.usage.reported = 1;
     let runtime = Runtime {
         context_used: Some(12_000),
         context_tokens: Some(200_000),

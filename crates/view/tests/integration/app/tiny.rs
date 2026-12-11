@@ -472,7 +472,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     let counted = json!({"prompt_tokens": 41_000, "completion_tokens": 1_400});
     let usage = UsageTotal {
         cost_usd: 1.5,
-        priced: true,
+        reported: 1,
         ..UsageTotal::default()
     };
     let glance = Glance {
@@ -647,7 +647,7 @@ fn the_default_border_says_the_effort_the_profile_chose() {
         vec![Brief {
             usage: UsageTotal {
                 cost_usd: 1.5,
-                priced: true,
+                reported: 1,
                 ..UsageTotal::default()
             },
             ..brief("root", 0)

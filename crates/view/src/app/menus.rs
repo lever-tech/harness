@@ -13,6 +13,7 @@ use crate::{
 };
 use lh_core::{argv::Shell, model::Effort, policy::Approval, record::Switch};
 use lh_front::keys::{Code, Key};
+use lh_session::stats::{fmt_age, fmt_count, fmt_ms, fmt_number, fmt_rate};
 use lh_session::{
     history::{Id, Node, Point},
     protocol::Up,
@@ -279,61 +280,143 @@ impl App {
     }
 
     pub(super) fn stats_menu(&self, report: &lh_session::stats::StatsReport) -> Stage {
+        let (about, aside) = (
+            self.money_about(&report.summary),
+            self.money_aside(&report.summary),
+        );
+
         let s = &report.summary;
-        let fmt_ms = |ms: Option<u64>| match ms {
-            None => "-".into(),
-            Some(v) if v >= 1000 => format!("{:.2}s", v as f64 / 1000.0),
-            Some(v) => format!("{v}ms"),
-        };
-        let fmt_rate = |r: Option<f64>| match r {
-            None => "-".into(),
-            Some(v) => format!("{v:.1} t/s"),
+        // What the rows are of: the range and the grouping, never how to ask
+        // for them, which is help's to say.
+        let title = format!("stats · {} · {}", report.scope(), report.group_by.label());
+
+        // Nothing matched is one row, said once, with what there was to
+        // match: a table of zeros would read as a session that spent none.
+        if s.attempts == 0 {
+            return listed(
+                &title,
+                vec![item(
+                    "no attempts match",
+                    &format!("{} in all time", fmt_number(report.all_time_attempts)),
+                    String::new(),
+                    Choice::None,
+                )],
+            );
+        }
+
+        let saved = s.cache_saved.clone().unwrap_or_else(|| "-".into());
+        // A saving on an attempt nobody priced is a local rate's through and
+        // through: it is said to be an estimate and never added to the line
+        // beside it.
+        let saved = match &s.estimated_cache_saved {
+            Some(estimated) => format!("{saved} · est. {estimated}"),
+            None => saved,
         };
         let mut items = vec![
             item(
-                "total spend",
+                "attempts",
                 &format!(
-                    "${:.4} (est. cache saved ${:.4})",
-                    s.cost_usd, s.cache_saved_usd
+                    "{} · {} ok · {} failed · {} retried",
+                    fmt_count(s.attempts),
+                    fmt_count(s.ok_attempts),
+                    fmt_count(s.failed_attempts),
+                    fmt_count(s.retried_attempts)
                 ),
-                format!("{} sessions", s.sessions),
+                lh_session::stats::plural(s.requests, "request", "requests"),
                 Choice::None,
             ),
             item(
                 "tokens",
                 &format!(
-                    "{} in · {} cached ({:.1}%) · {} out · {} reasoning",
-                    s.prompt_tokens,
-                    s.cached_tokens,
-                    s.cache_hit_pct,
-                    s.completion_tokens,
-                    s.reasoning_tokens
+                    "{} in ({} read) · {} out",
+                    fmt_count(s.prompt_tokens),
+                    fmt_count(s.cached_tokens),
+                    fmt_count(s.completion_tokens)
                 ),
-                format!("{} total", s.total_tokens),
+                format!("{} total", fmt_count(s.total_tokens)),
                 Choice::None,
             ),
             item(
-                "latency & speed",
-                &format!(
-                    "TTFT p50 {} / p95 {} · enc {} · dec {}",
-                    fmt_ms(s.ttft_p50_ms),
-                    fmt_ms(s.ttft_p95_ms),
-                    fmt_rate(s.avg_encode_tok_s),
-                    fmt_rate(s.avg_decode_tok_s),
-                ),
+                "write",
+                &format!("{} written", fmt_count(s.cache_write_tokens)),
                 format!(
-                    "{} reqs ({} err, {} retry)",
-                    s.requests, s.failed_requests, s.retried_requests
+                    "1h {} · 5m {}",
+                    fmt_count(s.cache_write_1h_tokens),
+                    fmt_count(s.cache_write_5m_tokens)
                 ),
                 Choice::None,
             ),
+            item("cost", &about, aside, Choice::None),
             item(
-                "tools",
-                &format!("{} calls ({} failed)", s.tool_calls, s.tool_failures),
-                format!("by {}", report.group_by.label()),
+                "cache",
+                &format!("{:.0}% hit · {saved} saved", s.cache_hit_pct),
+                match s.last_miss_age_ms {
+                    Some(age) => format!(
+                        "{} (last {} ago)",
+                        lh_session::stats::plural(s.cache_misses, "miss", "misses"),
+                        fmt_age(age)
+                    ),
+                    None => lh_session::stats::plural(s.cache_misses, "miss", "misses"),
+                },
+                Choice::None,
+            ),
+            item(
+                "latency",
+                &format!(
+                    "ttft p50 {} / p95 {}",
+                    fmt_ms(s.ttft_p50_ms),
+                    fmt_ms(s.ttft_p95_ms)
+                ),
+                format!("dec {} t/s", fmt_rate(s.avg_decode_tok_s)),
                 Choice::None,
             ),
         ];
+
+        // A plan is not billed per token: what it used is said, and nothing
+        // of it is a dollar.
+        if s.plan_attempts > 0 {
+            items.push(item(
+                "plan",
+                &format!(
+                    "{} · {} tokens",
+                    lh_session::stats::plural(s.plan_attempts, "attempt", "attempts"),
+                    fmt_count(s.plan_tokens)
+                ),
+                "not billed per token".into(),
+                Choice::None,
+            ));
+        }
+        // An endpoint the file no longer names is read as metered, which is
+        // only a guess: the row says how much of the money rests on it.
+        if s.unmapped > 0 {
+            items.push(item(
+                "billing",
+                &lh_session::stats::plural(s.unmapped, "attempt", "attempts"),
+                "provider not in the file".into(),
+                Choice::None,
+            ));
+        }
+        // A purpose and a tool call are counted of every attempt or of no
+        // view at all: a view that picks one purpose holds neither.
+        if report.purpose.is_none() {
+            items.push(item(
+                "purpose",
+                &format!(
+                    "reply {} · summary {} · warm {}",
+                    fmt_count(s.reply_attempts),
+                    fmt_count(s.summary_attempts),
+                    fmt_count(s.warm_attempts)
+                ),
+                lh_session::stats::plural(s.logs, "log", "logs"),
+                Choice::None,
+            ));
+            items.push(item(
+                "tools",
+                &lh_session::stats::plural(s.tool_calls, "call", "calls"),
+                format!("{} failed", fmt_count(s.tool_failures)),
+                Choice::None,
+            ));
+        }
         // One bucket is the summary said again: only a split of two or more
         // says something the rows above do not.
         let buckets = match report.buckets.len() > 1 {
@@ -343,17 +426,50 @@ impl App {
         for b in buckets {
             let detail = format!(
                 "{} reqs · {} tok ({:.1}%) · cache {:.1}% · ttft {} · dec {}",
-                b.requests,
-                b.total_tokens,
+                fmt_count(b.requests),
+                fmt_count(b.total_tokens),
                 b.token_share_pct,
                 b.cache_hit_pct,
                 fmt_ms(b.ttft_p50_ms),
                 fmt_rate(b.avg_decode_tok_s),
             );
-            let cost = format!("${:.4} ({:.1}%)", b.cost_usd, b.cost_share_pct);
+            let cost = format!("{} ({:.1}%)", self.money_about(b), b.cost_share_pct);
             items.push(item(&b.key, &detail, cost, Choice::None));
         }
-        listed(&format!("stats · by {}", report.group_by.label()), items)
+        listed(&title, items)
+    }
+
+    /// What the money of a report is, in its row's own words: the exact sum
+    /// the provider gave, an estimate named as one beside it, or `plan` where
+    /// nothing bills by the token.
+    fn money_about(&self, s: &lh_session::stats::StatsBucket) -> String {
+        match (&s.cost, &s.estimated_cost) {
+            (Some(cost), Some(estimated)) => format!("{cost} · est. {estimated}"),
+            (Some(cost), None) => cost.clone(),
+            (None, Some(estimated)) => format!("est. {estimated}"),
+            (None, None) => match s.plan_attempts > 0 {
+                true => "plan".into(),
+                false => "-".into(),
+            },
+        }
+    }
+
+    /// How much of the row the money is: what the provider priced, what a
+    /// local rate had to stand in for, and what nobody priced at all.
+    fn money_aside(&self, s: &lh_session::stats::StatsBucket) -> String {
+        let mut parts = Vec::new();
+        let priced = s.reported + s.included;
+
+        if priced > 0 {
+            parts.push(format!("{} priced", fmt_count(priced)));
+        }
+        if s.estimated > 0 {
+            parts.push(format!("{} est", fmt_count(s.estimated)));
+        }
+        if s.unknown > 0 {
+            parts.push(format!("{} unknown", fmt_count(s.unknown)));
+        }
+        parts.join(" · ")
     }
 
     /// The stage that asks for what `command` needs, if it needs anything.
@@ -370,9 +486,7 @@ impl App {
             (Argument::None, _) => return None,
 
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
-            (Argument::Text, Action::Stats) => {
-                typed("stats · e.g. 7d provider (blank = 30d model)", "")
-            }
+            (Argument::Text, Action::Stats) => typed("stats", ""),
             (Argument::Text, Action::Explain) => {
                 let (session, call) = self.waiting_target()?;
                 let title = match lh_session::approvals::relative_child(&self.view.session, session)
