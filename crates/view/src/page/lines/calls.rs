@@ -87,6 +87,19 @@ fn shell(args: &Arguments) -> (String, String) {
     (what, asks)
 }
 
+/// What an MCP call asks beside its request: the tool's schema instead of a
+/// call, where its whole output goes, and the time it allowed itself.
+fn mcp_extra(args: &McpArguments) -> String {
+    let mut asks = String::new();
+
+    if args.schema {
+        asks += " · schema";
+    }
+    asks += &output(args.store.as_deref(), false, args.timeout);
+
+    asks
+}
+
 /// An MCP call asks a server for a tool, and reads its arguments from either
 /// the reply or a stored value: the core says so in one line.
 fn mcp(args: &McpArguments) -> (String, String) {
@@ -97,7 +110,7 @@ fn mcp(args: &McpArguments) -> (String, String) {
         args.from.as_deref(),
     );
 
-    (what, output(args.store.as_deref(), false, args.timeout))
+    (what, mcp_extra(args))
 }
 
 /// The input, output, and timeout suffix of an agent call.
@@ -492,6 +505,7 @@ pub(super) fn review_call(call: &Call) -> String {
         }
 
         Ok(Tool::Mcp(args)) => {
+            let asks = mcp_extra(&args);
             let mut head = args.server;
 
             if let Some(tool) = args.tool {
@@ -500,7 +514,7 @@ pub(super) fn review_call(call: &Call) -> String {
             if let Some(from) = args.from {
                 head += &format!(" < {from:?}");
             }
-            head += &output(args.store.as_deref(), false, args.timeout);
+            head += &asks;
 
             match args.arguments {
                 Some(arguments) => {
@@ -546,5 +560,61 @@ pub(super) fn review_call(call: &Call) -> String {
         },
 
         Err(_) => call.function.arguments.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lh_core::conversation::Call;
+    use serde_json::json;
+
+    /// A call the model wrote, under `name`.
+    fn call(name: &str, arguments: serde_json::Value) -> Call {
+        let mut call = Call::shell("c".into(), arguments.to_string());
+        call.function.name = name.into();
+
+        call
+    }
+
+    /// What a person reads before allowing a call: everything it would do,
+    /// and every argument it carries, including the ones a row only holds
+    /// behind it.
+    #[test]
+    fn the_review_of_a_call_holds_every_argument_it_carries() {
+        for (name, arguments, review) in [
+            (
+                "shell",
+                json!({"command": "ls", "read": "in", "store": "out", "timeout": 30}),
+                "ls < \"in\" → \"out\" · timeout 30s",
+            ),
+            (
+                "mcp",
+                json!({"server": "docs", "tool": "find", "schema": true}),
+                "docs find · schema",
+            ),
+            (
+                "mcp",
+                json!({"server": "docs", "tool": "find", "arguments": {"q": "x"}}),
+                "docs find\n{\n  \"q\": \"x\"\n}",
+            ),
+            (
+                "agent",
+                json!({
+                    "action": "send",
+                    "name": "kid",
+                    "profile": "fast",
+                    "prompt": "go on\nand on",
+                    "attach": "diff",
+                }),
+                "kid (fast) < \"diff\"\ngo on\nand on",
+            ),
+        ] {
+            assert_eq!(
+                review_call(&call(name, arguments.clone())),
+                review,
+                "{arguments}"
+            );
+        }
     }
 }

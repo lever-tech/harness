@@ -492,6 +492,40 @@ fn width_bound() {
     }
 }
 
+/// A table is told by what stands between its cells: a `│` between two
+/// columns and a rule between two rows, and nothing along its edges.
+#[test]
+fn a_table_is_drawn_with_no_frame_around_it() {
+    let mirror = mirror(vec![
+        started(1),
+        answer("| name | value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |"),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let table = words(lines.head(&node(1, Part::Text), 40));
+
+    assert_eq!(
+        table,
+        [
+            " name  │ value ",
+            "───────┼───────",
+            " alpha │ 1     ",
+            "───────┼───────",
+            " beta  │ 2     ",
+        ]
+    );
+    for line in &table {
+        for frame in ['┌', '┐', '└', '┘', '├', '┤', '┬', '┴'] {
+            assert!(!line.contains(frame), "{line:?} carries {frame:?}");
+        }
+        assert!(
+            !line.starts_with('│') && !line.ends_with('│'),
+            "{line:?} is fenced by a │"
+        );
+    }
+}
+
 /// Known prices remain exact even when the tree lacks an unpriced-token subtotal.
 #[test]
 fn mixed_prices() {
@@ -745,6 +779,44 @@ mod calls {
             60,
         );
         assert_eq!(head, ["docs find < \"args.json\" → \"res\" · timeout 45s"]);
+    }
+
+    /// A call that asks what a tool takes says so, beside its request and
+    /// under it, as it says where its output goes.
+    #[test]
+    fn an_mcp_call_that_asks_for_a_schema_shows_it() {
+        let (head, source) = shown(
+            vec![
+                started(1),
+                call(
+                    "mcp",
+                    json!({"server": "docs", "tool": "find", "schema": true}),
+                ),
+                tool_result(json!({"status": "exited", "exit_code": 0})),
+            ],
+            40,
+        );
+
+        assert_eq!(head, ["docs find · schema"]);
+        assert_eq!(source, "docs find · schema\nmodel saw this");
+
+        // What the request holds below the row says it again, with the
+        // schema the tool answered with.
+        let mirror = mirror(vec![
+            started(1),
+            call(
+                "mcp",
+                json!({"server": "docs", "tool": "find", "schema": true}),
+            ),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+
+        assert_eq!(
+            words(lines.body(&node(1, Part::Call(0)), 40)),
+            ["request · docs find · schema", "model saw this"]
+        );
     }
 
     /// A child's send names what was added to its prompt.
