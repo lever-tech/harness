@@ -7,7 +7,10 @@
 //!   view is shown it and before a worker acts on it;
 //! - the log is the state: an actor that fails to write stops, and the next
 //!   one starts from what the disk holds.
-use crate::log::{self, Log};
+use crate::{
+    draft::Draft,
+    log::{self, Log},
+};
 use lh_core::{
     argv::{Argv, Shell},
     error::{Error, Fact, Result},
@@ -258,6 +261,15 @@ pub enum Mail {
     /// Return the session's active context slots and current log head `base_seq`.
     Context {
         reply: Sink<Result<ContextSnapshot>>,
+    },
+    /// The person's draft of this session changed: it is kept beside the log
+    /// before a view is told, and `reply` hears whether it was. The last
+    /// writer wins: no draft is refused for what it would replace.
+    Draft {
+        draft: Draft,
+        /// The connection whose save it is, which the views are told as `by`.
+        by: String,
+        reply: Sink<Result<()>>,
     },
     /// A point in the mail: the next report names it, and so says that it
     /// holds everything mailed before.
@@ -555,6 +567,10 @@ pub struct Actor<W> {
     /// The directory each shell ran in before, by name: where a target of
     /// `-` goes back to.
     previous_cwd: BTreeMap<String, PathBuf>,
+    /// What the person has typed in this session and not sent, as the file
+    /// beside the log holds it, and the connection whose save it was.
+    draft: Draft,
+    draft_by: String,
 }
 
 /// Reloaded profile fields applied when resuming a saved session.
@@ -658,6 +674,12 @@ impl<W: Workers> Actor<W> {
 
     fn around(machine: Machine, log: Log, workers: W) -> (Self, Receiver<Mail>) {
         let (inbox, mailbox) = mailbox();
+        // What was typed and kept before this session was opened again.
+        let draft = log
+            .dir()
+            .ok()
+            .and_then(|dir| crate::draft::read(&dir))
+            .unwrap_or_default();
         let shown = Shown::of(&None, machine.deadline(), machine.runtime());
         let current_cwd = machine
             .state()
@@ -688,8 +710,21 @@ impl<W: Workers> Actor<W> {
             home,
             current_cwd,
             previous_cwd: BTreeMap::new(),
+            draft,
+            draft_by: String::new(),
         };
         (actor, mailbox)
+    }
+
+    /// The draft as every view is told it: what is typed, where the caret
+    /// is, whose save it was, and nothing of a record.
+    fn draft_event(&self) -> Event {
+        Event::Draft {
+            text: self.draft.text.clone(),
+            caret: self.draft.caret,
+            revision: self.draft.revision,
+            by: self.draft_by.clone(),
+        }
     }
 
     /// The session at a glance, with the home directory this host shows as `~`.
@@ -802,6 +837,24 @@ impl<W: Workers> Actor<W> {
 
             Mail::Warm { input, done } => self.warm(input, done, now),
 
+            Mail::Draft {
+                draft,
+                by,
+                mut reply,
+            } => {
+                let kept = self
+                    .log
+                    .dir()
+                    .and_then(|dir| crate::draft::write(&dir, &draft));
+                if kept.is_ok() {
+                    self.draft_by = by;
+                    self.draft = draft;
+                    let event = self.draft_event();
+                    self.publish(event);
+                }
+                reply.send(kept);
+            }
+
             Mail::Subscribe { after, mut view } => {
                 let catchup = match after {
                     Some(after) => self
@@ -835,6 +888,12 @@ impl<W: Workers> Actor<W> {
                 }
 
                 let mut events = vec![head];
+
+                // What the person has typed and not sent: told with what the
+                // session is, so that a client opens where they left it.
+                if !self.draft.is_empty() {
+                    events.push(self.draft_event());
+                }
 
                 events.extend(self.stream.events().into_iter().map(Event::Live));
 

@@ -17,6 +17,16 @@ pub enum Refused {
     PromptLimit,
 }
 
+/// Where a prompt given back to the draft came to stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Given {
+    /// The draft was empty, and is the text now.
+    Alone,
+    /// The draft had text: the text follows it after a blank line, as one
+    /// step of undo.
+    After,
+}
+
 /// The visible prompt rows and a viewport-relative caret; zero geometry has no caret.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Laid {
@@ -77,6 +87,11 @@ impl Composer {
         &self.text
     }
 
+    /// Where the caret is, in bytes from the beginning of the text.
+    pub fn caret(&self) -> usize {
+        self.cursor
+    }
+
     /// Whether sending would supply no text.
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
@@ -103,6 +118,31 @@ impl Composer {
         self.draft = None;
         self.reset();
         Ok(())
+    }
+
+    /// Take a whole prompt with its caret where it was left: what another
+    /// connection saved, which the person goes on from.
+    pub fn adopt(&mut self, text: String, caret: usize) -> Result<(), Refused> {
+        self.set(text)?;
+        self.cursor = motion::ceil(&self.text, caret.min(self.text.len()));
+        Ok(())
+    }
+
+    /// Give a prompt back to the draft: in an empty one it is the draft, and
+    /// where something is typed it follows a blank line as one step of undo.
+    /// It is refused as a whole where the two together are over the limit.
+    pub fn give(&mut self, text: &str) -> Result<Given, Refused> {
+        let given = if self.text.trim().is_empty() {
+            self.set(text.to_owned())?;
+            Given::Alone
+        } else {
+            let joined = format!("{}\n\n{text}", self.text);
+
+            self.replace(joined)?;
+            Given::After
+        };
+
+        Ok(given)
     }
 
     /// Replace the whole prompt as one undo step, placing its caret at the end

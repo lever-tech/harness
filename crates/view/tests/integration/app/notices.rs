@@ -76,7 +76,9 @@ fn a_key_or_paste_clears_feedback_before_its_deadline() {
 
         assert!(app.handle(occurrence, 1_001).is_empty());
         assert!(!shown(&mut app, 1_001).contains("cannot do that"));
-        assert_eq!(app.due(1_001), None);
+        // What is left due is the save of what was just typed, and not a
+        // repaint of the notice.
+        assert_eq!(app.due(1_001), Some(1_001 + lh_view::app::SAVE_MS));
     }
 }
 

@@ -88,8 +88,10 @@ fn withdraw_takes_the_newest_queued_prompt() {
     assert!(screen.contains("second queued"), "{screen}");
 }
 
+/// What waits and is taken back follows what is typed, a blank line below:
+/// nothing typed here is ever replaced under the person.
 #[test]
-fn withdraw_does_not_overwrite_a_non_empty_composer() {
+fn withdraw_follows_a_non_empty_composer() {
     let mut app = following();
     queue_input(&mut app, 0, 1, "queued text");
 
@@ -108,8 +110,17 @@ fn withdraw_does_not_overwrite_a_non_empty_composer() {
 
     let screen = text(&mut app);
     assert!(screen.contains("already typing"), "{screen}");
+    assert!(screen.contains("queued text"), "{screen}");
+    assert!(
+        screen.contains("withdrawn: added after the draft"),
+        "{screen}"
+    );
+
+    // One undo takes it back and leaves what was typed.
+    press(&mut app, control('z'));
+    let screen = text(&mut app);
+    assert!(screen.contains("already typing"), "{screen}");
     assert!(!screen.contains("queued text"), "{screen}");
-    assert!(screen.contains("withdrawn"), "{screen}");
 }
 
 #[test]

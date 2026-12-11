@@ -159,7 +159,7 @@ impl App {
                         stage.menu.clear_query();
                     }
                 }
-                _ => self.view.composer.clear(),
+                _ => self.discard(intents),
             },
 
             Action::Edit => {
@@ -172,7 +172,11 @@ impl App {
 
             Action::Stop => self.stop(intents),
 
-            Action::Quit => intents.push(Intent::Quit),
+            // What is typed goes before the client does.
+            Action::Quit => {
+                intents.extend(self.flush());
+                intents.push(Intent::Quit);
+            }
 
             Action::Escape => self.escape(intents),
 
@@ -361,6 +365,16 @@ impl App {
         }
     }
 
+    /// Clears the draft, keeping what was typed in recall as a prompt nobody
+    /// sent: a clear is not a way to lose words.
+    fn discard(&mut self, intents: &mut Vec<Intent>) {
+        let session = self.view.session.clone();
+        let typed = self.view.composer.text().to_owned();
+
+        self.view.composer.clear();
+        self.dropped(&session, typed, intents);
+    }
+
     /// Sends the draft (and any staged attachments) as a prompt, or
     /// force-sends queued prompts when both draft and attachments are empty.
     fn send(&mut self, intents: &mut Vec<Intent>) {
@@ -441,7 +455,7 @@ impl App {
         let on_transcript = self.focus() == Focus::Composer;
 
         if on_transcript && !self.view.composer.is_empty() {
-            self.view.composer.clear();
+            self.discard(intents);
             return;
         }
 

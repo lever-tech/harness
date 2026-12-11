@@ -48,14 +48,17 @@ use lh_session::{
     record::{Entry, Seq, Source},
     roster::{Attention, Brief},
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, VecDeque};
 use view::View;
 
 /// How long transient feedback stays on the screen.
 const NOTICE_MS: u64 = 6_000;
+
+/// How long after the last edit what is typed is saved to the owner: the
+/// most a client that dies, or a machine that goes, can lose. A view left
+/// for another, and a client leaving, save at once. A page holds the same
+/// bound, in its own hand.
+pub const SAVE_MS: u64 = 300;
 
 /// The window in which a second `esc` makes the rewind gesture. It is the
 /// window of the keys the surface decoded: a terminal holds a lone `esc`
@@ -357,8 +360,9 @@ pub struct App {
     connections: u64,
     /// The files a prompt can be sent with.
     along: along::Along,
-    /// The prompts written before in any session, the oldest first.
-    written: VecDeque<Arc<str>>,
+    /// The prompts written before in any session, the oldest first: those
+    /// a session took, and those dropped from a draft before one did.
+    written: VecDeque<recall::Written>,
     /// What a line was last searched for and gone to by.
     sought: String,
     /// The pointer's gesture over the history: what a press armed, what a
@@ -725,9 +729,61 @@ impl App {
             self.review = None;
         }
 
+        // What is typed and not on the owner's disk yet goes once the person
+        // stops: a client that dies, or a machine that goes, loses only the
+        // last few hundred milliseconds of it.
+        self.keep(now_ms, false, &mut intents);
+
         self.regard(now_ms, &mut intents);
         self.want(&mut intents);
         intents
+    }
+
+    /// Saves the drafts whose time is up, or every draft with text when the
+    /// person is going: nothing typed is left only in this client.
+    pub fn flush(&mut self) -> Vec<Intent> {
+        let mut intents = Vec::new();
+
+        self.keep(self.now_ms, true, &mut intents);
+        intents
+    }
+
+    /// Saves what is typed in every session held: the one on screen, and
+    /// those kept for the way back.
+    fn keep(&mut self, now_ms: u64, now: bool, intents: &mut Vec<Intent>) {
+        // With no connection there is nowhere for a draft to go: it stays
+        // whole where it is, and goes when one comes back.
+        if self.lost.is_some() && !now {
+            return;
+        }
+
+        let mut saves = Vec::new();
+
+        for view in self.views() {
+            if let Some(save) = view.save_due(now_ms, now) {
+                saves.push((view.session.clone(), save));
+            }
+        }
+
+        for (session, save) in saves {
+            self.tag += 1;
+
+            intents.push(Intent::Send(Up::Draft {
+                tag: self.tag,
+                session,
+                text: save.text,
+                caret: save.caret,
+                revision: save.revision,
+            }));
+        }
+    }
+
+    /// When a draft of any session held falls due, if one does.
+    fn draft_due(&self) -> Option<u64> {
+        std::iter::once(&self.view)
+            .chain(self.hidden.values())
+            .filter_map(|view| view.draft.due)
+            .min()
     }
 
     /// The screen at `now_ms`.
@@ -1008,6 +1064,7 @@ impl App {
             .chain(self.view.mirror.seen_due())
             .chain(self.border_due(now_ms))
             .chain(self.pointer.due)
+            .chain(self.draft_due())
             .min()
     }
 

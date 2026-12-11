@@ -5,7 +5,7 @@
 //! whether it is shown or not, so coming back asks the owner for nothing.
 use super::Intent;
 use crate::{
-    composer::Composer,
+    composer::{Composer, Given},
     error_words,
     outline::Outline,
     page::{self, Key},
@@ -19,6 +19,47 @@ use lh_session::{
     protocol::{Attached, Event, WireError},
     record::{Record, Seq},
 };
+
+/// Where a prompt given back to the draft came to stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Restored {
+    /// The draft was empty, and is the text now.
+    Alone,
+    /// The draft had text: the text follows it, a blank line between.
+    After,
+    /// The two together would be over what a prompt may hold: the text is
+    /// the person's to take from recall, and the draft is untouched.
+    Unfit,
+}
+
+/// What this client knows of the session's draft: the text the owner holds,
+/// this client's own count of its saves, and when the save of what is typed
+/// now falls due.
+///
+/// The owner holds one draft per session and the last writer wins, so a
+/// client takes another connection's draft only where nothing of its own is
+/// unsaved: what it typed while somebody else typed here is not replaced
+/// under it, and it says so instead.
+#[derive(Default)]
+pub(super) struct Drafted {
+    /// The text the owner holds, as this client last knew it: its own save,
+    /// or one it took from another connection. None before either.
+    kept: Option<String>,
+    /// This client's count of its own saves, which the owner keeps as the
+    /// draft's revision: what an answer of the owner's is matched against,
+    /// so one that overtook a later save is not taken for it.
+    revision: u64,
+    /// When the save of what is typed now falls due, once it does.
+    pub(super) due: Option<u64>,
+}
+
+/// What a save of the draft carries.
+pub(super) struct Save {
+    pub(super) text: String,
+    /// Bytes from the beginning of the text.
+    pub(super) caret: usize,
+    pub(super) revision: u64,
+}
 
 /// Side effects from applying one session `Event` that `App` handles.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -58,6 +99,8 @@ pub(super) struct View {
     /// A rewind asked for under this key, and the prompt that comes back
     /// to the draft once the session has gone back.
     pub(super) rewinding: Option<(u64, String)>,
+    /// What the owner holds of the draft, and when what is typed is saved.
+    pub(super) draft: Drafted,
     /// The warm asked for this session and not answered yet.
     pub(super) warming: Option<u64>,
     /// The queued prompts this client asked to take back.
@@ -89,6 +132,7 @@ impl View {
             composer: Composer::new(),
             deferred: BTreeMap::new(),
             rewinding: None,
+            draft: Drafted::default(),
             warming: None,
             withdrawing: BTreeSet::new(),
             stopped_run: None,
@@ -137,25 +181,24 @@ impl View {
                     let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
 
                     given.map(|given| {
-                        let text_restored = if given.text.is_empty() {
-                            false
-                        } else {
-                            self.restore(given.text)
+                        let restored = match given.text.is_empty() {
+                            true => Restored::Unfit,
+                            false => self.restore(given.text),
                         };
                         let had_files = !given.files.is_empty();
                         withdrawn_files = given.files;
-                        let restored = text_restored || had_files;
-                        let manual = given.manual;
-                        match (manual, restored) {
-                            (true, true) => "withdrawn: back in the draft".into(),
-                            (true, false) => "withdrawn".into(),
-                            (false, true) => {
-                                "not sent, the turn did not end well: back in the draft".into()
-                            }
-                            (false, false) => {
-                                "not sent, the turn did not end well: recall has it".into()
-                            }
-                        }
+                        let why = match given.manual {
+                            true => "withdrawn",
+                            false => "not sent, the turn did not end well",
+                        };
+                        let where_to = match (restored, had_files) {
+                            (Restored::Alone, _) => ": back in the draft",
+                            (Restored::After, _) => ": added after the draft",
+                            (Restored::Unfit, true) => "",
+                            (Restored::Unfit, false) => ": recall has it",
+                        };
+
+                        format!("{why}{where_to}")
                     })
                 }
                 _ => None,
@@ -170,6 +213,17 @@ impl View {
 
         let live_reply = !self.mirror.stream.is_empty();
         let recorded = page::recorded(&self.mirror, &event);
+        // What the owner says of the draft is the person's, not the
+        // session's: it is taken here, before the mirror consumes the event.
+        let drafted = match &event {
+            Event::Draft {
+                text,
+                caret,
+                revision,
+                by,
+            } => Some((text.clone(), *caret, *revision, by.clone())),
+            _ => None,
+        };
 
         let bytes = match &event {
             Event::Record { record, .. } => encoded_bytes(record),
@@ -225,6 +279,11 @@ impl View {
             _ => told,
         };
 
+        let told = match drafted {
+            Some((text, caret, revision, by)) => self.drafted(&text, caret, revision, &by, client),
+            None => told,
+        };
+
         // A later call may bear the same name: only the question still
         // standing is the one answered or put off.
         if self.mirror.question.is_none() {
@@ -253,10 +312,20 @@ impl View {
         let why = error_words(error);
 
         if let Some(sent) = self.mirror.settle(tag) {
-            if !sent.text.is_empty() {
-                self.restore(sent.text);
-            }
-            return Some((format!("not sent: {why}"), sent.files));
+            // What was refused is the person's again: the draft where there
+            // is none, and after it where something is typed, so that no
+            // word of theirs is ever taken away by a refusal.
+            let restored = match sent.text.is_empty() {
+                true => Restored::Unfit,
+                false => self.restore(sent.text),
+            };
+            let where_to = match restored {
+                Restored::Alone => "",
+                Restored::After => ": added after the draft",
+                Restored::Unfit => ": recall has it",
+            };
+
+            return Some((format!("not sent: {why}{where_to}"), sent.files));
         }
         if self.rewinding.take_if(|(asked, _)| *asked == tag).is_some() {
             return Some((format!("not done: {why}"), Vec::new()));
@@ -268,13 +337,96 @@ impl View {
         None
     }
 
-    /// Gives a prompt back to the draft, unless another was begun or it does not fit.
-    fn restore(&mut self, text: String) -> bool {
-        if self.composer.is_empty() && self.composer.set(text).is_ok() {
-            return true;
+    /// Gives a prompt back to the draft: it becomes an empty one, and where
+    /// something is already typed it follows a blank line, as one step of
+    /// undo. What the two together cannot hold is the whole of it or none:
+    /// text given back is never partly dropped.
+    fn restore(&mut self, text: String) -> Restored {
+        match self.composer.give(&text) {
+            Ok(Given::Alone) => Restored::Alone,
+            Ok(Given::After) => Restored::After,
+            Err(_) => Restored::Unfit,
+        }
+    }
+
+    /// Takes the session's draft as the owner told it, and what the person
+    /// is to read of that: its own save says what the owner holds, and one of
+    /// another connection's is taken only where nothing of this client's is
+    /// unsaved.
+    fn drafted(
+        &mut self,
+        text: &str,
+        caret: usize,
+        revision: u64,
+        by: &str,
+        client: &str,
+    ) -> Option<String> {
+        if by == client {
+            // This client's own save, come back as the owner keeps it. An
+            // answer that overtook a later save is older news than the save
+            // itself.
+            if revision >= self.draft.revision {
+                self.draft.kept = Some(text.to_owned());
+            }
+            return None;
         }
 
-        false
+        if self.unsaved() {
+            return Some("draft also changed elsewhere".into());
+        }
+
+        // What another connection typed, where nothing here was: the person
+        // goes on from where they left it.
+        if self.composer.adopt(text.to_owned(), caret).is_ok() {
+            self.draft.kept = Some(text.to_owned());
+        } else {
+            return Some("draft also changed elsewhere".into());
+        }
+
+        None
+    }
+
+    /// Whether what is typed here is not what the owner holds.
+    fn unsaved(&self) -> bool {
+        self.draft.kept.as_deref().unwrap_or("") != self.composer.text()
+    }
+
+    /// What is to be saved as the clock reads `now_ms`: nothing while what is
+    /// typed is on disk, and nothing before it falls due, unless `now` is
+    /// asked for — a view being left or a client parting has no later.
+    pub(super) fn save_due(&mut self, now_ms: u64, now: bool) -> Option<Save> {
+        if !self.unsaved() {
+            self.draft.due = None;
+            return None;
+        }
+        if !now {
+            let due = *self
+                .draft
+                .due
+                .get_or_insert(now_ms.saturating_add(super::SAVE_MS));
+
+            if now_ms < due {
+                return None;
+            }
+        }
+
+        let text = self.composer.text().to_owned();
+        let save = Save {
+            caret: self.composer.caret(),
+            revision: self.draft.revision.saturating_add(1),
+            text: text.clone(),
+        };
+
+        self.draft.revision = save.revision;
+        self.draft.kept = Some(text);
+        self.draft.due = None;
+
+        Some(save)
+    }
+
+    /// The save falls due now: the view is left, or the client is going.
+    pub(super) fn haste(&mut self) {
+        self.draft.due = Some(0);
     }
 
     fn finish_reply(&mut self, recorded: &[(Key, Key)]) {

@@ -21,7 +21,7 @@ use crate::{
 use lh_core::model::Effort;
 use lh_session::{
     client::{Mirror, Pending},
-    protocol::{Loadable, Offer, Up},
+    protocol::{Loadable, Offer, Recalled, Up},
     record::Seq,
     roster::Brief,
 };
@@ -189,7 +189,7 @@ pub struct Coordinator {
     /// The command whose choices the reply to this tag brings.
     asking: Option<(u64, &'static Command)>,
     /// The prompts written before that the last recall offered.
-    recall: Vec<String>,
+    recall: Vec<Recalled>,
     /// In-flight `Up::Warm` tag.
     warming_tag: Option<u64>,
     /// Dirty flags: only changed heavy sections are serialized into `State`.

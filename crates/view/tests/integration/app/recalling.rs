@@ -5,7 +5,10 @@ use super::*;
 /// An app whose owner recalls two prompts, the newest first.
 fn recalling() -> App {
     let mut app = following();
-    let prompts = vec!["go on".into(), "fix the\nlogin".into()];
+    let prompts = vec![
+        lh_session::protocol::Recalled::sent("go on"),
+        lh_session::protocol::Recalled::sent("fix the\nlogin"),
+    ];
 
     let recalled = Occurrence::Down(Down::Recall { tag: 1, prompts });
     assert!(app.handle(recalled, 0).is_empty());

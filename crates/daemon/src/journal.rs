@@ -20,7 +20,7 @@ use lh_host::{
     clock::Clock,
     file::{self, Directory, Open},
 };
-use lh_session::protocol::{Down, Event, Up};
+use lh_session::protocol::{Down, Event, Recalled, Up};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -173,11 +173,12 @@ impl Journal {
         }
     }
 
-    /// The prompts written before, the newest first, each once.
+    /// The prompts written before, the newest first, each once: those a
+    /// session took, and those dropped from a draft before one did.
     ///
     /// Opens a separate read-only file handle via the held directory fd so
     /// recall never contends with the write mutex held by `took`/`told`/`fault`.
-    pub fn prompts(&self) -> Vec<String> {
+    pub fn prompts(&self) -> Vec<Recalled> {
         let mut seen = BTreeSet::new();
         let mut bytes = 0;
 
@@ -186,15 +187,18 @@ impl Journal {
         let prompts = lines.filter_map(|line| match serde_json::from_slice(line) {
             Ok(Entry {
                 up: Up::Prompt { text, .. },
-            }) => Some(text),
+            }) => Some(Recalled::sent(text)),
+            Ok(Entry {
+                up: Up::Unsent { text, .. },
+            }) => Some(Recalled { text, unsent: true }),
             _ => None,
         });
 
         prompts
-            .filter(|text| seen.insert(text.clone()))
+            .filter(|prompt| seen.insert(prompt.text.clone()))
             .take(PROMPTS)
-            .take_while(|text| {
-                bytes += text.len();
+            .take_while(|prompt| {
+                bytes += prompt.text.len();
                 bytes <= BYTES
             })
             .collect()
@@ -282,6 +286,10 @@ fn looks(up: &Up) -> bool {
             | Up::Profiles { .. }
             | Up::Loadable { .. }
             | Up::Recall { .. }
+            // What is typed and not sent is kept beside its session, whole:
+            // a journal line for every pause would hold a person's draft
+            // twice, and this is not where the person's unsent text lives.
+            | Up::Draft { .. }
     )
 }
 
@@ -309,7 +317,7 @@ mod tests {
 
         // Holding the write mutex must not block `prompts()`.
         let _guard = journal.kept.as_ref().unwrap().file.lock().unwrap();
-        assert_eq!(journal.prompts(), vec!["remembered"]);
+        assert_eq!(journal.prompts(), vec![Recalled::sent("remembered")]);
     }
 
     #[test]
@@ -396,7 +404,7 @@ mod tests {
         assert!(after.ends_with(prompt_line.as_bytes()));
 
         let journal = Journal::open(&state, Clock::test(None));
-        assert_eq!(journal.prompts(), vec!["survives-cap"]);
+        assert_eq!(journal.prompts(), vec![Recalled::sent("survives-cap")]);
     }
 
     #[test]

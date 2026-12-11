@@ -314,6 +314,7 @@ fn seen(events: &Receiver<Event>) -> Vec<String> {
             Event::Record { seq, record } => format!("{seq}:{}", kind(&record)),
             Event::Live(_) => "live".into(),
             Event::Status { status, .. } => format!("status:{}", phase(&status)),
+            Event::Draft { text, .. } => format!("draft:{text}"),
             Event::Fault(error) => format!("fault:{error}"),
         })
         .collect()
