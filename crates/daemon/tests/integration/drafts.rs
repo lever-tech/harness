@@ -8,12 +8,13 @@ use lh_daemon::{
     journal::Journal,
     registry::{Post, Registry},
 };
+use lh_host::clock::Clock;
 use lh_session::protocol::{DRAFT_LIMIT, Down, Event, Up, VERSION};
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long a test waits for an answer from the owner.
@@ -38,7 +39,10 @@ impl Owner {
         let inbox = registry.inbox();
         let owner = thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
 
-        let house = House::new(String::new(), Journal::default());
+        // Recall is the journal's: an owner of a state directory with none
+        // has nothing to keep what a replaced draft says.
+        let journal = Journal::open(&dir.0, Clock::test(None));
+        let house = House::new(String::new(), journal);
         let (send, down) = channel();
         let mut connection = Connection::new(inbox.clone(), house, send.into());
 
@@ -120,26 +124,34 @@ impl Owner {
         }
     }
 
-    /// The draft told with the head of the session just followed, if one
-    /// was: the head and the draft are one burst, and the draft may be a
-    /// moment behind it on a busy machine.
+    /// The draft told with the head of the session just followed: the head
+    /// and the draft are one burst, and what comes between them is read and
+    /// passed over until the draft or the deadline. A session with no draft
+    /// tells none at all, which is read on the session's own file rather than
+    /// waited out here.
     fn held(&mut self) -> Option<(String, usize, u64, String)> {
-        // Long enough for a message the owner has already sent to arrive,
-        // short enough that a session holding no draft is not waited on.
-        const BURST: Duration = Duration::from_millis(2_000);
+        let deadline = Instant::now() + WAIT;
 
-        match self.down.recv_timeout(BURST) {
-            Ok(Down::Event {
-                event:
-                    Event::Draft {
-                        text,
-                        caret,
-                        revision,
-                        by,
-                    },
-                ..
-            }) => Some((text, caret, revision, by)),
-            _ => None,
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(down) = self.down.recv_timeout(left) else {
+                return None;
+            };
+
+            match down {
+                Down::Event {
+                    event:
+                        Event::Draft {
+                            text,
+                            caret,
+                            revision,
+                            by,
+                        },
+                    ..
+                } => return Some((text, caret, revision, by)),
+                // Another message of the same burst: the draft may follow it.
+                _ => continue,
+            }
         }
     }
 
@@ -196,7 +208,9 @@ fn a_draft_is_kept_beside_the_session_and_is_there_after_the_owner_dies() {
     let mut owner = Owner::new(Dir::new());
     let session = owner.created();
     owner.follow(&session);
-    assert_eq!(owner.held(), None, "a session nobody typed in holds none");
+    // A session nobody typed in holds none, which its directory says: the
+    // head is all that is told of it.
+    assert_eq!(owner.draft_of_text(&session), None);
 
     owner.keep(&session, "half a thought", 4, 0);
 
@@ -233,7 +247,7 @@ fn nothing_of_the_session_is_a_record_and_a_session_is_not_told_of_a_draft_it_ha
     // is told no draft.
     assert!(!draft_of(&owner, &session).exists());
     owner.follow(&session);
-    assert_eq!(owner.held(), None);
+    assert_eq!(owner.draft_of_text(&session), None);
 
     // Typing, then clearing, leaves none behind either.
     owner.keep(&session, "gone", 4, 0);
@@ -391,6 +405,50 @@ fn a_save_from_another_draft_is_answered_with_the_one_held_and_replaces_nothing(
     assert_eq!(
         owner.draft_of_text(&session).as_deref(),
         Some("mine\n\ntheirs")
+    );
+}
+
+/// A save that says nothing of the draft the owner held does not drop it: the
+/// text it replaces is kept with the prompts written before, as one nobody
+/// sent, so that the person can take it again.
+#[test]
+fn a_draft_a_save_replaces_is_kept_in_recall() {
+    let mut owner = Owner::new(Dir::new());
+    let session = owner.created();
+    owner.follow(&session);
+
+    let recall = |owner: &mut Owner| {
+        owner.connection.take(Up::Recall { tag: 41 });
+        let Down::Recall { prompts, .. } = owner.next() else {
+            panic!("recall is answered");
+        };
+
+        prompts
+    };
+
+    owner.keep(&session, "the one nobody read", 0, 0);
+    assert_eq!(owner.drafted().0, "the one nobody read");
+    assert!(recall(&mut owner).is_empty(), "nothing was replaced yet");
+
+    // A save that says nothing of it: the held text is kept first, and then
+    // the new one, and nothing a person typed is dropped to make room.
+    owner.keep(&session, "another thought", 0, 1);
+    assert_eq!(owner.drafted().0, "another thought");
+    assert_eq!(
+        recall(&mut owner),
+        [lh_session::protocol::Recalled {
+            text: "the one nobody read".into(),
+            unsent: true,
+        }]
+    );
+
+    // A save that goes on from it says nothing was replaced.
+    owner.keep(&session, "another thought, and more", 0, 2);
+    assert_eq!(owner.drafted().0, "another thought, and more");
+    assert_eq!(
+        recall(&mut owner).len(),
+        1,
+        "a continuation replaces nothing"
     );
 }
 

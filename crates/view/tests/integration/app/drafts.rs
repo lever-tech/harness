@@ -153,6 +153,27 @@ fn an_empty_draft_takes_what_the_owner_holds_and_one_with_text_keeps_its_own() {
     assert!(app.handle(Occurrence::Due, SAVE_MS * 2).is_empty());
 }
 
+/// The saves `intents` sends, with the text, caret and draft they carry.
+fn saves(intents: Vec<Intent>) -> Vec<(String, usize, u64)> {
+    intents
+        .into_iter()
+        .filter_map(|intent| match intent {
+            Intent::Send(Up::Draft {
+                text, caret, from, ..
+            }) => Some((text, caret, from)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the screen says of a session at `now`, once what was said a while
+/// ago has gone.
+fn text_at(app: &mut App, now: u64) -> String {
+    let lines: Vec<String> = app.screen(now).lines.iter().map(Line::text).collect();
+
+    lines.join("\n")
+}
+
 /// A draft the owner says it holds, as the connection says: `by` wrote it,
 /// under `revision`.
 fn save_of(text: &str, caret: usize, revision: u64, by: &str) -> Occurrence {
@@ -238,6 +259,64 @@ fn what_two_connections_typed_is_kept_by_both() {
     // One undo of the join leaves what that connection typed.
     press(&mut theirs, control('z'));
     assert_eq!(draft_rows(&mut theirs), ["theirs"]);
+}
+
+/// Two drafts are put together by their own words, so that nothing of
+/// anyone's is dropped: what is typed stands where the owner's says a part of
+/// it, the owner's is taken where it says what is typed, and the two are
+/// joined where neither says the other.
+#[test]
+fn a_draft_held_elsewhere_and_one_typed_here_meet_by_their_own_words() {
+    // What is typed begins with the owner's: the owner's is no news, what is
+    // typed stands, and it is saved from the revision named.
+    let mut app = following();
+    kind(&mut app, "mine and more");
+    assert_eq!(
+        saves(app.handle(conflict("mine", 4, 7), 0)),
+        [("mine and more".into(), 13, 7)]
+    );
+    assert_eq!(draft_rows(&mut app), ["mine and more"]);
+    assert!(
+        !text(&mut app).contains("changed elsewhere"),
+        "nothing was put anywhere"
+    );
+
+    // What the owner holds already says what is typed: it is taken whole,
+    // with the caret the owner has in it, and there is nothing to save. A key
+    // typed now lands where the owner left the caret.
+    let mut app = following();
+    kind(&mut app, "mine");
+    assert!(saves(app.handle(conflict("mine, and more", 6, 7), 0)).is_empty());
+    assert_eq!(draft_rows(&mut app), ["mine, and more"]);
+    assert!(
+        app.handle(Occurrence::Due, SAVE_MS).is_empty(),
+        "nothing to save"
+    );
+    kind(&mut app, "!");
+    assert_eq!(draft_rows(&mut app), ["mine, !and more"]);
+
+    // Neither says the other: both are kept, the owner's first, and the
+    // caret stays where it was in what the person typed.
+    let mut app = following();
+    kind(&mut app, "theirs");
+    assert_eq!(
+        saves(app.handle(conflict("mine", 4, 7), 0)),
+        [("mine\n\ntheirs".into(), 12, 7)]
+    );
+    assert_eq!(draft_rows(&mut app), ["mine", "theirs"]);
+    assert!(text(&mut app).contains("both are kept"));
+
+    // The caret is the person's own, moved down by what was put above it: a
+    // key typed now lands at the end of what they wrote, and one undo takes
+    // the whole join back with nothing of theirs lost.
+    kind(&mut app, "!");
+    assert_eq!(draft_rows(&mut app), ["mine", "theirs!"]);
+
+    let mut app = following();
+    kind(&mut app, "theirs");
+    app.handle(conflict("mine", 4, 7), 0);
+    press(&mut app, control('z'));
+    assert_eq!(draft_rows(&mut app), ["theirs"]);
 }
 
 /// A draft another connection went on from is followed here: what this client
@@ -328,11 +407,117 @@ fn a_save_the_owner_did_not_keep_is_said_and_saved_again() {
         "SCREEN {:?}",
         text(&mut app)
     );
-    assert_eq!(again.len(), 1, "{again:?}");
-    assert!(matches!(
-        &again[0],
-        Intent::Send(Up::Draft { text: sent, .. }) if sent == "nowhere yet"
-    ));
+    assert!(
+        again.is_empty(),
+        "not in the same breath: it waits before it is tried again"
+    );
+    assert!(
+        app.handle(Occurrence::Due, SAVE_MS + 999).is_empty(),
+        "not before its time"
+    );
+    assert_eq!(
+        saves(app.handle(Occurrence::Due, SAVE_MS + 1_000)),
+        [("nowhere yet".into(), 11, 0)],
+        "and again a second later"
+    );
+}
+
+/// A draft another connection replaced is taken with a word of where the one
+/// it replaced went; one it went on from is taken in silence.
+#[test]
+fn a_replaced_draft_is_taken_with_a_word_and_a_continuation_without_one() {
+    let other = "00000000000000bb";
+    let mut app = following();
+    app.handle(save_of("mine", 4, 1, other), 0);
+    assert_eq!(draft_rows(&mut app), ["mine"]);
+
+    // Another connection saved something that says nothing of what was held:
+    // the owner took the old text to recall before it took this.
+    app.handle(save_of("theirs, wholly", 0, 2, other), 0);
+    assert_eq!(draft_rows(&mut app), ["theirs, wholly"]);
+    assert!(
+        text(&mut app).contains("draft changed elsewhere; the previous one is in recall"),
+        "SCREEN {:?}",
+        text(&mut app)
+    );
+
+    // One that goes on from what is held says nothing: nothing was replaced.
+    app.handle(save_of("theirs, wholly and more", 0, 3, other), 0);
+    assert_eq!(draft_rows(&mut app), ["theirs, wholly and more"]);
+    let later = text_at(&mut app, 60_000);
+    assert!(
+        !later.contains("draft changed elsewhere"),
+        "a continuation says nothing: {later:?}"
+    );
+}
+
+/// A save the owner keeps refusing is tried again, further apart each time,
+/// and said to be here alone when it is given up — until the person types
+/// again, which is a new save of new words.
+#[test]
+fn a_save_the_owner_keeps_refusing_backs_off_and_says_the_draft_is_only_here() {
+    let mut app = following();
+    kind(&mut app, "nowhere at all");
+
+    let mut now = SAVE_MS;
+    for (attempt, wait) in [1_000u64, 2_000, 4_000, 8_000].into_iter().enumerate() {
+        let intents = app.handle(Occurrence::Due, now);
+        let tag = intents
+            .iter()
+            .find_map(|intent| match intent {
+                Intent::Send(Up::Draft { tag, .. }) => Some(*tag),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("attempt {} sends a save: {intents:?}", attempt + 1));
+
+        let answer = app.handle(
+            Occurrence::Down(Down::Failed {
+                tag,
+                error: lh_session::protocol::WireError::code("DraftUnwritable"),
+            }),
+            now,
+        );
+        assert!(answer.is_empty(), "nothing is retried in the same breath");
+        assert!(
+            saves(app.handle(Occurrence::Due, now + wait - 1)).is_empty(),
+            "not before {wait}ms have passed"
+        );
+        now += wait;
+    }
+
+    // The fifth try is the last: what the owner keeps refusing is said to be
+    // here alone rather than asked again for ever.
+    let intents = app.handle(Occurrence::Due, now);
+    let tag = intents
+        .iter()
+        .find_map(|intent| match intent {
+            Intent::Send(Up::Draft { tag, .. }) => Some(*tag),
+            _ => None,
+        })
+        .expect("the fifth save");
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag,
+            error: lh_session::protocol::WireError::code("DraftUnwritable"),
+        }),
+        now,
+    );
+    let said = text_at(&mut app, now + 1);
+    assert!(
+        said.contains("draft is kept only here"),
+        "the person is told where the draft is: {said:?}"
+    );
+    assert!(
+        saves(app.handle(Occurrence::Due, now + 600_000)).is_empty(),
+        "given up"
+    );
+
+    // Typing again is a new save of new words: it goes at once.
+    kind(&mut app, "!");
+    assert_eq!(
+        saves(app.handle(Occurrence::Due, now + SAVE_MS)),
+        [("nowhere at all!".into(), 15, 0)]
+    );
 }
 
 /// Leaving is one last save: what is typed goes before the client does.

@@ -641,9 +641,12 @@ impl Coordinator {
         let returned = self.returned.take();
         let ask = self.ask.take();
         let insert = self.insert.take();
-        let draft = self.draft.take();
-        let conflict = self.conflict.take();
-        let draft_failed = self.draft_failed.take();
+        let drafts: Vec<crate::state::DraftOut> =
+            std::mem::take(&mut self.drafts).into_values().collect();
+        let conflicts: Vec<crate::state::ConflictOut> =
+            std::mem::take(&mut self.conflicts).into_values().collect();
+        let draft_failed: Vec<String> =
+            std::mem::take(&mut self.draft_failed).into_iter().collect();
         let upload_tag = self.upload_tag.take();
         let reconnect = self.reconnect();
         let question = self.asking().map(|asking| asking.out);
@@ -658,8 +661,8 @@ impl Coordinator {
             returned: returned.as_ref(),
             ask: ask.as_ref(),
             insert: insert.as_deref(),
-            draft: draft.clone(),
-            conflict: conflict.clone(),
+            drafts: drafts.clone(),
+            conflicts: conflicts.clone(),
             draft_failed: draft_failed.clone(),
             upload_tag,
         };

@@ -49,6 +49,11 @@ pub(super) struct Drafted {
     /// twice for being unanswered, and an answer that did not keep it clears
     /// it so that it goes again.
     sent: Option<String>,
+    /// The text the owner last refused, and how many times in a row: a draft
+    /// it keeps refusing is tried again, further apart each time, and given
+    /// up on rather than asked a thousand times.
+    tried: String,
+    tries: u32,
     /// When the save of what is typed now falls due, once it does.
     pub(super) due: Option<u64>,
 }
@@ -375,6 +380,8 @@ impl View {
             self.draft.kept = text.to_owned();
             self.draft.revision = revision;
             self.draft.sent = None;
+            self.draft.tries = 0;
+            self.draft.tried.clear();
             if !self.unsaved() {
                 self.draft.due = None;
             }
@@ -389,9 +396,17 @@ impl View {
             return Some("draft also changed elsewhere".into());
         }
 
+        // What the owner held is said nowhere in what it holds now: the text
+        // that was here is in recall, because the owner does not drop what a
+        // person typed to make room for what another one did.
+        let replaced = !self.draft.kept.trim().is_empty() && !text.contains(&self.draft.kept);
+
         if self.composer.adopt(text.to_owned(), caret).is_ok() {
             self.draft.kept = text.to_owned();
             self.draft.revision = revision;
+            if replaced {
+                return Some("draft changed elsewhere; the previous one is in recall".to_owned());
+            }
         } else {
             return Some("draft also changed elsewhere".into());
         }
@@ -400,51 +415,88 @@ impl View {
     }
 
     /// The owner holds a draft this save was not written from: nothing was
-    /// replaced, and what was sent is the person's still. The two are joined,
-    /// the owner's first, as one step of the draft's undo, and saved again
-    /// from the revision the owner named.
+    /// replaced, and what was sent is the person's still.
+    ///
+    /// What the owner holds and what is typed here are put together by their
+    /// text alone, so that no word of anyone's is dropped: a draft that says
+    /// what this client typed is kept as it is, one this client's text is part
+    /// of is taken whole, and two that say different things are joined, the
+    /// owner's first, as one step of the draft's undo. Whichever it is, the
+    /// save that follows is written from the revision the owner named.
     pub(super) fn conflicted(
         &mut self,
         text: &str,
-        _caret: usize,
+        caret: usize,
         revision: u64,
         now_ms: u64,
     ) -> (Option<String>, Option<String>) {
         let held = text.to_owned();
+        let mine = self.composer.text().to_owned();
         self.draft.revision = revision;
         self.draft.sent = None;
-        self.draft.due = Some(now_ms);
+        self.draft.tries = 0;
 
-        // The same text as the owner's: there is nothing of this client's to
-        // keep that the owner does not already hold.
-        if self.composer.text() == held {
+        // The owner's is part of what is typed here, or says nothing: what is
+        // typed stands, and is saved from the draft the owner named.
+        if held.trim().is_empty() || mine.starts_with(&held) {
             self.draft.kept = held;
+            self.draft.due = Some(now_ms);
+
+            // The same text on both sides is nothing to save: the revision it
+            // was saved from is the owner's already.
+            if mine != self.draft.kept {
+                return (None, None);
+            }
             self.draft.due = None;
 
             return (None, None);
         }
 
-        match self.composer.prefix(&held) {
-            Ok(_) => {
+        // What is typed here is already in the owner's draft: there is
+        // nothing of this client's to add, and the owner's is taken whole,
+        // caret and all.
+        if held.contains(&mine) {
+            return match self.composer.adopt(held.clone(), caret) {
+                Ok(()) => {
+                    self.draft.kept = held;
+                    self.draft.due = None;
+
+                    (None, None)
+                }
+                Err(_) => {
+                    self.draft.kept = String::new();
+
+                    (
+                        Some("draft changed elsewhere: too long to take, recall has it".to_owned()),
+                        (!held.is_empty()).then_some(held),
+                    )
+                }
+            };
+        }
+
+        // Neither says what the other does: both are kept, the owner's first,
+        // a blank line between, with the caret where it was in what the
+        // person typed.
+        match self.composer.join(&held) {
+            Ok(()) => {
                 self.draft.kept = held;
+                self.draft.due = Some(now_ms);
 
-                let told = match self.composer.text() == self.draft.kept {
-                    true => None,
-                    false => Some("draft changed elsewhere: added after it".to_owned()),
-                };
-
-                (told, None)
+                (
+                    Some("draft changed elsewhere: both are kept".to_owned()),
+                    None,
+                )
             }
             // The two together are more than a draft holds: the owner's is
             // the person's to take again from recall rather than be dropped
             // with nothing said.
             Err(_) => {
-                let dropped = (!held.is_empty()).then_some(held);
                 self.draft.kept = String::new();
+                self.draft.due = Some(now_ms);
 
                 (
                     Some("draft changed elsewhere: too long to join, recall has it".to_owned()),
-                    dropped,
+                    (!held.is_empty()).then_some(held),
                 )
             }
         }
@@ -462,6 +514,13 @@ impl View {
         // Nothing new to say: what is typed is the owner's, or it is on its
         // way there and has not been answered yet.
         if !self.unsaved() || self.draft.sent.as_deref() == Some(self.composer.text()) {
+            self.draft.due = None;
+            return None;
+        }
+        // A save refused as often as a client tries is not asked again for
+        // the same words: what the person types next is a new save, and a
+        // connection come back is a new try.
+        if self.draft.tries >= super::TRIES && self.draft.tried == self.composer.text() {
             self.draft.due = None;
             return None;
         }
@@ -497,20 +556,43 @@ impl View {
     }
 
     /// What was typed and not saved falls due at once: a connection came
-    /// back, and it has a way to go now.
+    /// back, and it has a way to go now, as if it had never been refused.
     pub(super) fn resave(&mut self) {
         if self.unsaved() {
             self.draft.sent = None;
+            self.draft.tried.clear();
+            self.draft.tries = 0;
             self.haste();
         }
     }
 
-    /// A save of this session's draft was not kept: what is typed is saved
-    /// again at once, so that a draft the owner never took is not left only
-    /// here.
-    pub(super) fn unsaved_again(&mut self, now_ms: u64) {
+    /// A save of this session's draft was not kept: what is typed goes again,
+    /// further away each time, and is said to be here alone once the owner has
+    /// refused it as many times as a client tries. What the person types next
+    /// is a new save, and a connection come back is a new try.
+    pub(super) fn unsaved_again(&mut self, now_ms: u64) -> Option<String> {
+        let text = self.composer.text().to_owned();
         self.draft.sent = None;
-        self.draft.due = Some(now_ms);
+
+        if self.draft.tried != text {
+            self.draft.tried = text;
+            self.draft.tries = 0;
+        }
+        self.draft.tries = self.draft.tries.saturating_add(1);
+
+        match self.draft.tries {
+            tries if tries < super::TRIES => {
+                let backoff = super::BACKOFF_MS << (tries - 1);
+                self.draft.due = Some(now_ms.saturating_add(backoff));
+
+                None
+            }
+            _ => {
+                self.draft.due = None;
+
+                Some("draft not saved: the draft is kept only here".to_owned())
+            }
+        }
     }
 
     fn finish_reply(&mut self, recorded: &[(Key, Key)]) {

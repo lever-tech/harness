@@ -57,6 +57,13 @@ use view::View;
 /// for another, and a client leaving, save at once. A page holds the same
 /// bound, in its own hand.
 pub const SAVE_MS: u64 = 300;
+
+/// How long a save the owner refused waits before it is tried again, and how
+/// many times it is tried: twice as long each time, so that a client is not
+/// asking a thousand times a second for what the owner will not take. A page
+/// holds the same bound, in its own hand.
+pub const BACKOFF_MS: u64 = 1_000;
+pub const TRIES: u32 = 5;
 /// The window in which a second `esc` makes the rewind gesture. It is the
 /// window of the keys the surface decoded: a terminal holds a lone `esc`
 /// back for a moment of its own first, so the person's real budget is this
@@ -1446,9 +1453,13 @@ impl App {
                     .expect("the save written under this tag");
 
                 self.writing.remove(&session);
-                let told = format!("draft not saved: {}", error.summary);
+                let mut told = format!("draft not saved: {}", error.summary);
                 for view in self.views().filter(|view| view.session == session) {
-                    view.unsaved_again(now_ms);
+                    // A client tried as often as it tries says the draft is
+                    // here alone rather than that one save did not take.
+                    if let Some(still) = view.unsaved_again(now_ms) {
+                        told = still;
+                    }
                 }
 
                 if session == self.view.session {

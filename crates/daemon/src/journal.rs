@@ -26,7 +26,7 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 pub const NAME: &str = "journal.jsonl";
@@ -58,10 +58,11 @@ struct Kept {
     clock: Clock,
 }
 
-/// The journal of one owner. The default keeps nothing.
-#[derive(Default)]
+/// The journal of one owner. The default keeps nothing. A handle to it is as
+/// good as the journal itself: every line of it goes through one file.
+#[derive(Default, Clone)]
 pub struct Journal {
-    kept: Option<Kept>,
+    kept: Option<Arc<Kept>>,
 }
 
 impl Journal {
@@ -90,11 +91,11 @@ impl Journal {
     pub fn open(state: &Directory, clock: Clock) -> Self {
         let kept = state.try_clone().ok().and_then(|dir| {
             let file = dir.file(NAME, Open::Either).ok()?;
-            Some(Kept {
+            Some(Arc::new(Kept {
                 dir,
                 file: Mutex::new(file),
                 clock,
-            })
+            }))
         });
 
         Self { kept }
@@ -138,6 +139,28 @@ impl Journal {
         }
 
         keep(&kept.file, &kept.clock, client, "up", line);
+    }
+
+    /// Keeps `text` as a prompt nobody sent: one dropped from a draft before
+    /// it was sent, or one the owner holds no more because another save said
+    /// nothing of it. Nothing a person typed is dropped without a copy here.
+    pub fn unsent(&self, client: &str, session: &str, text: &str) {
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+
+        let up = Up::Unsent {
+            session: session.to_owned(),
+            text: text.to_owned(),
+        };
+        let Ok(line) = serde_json::to_vec(&up) else {
+            return;
+        };
+
+        keep(&kept.file, &kept.clock, client, "up", &line);
     }
 
     /// Keeps `down`, what `client` is told, when it says that something

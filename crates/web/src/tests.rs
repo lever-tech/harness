@@ -5003,9 +5003,9 @@ fn a_draft_is_saved_to_the_owner_and_another_connections_is_told_once() {
         },
     ));
     assert_eq!(
-        echo["draft"],
-        json!({"session": SESSION, "text": "➡ then", "caret": 1,
-               "revision": 2, "own": true}),
+        echo["drafts"],
+        json!([{"session": SESSION, "text": "➡ then", "caret": 1,
+                "revision": 2, "own": true}]),
         "its own save, answered"
     );
 
@@ -5020,16 +5020,55 @@ fn a_draft_is_saved_to_the_owner_and_another_connections_is_told_once() {
         },
     ));
     assert_eq!(
-        other["draft"],
-        json!({"session": SESSION, "text": "➡ then, and more", "caret": 1,
-               "revision": 3, "own": false}),
+        other["drafts"],
+        json!([{"session": SESSION, "text": "➡ then, and more", "caret": 1,
+                "revision": 3, "own": false}]),
         "the caret comes back in the units the page counts"
     );
 
     // Said once: the next exchange carries no draft, since a page that took
     // it has it.
     let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
-    assert_eq!(next["draft"], Value::Null);
+    assert_eq!(next["drafts"], json!([]));
+}
+
+/// The answer to this page's own save is delivered whatever the page is
+/// showing: the page that typed it may have gone on to another session, and
+/// what the owner holds is its bookkeeping, not its screen.
+#[test]
+fn the_answer_to_a_save_is_told_even_for_a_session_not_shown() {
+    let mut page = page([told("first")]);
+    let saved = page.act(json!({
+        "type": "draft",
+        "session": SESSION,
+        "text": "kept elsewhere",
+        "caret": 0,
+        "from": 0,
+    }));
+    let tag = sent(&saved, "draft")[0]["tag"].as_u64().expect("a tag");
+
+    // Another session takes the screen before the answer comes.
+    page.act(json!({"type": "select", "session": "other"}));
+    page.down(&head_of("other", 0));
+
+    let answer = page.down(&event(
+        SESSION,
+        Event::Draft {
+            text: "kept elsewhere".into(),
+            caret: 0,
+            revision: 1,
+            by: CLIENT.into(),
+        },
+    ));
+
+    assert_eq!(
+        answer["drafts"],
+        json!([{"session": SESSION, "text": "kept elsewhere", "caret": 0,
+                "revision": 1, "own": true}]),
+        "its own save, answered ({tag})"
+    );
+    let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert_eq!(next["drafts"], json!([]), "said once");
 }
 
 /// A save written from another draft is answered with the one the owner
@@ -5056,12 +5095,12 @@ fn a_save_from_another_draft_comes_back_to_be_joined() {
     // The draft held, and the revision a join is saved from: the page puts
     // its own text after it rather than over it.
     assert_eq!(
-        said["conflict"],
-        json!({"session": SESSION, "text": "➡ mine", "caret": 1, "revision": 4}),
+        said["conflicts"],
+        json!([{"session": SESSION, "text": "➡ mine", "caret": 1, "revision": 4}]),
         "the caret comes back in the units the page counts"
     );
     let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
-    assert_eq!(next["conflict"], Value::Null, "said once");
+    assert_eq!(next["conflicts"], json!([]), "said once");
 }
 
 /// A save the owner did not keep is said, and the page is told to save what
@@ -5082,7 +5121,7 @@ fn a_save_the_owner_did_not_keep_is_said_and_asked_for_again() {
         tag,
         error: lh_session::protocol::WireError::code("DraftUnwritable"),
     });
-    assert_eq!(said["draft_failed"], json!(SESSION));
+    assert_eq!(said["draft_failed"], json!([SESSION]));
     assert!(
         said["state"]["notice"]
             .as_str()
@@ -5090,7 +5129,7 @@ fn a_save_the_owner_did_not_keep_is_said_and_asked_for_again() {
         "{said}"
     );
     let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
-    assert_eq!(next["draft_failed"], Value::Null, "said once");
+    assert_eq!(next["draft_failed"], json!([]), "said once");
 }
 
 #[test]

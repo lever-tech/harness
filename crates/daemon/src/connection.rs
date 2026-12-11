@@ -651,10 +651,20 @@ impl Connection {
 
         let output = self.output.clone();
         let told = session.clone();
+        let journal = self.house.journal.clone();
+        let kept_for = session.clone();
+        let saved_by = by.clone();
         let reply = Sink::new(move |kept: Result<Save>| match kept {
             // A draft taken is answered by the `draft` every client following
             // the session is told, this one included.
-            Ok(Save::Kept) => true,
+            Ok(Save::Kept { replaced }) => {
+                // What the save said nothing of is the person's still: it is
+                // kept with the prompts written before, to be taken again.
+                if let Some(replaced) = &replaced {
+                    journal.unsent(&saved_by, &kept_for, replaced);
+                }
+                true
+            }
             // Nothing was replaced: the client joins what it sent with this,
             // and saves the two again from this revision.
             Ok(Save::Behind(held)) => {
