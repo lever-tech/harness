@@ -82,9 +82,9 @@ fn compact_phases_stay_on_the_border() {
         assert_eq!(live.phase(2000).as_deref(), expected, "{phase:?}");
         if phase == Phase::Offline {
             assert_eq!(
-                live.due(2000),
+                live.retry_due(2000),
                 None,
-                "offline phase does not animate or count down"
+                "offline phase does not count down"
             );
         }
         assert!(lines(&live, 12).is_empty(), "{phase:?}");
@@ -146,12 +146,12 @@ fn faults_and_questions() {
     }
 }
 
-/// A live phase schedules the transcript's next frame, and a waiting one
-/// schedules nothing; the border's word is the same on either frame.
+/// The border's word is the same on every frame of a phase, and none of them
+/// asks for one: the transcript's mark moves on its own clock, not this one.
 #[test]
-fn animated_phases_schedule_and_waiting_phases_do_not() {
+fn a_phase_names_itself_and_asks_for_no_frame() {
     let mut mirror = mirror(Vec::new());
-    assert_eq!(Live::new(&mirror, 0).due(5), None);
+    assert_eq!(Live::new(&mirror, 0).retry_due(5), None);
 
     for phase in [
         Phase::Queued,
@@ -163,15 +163,11 @@ fn animated_phases_schedule_and_waiting_phases_do_not() {
         let live = Live::new(&mirror, 1000);
         let current = live.phase(1030);
 
-        // The border is still on both frames: nothing animates it.
+        // The border is still on every frame: nothing animates it.
         assert_eq!(current, live.phase(1050));
         assert_eq!(current, live.phase(9000));
-        if matches!(phase, Phase::Requested | Phase::Thinking) {
-            assert_eq!(live.due(1030), Some(1050));
-            assert_eq!(live.due(u64::MAX), None);
-        } else {
-            assert_eq!(live.due(1030), None);
-        }
+        assert_eq!(live.retry_due(1030), None, "{phase:?}");
+        assert_eq!(live.retry_due(u64::MAX), None, "{phase:?}");
     }
 }
 
@@ -187,13 +183,13 @@ fn timer_boundaries() {
     mirror.status = Some(owner);
     let live = Live::new(&mirror, 1000);
 
-    assert_eq!(live.due(1000), Some(1001));
-    assert_eq!(live.due(1001), Some(2001));
+    assert_eq!(live.retry_due(1000), Some(1001));
+    assert_eq!(live.retry_due(1001), Some(2001));
     assert_eq!(live.phase(999).as_deref(), Some("retry 2 in 3s"));
     assert_eq!(live.phase(1001).as_deref(), Some("retry 2 in 2s"));
     assert_eq!(live.phase(9000).as_deref(), Some("retry 2 in 0s"));
     assert_eq!(live.phase(u64::MAX), live.phase(9000));
-    assert_eq!(live.due(9000), None);
+    assert_eq!(live.retry_due(9000), None);
 }
 
 #[test]

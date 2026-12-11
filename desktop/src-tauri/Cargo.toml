@@ -1,6 +1,11 @@
 [package]
 name = "lever-harness-desktop"
-version = "0.1.0"
+# The workspace's version, which `lh --version` extends with the source a build
+# came from (`v0.0.0+915.2f793585`, `.dirty` over changes). This package is no
+# member of that workspace and carries its own graph, so it states that number
+# here rather than one of its own: the count and the sha stay the build's, in
+# semver's metadata slot, and no bundle of this makes them its version.
+version = "0.0.0"
 edition = "2024"
 publish = false
 description = "The one window: the page `lh serve` hands out, carried in the app, talking to the person's own server as an app that paired"
