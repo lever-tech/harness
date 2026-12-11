@@ -62,6 +62,13 @@ pub trait Content<K> {
 
     /// What an open leaf shows under its header.
     fn body(&self, key: &K, width: usize) -> Vec<Self::Line>;
+
+    /// When the mark of work still going, on the block's first row laid out at
+    /// `width`, next paints something else; `None` where it paints one thing
+    /// for as long as the work goes. A client wakes for these and no oftener.
+    fn turning(&self, _key: &K, _width: usize) -> Option<u64> {
+        None
+    }
 }
 
 /// One mover per chain: of the blocks the person can see, the deepest whose
@@ -157,6 +164,9 @@ pub struct Row<K, L> {
     /// The group this block stands under: where a step out of it goes.
     parent: Option<K>,
     lines: Option<Rc<[L]>>,
+    /// For the row a moving block wears its mark on: when that mark next
+    /// paints something else.
+    turning: Option<u64>,
 }
 
 impl<K, L> Row<K, L> {
@@ -177,6 +187,12 @@ impl<K, L> Row<K, L> {
     /// The enclosing group block, if any.
     pub fn parent(&self) -> Option<&K> {
         self.parent.as_ref()
+    }
+
+    /// When this row next paints something else, where it moves at all: the
+    /// frame a client has to wake for, and the only one it has to.
+    pub fn turning(&self) -> Option<u64> {
+        self.turning
     }
 }
 
@@ -321,6 +337,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                     gutter: 0,
                     parent: None,
                     lines: Some(header.clone()),
+                    turning: None,
                 });
             }
         }
@@ -375,6 +392,12 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                 },
             };
 
+            // When the row this block moves on next paints something else: a
+            // block the person does not see moving is asked nothing.
+            let turning = mover[index]
+                .then(|| content.turning(&block.key, room))
+                .flatten();
+
             let shows_body = matches!(block.shape, Shape::Leaf { .. }) && open;
             if shows_body && lines.body.is_none() {
                 lines.body = Some(content.body(&block.key, room).into());
@@ -388,6 +411,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                     gutter: 0,
                     parent: None,
                     lines: None,
+                    turning: None,
                 });
             }
 
@@ -407,6 +431,10 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                     gutter,
                     parent,
                     lines: Some(lines.head.clone()),
+                    turning: match line {
+                        0 => turning,
+                        _ => None,
+                    },
                 });
             }
 
@@ -419,6 +447,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                         gutter,
                         parent,
                         lines: Some(body.clone()),
+                        turning: None,
                     });
                 }
             }
@@ -543,6 +572,13 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         let end = (top + self.height).min(self.rows.len());
 
         &self.rows[top..end]
+    }
+
+    /// When a row on the screen next paints something else, if one does: the
+    /// frame the client has to wake for while nothing else happens. A row
+    /// scrolled off the screen moves for nobody.
+    pub fn turning(&self) -> Option<u64> {
+        (self.screen().iter()).filter_map(Row::turning).min()
     }
 
     /// Whether the last row is kept at the bottom.
