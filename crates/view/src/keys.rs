@@ -8,6 +8,7 @@
 //! In the draft a key that is no binding is text, so only chords and named
 //! keys are bound there.
 use crate::command::{COMMANDS, Command, Focus};
+use crate::composer;
 use lh_core::error::{Error, Fact};
 use lh_front::keys::{Code, Key};
 use std::collections::BTreeMap;
@@ -119,6 +120,9 @@ pub enum Fault {
     Shadows(String, String),
     /// A bare character bound in the draft could not be typed any more.
     Untypable(String),
+    /// A chord of the draft bound to a command: the editor would stop
+    /// answering it.
+    Handled(String),
 }
 
 impl From<Fault> for Error {
@@ -135,6 +139,9 @@ impl From<Fault> for Error {
             Fault::Untypable(binding) => {
                 Error::new("UntypableKey").with(Fact::Detail("binding", binding))
             }
+            Fault::Handled(binding) => {
+                Error::new("HandledKey").with(Fact::Detail("binding", binding))
+            }
         }
     }
 }
@@ -142,6 +149,16 @@ impl From<Fault> for Error {
 /// Whether a key is a bare character, which the draft must keep for typing.
 fn typed(key: &Key) -> bool {
     matches!(key.code, Code::Char(_)) && !key.control && !key.alt
+}
+
+/// Why the draft keeps the first key of `keys` to itself: it is the draft's
+/// own text, or one of its own chords, which a binding would take from it.
+fn kept(keys: &[Key], binding: &str) -> Result<(), Fault> {
+    match keys.first() {
+        Some(key) if typed(key) => Err(Fault::Untypable(binding.into())),
+        Some(key) if composer::chord(key).is_some() => Err(Fault::Handled(binding.into())),
+        _ => Ok(()),
+    }
 }
 
 impl Keymap {
@@ -153,8 +170,8 @@ impl Keymap {
             for (focus, binding) in command.keys {
                 let keys = parse(binding).ok_or_else(|| Fault::Unreadable((*binding).into()))?;
 
-                if *focus == Focus::Composer && keys.first().is_some_and(typed) {
-                    return Err(Fault::Untypable((*binding).into()));
+                if *focus == Focus::Composer {
+                    kept(&keys, binding)?;
                 }
 
                 if bound.insert((*focus, keys), command).is_some() {
@@ -171,17 +188,17 @@ impl Keymap {
     /// The command table's keys, with `overrides` naming a key sequence for
     /// a command, or no command at all: an empty name unbinds the sequence.
     /// A sequence is bound or unbound in every focus, replacing what it
-    /// reached there; a bare character would leave the draft untypable, and
-    /// is refused. The whole map is checked as the table's is.
+    /// reached there; a bare character or a chord of the draft would leave it
+    /// untypable or unmoved, and is refused. The whole map is checked as the
+    /// table's is.
     pub fn with_overrides(overrides: &BTreeMap<String, String>) -> lh_core::error::Result<Self> {
         let mut map = Self::new()?;
 
         for (binding, name) in overrides {
             let keys = parse(binding).ok_or_else(|| Fault::Unreadable(binding.clone()))?;
 
-            if keys.first().is_some_and(typed) {
-                return Err(Fault::Untypable(binding.clone()).into());
-            }
+            // A sequence is taken in every focus, the draft's among them.
+            kept(&keys, binding)?;
 
             let command = match name.is_empty() {
                 true => None,
@@ -338,8 +355,8 @@ mod tests {
     #[test]
     fn a_sequence_that_shadows_another_is_refused() {
         let error = match Keymap::with_overrides(&overrides(&[
-            ("ctrl+b", "timeline"),
-            ("ctrl+b ctrl+b", "stop"),
+            ("ctrl+x", "timeline"),
+            ("ctrl+x ctrl+x", "stop"),
         ])) {
             Ok(_) => panic!("a shadowed sequence was taken"),
             Err(error) => error,
@@ -347,7 +364,7 @@ mod tests {
 
         assert_eq!(error.name(), "ShadowedKey");
         assert!(
-            error.report(false).contains("ctrl+b then ctrl+b ctrl+b"),
+            error.report(false).contains("ctrl+x then ctrl+x ctrl+x"),
             "{}",
             error.report(false)
         );
@@ -371,7 +388,7 @@ mod tests {
         );
 
         let map = Keymap::with_overrides(&overrides(&[
-            ("ctrl+b s", "stop"),
+            ("alt+x s", "stop"),
             ("alt+g g", "timeline"),
             ("alt+space", "help"),
             ("alt+S", "sessions"),
@@ -380,7 +397,7 @@ mod tests {
 
         let mut pending = Pending::default();
         assert!(matches!(
-            map.press(&mut pending, Focus::Composer, Key::control('b'), 0),
+            map.press(&mut pending, Focus::Composer, alt('x'), 0),
             Press::More
         ));
         assert!(matches!(
@@ -428,11 +445,54 @@ mod tests {
             assert_eq!(error.name(), "InvalidKey", "{binding:?}");
         }
 
-        // Ctrl-J is distinct from Enter in the decoder and remains bindable.
-        let map = Keymap::with_overrides(&overrides(&[("ctrl+j", "stop")])).unwrap();
-        assert_eq!(
-            ran(&map, Focus::Composer, Key::control('j')),
-            Some(Action::Stop)
-        );
+        // Ctrl-J is distinct from Enter in the decoder, and is the draft's
+        // own: it breaks the line there, and a binding may not take it.
+        assert!(parse("ctrl+j").is_some());
+        let error = match Keymap::with_overrides(&overrides(&[("ctrl+j", "stop")])) {
+            Ok(_) => panic!("a chord of the draft was taken"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.name(), "HandledKey");
+    }
+
+    #[test]
+    fn a_chord_of_the_draft_is_refused_where_the_draft_answers_it() {
+        for binding in [
+            "alt+b",
+            "alt+f",
+            "alt+d",
+            "alt+backspace",
+            "alt+enter",
+            "alt+left",
+            "alt+right",
+            "ctrl+a",
+            "ctrl+e",
+            "ctrl+k",
+            "ctrl+w",
+            "ctrl+y",
+            "ctrl+z",
+            "ctrl+_",
+            "ctrl+n",
+            "ctrl+j",
+            "ctrl+left",
+            "ctrl+right",
+        ] {
+            let error = match Keymap::with_overrides(&overrides(&[(binding, "stop")])) {
+                Ok(_) => panic!("{binding:?} was taken"),
+                Err(error) => error,
+            };
+
+            assert_eq!(error.name(), "HandledKey", "{binding:?}");
+        }
+
+        // A chord the draft does not answer is a binding as any other, and
+        // so is the second key of a sequence.
+        for binding in ["alt+x", "ctrl+x", "alt+g ctrl+k"] {
+            assert!(
+                Keymap::with_overrides(&overrides(&[(binding, "stop")])).is_ok(),
+                "{binding:?}"
+            );
+        }
     }
 }

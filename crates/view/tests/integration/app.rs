@@ -268,6 +268,13 @@ fn control(ch: char) -> Key {
     }
 }
 
+fn alt(ch: char) -> Key {
+    Key {
+        alt: true,
+        ..char(ch)
+    }
+}
+
 /// The next session that needs the person.
 fn next_waiting() -> Key {
     Key::parse("alt+.").unwrap()

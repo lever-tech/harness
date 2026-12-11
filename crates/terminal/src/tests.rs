@@ -136,13 +136,24 @@ fn alt_bracket_waits_for_a_sequence_and_another_character_is_alt() {
         "and flushed, it is no key either"
     );
 
-    assert_eq!(
-        decode(b"\x1b."),
-        vec![Input::Key(Key {
+    // The two keys the sessions step with, in every form a terminal sends a
+    // character with Alt held: the legacy pair, kitty's `CSI CODE;MOD u`, and
+    // xterm's modifyOtherKeys `CSI 27;MOD;CODE~`.
+    for (bytes, ch) in [
+        (b"\x1b,".as_slice(), ','),
+        (b"\x1b.", '.'),
+        (b"\x1b[44;3u", ','),
+        (b"\x1b[46;3u", '.'),
+        (b"\x1b[27;3;44~", ','),
+        (b"\x1b[27;3;46~", '.'),
+    ] {
+        let expected = Key {
             alt: true,
-            ..Key::new(Code::Char('.'))
-        })]
-    );
+            ..Key::new(Code::Char(ch))
+        };
+
+        assert_eq!(decode(bytes), vec![Input::Key(expected)], "{bytes:?}");
+    }
 }
 
 /// Kitty's event types say a key is held rather than pressed anew, and a key

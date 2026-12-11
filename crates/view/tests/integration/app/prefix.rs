@@ -156,3 +156,32 @@ fn the_help_menu_lists_a_sequence_as_the_keys_that_reach_it() {
         );
     }
 }
+
+#[test]
+fn a_lost_connection_ends_a_sequence_and_is_said_in_its_place() {
+    let mut app = following();
+    press_at(&mut app, key("alt+g"), 1_000);
+
+    // The connection goes: what waited is put down, and the slot says what
+    // matters more than half a key.
+    app.handle(Occurrence::Lost(None), 1_100);
+
+    let said = border_at(&mut app, 1_100);
+    assert!(said.contains("the connection to lh is gone"), "{said:?}");
+    assert!(!said.contains("alt+g"), "{said:?}");
+
+    // Its second letter is a key of the draft again, and runs nothing.
+    assert!(press_at(&mut app, char('t'), 1_200).is_empty());
+
+    // A sequence begun while it is gone waits its time and goes in silence:
+    // the slot is the problem's, not a half-key's.
+    press_at(&mut app, key("alt+g"), 2_000);
+
+    let said = border_at(&mut app, 2_100);
+    assert!(said.contains("the connection to lh is gone"), "{said:?}");
+    assert!(!said.contains("alt+g …"), "{said:?}");
+
+    let said = border_at(&mut app, 2_000 + PENDING_MS);
+    assert!(said.contains("the connection to lh is gone"), "{said:?}");
+    assert!(!said.contains("no command"), "{said:?}");
+}

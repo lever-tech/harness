@@ -1048,7 +1048,8 @@ impl App {
     }
 
     /// Drops a notice once its time is up, and a sequence whose next key
-    /// waited too long: what was pressed reaches nothing, and says so.
+    /// waited too long: what was pressed reaches nothing, and says so — where
+    /// no problem stands in the slot, which a half-key is not worth covering.
     fn expire(&mut self, now_ms: u64) {
         if self.notice_until.is_some_and(|until| now_ms >= until) {
             self.notice = None;
@@ -1059,24 +1060,26 @@ impl App {
             let said = self.pending.said();
 
             self.pending.clear();
-            self.tell(format!("{said}: no command"));
-            self.notice_until = Some(now_ms.saturating_add(notice::NOTICE_MS));
+
+            if self.lost.is_none() {
+                self.tell(format!("{said}: no command"));
+                self.notice_until = Some(now_ms.saturating_add(notice::NOTICE_MS));
+            }
         }
     }
 
-    /// What the status slot says, and how it reads: the keys of a sequence
-    /// that waits for its next one, a notice while it is live, and
-    /// otherwise a problem that is not resolved yet. Nothing where none is.
+    /// What the status slot says, and how it reads: a notice while it is
+    /// live, a problem that is not resolved yet, and otherwise the keys of a
+    /// sequence that waits for its next one. Nothing where none is.
     fn saying(&self) -> Option<(notice::Severity, Cow<'_, str>)> {
-        if !self.pending.is_empty() {
-            let keys = self.pending.said();
-
-            return Some((notice::Severity::Info, Cow::Owned(format!("{keys} …"))));
-        }
-
         match (&self.notice, &self.lost) {
             (Some(notice), _) => Some((notice.severity, Cow::Borrowed(notice.text.as_str()))),
             (None, Some(lost)) => Some((notice::Severity::Problem, Cow::Borrowed(lost.as_str()))),
+            (None, None) if !self.pending.is_empty() => {
+                let keys = self.pending.said();
+
+                Some((notice::Severity::Info, Cow::Owned(format!("{keys} …"))))
+            }
             (None, None) => None,
         }
     }
