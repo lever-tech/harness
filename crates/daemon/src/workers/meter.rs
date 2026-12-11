@@ -34,6 +34,9 @@ pub struct MeterSnapshot {
     /// The whole spend in the one form every surface shows, an estimate named
     /// as one, and empty for a plan.
     pub cost: String,
+    /// How much of the plan's rate windows is used, as a border says it, and
+    /// empty where the provider says nothing or every window has reset.
+    pub limits: String,
 }
 
 #[derive(Serialize)]
@@ -52,6 +55,7 @@ struct MeterData<'a> {
     output_tokens: u64,
     cost_usd: Option<f64>,
     cost: String,
+    limits: &'a str,
     elapsed_ms: u64,
     cwd: String,
 }
@@ -102,6 +106,7 @@ pub(super) fn append(
         output_tokens: snap.output_tokens,
         cost_usd: snap.cost_usd,
         cost: snap.cost.clone(),
+        limits: &snap.limits,
         elapsed_ms,
         cwd: cwd_text,
     };
@@ -195,6 +200,9 @@ fn expand_template(template: &str, data: &MeterData<'_>) -> String {
             // one that writes `{cost}` both read right.
             "cost_usd" => Some(cost_usd),
             "cost" => Some(&data.cost),
+            // What a border says of the plan's windows, and nothing at all
+            // where there is nothing to say.
+            "limits" => Some(data.limits),
             "elapsed_ms" => Some(&elapsed_ms),
             "cwd" => Some(&data.cwd),
             _ => None,
@@ -304,16 +312,17 @@ mod tests {
             output_tokens: 1500,
             cost_usd: Some(0.05),
             cost: "$0.05".into(),
+            limits: "5h 37% · 7d 12%",
             elapsed_ms: 250,
             cwd: "/tmp".into(),
         };
         let rendered = expand_template(
-            "[meter] {tool} #{calls} turn {turn} ctx {context_tokens}/{context_window} ({context_pct}%) {cost} ${cost_usd} {unknown}",
+            "[meter] {tool} #{calls} turn {turn} ctx {context_tokens}/{context_window} ({context_pct}%) {cost} ${cost_usd} [{limits}] {unknown}",
             &data,
         );
         assert_eq!(
             rendered,
-            "[meter] shell #7 turn 3 ctx 5000/10000 (50%) $0.05 $0.0500 {unknown}"
+            "[meter] shell #7 turn 3 ctx 5000/10000 (50%) $0.05 $0.0500 [5h 37% · 7d 12%] {unknown}"
         );
     }
 
@@ -334,6 +343,7 @@ mod tests {
             cached_tokens: 50,
             output_tokens: 30,
             cost_usd: Some(0.01),
+            limits: "",
             cost: "$0.01".into(),
             elapsed_ms: 12,
             cwd: "/tmp".into(),

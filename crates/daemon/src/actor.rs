@@ -1409,6 +1409,10 @@ impl<W: Workers> Actor<W> {
                             output_tokens: glance.usage.completion,
                             cost_usd: glance.usage.cost_number(),
                             cost: glance.usage.money().unwrap_or_default(),
+                            limits: self
+                                .limits()
+                                .and_then(|limits| limits.line(now.wall.millis()))
+                                .unwrap_or_default(),
                         });
                     self.workers.run(*request, self.inbox.clone());
                 }
@@ -1446,17 +1450,24 @@ impl<W: Workers> Actor<W> {
         Ok(())
     }
 
-    /// What a view is told of the runtime, with what the provider says of its
-    /// plan's windows where the session still runs at that provider.
-    fn runtime(&self) -> Runtime {
-        let mut runtime = self.machine.runtime();
+    /// What the provider last said of its plan's windows, where it is still
+    /// the provider this session's frame names.
+    fn limits(&self) -> Option<lh_core::limits::Limits> {
         let endpoint = self.machine.state().frame().map(|frame| &frame.endpoint);
         let latest = self
             .latest
             .as_ref()
-            .filter(|latest| endpoint == Some(&latest.endpoint));
+            .filter(|latest| endpoint == Some(&latest.endpoint))?;
 
-        runtime.limits = latest.map(|latest| latest.reading.clone());
+        Some(latest.reading.clone())
+    }
+
+    /// What a view is told of the runtime, with what the provider says of its
+    /// plan's windows where the session still runs at that provider.
+    fn runtime(&self) -> Runtime {
+        let mut runtime = self.machine.runtime();
+
+        runtime.limits = self.limits();
 
         runtime
     }
