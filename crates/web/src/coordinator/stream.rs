@@ -6,7 +6,7 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello, actions::page_at};
+use super::{Connection, Coordinator, Hello, actions::page_at, commands::GOING_BACK};
 use crate::{
     blocks::name,
     state::{ConflictOut, DraftOut, Returned},
@@ -203,17 +203,24 @@ impl Coordinator {
             && self
                 .rewinding
                 .as_ref()
-                .is_some_and(|(asked, at, _)| asked == &session && *at == to)
-            && let Some((_, _, text)) = self.rewinding.take()
-            && !text.is_empty()
+                .is_some_and(|(_, asked, at, _)| asked == &session && *at == to)
+            && let Some((_, _, _, text)) = self.rewinding.take()
         {
-            let recalled = self.recall.iter().any(|held| held.text == text);
-            returned = Some(Returned {
-                session: session.clone(),
-                text,
-                why: "rewound",
-                recalled: Some(recalled),
-            });
+            // What the page said of the jump is the log's to say now.
+            if self.notice.as_deref() == Some(GOING_BACK) {
+                self.notice = None;
+            }
+            // A jump before a call leaves the draft alone: what it puts in the
+            // person's hands is a prompt's, and a call's is nothing.
+            if !text.is_empty() {
+                let recalled = self.recall.iter().any(|held| held.text == text);
+                returned = Some(Returned {
+                    session: session.clone(),
+                    text,
+                    why: "rewound",
+                    recalled: Some(recalled),
+                });
+            }
         }
 
         let recorded = if is_selected {
