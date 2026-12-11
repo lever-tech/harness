@@ -157,6 +157,25 @@ impl Default for Theme {
                 ..plain
             },
         );
+        // The shine of work still going: a header's words left dim, an edge
+        // either side of a crown at full brightness. Bright black through
+        // white to bright white is in every terminal's first sixteen, and a
+        // terminal shown no color at all is left with dim, plain and bold.
+        theme.set(
+            Style::ShineBase,
+            Look {
+                dim: true,
+                ..Look::fg(8)
+            },
+        );
+        theme.set(Style::ShineEdge, Look::fg(7));
+        theme.set(
+            Style::ShineCore,
+            Look {
+                bold: true,
+                ..Look::fg(15)
+            },
+        );
         theme
     }
 }
