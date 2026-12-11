@@ -788,11 +788,18 @@ impl Machine {
         self.append(Record::Withdrawn { inputs })
     }
 
-    /// Starts a prompt-driven turn and enters its request loop.
+    /// Starts a turn and enters its loop: where the context ends with the
+    /// calls a reply made and their results are still to come, they run
+    /// first, and the request that follows reads what they said.
     fn begin(&mut self, now: Now) -> Result<()> {
         self.start_turn(now)?;
 
-        self.step(now)
+        let pending = self.state.pending_calls();
+        if pending.is_empty() {
+            return self.step(now);
+        }
+
+        self.calls(pending, Vec::new(), now)
     }
 
     /// Says in the conversation what it works with, where it does not say
