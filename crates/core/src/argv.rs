@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Bytes of a shell's whole text, as a session record keeps it.
 pub const LAUNCHER_LIMIT: usize = 4096;
@@ -175,12 +175,13 @@ pub struct Shell {
 }
 impl Shell {
     /// The shell as one row shows it: its launcher's line, then the directory
-    /// it runs in and what reads the command.
-    pub fn display(&self) -> String {
+    /// it runs in and what reads the command. `home` is the directory the host
+    /// that runs it calls home, shown as `~`.
+    pub fn display(&self, home: Option<&Path>) -> String {
         let mut line = self.launcher.line();
 
         if let Some(cwd) = &self.cwd {
-            line.push_str(&format!(" (cwd: {})", cwd.display()));
+            line.push_str(&format!(" (cwd: {})", crate::path::shown(cwd, home)));
         }
         if self.input == InputMode::Stdin {
             line.push_str(" (stdin)");
@@ -421,18 +422,22 @@ mod tests {
             shell
         };
 
-        assert_eq!(shell(None, InputMode::Arg).display(), "/bin/bash -c");
+        assert_eq!(shell(None, InputMode::Arg).display(None), "/bin/bash -c");
         assert_eq!(
-            shell(Some("/srv"), InputMode::Arg).display(),
+            shell(Some("/srv"), InputMode::Arg).display(None),
             "/bin/bash -c (cwd: /srv)"
         );
         assert_eq!(
-            shell(None, InputMode::Stdin).display(),
+            shell(None, InputMode::Stdin).display(None),
             "/bin/bash -c (stdin)"
         );
         assert_eq!(
-            shell(Some("/srv/a b"), InputMode::Stdin).display(),
+            shell(Some("/srv/a b"), InputMode::Stdin).display(None),
             "/bin/bash -c (cwd: /srv/a b) (stdin)"
+        );
+        assert_eq!(
+            shell(Some("/home/user/a"), InputMode::Arg).display(Some(Path::new("/home/user"))),
+            "/bin/bash -c (cwd: ~/a)"
         );
     }
 

@@ -16,7 +16,7 @@ use crate::{
         SettingOut, SettingsOut, ShellOut, State,
     },
 };
-use lh_core::{argv::Shell, conversation::Call, model::Effort, status::Phase, value::Load};
+use lh_core::{conversation::Call, model::Effort, status::Phase, value::Load};
 use lh_session::{
     approvals::relative_child,
     client::Mirror,
@@ -793,13 +793,15 @@ fn token(parts: &[&str]) -> String {
 fn shell_rows(mirror: &Mirror) -> Vec<ShellOut> {
     let glance = &mirror.glance;
     let shells = lh_view::effective_shells(mirror);
+    let home = glance.home.as_deref();
 
     shells
         .iter()
         .map(|shell| {
             let was = (glance.shells.iter()).find(|was| was.name == shell.name);
-            let now = was.map_or_else(|| shell.display(), Shell::display);
-            let next = (now != shell.display()).then(|| shell.display());
+            let staged = shell.display(home);
+            let now = was.map_or_else(|| staged.clone(), |was| was.display(home));
+            let next = (now != staged).then_some(staged);
 
             ShellOut {
                 name: shell.name.clone(),

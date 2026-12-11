@@ -116,8 +116,9 @@ fn shells(glance: &Glance, width: usize) -> String {
         return "no shells".into();
     }
 
+    let home = glance.home.as_deref();
     if let [only] = shells {
-        let vars = crate::shell_vars(only);
+        let vars = crate::shell_vars(only, home);
         if vars.is_empty() {
             return only.name.clone();
         }
@@ -127,7 +128,7 @@ fn shells(glance: &Glance, width: usize) -> String {
     let parts: Vec<String> = shells
         .iter()
         .map(|shell| {
-            let vars = crate::shell_vars(shell);
+            let vars = crate::shell_vars(shell, home);
             if vars.is_empty() {
                 shell.name.clone()
             } else {

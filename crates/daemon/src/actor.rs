@@ -547,6 +547,9 @@ pub struct Actor<W> {
     told: (Seq, Option<At>, Option<String>, usize, u64),
     mark: u64,
     fault: Option<String>,
+    /// The home directory of this host, which a view shows as `~`: a view
+    /// reads no environment, so a glance carries it.
+    home: Option<PathBuf>,
     /// The directory each shell currently runs in, by name.
     current_cwd: BTreeMap<String, PathBuf>,
     /// The directory each shell ran in before, by name: where a target of
@@ -662,6 +665,9 @@ impl<W: Workers> Actor<W> {
             .iter()
             .filter_map(|shell| shell.cwd.clone().map(|cwd| (shell.name.clone(), cwd)))
             .collect();
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute());
 
         let actor = Self {
             machine,
@@ -679,10 +685,19 @@ impl<W: Workers> Actor<W> {
             told: (0, None, None, 0, 0),
             mark: 0,
             fault: None,
+            home,
             current_cwd,
             previous_cwd: BTreeMap::new(),
         };
         (actor, mailbox)
+    }
+
+    /// The session at a glance, with the home directory this host shows as `~`.
+    fn glance(&self) -> Glance {
+        let mut glance = self.machine.state().glance().clone();
+        glance.home.clone_from(&self.home);
+
+        glance
     }
 
     /// Names this session: a `Head`'s catchup must fit one line that carries the name.
@@ -806,7 +821,7 @@ impl<W: Workers> Actor<W> {
                 };
                 let mut head = Event::Head {
                     next: self.log.len(),
-                    glance: Box::new(self.machine.state().glance().clone()),
+                    glance: Box::new(self.glance()),
                     status: self.machine.status(now.at),
                     runtime: self.machine.runtime(),
                     catchup,
@@ -1310,7 +1325,7 @@ impl<W: Workers> Actor<W> {
         let state = self.machine.state();
 
         watcher(Report {
-            glance: state.glance().clone(),
+            glance: self.glance(),
             context_tokens: self.machine.compaction_threshold(),
             context_used: self.machine.compaction_context(),
             phase,
