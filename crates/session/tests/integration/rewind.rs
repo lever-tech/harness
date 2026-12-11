@@ -3,9 +3,11 @@ use super::common::*;
 use lh_core::conversation::Status;
 use lh_session::{
     fold::State,
+    history::History,
     machine::{Effect, Input},
     record::{Record, Seq},
 };
+use std::sync::Arc;
 
 fn rewind(session: &mut Session, to: Seq) {
     session.feed(Input::Rewind { to });
@@ -90,6 +92,66 @@ fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
     assert!(session.machine.state().context().is_empty());
     assert!(session.machine.state().note().is_some());
     assert!(State::replay(&session.log).is_ok());
+}
+
+/// The records of `session`, as a history folds them.
+fn folded(session: &Session) -> History {
+    let records = (session.log.iter()).cloned().map(Arc::new).collect::<Vec<_>>();
+
+    History::of(0, &records)
+}
+
+#[test]
+fn going_to_where_a_branch_ended_restores_its_context() {
+    let mut session = talked();
+    let two = at(&session, "two");
+
+    // Back to before the second prompt: the branch it leaves ended where the
+    // answer to it did.
+    rewind(&mut session, two - 1);
+    assert_eq!(context(&session), ["one", "first"]);
+
+    let history = folded(&session);
+    let points = history.timeline().points();
+    let ended = points.last().filter(|point| point.prompt.is_none());
+    let ended = ended.expect("the branch the rewind left has an end");
+    let (to, parent) = (ended.to, ended.parent);
+
+    // It hangs under the prompt whose branch it ends.
+    let under = parent.map(|parent| &points[parent]);
+    assert_eq!(under.and_then(|point| point.prompt.as_deref()), Some("two"));
+
+    // Going there restores exactly what that branch's last request sent.
+    rewind(&mut session, to);
+    assert_eq!(context(&session), ["one", "first", "two", "second"]);
+    assert!(State::replay(&session.log).is_ok());
+
+    // Every point of the timeline is a context a request could send, and the
+    // one the conversation stands at is the one it went to.
+    for point in folded(&session).timeline().points() {
+        assert!(
+            session.machine.state().context_at(point.to).is_some(),
+            "record {} names no context",
+            point.to
+        );
+    }
+    let history = folded(&session);
+    let current = history.timeline().current().expect("a point is current");
+    assert_eq!(history.timeline().points()[current].prompt, None);
+}
+
+#[test]
+fn to_before_a_prompt_the_context_is_what_it_was_before_it() {
+    let mut session = talked();
+    let (one, two) = (at(&session, "one"), at(&session, "two"));
+
+    for (prompt, text, before) in [
+        (two, "two", vec!["one".to_owned(), "first".into()]),
+        (one, "one", Vec::new()),
+    ] {
+        rewind(&mut session, prompt - 1);
+        assert_eq!(context(&session), before, "{text}");
+    }
 }
 
 #[test]

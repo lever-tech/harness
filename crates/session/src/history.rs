@@ -2,9 +2,10 @@
 //! What lh tells the model of what the session works with (a note) is the
 //! model's, and is no node.
 //!
-//! No record removes anything from it. An edit or a rewind changes what the
-//! model is sent; here each is one more node, and what it left behind stays
-//! where it was (an edit) or folds under it (a rewind).
+//! No record removes anything from it but a rewind: an edit is one more node,
+//! and a rewind takes the conversation back to what it was, so what it left
+//! behind is no longer drawn. Where it went is the timeline's to say
+//! ([`Timeline`]).
 //!
 //! A view holds a window of the log that ends at its head, and pages
 //! backwards. The tree begins at the window's first `started` record: what
@@ -41,7 +42,6 @@ pub enum Part {
     Call(u32),
     Failure,
     Edit,
-    Rewind,
 }
 
 pub struct Node {
@@ -69,11 +69,6 @@ pub enum Kind {
     Failure(Tried),
     /// The context was made anew. What it left out stays above.
     Edit(Edited),
-    /// The context went back to what it was after record `to`. Its children
-    /// are what was said and done after that, which the model no longer sees.
-    Rewind {
-        to: Seq,
-    },
 }
 
 /// A record held where it lies, read as the one thing it is known to carry.
@@ -163,8 +158,167 @@ pub enum End {
     /// It runs, or its owner died in it and has not been back.
     Open,
     Done(Done),
-    /// A rewind took the rest: the turn's end is under that rewind.
+    /// A rewind took the rest: the turn was not over before the point the
+    /// conversation went back to, so its end is not what the conversation shows.
     Cut,
+}
+
+/// One state of the conversation a person can stand at again: before a
+/// prompt, or where a branch a rewind left ended.
+pub struct Point {
+    /// The record whose context going there restores.
+    pub to: Seq,
+    /// What the person wrote, where a prompt stands here: what comes back to
+    /// the draft.
+    pub prompt: Option<String>,
+    /// The point it hangs under: the state a prompt was sent from, or the
+    /// prompt whose branch ends here.
+    pub parent: Option<usize>,
+    /// How far beneath its root it stands, in a tree of them.
+    pub depth: usize,
+    /// The record whose context it stands at: prompts sent from one state
+    /// share it, and a state no point stands at is between two of them.
+    origin: Option<Seq>,
+}
+
+/// The points the conversation can be taken back to, as the tree they make: a
+/// prompt hangs under the state it was sent from, and the end of a branch a
+/// rewind left under the last prompt of it.
+///
+/// Every branch opens from a state on the path the conversation is on: the
+/// points of it are the ones that path reaches.
+pub struct Timeline {
+    points: Vec<Point>,
+    /// The points on the way to the one the conversation stands at, root
+    /// first: the last of them is that one.
+    path: Vec<usize>,
+    /// The record whose context the conversation is in now.
+    origin: Option<Seq>,
+    /// The context each record that changed it left, by its number: a message
+    /// or an edit is its own, and a rewind is the one it went back to.
+    origins: Vec<(Seq, Option<Seq>)>,
+}
+
+impl Timeline {
+    fn new() -> Self {
+        Self {
+            points: Vec::new(),
+            path: Vec::new(),
+            origin: None,
+            origins: Vec::new(),
+        }
+    }
+
+    /// Every point, in the order the log made them: one before whatever
+    /// hangs under it.
+    pub fn points(&self) -> &[Point] {
+        &self.points
+    }
+
+    /// The point the conversation stands at, if a prompt came before.
+    pub fn current(&self) -> Option<usize> {
+        self.path.last().copied()
+    }
+
+    /// A prompt the model got: a point before it, hung where it was sent
+    /// from.
+    fn asked(&mut self, seq: Seq, message: &Message) {
+        let parent = self.under(self.origin);
+        let written = message.content.as_deref().unwrap_or_default();
+        let point = Point {
+            to: seq.saturating_sub(1),
+            prompt: Some(Message::written(written, message.own).to_owned()),
+            parent,
+            depth: self.depth(parent),
+            origin: self.origin,
+        };
+
+        self.points.push(point);
+        self.path.push(self.points.len() - 1);
+        self.changed(seq);
+    }
+
+    /// The context grew by a message that is no prompt, or by an edit: no
+    /// point stands at it.
+    fn changed(&mut self, seq: Seq) {
+        self.origin = Some(seq);
+        self.origins.push((seq, self.origin));
+    }
+
+    /// The context went back to what it was at record `to`: where the
+    /// conversation leaves is a point, unless nothing stands there already,
+    /// and the path is the one to where it went.
+    fn rewound(&mut self, seq: Seq, to: Seq) {
+        let origin = self.origin_at(to);
+        let stands = self.points.iter().any(|point| point.origin == self.origin);
+
+        // A state that is some point's already needs no point of its own:
+        // going back to it is going back to that one.
+        if !stands {
+            let parent = self.under(self.origin);
+            self.points.push(Point {
+                to: seq.saturating_sub(1),
+                prompt: None,
+                parent,
+                depth: self.depth(parent),
+                origin: self.origin,
+            });
+        }
+
+        self.origin = origin;
+        self.origins.push((seq, origin));
+
+        match self.points.iter().position(|point| point.to == to) {
+            Some(index) => self.path = self.chain(index),
+            // A point the log does not name exactly: the path is what stands
+            // before the state the rewind went to.
+            None => {
+                while let Some(last) = self.path.last().copied() {
+                    if self.points[last].origin <= origin {
+                        break;
+                    }
+                    self.path.pop();
+                }
+            }
+        }
+    }
+
+    /// The point a state hangs under: the deepest on the path whose context
+    /// stands before it.
+    fn under(&self, origin: Option<Seq>) -> Option<usize> {
+        let last = self.path.last().copied()?;
+
+        match self.points[last].origin < origin {
+            true => Some(last),
+            false => self.points[last].parent,
+        }
+    }
+
+    fn depth(&self, parent: Option<usize>) -> usize {
+        parent.map_or(0, |parent| self.points[parent].depth + 1)
+    }
+
+    /// The points from the root to `index`, in that order.
+    fn chain(&self, index: usize) -> Vec<usize> {
+        let mut chain = vec![index];
+        let mut at = index;
+
+        while let Some(parent) = self.points[at].parent {
+            chain.push(parent);
+            at = parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// The record whose context record `to` carries.
+    fn origin_at(&self, to: Seq) -> Option<Seq> {
+        let changed = self.origins.partition_point(|(seq, _)| *seq <= to);
+
+        self.origins
+            .get(changed.checked_sub(1)?)
+            .and_then(|(_, origin)| *origin)
+    }
 }
 
 pub struct Called {
@@ -220,8 +374,8 @@ pub struct History {
     whole: bool,
     /// The last node is a turn that has not ended.
     open: bool,
-    /// The last completion this window could attach to its turn.
-    last_done: Option<(Seq, Id)>,
+    /// The end of every turn in the fold, in the order their `done` came.
+    dones: Vec<(Seq, Id)>,
     /// Tokens of the context as the last request measured it.
     measured: Option<u64>,
     /// An edit no request has measured yet.
@@ -229,6 +383,8 @@ pub struct History {
     last_attempt: Option<(Id, u32, Purpose)>,
     /// Success is not visibly empty until another attempt or Done confirms it.
     unreplied: Option<(Seq, Arc<Record>)>,
+    /// Where the conversation can be taken back to.
+    timeline: Timeline,
 }
 
 impl History {
@@ -240,11 +396,12 @@ impl History {
             nodes: Vec::new(),
             whole: first == 0,
             open: false,
-            last_done: None,
+            dones: Vec::new(),
             measured: None,
             unmeasured: None,
             last_attempt: None,
             unreplied: None,
+            timeline: Timeline::new(),
         }
     }
 
@@ -272,7 +429,13 @@ impl History {
 
     /// The latest `done` record with a turn in the fold, and that turn's id.
     pub fn last_done(&self) -> Option<(Seq, Id)> {
-        self.last_done
+        self.dones.last().copied()
+    }
+
+    /// Where the conversation can be taken back to: every prompt, and where
+    /// each branch a rewind left ended.
+    pub fn timeline(&self) -> &Timeline {
+        &self.timeline
     }
 
     /// Whether the tree shows everything the window holds. If not, records
@@ -313,7 +476,14 @@ impl History {
         }
 
         match &**record {
-            Record::Message { message, .. } => self.message(seq, record, message),
+            Record::Message { message, .. } => {
+                match message.typed() {
+                    true => self.timeline.asked(seq, message),
+                    false => self.timeline.changed(seq),
+                }
+
+                self.message(seq, record, message);
+            }
             Record::Attempt(attempt) => self.attempt(seq, record, attempt),
             Record::Policy(policy) => {
                 let decision = Ruled::of(record);
@@ -324,6 +494,7 @@ impl History {
             }
             Record::Edit(_) => {
                 self.flush_unreplied();
+                self.timeline.changed(seq);
                 self.edit(seq, record);
             }
             Record::Rewind { to } => {
@@ -334,15 +505,21 @@ impl History {
                 self.flush_unreplied();
                 self.last_attempt = None;
 
-                if let Some((turn, children)) = self.turn() {
-                    if done.outcome == Outcome::Failed
-                        && let Some(failure) = &done.failure
-                    {
-                        drop_terminal_failure(children, failure);
-                    }
+                let ended = match self.turn() {
+                    Some((turn, children)) => {
+                        if done.outcome == Outcome::Failed
+                            && let Some(failure) = &done.failure
+                        {
+                            drop_terminal_failure(children, failure);
+                        }
 
-                    turn.end = End::Done(done.clone());
-                    self.last_done = self.nodes.last().map(|node| (seq, node.id));
+                        turn.end = End::Done(done.clone());
+                        true
+                    }
+                    None => false,
+                };
+                if ended && let Some(last) = self.nodes.last() {
+                    self.dones.push((seq, last.id));
                 }
                 self.open = false;
             }
@@ -571,19 +748,23 @@ impl History {
         self.unmeasured = Some(id);
     }
 
+    /// The conversation goes back to record `to`: the tree keeps what stands
+    /// before it, and the timeline says where the branch that was left ended.
     fn rewind(&mut self, seq: Seq, to: Seq) {
-        let left = split(&mut self.nodes, to);
-
-        self.nodes.push(Node {
-            id: Id {
-                seq,
-                part: Part::Rewind,
-            },
-            kind: Kind::Rewind { to },
-            children: left,
-        });
+        self.timeline.rewound(seq, to);
+        self.cut(to);
         self.measured = None;
         self.unmeasured = None;
+        self.open = false;
+    }
+
+    /// Takes out of the tree what was made after record `to`.
+    fn cut(&mut self, to: Seq) {
+        let dones = std::mem::take(&mut self.dones);
+
+        cut(&mut self.nodes, to, &dones);
+        self.dones = dones;
+        self.dones.retain(|(seq, _)| *seq <= to);
     }
 
     /// The open turn's call `id` that has no result yet, to read.
@@ -670,8 +851,7 @@ fn find(nodes: &mut [Node], id: Id) -> Option<&mut Node> {
         if node.id == id {
             return Some(node);
         }
-        // A rewind's children were made before it; any other node's after.
-        if node.id.seq > id.seq || matches!(node.kind, Kind::Rewind { .. }) {
+        if node.id.seq > id.seq {
             continue;
         }
         if let Some(found) = find(&mut node.children, id) {
@@ -685,49 +865,23 @@ fn find(nodes: &mut [Node], id: Id) -> Option<&mut Node> {
     None
 }
 
-/// Takes out of `nodes` everything made after record `to`. A node that
-/// straddles it stays with its earlier children, and a node like it leaves
-/// with the later ones.
-fn split(nodes: &mut Vec<Node>, to: Seq) -> Vec<Node> {
-    let mut left = Vec::new();
+/// Takes out of `nodes` everything made after record `to`. A turn that
+/// straddles it keeps what came before, and its end, which came after, is
+/// under the rewind that moved the conversation.
+fn cut(nodes: &mut Vec<Node>, to: Seq, dones: &[(Seq, Id)]) {
+    nodes.retain(|node| node.id.seq <= to);
 
-    for mut node in std::mem::take(nodes) {
-        if node.id.seq > to {
-            left.push(node);
+    for node in nodes.iter_mut() {
+        cut(&mut node.children, to, dones);
+
+        let id = node.id;
+        let Kind::Turn(turn) = &mut node.kind else {
             continue;
+        };
+        let ended = dones.iter().any(|(seq, at)| *at == id && *seq <= to);
+
+        if matches!(turn.end, End::Done(_)) && !ended {
+            turn.end = End::Cut;
         }
-
-        let later = split(&mut node.children, to);
-
-        if let Some(first) = later.first() {
-            let rest = match &mut node.kind {
-                Kind::Turn(turn) => {
-                    let rest = turn.clone();
-                    turn.end = End::Cut;
-                    Kind::Turn(rest)
-                }
-                Kind::Work => Kind::Work,
-                // Only a turn and a work have children a rewind can part:
-                // a rewind's own are all before it.
-                _ => unreachable!("a leaf has no children"),
-            };
-
-            let id = match rest {
-                Kind::Work => begun_by(first.id),
-                _ => Id {
-                    seq: first.id.seq,
-                    part: node.id.part,
-                },
-            };
-
-            left.push(Node {
-                id,
-                kind: rest,
-                children: later,
-            });
-        }
-        nodes.push(node);
     }
-
-    left
 }
