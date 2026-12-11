@@ -1014,10 +1014,19 @@ impl<W: Workers> Actor<W> {
         }
 
         let at = self.show_status(now);
-        let gone = leaves || self.fault.is_some();
-        self.tell(at, gone, asked);
+        if leaves || self.fault.is_some() {
+            // The log is let go before the registry hears the session has
+            // gone: it starts the session again for the mail that came while
+            // it left, and a log its last owner holds is not free to take.
+            let report = self.report(at, true, asked);
+            self.log.close();
+            self.say(report);
 
-        !gone
+            return false;
+        }
+        self.tell(at, false, asked);
+
+        true
     }
 
     /// Takes one input, with the files it is sent with, and says what
@@ -1418,9 +1427,20 @@ impl<W: Workers> Actor<W> {
 
     /// Reports, if there is news or `always`.
     fn tell(&mut self, at: Option<At>, gone: bool, always: bool) {
-        let Some(watcher) = &self.watcher else {
-            return;
-        };
+        let report = self.report(at, gone, always);
+        self.say(report);
+    }
+
+    /// Gives the watcher `report`, if there is one.
+    fn say(&self, report: Option<Report>) {
+        if let (Some(watcher), Some(report)) = (&self.watcher, report) {
+            watcher(report);
+        }
+    }
+
+    /// What the watcher is to hear, if there is news or `always`.
+    fn report(&mut self, at: Option<At>, gone: bool, always: bool) -> Option<Report> {
+        self.watcher.as_ref()?;
 
         let asked = (!gone && self.fault.is_none())
             .then(|| self.machine.waiting_approval())
@@ -1434,14 +1454,14 @@ impl<W: Workers> Actor<W> {
             self.mark,
         );
         if about == self.told && !gone && !always {
-            return;
+            return None;
         }
         self.told = about.clone();
 
         let (phase, call) = about.1.unzip();
         let state = self.machine.state();
 
-        watcher(Report {
+        Some(Report {
             glance: self.glance(),
             attended: state.grant().is_some_and(|grant| grant.tree.attended),
             context_tokens: self.machine.compaction_threshold(),
@@ -1456,7 +1476,7 @@ impl<W: Workers> Actor<W> {
             gone,
             saved: !self.log.is_draft(),
             fault: self.fault.clone(),
-        });
+        })
     }
 
     /// Whether `event` for `session` fits one transport line.

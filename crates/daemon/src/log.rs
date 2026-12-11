@@ -20,7 +20,9 @@ pub const DRAFT: &str = "log.draft";
 pub const RECORD_LIMIT: usize = crate::transport::RECORD_LIMIT;
 
 pub struct Log {
-    file: Locked,
+    /// The locked file, until the session gives it up on leaving: what a
+    /// session still holds is what a start of it again cannot take.
+    file: Option<Locked>,
     /// The session's directory, kept to promote a draft.
     path: PathBuf,
     /// The file is `DRAFT` until the session's first record.
@@ -53,7 +55,7 @@ impl Log {
         dir.sync()?;
 
         Ok(Self {
-            file,
+            file: Some(file),
             path: dir.path().to_owned(),
             draft,
             promote: false,
@@ -96,7 +98,7 @@ impl Log {
         lh_host::objects::Objects::open(dir.path())?.sweep()?;
 
         let log = Self {
-            file,
+            file: Some(file),
             path: dir.path().to_owned(),
             draft,
             promote: false,
@@ -115,6 +117,18 @@ impl Log {
 
     pub fn is_draft(&self) -> bool {
         self.draft
+    }
+
+    /// Gives the file back: a session that leaves is one whoever holds its
+    /// mail can start again, and what it wrote is on disk already, since every
+    /// input that writes is synced as it ends.
+    pub fn close(&mut self) {
+        self.file = None;
+    }
+
+    /// The file while the log holds it.
+    fn held(&self) -> Result<&Locked> {
+        self.file.as_ref().ok_or_else(|| Error::new("LogClosed"))
     }
 
     /// Makes the next sync rename the draft to the session's log.
@@ -140,7 +154,7 @@ impl Log {
             return Err(Error::new("RecordLimit"));
         }
         let end = self.offsets[self.offsets.len() - 1];
-        self.file.write_all_at(&line, end)?;
+        self.held()?.write_all_at(&line, end)?;
 
         let seq = self.len();
         self.offsets.push(end + line.len() as u64);
@@ -151,7 +165,7 @@ impl Log {
 
     pub fn sync(&mut self) -> Result<()> {
         if self.dirty {
-            file::sync(&self.file)?;
+            file::sync(self.held()?)?;
             self.dirty = false;
         }
 
@@ -230,7 +244,8 @@ impl Log {
         }
 
         let mut bytes = vec![0; (self.offsets[last] - self.offsets[first]) as usize];
-        self.file.read_exact_at(&mut bytes, self.offsets[first])?;
+        self.held()?
+            .read_exact_at(&mut bytes, self.offsets[first])?;
 
         let mut records = Vec::with_capacity(last - first);
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
