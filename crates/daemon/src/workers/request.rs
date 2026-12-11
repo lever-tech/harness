@@ -1,6 +1,6 @@
 //! One provider request, with no retry or session state.
 use super::{Job, Settings};
-use crate::actor::Handle;
+use crate::actor::{Handle, Mail};
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
@@ -76,6 +76,28 @@ pub(super) fn start(
     )
 }
 
+/// Keeps what a provider says of its plan's rate windows, where the file
+/// declares headers to read them from. Only those headers are looked at, and
+/// nothing else of the response is kept.
+fn capture(settings: &Settings, endpoint: &str, response: &http::Response<'_>, back: &Handle) {
+    let Some(spec) = &settings.config.profile.limits else {
+        return;
+    };
+    if spec.headers.is_empty() {
+        return;
+    }
+    let reading = spec.read(settings.clock.wall_ms(), |name| {
+        inference::header(response, name)
+    });
+
+    // A reading with nothing in it is still the latest: what the provider no
+    // longer says is not said from what it said before.
+    let _ = back.mail(Mail::Limits {
+        endpoint: endpoint.to_owned(),
+        reading: Box::new(reading),
+    });
+}
+
 /// Gives even a failure before encoding truthful absent transport evidence.
 fn empty(error: Error) -> Exchange {
     Exchange {
@@ -122,7 +144,7 @@ pub(super) fn key(born: &Record) -> String {
 
 /// Encodes, fetches a credential, sends and reconciles exactly one exchange.
 fn perform(
-    settings: &Settings,
+    settings: &Arc<Settings>,
     id: u64,
     request: Request,
     flag: &Flag,
@@ -174,6 +196,9 @@ fn perform(
         secret.as_deref(),
         key,
     );
+    // The declared `limits` command, when its interval has passed: it runs
+    // beside this request in a thread of its own, so no turn waits for it.
+    super::limits::start(settings, &request.frame.endpoint, back);
     let client = settings.client()?;
     let started = settings.clock.moment();
     let response = client.post(
@@ -181,6 +206,9 @@ fn perform(
         http_request(&encoded.bytes, &headers),
         flag,
     )?;
+    // What the provider says of its plan's rate windows, where the file says
+    // where to read them: only the declared headers are looked at.
+    capture(settings, &request.frame.endpoint, &response, back);
     let head = Head {
         status: response.status,
         event_stream: inference::event_stream(&response),
@@ -376,6 +404,14 @@ impl Read for Response<'_, '_> {
         self.alive()?;
         let read = self.response.read(bytes);
         self.shown.bytes = self.response.bytes;
+
+        // A wait the transport gave up on, in a reply that has shown nothing
+        // yet, is the wait the reply's own bound is on: that bound is the one
+        // the exchange fails on, whatever end the transport called it. Past
+        // its first progress the transport's idle bound is the one to say so.
+        if read.is_err() && self.progress.is_none() && self.receiving.is_none() {
+            self.waited()?;
+        }
         read
     }
 }
@@ -461,11 +497,21 @@ impl Response<'_, '_> {
     /// Only bytes that arrived and did not advance the reply are what this
     /// fails: a wait that reads nothing is the transport's idle bound to end,
     /// so no answer here turns on where the thread that reads happened to be
-    /// when the clock moved.
+    /// when the clock moved. A reply that has shown nothing at all is the one
+    /// exception, and `read` gives it this bound when the transport gives up
+    /// the wait: the two bounds are the same one there, and only this one says
+    /// what the reply waited past.
     fn alive(&self) -> Result<()> {
         if self.response.bytes == self.settled {
             return Ok(());
         }
+        self.waited()
+    }
+
+    /// The reply's own bound, and what it waited past: `STALL_S` after its
+    /// last progress, `IDLE_TIMEOUT_S` from its start before any, or `STALL_S`
+    /// to finish an event its first bytes began.
+    fn waited(&self) -> Result<()> {
         let (since, limit_s, how) = match (self.receiving, self.progress) {
             (Some(at), _) => (at, lh_config::settings::STALL_S, "for an unfinished event"),
             (None, Some(at)) => (
@@ -503,6 +549,7 @@ mod tests {
     use super::*;
     use lh_session::record::VERSION;
     use serde_json::json;
+    use std::io::Write as _;
 
     #[test]
     fn a_session_is_named_to_a_cache_by_how_its_log_begins() {
@@ -695,6 +742,93 @@ mod tests {
             waited.as_deref(),
             Some("74s since the provider's last progress")
         );
+        peer.finish();
+    }
+
+    /// A reply its peer wrote nothing of, past the bound it began with, is
+    /// stalled on the idle bound: no progress ever came, so the wait is the
+    /// one `IDLE_TIMEOUT_S` measures from the start.
+    #[test]
+    fn a_reply_that_never_progressed_stalls_on_the_idle_bound() {
+        // One clock for the reply and for the transport that reads it: the
+        // bound under test is the reply's, and the transport's own wait is
+        // ended by moving that clock past the deadline, as a sleep would.
+        let clock = Clock::test(None);
+        let client = http::Client::new(None, false, clock.clone()).unwrap();
+        let deadline = clock.now() + std::time::Duration::from_secs(1);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let peer = lh_testkit::Peer::serve(1, move |_, stream| {
+            // The head, and nothing after it: the reply is the wait itself.
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Content-Length: 5\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            // Held open, as a provider with nothing to say, until the test is
+            // told what it waited past.
+            let _ = held.recv_timeout(lh_testkit::HANG);
+        });
+        let flag = Flag::new(false);
+        let response = client
+            .post(
+                &peer.url,
+                http::Request {
+                    body: b"",
+                    deadline: Some(deadline),
+                    ..http::Request::default()
+                },
+                &flag,
+            )
+            .unwrap();
+        let (back, _mailbox) = crate::actor::mailbox();
+        let mut shown = empty(Error::new("FixtureReply"));
+        let started = clock.moment();
+        let mut reply = Response {
+            response,
+            head: Head {
+                status: 200,
+                event_stream: true,
+                retry_after: None,
+                request_id: None,
+                affinity: None,
+            },
+            clock: &clock,
+            secret: None,
+            id: 1,
+            back: &back,
+            started,
+            // Nothing of the reply came: no progress, and no event begun.
+            progress: None,
+            receiving: None,
+            settled: 0,
+            shown: &mut shown,
+        };
+
+        // Past the transport's deadline and past the reply's own bound: the
+        // wait the transport gave up on is the reply's to name.
+        let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S) + 14;
+        clock.advance(std::time::Duration::from_secs(idle));
+        let stalled = reply.waited().unwrap_err();
+        let waited = stalled.facts().iter().find_map(|fact| match fact {
+            Fact::Detail("waited", said) => Some(said.clone()),
+            _ => None,
+        });
+
+        assert_eq!(stalled.name(), "Stalled");
+        assert_eq!(waited.as_deref(), Some("314s and no progress"));
+
+        // The wait the transport gave up on fails on the same bound, and
+        // says what it waited past.
+        let mut bytes = [0u8; 5];
+        let refused = reply.read(&mut bytes).unwrap_err();
+        assert!(refused.to_string().contains("Stalled"), "{refused}");
+        assert!(
+            refused.to_string().contains("314s and no progress"),
+            "{refused}"
+        );
+
+        drop(release);
         peer.finish();
     }
 

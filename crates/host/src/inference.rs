@@ -51,6 +51,17 @@ pub(crate) fn dialect_headers(
     }
 }
 
+/// The value of the response header `name`, whatever the wire makes of it:
+/// what a provider's declared rate windows are read from, and nothing else of
+/// a response is kept.
+pub fn header<'a>(response: &'a http::Response<'_>, name: &str) -> Option<&'a [u8]> {
+    header_from(response, name)
+}
+
+fn header_from<'a>(headers: &'a impl http::Headers, name: &str) -> Option<&'a [u8]> {
+    headers.header(name)
+}
+
 /// `retry-after` in seconds; the date form is ignored. A number too large
 /// for a `u64` saturates: it is still a long wait.
 pub fn retry_after(response: &http::Response<'_>) -> Option<u64> {

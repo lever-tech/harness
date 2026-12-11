@@ -699,6 +699,13 @@ export class ComposerView {
     this.dom.context.hidden = context === '';
     this.dom.context.title = selected ? state.meta ?? '' : '';
 
+    // The plan's rate windows, where its provider says them, in the voice the
+    // coordinator names: nothing at all where there is no reading.
+    const limits = selected ? state?.limits : null;
+    setText(this.dom.limits, limits?.text ?? '');
+    this.dom.limits.hidden = !limits?.text;
+    this.dom.limits.dataset.level = limits?.level ?? '';
+
     // With no session shown, the chip says what the next send makes. What runs
     // and the numbers stand apart by the row's own air, not by a mark between
     // them: each is a thing of its own, and a `·` is a third thing to read.

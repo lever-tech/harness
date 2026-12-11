@@ -28,6 +28,10 @@ pub mod settings;
 /// What a drag over the history selects, and the text it copies.
 mod selection;
 
+mod limits;
+#[allow(clippy::useless_attribute, clippy::pub_use)]
+pub use limits::{Plan, limits, next_reset};
+
 use lh_core::{
     argv::{InputMode, Shell},
     conversation::Message,
@@ -409,20 +413,43 @@ mod motion {
     /// How long one sweep takes, whatever the row is long.
     const PERIOD_MS: u64 = 2_400;
     /// The cells of travel one sweep is cut into: a frame every 75 ms, which
-    /// reads as motion and wakes the client thirteen times a second.
+    /// reads as motion. A client is woken for the frames that paint something
+    /// other than the one before, which on a short row is fewer than these.
     const FRAMES: u64 = 32;
     pub(crate) const FRAME_MS: u64 = PERIOD_MS / FRAMES;
     /// The cells the window takes, its crown in the middle of them.
     const WINDOW: usize = 5;
 
-    /// Which frame `now_ms` is in: a number that moves when the window does.
+    /// Which frame `now_ms` is in: every motion is cut into them.
     pub(crate) fn frame(now_ms: u64) -> u64 {
         now_ms / FRAME_MS
     }
 
-    /// When the window moves next.
-    pub(crate) fn due(now_ms: u64) -> Option<u64> {
-        now_ms.checked_add(FRAME_MS - now_ms % FRAME_MS)
+    /// When `motion` on `row` next paints something other than what it paints
+    /// at `now_ms`, and `None` where it paints one thing for ever: a row with
+    /// no words in it wears no window and swells nothing.
+    ///
+    /// A window moves by whole cells, so the frames it spends on the same one
+    /// are frames a client has no reason to wake for; the breathe turns over
+    /// once a period, and not on every frame of one. What a frame paints is
+    /// the answer, rather than the arithmetic that got it there.
+    pub(crate) fn turning(row: &Line, motion: Motion, now_ms: u64) -> Option<u64> {
+        let painted = across(row, motion, now_ms);
+        let at = frame(now_ms);
+
+        // A turn comes within one period of the motion, and the period after
+        // that is the one it began in: a row that paints the same through it
+        // all paints that for ever. A clock at its end has no frame past it,
+        // and saturates rather than wrapping round to one it has been in.
+        for ahead in 1..=FRAMES + 1 {
+            let then = at.saturating_add(ahead).saturating_mul(FRAME_MS);
+
+            if across(row, motion, then) != painted {
+                return Some(then);
+            }
+        }
+
+        None
     }
 
     /// `row` with `motion` on it, at the frame `now_ms` is in.
@@ -465,7 +492,7 @@ mod motion {
 #[cfg(test)]
 mod tests {
     use super::{
-        cache_due_in, cache_held_ms, cache_miss, cache_warmth, error_words, withdrawn_own,
+        cache_due_in, cache_held_ms, cache_miss, cache_warmth, error_words, motion, withdrawn_own,
     };
     use lh_core::record::InputOrigin;
     use lh_core::{model::CacheTtl, usage::Usage};
@@ -618,5 +645,53 @@ mod tests {
 
         mirror.glance.cold_usd = None;
         assert_eq!(cache_warmth(&mirror, 310_000), Some("stale".into()));
+    }
+
+    /// When a motion turns: the breathe over a whole period, the window by the
+    /// cell it reaches, and a row with no words in it never.
+    #[test]
+    fn a_motion_turns_when_what_it_paints_would_change() {
+        use crate::page::Motion;
+        use lh_front::{Line, line::Style};
+
+        let row = |text: &str| Line::new(Style::Text, text);
+        let short = row("ls");
+        let long = row(&"x".repeat(40));
+
+        // The breathe swells a period and returns on the next: it turns once
+        // in each, and no frame between two turns says anything new.
+        for now in [0, 75, 2_399] {
+            assert_eq!(motion::turning(&short, Motion::Breathe, now), Some(2_400));
+        }
+        assert_eq!(motion::turning(&short, Motion::Breathe, 2_400), Some(4_800));
+
+        // The turns from the first frame, while they fall inside two periods.
+        let faces = |row: &Line, motion: Motion| {
+            let mut turns: Vec<u64> = Vec::new();
+            let mut now = 0;
+
+            while let Some(next) = motion::turning(row, motion, now) {
+                if next > 4_800 || turns.len() == 6 {
+                    break;
+                }
+                turns.push(next);
+                now = next;
+            }
+
+            turns
+        };
+
+        // A window crosses two words in three faces: both of them, the second,
+        // and one that has left the row until the period brings it back.
+        assert_eq!(
+            faces(&short, Motion::Shine),
+            [375, 750, 2_400, 2_775, 3_150, 4_800]
+        );
+        // A row long enough to fill the travel wears a new face every frame.
+        assert_eq!(faces(&long, Motion::Shine), [75, 150, 225, 300, 375, 450]);
+
+        // A row with no words in it wears no window and swells nothing.
+        assert_eq!(motion::turning(&row(""), Motion::Breathe, 0), None);
+        assert_eq!(motion::turning(&row(""), Motion::Shine, 0), None);
     }
 }

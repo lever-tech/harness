@@ -177,7 +177,10 @@ pub enum Input {
         base_seq: Seq,
         entries: Vec<crate::record::Entry>,
     },
-    /// A sender takes queued prompts back.
+    /// A sender takes back the prompts of its own still waiting for a turn.
+    /// One a turn already took is the session's to end, by [`Input::Stop`]:
+    /// a view sends this for what it shows waiting, and a stale view naming
+    /// a prompt the turn has must end nothing.
     Withdraw { inputs: Vec<u64> },
     /// The user force-sends queued prompts by interrupting the current step.
     Steer,
@@ -550,6 +553,7 @@ impl Machine {
             pending: self.pending_settings.glance(self.pending_compact.is_some()),
             efforts,
             moving_shells: Some(moving_shells),
+            limits: None,
         }
     }
 
@@ -800,12 +804,17 @@ impl Machine {
 
     fn withdraw(&mut self, inputs: Vec<u64>) -> Result<()> {
         let queued = |id: &u64| self.state.queue().iter().any(|input| input.id == *id);
-        let inputs: Vec<u64> = inputs.into_iter().filter(queued).collect();
+        let waiting: Vec<u64> = inputs.iter().copied().filter(queued).collect();
 
-        if inputs.is_empty() {
-            return Ok(());
+        if !waiting.is_empty() {
+            return self.append(Record::Withdrawn { inputs: waiting });
         }
-        self.append(Record::Withdrawn { inputs })
+
+        // Nothing of it still waits: a prompt a turn took is the session's to
+        // end, and the stop is what ends it, and one no turn took is nothing.
+        // A withdraw names only what waits, so a view that shows an old queue
+        // can take nothing away from a turn.
+        Ok(())
     }
 
     /// Starts a turn and enters its loop: where the context ends with the

@@ -10,6 +10,7 @@ pub mod digest;
 pub mod error;
 pub mod grant;
 pub mod json;
+pub mod limits;
 pub mod media;
 pub mod model;
 pub mod path;
