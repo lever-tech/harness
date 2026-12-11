@@ -32,6 +32,20 @@ pub(in crate::page) fn going(called: &Called) -> bool {
     called.result.is_none() && matches!(gate(called), Some(Ok(None)))
 }
 
+/// The call the log let run blocks until a child agent is idle: the parent
+/// has nothing of its own to do until that child is. The log states it in the
+/// call's own action, not in a phase of anybody's.
+pub(in crate::page) fn waiting(called: &Called) -> bool {
+    going(called)
+        && matches!(
+            called.call().tool(true),
+            Ok(Tool::Agent(AgentArguments {
+                action: AgentAction::Wait { .. },
+                ..
+            }))
+        )
+}
+
 /// What the log says a call did not do, where it did not run: the reason it
 /// was skipped. A call that ran, and one whose gate has not refused it, has
 /// none: a call still waiting for the person has not been skipped yet.

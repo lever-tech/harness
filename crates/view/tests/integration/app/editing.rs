@@ -52,8 +52,10 @@ fn an_editor_that_failed_or_wrote_too_much_leaves_the_draft_as_it_was() {
     app.handle(Occurrence::Edited(failed), 0);
     let screen = text(&mut app);
     assert!(screen.contains("kept"), "{screen}");
+    // The notice is said on the border of the draft, where a narrow screen
+    // cuts it: the whole of it is in the log.
     assert!(
-        screen.contains("not edited: EditorFailed: the editor left with status 1"),
+        screen.contains("not edited: EditorFailed: the editor left"),
         "{screen}"
     );
 

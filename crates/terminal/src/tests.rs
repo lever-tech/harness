@@ -436,6 +436,28 @@ fn painter_styles_use_palette_and_caret_is_row_column() {
     assert!(text.contains("\x1b[?25l"));
 }
 
+/// The three steps of the shine are SGR any sixteen-color terminal carries:
+/// bright black, white, and bright white bold.
+#[test]
+fn painter_draws_the_shine_in_the_first_sixteen_colors() {
+    let lines = [Line {
+        spans: vec![
+            Span::of(Style::ShineBase, "b"),
+            Span::of(Style::ShineEdge, "e"),
+            Span::of(Style::ShineCore, "c"),
+        ],
+        paper: None,
+        dim: false,
+    }];
+    let frame = Frame::new((3, 1), &lines, None, &Theme::default()).unwrap();
+    let text = String::from_utf8(frame.diff(None)).unwrap();
+
+    // 8 is 90, 7 is 37 and 15 is 97: the palette entries of plain ANSI.
+    assert!(text.contains("\x1b[0;38;5;8;2mb"), "{text:?}");
+    assert!(text.contains("\x1b[0;38;5;7me"), "{text:?}");
+    assert!(text.contains("\x1b[0;38;5;15;1mc"), "{text:?}");
+}
+
 #[test]
 fn painter_applies_sgr_dim_to_dimmed_rows_and_preserves_undimmed_rows() {
     let colors = Theme::default();

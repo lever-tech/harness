@@ -581,3 +581,38 @@ fn a_selection_splits_at_cluster_seams_and_marks_what_it_covers() {
     // A backward or empty range changes nothing.
     assert_eq!(line.selected(2, 1), line);
 }
+
+#[test]
+fn any_style_takes_the_columns_it_is_given_and_a_wide_cluster_stays_whole() {
+    let wide = Line::raw(Style::Muted, "中ab".into());
+
+    // One column of a wide cluster is the whole of it, in the given style.
+    assert_eq!(
+        pairs(&wide.restyle(1, 2, Style::ShineCore).spans),
+        [
+            (Style::ShineCore, "中".to_owned()),
+            (Style::Muted, "ab".to_owned()),
+        ]
+    );
+
+    // Two styles over one row compose: the later takes only its own columns.
+    let swept = wide
+        .restyle(0, 4, Style::ShineBase)
+        .restyle(2, 3, Style::ShineEdge);
+    assert_eq!(
+        pairs(&swept.spans),
+        [
+            (Style::ShineBase, "中".to_owned()),
+            (Style::ShineEdge, "a".to_owned()),
+            (Style::ShineBase, "b".to_owned()),
+        ]
+    );
+
+    // The selection is the same row on its own ground, and no style of its own.
+    assert_eq!(
+        pairs(&wide.restyle(2, 3, Style::Selection).spans),
+        pairs(&wide.selected(2, 3).spans)
+    );
+    // Columns past the row's end add nothing.
+    assert_eq!(wide.restyle(4, 9, Style::ShineEdge), wide);
+}
