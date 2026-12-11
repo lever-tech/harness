@@ -88,13 +88,49 @@ fn a_prompt_sent_in_one_session_is_the_nearest_in_every_other() {
         assert_eq!(draft(&mut app, 1), ["fix the tests"]);
     }
 
-    // One begun now holds them all.
+    // One begun now holds them all. The clock has moved past the last Up, so
+    // this one is a press of its own rather than the key held before it.
     sessions::known(&mut app, vec![sessions::brief("third", 1)], 0);
     sessions::choose(&mut app, "third");
-    press(&mut app, Key::new(Code::Up));
+    press_at(&mut app, Key::new(Code::Up), 1_000);
     assert_eq!(draft(&mut app, 1), ["fix the tests"]);
     press(&mut app, Key::new(Code::Up));
     assert_eq!(draft(&mut app, 1), ["go on"]);
+}
+
+/// A held key repeats far faster than a person presses, and a terminal that
+/// reports no event types sends the two alike: the same arrow within `HOLD_MS`
+/// of the last is the key held, which stops at the start of the draft rather
+/// than running back through what was sent.
+#[test]
+fn a_held_up_stops_at_the_start_of_the_draft() {
+    let mut app = recalling();
+    kind(&mut app, "draft");
+    press(&mut app, Key::new(Code::Left));
+
+    // The first press completes the draft, and the row it lands in is no step
+    // into what was sent.
+    press_at(&mut app, Key::new(Code::Up), 1_000);
+    assert_eq!(draft(&mut app, 1), ["draft"]);
+
+    // The key still down arrives again inside the span: it goes no further.
+    press_at(&mut app, Key::new(Code::Up), 1_050);
+    assert_eq!(draft(&mut app, 1), ["draft"]);
+
+    // Let go of it, and the press after is a press of its own.
+    press_at(&mut app, Key::new(Code::Up), 1_200);
+    assert_eq!(draft(&mut app, 1), ["go on"]);
+
+    // A terminal that says which key is held needs no clock to say it.
+    let mut app = recalling();
+    kind(&mut app, "draft");
+    let held = Key {
+        repeat: true,
+        ..Key::new(Code::Up)
+    };
+    press_at(&mut app, held, 0);
+    press_at(&mut app, held, 0);
+    assert_eq!(draft(&mut app, 1), ["draft"]);
 }
 
 #[test]

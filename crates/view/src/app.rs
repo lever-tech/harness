@@ -68,6 +68,11 @@ const ESC_MS: u64 = 400;
 /// second within this span spends it.
 const CTRL_C_MS: u64 = 400;
 
+/// How close behind a key the same one is the one key held down, where the
+/// terminal reports no event types of its own: a held key repeats well inside
+/// this span, and a person presses again well outside it.
+const HOLD_MS: u64 = 100;
+
 /// What happened, as a surface saw it.
 #[allow(clippy::large_enum_variant)]
 pub enum Occurrence {
@@ -290,6 +295,10 @@ pub struct App {
     /// while a second within `CTRL_C_MS` is the leaving. Any other key, a
     /// paste, a press, or a change of where the keys go ends it.
     last_ctrl_c: Option<u64>,
+    /// The vertical key that came last and its clock reading, while the same
+    /// key again within `HOLD_MS` is that key still held down: what a terminal
+    /// that reports no event types of its own cannot say.
+    holding: Option<(Key, u64)>,
     /// The dispatch in progress began with a Ctrl+C key. Only such a press
     /// arms or spends the leaving: a `/stop` run from a menu finds nothing
     /// to unwind too, and is no half of the gesture.
@@ -393,6 +402,7 @@ impl App {
             pending: Pending::default(),
             last_esc: None,
             last_ctrl_c: None,
+            holding: None,
             via_ctrl_c: false,
             menus: Vec::new(),
             review: None,
