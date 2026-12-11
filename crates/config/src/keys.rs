@@ -1,5 +1,9 @@
 //! The `keys` of a file: key sequences and the commands of the client they
 //! run.
+//!
+//! A sequence is one key or two, `ctrl+p` or `alt+g t`, and it is a row like
+//! any other: a file rebinds it by naming another command, and unbinds it by
+//! naming none, as `keys: {ctrl+s: ''}` does.
 use crate::tree::Tree;
 use lh_core::error::Result;
 use std::collections::BTreeMap;

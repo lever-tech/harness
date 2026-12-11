@@ -34,10 +34,9 @@ pub(super) enum StageKind {
         session: String,
         call: String,
     },
-    /// It lists files of a mount to send along with the prompt.
-    Load {
-        inline: bool,
-    },
+    /// It lists files of a mount to send along with the prompt, as `@`
+    /// typed in the draft asks for one.
+    Load,
     /// It lists the sessions, and is kept up to what is known of them.
     Sessions,
     /// It lists the session's lines, from `listed` on: see `search`.
@@ -122,10 +121,8 @@ impl App {
     pub(super) fn palette(&self) -> Stage {
         let mut facts = crate::acts::Facts::of(&self.view.mirror, self.listed_profiles());
 
-        // The two facts only this client keeps: the session it left last, and
-        // the files of the profile it has read.
+        // The one fact only this client keeps: the session it left last.
         facts.previous = Some(self.last_shown().is_some());
-        facts.loadable = self.along.read(&self.view.mirror.glance.profile);
         let attached = !self.detach_items().is_empty();
         let named = COMMANDS.iter().filter(|command| {
             let local = command.action != Action::Detach || attached;
@@ -561,12 +558,10 @@ impl App {
 
         stage.menu.key(key);
 
-        // In an inline `@` mention, Space ends the token and inserts literal
-        // text into the draft; zero-match letters stay open so Backspace can
-        // fix typos in place. Explicit `/load` never auto-ejects.
-        if matches!(stage.kind, StageKind::Load { inline: true })
-            && bound == Key::new(Code::Char(' '))
-        {
+        // In an `@` mention, Space ends the token and inserts literal text
+        // into the draft; zero-match letters stay open so Backspace can fix
+        // typos in place.
+        if matches!(stage.kind, StageKind::Load) && bound == Key::new(Code::Char(' ')) {
             let typed = format!("{}{}", along::SIGIL, stage.menu.query());
 
             self.menus.clear();
@@ -599,6 +594,15 @@ impl App {
         // the text is the choice only when it names nothing listed.
         let chosen = stage.menu.chosen().cloned();
 
+        // A mention that names no file listed is the text it was: `@` and
+        // what was typed after it go into the draft.
+        if matches!(stage.kind, StageKind::Load) && chosen.is_none() {
+            let typed = format!("{}{}", along::SIGIL, stage.menu.query());
+
+            self.menus.clear();
+            return self.write(&typed);
+        }
+
         // A shell runs where any text says, a word of what is listed too: a
         // shell is chosen from the list only while nothing is typed.
         let typed = !stage.menu.query().trim().is_empty();
@@ -619,8 +623,7 @@ impl App {
 
         let text_action = match stage.kind {
             StageKind::Text(action) => Some(action),
-            StageKind::Load { inline: true } => Some(Action::Load),
-            StageKind::Load { inline: false }
+            StageKind::Load
             | StageKind::Explain { .. }
             | StageKind::List
             | StageKind::SlashPalette
@@ -880,13 +883,6 @@ impl App {
             Action::Attach => self.attach_path(text.unwrap_or_default(), intents),
 
             Action::Stats => intents.push(Intent::Stats(text.unwrap_or_default())),
-
-            // No file is named so: it is text.
-            Action::Load => {
-                let typed = format!("{}{}", along::SIGIL, text.unwrap_or_default());
-
-                self.write(&typed);
-            }
 
             _ => {}
         }

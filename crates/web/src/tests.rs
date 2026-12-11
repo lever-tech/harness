@@ -2523,6 +2523,19 @@ fn the_clipboard_and_the_editor_are_the_terminals_and_are_not_offered() {
     assert!(!names.contains(&"edit"), "{names:?}");
 }
 
+/// A file of a mount goes with a prompt as `@name` in the draft: the page's
+/// palette lists no command that picks one.
+#[test]
+fn the_palette_lists_no_load_command() {
+    let offered: Vec<(String, String)> =
+        serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
+
+    assert!(
+        !offered.iter().any(|(name, _)| name == "load"),
+        "{offered:?}"
+    );
+}
+
 #[test]
 fn every_offered_command_does_something_when_given_nothing() {
     let offered: Vec<(String, String)> =
@@ -2581,13 +2594,6 @@ fn a_command_that_needs_something_asks_for_it() {
     assert_eq!(ask("timeline", Some(&point))["choices"], sure);
     let delete = json!([[format!("delete {SESSION}"), SESSION]]);
     assert_eq!(ask("delete", None)["choices"], delete);
-
-    let nothing = run(&mut page, "load", None);
-    assert!(nothing.get("ask").is_none());
-    assert_eq!(
-        nothing["state"]["notice"],
-        "load: there is nothing to choose"
-    );
 }
 
 #[test]
@@ -3077,16 +3083,11 @@ fn files_of_the_profile_load_by_name_and_go_with_the_prompt_that_mentions_them()
         name: name.into(),
         about: String::new(),
     };
-    // Asked while the files are read, the reply asks.
-    assert!(run(&mut page, "load", None).get("ask").is_none());
     let listed = page.down(&Down::Loadable {
         tag: loadable[0]["tag"].as_u64().unwrap(),
         files: vec![file("skill/review.md"), file("bad name/file.md")],
     });
-    let review = json!([["skill/review.md", "skill/review.md"]]);
-    assert_eq!(listed["ask"]["choices"], review);
-    let chosen = run(&mut page, "load", Some("skill/review.md"));
-    assert_eq!(chosen["insert"], "@skill/review.md ");
+    assert_eq!(listed["state"]["loadable"][0]["name"], "skill/review.md");
 
     let text = "Please run @skill/review.md. Also ignore @unknown/file.md";
     let send = page.act(json!({"type": "send", "session": SESSION, "text": text}));
@@ -4865,7 +4866,7 @@ fn a_session_that_cannot_act_says_which_commands_are_inert() {
     }
 
     // A command no fact speaks of is always offered.
-    for name in ["edit", "name", "load", "new", "zoom", "recall"] {
+    for name in ["edit", "name", "new", "zoom", "recall"] {
         assert!(!names.contains(&name), "{name} is inert: {names:?}");
     }
 }

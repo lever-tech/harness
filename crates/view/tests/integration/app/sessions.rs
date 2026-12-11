@@ -79,10 +79,11 @@ fn subscribe(session: &str) -> Intent {
     })
 }
 
-fn alt(ch: char) -> Key {
-    Key {
-        alt: true,
-        ..char(ch)
+/// The next and the previous session that needs the person.
+fn waiting(way: Way) -> Key {
+    match way {
+        Way::On => Key::parse("alt+.").unwrap(),
+        Way::Back => Key::parse("alt+,").unwrap(),
     }
 }
 
@@ -358,7 +359,7 @@ fn the_cursor_stays_on_its_session_when_the_list_changes_under_it() {
 fn the_next_session_that_needs_the_person_is_one_key_away() {
     let mut app = following();
 
-    assert!(press(&mut app, alt(']')).is_empty());
+    assert!(press(&mut app, waiting(Way::On)).is_empty());
     assert!(text(&mut app).contains("no other session needs you"));
 
     known(
@@ -373,13 +374,13 @@ fn the_next_session_that_needs_the_person_is_one_key_away() {
     );
     assert!(text(&mut app).contains("root 2 waiting 1 running"));
 
-    assert_eq!(press(&mut app, alt(']')), [subscribe("asks")]);
-    assert_eq!(press(&mut app, alt(']')), [subscribe("ended")]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("asks")]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("ended")]);
 
     // Around the end of the list, and back the other way.
-    assert!(press(&mut app, alt(']')).is_empty());
+    assert!(press(&mut app, waiting(Way::On)).is_empty());
     assert!(text(&mut app).contains("asks 1 waiting"));
-    assert!(press(&mut app, alt('[')).is_empty());
+    assert!(press(&mut app, waiting(Way::Back)).is_empty());
     assert!(text(&mut app).contains("ended 1 waiting"));
 }
 
@@ -399,9 +400,9 @@ fn a_question_put_off_is_asked_again_on_coming_back_for_it() {
     assert_eq!(app.focus(), Focus::Composer);
 
     // With another that needs the person, the key goes there first.
-    assert_eq!(press(&mut app, alt(']')), [subscribe("other")]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("other")]);
 
-    assert_eq!(press(&mut app, alt(']')), [Intent::DiscardInput]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [Intent::DiscardInput]);
     assert_eq!(app.focus(), Focus::Question);
 }
 
@@ -603,7 +604,7 @@ fn passing_through_or_looking_away_marks_nothing() {
     );
 
     // Through it, and out before a second is over.
-    assert_eq!(press(&mut app, alt(']')), [subscribe("other")]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("other")]);
     app.handle(head_of("other", 5), 100);
     assert_eq!(app.due(100), Some(1_100));
     app.handle(Occurrence::Key(control('o')), 600);

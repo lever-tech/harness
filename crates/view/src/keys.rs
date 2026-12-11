@@ -64,10 +64,17 @@ pub enum Press {
     Miss,
 }
 
-/// What was pressed of a sequence that is not complete yet.
+/// How long the keys of a sequence that is not complete wait for the key
+/// that completes it.
+pub const PENDING_MS: u64 = 1_500;
+
+/// What was pressed of a sequence that is not complete yet, and until when
+/// the next key is part of it.
 #[derive(Default)]
 pub struct Pending {
     keys: Vec<Key>,
+    /// When the keys so far stop waiting for the next one.
+    until: u64,
 }
 
 impl Pending {
@@ -77,6 +84,22 @@ impl Pending {
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether the keys so far have waited too long for the next one.
+    pub fn due(&self, now_ms: u64) -> bool {
+        !self.is_empty() && now_ms >= self.until
+    }
+
+    /// When the keys so far stop waiting for the next one, where any wait.
+    pub fn until(&self) -> Option<u64> {
+        (!self.is_empty()).then_some(self.until)
+    }
+
+    /// The keys so far as a binding reads them: nothing where none was
+    /// pressed.
+    pub fn said(&self) -> String {
+        name(&self.keys)
     }
 }
 
@@ -146,24 +169,38 @@ impl Keymap {
     }
 
     /// The command table's keys, with `overrides` naming a key sequence for
-    /// a command. A sequence is bound in every focus, replacing what it
-    /// reached there: a bare character would leave the draft untypable, and
+    /// a command, or no command at all: an empty name unbinds the sequence.
+    /// A sequence is bound or unbound in every focus, replacing what it
+    /// reached there; a bare character would leave the draft untypable, and
     /// is refused. The whole map is checked as the table's is.
     pub fn with_overrides(overrides: &BTreeMap<String, String>) -> lh_core::error::Result<Self> {
         let mut map = Self::new()?;
 
         for (binding, name) in overrides {
-            let command = (COMMANDS.iter())
-                .find(|command| !command.name.is_empty() && command.name == name.as_str())
-                .ok_or_else(|| Fault::Unknown(name.clone()))?;
             let keys = parse(binding).ok_or_else(|| Fault::Unreadable(binding.clone()))?;
 
             if keys.first().is_some_and(typed) {
                 return Err(Fault::Untypable(binding.clone()).into());
             }
 
+            let command = match name.is_empty() {
+                true => None,
+                false => Some(
+                    (COMMANDS.iter())
+                        .find(|command| !command.name.is_empty() && command.name == name.as_str())
+                        .ok_or_else(|| Fault::Unknown(name.clone()))?,
+                ),
+            };
+
             for focus in [Focus::Composer, Focus::Menu, Focus::Question] {
-                map.bound.insert((focus, keys.clone()), command);
+                match command {
+                    Some(command) => {
+                        map.bound.insert((focus, keys.clone()), command);
+                    }
+                    None => {
+                        map.bound.remove(&(focus, keys.clone()));
+                    }
+                }
             }
         }
 
@@ -188,8 +225,15 @@ impl Keymap {
         Ok(())
     }
 
-    /// Takes a key pressed in `focus`.
-    pub fn press(&self, pending: &mut Pending, focus: Focus, key: Key) -> Press {
+    /// Takes a key pressed in `focus` at `now_ms`. A sequence its next key
+    /// completes, and one that goes nowhere, are spent; one that goes on
+    /// waits `PENDING_MS` for the key that completes it.
+    pub fn press(&self, pending: &mut Pending, focus: Focus, key: Key, now_ms: u64) -> Press {
+        // Keys that waited too long are no part of what this key begins.
+        if pending.due(now_ms) {
+            pending.clear();
+        }
+
         let key = key.for_binding();
 
         pending.keys.push(key);
@@ -207,6 +251,7 @@ impl Keymap {
             .is_some_and(|(bound, _)| begins(bound))
         {
             pending.keys = at.1;
+            pending.until = now_ms.saturating_add(PENDING_MS);
             return Press::More;
         }
 
@@ -245,7 +290,7 @@ mod tests {
     fn ran(map: &Keymap, focus: Focus, key: Key) -> Option<Action> {
         let mut pending = Pending::default();
 
-        match map.press(&mut pending, focus, key) {
+        match map.press(&mut pending, focus, key, 0) {
             Press::Run { command, .. } => Some(command.action),
             Press::More | Press::Miss => None,
         }
@@ -293,8 +338,8 @@ mod tests {
     #[test]
     fn a_sequence_that_shadows_another_is_refused() {
         let error = match Keymap::with_overrides(&overrides(&[
-            ("alt+g", "timeline"),
-            ("alt+g alt+g", "stop"),
+            ("ctrl+b", "timeline"),
+            ("ctrl+b ctrl+b", "stop"),
         ])) {
             Ok(_) => panic!("a shadowed sequence was taken"),
             Err(error) => error,
@@ -302,7 +347,7 @@ mod tests {
 
         assert_eq!(error.name(), "ShadowedKey");
         assert!(
-            error.report(false).contains("alt+g then alt+g alt+g"),
+            error.report(false).contains("ctrl+b then ctrl+b ctrl+b"),
             "{}",
             error.report(false)
         );
@@ -335,19 +380,19 @@ mod tests {
 
         let mut pending = Pending::default();
         assert!(matches!(
-            map.press(&mut pending, Focus::Composer, Key::control('b')),
+            map.press(&mut pending, Focus::Composer, Key::control('b'), 0),
             Press::More
         ));
         assert!(matches!(
-            map.press(&mut pending, Focus::Composer, Key::new(Code::Char('s'))),
+            map.press(&mut pending, Focus::Composer, Key::new(Code::Char('s')), 0),
             Press::Run { command, .. } if command.action == Action::Stop
         ));
         assert!(matches!(
-            map.press(&mut pending, Focus::Composer, alt('g')),
+            map.press(&mut pending, Focus::Composer, alt('g'), 0),
             Press::More
         ));
         assert!(matches!(
-            map.press(&mut pending, Focus::Composer, Key::new(Code::Char('g'))),
+            map.press(&mut pending, Focus::Composer, Key::new(Code::Char('g')), 0),
             Press::Run { command, .. } if command.action == Action::Timeline
         ));
         assert_eq!(ran(&map, Focus::Composer, alt(' ')), Some(Action::Help));

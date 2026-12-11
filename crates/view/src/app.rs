@@ -50,6 +50,7 @@ use lh_session::{
     roster::{Attention, Brief},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
@@ -758,7 +759,7 @@ impl App {
             // so does a question that waits: neither takes the query the
             // person types in.
             let notice = self.saying().map(|(severity, text)| {
-                Line::new(severity.style(), text).clip(usize::from(self.width))
+                Line::new(severity.style(), &text).clip(usize::from(self.width))
             });
             let waits = self.waits();
 
@@ -1007,6 +1008,7 @@ impl App {
             .flatten()
             .flatten()
             .chain(self.notice_until)
+            .chain(self.pending.until())
             .chain(self.again)
             .chain(self.view.mirror.seen_due())
             .chain(self.border_due(now_ms))
@@ -1045,21 +1047,36 @@ impl App {
         self.notice_until = None;
     }
 
-    /// Drops a notice once its time is up.
+    /// Drops a notice once its time is up, and a sequence whose next key
+    /// waited too long: what was pressed reaches nothing, and says so.
     fn expire(&mut self, now_ms: u64) {
         if self.notice_until.is_some_and(|until| now_ms >= until) {
             self.notice = None;
             self.notice_until = None;
         }
+
+        if self.pending.due(now_ms) {
+            let said = self.pending.said();
+
+            self.pending.clear();
+            self.tell(format!("{said}: no command"));
+            self.notice_until = Some(now_ms.saturating_add(notice::NOTICE_MS));
+        }
     }
 
-    /// What the status slot says, and how it reads: a notice while it is
-    /// live, and otherwise a problem that is not resolved yet. Nothing
-    /// where neither is.
-    fn saying(&self) -> Option<(notice::Severity, &str)> {
+    /// What the status slot says, and how it reads: the keys of a sequence
+    /// that waits for its next one, a notice while it is live, and
+    /// otherwise a problem that is not resolved yet. Nothing where none is.
+    fn saying(&self) -> Option<(notice::Severity, Cow<'_, str>)> {
+        if !self.pending.is_empty() {
+            let keys = self.pending.said();
+
+            return Some((notice::Severity::Info, Cow::Owned(format!("{keys} …"))));
+        }
+
         match (&self.notice, &self.lost) {
-            (Some(notice), _) => Some((notice.severity, notice.text.as_str())),
-            (None, Some(lost)) => Some((notice::Severity::Problem, lost.as_str())),
+            (Some(notice), _) => Some((notice.severity, Cow::Borrowed(notice.text.as_str()))),
+            (None, Some(lost)) => Some((notice::Severity::Problem, Cow::Borrowed(lost.as_str()))),
             (None, None) => None,
         }
     }

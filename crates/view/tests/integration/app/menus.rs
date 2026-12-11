@@ -906,32 +906,14 @@ fn offered(app: &mut App, name: &str) -> bool {
     found
 }
 
-/// `before` and `load` are the two commands whose facts only this client
-/// keeps: a session it left behind, and the profile's files once read.
+/// `before` is the one command whose fact only this client keeps: the
+/// session it left behind.
 #[test]
-fn before_and_load_are_offered_only_where_the_app_holds_what_they_act_on() {
-    let mut app = app();
-    app.open();
-    let intents = app.handle(head(0), 0);
-    let tag = intents
-        .iter()
-        .find_map(|intent| match intent {
-            Intent::Send(Up::Loadable { tag, .. }) => Some(*tag),
-            _ => None,
-        })
-        .expect("the profile's files are asked for");
-    app.handle(
-        Occurrence::Down(Down::Loadable {
-            tag,
-            files: Vec::new(),
-        }),
-        0,
-    );
+fn before_is_offered_only_where_the_app_holds_the_session_it_left() {
+    let mut app = following();
 
-    // Files read, and the profile has none; and no session was left behind.
-    for name in ["load", "before"] {
-        assert!(!offered(&mut app, name), "{name} is offered");
-    }
+    // No session was left behind.
+    assert!(!offered(&mut app, "before"), "before is offered");
 
     // A session shown and left is one to go back to.
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
@@ -989,7 +971,7 @@ fn a_command_that_cannot_act_is_not_offered() {
     }
 
     // What it can act on stays, so the palette is not simply empty.
-    for name in ["edit", "name", "load", "recall", "new", "zoom"] {
+    for name in ["edit", "name", "recall", "new", "zoom"] {
         assert!(offered(&mut app, name), "{name} is not offered");
     }
 }
