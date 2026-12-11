@@ -393,6 +393,7 @@ mod tests {
         Brief {
             id: id.to_owned(),
             saved: true,
+            attended: true,
             name: None,
             opening: None,
             profile: "p".to_owned(),
