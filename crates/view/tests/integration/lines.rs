@@ -697,6 +697,12 @@ mod calls {
         (words(lines.head(&key, width, true)), lines.source(&key))
     }
 
+    /// Every character rows say, spaces aside: a wrap point stands where a gap
+    /// was or inside a long word, and takes nothing of what it broke.
+    fn unwrapped(rows: &[String]) -> String {
+        rows.concat().split_whitespace().collect()
+    }
+
     /// A shell that runs no command names the value it reads, not only that it reads one.
     #[test]
     fn a_read_alone_names_the_value_it_reads() {
@@ -893,6 +899,104 @@ mod calls {
             ["request · {\"timeout\":30}", "model saw this"]
         );
         assert_eq!(lines.source(&key), "shell\nmodel saw this");
+    }
+
+    /// A head keeps one row: what a command holds past it is read under the
+    /// head, wrapped, so no character of what a call runs is out of reach.
+    #[test]
+    fn a_command_the_head_clips_is_read_whole_under_it() {
+        let command = "printf 'the whole of a command that runs past the one row a head keeps'";
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({ "command": command })),
+            tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+        let width = 24;
+
+        // The head is the one row it is, clipped where its room ends.
+        let head = words(lines.head(&key, width, true));
+        assert_eq!(head.len(), 1, "{head:?}");
+        assert!(!head[0].contains(command), "{head:?}");
+
+        let body = words(lines.body(&key, width));
+        for row in &body {
+            assert!(columns(row) <= width, "{row:?} runs past {width} columns");
+        }
+        assert_eq!(
+            unwrapped(&body),
+            unwrapped(&[format!("request · {command} model saw this")])
+        );
+    }
+
+    /// What a row clips is no shell's alone: a server's name runs past it the
+    /// same way, and is read whole under the head alike.
+    #[test]
+    fn a_request_the_head_clips_is_read_whole_under_it() {
+        let server = "a-server-whose-name-runs-past-the-one-row-a-head-keeps";
+        let mirror = mirror(vec![
+            started(1),
+            call("mcp", json!({ "server": server, "tool": "find" })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(
+            words(lines.head(&key, 24, true)),
+            ["a-server-whose-name-runs"]
+        );
+        assert_eq!(
+            unwrapped(&words(lines.body(&key, 24))),
+            unwrapped(&[format!("request · {server} find model saw this")])
+        );
+    }
+
+    /// A child's wait names what it waits for, and the row that clips the
+    /// names is read whole under it as a command's is.
+    #[test]
+    fn a_wait_the_head_clips_names_every_child_under_it() {
+        let names = ["alpha-whose-name-runs-past", "beta-whose-name-runs-past"];
+        let mirror = mirror(vec![
+            started(1),
+            call("agent", json!({ "action": "wait", "names": names })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(
+            words(lines.head(&key, 24, true)),
+            ["wait for alpha-whose-nam"]
+        );
+        assert_eq!(
+            unwrapped(&words(lines.body(&key, 24))),
+            unwrapped(&[format!(
+                "request · wait for {} model saw this",
+                names.join(", ")
+            )])
+        );
+    }
+
+    /// A command the head holds whole is said once: nothing under the head
+    /// says it again.
+    #[test]
+    fn a_command_the_head_holds_whole_is_not_said_again() {
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({"command": "ls -l"})),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(words(lines.head(&key, 24, true)), ["ls -l"]);
+        assert_eq!(words(lines.body(&key, 24)), ["model saw this"]);
     }
 }
 

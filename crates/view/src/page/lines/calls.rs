@@ -1,5 +1,5 @@
 //! Call labels and facts come from their arguments, policy and result, never a clock.
-use super::format;
+use super::{STATEMENT_MOST, format};
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
@@ -295,6 +295,16 @@ pub(super) fn head(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
     vec![row(called, width, Some(next))]
 }
 
+/// The room the one row leaves the request, its facts standing to the right
+/// of it: at most half the row for the facts, and the rest for the request.
+fn room(width: usize, fact_width: usize) -> usize {
+    if fact_width == 0 || width < 6 {
+        return width;
+    }
+
+    width.saturating_sub((width / 2).min(fact_width) + 1)
+}
+
 /// Clip the call and its recorded facts into a single row, the request in it
 /// named when a caller asks for one.
 fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
@@ -306,19 +316,12 @@ fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
     let facts = facts(called);
     let fact_line = Line::new(Style::Muted, &facts);
     let fact_width = columns(&fact_line.text());
+    let line = said.clip(room(width, fact_width));
+    let used = columns(&line.text());
 
     if fact_width == 0 {
-        return said.clip(width);
+        return line;
     }
-
-    let said_room = if width >= 6 {
-        let fact_room = (width / 2).min(fact_width);
-        width.saturating_sub(fact_room + 1)
-    } else {
-        width
-    };
-    let line = said.clip(said_room);
-    let used = columns(&line.text());
 
     if used == 0 {
         return fact_line.clip(width);
@@ -417,10 +420,22 @@ fn unrun(reason: Option<Skip>) -> &'static str {
     }
 }
 
+/// Whether the head's one row, given `width`, cuts the request short: what is
+/// wider than the room its facts leave loses its end.
+fn clipped(called: &Called, what: &str, width: usize) -> bool {
+    let first = what
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    let room = room(width, columns(&facts(called)));
+
+    columns(first) > room
+}
+
 /// What a call holds below its head: why policy asked, the request whole
 /// where the head clipped it, then exactly the tool text retained for the
 /// model. Each piece is the log's own text.
-fn pieces(called: &Called) -> Vec<String> {
+fn pieces(called: &Called, width: usize) -> Vec<String> {
     let mut pieces = Vec::new();
     if let Some(decision) = &called.decision
         && matches!(decision.decision, Some(Action::Ask | Action::Deny))
@@ -453,16 +468,22 @@ fn pieces(called: &Called) -> Vec<String> {
             }
             _ => {
                 let (what, extra) = agent(&args);
+                let held =
+                    !extra.is_empty() || what.contains('\n') || clipped(called, &what, width);
 
-                (!extra.is_empty() || what.contains('\n')).then(|| what + &extra)
+                held.then(|| what + &extra)
             }
         },
         Ok(tool) => {
             let (what, extra) = request(&tool);
             let arguments =
                 matches!(&tool, Tool::Mcp(args) if args.arguments.is_some() || args.from.is_some());
+            let held = !extra.is_empty()
+                || what.contains('\n')
+                || arguments
+                || clipped(called, &what, width);
 
-            (!extra.is_empty() || what.contains('\n') || arguments).then(|| what + &extra)
+            held.then(|| what + &extra)
         }
         Err(_) => {
             let arguments = call.function.arguments.trim();
@@ -490,15 +511,16 @@ fn pieces(called: &Called) -> Vec<String> {
 /// The policy reason, the arguments no tool could read, then exactly the tool
 /// text retained for the model, wrapped to a width.
 pub(super) fn body(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
-    pieces(called)
+    pieces(called, width)
         .into_iter()
         .flat_map(|piece| format::text(&piece, Style::Muted, width, next))
         .collect()
 }
 
-/// The same pieces with no width, for a surface that places its own.
+/// The same pieces with no width, for a surface that places its own: the row
+/// it clips the statement to is the one a page is given.
 pub(super) fn detail(called: &Called) -> String {
-    pieces(called).join("\n")
+    pieces(called, STATEMENT_MOST).join("\n")
 }
 
 /// The whole request formatted for approval review: real shell newlines,
