@@ -445,6 +445,13 @@ pub struct Returned {
     pub text: String,
     /// `withdrawn`, `not sent` or `rewound`: text given back unsent is added
     /// below what is already written and said so there, and a prompt the
-    /// session went back before is in recall where a draft is begun.
+    /// session went back before is in recall where a draft is begun and the
+    /// owner's recall holds it.
     pub why: &'static str,
+    /// Whether the recall the owner last sent holds this text, where that
+    /// decides anything: a prompt the session went back before is in recall
+    /// only where it is, and what is past that window is nowhere else, so it
+    /// is added to the draft rather than said to be somewhere it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recalled: Option<bool>,
 }

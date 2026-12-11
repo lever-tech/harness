@@ -1391,12 +1391,16 @@ impl App {
                 let shown = session == self.view.session;
                 // What was on its way to a session no longer followed is
                 // not taken: it is read anew when the session is shown.
+                let written = &self.written;
+                let client = self.client.as_str();
                 let view = match self.hidden.get_mut(&session) {
                     _ if shown => &mut self.view,
                     Some(view) if view.followed() => view,
                     _ => return,
                 };
-                let effect = view.event(event, &self.client, now_ms);
+                let effect = view.event_recalling(event, client, now_ms, &|text| {
+                    recall::recalls(written, text)
+                });
                 let settled = view.mirror.pending().is_none();
 
                 if settled {

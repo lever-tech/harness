@@ -270,11 +270,11 @@ function flushDraftSave() {
  * blank line below, as one step of the field's own undo. It says what it did
  * where it did not simply become the draft.
  */
-function putBack(session, text, why) {
+function putBack(session, text, why, recalled) {
   if (!text) return;
 
   const entry = visits.touch(session);
-  const put = giveBack(entry.draft, text, why);
+  const put = giveBack(entry.draft, text, why, recalled);
 
   // Nowhere to put it: recall has it, and what is written stays as it is.
   if (put === null) {
@@ -1367,7 +1367,12 @@ function apply(answer, sent) {
     const entry = visits.get(answer.returned.session);
     const appended = (entry?.draft ?? '').trim() !== '';
 
-    putBack(answer.returned.session, answer.returned.text, answer.returned.why);
+    putBack(
+      answer.returned.session,
+      answer.returned.text,
+      answer.returned.why,
+      answer.returned.recalled,
+    );
     if (!appended) schedule();
   }
 

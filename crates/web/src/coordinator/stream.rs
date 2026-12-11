@@ -169,6 +169,7 @@ impl Coordinator {
                                     true => "withdrawn",
                                     false => "not sent",
                                 },
+                                recalled: None,
                             });
                         }
                         withdrawn_notice = Some(if given.manual {
@@ -209,10 +210,12 @@ impl Coordinator {
             && let Some((_, _, text)) = self.rewinding.take()
             && !text.is_empty()
         {
+            let recalled = self.recall.iter().any(|held| held.text == text);
             returned = Some(Returned {
                 session: session.clone(),
                 text,
                 why: "rewound",
+                recalled: Some(recalled),
             });
         }
 
