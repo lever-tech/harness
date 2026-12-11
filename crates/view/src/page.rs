@@ -28,8 +28,8 @@ pub mod lines;
 pub use lh_front::zoom::Zoom;
 
 use crate::{
+    motion,
     outline::{Block, Shape},
-    shine,
 };
 use lh_core::{conversation::Role, status::Phase};
 use lh_session::{
@@ -43,6 +43,27 @@ use std::{
     hash::{Hash, Hasher},
     mem::discriminant,
 };
+
+/// What a block shows while its work is not done: the shape of the mark, not
+/// a phase of its own. The log and the owner's status say a block owes
+/// something; this says how the wait for it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motion {
+    /// Work going: a bright window sweeping across the header's words.
+    Shine,
+    /// Work paused while it waits on a child: the words themselves swelling.
+    Breathe,
+}
+
+impl Motion {
+    /// The name a page knows it by, in a block's own words.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Shine => "shine",
+            Self::Breathe => "breathe",
+        }
+    }
+}
 
 /// What a block of the page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -231,7 +252,7 @@ pub fn blocks_at(mirror: &Mirror, zoom: Zoom, now_ms: u64, shown: &Shown) -> Vec
     let fresh = Fresh {
         running: actions_active(mirror),
         thinking: thought_active(mirror),
-        frame: shine::frame(now_ms),
+        frame: motion::frame(now_ms),
         reasoning: shown.reasoning as u64,
         text: shown.text as u64,
         calls: calls.finish(),

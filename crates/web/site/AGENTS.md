@@ -100,8 +100,8 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
    mode or a second app layers on this sheet alone; it never names a roster
    row, a block or the composer.
 3. `app.css` — everything this app is: the roster, the transcript and its
-   blocks, the work folds and their one motion, a turn's line, the spine, the
-   composer, the palette, and the phone's overrides at the end.
+   blocks, the work folds and the motions they carry, a turn's line, the
+   spine, the composer, the palette, and the phone's overrides at the end.
 
 The order is the cascade, and a rule in a later sheet wins at equal
 specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
@@ -188,11 +188,16 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   and a swipe's peek keep a flat fill, because each of them stands over words
   that scroll beneath it.
 - **Motion only on the last work in flight**, and none under
-  `prefers-reduced-motion`. The one motion is an arriving answer or thought
+  `prefers-reduced-motion`. The motion is an arriving answer or thought
   showing a little more of itself as the stream takes its time (`reveal.mjs`),
   driven by `requestAnimationFrame` and stopped once nothing is left to catch;
   a settled reply, one opened in full, and a page with no motion all stand
-  whole. What the front has not reached is out of the page entirely — the box
+  whole. What a fold's words say of work that is not done comes stated from
+  `lh-web`, never worked out here: a call the state says is running *shines*
+  (a light crossing its words, once every 2.4 s), and one whose work is paused
+  while it waits on a child *breathes* (the words swelling from their own
+  colour and back, over 4.8 s) — the periods the terminal client moves at.
+  What the front has not reached is out of the page entirely — the box
   it would stand in, an empty code frame or a rule, goes with it — so nothing
   unseen can be selected, read out, or mistaken for the reply. Nothing in the
   sidebar travels: a fold's chevron is the one thing that changes there, turning

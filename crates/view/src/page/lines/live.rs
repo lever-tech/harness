@@ -1,6 +1,6 @@
 //! Pending consent and faults for the header, and phase for the border.
 use super::{calls, format};
-use crate::shine;
+use crate::motion;
 use lh_core::{
     conversation::Call,
     status::{Phase, Status},
@@ -261,7 +261,7 @@ impl<'a> Live<'a> {
             return None;
         }
         if phase_active(status.phase) {
-            return shine::due(now_ms);
+            return motion::due(now_ms);
         }
 
         let delta = now_ms.saturating_sub(self.at_ms);
