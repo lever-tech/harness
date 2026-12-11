@@ -159,13 +159,13 @@ impl Markdown<'_> {
 
         let held = table_columns(&self.cells);
         let width = self.width;
-        if let Some(lines) = table::boxed(&self.cells, width, self.next) {
+        if let Some(lines) = table::painted(&self.cells, width, self.next) {
             self.cells.clear();
             self.lines.extend(lines);
             return;
         }
 
-        // No box fits: the same cells, one row each, in table order.
+        // No table fits: the same cells, one row each, in table order.
         for (at, row) in std::mem::take(&mut self.cells).into_iter().enumerate() {
             let at = u32::try_from(at).unwrap_or(u32::MAX);
             let lines = markdown_row(row, width, at, held, self.next);
@@ -185,8 +185,8 @@ impl Markdown<'_> {
     }
 }
 
-/// The columns a table has: its longest row's cells, so the box and the
-/// narrow fallback emit the same table at any width.
+/// The columns a table has: its longest row's cells, so the table and the
+/// narrow fallback emit the same one at any width.
 fn table_columns(rows: &[Row]) -> u32 {
     let most = rows
         .iter()
