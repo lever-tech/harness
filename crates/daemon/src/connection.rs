@@ -1,7 +1,7 @@
 //! One client's protocol, independent of the way its bytes travel. Every
 //! reply is a callback; taking an Up never waits for a session or a thread.
 use crate::{
-    actor::{Mail, Sink, Taken},
+    actor::{Mail, Save, Sink, Taken},
     journal::Journal,
     registry::Post,
 };
@@ -336,8 +336,8 @@ impl Connection {
                 session,
                 text,
                 caret,
-                revision,
-            } => self.draft(tag, session, text, caret, revision, client),
+                from,
+            } => self.draft(tag, session, text, caret, from, client),
 
             Up::Archive { tag, session } => self.archive(tag, session, false),
             Up::Delete { tag, session } => self.delete(tag, session),
@@ -635,15 +635,7 @@ impl Connection {
     /// session, and tells every client following it. A draft over
     /// [`DRAFT_LIMIT`] is refused here, before any session is asked: the bound
     /// of a draft is the same for every one.
-    fn draft(
-        &self,
-        tag: u64,
-        session: String,
-        text: String,
-        caret: usize,
-        revision: u64,
-        by: String,
-    ) {
+    fn draft(&self, tag: u64, session: String, text: String, caret: usize, from: u64, by: String) {
         if text.len() > DRAFT_LIMIT {
             let error = Error::new("InvalidDraft").with(Fact::Reason(format!(
                 "a draft is at most {} KiB",
@@ -658,23 +650,38 @@ impl Connection {
         }
 
         let output = self.output.clone();
-        let reply = Sink::new(move |kept: Result<()>| match kept {
+        let told = session.clone();
+        let reply = Sink::new(move |kept: Result<Save>| match kept {
             // A draft taken is answered by the `draft` every client following
             // the session is told, this one included.
-            Ok(()) => true,
+            Ok(Save::Kept) => true,
+            // Nothing was replaced: the client joins what it sent with this,
+            // and saves the two again from this revision.
+            Ok(Save::Behind(held)) => {
+                output.send(Down::DraftConflict {
+                    session: told.clone(),
+                    text: held.text,
+                    caret: held.caret,
+                    revision: held.revision,
+                });
+                true
+            }
             Err(error) => output.send(Down::Failed {
                 tag,
                 error: WireError::from(&error),
             }),
         });
 
-        let draft = crate::draft::Draft {
-            caret: crate::draft::caret(&text, caret),
-            text,
-            revision,
-        };
-
-        self.mail(session, Mail::Draft { draft, by, reply });
+        self.mail(
+            session,
+            Mail::Draft {
+                text,
+                caret,
+                from,
+                by,
+                reply,
+            },
+        );
     }
 
     /// Changes how `session` goes on. Words no launcher could be run with

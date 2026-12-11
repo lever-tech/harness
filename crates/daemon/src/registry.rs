@@ -342,6 +342,11 @@ fn refuse(mail: Mail, error: &Error) {
         Mail::Upload { mut reply, .. } => {
             reply.send(Err(lh_session::protocol::WireError::from(error)));
         }
+        // A draft no session took is the person's still: a client hears it was
+        // not kept, and keeps it to save again.
+        Mail::Draft { mut reply, .. } => {
+            reply.send(Err(error.clone()));
+        }
         // Unkeyed internal inputs have no remote sender.
         _ => {}
     }

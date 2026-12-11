@@ -107,27 +107,6 @@ impl Pending {
     }
 }
 
-/// The session's draft as the owner last said it: what the person has typed
-/// in it and not sent, which no record holds. A client keeps it to begin a
-/// composer where the person left it, and to know when another connection
-/// changed what it has.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Draft {
-    pub text: String,
-    /// Bytes from the beginning of the text.
-    pub caret: usize,
-    /// The count of the client whose save it is.
-    pub revision: u64,
-    /// The client whose save it is; empty where the owner does not know.
-    pub by: String,
-}
-
-impl Draft {
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-}
-
 /// An in-flight backward page read.
 #[derive(Clone, Copy, Debug)]
 struct Reading {
@@ -192,8 +171,6 @@ pub struct Mirror {
     pub stream: Stream,
     pub question: Option<Question>,
     pub fault: Option<WireError>,
-    /// What the person has typed in the session and not sent.
-    pub draft: Draft,
     /// `next` of the current subscription's `Head`: none before it, or once
     /// an event did not follow the last, until the next `Head`.
     head: Option<Seq>,
@@ -229,7 +206,6 @@ impl Mirror {
             stream: Stream::default(),
             question: None,
             fault: None,
-            draft: Draft::default(),
             head: None,
             resume: None,
             bytes: WindowBytes::default(),
@@ -492,20 +468,9 @@ impl Mirror {
                 self.fault = Some(error);
                 None
             }
-            Event::Draft {
-                text,
-                caret,
-                revision,
-                by,
-            } => {
-                self.draft = Draft {
-                    text,
-                    caret,
-                    revision,
-                    by,
-                };
-                None
-            }
+            // The draft of the session is the view's: a client of this
+            // library keeps no copy of what a person typed.
+            Event::Draft { .. } => None,
         };
 
         self.trim(self.max_bytes);
