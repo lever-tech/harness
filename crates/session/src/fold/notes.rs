@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 /// credential; the names are, so that a shell changed in nothing else is
 /// noticed and said too.
 fn shown(shell: &Shell) -> String {
-    let mut line = shell.display();
+    // The directory is told whole: a fold knows no host's home.
+    let mut line = shell.display(None);
 
     if !shell.env.is_empty() {
         let names: Vec<&str> = (shell.env.keys()).map(String::as_str).collect();

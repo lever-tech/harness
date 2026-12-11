@@ -223,6 +223,60 @@ fn a_session_with_no_shells_and_no_servers_says_so_beside_the_mark() {
 }
 
 #[test]
+fn a_directory_under_the_hosts_home_reads_from_the_tilde_and_no_other_does() {
+    let at = |name: &str, cwd: &str| {
+        let mut shell = shell(name, &["/bin/sh", "-c"]);
+        shell.cwd = Some(cwd.into());
+
+        shell
+    };
+    let banner = |home: Option<&str>| {
+        let origin = Origin {
+            program: "lever harness v1".into(),
+            ..origin()
+        };
+        let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 100, 18).unwrap();
+        let glance = Glance {
+            home: home.map(Into::into),
+            shells: vec![
+                at("shell", "/home/user/me"),
+                at("db", "/home/userX"),
+                at("api", "/home/user"),
+            ],
+            ..Glance::default()
+        };
+
+        app.open();
+        app.handle(
+            event(Event::Head {
+                next: 0,
+                glance: Box::new(glance),
+                status: None,
+                runtime: Default::default(),
+                catchup: Vec::new(),
+            }),
+            0,
+        );
+
+        rows(&mut app, 100, 18)[2].clone()
+    };
+
+    // The host's home, and a directory under it, read from the `~`. Only
+    // whole components are the home: a directory that begins with the same
+    // letters is another one and stays whole.
+    assert_eq!(
+        banner(Some("/home/user")),
+        "    ▄███  ▄███  shell: cwd=~/me · db: cwd=/home/userX · api: cwd=~"
+    );
+
+    // A host that names no home shows every directory whole.
+    assert_eq!(
+        banner(None),
+        "    ▄███  ▄███  shell: cwd=/home/user/me · db: cwd=/home/userX · api: cwd=/home/user"
+    );
+}
+
+#[test]
 fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
     let origin = Origin {
         program: "lever harness v1".into(),

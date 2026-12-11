@@ -248,7 +248,15 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
             .map(|node| node.id)
             .collect::<Vec<_>>()
     );
-    assert_eq!(mirror.glance, owner.glance);
+    // The owner says this host's home over the socket, which a view shows as
+    // `~`; a mirror folded from the log's own records never holds it.
+    assert_eq!(
+        mirror.glance.home,
+        std::env::var_os("HOME").map(std::path::PathBuf::from)
+    );
+    let mut sent = mirror.glance.clone();
+    sent.home = None;
+    assert_eq!(sent, owner.glance);
     drop(peer);
     drop(client);
     registry.send(Post::Close).ok().unwrap();

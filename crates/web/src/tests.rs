@@ -2676,7 +2676,8 @@ fn the_settings_say_where_each_shell_runs() {
     use lh_session::protocol::{PendingGlance, Runtime};
 
     let glance = Glance {
-        shells: vec![shell("shell", "/home"), shell("db", "/srv")],
+        home: Some("/home/user".into()),
+        shells: vec![shell("shell", "/home/user/me"), shell("db", "/srv")],
         ..Glance::default()
     };
 
@@ -2685,7 +2686,7 @@ fn the_settings_say_where_each_shell_runs() {
     assert_eq!(
         answer["state"]["settings"]["shells"],
         json!([
-            {"name": "shell", "moves": false, "now": "/bin/sh -c (cwd: /home)"},
+            {"name": "shell", "moves": false, "now": "/bin/sh -c (cwd: ~/me)"},
             {"name": "db", "moves": false, "now": "/bin/sh -c (cwd: /srv)"},
         ])
     );
@@ -2714,7 +2715,7 @@ fn the_settings_say_where_each_shell_runs() {
             {
                 "name": "shell",
                 "moves": false,
-                "now": "/bin/sh -c (cwd: /home)",
+                "now": "/bin/sh -c (cwd: ~/me)",
                 "next": "/bin/sh -c (cwd: /work)",
             },
             {"name": "db", "moves": false, "now": "/bin/sh -c (cwd: /srv)"},
