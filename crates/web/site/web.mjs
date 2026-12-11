@@ -4,7 +4,7 @@ import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Link } from './link.mjs';
 import { Objects, objectPath } from './objects.mjs';
 import { Bridge } from './bridge.mjs';
-import { DraftStore, NEW_SESSION } from './drafts.mjs';
+import { Visits, NEW_SESSION } from './drafts.mjs';
 import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
@@ -125,10 +125,6 @@ const dom = {
   pendingText: byId('pending-text'),
   pendingNote: byId('pending-note'),
   retry: byId('retry'),
-  refused: byId('refused'),
-  refusedText: byId('refused-text'),
-  dismissRefusal: byId('dismiss-refusal'),
-  draftLimit: byId('draft-limit'),
   approval: byId('approval'),
   approvalTitle: byId('approval-title'),
   approvalWhy: byId('approval-why'),
@@ -178,8 +174,7 @@ const clientId = makeClientId();
 // its server in the address bar, and a page a server served is its own.
 const link = Link.boot();
 const objects = new Objects({ request: link.request.bind(link), url: (path) => link.url(path) });
-const drafts = new DraftStore(link.draftsKey(location.pathname));
-const refusals = new Map();
+const visits = new Visits(link.newDraftKey(location.pathname));
 
 let bridge = null;
 let transport = null;
@@ -196,6 +191,9 @@ let retryTimer = 0;
 let warmthTimer = 0;
 let saveDraftTimer = 0;
 let draftSaveFailed = false;
+/** How long after the last edit what is typed is the owner's: the most a page
+ * that goes can lose. A session left, and a page hidden, save at once. */
+const DRAFT_SAVE_MS = 300;
 let frame = 0;
 let wantedSession = hashSession();
 // A roster entry being taken back by the head's own control: the popstate that
@@ -220,24 +218,98 @@ function noteDraftSave(result) {
   flashStatus('Drafts not saved: storage full.');
 }
 
-function persistDrafts() {
-  noteDraftSave(drafts.save());
+/**
+ * What is typed in `session` is the owner's, beside that session's log: the
+ * page holds it only until it is saved, and a save of what is already there
+ * is no line at all.
+ */
+function saveDraft(session, entry) {
+  if (!session || !entry || entry.draft === entry.saved) return;
+  if (state?.connection !== 'online') return;
+
+  entry.saved = entry.draft;
+  dispatch({ type: 'draft', session, text: entry.draft, caret: entry.end });
+}
+
+/** Every draft typed and not saved yet is the owner's, except the one with
+ * no session at all, which is the page's alone and kept in storage. */
+function flushDraftSave() {
+  if (saveDraftTimer) {
+    clearTimeout(saveDraftTimer);
+    saveDraftTimer = 0;
+  }
+  if (state?.selected) saveDraft(state.selected, visits.get(state.selected));
+
+  // The new session's draft has no session to be kept in, so it is kept here,
+  // and the last document's is read back when the next one starts.
+  scheduleNewDraftSave();
+}
+
+/**
+ * A prompt given back to `session` by a refusal, a withdrawal or a rewind: in
+ * an empty draft it is the draft, and where something is written it follows a
+ * blank line below, as one step of the field's own undo. It says what it did
+ * where it did not simply become the draft.
+ */
+function putBack(session, text, why) {
+  if (!text) return;
+
+  const entry = visits.touch(session);
+  const current = entry.draft;
+  const appended = current.trim() !== '';
+  const next = appended ? `${current}\n\n${text}` : text;
+
+  entry.draft = next;
+  entry.start = next.length;
+  entry.end = next.length;
+  if (session === state?.selected) {
+    composerView.setDraftText(next, next.length, next.length);
+    if (appended) flashStatus(`${why}: added after the draft`);
+  }
+  scheduleDraftSave();
 }
 
 function scheduleDraftSave() {
   clearTimeout(saveDraftTimer);
   saveDraftTimer = setTimeout(() => {
     saveDraftTimer = 0;
-    persistDrafts();
-  }, 250);
+    if (state?.selected) saveDraft(state.selected, visits.get(state.selected));
+  }, DRAFT_SAVE_MS);
 }
 
-function flushDraftSave() {
-  if (saveDraftTimer) {
-    clearTimeout(saveDraftTimer);
-    saveDraftTimer = 0;
+/**
+ * The draft the owner holds, as another connection saved it: the page takes
+ * it only where nothing of its own is unsaved, and says so where it cannot.
+ * One this page saved is its own echo, and the coordinator never sends it.
+ */
+function adoptDraft(draft) {
+  const entry = visits.touch(draft.session);
+
+  if (entry.draft !== entry.saved) {
+    flashStatus('draft also changed elsewhere');
+    return;
   }
-  persistDrafts();
+
+  entry.draft = draft.text;
+  entry.saved = draft.text;
+  entry.start = draft.caret;
+  entry.end = draft.caret;
+  if (state?.selected === draft.session) {
+    composerView.setDraftText(draft.text, draft.caret, draft.caret);
+  }
+  schedule();
+}
+
+let newDraftTimer = 0;
+
+/** The new session's draft, which only this page keeps, is written once the
+ * person stops: storage is asked nothing on every key. */
+function scheduleNewDraftSave() {
+  clearTimeout(newDraftTimer);
+  newDraftTimer = setTimeout(() => {
+    newDraftTimer = 0;
+    noteDraftSave(visits.save());
+  }, DRAFT_SAVE_MS);
 }
 
 /**
@@ -546,20 +618,10 @@ const sidebarView = new SidebarView(dom, {
       }, 1100);
     });
   },
-  onOpenHeld: (item) => selectSession(item.session),
   onDiscardHeld: (item) => {
-    if (item.kind === 'draft') {
-      noteDraftSave(drafts.discard(item.session));
-      // The roster can hold the draft of the session still selected behind it.
-      if (state?.selected === item.session) composerView.setDraftText('');
-      schedule();
-      return;
-    }
-    if (item.kind === 'recovered') {
-      dispatch({ type: 'dismiss_recovered' });
-      return;
-    }
-    refusals.delete(item.session);
+    // A prompt whose session left the list, and whether it arrived is not
+    // this page's to say: the person has its text, and puts it away.
+    if (item.kind === 'recovered') dispatch({ type: 'dismiss_recovered' });
     schedule();
   },
 });
@@ -601,9 +663,8 @@ const transcriptView = new TranscriptView(dom, {
 
 const composerView = new ComposerView(dom, {
   onDraftChange: (text, start, end) => {
-    const entry = drafts.touch(state?.selected ?? NEW_SESSION);
+    const entry = visits.touch(state?.selected ?? NEW_SESSION);
 
-    if (!entry) return;
     entry.draft = text;
     entry.start = start;
     entry.end = end;
@@ -645,12 +706,6 @@ const composerView = new ComposerView(dom, {
     }
   },
   onRetryPrompt: () => dispatch({ type: 'retry_prompt' }),
-  onDismissRefusal: () => {
-    if (state?.selected) {
-      refusals.delete(state.selected);
-      schedule();
-    }
-  },
   onSettings: () => paletteView.openSettings(),
   onFiles: (files) => void onUploadFiles(files),
   onDetach: (id, slot) => {
@@ -774,9 +829,7 @@ function feedLine(bytes) {
 function snapshotCurrentSession() {
   if (!state?.selected) return;
 
-  const entry = drafts.touch(state.selected);
-
-  if (!entry) return;
+  const entry = visits.touch(state.selected);
 
   if (dom.transcript.clientHeight > 0) {
     entry.scrollTop = dom.transcript.scrollTop;
@@ -798,6 +851,9 @@ function focusConversation() {
 
 function selectSession(id) {
   snapshotCurrentSession();
+  // The draft of the session being left is the owner's before another takes
+  // the composer: nothing typed here waits for a later moment.
+  flushDraftSave();
   wantedSession = id;
   sidebarView.showConversation();
   if (id) {
@@ -873,10 +929,10 @@ function returnToConversation() {
     const hash = `#${encodeURIComponent(state.selected)}`;
 
     if (location.hash !== hash) history.pushState({ session: state.selected }, '', hash);
-    transcriptView.restoreReading(drafts.get(state.selected));
+    transcriptView.restoreReading(visits.get(state.selected));
     focusConversation();
   } else {
-    transcriptView.restoreReading(drafts.get(NEW_SESSION));
+    transcriptView.restoreReading(visits.get(NEW_SESSION));
   }
 
   schedule();
@@ -901,15 +957,18 @@ function startNewSession() {
  * is that session's now, and the new-session row holds nothing.
  */
 function adoptNewDraft(session) {
-  const text = drafts.get(NEW_SESSION)?.draft ?? '';
-  const entry = drafts.touch(session);
-
-  if (entry === null) return;
+  const text = visits.get(NEW_SESSION)?.draft ?? '';
+  const entry = visits.touch(session);
 
   entry.draft = text;
   entry.start = text.length;
   entry.end = text.length;
-  noteDraftSave(drafts.discard(NEW_SESSION));
+
+  // The draft has a session now, so it is that session's and the owner's:
+  // nothing of it is left in the one place no owner keeps.
+  visits.forget(NEW_SESSION);
+  noteDraftSave(visits.save());
+  saveDraft(session, entry);
 }
 
 /**
@@ -1129,35 +1188,37 @@ function apply(answer, sent) {
   }
 
   if (answer.submitted && sent) {
-    const entry = drafts.touch(sent.session);
+    const entry = visits.touch(sent.session);
 
-    if (entry) {
-      entry.draft = '';
-      entry.start = 0;
-      entry.end = 0;
-    }
-    flushDraftSave();
+    entry.draft = '';
+    entry.start = 0;
+    entry.end = 0;
+    // The text was taken as a prompt: the draft the owner holds is the empty
+    // one, and it is that now rather than a moment later.
+    saveDraft(sent.session, entry);
     if (state.selected === sent.session) {
       composerView.setDraftText('');
     }
   }
 
+  if (answer.draft && answer.draft.session === next.selected) adoptDraft(answer.draft);
+
+  // A prompt the owner did not take is the person's again: in an empty draft
+  // it is the draft, and where something is written it follows a blank line
+  // below, as one step of the field's own undo.
   if (answer.refused) {
-    refusals.set(answer.refused.session, answer.refused.text);
+    putBack(answer.refused.session, answer.refused.text, 'not sent');
   }
 
-  if (answer.withdrawn) {
-    const entry = drafts.touch(answer.withdrawn.session);
+  // What waited, what went unsaid and what a rewind took out of the
+  // transcript is put back the same way: nothing typed here is ever replaced
+  // under the person.
+  if (answer.returned) {
+    const entry = visits.get(answer.returned.session);
+    const appended = (entry?.draft ?? '').trim() !== '';
 
-    if (entry) {
-      entry.draft = answer.withdrawn.text;
-      entry.start = entry.draft.length;
-      entry.end = entry.draft.length;
-      flushDraftSave();
-    }
-    if (state.selected === answer.withdrawn.session) {
-      composerView.setDraftText(answer.withdrawn.text);
-    }
+    putBack(answer.returned.session, answer.returned.text, answer.returned.why);
+    if (!appended) schedule();
   }
 
   if (next.selected !== prevSelected) {
@@ -1169,7 +1230,7 @@ function apply(answer, sent) {
       adoptNewDraft(next.selected);
     }
 
-    const entry = drafts.get(next.selected ?? NEW_SESSION);
+    const entry = visits.get(next.selected ?? NEW_SESSION);
 
     composerView.setDraftText(entry?.draft ?? '', entry?.start ?? 0, entry?.end ?? 0);
 
@@ -1182,25 +1243,15 @@ function apply(answer, sent) {
     }
   }
 
-  if (Array.isArray(next.known)) {
-    const knownSet = new Set(next.known);
+  if (Array.isArray(next.known)) visits.tidy(next.known);
 
-    for (const id of [...refusals.keys()]) {
-      if (id !== next.selected && !knownSet.has(id)) refusals.delete(id);
-    }
-    drafts.tidy(next.known);
-  }
-
-  // The session on screen left the list: the roster is where its text is held.
-  // A person who opened a new session left nothing; the list still holds it.
+  // The session on screen left the list with a prompt nothing could settle:
+  // the roster is where that text is held. A session's draft is the owner's,
+  // and comes back to the list with the session.
   const left = Array.isArray(next.known) && !next.known.includes(prevSelected);
 
-  if (prevSelected && next.selected === null && left) {
-    const heldDraft = (drafts.get(prevSelected)?.draft ?? '') !== '';
-    const kept = next.recovered?.session === prevSelected;
-    const refused = refusals.has(prevSelected);
-
-    if (heldDraft || kept || refused) sidebarView.showRoster();
+  if (prevSelected && next.selected === null && left && next.recovered?.session === prevSelected) {
+    sidebarView.showRoster();
   }
 
   if (answer.insert) {
@@ -1370,20 +1421,15 @@ function draw() {
     if (button.hidden !== !showReconnect) button.hidden = !showReconnect;
   }
 
-  sidebarView.render(state, refusals, drafts);
+  sidebarView.render(state, visits);
   paletteView.render(state);
 
   transcriptView.render(state, readMarkdown);
 
-  const selected = state?.selected ?? null;
-  const noSlot = Boolean(selected) && !drafts.canHold(selected);
-
   composerView.render(
     state,
-    selected ? refusals.get(selected) ?? '' : '',
     formatRetry(),
     fatal !== '',
-    noSlot,
     opening !== null,
     heldFiles.map((held) => ({ id: held.id, name: held.file.name, bytes: held.file.size })),
   );
@@ -1408,6 +1454,7 @@ dom.navReconnect.addEventListener('click', reconnectNow);
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) transport?.resume();
+  else flushDraftSave();
   syncSight(false);
 });
 window.addEventListener('online', () => transport?.resume());
@@ -1450,7 +1497,7 @@ window.addEventListener('popstate', () => {
       wantedSession = next;
       dispatch({ type: 'select', session: next });
     } else {
-      transcriptView.restoreReading(drafts.get(next));
+      transcriptView.restoreReading(visits.get(next));
       focusConversation();
     }
     schedule();
@@ -1681,13 +1728,13 @@ async function boot() {
 
   composerView.setDraftLimit(bridge.draftLimit);
   paletteView.setCommands(bridge.commands);
-  drafts.load(bridge.draftLimit);
+  visits.load(bridge.draftLimit);
 
   openAskedSession();
 
   // A page that opens on no session opens on the draft written for a new one.
   if (!wantedSession) {
-    const entry = drafts.get(NEW_SESSION);
+    const entry = visits.get(NEW_SESSION);
 
     composerView.setDraftText(entry?.draft ?? '', entry?.start ?? 0, entry?.end ?? 0);
   }

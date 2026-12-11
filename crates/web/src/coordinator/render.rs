@@ -638,9 +638,10 @@ impl Coordinator {
         let submitted = std::mem::take(&mut self.submitted);
         let refused = self.refused.take();
         let notify = self.notify.take();
-        let withdrawn = self.withdrawn.take();
+        let returned = self.returned.take();
         let ask = self.ask.take();
         let insert = self.insert.take();
+        let draft = self.draft.take();
         let upload_tag = self.upload_tag.take();
         let reconnect = self.reconnect();
         let question = self.asking().map(|asking| asking.out);
@@ -652,9 +653,10 @@ impl Coordinator {
             refused: refused.clone(),
             reconnect,
             notify: notify.clone(),
-            withdrawn: withdrawn.as_ref(),
+            returned: returned.as_ref(),
             ask: ask.as_ref(),
             insert: insert.as_deref(),
+            draft: draft.clone(),
             upload_tag,
         };
 

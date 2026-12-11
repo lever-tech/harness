@@ -241,6 +241,13 @@ impl Coordinator {
                     return;
                 };
                 if sure {
+                    // The prompt leaves the transcript: it is the person's
+                    // again once the session went back, and no earlier.
+                    let text = lh_view::prompts(self.current_mirror().history().nodes())
+                        .into_iter()
+                        .find(|(at, _)| *at == to)
+                        .map_or_else(String::new, |(_, text)| text.to_owned());
+                    self.rewinding = Some((session.clone(), to, text));
                     self.tagged("rewound", |tag| Up::Rewind { tag, session, to });
                     return;
                 }

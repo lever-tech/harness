@@ -2120,7 +2120,7 @@ fn withdrawn_on_background_hot_mirror_and_on_gap() {
 
     // Out-of-order Record::Withdrawn (Gap) must NOT emit withdrawn or notice.
     let gap = page.down(&record(99, Record::Withdrawn { inputs: vec![1] }));
-    assert_eq!(gap["withdrawn"], Value::Null);
+    assert_eq!(gap["returned"], Value::Null);
     assert_eq!(gap["state"]["notice"], Value::Null);
 
     // Re-subscribe SESSION cleanly by switching to it and back, then withdraw in-order in background.
@@ -2131,8 +2131,8 @@ fn withdrawn_on_background_hot_mirror_and_on_gap() {
 
     let bg = page.down(&record(2, Record::Withdrawn { inputs: vec![2] }));
     assert_eq!(
-        bg["withdrawn"],
-        json!({"session": SESSION, "text": "bg prompt 2"})
+        bg["returned"],
+        json!({"session": SESSION, "text": "bg prompt 2", "why": "not sent"})
     );
     assert!(
         bg["state"]["notice"]
@@ -2919,12 +2919,18 @@ fn a_withdrawn_prompt_comes_back_to_the_draft() {
         }
 
         let answer = page.down(&record(0, Record::Withdrawn { inputs: vec![9] }));
-        let text = json!({"session": SESSION, "text": "queued"});
-        assert_eq!(answer["withdrawn"], text, "{notice}");
+        // What this page asked for it said itself; what the owner gave up
+        // went unsent.
+        let why = match phase.is_some() {
+            true => "withdrawn",
+            false => "not sent",
+        };
+        let text = json!({"session": SESSION, "text": "queued", "why": why});
+        assert_eq!(answer["returned"], text, "{notice}");
         assert_eq!(answer["state"]["notice"], notice);
 
         let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
-        assert_eq!(next["withdrawn"], Value::Null, "said once");
+        assert_eq!(next["returned"], Value::Null, "said once");
     }
 }
 
@@ -3547,6 +3553,49 @@ fn a_steer_sends_the_queue_into_the_running_turn_and_a_deciding_approval_hides_i
         steer["state"]["notice"],
         "decide the pending approval first"
     );
+}
+
+#[test]
+fn the_prompt_this_page_went_back_before_is_the_persons_again() {
+    let records = [
+        started(1),
+        told("first prompt"),
+        said("an answer"),
+        done(1),
+        started(2),
+        told("second prompt"),
+    ];
+    let mut page = page(records);
+    let rewound = run(&mut page, "rewind", Some(&format!("{SESSION}:5!")));
+    assert_eq!(sent(&rewound, "rewind")[0]["to"], 5);
+
+    // The prompt leaves the transcript with the rewind: it is the person's to
+    // send again, said once, and only when the session went back to it.
+    page.down(&record(7, record_of(json!({"type": "rewind", "to": 1}))));
+    let elsewhere = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert_eq!(
+        elsewhere["returned"],
+        Value::Null,
+        "not the point asked for"
+    );
+
+    let back = page.down(&record(8, record_of(json!({"type": "rewind", "to": 5}))));
+    assert_eq!(
+        back["returned"],
+        json!({"session": SESSION, "text": "second prompt", "why": "rewound"})
+    );
+    let again = page.act(json!({"type": "sight", "now_ms": 2.0}));
+    assert_eq!(again["returned"], Value::Null, "said once");
+
+    // A rewind this page never asked for takes nothing out of its hands, and
+    // puts nothing in them.
+    let mut theirs = among(&[]);
+    for (seq, said) in (1..).zip([started(1), told("first prompt"), said("an answer"), done(1)]) {
+        theirs.down(&record(seq, said));
+    }
+    theirs.down(&record(5, record_of(json!({"type": "rewind", "to": 1}))));
+    let untouched = theirs.act(json!({"type": "sight", "now_ms": 3.0}));
+    assert_eq!(untouched["returned"], Value::Null);
 }
 
 #[test]
@@ -4409,8 +4458,8 @@ fn a_withdrawn_prompt_restores_both_text_and_attached_files() {
 
     let answer = page.down(&record(0, Record::Withdrawn { inputs: vec![9] }));
     assert_eq!(
-        answer["withdrawn"],
-        json!({"session": SESSION, "text": "check this"})
+        answer["returned"],
+        json!({"session": SESSION, "text": "check this", "why": "withdrawn"})
     );
     assert_eq!(
         answer["state"]["attachments"],
@@ -4874,4 +4923,97 @@ fn an_effort_staged_for_the_next_request_is_what_a_choice_compares_with() {
     // The effort in force: choosing it takes the staged change back.
     let answer = run(&mut page, "effort", Some("high"));
     assert_eq!(sent(&answer, "set")[0]["effort"], "high");
+}
+
+/// What the page typed is kept by the owner, beside the session, and what
+/// another connection saved is told to the page once.
+#[test]
+fn a_draft_is_saved_to_the_owner_and_another_connections_is_told_once() {
+    let mut page = page([]);
+
+    // A caret the page counts in the units its fields do: after the arrow is
+    // three bytes into the text the owner keeps.
+    let answer = page.act(json!({
+        "type": "draft",
+        "session": SESSION,
+        "text": "➡ then",
+        "caret": 1,
+    }));
+    let saved = sent(&answer, "draft");
+    assert_eq!(saved.len(), 1, "{answer}");
+    assert_eq!(saved[0]["session"], SESSION);
+    assert_eq!(saved[0]["text"], "➡ then");
+    assert_eq!(saved[0]["caret"], 3, "bytes, where the owner counts them");
+    assert_eq!(saved[0]["revision"], 1);
+
+    // The same text again is another save, and its own count.
+    let again = page.act(json!({
+        "type": "draft",
+        "session": SESSION,
+        "text": "➡ then",
+        "caret": 0,
+    }));
+    assert_eq!(sent(&again, "draft")[0]["revision"], 2);
+
+    // This page's own echo says nothing: it knows what it saved.
+    let echo = page.down(&event(
+        SESSION,
+        Event::Draft {
+            text: "➡ then".into(),
+            caret: 3,
+            revision: 2,
+            by: CLIENT.into(),
+        },
+    ));
+    assert_eq!(echo["draft"], Value::Null);
+
+    // Another connection's is the page's to take, or to say it could not.
+    let other = page.down(&event(
+        SESSION,
+        Event::Draft {
+            text: "➡ then, and more".into(),
+            caret: 3,
+            revision: 1,
+            by: "fedcba9876543210".into(),
+        },
+    ));
+    assert_eq!(
+        other["draft"],
+        json!({"session": SESSION, "text": "➡ then, and more", "caret": 1}),
+        "the caret comes back in the units the page counts"
+    );
+
+    // Said once: the next exchange carries no draft, since a page that took
+    // it has it.
+    let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert_eq!(next["draft"], Value::Null);
+}
+
+#[test]
+fn a_draft_is_not_saved_with_no_connection_and_one_too_long_is_refused() {
+    let mut offline = Page::new();
+    let answer = offline.act(json!({
+        "type": "draft",
+        "session": SESSION,
+        "text": "held here",
+        "caret": 0,
+    }));
+    assert!(sent(&answer, "draft").is_empty(), "{answer}");
+    assert_eq!(answer["state"]["notice"], Value::Null);
+
+    let mut page = page([]);
+    let long = "x".repeat(lh_core::conversation::PROMPT_LIMIT + 1);
+    let answer = page.act(json!({
+        "type": "draft",
+        "session": SESSION,
+        "text": long,
+        "caret": 0,
+    }));
+    assert!(sent(&answer, "draft").is_empty(), "nothing is sent");
+    assert!(
+        answer["state"]["notice"]
+            .as_str()
+            .is_some_and(|line| line.starts_with("not saved")),
+        "{answer}"
+    );
 }
