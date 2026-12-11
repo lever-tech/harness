@@ -158,7 +158,7 @@ fn one_record_reports_every_unknown_field_with_its_position() {
         error(&shown),
         concat!(
             "lh: InvalidConfig: unknown field `first` at line 3, column 5; unknown field `second` at line 4, column 5; allowed fields: ",
-            "model, description, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, mounts, private_mounts, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
+            "model, description, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, meter, mounts, private_mounts, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
             "  path: ~/config.yaml\n  line: 3, column 5\n"
         )
     );
