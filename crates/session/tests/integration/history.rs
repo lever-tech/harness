@@ -367,9 +367,9 @@ fn a_rewind_leaves_the_path_the_conversation_is_on() {
     );
     assert_eq!(current(&history), Some("other way"));
 
-    // A turn whose end the rewind took owes a footer to no one.
-    let last_done = history.last_done().map(|(seq, _)| seq);
-    assert_eq!(last_done, None);
+    // Every end the tree held was after the point it went to: none of them
+    // stands in it now.
+    assert_eq!(history.last_done(), None);
 }
 
 #[test]
@@ -495,7 +495,7 @@ fn a_conversation_with_no_rewind_is_one_line_of_points() {
 }
 
 #[test]
-fn a_point_no_prompt_stands_at_is_where_the_conversation_is() {
+fn a_state_between_points_stands_the_point_before_it() {
     // A rewind into the middle of a turn: the state is no point's, and the
     // point before it is the one the conversation stands at.
     let mut records = two_turns();
