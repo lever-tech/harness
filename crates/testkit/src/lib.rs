@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Output, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -345,9 +345,16 @@ pub fn lh(built: &str, dir: &Path) -> Command {
 pub fn clock(dir: &Path) -> PathBuf {
     dir.join("test-clock")
 }
+/// The clock moves, one at a time in this process. A test moves one
+/// directory's clock from more than one thread -- a stalled peer's tick and a
+/// wait the client reported -- and a move reads the time, writes the next
+/// beside it under one name, and renames it over: two at once read the same
+/// time, and lose one of the moves or rename a name the other took.
+static MOVING: Mutex<()> = Mutex::new(());
 /// Moves the test clock of every `lh` run in `dir` forward by `by`. The new
 /// time goes in whole: written beside, then renamed over.
 pub fn advance(dir: &Path, by: Duration) {
+    let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
     let file = clock(dir);
     let moved: u64 = fs::read_to_string(&file).map_or(0, |text| text.trim().parse().unwrap());
     let next = dir.join("test-clock.next");
