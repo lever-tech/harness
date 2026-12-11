@@ -209,8 +209,8 @@ impl Composer {
                 'e' => self.focus(self.end()),
                 'b' => self.focus(motion::before(&self.text, self.cursor)),
                 'f' => self.focus(motion::after(&self.text, self.cursor)),
-                'p' => self.vertical(false),
-                'n' => self.vertical(true),
+                'p' => self.vertical(false, !key.repeat),
+                'n' => self.vertical(true, !key.repeat),
                 'h' => self.erase(motion::before(&self.text, self.cursor), self.cursor),
                 'd' => self.erase(self.cursor, motion::after(&self.text, self.cursor)),
                 'k' => self.kill(self.cursor, self.kill_end(), false),
@@ -281,8 +281,8 @@ impl Composer {
             Code::Right => self.focus(motion::after(&self.text, self.cursor)),
             Code::Home => self.focus(self.start()),
             Code::End => self.focus(self.end()),
-            Code::Up => self.vertical(false),
-            Code::Down => self.vertical(true),
+            Code::Up => self.vertical(false, !key.repeat),
+            Code::Down => self.vertical(true, !key.repeat),
             _ => return false,
         }
         true
@@ -486,8 +486,10 @@ impl Composer {
 
     /// Keep a preferred display column across short rows. In the draft the outer
     /// row finishes the text, so only from its very end does a vertical key
-    /// reach the prompts sent before; among those it steps from one to the next.
-    fn vertical(&mut self, down: bool) {
+    /// reach the prompts sent before, and only a fresh press does: a key held
+    /// stops there rather than running through what was sent. Among those
+    /// prompts it steps from one to the next, held or not.
+    fn vertical(&mut self, down: bool, fresh: bool) {
         if self.row(down) {
             return;
         }
@@ -503,7 +505,9 @@ impl Composer {
             return;
         }
 
-        self.recall(!down);
+        if fresh {
+            self.recall(!down);
+        }
     }
 
     /// Whether a prompt sent before is what the draft holds, which the arrows

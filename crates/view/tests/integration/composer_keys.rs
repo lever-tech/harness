@@ -145,6 +145,43 @@ fn the_arrows_complete_the_draft_before_they_reach_history() {
     assert_eq!(editor.text(), "sent");
 }
 
+/// A key the terminal says is held goes no further than the edge of the draft:
+/// only a fresh press of it steps into the prompts sent before.
+#[test]
+fn a_held_key_stops_at_the_edge_of_the_draft() {
+    let held = |code| Key {
+        repeat: true,
+        ..Key::new(code)
+    };
+    let mut editor = at("ab|cd");
+    editor.remember("sent".into());
+
+    // The one press that completes the draft, then the same key held down.
+    press(&mut editor, "up");
+    assert_at(&mut editor, "|abcd");
+    for _ in 0..3 {
+        editor.key(held(Code::Up));
+        assert_at(&mut editor, "|abcd");
+    }
+
+    // Let go of it, and the press after is a press: back into what was sent.
+    press(&mut editor, "up");
+    assert_eq!(editor.text(), "sent");
+
+    // At the end of the draft the same key held asks for nothing newer, and a
+    // press of its own finds nothing there to reach either.
+    let mut editor = at("ab|cd");
+    editor.remember("sent".into());
+    press(&mut editor, "down");
+    assert_at(&mut editor, "abcd|");
+    for _ in 0..3 {
+        editor.key(held(Code::Down));
+        assert_at(&mut editor, "abcd|");
+    }
+    press(&mut editor, "down");
+    assert_at(&mut editor, "abcd|");
+}
+
 /// Marks, emoji modifiers, ZWJ families and regional pairs are never split by editing.
 #[test]
 fn grapheme_editing() {
