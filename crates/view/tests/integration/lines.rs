@@ -13,7 +13,7 @@ use lh_session::{
 use lh_view::{
     outline::{Content, Outline, Part as Place},
     page::{
-        self, Key, Zoom,
+        self, Key, Motion, Zoom,
         lines::{Env, Held, Lines},
     },
 };
@@ -1758,4 +1758,180 @@ fn a_fold_the_person_makes_moves_the_mark_to_the_block_that_shows_it() {
     outline.toggle(list);
     outline.lay(&blocks, &content, 80, 24);
     assert_eq!(moving(&outline), [list]);
+}
+
+/// Work paused while it waits on a child swells rather than shines: the whole
+/// row goes from the base it rests in to the edge and back, once every two
+/// periods of the shine, on the same clock.
+#[test]
+fn work_paused_on_a_child_breathes_instead_of_shining() {
+    let mut patient = mirror(vec![
+        started(1),
+        user("go"),
+        call("agent", json!({"action": "wait", "names": ["review"]})),
+        ruled("a", "allow", None),
+    ]);
+    patient.status = Some(working());
+    let env = Env::default();
+    let key = node(2, Part::Call(0));
+    let lines = Lines::new(&patient, &env).at(0);
+
+    // The log states the pause in the call itself: an agent call that waits
+    // until a child is idle, which the gate let run.
+    assert_eq!(lines.motion(&key), Some(Motion::Breathe));
+
+    let at = |now_ms: u64| {
+        Lines::new(&patient, &env)
+            .at(now_ms)
+            .head(&key, 40, true)
+            .remove(0)
+    };
+    let (start, half, whole) = (at(0), at(2_400), at(4_800));
+    let cells = columns(&start.text());
+
+    // The words are the block's own on every frame, and the whole row is the
+    // one style at a time: no window, no crown.
+    assert_eq!(words(vec![start.clone()]), ["wait for review"]);
+    assert_eq!(columns(&half.text()), cells);
+    for row in [&start, &half] {
+        assert!(styled_at(row, Style::ShineCore).is_empty());
+    }
+    assert_eq!(
+        styled_at(&start, Style::ShineBase),
+        (0..cells).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        styled_at(&half, Style::ShineEdge),
+        (0..cells).collect::<Vec<_>>()
+    );
+
+    // It turns over at a shine's period, and takes two of them: the frame
+    // before 2.4 s still rests, and 4.8 s is back where it began.
+    assert_eq!(
+        styled_at(&at(2_399), Style::ShineBase),
+        (0..cells).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        styled_at(&whole, Style::ShineBase),
+        (0..cells).collect::<Vec<_>>()
+    );
+
+    // The same call, going rather than waiting, shines instead.
+    let mut going = mirror(vec![
+        started(1),
+        user("go"),
+        call("agent", json!({"action": "status", "names": ["review"]})),
+        ruled("a", "allow", None),
+    ]);
+    going.status = Some(working());
+
+    assert_eq!(Lines::new(&going, &env).motion(&key), Some(Motion::Shine));
+}
+
+/// A list stands for what it holds: closed over one call that waits, it
+/// swells; with work of its own going in it, it shines.
+#[test]
+fn a_list_wears_the_motion_of_the_work_it_holds() {
+    let mut patiently = mirror(vec![
+        started(1),
+        user("go"),
+        message(json!({
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "wait"}).to_string()}},
+                {"id": "b", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "wait", "names": ["x"]}).to_string()}},
+            ],
+        })),
+        ruled("a", "allow", None),
+        ruled("b", "allow", None),
+    ]);
+    patiently.status = Some(working());
+
+    let list = node(2, Part::Work(1));
+    assert_eq!(
+        Lines::new(&patiently, &Env::default()).motion(&list),
+        Some(Motion::Breathe)
+    );
+
+    // One of the two still works: the list shines until that call is done.
+    let mut busy = mirror(vec![
+        started(1),
+        user("go"),
+        message(json!({
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "wait"}).to_string()}},
+                {"id": "b", "type": "function", "function": {"name": "shell", "arguments": json!({"command": "ls"}).to_string()}},
+            ],
+        })),
+        ruled("a", "allow", None),
+        ruled("b", "allow", None),
+    ]);
+    busy.status = Some(working());
+
+    assert_eq!(
+        Lines::new(&busy, &Env::default()).motion(&list),
+        Some(Motion::Shine)
+    );
+}
+
+/// A call that waits on the person, and one that failed, stand still: no
+/// frame of a motion is on either, whatever the clock says.
+#[test]
+fn a_call_that_waits_on_the_person_does_not_move() {
+    let env = Env::default();
+    let key = node(2, Part::Call(0));
+
+    // The log let a call run, and the person is asked about it: while the
+    // answer is missing the session gets on with nothing, so its rows stand
+    // still on every frame, and the row says what it waits for.
+    let mut asked = mirror(vec![
+        started(1),
+        user("go"),
+        call("agent", json!({"action": "wait"})),
+        ruled("a", "allow", None),
+    ]);
+    asked.status = Some(working());
+    asked.question = Some(Question {
+        call: "a".into(),
+        loads: Vec::new(),
+        why: "outside workspace".into(),
+    });
+
+    let lines = Lines::new(&asked, &env).at(0);
+    assert_eq!(lines.motion(&key), None);
+
+    let held = lines.head(&key, 40, true);
+    assert!(!held.iter().any(shines));
+
+    // The words are the call's own, and no frame of a motion is among them.
+    assert_eq!(words(held), ["wait for all"]);
+
+    // A call the log asks the person about, with no answer yet, is not one
+    // that runs: nothing of it is coming to move.
+    let mut asking = mirror(vec![
+        started(1),
+        user("go"),
+        call("agent", json!({"action": "wait"})),
+        ruled("a", "ask", None),
+    ]);
+    asking.status = Some(working());
+
+    let lines = Lines::new(&asking, &env).at(0);
+    assert_eq!(lines.motion(&key), None);
+    assert!(!lines.head(&key, 40, true).iter().any(shines));
+
+    // A call that failed ended; nothing of it is still coming.
+    let mut failed = mirror(vec![
+        started(1),
+        user("go"),
+        call("shell", json!({"command": "ls"})),
+        ruled("a", "allow", None),
+        tool_result(json!({"status": "interrupted"})),
+    ]);
+    failed.status = Some(working());
+
+    let lines = Lines::new(&failed, &env).at(0);
+    assert_eq!(lines.motion(&key), None);
+    assert!(!lines.head(&key, 40, true).iter().any(shines));
 }

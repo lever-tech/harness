@@ -324,9 +324,10 @@ pub fn has_unshown_pending_settings(
     profile_unshown || effort_unshown || switches_staged || shells_staged || opaque_pending
 }
 
-// The mark of work still going, and the clock it moves by. A paint-only
-// clock; it never changes the owner's phase or history.
-mod shine {
+// The mark of work still going, the shape it takes, and the clock it moves
+// by. A paint-only clock; it never changes the owner's phase or history.
+mod motion {
+    use crate::page::Motion;
     use lh_front::{Line, line::Style, width::columns};
 
     /// How long one sweep takes, whatever the row is long.
@@ -348,12 +349,19 @@ mod shine {
         now_ms.checked_add(FRAME_MS - now_ms % FRAME_MS)
     }
 
-    /// `row` with the shine across it: the base a header's words are left in
-    /// while its work goes, an edge either side of a crown at full brightness.
-    /// The window sweeps left to right once a period, and travels the row's
-    /// own width and its own, so that it comes in and leaves rather than
-    /// beginning on the words.
-    pub(crate) fn across(row: &Line, now_ms: u64) -> Line {
+    /// `row` with `motion` on it, at the frame `now_ms` is in.
+    pub(crate) fn across(row: &Line, motion: Motion, now_ms: u64) -> Line {
+        match motion {
+            Motion::Shine => swept(row, now_ms),
+            Motion::Breathe => swelling(row, now_ms),
+        }
+    }
+
+    /// The shine: the base a header's words are left in while its work goes,
+    /// an edge either side of a crown at full brightness. The window sweeps
+    /// left to right once a period, and travels the row's own width and its
+    /// own, so that it comes in and leaves rather than beginning on the words.
+    fn swept(row: &Line, now_ms: u64) -> Line {
         let cells = columns(&row.text());
         let travel = cells + WINDOW;
         let at = (frame(now_ms) % FRAMES) as usize * travel / FRAMES as usize;
@@ -362,6 +370,19 @@ mod shine {
         row.restyle(0, cells, Style::ShineBase)
             .restyle(at, at + WINDOW, Style::ShineEdge)
             .restyle(crown, crown + 1, Style::ShineCore)
+    }
+
+    /// The breathe: the words of work paused while it waits on a child, the
+    /// whole row swelling from the base to the edge and back. It turns over at
+    /// a shine's period and takes two of them, on the same clock, so the two
+    /// motions cannot drift apart.
+    fn swelling(row: &Line, now_ms: u64) -> Line {
+        let style = match (frame(now_ms) / FRAMES) % 2 {
+            0 => Style::ShineBase,
+            _ => Style::ShineEdge,
+        };
+
+        row.restyle(0, columns(&row.text()), style)
     }
 }
 

@@ -8,8 +8,8 @@ mod table;
 
 pub(super) use calls::going as call_going;
 
-use super::{Arriving, Key, Shown, actions_active, arriving, thought_active};
-use crate::{outline::Content, shine};
+use super::{Arriving, Key, Motion, Shown, actions_active, arriving, thought_active};
+use crate::{motion, outline::Content};
 use lh_core::conversation::Message;
 use lh_front::{Line, line::Style};
 use lh_session::{
@@ -331,24 +331,32 @@ impl<'a> Lines<'a> {
 
     /// What a block shows of work still going: a call the log let run and a
     /// tool owes its result, the reply still arriving, and whatever list
-    /// holds either. Nothing moves once the owner reports no phase.
-    pub fn active(&self, key: &Key) -> bool {
+    /// holds either — shining where the work goes, and swelling where it is
+    /// paused waiting on a child. Nothing moves once the owner reports no
+    /// phase, so a call that waits on a person is still.
+    pub fn motion(&self, key: &Key) -> Option<Motion> {
         if !actions_active(self.mirror) {
-            return false;
+            return None;
         }
 
         match key {
-            Key::Thinking => thought_active(self.mirror),
-            Key::Calling => self.mirror.stream.calling || !self.mirror.stream.calls.is_empty(),
-            Key::Saying | Key::Queued(_) | Key::Footer(_) => false,
-            Key::Between(id) => self.between.get(id).is_some_and(|counts| counts.going),
+            Key::Thinking => thought_active(self.mirror).then_some(Motion::Shine),
+            Key::Calling => (self.mirror.stream.calling || !self.mirror.stream.calls.is_empty())
+                .then_some(Motion::Shine),
+            Key::Saying | Key::Queued(_) | Key::Footer(_) => None,
+            Key::Between(id) => self.between.get(id).and_then(index::Counts::motion),
             Key::Node(id) => match self.nodes.get(id) {
                 // What a rewind left behind is not going anywhere.
-                Some(entry) if matches!(entry.node.kind, Kind::Rewind { .. }) => false,
-                Some(entry) => entry.counts.going,
-                None => false,
+                Some(entry) if matches!(entry.node.kind, Kind::Rewind { .. }) => None,
+                Some(entry) => entry.counts.motion(),
+                None => None,
             },
         }
+    }
+
+    /// Whether the block shows work that is not done.
+    pub fn active(&self, key: &Key) -> bool {
+        self.motion(key).is_some()
     }
 
     /// What a surface marks of a block besides its words: `fault` where a
@@ -542,12 +550,10 @@ impl Content<Key> for Lines<'_> {
 
         // The mark of work still going is a motion across the block's first
         // row: it costs no cell, and the chevron before it stays a chevron.
-        // Only the one block of a chain the person sees moving wears it.
-        if mover
-            && self.active(key)
-            && let Some(first) = lines.first_mut()
-        {
-            *first = shine::across(first, self.now_ms);
+        // Only the one block of a chain the person sees moving wears it, and
+        // the motion is the one its own work has.
+        if mover && let (Some(first), Some(motion)) = (lines.first_mut(), self.motion(key)) {
+            *first = motion::across(first, motion, self.now_ms);
         }
         lines
     }
