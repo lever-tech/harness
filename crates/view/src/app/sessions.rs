@@ -437,7 +437,7 @@ impl App {
     /// What a session is called: see `roster::label`. Of the one on screen
     /// the view knows it before the list does. The title and what a person is
     /// told of a session are said by this; the border says `border_label`.
-    pub(super) fn label(&self, session: &str) -> String {
+    pub fn label(&self, session: &str) -> String {
         let glance = &self.view.mirror.glance;
         let shown = session == self.view.session;
         let opening = glance.opening.as_ref().filter(|_| !session.contains('/'));

@@ -32,23 +32,23 @@ pub(super) enum Restored {
     Unfit,
 }
 
-/// What this client knows of the session's draft: the text the owner holds,
-/// this client's own count of its saves, and when the save of what is typed
-/// now falls due.
+/// What this client knows of the session's draft: the text the owner holds
+/// at which revision, and when the save of what is typed now falls due.
 ///
-/// The owner holds one draft per session and the last writer wins, so a
-/// client takes another connection's draft only where nothing of its own is
-/// unsaved: what it typed while somebody else typed here is not replaced
-/// under it, and it says so instead.
+/// The owner holds one draft per session and takes a save only from that
+/// draft: two connections typing at once join their texts instead of
+/// replacing one another, and a draft another connection saved is taken here
+/// only where nothing of this client's is unsaved.
 #[derive(Default)]
 pub(super) struct Drafted {
-    /// The text the owner holds, as this client last knew it: its own save,
-    /// or one it took from another connection. None before either.
-    kept: Option<String>,
-    /// This client's count of its own saves, which the owner keeps as the
-    /// draft's revision: what an answer of the owner's is matched against,
-    /// so one that overtook a later save is not taken for it.
+    /// The text the owner holds, as this client last knew it, and the
+    /// revision it holds it under: what a save is written from.
+    kept: String,
     revision: u64,
+    /// The text of a save the owner has not answered yet. It is not sent
+    /// twice for being unanswered, and an answer that did not keep it clears
+    /// it so that it goes again.
+    sent: Option<String>,
     /// When the save of what is typed now falls due, once it does.
     pub(super) due: Option<u64>,
 }
@@ -58,7 +58,8 @@ pub(super) struct Save {
     pub(super) text: String,
     /// Bytes from the beginning of the text.
     pub(super) caret: usize,
-    pub(super) revision: u64,
+    /// The revision of the draft it was written from.
+    pub(super) from: u64,
 }
 
 /// Side effects from applying one session `Event` that `App` handles.
@@ -369,23 +370,28 @@ impl View {
         client: &str,
     ) -> Option<String> {
         if by == client {
-            // This client's own save, come back as the owner keeps it. An
-            // answer that overtook a later save is older news than the save
-            // itself.
-            if revision >= self.draft.revision {
-                self.draft.kept = Some(text.to_owned());
+            // This client's own save, come back as the owner keeps it: what
+            // it typed since is another save, and stays unsaved.
+            self.draft.kept = text.to_owned();
+            self.draft.revision = revision;
+            self.draft.sent = None;
+            if !self.unsaved() {
+                self.draft.due = None;
             }
             return None;
         }
 
+        // What another connection saved is taken only where this composer
+        // still holds what this client last knew the owner had: nothing of
+        // this client's is replaced under it, and a draft it went on from is
+        // followed to where the other one took it.
         if self.unsaved() {
             return Some("draft also changed elsewhere".into());
         }
 
-        // What another connection typed, where nothing here was: the person
-        // goes on from where they left it.
         if self.composer.adopt(text.to_owned(), caret).is_ok() {
-            self.draft.kept = Some(text.to_owned());
+            self.draft.kept = text.to_owned();
+            self.draft.revision = revision;
         } else {
             return Some("draft also changed elsewhere".into());
         }
@@ -393,16 +399,69 @@ impl View {
         None
     }
 
+    /// The owner holds a draft this save was not written from: nothing was
+    /// replaced, and what was sent is the person's still. The two are joined,
+    /// the owner's first, as one step of the draft's undo, and saved again
+    /// from the revision the owner named.
+    pub(super) fn conflicted(
+        &mut self,
+        text: &str,
+        _caret: usize,
+        revision: u64,
+        now_ms: u64,
+    ) -> (Option<String>, Option<String>) {
+        let held = text.to_owned();
+        self.draft.revision = revision;
+        self.draft.sent = None;
+        self.draft.due = Some(now_ms);
+
+        // The same text as the owner's: there is nothing of this client's to
+        // keep that the owner does not already hold.
+        if self.composer.text() == held {
+            self.draft.kept = held;
+            self.draft.due = None;
+
+            return (None, None);
+        }
+
+        match self.composer.prefix(&held) {
+            Ok(_) => {
+                self.draft.kept = held;
+
+                let told = match self.composer.text() == self.draft.kept {
+                    true => None,
+                    false => Some("draft changed elsewhere: added after it".to_owned()),
+                };
+
+                (told, None)
+            }
+            // The two together are more than a draft holds: the owner's is
+            // the person's to take again from recall rather than be dropped
+            // with nothing said.
+            Err(_) => {
+                let dropped = (!held.is_empty()).then_some(held);
+                self.draft.kept = String::new();
+
+                (
+                    Some("draft changed elsewhere: too long to join, recall has it".to_owned()),
+                    dropped,
+                )
+            }
+        }
+    }
+
     /// Whether what is typed here is not what the owner holds.
     fn unsaved(&self) -> bool {
-        self.draft.kept.as_deref().unwrap_or("") != self.composer.text()
+        self.draft.kept != self.composer.text()
     }
 
     /// What is to be saved as the clock reads `now_ms`: nothing while what is
     /// typed is on disk, and nothing before it falls due, unless `now` is
     /// asked for — a view being left or a client parting has no later.
     pub(super) fn save_due(&mut self, now_ms: u64, now: bool) -> Option<Save> {
-        if !self.unsaved() {
+        // Nothing new to say: what is typed is the owner's, or it is on its
+        // way there and has not been answered yet.
+        if !self.unsaved() || self.draft.sent.as_deref() == Some(self.composer.text()) {
             self.draft.due = None;
             return None;
         }
@@ -417,16 +476,17 @@ impl View {
             }
         }
 
-        let text = self.composer.text().to_owned();
         let save = Save {
             caret: self.composer.caret(),
-            revision: self.draft.revision.saturating_add(1),
-            text: text.clone(),
+            from: self.draft.revision,
+            text: self.composer.text().to_owned(),
         };
 
-        self.draft.revision = save.revision;
-        self.draft.kept = Some(text);
+        // What the owner holds is what the echo of this save says: until it
+        // comes, what was sent is not sent again, and a save the owner does
+        // not keep is saved again when it says so.
         self.draft.due = None;
+        self.draft.sent = Some(save.text.clone());
 
         Some(save)
     }
@@ -434,6 +494,23 @@ impl View {
     /// The save falls due now: the view is left, or the client is going.
     pub(super) fn haste(&mut self) {
         self.draft.due = Some(0);
+    }
+
+    /// What was typed and not saved falls due at once: a connection came
+    /// back, and it has a way to go now.
+    pub(super) fn resave(&mut self) {
+        if self.unsaved() {
+            self.draft.sent = None;
+            self.haste();
+        }
+    }
+
+    /// A save of this session's draft was not kept: what is typed is saved
+    /// again at once, so that a draft the owner never took is not left only
+    /// here.
+    pub(super) fn unsaved_again(&mut self, now_ms: u64) {
+        self.draft.sent = None;
+        self.draft.due = Some(now_ms);
     }
 
     fn finish_reply(&mut self, recorded: &[(Key, Key)]) {
