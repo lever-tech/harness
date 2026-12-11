@@ -90,12 +90,7 @@ fn live_sources_keep_stream_and_queued_text_without_badges() {
 /// Only footers fall back to rendering, and structural containers contribute no source.
 #[test]
 fn footers_use_two_hundred_columns_and_structural_nodes_have_no_source() {
-    let mirror = mirror(vec![
-        started(1),
-        calls(&["a", "b"]),
-        done(1),
-        json!({"type": "rewind", "to": 0}),
-    ]);
+    let mirror = mirror(vec![started(1), calls(&["a", "b"]), done(1)]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
     let footer = Key::Footer(Id {
@@ -112,11 +107,7 @@ fn footers_use_two_hundred_columns_and_structural_nodes_have_no_source() {
     .join("\n");
 
     assert_eq!(lines.source(&footer), expected);
-    for key in [
-        node(0, Part::Turn),
-        node(1, Part::Work(0)),
-        node(3, Part::Rewind),
-    ] {
+    for key in [node(0, Part::Turn), node(1, Part::Work(0))] {
         assert_eq!(lines.source(&key), "");
     }
 }

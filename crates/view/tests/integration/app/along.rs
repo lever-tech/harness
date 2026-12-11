@@ -234,7 +234,7 @@ fn what_went_along_is_the_detail_of_a_prompt_and_only_the_person_s_part_comes_ba
 
     // Going back to before it gives back what is sent again, to be sent
     // with the file as it then is.
-    kind(&mut app, "/rewind ");
+    kind(&mut app, "/timeline");
     enter(&mut app);
     assert_eq!(enter(&mut app), rewind(1, 1));
     app.handle(recorded(5, json!({"type": "rewind", "to": 1})), 0);

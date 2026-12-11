@@ -322,7 +322,7 @@ fn edit() {
     );
 }
 
-/// Closed work counts failed results and thoughts, and rewinds count abandoned turns.
+/// Closed work counts failed results and thoughts.
 #[test]
 fn groups() {
     let mirror = mirror(vec![
@@ -337,7 +337,6 @@ fn groups() {
         started(2),
         user("next"),
         done(2),
-        json!({"type": "rewind", "to": 7}),
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
@@ -349,10 +348,6 @@ fn groups() {
     assert_eq!(
         words(lines.head(&node(6, Part::Work(0)), 40)),
         ["1 thought"]
-    );
-    assert_eq!(
-        words(lines.head(&node(11, Part::Rewind), 40)),
-        ["rewound · 1 turn left behind"]
     );
 }
 

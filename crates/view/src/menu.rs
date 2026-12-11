@@ -1,8 +1,7 @@
 //! The one menu: a line to type on, and a list it filters.
 //!
-//! The palette, a command's argument, the points a rewind can go back to
-//! and a confirmation are all this one thing, and differ only in what they
-//! list. It takes the whole screen for one choice: the query where the
+//! The palette, a command's argument, the timeline's points and a
+//! confirmation are all this one thing, and differ only in what they list. It takes the whole screen for one choice: the query where the
 //! draft was, and the results standing up from it at the foot of the
 //! screen. A tree can fold under its chevrons, and the arrows go out of a
 //! row's branch or in under what it holds; a query searches the whole tree
@@ -133,6 +132,27 @@ impl<T> Menu<T> {
             self.now = None;
             self.at = at;
         }
+    }
+
+    /// Opens the branches that `places` stand in, and lists what that
+    /// leaves: the way to a row a surface names, where the rest stays
+    /// closed. The row the cursor is on stays on it.
+    pub fn opening(&mut self, places: &[usize]) -> bool {
+        let opened: BTreeSet<usize> = (places.iter().copied())
+            .filter(|place| self.has_children(*place))
+            .collect();
+
+        if opened.is_empty() {
+            return false;
+        }
+        let chosen = self.left.get(self.at).copied();
+
+        self.open.extend(opened);
+        self.filter();
+        self.at = chosen
+            .and_then(|chosen| self.left.iter().position(|item| *item == chosen))
+            .unwrap_or(self.at);
+        true
     }
 
     /// Allow multiple lines in the query, for free-form text arguments.

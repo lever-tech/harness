@@ -57,14 +57,14 @@ use view::View;
 /// How long transient feedback stays on the screen.
 const NOTICE_MS: u64 = 6_000;
 
-/// The window in which a second `esc` makes the rewind gesture. It is the
+/// The window in which a second `esc` opens the timeline. It is the
 /// window of the keys the surface decoded: a terminal holds a lone `esc`
 /// back for a moment of its own first, so the person's real budget is this
 /// much minus that wait, and the gesture is deliberately generous.
 const ESC_MS: u64 = 400;
 
 /// The window in which a second idle Ctrl+C leaves, as a second `esc` does
-/// the rewind: Ctrl+C with nothing left to unwind arms the leaving, and a
+/// the timeline: Ctrl+C with nothing left to unwind arms the leaving, and a
 /// second within this span spends it.
 const CTRL_C_MS: u64 = 400;
 
@@ -288,7 +288,7 @@ pub struct App {
     keymap: Keymap,
     pending: Pending,
     /// The clock reading of the last lone `esc` in the draft, while a second
-    /// one within `ESC_MS` is the rewind. Any other key, a paste, a press,
+    /// one within `ESC_MS` opens the timeline. Any other key, a paste, a press,
     /// or a change of where the keys go ends it.
     last_esc: Option<u64>,
     /// The clock reading of the last Ctrl+C that found nothing to unwind,

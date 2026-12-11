@@ -36,8 +36,8 @@ pub struct Facts {
     pub running: Option<bool>,
     /// Whether a call waits for the person.
     pub asking: Option<bool>,
-    /// Whether the history holds a prompt to go back before.
-    pub prompts: Option<bool>,
+    /// Whether the conversation holds a point to go back to.
+    pub points: Option<bool>,
     /// Whether the conversation holds anything to edit.
     pub conversation: Option<bool>,
     /// Whether another session was shown before this one, and is still
@@ -81,7 +81,7 @@ impl Facts {
             can_warm: runtime.can_warm,
             running: Some(mirror.status.is_some()),
             asking: Some(asking),
-            prompts: Some(!crate::prompts(mirror.history().nodes()).is_empty()),
+            points: Some(!mirror.history().timeline().points().is_empty()),
             // A conversation is one a turn has written: a log with a header
             // and a frame and no turn has nothing to edit.
             conversation: Some(
@@ -139,7 +139,7 @@ impl Facts {
             Action::Continue => self.can_continue.unwrap_or(true),
             Action::Compact => self.can_compact.unwrap_or(true),
             Action::Warm => self.can_warm.unwrap_or(true),
-            Action::Rewind => self.prompts.unwrap_or(true),
+            Action::Timeline => self.points.unwrap_or(true),
             // A turn that does not run has nothing to stop.
             Action::Stop => self.running.unwrap_or(true),
             // A request nobody is asked about has nothing to read whole.
@@ -198,7 +198,7 @@ mod tests {
             can_warm: Some(false),
             running: Some(false),
             asking: Some(false),
-            prompts: Some(false),
+            points: Some(false),
             conversation: Some(false),
             previous: Some(false),
             loadable: Some(0),
@@ -300,14 +300,14 @@ mod tests {
     }
 
     #[test]
-    fn rewind_needs_a_prompt_and_context_a_conversation() {
+    fn the_timeline_needs_a_point_and_context_a_conversation() {
         let mut facts = quiet();
-        assert!(!acts(command(Action::Rewind), &facts));
+        assert!(!acts(command(Action::Timeline), &facts));
         assert!(!acts(command(Action::EditContext), &facts));
 
-        facts.prompts = Some(true);
+        facts.points = Some(true);
         facts.conversation = Some(true);
-        assert!(acts(command(Action::Rewind), &facts));
+        assert!(acts(command(Action::Timeline), &facts));
         assert!(acts(command(Action::EditContext), &facts));
     }
 
@@ -360,7 +360,7 @@ mod tests {
                     | Action::Continue
                     | Action::Compact
                     | Action::Warm
-                    | Action::Rewind
+                    | Action::Timeline
                     | Action::Stop
                     | Action::Review
                     | Action::EditContext

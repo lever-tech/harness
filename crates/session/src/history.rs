@@ -220,6 +220,13 @@ impl Timeline {
         self.path.last().copied()
     }
 
+    /// Whether the conversation is at the state `index` stands at now: going
+    /// there would change nothing, and where a prompt was sent from, two
+    /// points share it.
+    pub fn here(&self, index: usize) -> bool {
+        (self.points.get(index)).is_some_and(|point| point.origin == self.origin)
+    }
+
     /// A prompt the model got: a point before it, hung where it was sent
     /// from.
     fn asked(&mut self, seq: Seq, message: &Message) {

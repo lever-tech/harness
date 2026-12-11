@@ -35,12 +35,7 @@ use lh_core::{
     usage::dollars,
 };
 use lh_front::line::{token_window, tokens};
-use lh_session::{
-    client::Mirror,
-    history::{Kind, Node},
-    protocol::WireError,
-    record::Seq,
-};
+use lh_session::{client::Mirror, protocol::WireError};
 use std::{collections::BTreeSet, path::Path};
 
 /// A refusal a person meets in the course of work, in words; any other by
@@ -56,32 +51,6 @@ pub fn error_words(error: &WireError) -> String {
         }
         _ => error.summary.clone(),
     }
-}
-
-/// The point before each prompt the model got, with what the person wrote
-/// of it, newest first.
-pub fn prompts(nodes: &[Node]) -> Vec<(Seq, &str)> {
-    fn walk<'a>(nodes: &'a [Node], points: &mut Vec<(Seq, &'a str)>) {
-        for node in nodes {
-            // What a rewind left behind is no longer the session's: going
-            // back to it again would go nowhere.
-            if matches!(node.kind, Kind::Rewind { .. }) {
-                continue;
-            }
-            if let Kind::User(said) = &node.kind
-                && let Some(text) = said.content.as_deref()
-                && let Some(to) = node.id.seq.checked_sub(1)
-            {
-                points.push((to, Message::written(text, said.own)));
-            }
-            walk(&node.children, points);
-        }
-    }
-
-    let mut points = Vec::new();
-    walk(nodes, &mut points);
-    points.reverse();
-    points
 }
 
 /// Withdrawn prompts belonging to this client (or explicitly withdrawn by it),

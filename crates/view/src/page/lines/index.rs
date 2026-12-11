@@ -128,11 +128,9 @@ fn collect<'a>(
     for (index, node) in nodes.iter().enumerate() {
         let is_last = index + 1 == nodes.len();
         let tail = if is_last { arriving } else { None };
-        // A turn that ended owes nothing, and neither does what a rewind
-        // left behind.
+        // A turn that ended owes nothing.
         let node_live = live
             && match &node.kind {
-                Kind::Rewind { .. } => false,
                 Kind::Turn(turn) => matches!(turn.end, End::Open),
                 _ => true,
             };

@@ -103,12 +103,18 @@ impl View {
     /// Takes what the owner says of the session, at `now_ms`. What comes
     /// back is for the person to read, plus any withdrawn media attachments.
     pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> EventEffect {
+        // A prompt the person is owed comes back to the draft only if they
+        // have not begun another: what they wrote is not taken from them,
+        // and recall holds the prompt.
+        let mut owed = None;
+
         if let Event::Head { catchup, .. } = &event {
             for record in catchup {
                 if matches!(**record, Record::Rewind { .. })
                     && let Some((_, draft)) = self.rewinding.take()
+                    && !self.restore(draft)
                 {
-                    self.restore(draft);
+                    owed = Some("the prompt is in recall".to_owned());
                 }
             }
         }
@@ -124,8 +130,11 @@ impl View {
         let rewound = in_order_record
             && matches!(&event, Event::Record { record, .. }
                 if matches!(**record, Record::Rewind { .. }));
-        if rewound && let Some((_, draft)) = self.rewinding.take() {
-            self.restore(draft);
+        if rewound
+            && let Some((_, draft)) = self.rewinding.take()
+            && !self.restore(draft)
+        {
+            owed = Some("the prompt is in recall".to_owned());
         }
 
         // Prompts that waited were given back: this client's, or any this
@@ -232,7 +241,7 @@ impl View {
         }
 
         EventEffect {
-            told,
+            told: owed.or(told),
             withdrawn_files,
         }
     }
