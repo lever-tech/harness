@@ -427,6 +427,18 @@ fn unsupported_fields_are_refused_and_never_advertised() {
 }
 
 #[test]
+fn the_manual_says_nothing_warms_a_session_on_its_own() {
+    let manual = manual();
+
+    // `lh config help` and the man page carry this paragraph, and it is where
+    // a reader looks for what a cache costs: warming is only what a person
+    // asks for, and no setting makes a session warm itself.
+    assert!(manual.contains("is the only warm there is"), "{manual}");
+    assert!(manual.contains("Automatic warming is off"), "{manual}");
+    assert!(manual.contains("no setting turns it on"), "{manual}");
+}
+
+#[test]
 fn notify_and_keys_are_root_fields_and_are_checked() {
     let file = |extra: &str| {
         format!(
