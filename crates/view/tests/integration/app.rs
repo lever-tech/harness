@@ -570,7 +570,8 @@ fn a_prompt_given_back_returns_to_the_draft_after_what_is_typed_now() {
 
     let shown = text(&mut app);
     assert!(shown.contains("next") && shown.contains("mine"));
-    assert!(shown.contains("did not end well: added after the draft"));
+    // Said on the draft's border, as much of it as the row holds.
+    assert!(shown.contains("added after the"), "{shown}");
 }
 
 #[test]
