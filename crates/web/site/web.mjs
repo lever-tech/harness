@@ -4,7 +4,7 @@ import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Link } from './link.mjs';
 import { Objects, objectPath } from './objects.mjs';
 import { Bridge } from './bridge.mjs';
-import { Visits, NEW_SESSION, giveBack } from './drafts.mjs';
+import { Visits, NEW_SESSION, giveBack, makeOpening } from './drafts.mjs';
 import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
@@ -1107,7 +1107,7 @@ function adoptNewDraft(session) {
  * Moves a new session's first prompt along: the session it asked for is made
  * and can take it, or it is not, and the draft stays the person's.
  */
-function advanceOpening(next, prevSelected) {
+function advanceOpening(next) {
   if (opening === null) return false;
 
   if (next.connection !== 'online') {
@@ -1116,13 +1116,11 @@ function advanceOpening(next, prevSelected) {
   }
 
   if (opening.phase === 'making') {
-    if (prevSelected === null && next.selected !== null) {
-      opening = { phase: 'made', session: next.selected };
-    } else if (!next.creating) {
-      // The owner did not make it: its notice says why.
-      opening = null;
-      return false;
-    }
+    // The first selection after the ask is the session made for the draft,
+    // whichever answer brings it: the page answers its own saves while it
+    // works, and one of those lands before the create's answer does.
+    opening = makeOpening(opening, next.selected, next.creating);
+    if (opening === null) return false;
   }
 
   if (opening?.phase !== 'made') return false;
@@ -1179,7 +1177,7 @@ async function uploadHeld(session, files) {
   }
 
   opening = { phase: 'made', session };
-  if (state) advanceOpening(state, state.selected ?? null);
+  if (state) advanceOpening(state);
   schedule();
 }
 
@@ -1398,7 +1396,7 @@ function apply(answer, sent) {
     }
   }
 
-  if (Array.isArray(next.known)) visits.tidy(next.known);
+  if (Array.isArray(next.known)) visits.tidy(next.known, next.selected);
 
   // The session on screen left the list with a prompt nothing could settle:
   // the roster is where that text is held. A session's draft is the owner's,
@@ -1440,7 +1438,7 @@ function apply(answer, sent) {
 
   // A new session's first prompt goes as soon as its session can take it:
   // that send is an exchange of its own, which draws everything after it.
-  if (advanceOpening(next, prevSelected)) return;
+  if (advanceOpening(next)) return;
 
   // Deep-link resolution is last: `insert`, `ask`, `sendUp` and `reconnect`
   // of the exchange that brought the page online are already on their way, so
