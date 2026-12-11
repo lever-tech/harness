@@ -105,7 +105,9 @@ pub(super) fn frame(current: &Frame) -> Frame {
 }
 
 /// The least answer a wire takes: a reply cut off at once is all a warm
-/// reads of it. Responses takes no fewer than sixteen.
+/// reads of it. Responses takes no fewer than sixteen, and Claude takes zero
+/// only of a request that does not stream, which no request of ours is: there
+/// a warm spends the one token rather than carry a second reply path.
 fn least(wire: Wire) -> u32 {
     match wire {
         Wire::ChatCompletions | Wire::AnthropicMessages | Wire::GeminiInteractions => 1,
