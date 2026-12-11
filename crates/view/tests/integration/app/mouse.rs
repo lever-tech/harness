@@ -175,16 +175,19 @@ fn a_press_on_the_page_ends_a_pending_sequence_and_the_esc_gesture() {
         app.handle(recorded(seq as u64, record), 0);
     }
 
-    let overrides = BTreeMap::from([("alt+x s".to_owned(), "stop".to_owned())]);
+    let overrides = BTreeMap::from([("alt+x s".to_owned(), "help".to_owned())]);
     app.set_keymap(Keymap::with_overrides(&overrides).unwrap());
 
-    // Half a sequence, then a press on a history row: the rest is text.
+    // Half a sequence, then a press on a history row: the rest is text, and
+    // no menu opens.
     press(&mut app, alt('x'));
     let reply = row(&mut app, "reply block 10");
     point(&mut app, MouseKind::Press, 4, reply);
-    assert!(
-        press(&mut app, char('s')).is_empty(),
-        "the sequence was dropped by the press"
+    press(&mut app, char('s'));
+    assert_eq!(
+        app.focus(),
+        Focus::Composer,
+        "the sequence outlived the press"
     );
 
     // Half the `esc` gesture, then a press: the second `esc` is the first of
@@ -212,15 +215,18 @@ fn a_wheel_step_or_a_drag_ends_a_pending_sequence() {
             app.handle(recorded(seq as u64, record), 0);
         }
 
-        let overrides = BTreeMap::from([("alt+x s".to_owned(), "stop".to_owned())]);
+        let overrides = BTreeMap::from([("alt+x s".to_owned(), "help".to_owned())]);
         app.set_keymap(Keymap::with_overrides(&overrides).unwrap());
 
-        // Half a sequence, then the pointer: the rest is a key of its own.
+        // Half a sequence, then the pointer: the rest is a key of its own,
+        // and no menu opens.
         press(&mut app, alt('x'));
         let reply = row(&mut app, "reply block 10");
         point(&mut app, kind, 4, reply);
-        assert!(
-            press(&mut app, char('s')).is_empty(),
+        press(&mut app, char('s'));
+        assert_eq!(
+            app.focus(),
+            Focus::Composer,
             "{kind:?} left the sequence waiting"
         );
     }
