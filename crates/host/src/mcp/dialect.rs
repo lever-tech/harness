@@ -82,7 +82,7 @@ pub(super) fn metadata(params: &mut Value) {
     params["_meta"] = json!({
         "io.modelcontextprotocol/protocolVersion": CURRENT,
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")}
+        "io.modelcontextprotocol/clientInfo": {"name": NAME, "version": VERSION}
     });
 }
 

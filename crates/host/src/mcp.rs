@@ -20,7 +20,7 @@ use describe::Render;
 use rpc::stopped;
 
 use crate::{
-    NAME,
+    NAME, VERSION,
     cancel::{self, Flag},
     clock::Clock,
     executor,

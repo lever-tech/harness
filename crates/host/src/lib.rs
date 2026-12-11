@@ -8,12 +8,22 @@
 
 /// The program's name, without the glyphs the one-row banner draws before it.
 pub const TITLE: &str = "lever harness";
-/// The package's version, the same one the user agent carries.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The program and its version, as the line that opens a session, the window
-/// title, and `--version` show them: `🭊🭊 lever harness v0.1.0`. The glyphs
-/// are part of the name.
-pub const NAME: &str = concat!("🭊🭊 lever harness v", env!("CARGO_PKG_VERSION"));
+/// The source this build came from: `v0.1.0` at its tag, `v0.0.0+812.58bbcff7`
+/// so many commits past one, `.dirty` with uncommitted changes. `build.rs`
+/// stamps it, and the user agent carries it.
+pub const VERSION: &str = env!("LH_VERSION");
+/// The program and its version, as the line that opens a session and the
+/// window title show them: `🭊🭊 lever harness v0.1.0`. The glyphs are part of
+/// the name.
+pub const NAME: &str = concat!("🭊🭊 lever harness ", env!("LH_VERSION"));
+/// `--version`'s line: [`NAME`] and the date of the commit it came from, when
+/// the build knows it.
+pub const NAME_LONG: &str = concat!("🭊🭊 lever harness ", env!("LH_LONG_VERSION"));
+
+// The version's grammar, which `build.rs` includes from this same file: it is
+// here for the tests of it alone.
+#[cfg(test)]
+mod version;
 
 // Error names never carry secrets.
 pub mod error;

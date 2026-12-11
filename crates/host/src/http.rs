@@ -10,6 +10,7 @@ mod proxy;
 mod stream;
 
 use crate::{
+    VERSION,
     cancel::{self, Flag},
     clock::Clock,
 };
@@ -493,7 +494,7 @@ fn request(url: &Url, options: &Request<'_>) -> Result<Vec<u8>> {
     let mut head = format!(
         "host: {}\r\nuser-agent: lh/{}\r\naccept-encoding: identity\r\ncontent-type: {}\r\ncontent-length: {}\r\n",
         url.authority(),
-        env!("CARGO_PKG_VERSION"),
+        VERSION,
         options.content_type,
         options.body.len(),
     );
