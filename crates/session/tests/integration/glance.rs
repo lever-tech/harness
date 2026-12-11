@@ -1,8 +1,71 @@
 //! Checked state and view state share one fold, including rejection boundaries.
 use super::common::*;
-use lh_core::conversation::Status;
-use lh_session::{fold::State, protocol::Glance, record::Record};
+use lh_core::{
+    conversation::Status,
+    model::CacheTtl,
+    record::{Attempt, Purpose},
+    usage::Usage,
+};
+use lh_session::{
+    fold::State,
+    protocol::{CacheOutcome, Glance},
+    record::Record,
+};
 use serde_json::json;
+
+/// The wall the test clock runs on: `tests/integration/common.rs` sets it.
+const WALL: u64 = 1_700_000_000_000;
+
+/// What a provider counted of one request: the prompt it took, and what of it
+/// came from its cache or went into one. `None` is a count the wire leaves
+/// out, as one that counts no cache does.
+fn reported(prompt: u64, read: Option<u64>, wrote: Option<u64>) -> Usage {
+    Usage {
+        prompt_tokens: prompt,
+        completion_tokens: 1,
+        cached_tokens: read,
+        cache_write_tokens: wrote,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: None,
+        cost_usd: None,
+    }
+}
+
+/// The record of a request that went out `started` after a session began and
+/// took `took` to answer, with what the provider counted of it.
+fn tried(prompt: u64, read: Option<u64>, wrote: Option<u64>, started: u64, took: u64) -> Record {
+    Record::Attempt(Attempt {
+        purpose: Purpose::Reply,
+        attempt: 0,
+        http_status: 200,
+        error: None,
+        detail: None,
+        at: None,
+        bytes: 1,
+        ms: took,
+        retry_ms: None,
+        output_ms: None,
+        answer_ms: None,
+        usage: Some(reported(prompt, read, wrote)),
+        timings: None,
+        body_sha256: String::new(),
+        unsent_thinking: 0,
+        cost_usd_estimate: None,
+        cold_usd_estimate: Some(0.5),
+        ended_unix_ms: WALL + started + took,
+    })
+}
+
+/// A session's log, its frame stating a five-minute cache and no request yet.
+fn stated() -> Vec<Record> {
+    let mut log = opening();
+    let Record::Frame(frame) = &mut log[1] else {
+        unreachable!("the opening log holds a frame")
+    };
+    frame.cache_ttl = Some(CacheTtl::FiveMinutes);
+
+    log
+}
 
 #[test]
 fn the_compaction_trigger_is_distinct_from_the_models_window() {
@@ -134,10 +197,13 @@ fn replacing_the_projection_resets_the_measurement_for_owner_and_view() {
         let mut view = Glance::of(&session.log);
         assert!(state.measured().is_some());
 
+        assert_eq!(view.cache_outcome, Some(CacheOutcome::Unknown));
+
         state.apply(&record).unwrap();
         view.apply(&record);
         assert_eq!(state.glance(), &view);
         assert!(view.measured.is_none());
+        assert!(view.cache_outcome.is_none());
         assert_eq!(state.measured_len(), 0);
     }
 }
@@ -205,4 +271,103 @@ fn a_session_is_called_by_the_first_prompt_a_turn_took() {
     let before = Glance::of(&session.log[..taken]);
     assert_eq!(before.queue.len(), 1);
     assert_eq!(before.opening, None);
+}
+
+#[test]
+fn the_count_runs_from_when_the_provider_got_the_prefix() {
+    let mut log = stated();
+    log.push(tried(100, Some(40), None, 1_000, 900));
+
+    // The request took 900ms to answer, and the provider counted the cache
+    // from when it got the prompt: the end has spent that much of it.
+    let glance = Glance::of(&log);
+    assert_eq!(glance.measured_ms, WALL + 1_000);
+}
+
+#[test]
+fn a_request_that_found_the_cache_says_how_much_of_the_prompt_it_read() {
+    let mut log = stated();
+    log.push(tried(100, Some(40), None, 1_000, 500));
+
+    assert_eq!(
+        Glance::of(&log).cache_outcome,
+        Some(CacheOutcome::Hit {
+            read: 40,
+            prompt: 100
+        })
+    );
+}
+
+#[test]
+fn a_request_that_wrote_the_prefix_again_leaves_a_warm_one() {
+    let mut log = stated();
+    log.push(tried(100, Some(0), Some(100), 1_000, 500));
+
+    assert_eq!(
+        Glance::of(&log).cache_outcome,
+        Some(CacheOutcome::Wrote { wrote: 100 })
+    );
+}
+
+#[test]
+fn a_miss_after_a_shorter_prompt_is_rebuilt() {
+    let mut log = stated();
+    log.push(tried(100, Some(40), None, 1_000, 500));
+    log.push(tried(40, Some(0), None, 2_000, 500));
+
+    assert_eq!(Glance::of(&log).cache_outcome, Some(CacheOutcome::Rebuilt));
+}
+
+#[test]
+fn a_miss_after_a_record_made_the_context_anew_is_rebuilt() {
+    let mut log = stated();
+    log.push(tried(100, Some(40), None, 1_000, 500));
+    log.push(Record::Rewind { to: 1 });
+    log.push(tried(100, Some(0), None, 2_000, 500));
+
+    assert_eq!(Glance::of(&log).cache_outcome, Some(CacheOutcome::Rebuilt));
+}
+
+#[test]
+fn a_miss_after_the_countdown_ran_out_is_lapsed() {
+    let mut log = stated();
+    log.push(tried(100, Some(40), None, 1_000, 500));
+    log.push(tried(100, Some(0), None, 1_000 + 300_000, 500));
+
+    assert_eq!(Glance::of(&log).cache_outcome, Some(CacheOutcome::Lapsed));
+}
+
+#[test]
+fn a_miss_with_nothing_changed_before_it_is_dropped() {
+    let mut log = stated();
+    log.push(tried(100, Some(40), None, 1_000, 500));
+    log.push(tried(100, Some(0), None, 1_000 + 299_999, 500));
+
+    assert_eq!(Glance::of(&log).cache_outcome, Some(CacheOutcome::Dropped));
+
+    // A session's first request has nothing before it that lh saw dropped.
+    let mut first = stated();
+    first.push(tried(100, Some(0), None, 1_000, 500));
+    assert_eq!(
+        Glance::of(&first).cache_outcome,
+        Some(CacheOutcome::Dropped)
+    );
+}
+
+#[test]
+fn a_provider_that_counts_no_cache_leaves_the_countdown_alone() {
+    let mut log = stated();
+    log.push(tried(100, None, None, 1_000, 500));
+
+    assert_eq!(Glance::of(&log).cache_outcome, Some(CacheOutcome::Unknown));
+}
+
+#[test]
+fn a_record_that_makes_the_context_anew_lets_go_of_what_was_read() {
+    let mut log = stated();
+    log.push(tried(100, Some(40), None, 1_000, 500));
+    assert!(Glance::of(&log).cache_outcome.is_some());
+
+    log.push(Record::Rewind { to: 1 });
+    assert_eq!(Glance::of(&log).cache_outcome, None);
 }
