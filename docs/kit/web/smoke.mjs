@@ -788,6 +788,10 @@ async function checkAppearance(page) {
   await page.js(`[...document.querySelectorAll('#palette-list .palette-item')]
     .find(item => item.querySelector('.name').textContent === 'layout').click()`);
   await page.wait(`document.getElementById('palette-heading').textContent === 'layout'`);
+  // The pointer walks the page too: resting where a row of the new list now
+  // stands, it would show that row and take the walk back. It is parked off
+  // the list, so what the page shows is the caret's.
+  await page.pointer('mouseMoved', 8, 8);
   await page.press('ArrowDown', 0, 'ArrowDown');
   await page.wait(`document.documentElement.dataset.layout === 'bento'`);
   assert.equal(await page.js(`document.documentElement.dataset.layout`), 'bento',
@@ -1309,7 +1313,10 @@ let finish;
 let finishCall;
 const held = new Set();
 let nextStream;
-const cutoff = AbortSignal.timeout(35000);
+// What one whole run may take before it is called hung. A desk runs it in
+// about twenty seconds; the bound is the page's, not the machine's, and a
+// loaded one must not be mistaken for a stuck one.
+const cutoff = AbortSignal.timeout(90000);
 setMaxListeners(0, cutoff);
 const bounded = promise => Promise.race([promise, new Promise((_, reject) => {
   if (cutoff.aborted) reject(new Error('smoke deadline'));
@@ -1539,9 +1546,18 @@ try {
       if (reply.exceptionDetails) throw Error((reply.exceptionDetails.exception?.description?.split('\n')[0] || reply.exceptionDetails.text) + ' ' + errors.join('; '));
       return reply.result.value;
     };
+    // A fact the page states is asked for when the page moves, and on a beat
+    // as well: an input's value and the caret's place are stated by nothing
+    // the document observer sees, so a wait on one of them would stand on a
+    // mutation another change happens to bring.
     const wait = async condition => js(`new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { observer.disconnect(); reject(Error(${JSON.stringify('waiting for ' + condition + '; ')} + ['connection','transport','notice'].map(id=>document.getElementById(id)?.textContent).join(' | '))); }, 8000);
-      const check = () => {if (${condition}) { clearTimeout(timer); observer.disconnect(); resolve(true); }};
+      const settle = () => { clearTimeout(timer); clearInterval(beat); observer.disconnect(); };
+      const check = () => {if (${condition}) { settle(); resolve(true); }};
+      const timer = setTimeout(() => {
+        settle();
+        reject(Error(${JSON.stringify('waiting for ' + condition + '; ')} + ['connection','transport','notice'].map(id=>document.getElementById(id)?.textContent).join(' | ')));
+      }, 8000);
+      const beat = setInterval(check, 25);
       const observer = new MutationObserver(check);
       observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       check();
@@ -2133,5 +2149,8 @@ try {
   const hard = setTimeout(() => { for (const child of children) child.kill('SIGKILL'); }, 1500);
   await Promise.all(ends);
   clearTimeout(hard);
-  await fs.rm(root,{force:true,recursive:true});
+  // A browser still writing its profile as it dies can leave a directory the
+  // sweep finds not empty yet: the scratch tree is the sweep's, not the
+  // browser's last word.
+  await fs.rm(root,{force:true,recursive:true,maxRetries:10,retryDelay:100});
 }
