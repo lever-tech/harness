@@ -93,7 +93,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "sessions seen",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--all] [--unseen] [--failed] [--headless] [ID]...",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--all | --unseen | --failed | --headless] [ID]...",
         "mark what the sessions a filter picks, or the ids named, ended as seen",
         sessions::seen,
     ),
@@ -111,13 +111,13 @@ const SPECS: &[Spec] = &[
     ),
     (
         "archive",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--all] [--unseen] [--failed] [--idle] [--headless] [SESSION]...",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--all | --unseen | --failed | --idle | --headless] [SESSION]...",
         "put a session and its agents away: out of the list, kept on disk",
         sessions::archive,
     ),
     (
         "delete",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--all] [--unseen] [--failed] [--idle] [--headless] [--yes] [SESSION]...",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--all | --unseen | --failed | --idle | --headless] [--yes] [SESSION]...",
         "delete a session and its agents: its files are gone",
         sessions::delete,
     ),
