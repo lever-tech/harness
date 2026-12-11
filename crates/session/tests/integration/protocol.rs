@@ -393,6 +393,7 @@ fn every_message_down_reads_back_as_it_was() {
     let brief = Brief {
         id: "abcd1234".into(),
         saved: true,
+        attended: true,
         name: Some("fix".into()),
         opening: None,
         profile: "default".into(),

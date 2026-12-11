@@ -325,7 +325,7 @@ impl App {
                 intents.push(Intent::Copy(text));
             }
             Some(selection::Copied::TooLarge(bytes)) => {
-                self.tell(format!("too large to copy: {bytes} bytes"));
+                self.tell_problem(format!("too large to copy: {bytes} bytes"));
             }
             None => {}
         }

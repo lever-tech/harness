@@ -534,7 +534,8 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
     assert_eq!(past_prompt.lines[0].text(), "prompt line one");
     assert_eq!(past_prompt.lines[0].paper, Some(Style::Paper));
 
-    // 2. Active notice banner sits above the sticky row without losing it.
+    // 2. A notice says its piece on the border of the draft, and costs the
+    // sticky row nothing: it is still the first row of the history.
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
@@ -547,8 +548,9 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
         10,
     );
     let with_notice = app.screen(10);
-    assert!(with_notice.lines[0].text().contains("temporary warning"));
-    assert_eq!(with_notice.lines[1].text(), "prompt line one");
+    assert_eq!(with_notice.lines[0].text(), "prompt line one");
+    let border = with_notice.lines[with_notice.lines.len() - 2].text();
+    assert!(border.contains("temporary warning"), "{border:?}");
 
     // 3. Resizing down so history < 2 drops the sticky row cleanly without panic.
     app.handle(
@@ -638,14 +640,13 @@ fn sticky_prompt_edge_cases_multiline_follow_rewind_notice_and_resize() {
 }
 
 #[test]
-fn sticky_prompt_sent_along_attached_click_below_notice_and_question_guard() {
+fn sticky_prompt_sent_along_attached_click_below_a_fault_and_question_guard() {
     use lh_front::line::Style;
-    use lh_session::protocol::Down;
 
     // 1. User prompt with sent-along content (`own`) and attached file (`files`):
     // sticky stays suppressed while any row of that prompt is at top, then pins
-    // its first line once scrolled past, and clicking at sticky_row > 0 (below a
-    // notice banner) jumps back to the prompt.
+    // its first line once scrolled past, and clicking its row below a fault's
+    // jumps back to the prompt.
     let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
     app.open();
     app.handle(head(0), 0);
@@ -674,21 +675,23 @@ fn sticky_prompt_sent_along_attached_click_below_notice_and_question_guard() {
     assert_eq!(scrolled.lines[0].text(), "inspect attached file");
     assert_eq!(scrolled.lines[0].paper, Some(Style::Paper));
 
-    // Surface a notice banner so sticky moves to row 1 (`sticky_row > 0`).
+    // A fault of the session stands in a row above the history: the prompt
+    // sticks under it, at row 1.
     app.handle(
-        Occurrence::Down(Down::Failed {
-            tag: 1,
-            error: lh_session::protocol::WireError {
-                code: "Error".into(),
-                summary: "banner above sticky".into(),
-                detail: None,
-            },
-        }),
+        event(Event::Fault(lh_session::protocol::WireError {
+            code: "Error".into(),
+            summary: "the provider answered with nothing".into(),
+            detail: None,
+        })),
         10,
     );
-    let with_notice = app.screen(10);
-    assert!(with_notice.lines[0].text().contains("banner above sticky"));
-    assert_eq!(with_notice.lines[1].text(), "inspect attached file");
+    let with_fault = app.screen(10);
+    assert!(
+        with_fault.lines[0].text().contains("fault"),
+        "{:?}",
+        with_fault.lines.iter().map(Line::text).collect::<Vec<_>>()
+    );
+    assert_eq!(with_fault.lines[1].text(), "inspect attached file");
 
     // Clicking the sticky row at y=1 jumps history back to the prompt.
     click_at(&mut app, 2, 1, 10);
@@ -711,11 +714,19 @@ fn sticky_prompt_sent_along_attached_click_below_notice_and_question_guard() {
         jumped.lines.iter().map(Line::text).collect::<Vec<_>>()
     );
 
-    // Scroll back down to bottom, then surface an approval question: clicking
-    // the sticky row during Focus::Question must be ignored.
+    // Scroll back down to bottom. The fault keeps the row above the history,
+    // so the prompt sticks under it, where it was clicked.
     press(&mut app, key("ctrl+end"));
     let before_q = app.screen(10);
-    assert_eq!(before_q.lines[0].text(), "inspect attached file");
+    let under_fault = before_q
+        .lines
+        .iter()
+        .position(|line| line.text() == "inspect attached file" && line.paper == Some(Style::Paper))
+        .expect("the sticky prompt stands over the history");
+    assert_eq!(under_fault, 1, "under the fault's row");
+
+    // Surface an approval question: clicking the sticky row during
+    // Focus::Question must be ignored.
 
     ask(&mut app, "c1");
     assert_eq!(app.focus(), Focus::Question);

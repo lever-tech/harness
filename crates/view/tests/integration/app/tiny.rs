@@ -9,9 +9,14 @@ use serde_json::json;
 
 /// The screen at `width` by `height`, a row an entry, without what trails.
 fn rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
-    app.handle(Occurrence::Resize { width, height }, 0);
+    rows_at(app, width, height, 0)
+}
 
-    let lines = app.screen(0).lines;
+/// That screen at `now_ms`.
+fn rows_at(app: &mut App, width: u16, height: u16, now_ms: u64) -> Vec<String> {
+    app.handle(Occurrence::Resize { width, height }, now_ms);
+
+    let lines = app.screen(now_ms).lines;
 
     lines
         .iter()
@@ -387,7 +392,7 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
 }
 
 #[test]
-fn feedback_wraps_above_the_phase_on_the_border() {
+fn feedback_is_cut_on_the_border_and_the_phase_takes_its_side_back() {
     let mut app = following();
     let error = lh_session::protocol::WireError {
         code: "Error".into(),
@@ -398,11 +403,15 @@ fn feedback_wraps_above_the_phase_on_the_border() {
     status(&mut app, Phase::Thinking, None);
     app.handle(Occurrence::Down(Down::Failed { tag: 99, error }), 0);
 
+    // A notice takes the right of the border for its three seconds, and one
+    // too long for the room ends in a mark. It costs the history no row.
     let lines = rows(&mut app, 20, 9);
-    assert_eq!(&lines[..2], ["cannot do that here,", "it is too far"]);
+    assert_eq!(lines[7], "root ─cannot do tha…", "{lines:?}");
+
     // The phase is the word alone: the frames are the transcript's. A space
     // keeps the rule that fills the row off it.
-    assert_eq!(lines[7], "─ root ── thinking ─", "{lines:?}");
+    let later = rows_at(&mut app, 20, 9, 3_000);
+    assert_eq!(later[7], "─ root ── thinking ─", "{later:?}");
 }
 
 #[test]

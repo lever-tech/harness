@@ -371,7 +371,7 @@ impl App {
     fn send(&mut self, intents: &mut Vec<Intent>) {
         let session = self.view.session.clone();
         if self.uploading_any(&session) {
-            self.tell("not sent: a file is still arriving".into());
+            self.tell_problem("not sent: a file is still arriving".into());
             return;
         }
 
@@ -379,7 +379,7 @@ impl App {
         if self.view.composer.is_empty() && !has_files {
             if !self.view.mirror.glance.queue.is_empty() {
                 if self.lost.is_some() {
-                    self.tell("not sent: there is no connection to lh yet".into());
+                    self.tell_problem("not sent: there is no connection to lh yet".into());
                     return;
                 }
 
@@ -404,7 +404,7 @@ impl App {
 
         // Nobody would take it: the draft and files stay the person's.
         if self.lost.is_some() {
-            self.tell("not sent: there is no connection to lh yet".into());
+            self.tell_problem("not sent: there is no connection to lh yet".into());
             return;
         }
 
@@ -465,7 +465,7 @@ impl App {
 
         if on_transcript && !self.view.mirror.glance.queue.is_empty() {
             if self.lost.is_some() {
-                self.tell("not withdrawn: there is no connection to lh yet".into());
+                self.tell_problem("not withdrawn: there is no connection to lh yet".into());
                 return;
             }
             if !self.view.withdrawing.is_empty() {
@@ -528,7 +528,7 @@ impl App {
     /// Fetches the session's active context to edit in the person's own editor.
     fn edit_context(&mut self, intents: &mut Vec<Intent>) {
         if self.lost.is_some() {
-            self.tell("not edited: there is no connection to lh yet".into());
+            self.tell_problem("not edited: there is no connection to lh yet".into());
             return;
         }
         if self.fetching_context.is_some() || self.applying_edit.is_some() {
@@ -551,7 +551,7 @@ impl App {
     /// Asks the owner to send the session's prefix so the provider keeps it cached.
     fn warm(&mut self, intents: &mut Vec<Intent>) {
         if self.lost.is_some() {
-            self.tell("not warmed: there is no connection to lh yet".into());
+            self.tell_problem("not warmed: there is no connection to lh yet".into());
             return;
         }
         if self.view.warming.is_some() {
@@ -571,7 +571,7 @@ impl App {
     /// is the last to have waited.
     fn withdraw(&mut self, intents: &mut Vec<Intent>) {
         if self.lost.is_some() {
-            self.tell("not withdrawn: there is no connection to lh yet".into());
+            self.tell_problem("not withdrawn: there is no connection to lh yet".into());
             return;
         }
 

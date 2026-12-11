@@ -399,9 +399,6 @@ fn grammar_rejects_ambiguity() {
         "--session a --session b",
         "--profile",
         "--auto x",
-        "archive",
-        "delete",
-        "delete a b",
         "fork",
         "fork a b",
         "restore a b",
@@ -419,6 +416,94 @@ fn grammar_rejects_ambiguity() {
     ] {
         assert!(parse(&args(line)).is_err(), "{line}");
     }
+}
+
+#[test]
+fn a_command_that_takes_many_sessions_asks_for_ids_or_one_filter() {
+    // Neither: what to act on is unsaid.
+    for line in ["archive", "delete", "sessions seen"] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+
+        assert_eq!(error.name(), Error::INVALID_INVOCATION, "{line}");
+    }
+
+    // Both: two answers to one question.
+    for line in [
+        "archive --unseen a",
+        "delete --all --yes a",
+        "sessions seen --failed a",
+    ] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+
+        assert_eq!(error.name(), Error::INVALID_INVOCATION, "{line}");
+    }
+
+    // Two filters are one too many, and the grammar itself says so.
+    for line in [
+        "archive --all --unseen",
+        "delete --idle --failed --yes",
+        "sessions seen --failed --all",
+    ] {
+        assert!(parse(&args(line)).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn a_command_names_the_filters_it_offers_and_its_values_as_its_usage_does() {
+    for (line, offered) in [
+        (
+            "archive",
+            "--all, --unseen, --failed, --idle, --headless or SESSION",
+        ),
+        (
+            "delete",
+            "--all, --unseen, --failed, --idle, --headless or SESSION",
+        ),
+        (
+            "sessions seen",
+            "--all, --unseen, --failed, --headless or SESSION",
+        ),
+    ] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+        let said = error.report(false);
+
+        assert!(said.contains(offered), "{line}: {said}");
+    }
+
+    // The filters a command does not offer are not named to it.
+    let words = args("sessions seen");
+    let invocation = parse(&words).unwrap();
+    let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+        .err()
+        .unwrap();
+
+    assert!(!error.report(false).contains("--idle"));
+}
+
+#[test]
+fn the_notes_say_what_a_headless_session_is() {
+    let notes = NOTES.join(" ");
+
+    assert!(
+        notes.contains("--headless is a root that no attended client began or prompted"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("one attended prompt makes it attended for good"),
+        "{notes}"
+    );
 }
 
 #[test]
@@ -502,13 +587,76 @@ fn prose_wraps_at_spaces_and_keeps_long_words_whole() {
 
 #[test]
 fn positionals_handles_repeated_flags_and_union_metavars() {
-    assert_eq!(positionals("[--flag]... POS"), vec![("POS", true)]);
-    assert_eq!(positionals("[--json] [SERVER]"), vec![("SERVER", false)]);
+    assert_eq!(positionals("[--flag]... POS"), vec![("POS", true, false)]);
+    assert_eq!(
+        positionals("[--json] [SERVER]"),
+        vec![("SERVER", false, false)]
+    );
     assert_eq!(
         positionals("[--config FILE] ID|new [A|B]"),
-        vec![("ID|new", true), ("A|B", false)]
+        vec![("ID|new", true, false), ("A|B", false, false)]
     );
-    assert_eq!(positionals("--session ID|new POS"), vec![("POS", true)]);
+    assert_eq!(
+        positionals("--session ID|new POS"),
+        vec![("POS", true, false)]
+    );
+    assert_eq!(positionals("[ID]..."), vec![("ID", false, true)]);
+    assert_eq!(
+        positionals("[--config FILE] --session ID|new [ID]..."),
+        vec![("ID", false, true)]
+    );
+}
+
+#[test]
+fn a_positional_is_read_by_the_same_rule_as_a_value() {
+    for word in [
+        "POS",
+        "[POS]",
+        "POS...",
+        "[POS]...",
+        "ID|new",
+        "DATE|Nd|Nh",
+        "[NAME=]VALUE",
+        "|",
+        "lower",
+        "",
+    ] {
+        let found = positionals(word);
+
+        assert_eq!(found.len(), usize::from(metavar(word).is_some()), "{word}");
+    }
+}
+
+#[test]
+fn a_union_of_flags_takes_no_value_and_a_union_of_words_names_one() {
+    // `|` between two options separates them: each is a flag with no value.
+    let line = args("stats --json");
+    let json = parse(&line).unwrap();
+    assert!(json.has("json"));
+    assert!(!json.has("jsonl"));
+
+    let line = args("stats --jsonl");
+    let jsonl = parse(&line).unwrap();
+    assert!(jsonl.has("jsonl"));
+
+    let both = args("stats --json --jsonl");
+    assert!(parse(&both).is_err());
+
+    // `|` between two words names the forms a value takes.
+    for (line, option, value) in [
+        ("stats --since 3d", "since", "3d"),
+        ("stats --group-by day", "group-by", "day"),
+        ("stats --purpose summary", "purpose", "summary"),
+    ] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+
+        assert_eq!(invocation.get(option), Some(value), "{line}");
+    }
+
+    // A value that names a session is still held to a session's form.
+    let bad = args("archive ../bad");
+    assert!(parse(&bad).is_err());
 }
 
 #[test]

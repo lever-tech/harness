@@ -150,15 +150,19 @@ impl App {
         }
     }
 
-    /// Every key, by where it is one. The keys come first: they are what
-    /// is looked for, and what a narrow screen must not cut.
+    /// Every key, by where it is one, and what the status slot has said of
+    /// late. The keys come first: they are what is looked for, and what a
+    /// narrow screen must not cut. The notices hang under one branch at the
+    /// foot of the list, closed: they are read when they are asked for.
     pub(super) fn help(&self) -> Stage {
         let places = [
             (Focus::Composer, "in the draft"),
             (Focus::Menu, "in a menu"),
             (Focus::Question, "at a question"),
         ];
-        let mut items = Vec::new();
+        // The branch of notices is given first, where it stands against the
+        // query: the keys it hangs under keep the rows above it.
+        let mut items = self.said();
 
         for (focus, place) in places {
             for command in COMMANDS {
@@ -172,6 +176,29 @@ impl App {
         }
 
         listed("keys", items)
+    }
+
+    /// The notices kept, the latest first, under the one row that says what
+    /// they are: nothing is listed where nothing was said.
+    fn said(&self) -> Vec<Item<Choice>> {
+        let kept = self.notices.all();
+
+        if kept.len() == 0 {
+            return Vec::new();
+        }
+
+        let mut items = vec![item("notices", "", String::new(), Choice::None)];
+
+        items.extend(kept.rev().map(|notice| {
+            let said = crate::page::lines::calendar::second(
+                notice.at_unix_ms,
+                self.env.utc_offset_seconds,
+            );
+
+            item(&notice.text, "", said, Choice::None).at(1)
+        }));
+
+        items
     }
 
     pub(super) fn stats_menu(&self, report: &lh_session::stats::StatsReport) -> Stage {

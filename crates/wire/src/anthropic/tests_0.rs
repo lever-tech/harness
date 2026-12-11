@@ -698,3 +698,29 @@ fn incomplete_stop_reasons_preserve_detail_and_tool_use_records_call_names() {
     assert_eq!(dec.out().calls, ["shell", "mcp"]);
     dec.result().unwrap();
 }
+
+#[test]
+fn compaction_checkpoint_is_encoded_as_user_message() {
+    let mut checkpoint = Message::text(Role::Assistant, "Summary of earlier work.".into());
+    checkpoint.prompt = Some(Prompt::Checkpoint);
+
+    let messages = vec![
+        Message::text(Role::System, "You are helpful.".into()),
+        checkpoint,
+        Message::text(Role::User, "Continue.".into()),
+    ];
+
+    let body = sent(&messages).body;
+    let wired = body["messages"].as_array().unwrap();
+    assert_eq!(wired.len(), 2);
+    assert_eq!(wired[0]["role"], "user");
+    assert_eq!(
+        wired[0]["content"],
+        json!([{"type": "text", "text": "Summary of earlier work."}])
+    );
+    assert_eq!(wired[1]["role"], "user");
+    assert_eq!(
+        wired[1]["content"],
+        json!([{"type": "text", "text": "Continue."}])
+    );
+}
