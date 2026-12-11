@@ -1042,7 +1042,7 @@ mod approvals;
 /// The border says where things are with space, not with marks.
 mod border;
 
+mod drafts;
 /// The screen stands on the terminal's own ground; only the person's own
 /// selection paints a background, and it is a low-glare palette gray.
 mod grounds;
-mod drafts;
