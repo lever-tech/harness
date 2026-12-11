@@ -132,11 +132,12 @@ planned 180/240/360 min probes; those gaps are untested.
   glance matches last attempt. Claude over another wire uses input pricing
   until a write is reported. No cold-request approval threshold is built.
 - No warmer is built, and nothing warms a session on its own: `lh warm` and
-  `/warm` are the whole of it. The owner's own logs show gaps of at most an
-  hour, so an automatic warm inside Claude's 1h TTL would have fired zero
-  times; a warm pays a full prefix read to keep a cache the TTL usually keeps
-  anyway. The hour is kept rather than split, automatic warming stays out,
-  and one built later is opt-in and off by default [D-59, X127].
+  `/warm` are the whole of it. A TTL simulation over the owner's logs, 75
+  Anthropic attempts, leaves gaps of at most an hour, so an automatic warm
+  inside Claude's 1h TTL would have fired zero times; a warm pays a full
+  prefix read to keep a cache the TTL usually keeps anyway. The hour is kept
+  rather than split, automatic warming stays out, and one built later is
+  opt-in and off by default [D-59, X127].
 ## Where do programs run, and who confines them?
 - Named shells are launchers, not necessarily UNIX or local. Stored bytes
   arrive as stdin, not shared files. Children resolve their own profile's
