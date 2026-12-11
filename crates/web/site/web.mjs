@@ -857,7 +857,9 @@ const statsView = new StatsView(async (query) => {
   const response = await link.request(link.url(path), {
     headers: { accept: 'application/json' },
   });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  // A refusal is this server's own words — a configuration it could not read,
+  // say — and the dialog shows them rather than the status they came under.
+  if (!response.ok) throw new Error((await response.text()).trim() || `HTTP ${response.status}`);
   return response.json();
 });
 
