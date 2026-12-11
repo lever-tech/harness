@@ -58,6 +58,10 @@ pub struct Key {
     pub alt: bool,
     #[serde(default)]
     pub control: bool,
+    /// The terminal reported a key still held down rather than a fresh press;
+    /// one that reports no event types sends presses only, and never sets it.
+    #[serde(default)]
+    pub repeat: bool,
 }
 impl Key {
     pub const fn new(code: Code) -> Self {
@@ -66,6 +70,7 @@ impl Key {
             shift: false,
             alt: false,
             control: false,
+            repeat: false,
         }
     }
     pub const fn control(ch: char) -> Self {
@@ -76,11 +81,13 @@ impl Key {
     }
     /// A printable character already names the resulting text, whether Shift
     /// or Caps Lock produced it. Bare-character shortcuts use that identity;
-    /// Ctrl/Alt and nontext keys retain their distinct modifier bits.
+    /// Ctrl/Alt and nontext keys retain their distinct modifier bits. A held key
+    /// is the key it is: what a binding reads is the press.
     pub fn for_binding(mut self) -> Self {
         if matches!(self.code, Code::Char(_)) && !self.control && !self.alt {
             self.shift = false;
         }
+        self.repeat = false;
         self
     }
     /// The kitty and xterm modifier number: one plus a bit set.
@@ -222,6 +229,18 @@ mod tests {
 
             assert_eq!(read.ok(), Some(kind), "{name}");
         }
+    }
+
+    /// A terminal that says a key is held says nothing a binding reads: the
+    /// press is the key, and a binding names one.
+    #[test]
+    fn a_held_key_binds_as_the_press_it_repeats() {
+        let held = Key {
+            repeat: true,
+            ..Key::new(Code::Up)
+        };
+        assert_eq!(held.for_binding(), Key::new(Code::Up));
+        assert!(!Key::read("up").unwrap().repeat);
     }
 
     #[test]

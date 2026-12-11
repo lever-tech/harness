@@ -242,13 +242,27 @@ fn csi(bytes: &[u8], end: bool) -> Step {
     // Kitty's first alternate is the shifted character, not the base-layout key.
     let shifted = codes.next().and_then(|code| code.parse::<u32>().ok());
     let mod_part = parameters.next();
-    let modifiers = mod_part
-        .and_then(|part| part.split(':').next())
+    let mut modifier_parts = mod_part.unwrap_or_default().split(':');
+    let modifiers = modifier_parts
+        .next()
         .and_then(|number| number.parse::<u32>().ok())
         .unwrap_or(1);
+    // Kitty's event type rides on the modifiers: 1 a press, 2 a repeat, 3 a
+    // release. A terminal that reports no event types sends presses only.
+    let event = modifier_parts
+        .next()
+        .and_then(|number| number.parse::<u32>().ok());
+    // A key that came up is what the press already said: it never reaches an
+    // editor or a binding of its own.
+    if event == Some(3) {
+        return Step::Skip(used);
+    }
     let third_part = parameters.next();
     let extra = parameters.next().is_some();
-    let decoded = Key::new(Code::Other).with(modifiers);
+    let decoded = Key {
+        repeat: event == Some(2),
+        ..Key::new(Code::Other).with(modifiers)
+    };
     let key = |code| Step::Key(Key { code, ..decoded }, used);
     if let Some(code) = arrow(last) {
         return key(code);
@@ -491,7 +505,9 @@ mod tests {
         }
 
         // Malformed, incomplete, out-of-range, subparameter, or `+`-prefixed
-        // 27~ sequences fall back to Code::Other.
+        // 27~ sequences fall back to Code::Other. A subparameter that reads as an
+        // event type is not malformed but a release, which is no key at all: see
+        // `kitty_event_types_mark_a_repeat_and_drop_a_release`.
         for bytes in [
             b"\x1b[27~".as_slice(),
             b"\x1b[27;2~",
@@ -506,7 +522,6 @@ mod tests {
             b"\x1b[27:2;2;13~",
             b"\x1b[27:?;2;13~",
             b"\x1b[27::97;2;13~",
-            b"\x1b[27;2:3;13~",
             b"\x1b[+27;+2;+13~",
         ] {
             let decoded = decode(bytes);
