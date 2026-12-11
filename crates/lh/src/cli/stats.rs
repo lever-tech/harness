@@ -1,7 +1,7 @@
 //! Usage, cost, cache, latency, and speed analytics across sessions (`lh stats`).
 //!
 //! Shared by CLI (`lh stats`), `lh serve` (`GET /api/stats`), and TUI (`/stats`).
-use super::{Invocation, invalid, state_dir};
+use super::{Invocation, state_dir};
 use lh_core::{
     error::{Error, Fact, Result},
     record::Purpose,
@@ -147,11 +147,9 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         None => None,
     };
 
+    // The grammar holds `--json` and `--jsonl` to one of the two.
     let json_out = invocation.has("json");
     let jsonl_out = invocation.has("jsonl");
-    if json_out && jsonl_out {
-        return Err(invalid("--json with --jsonl", Some(invocation.spec)));
-    }
 
     let filter = StatsFilter {
         since_ms,
