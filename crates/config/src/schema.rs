@@ -72,7 +72,7 @@ fields!(LIMITS {
     command: "[PROGRAM, ARG...]" => "Prints the windows as JSON on stdout; run by the daemon, never through a shell.",
     timeout_s: "1 to 30" => "The command's deadline in seconds; default 5.",
     max_bytes: "512 to 65536" => "The most stdout bytes of the command read; default 16384.",
-    interval_s: "10 to 3600" => "The least seconds between two runs of the command; default 60.",
+    interval_s: "10 to 3600" => "The least seconds between two runs of the command, no less than its deadline; default 60.",
 });
 fields!(LIMIT_WINDOW {
     label: "text" => "What the border calls the window, such as `5h`: 1 to 16 bytes without spaces.",
