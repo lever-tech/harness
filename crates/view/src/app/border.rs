@@ -24,16 +24,28 @@ impl App {
     /// key does. Every piece of the left is said whole or not at all; the
     /// first answer stands even cut, and an identity too long for the width
     /// keeps its mark.
+    ///
+    /// What a plan has left is said after every piece, in the room none of
+    /// them took: a reading never displaces a count or the frame.
     pub(super) fn badges(&self, waiting: usize) -> (Line, Line) {
         let width = usize::from(self.width);
+        let plan = self.plan();
 
         if self.framed(waiting) {
-            let (left, right) = self.parts(waiting, width.saturating_sub(2 * EDGE));
+            let (left, right) = self.parts(waiting, width.saturating_sub(2 * EDGE), plan);
 
             return frame(left, right);
         }
 
-        self.parts(waiting, width)
+        self.parts(waiting, width, plan)
+    }
+
+    /// What the provider last said of the plan, as the border says it, and
+    /// nothing at all where it says nothing.
+    fn plan(&self) -> Option<(Style, String)> {
+        let plan = crate::limits(&self.view.mirror, self.wall_ms())?;
+
+        Some((plan.style, format!("{} ", plan.text)))
     }
 
     /// Whether the border has a rule and a space at either end. They stay
@@ -44,8 +56,8 @@ impl App {
         let Some(inner) = width.checked_sub(2 * EDGE) else {
             return false;
         };
-        let (kept_left, kept_right) = self.parts(waiting, inner);
-        let (left, right) = self.parts(waiting, width);
+        let (kept_left, kept_right) = self.parts(waiting, inner, None);
+        let (left, right) = self.parts(waiting, width, None);
 
         // The frame's right end is always drawn, so the rule between the two
         // sides always stands: the texts and that rule fit `inner`.
@@ -55,10 +67,10 @@ impl App {
     }
 
     /// What stands on the border in `width` columns, without its ends.
-    fn parts(&self, waiting: usize, width: usize) -> (Line, Line) {
+    fn parts(&self, waiting: usize, width: usize, plan: Option<(Style, String)>) -> (Line, Line) {
         let identity = self.identity();
         let right = self.right(&identity, width);
-        let left = self.left(identity, waiting, left_room(width, &right));
+        let left = self.left(identity, waiting, left_room(width, &right), plan);
 
         // The status slot speaks over the right, in the room the right had
         // and the left gave up: nothing of the left changes for it, and no
