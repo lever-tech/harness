@@ -54,9 +54,11 @@ impl Machine {
         Ok(())
     }
 
-    /// Whether the context waits for the model: a prompt, a call's result, or
-    /// a reply that stopped before it was complete. The request that follows
-    /// adds the note that goes on from it, so nothing is rewound.
+    /// Whether the context goes on: a prompt, a call's result, a reply that
+    /// stopped before it was complete, or a reply whose calls have results
+    /// still to come. The request that follows a reply adds the note that
+    /// goes on from it, so nothing is rewound; the calls a rewind left
+    /// unanswered run again, and the request reads what they said.
     pub(super) fn resumable(&self) -> bool {
         if self.state.frame().is_none() {
             return false;
@@ -67,7 +69,9 @@ impl Machine {
 
         match tail.message.role {
             Role::User | Role::Tool => true,
-            Role::Assistant => self.state.broken(tail.source),
+            Role::Assistant => {
+                self.state.broken(tail.source) || !self.state.pending_calls().is_empty()
+            }
             Role::System => false,
         }
     }

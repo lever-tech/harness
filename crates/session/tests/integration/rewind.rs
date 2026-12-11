@@ -116,6 +116,13 @@ fn placed(session: &Session) {
     }
 }
 
+/// The calls of the context that have no result yet, in order.
+fn pending(session: &Session) -> Vec<String> {
+    let calls = session.machine.state().pending_calls();
+
+    (calls.iter()).map(|call| call.id.to_string()).collect()
+}
+
 /// The records a context holds, by the record each came from.
 fn sources(slots: &[Slot]) -> Vec<Source> {
     slots.iter().map(|slot| slot.source).collect()
@@ -187,7 +194,7 @@ fn to_before_a_prompt_the_context_is_what_it_was_before_it() {
 }
 
 #[test]
-fn a_point_inside_a_batch_of_calls_is_no_place_the_conversation_can_stand() {
+fn a_point_inside_a_batch_of_calls_goes_on_with_the_calls_still_to_come() {
     let mut session = Session::new(auto());
 
     session.prompt("go");
@@ -196,26 +203,47 @@ fn a_point_inside_a_batch_of_calls_is_no_place_the_conversation_can_stand() {
     session.ran("b", Status::Exited);
     session.reply(answer("done"));
 
-    let (prompt, last) = (at(&session, "go"), at(&session, "b"));
+    let (prompt, first, last) = (at(&session, "go"), at(&session, "a"), at(&session, "b"));
     let called = session.log.iter().position(|record| {
         matches!(record, Record::Message { message, .. } if !message.tool_calls.is_empty())
     });
-    let records = session.log.len();
-    let whole = context(&session);
+    let called = called.unwrap() as Seq;
 
-    // From the reply that made the calls, and from the first result: a
-    // request could send neither, and the point is refused where it stands
-    // rather than moved to the end of the batch.
-    for inside in [called.unwrap() as Seq, at(&session, "a")] {
-        rewind(&mut session, inside);
-        refused(&mut session, "NotAPoint", records);
-    }
-    assert_eq!(context(&session), whole, "nothing moved");
+    // From the reply that made the calls: both of them are still to come,
+    // and the point is where it says rather than the end of the batch.
+    rewind(&mut session, called);
+    assert_eq!(context(&session), ["go", ""]);
+    assert_eq!(pending(&session), ["a", "b"]);
+    assert!(session.machine.runtime().can_continue);
+    placed(&session);
 
-    // The batch's last result is a place it can stand, and so is before the
-    // prompt.
+    // From the first result: its call is answered, and the second is what
+    // the turn goes on with.
+    rewind(&mut session, first);
+    assert_eq!(context(&session), ["go", "", "exit -1"]);
+    assert_eq!(pending(&session), ["b"]);
+
+    // Going on runs it again, with no prompt of the person's: the request
+    // that follows carries what it said and nothing else.
+    session.effects.clear();
+    session.feed(Input::Continue { attended: false });
+    assert!(session.runs("b"));
+
+    session.ran("b", Status::Exited);
+    let (request, body) = session.request_body();
+    let said = texts((body.messages.iter()).map(|message| &**message));
+    assert_eq!(said, ["go", "", "exit -1", "exit -1"]);
+
+    let answered = Input::Replied {
+        request,
+        exchange: Box::new(answer("again")),
+    };
+    session.feed(answered);
+
+    // The batch's last result asks for nothing, and a point before the
+    // prompt asks for nothing either.
     rewind(&mut session, last);
-    assert_eq!(context(&session).len(), whole.len() - 1);
+    assert!(pending(&session).is_empty());
     placed(&session);
 
     rewind(&mut session, prompt);

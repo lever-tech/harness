@@ -16,17 +16,19 @@ impl Machine {
     /// `to` is kept. The log keeps everything: a later rewind can go forward
     /// again.
     ///
-    /// The point is the one named or nothing: a record a request could not
-    /// send from there, as one inside a batch of calls is, is refused rather
-    /// than moved to the nearest record that could. A session at work, a
-    /// record the log does not hold and a point whose context is the one in
-    /// force are the sender's to hear of too: nothing is written.
+    /// The point is the one named or nothing: a record whose context no turn
+    /// can go on from is refused rather than moved to the nearest record that
+    /// could be. A point inside a batch of calls is one a turn does go on
+    /// from — the calls still to come run again when it goes on — and a
+    /// session at work, a record the log does not hold and a point whose
+    /// context is the one in force are the sender's to hear of, nothing
+    /// written.
     pub(super) fn rewind(&mut self, to: Seq) -> Result<()> {
         let error = match (self.is_idle(), self.state.context_at(to)) {
             (false, _) => Error::new("SessionBusy"),
             (true, None) if to >= self.state.next() => Error::new("NothingToRewind"),
-            // A record of the log no request could send from: the middle of
-            // a batch of calls, whose results are not all in.
+            // A record of the log whose context no turn goes on from: what
+            // the log says of it does not make a transcript.
             (true, None) => Error::new("NotAPoint"),
             (true, Some(slots)) if sources(&slots) == sources(self.state.context()) => {
                 Error::new("NothingToRewind")
