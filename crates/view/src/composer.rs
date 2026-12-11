@@ -32,7 +32,9 @@ pub struct Composer {
     text: String,
     cursor: usize,
     history: Texts<Arc<str>, 128, RECALL_BYTES>,
-    draft: Option<(String, usize)>,
+    /// The draft a step into the prompts sent before displaced. That step begins
+    /// at the draft's start, which is the caret Ctrl+Z brings it back to.
+    draft: Option<String>,
     undo: Undo,
     killed: String,
     killing: bool,
@@ -438,10 +440,11 @@ impl Composer {
     /// End recall browsing, committing any displaced draft onto the undo stack.
     fn commit_recall(&mut self) {
         self.history.end();
-        if let Some((draft, cursor)) = self.draft.take()
+        if let Some(draft) = self.draft.take()
             && draft != self.text
         {
-            self.undo.record(&draft, cursor, false);
+            // The displaced draft stood at its start when recall took it.
+            self.undo.record(&draft, 0, false);
         }
     }
 
@@ -451,20 +454,21 @@ impl Composer {
         self.free = false;
 
         let mut restore_cursor = self.cursor;
-        if let Some((draft, cursor)) = self.draft.as_ref() {
+        if let Some(draft) = self.draft.as_ref() {
             if draft != &self.text {
                 if redo {
                     return;
                 }
-                if let Some((draft, cursor)) = self.draft.take() {
+                if let Some(draft) = self.draft.take() {
                     self.history.end();
                     self.undo.replace_future(&self.text, self.cursor);
                     self.text = draft;
-                    self.cursor = cursor;
+                    // Recall takes a draft from its start, and gives it back there.
+                    self.cursor = 0;
                 }
                 return;
             }
-            restore_cursor = *cursor;
+            restore_cursor = 0;
         }
 
         if let Some(state) = self.undo.restore(&self.text, restore_cursor, redo) {
@@ -594,17 +598,17 @@ impl Composer {
             return;
         };
         if at == len {
-            self.draft = Some((self.text.clone(), self.cursor));
+            self.draft = Some(self.text.clone());
         }
 
         self.stop();
         if let Some(entry) = self.history.get(next) {
             self.text = entry.to_string();
-        } else if let Some((draft, _)) = self.draft.take() {
+        } else if let Some(draft) = self.draft.take() {
             self.text = draft;
         }
         // Stepping via Up/Down lands at the end so wrapped drafts keep visual
-        // Arrow-Up navigation; Ctrl+Z restores the saved draft caret.
+        // Arrow-Up navigation; Ctrl+Z restores the saved draft at its start.
         self.cursor = self.text.len();
         self.scroll = 0;
         self.free = false;
