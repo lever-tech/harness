@@ -53,9 +53,15 @@ fn metavar(next: &str) -> Option<&str> {
     if let Some(inner) = next.strip_prefix('[') {
         return (!inner.starts_with("--")).then_some(next);
     }
-    let valid = next == "ID|new"
-        || (!next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'));
-    valid.then_some(next)
+    // One `|` on its own separates the options of a union, and each option
+    // takes no value: what `|` does between words is name a value's forms,
+    // as `ID|new` or `DATE|Nd|Nh`.
+    if next.contains('|') {
+        return (next != "|").then_some(next);
+    }
+    let caps = !next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase());
+
+    caps.then_some(next)
 }
 
 /// Whether a metavar names a session id (or `new`), which must satisfy `valid_id`.

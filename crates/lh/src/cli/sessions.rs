@@ -45,7 +45,7 @@ pub(super) fn archive(invocation: &Invocation<'_>, out: &mut dyn Write) -> Resul
 /// `delete`: removes a session and its agents, files and all, or those a
 /// filter picks. A filter deletes whatever it finds, so it needs `--yes`.
 pub(super) fn delete(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    if Filter::read(invocation)?.is_some() && !invocation.has("yes") {
+    if Filter::read(invocation).is_some() && !invocation.has("yes") {
         return Err(super::invalid("--yes", Some(invocation.spec)));
     }
 
@@ -227,25 +227,12 @@ enum Taking<'a> {
 }
 
 impl Filter {
-    /// The filter the invocation gives, if it gives one: one of them says what
-    /// to take, and two say two things at once.
-    fn read(invocation: &Invocation<'_>) -> Result<Option<Self>> {
-        let given: Vec<(&str, Self)> = FILTERS
-            .into_iter()
-            .filter(|(name, _)| invocation.has(name))
-            .collect();
-
-        match given.as_slice() {
-            [] => Ok(None),
-            [(_, filter)] => Ok(Some(*filter)),
-            _ => {
-                let names: Vec<String> = (given.iter())
-                    .map(|(name, _)| format!("--{name}"))
-                    .collect();
-
-                Err(super::invalid(&names.join(" "), Some(invocation.spec)))
-            }
-        }
+    /// The filter the invocation gives, if it gives one: the grammar holds it
+    /// to at most one.
+    fn read(invocation: &Invocation<'_>) -> Option<Self> {
+        (FILTERS.into_iter())
+            .find(|(name, _)| invocation.has(name))
+            .map(|(_, filter)| filter)
     }
 
     /// Whether `brief` stands as this filter says.
@@ -265,9 +252,7 @@ impl<'a> Taking<'a> {
     /// What the invocation takes: one of a filter and the ids written, never
     /// both and never neither.
     fn read(invocation: &'a Invocation<'a>) -> Result<Self> {
-        let filter = Filter::read(invocation)?;
-
-        match (filter, invocation.values.as_slice()) {
+        match (Filter::read(invocation), invocation.values.as_slice()) {
             (Some(filter), []) => Ok(Self::Filter(filter)),
             (None, ids) if !ids.is_empty() => Ok(Self::Named(ids)),
             (Some(_), _) => Err(super::invalid("a filter with an id", Some(invocation.spec))),
