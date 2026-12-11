@@ -1721,7 +1721,40 @@ fn a_call_waiting_on_its_tool_claims_no_spawn_and_says_what_the_gate_allowed() {
     let call = block(&answer, "2:call0");
     assert_eq!(call["head"], "ls -la");
     assert_eq!(call["text"], "");
-    assert_eq!(call["active"], true);
+    assert_eq!(call["motion"], "shine");
+}
+
+/// A call whose work is paused until a child agent is idle is given as the
+/// other motion, so a page draws the wait it is in rather than work going.
+#[test]
+fn a_call_that_waits_on_a_child_is_given_the_breathe() {
+    let mut waiting = page([]);
+    waiting.down(&status(Phase::Tool));
+    waiting.down(&record(1, started(1)));
+    waiting.down(&record(
+        2,
+        called_with("a", "agent", r#"{"action":"wait"}"#),
+    ));
+    let answer = waiting.down(&record(
+        3,
+        record_of(json!({"type": "policy", "tool_call_id": "a", "decision": "allow"})),
+    ));
+
+    let call = block(&answer, "2:call0");
+    assert_eq!(call["head"], "wait for all");
+    assert_eq!(call["motion"], "breathe");
+
+    // A call whose work goes is given the other one, in the same log.
+    let mut going = page([]);
+    going.down(&status(Phase::Tool));
+    going.down(&record(1, started(1)));
+    going.down(&record(2, called("a")));
+    let answer = going.down(&record(
+        3,
+        record_of(json!({"type": "policy", "tool_call_id": "a", "decision": "allow"})),
+    ));
+
+    assert_eq!(block(&answer, "2:call0")["motion"], "shine");
 }
 
 #[test]

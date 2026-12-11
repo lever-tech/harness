@@ -216,9 +216,11 @@ pub struct BlockOut {
     pub text: String,
     /// 0 at the left edge.
     pub depth: usize,
-    /// This action is still in progress.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub active: bool,
+    /// Its work is not done, and how that reads: `shine` where it goes,
+    /// `breathe` where it is paused waiting on a child. Left out when nothing
+    /// of it is coming.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<&'static str>,
     /// What it holds shows now: a leaf's text, or a group's children.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,

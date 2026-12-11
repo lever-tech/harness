@@ -270,7 +270,7 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<u8> {
         }
         [arg] if arg == "--man" => man_page(out).map(|()| 0),
         [arg] if arg == "--version" => {
-            writeln!(out, "{}", lh_host::NAME)?;
+            writeln!(out, "{}", lh_host::NAME_LONG)?;
             Ok(0)
         }
         _ => {

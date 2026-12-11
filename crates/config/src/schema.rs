@@ -132,6 +132,9 @@ fields!(THEME {
     notice: "LOOK" => "What the client tells you in passing.",
     fault: "LOOK" => "What went wrong.",
     selection: "LOOK" => "The block or menu row under the cursor.",
+    shine_base: "LOOK" => "A header's words while the shine of running work sweeps over them.",
+    shine_edge: "LOOK" => "The edge either side of the shine's crown.",
+    shine_core: "LOOK" => "The crown of the shine: its one brightest cell.",
 });
 fields!(LOOK {
     fg: "COLOR" => "The color of the text.",
