@@ -205,8 +205,8 @@ hour, and not always after an hour and a half.
 `lh warm SESSION` (and `/warm`) is the only warm there is: it sends the
 prefix the next turn would send, as that turn sends it, and asks for the
 least answer a provider takes, so that the provider keeps the prefix for
-another `cache_ttl`. Automatic warming is off, and no setting turns it on:
-a warm pays the whole prefix read to keep a cache that the hour-long TTL
+another `cache_ttl`. There is no automatic warming, and no setting turns it
+on: a warm pays the whole prefix read to keep a cache that the hour-long TTL
 usually keeps anyway, so it is worth it only when a prompt is known to come
 after the provider has let go. Nothing warms a session on its own.
 
