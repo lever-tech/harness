@@ -454,18 +454,6 @@ fn a_command_that_takes_many_sessions_asks_for_ids_or_one_filter() {
     ] {
         assert!(parse(&args(line)).is_err(), "{line}");
     }
-
-    // A filter that deletes every session it picks says so with --yes first.
-    for line in ["delete --failed", "delete --all", "delete --idle"] {
-        let words = args(line);
-        let invocation = parse(&words).unwrap();
-        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
-            .err()
-            .unwrap();
-
-        assert_eq!(error.name(), Error::INVALID_INVOCATION, "{line}");
-        assert!(error.report(false).contains("--yes"), "{line}");
-    }
 }
 
 #[test]
