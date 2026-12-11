@@ -12,6 +12,7 @@ pub mod grant;
 pub mod json;
 pub mod media;
 pub mod model;
+pub mod path;
 pub mod policy;
 pub mod record;
 pub mod status;

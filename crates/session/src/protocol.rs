@@ -2,8 +2,10 @@
 //!
 //! A view is sent records by number, in order, each after it is on disk, and
 //! folds them with [`Glance`] and [`Stream`], the code the owner runs, so a
-//! view never holds a fact the log does not. What is not a record is small
-//! and passing: the reply as it streams, a question, the phase.
+//! view never holds a fact of the session the log does not. A fact of the
+//! host, which no record can carry, the owner says in the glance. What is not
+//! a record is small and passing: the reply as it streams, a question, the
+//! phase.
 use crate::{
     machine::{Delta, Live},
     record::{Accepted, Record, Seq},
@@ -24,12 +26,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    path::PathBuf,
     sync::Arc,
 };
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 30;
+pub const VERSION: u32 = 31;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -751,6 +754,11 @@ pub struct Glance {
     pub effort: Option<Effort>,
     /// The shells, and what the commands of each run through.
     pub shells: Vec<Shell>,
+    /// The home directory of the host those shells run on, which a view shows
+    /// as `~` where a directory lies under it. No view can read it: the host
+    /// says it, and the one that names none says so with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
     /// What the grant holds that a conversation may be without, by the
     /// tool it is of: the servers of `mcp`, the profiles of `agent`.
     pub held: BTreeMap<String, Vec<String>>,
