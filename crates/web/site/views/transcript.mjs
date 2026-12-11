@@ -910,6 +910,9 @@ export class TranscriptView {
       seen: false,
       applied: false,
       fold: { open: false, manual: false },
+      // How the state says its work reads while it is not done: `shine`
+      // where it goes, `breathe` where it waits on a child.
+      motion: 'shine',
     };
 
     this.byLi.set(li, entry);
@@ -1087,9 +1090,10 @@ export class TranscriptView {
   /**
    * Puts motion on the one block whose work is in progress where it shows:
    * the last running block of the page, or, where it is open, the last
-   * running block inside it, down to the one whose work is out of sight. An
-   * agent and a folded list shine through their words; a tool's command has
-   * a rail under it.
+   * running block inside it, down to the one whose work is out of sight.
+   * Whatever the block is — a call, an agent, a folded list — its words
+   * carry the motion, and the motion is the one the state gives it: going
+   * work shines, work paused on a child breathes.
    */
   paintMotion() {
     let li = null;
@@ -1114,7 +1118,7 @@ export class TranscriptView {
     const next = entry !== null && entry.details !== null ? entry : null;
 
     if (this.moving !== null && this.moving !== next) delete this.moving.li.dataset.motion;
-    if (next !== null) next.li.dataset.motion = next.kind === 'call' ? 'rail' : 'shine';
+    if (next !== null) next.li.dataset.motion = next.motion;
 
     this.moving = next;
   }
@@ -1244,7 +1248,8 @@ export class TranscriptView {
   }
 
   paintBlock(entry, block, readMarkdown, zoomChanged) {
-    entry.li.dataset.active = String(block.active === true);
+    entry.li.dataset.active = String(block.motion !== undefined);
+    entry.motion = block.motion ?? 'shine';
     this.paintFiles(entry, block);
 
     // How the block stands, where the log says it: a fault of a call or a
