@@ -40,44 +40,64 @@ impl App {
             self.last_ctrl_c = None;
         }
 
-        match self.keymap.press(&mut self.pending, focus, key) {
+        // What the keys pressed before this one had begun: a key that ends
+        // such a sequence ends it instead of typing.
+        let begun = (!self.pending.is_empty()).then(|| self.pending.said());
+
+        match self
+            .keymap
+            .press(&mut self.pending, focus, key, self.now_ms)
+        {
             Press::Run { command } => self.invoke(command, intents),
 
             Press::More => {}
 
-            Press::Miss => {
-                let bound = key.for_binding();
-                match self.focus() {
-                    // A command is typed as `/name`: on an empty draft the
-                    // slash opens the palette.
-                    Focus::Composer
-                        if bound == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
-                    {
-                        // The same command as its chord, and told the same way.
-                        if let Some(command) = COMMANDS
-                            .iter()
-                            .find(|command| command.action == Action::Palette)
-                        {
-                            self.did(command, intents);
-                        }
-                        self.menus.push(self.slash_palette());
-                    }
-                    // And a file to send along as `@name`, where a word begins.
-                    Focus::Composer
-                        if bound == Key::new(Code::Char(along::SIGIL)) && self.mention(intents) => {
-                    }
-                    Focus::Composer => {
-                        self.view.composer.key(key);
-                        self.full();
-                    }
-                    Focus::Menu => self.typed(key, intents),
-                    Focus::Question => {}
+            Press::Miss => match begun {
+                // `esc` puts a sequence down, as it puts down a gesture.
+                Some(_) if key.for_binding() == Key::new(Code::Esc) => {}
+                // A key no sequence names reaches nothing, and is no text.
+                Some(said) => {
+                    let key = crate::keys::name(&[key.for_binding()]);
+
+                    self.tell(format!("{said} {key}: no command"));
                 }
-            }
+                None => self.unbound(key, intents),
+            },
         }
 
         // The dispatch is spent: a menu run outside a key is no Ctrl+C's.
         self.via_ctrl_c = false;
+    }
+
+    /// Takes a key that no binding reaches: in the draft it is text, and
+    /// elsewhere it is nothing.
+    fn unbound(&mut self, key: Key, intents: &mut Vec<Intent>) {
+        let bound = key.for_binding();
+        match self.focus() {
+            // A command is typed as `/name`: on an empty draft the
+            // slash opens the palette.
+            Focus::Composer
+                if bound == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
+            {
+                // The same command as its chord, and told the same way.
+                if let Some(command) = COMMANDS
+                    .iter()
+                    .find(|command| command.action == Action::Palette)
+                {
+                    self.did(command, intents);
+                }
+                self.menus.push(self.slash_palette());
+            }
+            // And a file to send along as `@name`, where a word begins.
+            Focus::Composer
+                if bound == Key::new(Code::Char(along::SIGIL)) && self.mention(intents) => {}
+            Focus::Composer => {
+                self.view.composer.key(key);
+                self.full();
+            }
+            Focus::Menu => self.typed(key, intents),
+            Focus::Question => {}
+        }
     }
 
     /// Runs a command from a key or the palette, asking for its argument first
@@ -363,7 +383,6 @@ impl App {
             | Action::Attach
             | Action::New => debug_assert!(false, "handled by argument(): {action:?}"),
 
-            Action::Load => self.load(intents),
             Action::Paste => self.paste_clipboard(intents),
             Action::Detach => self.detach_menu(),
             Action::Recall => self.recall(),

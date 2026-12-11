@@ -31,15 +31,6 @@ pub(super) struct Along {
 }
 
 impl Along {
-    /// How many files of `profile` are read, where they have been: none
-    /// listed is a profile with none, rather than one not asked yet.
-    pub(super) fn read(&self, profile: &str) -> Option<usize> {
-        let read =
-            self.asked.is_none() && self.profile.as_ref().is_some_and(|asked| asked == profile);
-
-        read.then_some(self.files.len())
-    }
-
     /// The connection went: what was asked will not be answered.
     pub(super) fn lose(&mut self) {
         self.asked = None;
@@ -100,10 +91,10 @@ impl App {
         true
     }
 
-    /// Refreshes any open `@` / load menu with current mount files and staged
+    /// Refreshes an open `@` mention with the current mount files and staged
     /// attachments.
     pub(super) fn refresh_load(&mut self) {
-        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Load { .. });
+        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Load);
         let combined = self.load_items();
 
         if let Some(stage) = self.menus.iter_mut().find(asks) {
@@ -130,7 +121,8 @@ impl App {
     }
 
     /// The sigil was typed in the draft. Where it begins a word and there
-    /// are mount files or staged attachments, it asks for one, and says so.
+    /// are mount files or staged attachments, it lists them to put the one
+    /// chosen in the draft.
     pub(super) fn mention(&mut self, intents: &mut Vec<Intent>) -> bool {
         let begins = self.view.composer.begins_word();
         let has_staged = !self.tray.staged(&self.view.session).is_empty();
@@ -139,29 +131,16 @@ impl App {
             return false;
         }
 
-        self.open_load(true, intents);
-        true
-    }
-
-    /// Lists the files, to put the one chosen in the draft.
-    pub(super) fn load(&mut self, intents: &mut Vec<Intent>) {
-        self.open_load(false, intents);
-    }
-
-    fn open_load(&mut self, inline: bool, intents: &mut Vec<Intent>) {
-        let list = self.load_items();
-        if list.is_empty() {
-            return self.tell("no mount of the profile holds a file to send along".into());
-        }
-
         self.menus.push(Stage {
-            menu: Menu::new("send along · a file of a mount", list),
-            kind: StageKind::Load { inline },
+            menu: Menu::new("send along · a file of a mount", self.load_items()),
+            kind: StageKind::Load,
         });
 
         // What is listed is what there was: the next look is at what
         // there is.
         self.files(true, intents);
+
+        true
     }
 
     /// Puts `text` in the draft where the caret is.

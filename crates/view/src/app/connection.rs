@@ -21,6 +21,9 @@ impl App {
         self.again = Some(now_ms.saturating_add(wait));
 
         self.notice = None;
+        // Half a sequence is no state to keep across a connection that went:
+        // its second key would run a command the person began before it.
+        self.pending.clear();
         self.lost = Some(match why {
             Some(why) => format!("no connection to lh ({why}): trying again"),
             None => "the connection to lh is gone: connecting again".into(),

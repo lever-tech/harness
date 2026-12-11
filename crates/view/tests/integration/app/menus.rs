@@ -538,10 +538,14 @@ fn help_lists_every_key_by_where_it_is_one() {
 
     // The list stands against the foot of the screen, and the key every
     // session begins with is the one against the query, where the cursor
-    // opens: the rest climb away above it.
+    // opens: the rest climb away above it. Every row gives way to the
+    // gutter of the tree, in which the draft's own keys hang.
     let foot = listed(&mut app);
     let first = foot.last().cloned().unwrap();
-    assert!(first.starts_with("enter  ") && first.contains("  send the draft  "));
+    assert!(
+        first.trim_start().starts_with("enter  ") && first.contains("  send the draft  "),
+        "{first:?}"
+    );
     assert!(first.ends_with("  in the draft"));
 
     kind(&mut app, "question deny");
@@ -910,32 +914,14 @@ fn offered(app: &mut App, name: &str) -> bool {
     found
 }
 
-/// `before` and `load` are the two commands whose facts only this client
-/// keeps: a session it left behind, and the profile's files once read.
+/// `before` is the one command whose fact only this client keeps: the
+/// session it left behind.
 #[test]
-fn before_and_load_are_offered_only_where_the_app_holds_what_they_act_on() {
-    let mut app = app();
-    app.open();
-    let intents = app.handle(head(0), 0);
-    let tag = intents
-        .iter()
-        .find_map(|intent| match intent {
-            Intent::Send(Up::Loadable { tag, .. }) => Some(*tag),
-            _ => None,
-        })
-        .expect("the profile's files are asked for");
-    app.handle(
-        Occurrence::Down(Down::Loadable {
-            tag,
-            files: Vec::new(),
-        }),
-        0,
-    );
+fn before_is_offered_only_where_the_app_holds_the_session_it_left() {
+    let mut app = following();
 
-    // Files read, and the profile has none; and no session was left behind.
-    for name in ["load", "before"] {
-        assert!(!offered(&mut app, name), "{name} is offered");
-    }
+    // No session was left behind.
+    assert!(!offered(&mut app, "before"), "before is offered");
 
     // A session shown and left is one to go back to.
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
@@ -993,7 +979,7 @@ fn a_command_that_cannot_act_is_not_offered() {
     }
 
     // What it can act on stays, so the palette is not simply empty.
-    for name in ["edit", "name", "load", "recall", "new", "zoom"] {
+    for name in ["edit", "name", "recall", "new", "zoom"] {
         assert!(offered(&mut app, name), "{name} is not offered");
     }
 }
@@ -1990,4 +1976,79 @@ fn border_shows_settings_pending_for_unshown_staged_changes() {
     );
     let line = border(&mut custom);
     assert!(line.contains("settings pending"), "{line}");
+}
+
+/// The draft breaks the line with chords no binding may take, so the row that
+/// says how is where help names them; the rest of the draft's chords reach no
+/// command, and stand under one branch of their own, closed.
+#[test]
+fn help_names_the_chords_the_draft_answers_itself() {
+    // A screen tall enough for the list: the branch stands at its top.
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 80, 80).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    press(&mut app, control('p'));
+    kind(&mut app, "help");
+    enter(&mut app);
+
+    let rows = listed(&mut app);
+    let line = rows
+        .iter()
+        .find(|row| row.contains("break the line"))
+        .unwrap_or_else(|| panic!("the row of the line break is not listed: {rows:?}"));
+
+    for keys in ["shift+enter", "alt+enter", "ctrl+j"] {
+        assert!(line.contains(keys), "{keys} is not on the row: {line:?}");
+    }
+
+    // The chords that reach no command stand under one branch, and the
+    // branch is closed: the list is the commands until it is opened.
+    let branch = rows
+        .iter()
+        .position(|row| row.starts_with("▸ draft keys"))
+        .unwrap_or_else(|| panic!("the branch is not listed: {rows:?}"));
+    assert_eq!(branch, 0, "the branch stands first: {rows:?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("one word back")),
+        "a closed branch lists nothing: {rows:?}"
+    );
+
+    // Opened, it lists the draft's keys, and what each does there.
+    for _ in 0..rows.len() {
+        press(&mut app, Key::new(Code::Up));
+    }
+    press(&mut app, Key::new(Code::Right));
+
+    let rows = listed(&mut app);
+    assert!(rows[0].starts_with("▾ draft keys"), "{:?}", rows[0]);
+
+    for (keys, does) in [
+        ("alt+b", "one word back"),
+        ("backspace", "the character before, gone"),
+        ("ctrl+y", "what the kill took, back"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| key_of(row) == keys && row.contains(does)),
+            "{keys} is not listed: {rows:?}"
+        );
+    }
+
+    // The line-break chords are on the row that says how already, and a
+    // terminal sends Ctrl+H and Ctrl+M as Backspace and Enter: the named
+    // key's row says what those do, so none of them is a row here.
+    for gone in ["alt+enter", "ctrl+j", "ctrl+h", "ctrl+m"] {
+        assert!(
+            !rows.iter().any(|row| key_of(row) == gone),
+            "{gone} is listed: {rows:?}"
+        );
+    }
+}
+
+/// The key a row of help stands under, past the gutter of its tree.
+fn key_of(row: &str) -> &str {
+    let rest = row.trim_start();
+    let end = rest.find("  ").unwrap_or(rest.len());
+
+    &rest[..end]
 }

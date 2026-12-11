@@ -617,8 +617,9 @@ impl<W: Workers> Actor<W> {
         opening: &[Record],
         config: Config,
         workers: W,
+        now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
-        Self::start(|| Log::create(dir), opening, config, workers)
+        Self::start(|| Log::create(dir), opening, config, workers, now)
     }
 
     /// A new session in `dir`, a draft until its first record: nothing it
@@ -628,8 +629,9 @@ impl<W: Workers> Actor<W> {
         opening: &[Record],
         config: Config,
         workers: W,
+        now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
-        Self::start(|| Log::draft(dir), opening, config, workers)
+        Self::start(|| Log::draft(dir), opening, config, workers, now)
     }
 
     fn start(
@@ -637,6 +639,7 @@ impl<W: Workers> Actor<W> {
         opening: &[Record],
         config: Config,
         workers: W,
+        now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
         let state = State::replay(opening)?;
         let mut log = log()?;
@@ -648,7 +651,7 @@ impl<W: Workers> Actor<W> {
 
         let (machine, first) = Machine::new(config, state)?;
         let (mut actor, mailbox) = Self::around(machine, log, workers);
-        actor.perform(first)?;
+        actor.perform(first, now)?;
         actor.shown = Shown::of(&None, actor.machine.deadline(), actor.machine.runtime());
 
         Ok((actor, mailbox))
@@ -687,10 +690,10 @@ impl<W: Workers> Actor<W> {
 
         let (mut actor, mailbox) = Self::around(machine, log, workers);
 
-        actor.perform(first)?;
+        actor.perform(first, now)?;
 
         let effects = actor.machine.recover(now);
-        actor.perform(effects)?;
+        actor.perform(effects, now)?;
         actor.shown = Shown::of(
             &actor.machine.status(now.at),
             actor.machine.deadline(),
@@ -1051,7 +1054,7 @@ impl<W: Workers> Actor<W> {
             },
         };
 
-        let came = self.perform(effects);
+        let came = self.perform(effects, now);
         self.opening = false;
 
         let result = self.finish(came);
@@ -1079,7 +1082,7 @@ impl<W: Workers> Actor<W> {
             Err(error) => {
                 self.workers.accept_remake(false);
 
-                let came = self.perform(vec![Effect::Refused(error)]);
+                let came = self.perform(vec![Effect::Refused(error)], now);
                 return self.finish(came);
             }
         };
@@ -1114,7 +1117,7 @@ impl<W: Workers> Actor<W> {
         let taken = !effects.iter().any(rejected);
         self.workers.accept_remake(taken);
 
-        let came = self.perform(effects);
+        let came = self.perform(effects, now);
         self.finish(came)
     }
 
@@ -1294,13 +1297,14 @@ impl<W: Workers> Actor<W> {
 
     /// Does what the machine asks. A refusal is not done but given back,
     /// for whoever sent what was refused: nobody else hears of it.
-    fn perform(&mut self, effects: Vec<Effect>) -> Result<Option<WireError>> {
+    fn perform(&mut self, effects: Vec<Effect>, now: Now) -> Result<Option<WireError>> {
         let mut refusal = None;
 
         for effect in effects {
-            // Whatever acts on the records so far waits until they are on disk.
+            // Whatever acts on the records so far waits until they are on
+            // disk, and until the owner knows where the session stands.
             if !matches!(effect, Effect::Append(_)) {
-                self.flush()?;
+                self.flush(now)?;
             }
 
             match effect {
@@ -1385,13 +1389,19 @@ impl<W: Workers> Actor<W> {
             }
         }
 
-        self.flush()?;
+        self.flush(now)?;
         Ok(refusal)
     }
 
-    /// Syncs what was written, then shows it.
-    fn flush(&mut self) -> Result<()> {
+    /// Syncs what was written, tells the owner where the session stands, then
+    /// shows it. The report goes before any record does: a view that has seen
+    /// a record finds the registry already knowing the phase, so an archive
+    /// asked on a `Done` record is never refused for a session that runs.
+    fn flush(&mut self, now: Now) -> Result<()> {
         self.log.sync()?;
+
+        let at = self.machine.status(now.at).map(at);
+        self.tell(at, self.fault.is_some(), false);
 
         for event in std::mem::take(&mut self.written) {
             self.publish(event);

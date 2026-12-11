@@ -291,7 +291,7 @@ impl RegistryHost for Host {
 
                 Actor::resume(log, replayed, machine, profile, workers, now)?
             }
-            None => Actor::draft(start.dir, &opening, machine, workers)?,
+            None => Actor::draft(start.dir, &opening, machine, workers, now)?,
         };
         actor.session(start.id);
         actor.watch(start.watcher, now);
