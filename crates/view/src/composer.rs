@@ -484,11 +484,32 @@ impl Composer {
         self.refused = None;
     }
 
-    /// Keep a preferred display column across short rows; recall only at visual edges.
+    /// Keep a preferred display column across short rows. In the draft the outer
+    /// row finishes the text, so only from its very end does a vertical key
+    /// reach the prompts sent before; among those it steps from one to the next.
     fn vertical(&mut self, down: bool) {
-        if !self.row(down) {
-            self.recall(!down);
+        if self.row(down) {
+            return;
         }
+
+        if self.recalling() {
+            self.recall(!down);
+            return;
+        }
+
+        let edge = if down { self.text.len() } else { 0 };
+        if self.cursor != edge {
+            self.focus(edge);
+            return;
+        }
+
+        self.recall(!down);
+    }
+
+    /// Whether a prompt sent before is what the draft holds, which the arrows
+    /// walk rather than complete.
+    fn recalling(&self) -> bool {
+        self.history.cursor() < self.history.len()
     }
 
     /// Moves the caret a wrapped row, unless it is on the last that way.
@@ -598,6 +619,14 @@ mod tests {
         }
     }
 
+    /// Step from the end of a one-row draft into the prompts sent before: the
+    /// first press completes the draft and the second goes back.
+    fn recall_up(composer: &mut Composer) {
+        for _ in 0..2 {
+            composer.key(Key::new(Code::Up));
+        }
+    }
+
     #[test]
     fn editing_a_recalled_prompt_ends_recall_so_down_preserves_edits() {
         let mut composer = Composer::new();
@@ -605,7 +634,7 @@ mod tests {
         composer.remember("second".into());
         type_text(&mut composer, "draft");
 
-        composer.key(Key::new(Code::Up));
+        recall_up(&mut composer);
         assert_eq!(composer.text(), "second");
 
         type_text(&mut composer, " edited");
@@ -616,7 +645,7 @@ mod tests {
         assert_eq!(composer.text(), "second edited");
 
         // Backspace on a recalled prompt also detaches from recall history.
-        composer.key(Key::new(Code::Up));
+        recall_up(&mut composer);
         assert_eq!(composer.text(), "second");
         composer.key(Key::new(Code::Backspace));
         assert_eq!(composer.text(), "secon");
@@ -638,7 +667,7 @@ mod tests {
 
         // Browsing Up -> Up -> Down -> Down returns to the draft without
         // polluting the undo stack with intermediate recalled prompts.
-        composer.key(Key::new(Code::Up));
+        recall_up(&mut composer);
         assert_eq!(composer.text(), "older");
         composer.key(Key::new(Code::Up));
         assert_eq!(composer.text(), "oldest");
@@ -656,10 +685,11 @@ mod tests {
         });
         assert_eq!(composer.text(), "hello world");
 
-        // Accidental Up × 2 followed by Ctrl+Z jumps straight back to the draft
+        // Accidental Up × 3 followed by Ctrl+Z jumps straight back to the draft
         // in one step, and a second Ctrl+Z undoes the draft's last edit.
-        composer.key(Key::new(Code::Up));
-        composer.key(Key::new(Code::Up));
+        for _ in 0..3 {
+            composer.key(Key::new(Code::Up));
+        }
         assert_eq!(composer.text(), "oldest");
 
         composer.key(Key::control('z'));
@@ -787,7 +817,7 @@ mod tests {
         assert_ne!(undone, full);
 
         // Pure Up -> Down keeps the redo stack intact without evicting undo history.
-        composer.key(Key::new(Code::Up));
+        recall_up(&mut composer);
         assert_eq!(composer.text(), "older");
         // Redo while showing a different recalled prompt is a no-op and keeps recall alive.
         composer.key(Key {
@@ -804,18 +834,16 @@ mod tests {
         });
         assert_eq!(composer.text(), full);
 
-        // Up -> Ctrl+Z restores both the draft text and its saved caret position.
+        // Up completes the draft before it looks back, so Ctrl+Z brings the
+        // text back with the caret the person stepped to: its start.
         composer.key(Key::new(Code::Left));
         composer.key(Key::new(Code::Left));
-        composer.key(Key::new(Code::Up));
+        recall_up(&mut composer);
         assert_eq!(composer.text(), "older");
         composer.key(Key::control('z'));
         assert_eq!(composer.text(), full);
         composer.key(Key::new(Code::Char('X')));
-        assert_eq!(
-            composer.text(),
-            format!("{}X{}", &full[..full.len() - 2], &full[full.len() - 2..])
-        );
+        assert_eq!(composer.text(), format!("X{full}"));
     }
 
     #[test]
@@ -828,7 +856,7 @@ mod tests {
         composer.clear();
         type_text(&mut composer, "same");
 
-        composer.key(Key::new(Code::Up));
+        recall_up(&mut composer);
         assert_eq!(composer.text(), "same");
         composer.key(Key::new(Code::Up));
         assert_eq!(composer.text(), "oldest");
@@ -848,7 +876,7 @@ mod tests {
         composer.remember("older".into());
         type_text(&mut composer, "wip");
 
-        composer.key(Key::new(Code::Up));
+        recall_up(&mut composer);
         assert_eq!(composer.text(), "older");
 
         composer.replace("older".into()).unwrap();
@@ -861,21 +889,23 @@ mod tests {
     }
 
     #[test]
-    fn recall_undo_on_equal_entry_keeps_recall_when_empty_and_saves_original_caret() {
+    fn recall_undo_on_equal_entry_keeps_recall_and_undoes_the_draft() {
         // Empty undo stack: Ctrl+Z on an equal recalled entry is a no-op and must not break recall.
         let mut empty_undo = Composer::new();
         empty_undo.remember("oldest".into());
         empty_undo.remember("same".into());
         empty_undo.set("same".into()).unwrap();
 
-        empty_undo.key(Key::new(Code::Up));
+        recall_up(&mut empty_undo);
         assert_eq!(empty_undo.text(), "same");
         empty_undo.key(Key::control('z'));
         assert_eq!(empty_undo.text(), "same");
         empty_undo.key(Key::new(Code::Up));
         assert_eq!(empty_undo.text(), "oldest");
 
-        // Non-empty undo stack with mid-draft caret: Ctrl+Z then Ctrl+Shift+Z restores original caret.
+        // Non-empty undo stack with a caret away from the draft's start: the step
+        // back completes the draft first, and Ctrl+Z then Ctrl+Shift+Z restores
+        // the draft and undoes it from where the person stands.
         let mut mid = Composer::new();
         mid.remember("same".into());
         type_text(&mut mid, "before");
@@ -884,7 +914,7 @@ mod tests {
         mid.key(Key::new(Code::Left));
         mid.key(Key::new(Code::Left));
         // Caret is at "sa|me".
-        mid.key(Key::new(Code::Up));
+        recall_up(&mut mid);
         assert_eq!(mid.text(), "same");
         mid.key(Key::control('z'));
         assert_eq!(mid.text(), "");
@@ -894,6 +924,6 @@ mod tests {
         });
         assert_eq!(mid.text(), "same");
         mid.key(Key::new(Code::Char('X')));
-        assert_eq!(mid.text(), "saXme");
+        assert_eq!(mid.text(), "Xsame");
     }
 }
