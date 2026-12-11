@@ -35,10 +35,14 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      its draft, its caret, where it was left reading. A session's draft is the
      owner's, kept beside that session's log, so nothing here is the only copy
      of anything. The draft with no session yet (`NEW_SESSION`) is the page's
-     alone, in storage under `lh.new-draft.v1:<path>`. It owns `giveBack`: what
-     a prompt handed back to a draft becomes — the draft when it has nothing
-     written, `null` where a prompt the owner recalls is in the person's hands
-     there, and otherwise the text below a blank line. Tested by
+     alone, in storage under `lh.new-draft.v1:<path>`. `tidy` never forgets a
+     session whose text the owner does not hold, nor the one on screen: a
+     session made a moment ago is no row of a roster that has not been read
+     again. It owns `giveBack`: what a prompt handed back to a draft becomes —
+     the draft when it has nothing written, `null` where a prompt the owner
+     recalls is in the person's hands there, and otherwise the text below a
+     blank line — and `makeOpening`: the first session the page is told of
+     while it makes one is the session it made. Tested by
      `node --test crates/web/tests/drafts.test.mjs`.
    - `markdown.mjs`: the DOM for `lh_markdown` tokens, over an allow-list of
      tags.
