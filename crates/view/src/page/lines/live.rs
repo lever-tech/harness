@@ -1,6 +1,5 @@
 //! Pending consent and faults for the header, and phase for the border.
 use super::{calls, format};
-use crate::motion;
 use lh_core::{
     conversation::Call,
     status::{Phase, Status},
@@ -252,14 +251,13 @@ impl<'a> Live<'a> {
         Some(phase_label(status.phase).into())
     }
 
-    /// The next animation frame or retry countdown change.
-    pub fn due(&self, now_ms: u64) -> Option<u64> {
+    /// When the retry countdown the border wears next changes a word. Nothing
+    /// else of the border is on a clock: the mark of work still going is the
+    /// transcript's, and moves on the frames its own row says.
+    pub fn retry_due(&self, now_ms: u64) -> Option<u64> {
         let status = self.mirror.status.as_ref()?;
         if self.mirror.question.is_some() {
             return None;
-        }
-        if phase_active(status.phase) {
-            return motion::due(now_ms);
         }
 
         let delta = now_ms.saturating_sub(self.at_ms);
