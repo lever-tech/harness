@@ -2,7 +2,7 @@
 use super::sessions::{at, brief, known};
 use super::*;
 use crate::common::attempt;
-use lh_core::usage::UsageTotal;
+use lh_core::usage::{Billing, UsageTotal};
 use serde_json::json;
 
 /// The rule the border is drawn with, `columns` wide.
@@ -17,12 +17,12 @@ fn border(app: &mut App, width: u16) -> String {
     app.screen(0).lines[4].text().trim_end().to_owned()
 }
 
-/// A brief for `id` that spent `usd` on priced responses.
+/// A brief for `id` that spent `usd` on responses the provider priced.
 fn paid(id: &str, usd: f64) -> Brief {
     Brief {
         usage: UsageTotal {
             cost_usd: usd,
-            priced: true,
+            reported: 1,
             ..UsageTotal::default()
         },
         ..brief(id, 0)
@@ -217,10 +217,12 @@ fn the_cost_is_said_once_a_response_had_a_price() {
     assert!(line.contains("$1.00 "), "{line}");
     assert!(!line.contains('\u{2265}'), "{line}");
 
-    // A priced response of nothing is a cost known to be nothing.
+    // A free response is a price known to be nothing: the provider gave it
+    // with tokens spent, and it shows as the exact nothing it is.
     let free = Brief {
         usage: UsageTotal {
-            priced: true,
+            prompt: 4_000,
+            included: 1,
             ..UsageTotal::default()
         },
         ..brief("root", 0)
@@ -229,6 +231,46 @@ fn the_cost_is_said_once_a_response_had_a_price() {
 
     let line = border(&mut app, 100);
     assert!(line.contains("$0.00 "), "{line}");
+}
+
+#[test]
+fn an_estimate_stands_beside_the_exact_sum_and_says_so() {
+    let mut app = app();
+    let guessed = Brief {
+        usage: UsageTotal {
+            estimated: 1,
+            estimated_usd: 0.42,
+            ..UsageTotal::default()
+        },
+        ..brief("root/kid", 0)
+    };
+    known(&mut app, vec![paid("root", 0.25), guessed], 0);
+
+    // The provider's own sum first, and the estimate never folded into it
+    // without the word that it is one.
+    let line = border(&mut app, 100);
+    assert!(line.contains("$0.25 · est. $0.42 "), "{line}");
+}
+
+#[test]
+fn a_plan_session_spends_nothing_in_dollars() {
+    let mut app = app();
+    let plan = Brief {
+        usage: UsageTotal {
+            billing: Billing::Plan,
+            prompt: 151_000_000,
+            completion: 2_000_000,
+            included: 2,
+            ..UsageTotal::default()
+        },
+        ..brief("root", 0)
+    };
+    known(&mut app, vec![plan], 0);
+
+    // A subscription bills by the month: the tokens are its own, and no
+    // figure of money stands for them.
+    let line = border(&mut app, 100);
+    assert!(!line.contains('$'), "{line}");
 }
 
 #[test]
@@ -352,7 +394,7 @@ fn the_cost_before_the_brief_comes_is_what_the_view_holds() {
     let mut app = app();
     let usage = UsageTotal {
         cost_usd: 1.5,
-        priced: true,
+        reported: 1,
         ..UsageTotal::default()
     };
     let glance = Glance {
