@@ -892,13 +892,19 @@ fn schema_docs_and_limits_agree_with_shared_constants() {
         }
     }
 
-    // PROVIDER, MODEL, and PROFILE have disjoint field names so Record::owns is unambiguous.
+    // PROVIDER, MODEL, and PROFILE have disjoint field names so Record::owns is
+    // unambiguous, bar `billing`: an endpoint and one model on it both say how
+    // they charge, and `Record::wrote` sends an error to whichever wrote it.
+    const SHARED: [&str; 1] = ["billing"];
     for (left, right) in [
         (crate::schema::PROVIDER, crate::schema::MODEL),
         (crate::schema::PROVIDER, crate::schema::PROFILE),
         (crate::schema::MODEL, crate::schema::PROFILE),
     ] {
         for entry in left {
+            if SHARED.contains(&entry.name) {
+                continue;
+            }
             assert!(
                 !right.iter().any(|other| other.name == entry.name),
                 "duplicate field `{}`",
@@ -1164,8 +1170,9 @@ fn provider_dialect_auto_detects_accepts_explicit_and_rejects_mismatched_wires()
     );
 }
 
-#[path = "tests/agents.rs"]
 mod agents;
+#[path = "tests/billing.rs"]
+mod billing;
 #[path = "tests/border.rs"]
 mod border;
 #[path = "tests/closed.rs"]

@@ -21,6 +21,7 @@ use lh_core::{
     error::{Class, Error, Fact, Result},
     model::Effort,
     policy::{Action, Rules, Verdict},
+    usage::Billings,
 };
 use lh_host::{
     auth,
@@ -105,7 +106,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "stats",
-        "[--state-dir DIR] [--since DATE|Nd|Nh] [--until DATE] [--model NAME] [--provider HOST] [--profile NAME] [--purpose reply|summary|warm] [--group-by model|provider|profile|day|week|month] [--active-only] [--json | --jsonl]",
+        "[--config FILE] [--state-dir DIR] [--since DATE|Nd|Nh] [--until DATE] [--model NAME] [--provider HOST] [--profile NAME] [--purpose reply|summary|warm] [--group-by model|provider|profile|day|week|month] [--active-only] [--json | --jsonl]",
         "analyze token usage, cost, cache hit rate, TTFT, and decode/encode speeds across sessions",
         stats::run,
     ),
