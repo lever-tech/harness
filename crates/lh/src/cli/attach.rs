@@ -220,7 +220,11 @@ fn open(
     let notify = looks.notify;
     let zoom = looks.zoom;
     let stats_state = super::state_dir(invocation).ok();
-    let stats_billings = super::setup::billings(invocation).unwrap_or_default();
+    // A file that cannot be read is carried to the panel rather than kept from
+    // the screen: a session reads only the profile it runs, so a spare record
+    // it never reads must not shut a person out of a session that opened. The
+    // panel says the file could not be read, and draws no figure from a guess.
+    let stats_billings = super::setup::billings(invocation);
 
     let mut terminal = Terminal::enter()?;
     terminal.dress(&looks.theme);
@@ -300,6 +304,12 @@ fn open(
             // Still away, or none away at all: nothing to hear yet.
             Some(Err(TryRecvError::Empty)) | None => {}
         }
+
+        // A worker can finish before this screen is drawn, and its result is
+        // then in the channel with nothing else to wake the loop for: a spawn
+        // in this round is a reason to look again soon, whatever the count
+        // shared with the workers says by then.
+        let mut workers_started = false;
 
         // Everything asked for is done before the next screen is shown.
         while !intents.is_empty() || !happened.is_empty() {
@@ -411,14 +421,21 @@ fn open(
                                 .name("attach-stats".into())
                                 .spawn(move || {
                                     let _guard = guard;
-                                    let outcome =
-                                        run_tui_stats(state.as_deref(), &billings, &query);
+                                    let outcome = match &billings {
+                                        Ok(billings) => {
+                                            run_tui_stats(state.as_deref(), billings, &query)
+                                        }
+                                        Err(error) => Err(format!(
+                                            "the configuration could not be read: {error}"
+                                        )),
+                                    };
                                     let _ = tx.send(Occurrence::Stats(outcome));
                                 });
-                        if let Err(err) = spawned {
-                            happened.push_back(Occurrence::Stats(Err(format!(
+                        match spawned {
+                            Ok(_) => workers_started = true,
+                            Err(err) => happened.push_back(Occurrence::Stats(Err(format!(
                                 "could not start stats worker: {err}"
-                            ))));
+                            )))),
                         }
                     }
 
@@ -438,14 +455,15 @@ fn open(
                                         outcome,
                                     });
                                 });
-                        if let Err(err) = spawned {
-                            happened.push_back(Occurrence::Clipboard {
+                        match spawned {
+                            Ok(_) => workers_started = true,
+                            Err(err) => happened.push_back(Occurrence::Clipboard {
                                 id,
                                 session,
                                 outcome: ClipboardOutcome::Error(format!(
                                     "could not start clipboard reader: {err}"
                                 )),
-                            });
+                            }),
                         }
                     }
 
@@ -468,13 +486,14 @@ fn open(
                                         note: None,
                                     });
                                 });
-                        if let Err(err) = spawned {
-                            happened.push_back(Occurrence::LocalFile {
+                        match spawned {
+                            Ok(_) => workers_started = true,
+                            Err(err) => happened.push_back(Occurrence::LocalFile {
                                 id,
                                 session,
                                 result: Err(format!("could not read {path}: {err}")),
                                 note: None,
-                            });
+                            }),
                         }
                     }
 
@@ -506,8 +525,11 @@ fn open(
                                     };
                                     let _ = tx.send(occ);
                                 });
-                        if spawned.is_err() {
-                            happened.push_back(Occurrence::PasteFallback { id, text: raw });
+                        match spawned {
+                            Ok(_) => workers_started = true,
+                            Err(_) => {
+                                happened.push_back(Occurrence::PasteFallback { id, text: raw })
+                            }
                         }
                     }
 
@@ -557,13 +579,14 @@ fn open(
         // A reconnect away is heard on a tick that runs even where the view's
         // clock stands: a key, a redraw and a quit are never held up by an
         // owner slow to answer.
-        let tick: Option<Duration> = if active_workers.load(Ordering::Relaxed) > 0 {
-            Some(Duration::from_millis(WORKER_MS))
-        } else if pending.is_some() {
-            Some(Duration::from_millis(RECONNECT_MS))
-        } else {
-            None
-        };
+        let tick: Option<Duration> =
+            if workers_started || active_workers.load(Ordering::Relaxed) > 0 {
+                Some(Duration::from_millis(WORKER_MS))
+            } else if pending.is_some() {
+                Some(Duration::from_millis(RECONNECT_MS))
+            } else {
+                None
+            };
         let wait = named.into_iter().chain(tick).min();
         let wake = connection.as_ref().map(Connection::wake_fd);
 
