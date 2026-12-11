@@ -213,11 +213,9 @@ use Focus::{Composer as C, Menu as M, Question as Q};
 pub static COMMANDS: &[Command] = &[
     // The session.
     key("send the draft", Action::Send, &[(C, "enter")]),
-    key(
-        "break the line",
-        Action::Newline,
-        &[(C, "shift+enter"), (C, "alt+enter"), (C, "ctrl+j")],
-    ),
+    // Alt+Enter and Ctrl+J break the line too, and are the draft's own: a
+    // binding may not take them, so they are the composer's and not a row.
+    key("break the line", Action::Newline, &[(C, "shift+enter")]),
     key(
         "empty the draft: undo brings it back",
         Action::Clear,

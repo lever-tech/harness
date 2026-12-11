@@ -493,8 +493,8 @@ fn ctrl_c_closes_menu_even_after_a_partial_chord_and_a_mouse_click() {
     let _ = app.screen(0);
 
     // Half of a sequence the person bound themselves waits for its second key.
-    app.set_keymap(overridden("ctrl+b s", "stop"));
-    press(&mut app, control('b'));
+    app.set_keymap(overridden("alt+x s", "stop"));
+    press(&mut app, alt('x'));
 
     // Click the border badge to open the Sessions menu.
     let screen = app.screen(0);
@@ -588,8 +588,8 @@ fn stop_from_palette_and_ctrl_c_in_question_stop_instead_of_withdrawing_queue() 
 fn a_paste_and_an_editor_return_clear_a_pending_sequence_and_the_esc_gesture() {
     // Half a sequence, pasted away.
     let mut app = following();
-    app.set_keymap(overridden("ctrl+b s", "stop"));
-    press(&mut app, control('b'));
+    app.set_keymap(overridden("alt+x s", "stop"));
+    press(&mut app, alt('x'));
 
     app.handle(Occurrence::Paste("hello".into()), 0);
     assert_eq!(app.focus(), Focus::Composer);
@@ -601,8 +601,8 @@ fn a_paste_and_an_editor_return_clear_a_pending_sequence_and_the_esc_gesture() {
 
     // Half a sequence, ended by the editor's return.
     let mut app = following();
-    app.set_keymap(overridden("ctrl+b s", "stop"));
-    press(&mut app, control('b'));
+    app.set_keymap(overridden("alt+x s", "stop"));
+    press(&mut app, alt('x'));
     app.handle(Occurrence::Edited(Ok("from editor\n".into())), 0);
     assert_eq!(app.focus(), Focus::Composer);
     let sent = press(&mut app, Key::new(Code::Enter));

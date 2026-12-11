@@ -612,6 +612,24 @@ keys:
   ctrl+n: new
 ```
 
+A sequence is one key or two, `ctrl+p` or `alt+g t`: the first waits a moment
+for the second, and the border of the draft says which keys are waiting until
+it comes or the moment passes. Which commands have two keys, and what reaches
+each, is what the client's help lists under every key.
+
+A key the draft answers itself is no binding: a bare character, which the
+draft is typed in, and a chord of its editor, as `alt+b` moves a word and
+`ctrl+k` kills a line. A file that binds one of those is refused.
+
+A command name of nothing unbinds the sequence, so that a file may take a key
+away as well as give one:
+
+```yaml
+keys:
+  ctrl+s: ''
+  alt+g t: ''
+```
+
 A file with no `keys` binds none.
 
 ## Checking a file

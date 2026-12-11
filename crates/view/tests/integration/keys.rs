@@ -128,14 +128,18 @@ fn the_history_moves_in_lines_screens_and_prompts() {
 
 #[test]
 fn a_sequence_runs_when_it_is_whole() {
-    let overrides: BTreeMap<String, String> = [("ctrl+b s".to_owned(), "stop".to_owned())]
+    let overrides: BTreeMap<String, String> = [("alt+x s".to_owned(), "stop".to_owned())]
         .into_iter()
         .collect();
     let map = Keymap::with_overrides(&overrides).unwrap();
 
     // The first key only begins it.
     assert_eq!(
-        run(&map, Focus::Composer, &[Key::control('b'), ch('s')]),
+        run(
+            &map,
+            Focus::Composer,
+            &[Key::parse("alt+x").unwrap(), ch('s')]
+        ),
         [Some(Action::Stop)]
     );
 
@@ -146,7 +150,7 @@ fn a_sequence_runs_when_it_is_whole() {
         run(
             &map,
             Focus::Composer,
-            &[Key::control('b'), ch('x'), Key::control('p')]
+            &[Key::parse("alt+x").unwrap(), ch('x'), Key::control('p')]
         ),
         [None, palette]
     );
