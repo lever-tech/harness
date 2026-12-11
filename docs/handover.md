@@ -203,9 +203,9 @@ twentieths in `fault`; below that in `muted`.
   reset's form (`epoch`) are unverified against a live response. Claude's
   `anthropic-ratelimit-unified-*` is documented as unverified. OpenCode Go
   has no per-request data: only `command` can serve it.
-- Not done: the `{limits}` placeholder of a profile's `meter` template. It is
-  a handful of lines in `crates/daemon/src/workers/meter.rs`, which the stats
-  branch was expected to edit; the text it renders is `lh_core::limits`'
-  `line`, the same one both borders say. Persisting a reading across a daemon
-  restart was left out on purpose: a session says its plan again from its
-  first request, and a stale reading is worse than none.
+- A profile's `meter` template has `{limits}`: the same words the borders
+  say, or empty (`crates/daemon/src/workers/meter.rs`), and the JSON its
+  `command` reads on stdin carries them too.
+- Not done, on purpose: a reading is not kept across a restart of the daemon.
+  A session says its plan again from its first request, and a reading that
+  outlived its provider is worse than none.
