@@ -330,7 +330,7 @@ mod shine {
     use lh_front::{Line, line::Style, width::columns};
 
     /// How long one sweep takes, whatever the row is long.
-    pub(crate) const PERIOD_MS: u64 = 2_400;
+    const PERIOD_MS: u64 = 2_400;
     /// The cells of travel one sweep is cut into: a frame every 75 ms, which
     /// reads as motion and wakes the client thirteen times a second.
     const FRAMES: u64 = 32;
