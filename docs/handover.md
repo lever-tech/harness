@@ -163,16 +163,19 @@ His words are in `decisions.md`; these are the patterns that matter.
 ## Subscription usage on the border (branch `wt/usage-*`)
 
 A plan's rate windows are shown where the session border already says what it
-spent: `5h 37% · 7d 12%`, after the context (`─ root · $1.50 · 124k/1M · 5h
-37% · 7d 12% ─── claude · max ─`), and in the web page's toolbar beside the
-context count. A window at four fifths is said in `ask`, at nineteen
-twentieths in `fault`; below that in `muted`.
+spent: `5h 37% · 7d 12%`, after every count the border says of the session
+(`─ root · $1.50 · 124k/1M · 5h 37% · 7d 12% ─── claude · max ─`), and in the
+web page's toolbar after its counts. The reading is the first thing the border
+gives up: at forty-eight to sixty columns the row with a reading is the row
+without one, pinned at four widths. A window at four fifths is said in `ask`,
+at nineteen twentieths in `fault`; below that in `muted`.
 
 - The mechanism is declared, never inferred: `limits` under a provider, with
   `headers` (label, `used` header, `scale: percent|fraction`, optional
   `reset: {header, form: epoch|rfc3339|seconds_after}`) and/or a `command`
   printing `{"windows": [{"label", "used", "reset_ms"}]}` on stdout, bounded
-  by `timeout_s` (5), `max_bytes` (16384) and `interval_s` (60). Nothing in
+  by `timeout_s` (5), `max_bytes` (16384) and `interval_s` (60, refused
+  below `timeout_s` so two runs cannot overlap). Nothing in
   lh names a provider's headers: the manual's examples are a file a person
   copies, not a table lh carries.
 - Parsing is `lh_core::limits` (pure, no I/O): `Spec::read` asks a header
@@ -185,6 +188,10 @@ twentieths in `fault`; below that in `muted`.
   it the moment the session runs elsewhere. The reading rides the protocol's
   `Runtime` (`VERSION` 34; the record format is unchanged) and reaches both
   clients without a record and without a file.
+- A window that names no reset stands an hour from the reading that said it
+  (`lh_core::limits::AGE_MS`), and the actor keeps the frame due at that
+  instant only while such a window stands; an unchanged reading publishes
+  nothing.
 - The command is `workers/limits.rs`: a thread of its own per interval, so no
   turn waits for it; `Runs` marks the run as it begins. Its stderr is
   captured, bounded (4 KiB), and goes nowhere yet: there is no daemon
@@ -194,7 +201,9 @@ twentieths in `fault`; below that in `muted`.
   terminal's border with no reading is byte-identical to what it was (five
   widths in `crates/view/tests/integration/app/border.rs`), and the web's
   state carries no `limits` key and the same `meta` line
-  (`crates/web/src/tests.rs`).
+  (`crates/web/src/tests.rs`). A page with nothing arriving still drops a
+  spent window: `State.limits.due` carries the next reset on the page's own
+  clock, and `web.mjs` looks again there as it does at a warmth deadline.
 - Header names, checked offline and no further: the Codex client's strings
   (`codex-0.163.0`, `codex-0.172.0`) hold `-primary-used-percent`,
   `-secondary-used-percent`, `-primary-window-minutes`,
@@ -205,7 +214,9 @@ twentieths in `fault`; below that in `muted`.
   has no per-request data: only `command` can serve it.
 - A profile's `meter` template has `{limits}`: the same words the borders
   say, or empty (`crates/daemon/src/workers/meter.rs`), and the JSON its
-  `command` reads on stdin carries them too.
+  `command` reads on stdin carries them too. An empty placeholder takes one
+  ` · ` or ` | ` beside it with it, so `ctx 50% · {limits}` never ends in a
+  separator; the manual's `meter` line lists the placeholders and the rule.
 - Not done, on purpose: a reading is not kept across a restart of the daemon.
   A session says its plan again from its first request, and a reading that
   outlived its provider is worse than none.

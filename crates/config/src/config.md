@@ -261,7 +261,8 @@ prints the same windows as JSON on stdout and nothing else:
 milliseconds. The command runs with lh's own environment, from `/`, and
 never through a shell, so the program is the argv's first word and no
 quoting reaches it: write it as `[/path/to/program, arg...]`. It runs at most
-once every `interval_s` (10 to 3600, default 60), only when a session on that
+once every `interval_s` (10 to 3600, default 60, and never less than
+`timeout_s`, so that two runs cannot overlap), only when a session on that
 provider makes a request, in a thread of its own: no turn waits for it. It is
 killed at `timeout_s` (1 to 30, default 5), and of what it prints only the
 first `max_bytes` (512 to 65536, default 16384) are read. What it writes to
@@ -270,16 +271,19 @@ border, not the model. It runs no earlier than a request: loading, checking
 and showing a configuration run no command.
 
 Both the border of the terminal client and the header of the web page say
-what the last reading was, beside the context:
+what the last reading was, after the counts they say of the session:
 
 ```text
 ─ root · $1.50 · 124k/1M · 5h 37% · 7d 12% ───── claude · max ─
 ```
 
 A window at four fifths of its limit or more is said in the color of a
-question, and at nineteen twentieths or more in the color of a fault. A
-reading is kept by the daemon for the session's provider and is dropped
-where it is not the provider the session runs at any more.
+question, and at nineteen twentieths or more in the color of a fault. It is
+what the border gives up first: a reading stands after every count the border
+says of the session, and where the columns do not hold both, the reading goes
+and the counts stay, with the frame of the border as it was. A reading is
+kept by the daemon for the session's provider and is dropped where it is not
+the provider the session runs at any more.
 
 Where nothing is known, nothing is said: no `limits` in the file, no reading
 yet, a command that failed or printed what is not that JSON, a header that is
@@ -287,7 +291,9 @@ not there, or a window that has reset, all cost not one column: no
 placeholder, no dash, no empty separator. A window that has reset is never
 shown from the reading it was in, and a reading with one window still open
 says that one alone. The reading is not kept across a restart of the daemon:
-a session shows its plan again from the first request it makes.
+a session shows its plan again from the first request it makes. A window
+that names no reset stands an hour from the reading that said it, and is not
+said after that: nothing shows for ever on the strength of one header.
 
 Examples, and how each was checked:
 
@@ -361,7 +367,7 @@ session began; a record written in the file says what it says, and no more.
   built-in description of a shell applies, which a version brings anew.
 - `timeout_s` is the deadline of a call that names no `timeout`, 0 to 86400 (0 for no limit; default 60)
 - `max_timeout_s` is the longest `timeout` a call may ask for, 0 to 86400 (0 for no limit; default 86400)
-- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost}`, `{cost_usd}`, `{limits}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512). `{cost}` is the money as every surface writes it, an estimate named as one (`$0.25 · est. $0.10`); `{cost_usd}` is the exact spend as a bare number with four decimals (`0.0500`), so a template writes its own sign as `${cost_usd}`. Both are empty for a plan, which has no dollars at all, and empty until a response has a price. `{limits}` is the plan's rate windows as the border says them (`5h 37% · 7d 12%`), and empty where the provider says nothing, no reading has come, or every window has reset.
+- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost}`, `{cost_usd}`, `{limits}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512). `{cost}` is the money as every surface writes it, an estimate named as one (`$0.25 · est. $0.10`); `{cost_usd}` is the exact spend as a bare number with four decimals (`0.0500`), so a template writes its own sign as `${cost_usd}`. Both are empty for a plan, which has no dollars at all, and empty until a response has a price. `{limits}` is the plan's rate windows as the border says them (`5h 37% · 7d 12%`), and empty where the provider says nothing, no reading has come, or every window has reset. An empty placeholder spends nothing on itself: it takes one separator beside it with it — the first to its right, else the last to its left — where a separator is exactly one space, `·` or `|`, and one space. So `ctx 50% · {limits}` reads `ctx 50%` when the plan says nothing, and `{limits} | {cost} | ctx` keeps one `|` between what is still said. A `·` written without a space either side is the template's own text and is never spent, and where a placeholder had no separator beside it, the space it stood in closes up.
   seconds, 60 unless said.
 - `output_bytes` is the output the model reads of a call, 1024 to 1048576,
   32768 unless said.
