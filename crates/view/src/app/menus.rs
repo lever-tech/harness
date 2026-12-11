@@ -6,6 +6,7 @@
 use super::{App, Intent, along};
 use crate::{
     command::{Action, Argument, COMMANDS, Command, Focus},
+    composer::{self, Chord},
     menu::{Item, Menu, Reading},
     page,
     settings::Change,
@@ -107,6 +108,73 @@ pub(super) fn item(name: &str, about: &str, aside: String, value: Choice) -> Ite
     }
 }
 
+/// The keys the draft answers itself, as help lists them: what a terminal can
+/// tell apart, since it sends Ctrl+H as Backspace and Ctrl+M as Enter where it
+/// cannot, and the named key's own row says what the key does then.
+fn answers() -> impl Iterator<Item = (Key, Chord)> {
+    (composer::chords().iter())
+        .filter(|(key, _)| !crate::keys::legacy_control_alias(key))
+        .map(|(key, what)| (*key, *what))
+}
+
+/// The draft's keys for what `chord` does, as a binding reads them.
+fn draft(chord: Chord) -> impl Iterator<Item = String> {
+    answers()
+        .filter(move |(_, what)| *what == chord)
+        .map(|(key, _)| crate::keys::name(std::slice::from_ref(&key)))
+}
+
+/// The chords of the draft that reach no command, under one branch: the ones
+/// that break the line are left to the row that says so. Nothing is listed
+/// where the draft answers nothing of its own.
+fn draft_keys() -> Vec<Item<Choice>> {
+    let mut keys = answers()
+        .filter(|(_, what)| *what != Chord::Newline)
+        .peekable();
+
+    if keys.peek().is_none() {
+        return Vec::new();
+    }
+
+    let mut items = vec![item(
+        "draft keys",
+        "the chords the draft answers itself",
+        String::new(),
+        Choice::None,
+    )];
+
+    items.extend(keys.map(|(key, what)| {
+        let name = crate::keys::name(std::slice::from_ref(&key));
+
+        item(&name, about(what), String::new(), Choice::None).at(1)
+    }));
+
+    items
+}
+
+/// What a chord does, in the words help uses for it.
+fn about(chord: Chord) -> &'static str {
+    match chord {
+        Chord::Start => "the start of the line",
+        Chord::End => "the end of the line",
+        Chord::Before => "one character back",
+        Chord::After => "one character forward",
+        Chord::WordBack => "one word back",
+        Chord::WordForward => "one word forward",
+        Chord::Up => "the row above",
+        Chord::Down => "the row below",
+        Chord::EraseBefore => "the character before, gone",
+        Chord::EraseAfter => "the character after, gone",
+        Chord::EraseWordBack => "the word before, gone",
+        Chord::EraseWordAfter => "the word after, gone",
+        Chord::Kill => "the rest of the line, gone",
+        Chord::Yank => "what the kill took, back",
+        Chord::Undo => "one step back",
+        Chord::Redo => "one step forward",
+        Chord::Newline => "the line broken",
+    }
+}
+
 pub(super) fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
     Stage {
         menu: Menu::new(title, items),
@@ -148,9 +216,10 @@ impl App {
     }
 
     /// Every key, by where it is one, and what the status slot has said of
-    /// late. The keys come first: they are what is looked for, and what a
+    /// late. The commands come first: they are what is looked for, and what a
     /// narrow screen must not cut. The notices hang under one branch at the
-    /// foot of the list, closed: they are read when they are asked for.
+    /// foot of the list, and the draft's own chords under another at its top,
+    /// each closed: they are read when they are asked for.
     pub(super) fn help(&self) -> Stage {
         let places = [
             (Focus::Composer, "in the draft"),
@@ -163,7 +232,14 @@ impl App {
 
         for (focus, place) in places {
             for command in COMMANDS {
-                let keys = self.keymap.keys(command, focus);
+                let mut keys = self.keymap.keys(command, focus);
+
+                // The draft breaks the line with chords of its own, which no
+                // binding may take: the row that says how says which, and no
+                // other names them.
+                if focus == Focus::Composer && command.action == Action::Newline {
+                    keys.extend(draft(Chord::Newline));
+                }
 
                 if !keys.is_empty() {
                     let keys = keys.join(" · ");
@@ -172,6 +248,10 @@ impl App {
             }
         }
 
+        // The draft's other chords reach no command, so no row of the table
+        // above has anywhere to say them: one branch at the top of the list
+        // holds them all, closed, and the commands keep the foot.
+        items.extend(draft_keys());
         listed("keys", items)
     }
 

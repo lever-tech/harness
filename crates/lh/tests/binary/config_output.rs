@@ -318,6 +318,8 @@ fn check_rejects_untypable_key_aliases_and_accepts_valid_chord_overrides() {
         "  'alt+g g': timeline\n",
         "  'alt+space': help\n",
         "  'alt+S': sessions\n",
+        // The example the manual prints, which a person writes as it says.
+        "  'alt+c': compact\n",
     ));
     let ok = run(
         valid.path(),
@@ -337,8 +339,9 @@ fn check_rejects_untypable_key_aliases_and_accepts_valid_chord_overrides() {
     );
     assert_eq!(ok.status.code(), Some(0), "{}", text(&ok));
 
-    // A chord the draft answers is no binding, and is refused by name.
-    for chord in ["alt+f", "ctrl+k"] {
+    // A key the draft answers is no binding, and is refused by name: a
+    // chord of its editor, and the named key it erases with.
+    for chord in ["alt+f", "ctrl+k", "backspace", "left"] {
         let taken = config(&format!(
             "models: {{m: {{id: m, provider: {{endpoint: https://provider.invalid}}}}}}\nprofiles: {{p: {{model: models/m}}}}\nkeys: {{{chord:?}: stop}}\n"
         ));

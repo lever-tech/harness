@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 /// Legacy terminals send Ctrl-I, Ctrl-M, Ctrl-H and Ctrl-[ as Tab, Enter,
 /// Backspace and Esc, and cannot distinguish Ctrl on Esc, Enter, Tab or
 /// Backspace.
-fn legacy_control_alias(key: &Key) -> bool {
+pub(crate) fn legacy_control_alias(key: &Key) -> bool {
     key.control
         && matches!(
             key.code,
@@ -120,8 +120,8 @@ pub enum Fault {
     Shadows(String, String),
     /// A bare character bound in the draft could not be typed any more.
     Untypable(String),
-    /// A chord of the draft bound to a command: the editor would stop
-    /// answering it.
+    /// A key the draft answers itself bound to a command: the editor would
+    /// stop answering it.
     Handled(String),
 }
 
@@ -152,7 +152,9 @@ fn typed(key: &Key) -> bool {
 }
 
 /// Why the draft keeps the first key of `keys` to itself: it is the draft's
-/// own text, or one of its own chords, which a binding would take from it.
+/// own text, or a key its editor answers, which a binding would take from it.
+/// The composer's own list says which, so that a key it starts answering is
+/// no binding without a second place to remember it.
 fn kept(keys: &[Key], binding: &str) -> Result<(), Fault> {
     match keys.first() {
         Some(key) if typed(key) => Err(Fault::Untypable(binding.into())),
@@ -489,6 +491,38 @@ mod tests {
         // A chord the draft does not answer is a binding as any other, and
         // so is the second key of a sequence.
         for binding in ["alt+x", "ctrl+x", "alt+g ctrl+k"] {
+            assert!(
+                Keymap::with_overrides(&overrides(&[(binding, "stop")])).is_ok(),
+                "{binding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_key_of_the_draft_is_refused_where_the_draft_answers_it() {
+        // The composer's own list answers these without a modifier, and a
+        // binding would leave a person unable to move or erase.
+        for binding in [
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "up",
+            "down",
+            "home",
+            "end",
+        ] {
+            let error = match Keymap::with_overrides(&overrides(&[(binding, "stop")])) {
+                Ok(_) => panic!("{binding:?} was taken"),
+                Err(error) => error,
+            };
+
+            assert_eq!(error.name(), "HandledKey", "{binding:?}");
+        }
+
+        // Enter and Tab are not on that list: the table rules them, and a
+        // file may give them to another command.
+        for binding in ["enter", "tab", "shift+enter", "pageup", "pagedown", "esc"] {
             assert!(
                 Keymap::with_overrides(&overrides(&[(binding, "stop")])).is_ok(),
                 "{binding:?}"
