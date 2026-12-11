@@ -39,7 +39,8 @@ fn the_actor_answers_a_probe_from_its_workers() {
         requests: Vec::new(),
         online: false,
     };
-    let (mut actor, mailbox) = Actor::create(&dir.0, &opening(), config(), workers).unwrap();
+    let (mut actor, mailbox) =
+        Actor::create(&dir.0, &opening(), config(), workers, now(0)).unwrap();
     let answer = |actor: &mut Actor<RecordingWorkers>, ms| {
         let mail = mailbox.try_recv().expect("a probe was answered");
         assert!(matches!(mail, Mail::Input(Input::Probed { .. })));
