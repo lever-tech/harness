@@ -40,7 +40,6 @@ fn zoomed(mirror: &Mirror, zoom: Zoom) -> Vec<String> {
                     Part::Work(_) => "work".into(),
                     Part::Call(index) => format!("call {} of {}", index, id.seq),
                     Part::Text => "text".into(),
-                    Part::Rewind => "rewind".into(),
                     other => format!("{other:?}").to_lowercase(),
                 },
                 Key::Footer(_) => "footer".into(),
@@ -101,7 +100,7 @@ fn a_lone_call_stands_for_itself_and_several_are_a_list() {
 }
 
 #[test]
-fn a_turn_ends_in_a_footer_and_a_rewind_closes_over_what_it_left() {
+fn a_rewind_draws_only_the_path_the_conversation_is_on() {
     let mirror = mirror(vec![
         started(1),
         user("go"),
@@ -114,18 +113,19 @@ fn a_turn_ends_in_a_footer_and_a_rewind_closes_over_what_it_left() {
         json!({"type": "rewind", "to": 3}),
     ]);
 
+    // The turn it went back to is whole, and the branch it left is nowhere.
     assert_eq!(
         outline(&mirror),
-        [
-            "plain: prompt",
-            "plain: text",
-            "leaf: footer",
-            "group closed: rewind",
-            "  plain: prompt",
-            "  plain: text",
-            "  leaf: footer",
-        ]
+        ["plain: prompt", "plain: text", "leaf: footer"]
     );
+
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let kinds: Vec<&str> = (page::blocks(&mirror, Zoom::Steps).iter())
+        .map(|block| lines.kind(&block.key))
+        .collect();
+
+    assert!(!kinds.contains(&"rewound"), "{kinds:?}");
 }
 
 #[test]
@@ -290,31 +290,28 @@ fn everything_opens_every_fold_and_the_steps_only_the_lists() {
         result("b"),
         answer("done"),
         done(1),
-        json!({"type": "rewind", "to": 1}),
     ]);
 
     assert_eq!(
         zoomed(&mirror, Zoom::All),
         [
             "plain: prompt",
-            "group: rewind",
-            "  group: work",
-            "    leaf open: call 0 of 2",
-            "    leaf open: call 1 of 2",
-            "  plain: text",
-            "  leaf open: footer",
+            "group: work",
+            "  leaf open: call 0 of 2",
+            "  leaf open: call 1 of 2",
+            "plain: text",
+            "leaf open: footer",
         ]
     );
     assert_eq!(
         zoomed(&mirror, Zoom::Steps),
         [
             "plain: prompt",
-            "group closed: rewind",
-            "  group: work",
-            "    leaf: call 0 of 2",
-            "    leaf: call 1 of 2",
-            "  plain: text",
-            "  leaf: footer",
+            "group: work",
+            "  leaf: call 0 of 2",
+            "  leaf: call 1 of 2",
+            "plain: text",
+            "leaf: footer",
         ]
     );
 }
@@ -940,7 +937,7 @@ fn streaming_calling_row_stays_single_line_at_narrow_width_and_collapses_newline
 }
 
 #[test]
-fn rewound_trailing_group_does_not_receive_live_arriving_counts_or_blocks() {
+fn what_arrives_after_a_rewind_stands_in_the_turn_that_opens_there() {
     let mut mirror = mirror(vec![
         started(1),
         user("old prompt"),
@@ -948,40 +945,21 @@ fn rewound_trailing_group_does_not_receive_live_arriving_counts_or_blocks() {
         done(1),
         json!({ "type": "rewind", "to": 0 }),
     ]);
-    mirror.apply(
-        Event::Live(Live::Delta(Delta::Reasoning("thinking".into()))),
-        None,
-        0,
-        0,
-    );
-    mirror.apply(
-        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
-        None,
-        0,
-        0,
-    );
+    for delta in [
+        Delta::Reasoning("thinking".into()),
+        Delta::Call(Some("shell".into())),
+    ] {
+        mirror.apply(Event::Live(Live::Delta(delta)), None, 0, 0);
+    }
     mirror.apply(phase_status(Phase::Thinking), None, 0, 0);
 
-    let env = Env::default();
-    let lines = Lines::new(&mirror, &env);
-    let rewind_key = node(4, Part::Rewind);
-    let summary = lines.statement(&rewind_key);
-    assert!(
-        !summary.contains("thought") && !summary.contains("call"),
-        "arriving stream leaked into rewind summary: {summary}"
-    );
-
-    // With no open turn after the rewind, live deltas must not attach to the rewind group.
+    // The turn the rewind took is no turn of the page: nothing arriving
+    // belongs to it, and no block of it is drawn.
     let blocks = lh_view::page::blocks(&mirror, Zoom::All);
-    assert!(
-        blocks
-            .iter()
-            .all(|block| !matches!(block.key, Key::Thinking | Key::Calling | Key::Saying)),
-        "arriving block leaked without an open turn: {blocks:?}"
-    );
+    assert!(blocks.is_empty(), "{blocks:?}");
 
-    // Once a new turn opens after the rewind, arriving blocks stand at depth 0
-    // after the rewind group and never nest inside it.
+    // Once a turn opens where the conversation went, what arrives stands in
+    // it, at the left edge and never under a branch of the old one.
     let mut active = crate::common::mirror(vec![
         started(1),
         user("old prompt"),
@@ -990,38 +968,26 @@ fn rewound_trailing_group_does_not_receive_live_arriving_counts_or_blocks() {
         json!({ "type": "rewind", "to": 0 }),
         started(2),
     ]);
-    active.apply(
-        Event::Live(Live::Delta(Delta::Reasoning("thinking".into()))),
-        None,
-        0,
-        0,
-    );
-    active.apply(
-        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
-        None,
-        0,
-        0,
-    );
+    for delta in [
+        Delta::Reasoning("thinking".into()),
+        Delta::Call(Some("shell".into())),
+    ] {
+        active.apply(Event::Live(Live::Delta(delta)), None, 0, 0);
+    }
     active.apply(phase_status(Phase::Thinking), None, 0, 0);
 
     let active_blocks = lh_view::page::blocks(&active, Zoom::All);
-    let rewind_idx = active_blocks
-        .iter()
-        .position(|block| block.key == rewind_key)
-        .expect("rewind block");
-    let nested_arriving = active_blocks[rewind_idx + 1..]
-        .iter()
-        .take_while(|block| block.depth > 0)
-        .any(|block| matches!(block.key, Key::Thinking | Key::Calling | Key::Saying));
     assert!(
-        !nested_arriving,
-        "arriving block nested inside rewind: {active_blocks:?}"
-    );
-    assert!(
-        active_blocks[rewind_idx + 1..]
+        active_blocks
             .iter()
             .any(|block| block.depth == 0 && block.key == Key::Thinking),
         "expected depth-0 arriving block after rewind: {active_blocks:?}"
+    );
+    assert!(
+        active_blocks
+            .iter()
+            .all(|block| !matches!(block.key, Key::Node(_))),
+        "the turn the rewind left is drawn: {active_blocks:?}"
     );
 }
 

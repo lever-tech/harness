@@ -764,6 +764,37 @@ fn a_prompt_whose_outcome_cannot_be_told_is_kept_and_sent_again_by_hand() {
 }
 
 #[test]
+fn a_refused_summary_is_said_in_the_words_the_terminal_uses() {
+    let mut page = page([]);
+
+    reach_head(&mut page, Glance::default(), None);
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                can_compact: true,
+                ..Default::default()
+            },
+        },
+    });
+
+    // The palette's `compact`, refused because the reply's call has no result
+    // yet: the page says what the terminal says about it.
+    let answer = run(&mut page, "compact", Some("the tests"));
+    let tag = sent(&answer, "compact")[0]["tag"].as_u64().unwrap();
+    let answer = page.down(&Down::Failed {
+        tag,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("CallsPending")),
+    });
+
+    assert_eq!(
+        answer["state"]["notice"],
+        json!("not done: a call is still to come: send to go on")
+    );
+}
+
+#[test]
 fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
     let mut page = page([]);
     let sent_answer = page.act(json!({"type": "send", "session": SESSION, "text": "all of it"}));
@@ -948,12 +979,15 @@ fn a_stop_is_about_the_turn_showing_and_nothing_else() {
 }
 
 #[test]
-fn continue_is_about_the_turn_the_log_ended_last() {
+fn the_page_says_when_nothing_typed_would_go_on() {
     let mut page = page([]);
 
+    // A session with nothing to go on with.
     let answer = page.down(&record(1, started(1)));
-    assert_eq!(answer["state"]["continue_token"], json!(null));
+    assert_eq!(answer["state"]["can_continue"], json!(null));
 
+    // One the owner would take a turn to go on with: nothing typed is the way
+    // to say it, and there is no `continue` act of its own.
     page.down(&record(2, ended(1, "cancelled")));
     let answer = page.down(&Down::Event {
         session: SESSION.into(),
@@ -965,33 +999,73 @@ fn continue_is_about_the_turn_the_log_ended_last() {
             },
         },
     });
-    let token = answer["state"]["continue_token"]
-        .as_str()
-        .expect("a token")
-        .to_owned();
-
-    let answer = page.act(json!({
-        "type": "continue",
-        "session": SESSION,
-        "token": "0000000000000000",
-    }));
-    assert_eq!(sent(&answer, "continue").len(), 0);
-    assert!(answer["state"]["notice"].as_str().is_some());
-
-    let answer = page.act(json!({"type": "continue", "session": SESSION, "token": token}));
-    assert_eq!(sent(&answer, "continue").len(), 1);
+    assert_eq!(answer["state"]["can_continue"], json!(true));
+    assert!(answer["state"].get("continue_token").is_none());
 }
 
 #[test]
-fn continue_waits_for_the_prompt_in_flight() {
+fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
     let mut page = page([]);
 
     page.down(&record(1, started(1)));
     page.down(&record(2, ended(1, "failed")));
 
+    // Nothing written, and the owner would take a turn to go on with: the
+    // send is that turn.
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                can_continue: true,
+                ..Default::default()
+            },
+        },
+    });
+
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": ""}));
+    assert_eq!(sent(&answer, "continue").len(), 1);
+    assert_eq!(sent(&answer, "prompt").len(), 0);
+
+    // A session that waits on nothing is told there is nothing to send.
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime::default(),
+        },
+    });
+
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": ""}));
+    assert_eq!(sent(&answer, "continue").len(), 0);
+    assert_eq!(
+        answer["state"]["notice"],
+        json!("not sent: nothing was written")
+    );
+}
+
+#[test]
+fn going_on_waits_for_the_prompt_in_flight() {
+    let mut page = page([]);
+
+    page.down(&record(1, started(1)));
+    page.down(&record(2, ended(1, "failed")));
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                can_continue: true,
+                ..Default::default()
+            },
+        },
+    });
+
+    // A prompt of this page's is unresolved: an empty send is no way to go on
+    // until whatever became of it is said.
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": "again"}));
     assert_eq!(sent(&answer, "prompt").len(), 1);
-    assert_eq!(answer["state"]["continue_token"], json!(null));
+    assert_eq!(answer["state"]["can_continue"], json!(null));
 }
 
 #[test]
@@ -1756,11 +1830,10 @@ fn a_turn_end_carries_its_facts_and_its_ledger_apart() {
         "ended · 1970-01-01 00:00\n0 in · 0 out · 0 cached"
     );
 
-    // What a rewind left behind stands as the list it is, and says so.
+    // What a rewind left behind is not drawn: going back to record 0 leaves
+    // no block of the turn, and no group said of it.
     let answer = page.down(&record(4, record_of(json!({"type": "rewind", "to": 0}))));
-    let rewound = block(&answer, "4:rewind");
-    assert_eq!(rewound["kind"], "rewound");
-    assert_eq!(rewound["head"], "rewound · 1 turn left behind");
+    assert_eq!(answer["state"]["blocks"], json!([]), "{}", answer["state"]);
 }
 
 #[test]
@@ -2366,7 +2439,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     reach_head(&mut page, glance, None);
 
     let switch = json!({"tool": "mcp", "name": "slack", "on": true});
-    let rewind = format!("{SESSION}:4!");
+    let point = format!("{SESSION}:4!");
     let cases = [
         ("withdraw", None, json!({"type": "withdraw", "inputs": [7]})),
         (
@@ -2374,7 +2447,11 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             Some("  keep  "),
             json!({"type": "compact", "focus": "keep"}),
         ),
-        ("rewind", Some(&*rewind), json!({"type": "rewind", "to": 4})),
+        (
+            "timeline",
+            Some(&*point),
+            json!({"type": "rewind", "to": 4}),
+        ),
         (
             "name",
             Some("refactor"),
@@ -2422,7 +2499,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     let refused = [
         ("effort", Some("loud"), "there is no effort loud"),
         (
-            "rewind",
+            "timeline",
             Some("nope"),
             "not rewound: that is no point of the session shown",
         ),
@@ -2497,11 +2574,11 @@ fn a_command_that_needs_something_asks_for_it() {
     );
     let point = format!("{SESSION}:0");
     assert_eq!(
-        ask("rewind", None)["choices"],
+        ask("timeline", None)["choices"],
         json!([["first prompt", point]])
     );
     let sure = json!([["back to before: first prompt", format!("{point}!")]]);
-    assert_eq!(ask("rewind", Some(&point))["choices"], sure);
+    assert_eq!(ask("timeline", Some(&point))["choices"], sure);
     let delete = json!([[format!("delete {SESSION}"), SESSION]]);
     assert_eq!(ask("delete", None)["choices"], delete);
 
@@ -2510,6 +2587,58 @@ fn a_command_that_needs_something_asks_for_it() {
     assert_eq!(
         nothing["state"]["notice"],
         "load: there is nothing to choose"
+    );
+}
+
+#[test]
+fn the_timeline_offers_the_point_before_each_call_of_a_turn() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    page.down(&record(0, started(1)));
+    page.down(&record(
+        1,
+        record_of(
+            json!({"type": "message", "input": 1, "message": {"role": "user", "content": "go"}}),
+        ),
+    ));
+    page.down(&record(
+        2,
+        record_of(json!({"type": "message", "message": {"role": "assistant", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"ls\"}"}},
+            {"id": "b", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"cargo test\"}"}},
+        ]}})),
+    ));
+    for (seq, id, code) in [(3, "a", 0), (4, "b", 1)] {
+        page.down(&record(
+            seq,
+            record_of(json!({"type": "message", "message": {
+                "role": "tool",
+                "tool_call_id": id,
+                "content": "said",
+                "result": {"status": "exited", "exit_code": code},
+            }})),
+        ));
+    }
+    page.down(&record(5, done(1)));
+
+    // The prompt, then the point before each call with what running it left.
+    // The state the conversation stands at is no choice of its own.
+    let choices = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    assert_eq!(
+        choices,
+        json!([
+            ["go", format!("{SESSION}:0")],
+            ["call · shell: ls · ok", format!("{SESSION}:2")],
+            ["call · shell: cargo test · exit 1", format!("{SESSION}:3")],
+        ])
+    );
+
+    // Choosing one goes back to the state before that call.
+    let point = format!("{SESSION}:3");
+    let sure = json!([["back to before: shell: cargo test", format!("{point}!")]]);
+    assert_eq!(
+        run(&mut page, "timeline", Some(&point))["ask"]["choices"],
+        sure
     );
 }
 
@@ -3659,14 +3788,14 @@ fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
     assert_eq!(
         asked["ask"],
         json!({
-            "name": "rewind",
+            "name": "timeline",
             "text": null,
             "choices": [["back to before: second prompt", format!("{SESSION}:5!")]],
         })
     );
 
     // The confirmation is the palette's own: the same line goes out.
-    let rewound = run(&mut page, "rewind", Some(&format!("{SESSION}:5!")));
+    let rewound = run(&mut page, "timeline", Some(&format!("{SESSION}:5!")));
     assert_eq!(sent(&rewound, "rewind")[0]["to"], 5);
     assert_eq!(sent(&rewound, "rewind")[0]["session"], SESSION);
 
@@ -3717,17 +3846,16 @@ fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
     };
     page.down(&stopped);
 
-    // What a rewind left behind is no longer the session's: going back to it
-    // again would go nowhere.
+    // What a rewind left behind is still a point of the timeline: the branch
+    // it left can be gone back to.
     page.down(&record(7, record_of(json!({"type": "rewind", "to": 1}))));
-    let rewound = raw(
+    let branch = raw(
         &mut page,
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"6:user"}}"#),
     );
-    assert!(rewound.get("ask").is_none());
-    assert_eq!(
-        rewound["state"]["notice"],
-        "not rewound: that is no point of the session shown"
+    assert!(
+        branch.get("ask").is_some(),
+        "the prompt the rewind left behind is still a point"
     );
 }
 
@@ -4731,8 +4859,7 @@ fn a_session_that_cannot_act_says_which_commands_are_inert() {
     let names = inert(&answer);
 
     for name in [
-        "stop", "continue", "warm", "withdraw", "compact", "rewind", "shell", "mcp", "agent",
-        "before",
+        "stop", "warm", "withdraw", "compact", "timeline", "shell", "mcp", "agent", "before",
     ] {
         assert!(names.contains(&name), "{name} is not inert: {names:?}");
     }
@@ -4773,7 +4900,7 @@ fn a_session_that_can_act_says_no_command_is_inert() {
 
     let names = inert(&answer);
     for name in [
-        "stop", "continue", "warm", "withdraw", "compact", "shell", "profile", "effort",
+        "stop", "warm", "withdraw", "compact", "shell", "profile", "effort",
     ] {
         assert!(!names.contains(&name), "{name} is inert: {names:?}");
     }

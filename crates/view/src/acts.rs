@@ -26,8 +26,6 @@ pub struct Facts {
     pub held: Option<BTreeMap<String, Vec<String>>>,
     /// Prompts no turn has taken yet.
     pub queue: Option<usize>,
-    /// Whether the owner would take a turn to go on with.
-    pub can_continue: Option<bool>,
     /// Whether the owner would take a compaction now.
     pub can_compact: Option<bool>,
     /// Whether the owner would take a warm now.
@@ -36,8 +34,8 @@ pub struct Facts {
     pub running: Option<bool>,
     /// Whether a call waits for the person.
     pub asking: Option<bool>,
-    /// Whether the history holds a prompt to go back before.
-    pub prompts: Option<bool>,
+    /// Whether the conversation holds a point to go back to.
+    pub points: Option<bool>,
     /// Whether the conversation holds anything to edit.
     pub conversation: Option<bool>,
     /// Whether another session was shown before this one, and is still
@@ -76,12 +74,11 @@ impl Facts {
             moving: runtime.moving_shells.clone(),
             held: Some(glance.held.clone()),
             queue: Some(glance.queue.len()),
-            can_continue: Some(runtime.can_continue),
             can_compact: Some(runtime.can_compact),
             can_warm: runtime.can_warm,
             running: Some(mirror.status.is_some()),
             asking: Some(asking),
-            prompts: Some(!crate::prompts(mirror.history().nodes()).is_empty()),
+            points: Some(!mirror.history().timeline().points().is_empty()),
             // A conversation is one a turn has written: a log with a header
             // and a frame and no turn has nothing to edit.
             conversation: Some(
@@ -136,10 +133,9 @@ impl Facts {
                 .as_ref()
                 .is_none_or(|held| held.get(tool).is_some_and(|names| !names.is_empty())),
             Action::Withdraw => self.queue.is_none_or(|queue| queue > 0),
-            Action::Continue => self.can_continue.unwrap_or(true),
             Action::Compact => self.can_compact.unwrap_or(true),
             Action::Warm => self.can_warm.unwrap_or(true),
-            Action::Rewind => self.prompts.unwrap_or(true),
+            Action::Timeline => self.points.unwrap_or(true),
             // A turn that does not run has nothing to stop.
             Action::Stop => self.running.unwrap_or(true),
             // A request nobody is asked about has nothing to read whole.
@@ -193,12 +189,11 @@ mod tests {
             moving: Some(vec!["shell".into()]),
             held: Some(BTreeMap::new()),
             queue: Some(0),
-            can_continue: Some(false),
             can_compact: Some(false),
             can_warm: Some(false),
             running: Some(false),
             asking: Some(false),
-            prompts: Some(false),
+            points: Some(false),
             conversation: Some(false),
             previous: Some(false),
             loadable: Some(0),
@@ -271,43 +266,32 @@ mod tests {
     }
 
     #[test]
-    fn continue_compact_warm_and_stop_follow_the_runtime() {
+    fn compact_warm_and_stop_follow_the_runtime() {
         let mut facts = quiet();
-        for action in [
-            Action::Continue,
-            Action::Compact,
-            Action::Warm,
-            Action::Stop,
-        ] {
+        for action in [Action::Compact, Action::Warm, Action::Stop] {
             assert!(
                 !acts(command(action), &facts),
                 "{action:?} on a quiet session"
             );
         }
 
-        facts.can_continue = Some(true);
         facts.can_compact = Some(true);
         facts.can_warm = Some(true);
         facts.running = Some(true);
-        for action in [
-            Action::Continue,
-            Action::Compact,
-            Action::Warm,
-            Action::Stop,
-        ] {
+        for action in [Action::Compact, Action::Warm, Action::Stop] {
             assert!(acts(command(action), &facts), "{action:?} where it acts");
         }
     }
 
     #[test]
-    fn rewind_needs_a_prompt_and_context_a_conversation() {
+    fn the_timeline_needs_a_point_and_context_a_conversation() {
         let mut facts = quiet();
-        assert!(!acts(command(Action::Rewind), &facts));
+        assert!(!acts(command(Action::Timeline), &facts));
         assert!(!acts(command(Action::EditContext), &facts));
 
-        facts.prompts = Some(true);
+        facts.points = Some(true);
         facts.conversation = Some(true);
-        assert!(acts(command(Action::Rewind), &facts));
+        assert!(acts(command(Action::Timeline), &facts));
         assert!(acts(command(Action::EditContext), &facts));
     }
 
@@ -357,10 +341,9 @@ mod tests {
                     | Action::Shell
                     | Action::Switch(_)
                     | Action::Withdraw
-                    | Action::Continue
                     | Action::Compact
                     | Action::Warm
-                    | Action::Rewind
+                    | Action::Timeline
                     | Action::Stop
                     | Action::Review
                     | Action::EditContext

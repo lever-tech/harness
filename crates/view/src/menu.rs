@@ -1,21 +1,35 @@
 //! The one menu: a line to type on, and a list it filters.
 //!
-//! The palette, a command's argument, the points a rewind can go back to
-//! and a confirmation are all this one thing, and differ only in what they
-//! list. It takes the whole screen for one choice: the query where the
-//! draft was, and the results standing up from it at the foot of the
-//! screen. A tree can fold under its chevrons, and the arrows go out of a
-//! row's branch or in under what it holds; a query searches the whole tree
-//! and lists its matches directly, the best against it at the foot of the
-//! list, where the arrows stay the query's own. A list grows up from the
-//! query: the first of it stands against the query, the rest climb away from
-//! it, and the cursor opens on that first one, browsed upward. A tree grows
-//! up the same way, a branch at a time: the branch that comes first stands
-//! against the query, each hanging what it holds under it, and every branch
-//! opens closed.
+//! The palette, a command's argument, the timeline's points and a
+//! confirmation are all this one thing, and differ only in what they list.
+//! It takes the whole screen for one choice: the query where the draft was,
+//! and the results standing up from it at the foot of the screen. A tree can
+//! fold under its chevrons, and the arrows go out of a row's branch or in
+//! under what it holds; a query searches the whole tree and lists its
+//! matches directly, the best against it at the foot of the list, where the
+//! arrows stay the query's own.
+//!
+//! A list grows up from the query: the first of it stands against the query,
+//! the rest climb away from it, and the cursor opens on that first one,
+//! browsed upward. A tree's roots read up the same way, a branch at a time:
+//! the branch that comes first stands against the query, each hanging what
+//! it holds under it, and every branch opens closed. A timeline is the one
+//! list that reads the other way, as the chat does: its first row at the
+//! top, and the row the conversation is in against the query.
 use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
 use lh_front::{Line, keys::Key, line::Style, width::columns};
 use std::collections::BTreeSet;
+
+/// Which way a list reads from its query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// The first row stands against the query and the rest climb from it:
+    /// the way every menu reads.
+    Up,
+    /// The first row stands at the top and the last against the query: the
+    /// way the chat reads, which a timeline keeps.
+    Down,
+}
 
 /// The widest a column of names is, so that what stands after it lines up:
 /// this, or a third of a narrower screen.
@@ -95,6 +109,8 @@ pub struct Menu<T> {
     /// The item the cursor is to open on, by its place in `items`, where the
     /// surface names one: the row a session has now. The foot otherwise.
     now: Option<usize>,
+    /// Which way the list reads from the query under it.
+    reading: Reading,
     /// What stands under the list of a surface that has something to say
     /// besides it: a question that waits on the person. It takes a row, and
     /// nothing else: the query and the list stay the person's.
@@ -116,6 +132,7 @@ impl<T> Menu<T> {
             query_rows: 0,
             open: BTreeSet::new(),
             now: None,
+            reading: Reading::Up,
             indicator: None,
         };
 
@@ -134,6 +151,36 @@ impl<T> Menu<T> {
             self.now = None;
             self.at = at;
         }
+    }
+
+    /// Opens the branches that `places` stand in, and lists what that
+    /// leaves: the way to a row a surface names, where the rest stays
+    /// closed. The row the cursor is on stays on it.
+    pub fn opening(&mut self, places: &[usize]) -> bool {
+        let opened: BTreeSet<usize> = (places.iter().copied())
+            .filter(|place| self.has_children(*place))
+            .collect();
+
+        if opened.is_empty() {
+            return false;
+        }
+        let chosen = self.left.get(self.at).copied();
+
+        self.open.extend(opened);
+        self.filter();
+        self.at = chosen
+            .and_then(|chosen| self.left.iter().position(|item| *item == chosen))
+            .unwrap_or(self.at);
+        true
+    }
+
+    /// Reads down from the top, away from the query: the way the chat reads,
+    /// which a timeline keeps. Its first row stands at the top and the last
+    /// against the query, each branch hanging under the row it grew from.
+    pub fn reads(mut self, reading: Reading) -> Self {
+        self.reading = reading;
+        self.filter();
+        self
     }
 
     /// Allow multiple lines in the query, for free-form text arguments.
@@ -511,10 +558,14 @@ impl<T> Menu<T> {
     }
 
     /// `listed` as the list is read: up from the query, so that what stands
-    /// first stands last, against it. A list that is no tree turns over
-    /// whole. A tree turns over its branches alone, each keeping its own
-    /// rows, what it holds right under it.
+    /// first stands last, against it; or down from the top, as it came. A
+    /// list that is no tree turns over whole. A tree turns over its branches
+    /// alone, each keeping its own rows, what it holds right under it.
     fn rising(&self, listed: Vec<usize>) -> Vec<usize> {
+        if self.reading == Reading::Down {
+            return listed;
+        }
+
         if !self.tree() {
             return listed.into_iter().rev().collect();
         }
@@ -529,11 +580,13 @@ impl<T> Menu<T> {
 
     /// The place of the row against the query, where the cursor opens: the
     /// foot of a list that is no tree; of a tree, the row its first branch
-    /// begins with, which stands there over what the branch holds.
+    /// begins with, which stands there over what the branch holds. A list
+    /// that reads down has no branch at its foot: the last row it lists is
+    /// the one that stands against the query.
     fn against(&self) -> usize {
         let foot = self.left.len().saturating_sub(1);
 
-        if !self.tree() {
+        if !self.tree() || self.reading == Reading::Down {
             return foot;
         }
 

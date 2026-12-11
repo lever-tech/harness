@@ -4,6 +4,7 @@ use lh_core::{
     argv::SHELL_NAME,
     conversation::{
         self, AgentAction, AgentArguments, Arguments, Call, McpArguments, Skip, Status, Tool,
+        ToolResult,
     },
     error::Result,
     policy::{self, Action},
@@ -193,6 +194,46 @@ pub fn asked(call: &Call) -> (String, String) {
     match call.tool(true) {
         Ok(tool) => request(&tool),
         Err(_) => (call.function.arguments.clone(), String::new()),
+    }
+}
+
+/// A call in one row, as the timeline shows it where it stands before one:
+/// its tool, then what it asks for, on one line.
+pub fn one_row(call: &Call) -> String {
+    let (what, asks) = asked(call);
+    let text = collapse_lines(&format!("{what}{asks}"));
+
+    match text.is_empty() {
+        true => call.function.name.clone(),
+        false => format!("{}: {text}", call.function.name),
+    }
+}
+
+/// How a call the timeline stands before went, in a word: `ok` where it
+/// exited cleanly, and what its result says otherwise. A call with no result
+/// says nothing.
+pub fn went(result: Option<&ToolResult>) -> String {
+    let Some(result) = result else {
+        return String::new();
+    };
+
+    match (result.status, result.reason) {
+        (Status::Exited, _) => match result.exit_code {
+            Some(code) if code != 0 => format!("exit {code}"),
+            _ => "ok".into(),
+        },
+        (Status::Skipped, Some(Skip::Denied)) => "denied".into(),
+        (Status::Skipped, Some(Skip::Declined)) => "declined".into(),
+        (Status::Skipped, Some(Skip::ApprovalRequired)) => "asks".into(),
+        (Status::Skipped, Some(Skip::NotRun | Skip::Invalid)) => "not run".into(),
+        (Status::Skipped, None) => "not run".into(),
+        (Status::Signaled, _) => "signaled".into(),
+        (Status::Timeout, _) => "timed out".into(),
+        (Status::Cancelled, _) => "cancelled".into(),
+        (Status::Limit, _) => "over the limit".into(),
+        (Status::Failed, _) => "failed".into(),
+        (Status::Interrupted, _) => "interrupted".into(),
+        (Status::Edited, _) => "edited".into(),
     }
 }
 
