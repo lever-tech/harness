@@ -35,10 +35,10 @@ This records the choices behind its keys, layout, attention and appearance.
   action must not overwrite a half-written prompt. Action selection and
   argument entry share a menu, not an ambiguous combined fuzzy language.
 - Full-screen choice avoids squeezing a list beside an independently active
-  conversation. Escape unwinds stages; a destructive rewind asks for a
-  confirmation. Asynchronous relisting preserves the selected item's
-  identity, not its old row number (`crates/view/src/menu.rs`,
-  `crates/view/src/app/menus.rs`).
+  conversation. Escape unwinds stages; what loses nothing, as going back
+  along the timeline does not, is not confirmed. Asynchronous relisting
+  preserves the selected item's identity, not its old row number
+  (`crates/view/src/menu.rs`, `crates/view/src/app/menus.rs`).
 - Tool toggles stay open for several changes: an exception to one choice
   then dismissal. They reflect confirmed settings, not optimistic keypresses.
 - Fixed-at-creation profiles are rejected: a person must be able to choose
