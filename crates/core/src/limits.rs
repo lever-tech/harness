@@ -20,6 +20,10 @@ pub const TIMEOUT_S: u32 = 5;
 pub const OUTPUT_LIMIT: usize = 16 * 1024;
 /// The seconds between two runs of a declared command, at least.
 pub const INTERVAL_S: u32 = 60;
+/// How long a window that names no reset still stands: one hour after the
+/// reading came. A window that says when it resets ends at its reset, and the
+/// one that says nothing has this, so nothing stands on a border forever.
+pub const AGE_MS: u64 = 60 * 60 * 1000;
 /// How much of a window may be used before a border raises its voice, as a
 /// fraction.
 pub const NEAR: f64 = 0.80;
@@ -111,10 +115,7 @@ impl Spec {
             });
         }
 
-        Limits {
-            at_ms: now_ms,
-            windows,
-        }
+        Limits { windows }
     }
 }
 
@@ -161,10 +162,6 @@ impl Window {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
-    /// When the reading was taken, on the wall, in Unix milliseconds. A
-    /// command's JSON leaves it out: when it ran is when it was read.
-    #[serde(default)]
-    pub at_ms: u64,
     #[serde(default)]
     pub windows: Vec<Window>,
 }
@@ -206,11 +203,10 @@ pub enum Level {
     Over,
 }
 
-/// The JSON a declared command prints, read as a reading taken at `now_ms`.
-/// Anything else is refused: a command that writes prose, a window without a
-/// label, a fraction that is not a number, more windows than a provider may
-/// have.
-pub fn decode(body: &[u8], now_ms: u64) -> Result<Limits> {
+/// The JSON a declared command prints, read as a reading. Anything else is
+/// refused: a command that writes prose, a window without a label, a fraction
+/// that is not a number, more windows than a provider may have.
+pub fn decode(body: &[u8]) -> Result<Limits> {
     let mut reading: Limits = serde_json::from_slice(body)
         .map_err(|error| Error::new("InvalidLimits").with(Fact::Reason(error.to_string())))?;
     if reading.windows.len() > WINDOWS {
@@ -230,8 +226,6 @@ pub fn decode(body: &[u8], now_ms: u64) -> Result<Limits> {
             )));
         }
     }
-    reading.at_ms = now_ms;
-
     Ok(reading)
 }
 

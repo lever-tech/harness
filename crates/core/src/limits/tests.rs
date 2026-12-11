@@ -190,7 +190,6 @@ fn a_half_reading_says_only_the_window_that_read() {
 #[test]
 fn a_window_past_its_reset_is_dropped_and_never_shown_stale() {
     let reading = Limits {
-        at_ms: NOW,
         windows: vec![
             Window {
                 label: "5h".into(),
@@ -214,7 +213,6 @@ fn a_window_past_its_reset_is_dropped_and_never_shown_stale() {
             used: 0.37,
             reset_ms: Some(NOW),
         }],
-        ..reading
     };
 
     assert_eq!(spent.line(NOW), None);
@@ -225,7 +223,6 @@ fn a_window_past_its_reset_is_dropped_and_never_shown_stale() {
 fn the_voice_rises_at_four_fifths_and_at_nineteen_twentieths() {
     let level = |used| {
         Limits {
-            at_ms: NOW,
             windows: vec![Window {
                 label: "5h".into(),
                 used,
@@ -246,7 +243,6 @@ fn the_voice_rises_at_four_fifths_and_at_nineteen_twentieths() {
 #[test]
 fn the_fullest_window_says_how_loud_the_border_is() {
     let reading = Limits {
-        at_ms: NOW,
         windows: vec![
             Window {
                 label: "5h".into(),
@@ -269,9 +265,8 @@ fn the_fullest_window_says_how_loud_the_border_is() {
 fn a_command_json_is_a_reading_or_it_is_nothing() {
     let body = br#"{"windows": [{"label": "5h", "used": 0.37, "reset_ms": 1767225600000},
                       {"label": "7d", "used": 0.12}]}"#;
-    let reading = decode(body, NOW).unwrap();
+    let reading = decode(body).unwrap();
 
-    assert_eq!(reading.at_ms, NOW);
     assert_eq!(reading.line(NOW).as_deref(), Some("5h 37% · 7d 12%"));
 
     for bad in [
@@ -282,7 +277,7 @@ fn a_command_json_is_a_reading_or_it_is_nothing() {
         br#"{"windows": [], "extra": 1}"#,
         br#"{"windows": [{"label": "5h"}]}"#,
     ] {
-        let error = decode(bad, NOW).unwrap_err();
+        let error = decode(bad).unwrap_err();
 
         assert_eq!(error.name(), "InvalidLimits", "{bad:?}");
     }
@@ -295,10 +290,7 @@ fn a_command_json_is_a_reading_or_it_is_nothing() {
             .join(",")
     );
 
-    assert_eq!(
-        decode(many.as_bytes(), NOW).unwrap_err().name(),
-        "InvalidLimits"
-    );
+    assert_eq!(decode(many.as_bytes()).unwrap_err().name(), "InvalidLimits");
 }
 
 #[test]

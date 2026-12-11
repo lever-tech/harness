@@ -548,11 +548,13 @@ fn at(status: Status) -> At {
     (status.phase, status.call)
 }
 
-/// What a provider said of its plan's rate windows, and which provider said
-/// it: a session that goes on as another profile shows none of it.
+/// What a provider said of its plan's rate windows, which provider said it,
+/// and when: a session that goes on as another profile shows none of it, and
+/// a window without a reset grows stale from the mark it came with.
 #[derive(Clone)]
 struct Latest {
     endpoint: String,
+    heard: Moment,
     reading: lh_core::limits::Limits,
 }
 
@@ -813,9 +815,25 @@ impl<W: Workers> Actor<W> {
         &mut self.workers
     }
 
-    /// When the actor wants `Input::Tick` unless other mail comes first.
+    /// When the actor wants `Input::Tick` unless other mail comes first: what
+    /// the machine waits for, or the mark a reading without a reset grows
+    /// stale at.
     pub fn deadline(&self) -> Option<Moment> {
-        self.machine.deadline()
+        let aging = self.latest.as_ref().filter(|latest| {
+            latest
+                .reading
+                .windows
+                .iter()
+                .any(|window| window.reset_ms.is_none())
+        });
+
+        [
+            self.machine.deadline(),
+            aging.map(|latest| latest.heard.after(lh_core::limits::AGE_MS)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The thread's body: mail until `Close`, a tick when one is due.
@@ -834,6 +852,7 @@ impl<W: Workers> Actor<W> {
         let mut leaves = false;
         let mut asked = false;
 
+        self.age(now);
         match mail {
             Mail::Input(input) => {
                 // What nobody keyed has nobody to hear of it.
@@ -1023,6 +1042,7 @@ impl<W: Workers> Actor<W> {
             Mail::Limits { endpoint, reading } => {
                 self.latest = Some(Latest {
                     endpoint,
+                    heard: now.at,
                     reading: *reading,
                 })
             }
@@ -1460,6 +1480,23 @@ impl<W: Workers> Actor<W> {
             .filter(|latest| endpoint == Some(&latest.endpoint))?;
 
         Some(latest.reading.clone())
+    }
+
+    /// Drops what the provider no longer stands behind: a window that names
+    /// no reset is only as good as the reading it came in, and one that names
+    /// one is the reset's to end. What is left of a reading with nothing in it
+    /// is no reading.
+    fn age(&mut self, now: Now) {
+        let Some(latest) = &mut self.latest else {
+            return;
+        };
+        if now.at.since(latest.heard) < lh_core::limits::AGE_MS {
+            return;
+        }
+        latest.reading.windows.retain(|w| w.reset_ms.is_some());
+        if latest.reading.windows.is_empty() {
+            self.latest = None;
+        }
     }
 
     /// What a view is told of the runtime, with what the provider says of its
