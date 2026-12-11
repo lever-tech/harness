@@ -230,7 +230,7 @@ fn open(
         directory: resolve::here()?,
         shells: super::shells(invocation)?,
         auto: invocation.has("auto"),
-        program: format!("{} v{}", lh_host::TITLE, lh_host::VERSION),
+        program: format!("{} {}", lh_host::TITLE, lh_host::VERSION),
         border: looks.border,
         started_unix_ms: clock.wall_ms(),
         remote: invocation.has("host"),

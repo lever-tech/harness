@@ -157,6 +157,25 @@ impl Default for Theme {
                 ..plain
             },
         );
+        // The shine of work still going: a header's words left dim, an edge
+        // either side of a crown at full brightness. Bright black through
+        // white to bright white is in every terminal's first sixteen, and a
+        // terminal shown no color at all is left with dim, plain and bold.
+        theme.set(
+            Style::ShineBase,
+            Look {
+                dim: true,
+                ..Look::fg(8)
+            },
+        );
+        theme.set(Style::ShineEdge, Look::fg(7));
+        theme.set(
+            Style::ShineCore,
+            Look {
+                bold: true,
+                ..Look::fg(15)
+            },
+        );
         theme
     }
 }
@@ -190,7 +209,9 @@ impl Theme {
     }
 
     /// The look `style` is drawn with on `paper`: the colors it does not
-    /// name are the paper's, and those of `text` beyond them.
+    /// name are the paper's, and those of `text` beyond them. A terminal
+    /// without colors draws a ground's background as reverse, so a role on
+    /// that ground reverses with it.
     pub fn ink(&self, style: Style, paper: Option<Style>) -> Look {
         let own = self.stated(style);
         let ground = paper.map_or_else(|| self.stated(Style::Text), |paper| self.look(paper));
@@ -198,6 +219,7 @@ impl Theme {
         Look {
             fg: own.fg.or(ground.fg),
             bg: own.bg.or(ground.bg),
+            reverse: own.reverse || ground.reverse,
             ..own
         }
     }
@@ -289,6 +311,24 @@ mod tests {
         // A row on no paper is drawn as before: over the colors of text.
         let plain = theme.ink(Style::Prompt, None);
         assert_eq!((plain.fg, plain.bg), (None, None));
+
+        // A terminal without colors draws a ground's background as reverse
+        // rather than a color (`lh-terminal` maps the theme so): the paper is
+        // then this look, and a role on that row reverses with it.
+        let mut no_color = Theme::default();
+        no_color.set(
+            Style::Paper,
+            Look {
+                reverse: true,
+                ..Look::default()
+            },
+        );
+        let on_paper = no_color.ink(Style::Prompt, Some(Style::Paper));
+        let off_paper = no_color.ink(Style::Prompt, None);
+
+        assert!(on_paper.reverse);
+        assert!(!off_paper.reverse);
+        assert_eq!((on_paper.fg, on_paper.bg), (None, None));
     }
 
     /// The default theme names a background only for a person's message
