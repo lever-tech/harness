@@ -23,8 +23,17 @@ fn ctrl_c_clears_typed_draft_before_stopping_and_undo_restores_it() {
             children: false,
         })];
 
-        // Step 0: first Ctrl+C clears the draft without stopping the turn.
-        assert!(press(&mut app, control('c')).is_empty());
+        // Step 0: first Ctrl+C clears the draft without stopping the turn,
+        // and what it took is kept as a prompt nobody sent.
+        let cleared = press(&mut app, control('c'));
+        assert!(
+            matches!(
+                cleared.as_slice(),
+                [Intent::Send(Up::Unsent { session, text })]
+                    if session == "root" && text == "keep this draft"
+            ),
+            "{cleared:?}"
+        );
         assert!(!text(&mut app).contains("keep this draft"));
 
         // Step 1: second Ctrl+C with an empty draft stops an active turn.
@@ -88,7 +97,15 @@ fn ctrl_c_clears_the_draft_first_then_stops_work() {
     running(&mut app);
     kind(&mut app, "still here");
 
-    assert!(press(&mut app, control('c')).is_empty());
+    let cleared = press(&mut app, control('c'));
+    assert!(
+        matches!(
+            cleared.as_slice(),
+            [Intent::Send(Up::Unsent { session, text })]
+                if session == "root" && text == "still here"
+        ),
+        "{cleared:?}"
+    );
     assert!(!text(&mut app).contains("still here"));
     assert_eq!(app.focus(), Focus::Composer);
 
@@ -149,8 +166,8 @@ fn a_ctrl_c_with_work_to_do_does_not_arm_the_leaving() {
     let mut app = following();
     kind(&mut app, "not cleared");
 
-    // The first clears the draft: work done, nothing armed.
-    assert!(press(&mut app, control('c')).is_empty());
+    // The first clears the draft into recall: work done, nothing armed.
+    assert_eq!(press(&mut app, control('c')).len(), 1);
     assert!(!text(&mut app).contains("not cleared"));
 
     // The second finds nothing to unwind, and only arms.
@@ -209,7 +226,15 @@ fn ctrl_u_empties_the_draft_and_stops_nothing() {
         press(&mut app, control('j'));
         kind(&mut app, "and a second");
 
-        assert!(press(&mut app, control('u')).is_empty());
+        // Cleared into recall as one nobody sent, and nothing stopped.
+        let cleared = press(&mut app, control('u'));
+        assert!(
+            matches!(
+                cleared.as_slice(),
+                [Intent::Send(Up::Unsent { text, .. }) ] if text == "an unsent line\nand a second"
+            ),
+            "{cleared:?}"
+        );
         let cleared = text(&mut app);
         assert!(!cleared.contains("an unsent line"), "{cleared}");
         assert!(!cleared.contains("and a second"), "{cleared}");
@@ -329,8 +354,9 @@ fn staged_ctrl_c_unwinds_queue_then_primary_then_children() {
     withdrawn_record(&mut app, 2, vec![2]);
     assert!(text(&mut app).contains("second queued"));
 
-    // 2. Deletes the withdrawn message from draft without touching queue (1).
-    assert!(press(&mut app, control('c')).is_empty());
+    // 2. Deletes the withdrawn message from draft without touching queue (1),
+    // keeping it as one nobody sent.
+    assert_eq!(press(&mut app, control('c')).len(), 1);
     assert!(!text(&mut app).contains("second queued"));
 
     // 3. Reverts the next queued message (1) into draft.
@@ -344,8 +370,9 @@ fn staged_ctrl_c_unwinds_queue_then_primary_then_children() {
     withdrawn_record(&mut app, 3, vec![1]);
     assert!(text(&mut app).contains("first queued"));
 
-    // 4. Deletes it from draft; primary is still running.
-    assert!(press(&mut app, control('c')).is_empty());
+    // 4. Deletes it from draft, keeping it as one nobody sent; primary is
+    // still running.
+    assert_eq!(press(&mut app, control('c')).len(), 1);
     assert!(!text(&mut app).contains("first queued"));
 
     // 5. Queue is empty: stops ONLY primary agent, not children.
@@ -419,8 +446,8 @@ fn ctrl_c_clears_typed_draft_before_withdrawing_queued_prompt() {
     queue_prompt(&mut app, 0, 1, "queued prompt");
     kind(&mut app, "typed draft");
 
-    // 1. Clears the typed draft first.
-    assert!(press(&mut app, control('c')).is_empty());
+    // 1. Clears the typed draft first, keeping it as one nobody sent.
+    assert_eq!(press(&mut app, control('c')).len(), 1);
     assert!(!text(&mut app).contains("typed draft"));
 
     // 2. Withdraws the queued prompt into the now-empty composer.

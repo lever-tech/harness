@@ -45,16 +45,25 @@ use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
     approvals::{Approvals, relative_child},
     history::{Called, Kind},
-    protocol::{Down, Offer, Up},
+    protocol::{Down, Event, Offer, Up},
     record::{Entry, Seq, Source},
     roster::{Attention, Brief},
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, VecDeque};
 use view::View;
 
+/// How long after the last edit what is typed is saved to the owner: the
+/// most a client that dies, or a machine that goes, can lose. A view left
+/// for another, and a client leaving, save at once. A page holds the same
+/// bound, in its own hand.
+pub const SAVE_MS: u64 = 300;
+
+/// How long a save the owner refused waits before it is tried again, and how
+/// many times it is tried: twice as long each time, so that a client is not
+/// asking a thousand times a second for what the owner will not take. A page
+/// holds the same bound, in its own hand.
+pub const BACKOFF_MS: u64 = 1_000;
+pub const TRIES: u32 = 5;
 /// The window in which a second `esc` makes the rewind gesture. It is the
 /// window of the keys the surface decoded: a terminal holds a lone `esc`
 /// back for a moment of its own first, so the person's real budget is this
@@ -314,6 +323,9 @@ pub struct App {
     /// count for all its sessions, and only growing.
     key: u64,
     tag: u64,
+    /// The tag of each session's draft save the owner has not answered yet:
+    /// a `Failed` for that tag is a save that was not kept, and goes again.
+    writing: BTreeMap<String, u64>,
     /// When the last thing happened, on the clock `handle` is given.
     now_ms: u64,
     /// The session asked for under this tag, and not made yet.
@@ -357,8 +369,9 @@ pub struct App {
     connections: u64,
     /// The files a prompt can be sent with.
     along: along::Along,
-    /// The prompts written before in any session, the oldest first.
-    written: VecDeque<Arc<str>>,
+    /// The prompts written before in any session, the oldest first: those
+    /// a session took, and those dropped from a draft before one did.
+    written: VecDeque<recall::Written>,
     /// What a line was last searched for and gone to by.
     sought: String,
     /// The pointer's gesture over the history: what a press armed, what a
@@ -411,6 +424,7 @@ impl App {
             height,
             key: 0,
             tag: 1,
+            writing: BTreeMap::new(),
             now_ms: 0,
             creating: None,
             deleting: None,
@@ -730,9 +744,76 @@ impl App {
             self.review = None;
         }
 
+        // What is typed and not on the owner's disk yet goes once the person
+        // stops: a client that dies, or a machine that goes, loses only the
+        // last few hundred milliseconds of it.
+        self.keep(now_ms, false, &mut intents);
+
         self.regard(now_ms, &mut intents);
         self.want(&mut intents);
         intents
+    }
+
+    /// Saves the drafts whose time is up, or every draft with text when the
+    /// person is going: nothing typed is left only in this client.
+    pub fn flush(&mut self) -> Vec<Intent> {
+        let mut intents = Vec::new();
+
+        self.keep(self.now_ms, true, &mut intents);
+        intents
+    }
+
+    /// Saves what is typed in every session held: the one on screen, and
+    /// those kept for the way back.
+    fn keep(&mut self, now_ms: u64, now: bool, intents: &mut Vec<Intent>) {
+        // With no connection there is nowhere for a draft to go: it stays
+        // whole where it is, and goes when one comes back. No time is left
+        // standing for it either, or a client waiting on that time would find
+        // it always past and never rest.
+        if self.lost.is_some() && !now {
+            for view in self.views() {
+                view.draft.due = None;
+            }
+
+            return;
+        }
+
+        let mut saves = Vec::new();
+
+        for view in self.views() {
+            if let Some(save) = view.save_due(now_ms, now) {
+                saves.push((view.session.clone(), save));
+            }
+        }
+
+        for (session, save) in saves {
+            self.tag += 1;
+            self.writing.insert(session.clone(), self.tag);
+
+            intents.push(Intent::Send(Up::Draft {
+                tag: self.tag,
+                session,
+                text: save.text,
+                caret: save.caret,
+                from: save.from,
+            }));
+        }
+    }
+
+    /// Every draft with text is saved at once: a connection came back, and
+    /// what was typed while there was none has a way to go now.
+    fn resave(&mut self) {
+        for view in self.views() {
+            view.resave();
+        }
+    }
+
+    /// When a draft of any session held falls due, if one does.
+    fn draft_due(&self) -> Option<u64> {
+        std::iter::once(&self.view)
+            .chain(self.hidden.values())
+            .filter_map(|view| view.draft.due)
+            .min()
     }
 
     /// The screen at `now_ms`.
@@ -1011,6 +1092,7 @@ impl App {
             .chain(self.view.mirror.seen_due())
             .chain(self.border_due(now_ms))
             .chain(self.pointer.due)
+            .chain(self.draft_due())
             .min()
     }
 
@@ -1298,15 +1380,27 @@ impl App {
     fn down(&mut self, down: Down, now_ms: u64, intents: &mut Vec<Intent>) {
         match down {
             Down::Event { session, event } => {
+                // The owner's word that it took this client's save: the tag
+                // it went under is answered, on whatever path it came.
+                if let Event::Draft { by, .. } = &event
+                    && *by == self.client
+                {
+                    self.writing.remove(&session);
+                }
+
                 let shown = session == self.view.session;
                 // What was on its way to a session no longer followed is
                 // not taken: it is read anew when the session is shown.
+                let written = &self.written;
+                let client = self.client.as_str();
                 let view = match self.hidden.get_mut(&session) {
                     _ if shown => &mut self.view,
                     Some(view) if view.followed() => view,
                     _ => return,
                 };
-                let effect = view.event(event, &self.client, now_ms);
+                let effect = view.event_recalling(event, client, now_ms, &|text| {
+                    recall::recalls(written, text)
+                });
                 let settled = view.mirror.pending().is_none();
 
                 if settled {
@@ -1350,6 +1444,35 @@ impl App {
                 self.show(&session);
             }
 
+            // A save of a draft the owner did not take: what is typed is the
+            // person's still, so it is said, and it is saved again.
+            Down::Failed { tag, error }
+                if self.writing.iter().any(|(_, written)| *written == tag) =>
+            {
+                let session = self
+                    .writing
+                    .iter()
+                    .find(|(_, written)| **written == tag)
+                    .map(|(session, _)| session.clone())
+                    .expect("the save written under this tag");
+
+                self.writing.remove(&session);
+                let mut told = format!("draft not saved: {}", error.summary);
+                for view in self.views().filter(|view| view.session == session) {
+                    // A client tried as often as it tries says the draft is
+                    // here alone rather than that one save did not take.
+                    if let Some(still) = view.unsaved_again(now_ms) {
+                        told = still;
+                    }
+                }
+
+                if session == self.view.session {
+                    self.tell_problem(told);
+                } else {
+                    self.tell_problem(format!("{}: {told}", self.label(&session)));
+                }
+            }
+
             Down::Failed { tag, error } if self.creating == Some(tag) => {
                 self.creating = None;
                 self.tell_problem(format!("no new session: {}", error.summary));
@@ -1375,6 +1498,36 @@ impl App {
             Down::Failed { tag, .. } if self.listed(tag, Vec::new(), intents) => {}
 
             Down::Recall { prompts, .. } => self.recalled(prompts),
+
+            // The owner holds another draft than the one a save was written
+            // from: nothing was replaced, and the two are joined here.
+            Down::DraftConflict {
+                session,
+                text,
+                caret,
+                revision,
+            } => {
+                self.writing.remove(&session);
+                let mut told = None;
+                let mut unfit = None;
+
+                for view in self.views().filter(|view| view.session == session) {
+                    let (why, dropped) = view.conflicted(&text, caret, revision, now_ms);
+                    told = told.or(why);
+                    unfit = unfit.or(dropped);
+                }
+
+                if let Some(text) = unfit {
+                    self.dropped(&session, text, intents);
+                }
+                if let Some(told) = told {
+                    if session == self.view.session {
+                        self.tell_problem(told);
+                    } else {
+                        self.tell_problem(format!("{}: {told}", self.label(&session)));
+                    }
+                }
+            }
 
             Down::Context {
                 tag,

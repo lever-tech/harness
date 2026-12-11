@@ -47,12 +47,16 @@ impl App {
         let next = held.unwrap_or_else(|| {
             let mut view = View::new(session.into());
 
-            view.composer.recalls(self.written.iter().cloned());
+            view.composer
+                .recalls(self.written.iter().map(|written| written.text.clone()));
             view
         });
         let mut last = std::mem::replace(&mut self.view, next);
         // Only the view on screen reads further back.
         last.fetch = super::view::Fetch::None;
+        // What was typed there is saved as the view is left, not when the
+        // person stops in the next one.
+        last.haste();
 
         // A session that was put away is not one to come back to.
         if !std::mem::take(&mut self.orphan) {
@@ -154,6 +158,18 @@ impl App {
             tag: self.tag,
             session,
         }));
+    }
+
+    /// The text typed in `session` and given up: it goes to recall as one
+    /// nobody sent, before the session that held it is put away.
+    pub(super) fn unsent(&mut self, session: &str, intents: &mut Vec<Intent>) {
+        let typed = std::iter::once(&mut self.view)
+            .chain(self.hidden.values_mut())
+            .find(|view| view.session == session)
+            .map(|view| view.composer.text().to_owned())
+            .unwrap_or_default();
+
+        self.dropped(session, typed, intents);
     }
 
     /// Asks for a session, and its agents, to be deleted. A child has no
@@ -421,7 +437,7 @@ impl App {
     /// What a session is called: see `roster::label`. Of the one on screen
     /// the view knows it before the list does. The title and what a person is
     /// told of a session are said by this; the border says `border_label`.
-    pub(super) fn label(&self, session: &str) -> String {
+    pub fn label(&self, session: &str) -> String {
         let glance = &self.view.mirror.glance;
         let shown = session == self.view.session;
         let opening = glance.opening.as_ref().filter(|_| !session.contains('/'));

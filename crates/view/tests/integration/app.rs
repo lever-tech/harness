@@ -491,7 +491,7 @@ fn a_paste_is_text_and_never_sends() {
 }
 
 #[test]
-fn a_refused_prompt_comes_back_unless_another_was_begun() {
+fn a_refused_prompt_comes_back_after_what_is_typed_now() {
     let refused = |tag| {
         Occurrence::Down(Down::Failed {
             tag,
@@ -512,19 +512,29 @@ fn a_refused_prompt_comes_back_unless_another_was_begun() {
     assert!(shown.contains("first"));
     assert!(shown.contains("not sent: QueueFull"));
 
-    // A draft begun meanwhile is kept, and the refusal still shows.
+    // A draft begun meanwhile is kept, and what was refused follows it a
+    // blank line below, as one step of the draft's own undo.
     let mut app = following();
     kind(&mut app, "first");
     press(&mut app, Key::new(Code::Enter));
     kind(&mut app, "next");
     app.handle(refused(3), 0);
     let shown = text(&mut app);
-    assert!(shown.contains("next") && !shown.contains("first"));
-    assert!(shown.contains("not sent: QueueFull"));
+    assert!(shown.contains("next") && shown.contains("first"));
+    assert!(shown.contains("next\n"));
+    assert!(shown.contains("not sent: QueueFull: added after the draft"));
+
+    // Undo takes it back whole, and leaves what was typed.
+    press(&mut app, control('z'));
+    let shown = text(&mut app);
+    assert!(
+        shown.contains("next") && !shown.contains("first"),
+        "{shown}"
+    );
 }
 
 #[test]
-fn a_prompt_given_back_returns_to_the_draft_unless_another_was_begun() {
+fn a_prompt_given_back_returns_to_the_draft_after_what_is_typed_now() {
     let input = |id: u64, client: &str, text: &str| {
         let input = serde_json::json!({
             "type": "input", "id": id, "client": client, "key": id, "text": text, "at_ms": 1,
@@ -552,15 +562,17 @@ fn a_prompt_given_back_returns_to_the_draft_unless_another_was_begun() {
     assert!(shown.contains("mine") && !shown.contains("theirs"));
     assert!(shown.contains("did not end well: back in the draft"));
 
-    // A draft begun meanwhile is kept: recall has the other.
+    // A draft begun meanwhile is kept, and the prompt follows it: no word
+    // typed here is ever taken away.
     let mut app = following();
     waited(&mut app);
     kind(&mut app, "next");
     app.handle(given_back(), 0);
 
     let shown = text(&mut app);
-    assert!(shown.contains("next") && !shown.contains("mine"));
-    assert!(shown.contains("did not end well: recall has it"));
+    assert!(shown.contains("next") && shown.contains("mine"));
+    // Said on the draft's border, as much of it as the row holds.
+    assert!(shown.contains("added after the"), "{shown}");
 }
 
 #[test]
@@ -1032,6 +1044,7 @@ mod approvals;
 /// The border says where things are with space, not with marks.
 mod border;
 
+mod drafts;
 /// The screen stands on the terminal's own ground; only the person's own
 /// selection paints a background, and it is a low-glare palette gray.
 mod grounds;
