@@ -324,10 +324,6 @@ impl App {
                 }
             }
 
-            Action::Continue => {
-                self.tagged(|session, tag| Up::Continue { tag, session }, intents);
-            }
-
             Action::Warm => self.warm(intents),
             Action::Withdraw => self.withdraw(intents),
 
@@ -389,6 +385,19 @@ impl App {
 
                 intents.push(Intent::Send(Up::Steer { session }));
                 self.view.outline.follow();
+                return;
+            }
+
+            // Nothing typed says what nothing typed means: a session that
+            // waits on the model goes on, and one that does not has nothing
+            // to do.
+            if self.view.mirror.runtime.can_continue {
+                if self.lost.is_some() {
+                    self.tell("not sent: there is no connection to lh yet".into());
+                    return;
+                }
+
+                self.tagged(|session, tag| Up::Continue { tag, session }, intents);
             }
             return;
         }

@@ -320,7 +320,7 @@ fn a_prompt_that_does_not_fit_a_draft_already_begun_is_in_recall() {
 }
 
 #[test]
-fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
+fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
     let going = |key: u64| {
         vec![Intent::Send(Up::Continue {
             tag: key + 2,
@@ -336,7 +336,8 @@ fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
         },
     );
 
-    kind(&mut app, "/continue");
+    // Nothing written, and the session waits on the model: going on is what
+    // an empty draft says.
     assert_eq!(enter(&mut app), going(1));
 
     let refused = Occurrence::Down(Down::Failed {
@@ -346,10 +347,12 @@ fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
     app.handle(refused, 0);
     assert!(text(&mut app).contains("nothing to go on with"));
 
-    // And a name in the palette.
-    press(&mut app, control('p'));
-    kind(&mut app, "continue");
-    assert_eq!(enter(&mut app), going(2));
+    // There is no command for it: the draft is the one way to say it.
+    assert!(!offered(&mut app, "continue"));
+
+    // A session that waits on nothing sends nothing.
+    states(&mut app, lh_session::protocol::Runtime::default());
+    assert!(enter(&mut app).is_empty());
 }
 
 #[test]
@@ -940,9 +943,7 @@ fn a_command_is_offered_once_the_session_states_what_it_acts_on() {
     );
     queue_input(&mut app, 2, 1, "wait");
 
-    for name in [
-        "stop", "continue", "warm", "withdraw", "compact", "timeline", "context",
-    ] {
+    for name in ["stop", "warm", "withdraw", "compact", "timeline", "context"] {
         assert!(offered(&mut app, name), "{name} is not offered");
     }
 

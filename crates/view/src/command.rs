@@ -61,8 +61,6 @@ pub enum Action {
     /// Edit the conversation's context in the person's own editor.
     EditContext,
     Stop,
-    /// Go on with a turn that did not end well.
-    Continue,
     /// Warm the provider's cache for this session's prefix.
     Warm,
     /// Take a queued prompt back before the turn runs it.
@@ -247,13 +245,6 @@ pub static COMMANDS: &[Command] = &[
         Action::Stop,
         Argument::None,
         &[(C, "ctrl+c"), (Q, "ctrl+c")],
-    ),
-    named(
-        "continue",
-        "go on with a turn that failed or was stopped, as if it had not",
-        Action::Continue,
-        Argument::None,
-        &[],
     ),
     named(
         "warm",
