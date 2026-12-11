@@ -102,6 +102,11 @@ pub struct State {
     pub blocks: Option<Vec<BlockOut>>,
     /// What the session shown runs on, has spent and holds, in one line.
     pub meta: Option<String>,
+    /// The prompts of the transcript whose going back changes something, by
+    /// the name of their block: the rows that draw the way back to the point
+    /// before them. Omitted when there are none, which is no row at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewindable: Vec<String>,
     /// How much of the log the transcript shows: `story`, `steps` or
     /// `everything`, because nothing of the line above is a page's to parse.
     pub zoom: &'static str,

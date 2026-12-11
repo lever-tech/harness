@@ -100,19 +100,39 @@ impl Coordinator {
     }
 
     /// Whether nothing typed would go on with the session as it stands now,
-    /// on this connection: nothing runs, no prompt of this page's is in
-    /// flight, and the owner's runtime reports `can_continue`.
+    /// on this connection: nothing of this page's is in flight, and the
+    /// owner's runtime reports `can_continue`.
+    ///
+    /// That report is the owner's own verdict, and it says what the two
+    /// checks the terminal keeps elsewhere would say: it is the machine's
+    /// idle and resumable at once, and a window that has said nothing of
+    /// itself has no runtime to report it. A page that lagged the owner by a
+    /// round trip sends a go-on the owner refuses, as the terminal does.
     pub(super) fn can_continue(&self) -> bool {
-        let Some(hot) = self.current() else {
-            return false;
-        };
-        let mirror = &hot.mirror;
-
         self.connection == Connection::Online
-            && hot.mirror.head().is_some()
-            && mirror.status.is_none()
             && self.pending().is_none()
-            && mirror.runtime.can_continue
+            && self.current_mirror().runtime.can_continue
+    }
+
+    /// The prompts of the transcript whose going back changes something: the
+    /// rows that draw the way back to the point before them. A turn at work,
+    /// a window that has said nothing, and a point the conversation stands on
+    /// or passes draw none: a control that is no way back is no control.
+    fn rewindable(&self) -> Vec<String> {
+        if !self.ready() || self.current_mirror().status.is_some() {
+            return Vec::new();
+        }
+        let timeline = self.current_mirror().history().timeline();
+
+        (timeline.points().iter().enumerate())
+            .filter(|(at, point)| {
+                point.prompt().is_some()
+                    && timeline.placed(*at)
+                    && !timeline.here(*at)
+                    && timeline.tip() != Some(*at)
+            })
+            .filter_map(|(_, point)| Some(format!("{}:user", point.to.checked_add(1)?)))
+            .collect()
     }
 
     /// Every approval waiting beneath the session on screen, in the order
@@ -589,6 +609,7 @@ impl Coordinator {
             recovered: self.recovered.clone(),
             blocks,
             meta: self.meta(),
+            rewindable: self.rewindable(),
             zoom: self.zoom.name(),
             settings: self.settings(),
             attachments: self.attachments(),
