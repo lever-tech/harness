@@ -65,10 +65,14 @@ pub(super) struct Mine {
     pub(super) going: bool,
     /// The reply so far: what the model said since it last called a tool.
     pub(super) answer: String,
-    /// The person at the keyboard asked to end it, when that was, and whether
-    /// the session was told: a stop nothing answers is bounded by `STOP_LIMIT`.
+    /// The person at the keyboard asked to end it, and when: nothing new goes
+    /// in once asked, and a stop nothing answers is bounded by `STOP_LIMIT`.
     pub(super) stopping: bool,
     pub(super) stopped_at: Option<Instant>,
+    /// The connection whose session was told to end what this run sent: the
+    /// stop goes in on the connection that carries it, and on the one made
+    /// after it, but never twice on the same.
+    pub(super) told: Option<u64>,
     /// The prompt's text and the files it sends along: what a resend sends.
     pub(super) text: Option<String>,
     pub(super) load: Vec<String>,
@@ -153,6 +157,12 @@ impl Mine {
     pub(super) fn stop_requested(&mut self, clock: &Clock) {
         self.stopping = true;
         self.stopped_at.get_or_insert_with(|| clock.now());
+    }
+
+    /// Whether the session has yet to be told, on the connection that carries
+    /// this run now, what the person asked an end to.
+    pub(super) fn untold(&self) -> bool {
+        self.told != Some(self.generation)
     }
 
     /// Whether `--timeout` ran out, whatever else is going on.

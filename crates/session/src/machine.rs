@@ -173,7 +173,8 @@ pub enum Input {
         base_seq: Seq,
         entries: Vec<crate::record::Entry>,
     },
-    /// A sender takes queued prompts back.
+    /// A sender takes its prompts back: what still waits goes, and a turn
+    /// that took one of them ends.
     Withdraw { inputs: Vec<u64> },
     /// The user force-sends queued prompts by interrupting the current step.
     Steer,
@@ -654,7 +655,7 @@ impl Machine {
             ),
             Input::Continue { attended } => self.go_on(attended, now),
             Input::Rested { key } => self.rested(key, now),
-            Input::Withdraw { inputs } => self.withdraw(inputs),
+            Input::Withdraw { inputs } => self.withdraw(inputs, now),
             Input::Steer => self.steer(now),
             Input::Stop => self.stop(now),
             Input::Rewind { to } => self.rewind(to),
@@ -788,14 +789,20 @@ impl Machine {
         }
     }
 
-    fn withdraw(&mut self, inputs: Vec<u64>) -> Result<()> {
+    fn withdraw(&mut self, inputs: Vec<u64>, now: Now) -> Result<()> {
         let queued = |id: &u64| self.state.queue().iter().any(|input| input.id == *id);
-        let inputs: Vec<u64> = inputs.into_iter().filter(queued).collect();
+        let waiting: Vec<u64> = inputs.iter().copied().filter(queued).collect();
 
-        if inputs.is_empty() {
-            return Ok(());
+        if !waiting.is_empty() {
+            return self.append(Record::Withdrawn { inputs: waiting });
         }
-        self.append(Record::Withdrawn { inputs })
+
+        // Nothing of it still waits: a prompt the turn that runs now took is
+        // taken back by ending that turn, and one no turn took is nothing.
+        if self.state.took().is_some_and(|took| inputs.contains(&took)) {
+            return self.stop(now);
+        }
+        Ok(())
     }
 
     /// Starts a turn and enters its loop: where the context ends with the

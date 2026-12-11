@@ -301,7 +301,7 @@ fn idle(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
     if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
         return Ok(Keep::End(130));
     }
-    if !mine.stopping && cancel::requested() && !ask_stop(invocation, mine, link, session)? {
+    if mine.untold() && cancel::requested() && !ask_stop(invocation, mine, link, session)? {
         return Ok(Keep::End(130));
     }
 
@@ -326,9 +326,9 @@ fn away(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
         Err(error) if error.name() == Error::CANCELLED => return Ok(Keep::End(130)),
         Err(error) => return Err(error),
     }
-    // A stop asked for before the loss goes again: the turn that took the
-    // prompt is still the session's.
-    if mine.stopping && !link.halt(invocation, mine, session)? {
+    // A stop asked for goes in again on the connection that came back: what
+    // the one before it was told is that connection's, not this one's.
+    if mine.untold() && cancel::requested() && !link.halt(invocation, mine, session)? {
         return Ok(Keep::End(130));
     }
 
@@ -356,7 +356,7 @@ fn message(
     if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
         return Ok(Keep::End(130));
     }
-    if !mine.stopping && cancel::requested() {
+    if mine.untold() && cancel::requested() {
         *printing = false;
         if !ask_stop(invocation, mine, link, session)? {
             return Ok(Keep::End(130));
@@ -505,27 +505,22 @@ impl Link {
     }
 }
 
-/// Ends this run's own work, never another's: a prompt no turn has taken is
-/// taken back, and only the turn that took it is stopped. Whether anything
-/// is left to wait for.
-fn stop(connection: &mut Connection, session: &str, mine: &Mine) -> Result<bool> {
-    let session = session.to_owned();
+/// Ends this run's own work, never another's: the prompt it sent is taken
+/// back where the session still holds it waiting, and the turn that took it is
+/// ended where it went on. Whether anything is left to wait for.
+fn stop(connection: &mut Connection, session: &str, mine: &mut Mine) -> Result<bool> {
+    let Some(id) = mine.id else {
+        // The session has not said where the prompt went, so it is still this
+        // run's: the stop goes in when it does. A run that sent none has
+        // nothing of its own to end.
+        return Ok(mine.text.is_some());
+    };
 
-    match (mine.taken(), mine.id) {
-        (true, _) => connection.send(&Up::Stop {
-            session,
-            children: true,
-        })?,
-
-        (false, Some(id)) => connection.send(&Up::Withdraw {
-            session,
-            inputs: vec![id],
-        })?,
-
-        // The session has not said it has the prompt, so there is nothing
-        // of this run's to name.
-        (false, None) => return Ok(false),
-    }
+    connection.send(&Up::Withdraw {
+        session: session.to_owned(),
+        inputs: vec![id],
+    })?;
+    mine.told = Some(mine.generation);
 
     Ok(true)
 }

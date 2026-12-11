@@ -433,6 +433,45 @@ fn a_stopped_turn_gives_queued_prompts_back_and_a_prompt_is_taken_once() {
     assert!(session.machine.fault().is_none());
 }
 
+/// A prompt taken back after the turn took it ends the turn: the person asked
+/// for an answer they no longer want, and nothing of it is answered. Waiting
+/// ones still go back as they did, and a prompt no turn has is nothing.
+#[test]
+fn a_prompt_taken_back_after_its_turn_took_it_ends_the_turn() {
+    let mut session = Session::new(auto());
+
+    session.prompt("task");
+    let request = session.request();
+    session.effects.clear();
+
+    // The turn took the prompt: ending it is what taking the prompt back does.
+    session.feed(Input::Withdraw { inputs: vec![1] });
+    assert!(
+        session.has(|effect| matches!(effect, Effect::Abort { id } if *id == request)),
+        "the request the prompt began is aborted"
+    );
+    assert!(
+        !session.has(|effect| matches!(effect, Effect::Append(record) if matches!(**record, Record::Withdrawn { .. }))),
+        "nothing of it waits, so nothing is withdrawn"
+    );
+
+    session.feed(Input::Replied {
+        request,
+        exchange: Box::new(cancelled("")),
+    });
+    assert_eq!(
+        session.kinds().last().map(String::as_str),
+        Some("done:cancelled")
+    );
+
+    // A prompt no turn took is nothing to take back, and takes nothing away.
+    let mut session = Session::new(auto());
+    session.prompt("task");
+    session.feed(Input::Withdraw { inputs: vec![7] });
+    assert!(!session.has(|effect| matches!(effect, Effect::Abort { .. })));
+    assert!(session.machine.status(session.now().at).is_some());
+}
+
 #[test]
 fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
     let mut whole = Session::new(auto());
