@@ -1,0 +1,340 @@
+//! What a person typed and did not send, kept by the owner beside the
+//! session's log: written by the actor that holds the session, read when the
+//! session is opened again, and told to every client that follows it.
+use super::common::*;
+use lh_core::time::Moment;
+use lh_daemon::{
+    connection::{Connection, House},
+    journal::Journal,
+    registry::{Post, Registry},
+};
+use lh_session::protocol::{DRAFT_LIMIT, Down, Event, Up, VERSION};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{Receiver, Sender, channel},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+/// How long a test waits for an answer from the owner.
+const WAIT: Duration = Duration::from_secs(20);
+
+/// A session's owner, running real actors on their threads, and one client
+/// of it.
+struct Owner {
+    dir: Dir,
+    inbox: Sender<Post>,
+    connection: Connection,
+    down: Receiver<Down>,
+    owner: JoinHandle<()>,
+}
+
+impl Owner {
+    fn new(dir: Dir) -> Self {
+        let root = dir.0.path().join("sessions");
+        lh_host::file::create_dir(&root).unwrap();
+
+        let (registry, posts) = Registry::new(root, Threads, 8);
+        let inbox = registry.inbox();
+        let owner = thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
+
+        let house = House::new(String::new(), Journal::default());
+        let (send, down) = channel();
+        let mut connection = Connection::new(inbox.clone(), house, send.into());
+
+        connection.take(Up::Hello {
+            attended: false,
+            version: VERSION,
+            client: CLIENT.into(),
+            build: String::new(),
+        });
+        assert!(matches!(Self::heard(&down), Down::Hello { .. }));
+
+        Self {
+            dir,
+            inbox,
+            connection,
+            down,
+            owner,
+        }
+    }
+
+    /// Replaces the owner with one that died: its actors are closed and its
+    /// thread ends, and what is on disk is what the next one finds.
+    fn stop(self) -> Dir {
+        self.inbox.send(Post::Close).ok().unwrap();
+        self.owner.join().expect("the owner ended");
+
+        self.dir
+    }
+
+    fn heard(down: &Receiver<Down>) -> Down {
+        down.recv_timeout(WAIT).expect("an answer from the owner")
+    }
+
+    /// The next message that is not the list.
+    fn next(&self) -> Down {
+        loop {
+            match Self::heard(&self.down) {
+                Down::Briefs { .. } => {}
+                down => return down,
+            }
+        }
+    }
+
+    /// A session of the owner's default profile.
+    fn created(&self) -> String {
+        let (reply, made) = channel();
+        let post = Post::Create {
+            tree: None,
+            directory: None,
+            id: None,
+            profile: "default".into(),
+            shells: Vec::new(),
+            model: None,
+            reply: reply.into(),
+        };
+        self.inbox.send(post).ok().unwrap();
+
+        made.recv_timeout(WAIT).expect("a session").unwrap()
+    }
+
+    /// Follows `session`: what its head says, and the draft it holds when it
+    /// holds one.
+    fn follow(&mut self, session: &str) {
+        self.connection.take(Up::Subscribe {
+            session: session.into(),
+            after: None,
+        });
+
+        loop {
+            if matches!(
+                Self::heard(&self.down),
+                Down::Event {
+                    event: Event::Head { .. },
+                    ..
+                }
+            ) {
+                return;
+            }
+        }
+    }
+
+    /// The draft told with the head of the session just followed, if one
+    /// was: the head and the draft are one burst, so it is here already.
+    fn held(&mut self) -> Option<(String, usize, u64, String)> {
+        match self.down.try_recv() {
+            Ok(Down::Event {
+                event:
+                    Event::Draft {
+                        text,
+                        caret,
+                        revision,
+                        by,
+                    },
+                ..
+            }) => Some((text, caret, revision, by)),
+            _ => None,
+        }
+    }
+
+    /// Keeps `text` as the draft of `session`, as a client's save does.
+    fn keep(&mut self, session: &str, text: &str, caret: usize) {
+        self.connection.take(Up::Draft {
+            tag: 9,
+            session: session.into(),
+            text: text.into(),
+            caret,
+            revision: 1,
+        });
+    }
+
+    /// The draft every client following `session` is told it holds, once
+    /// the state it was told of changes.
+    fn drafted(&mut self) -> (String, usize, String) {
+        loop {
+            if let Down::Event {
+                event: Event::Draft {
+                    text, caret, by, ..
+                },
+                ..
+            } = Self::heard(&self.down)
+            {
+                return (text, caret, by);
+            }
+        }
+    }
+}
+
+/// The draft file of `session`, as the daemon keeps it.
+fn draft_of(owner: &Owner, session: &str) -> PathBuf {
+    owner
+        .dir
+        .0
+        .path()
+        .join("sessions")
+        .join(session)
+        .join(lh_daemon::draft::NAME)
+}
+
+#[test]
+fn a_draft_is_kept_beside_the_session_and_is_there_after_the_owner_dies() {
+    let mut owner = Owner::new(Dir::new());
+    let session = owner.created();
+    owner.follow(&session);
+    assert_eq!(owner.held(), None, "a session nobody typed in holds none");
+
+    owner.keep(&session, "half a thought", 4);
+
+    // The client that saved it is told what the owner keeps, as every client
+    // following the session is.
+    assert_eq!(owner.drafted(), ("half a thought".into(), 4, CLIENT.into()));
+
+    let kept = std::fs::read_to_string(draft_of(&owner, &session)).unwrap();
+    let kept: lh_daemon::draft::Draft = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept.text, "half a thought");
+    assert_eq!(kept.caret, 4);
+
+    // The owner dies: what it held is on disk, and the next one reads it and
+    // tells a client that opens the session.
+    let dir = owner.stop();
+    let mut owner = Owner::new(dir);
+    owner.follow(&session);
+
+    // What the session holds is told with its head, and by no one this
+    // owner knows: the client that wrote it is a client of another life.
+    assert_eq!(
+        owner.held(),
+        Some(("half a thought".into(), 4, 1, String::new()))
+    );
+}
+
+#[test]
+fn nothing_of_the_session_is_a_record_and_a_session_is_not_told_of_a_draft_it_has_none_of() {
+    let mut owner = Owner::new(Dir::new());
+    let session = owner.created();
+
+    // A session nobody typed in holds no file, and a client that follows it
+    // is told no draft.
+    assert!(!draft_of(&owner, &session).exists());
+    owner.follow(&session);
+    assert_eq!(owner.held(), None);
+
+    // Typing, then clearing, leaves none behind either.
+    owner.keep(&session, "gone", 4);
+    assert_eq!(owner.drafted().0, "gone");
+    owner.keep(&session, "", 0);
+    assert_eq!(owner.drafted().0, "");
+    assert!(!draft_of(&owner, &session).exists());
+}
+
+#[test]
+fn a_draft_over_what_a_prompt_holds_is_refused_and_the_one_kept_stays() {
+    let mut owner = Owner::new(Dir::new());
+    let session = owner.created();
+    owner.follow(&session);
+    owner.keep(&session, "the one kept", 3);
+    assert_eq!(owner.drafted().0, "the one kept");
+
+    // The most a prompt holds is the most a draft holds.
+    let too_long = "x".repeat(DRAFT_LIMIT + 1);
+    owner.connection.take(Up::Draft {
+        tag: 21,
+        session: session.clone(),
+        text: too_long,
+        caret: 0,
+        revision: 2,
+    });
+
+    let Down::Failed { tag, error } = owner.next() else {
+        panic!("a refused draft is answered");
+    };
+    assert_eq!(tag, 21);
+    assert_eq!(error.code, "InvalidDraft");
+    assert_eq!(
+        owner.draft_of_text(&session).as_deref(),
+        Some("the one kept")
+    );
+
+    // The limit itself is taken: a draft is a prompt that nothing has.
+    let longest = "y".repeat(DRAFT_LIMIT);
+    owner.connection.take(Up::Draft {
+        tag: 22,
+        session: session.clone(),
+        text: longest.clone(),
+        caret: DRAFT_LIMIT,
+        revision: 3,
+    });
+    assert_eq!(owner.drafted(), (longest, DRAFT_LIMIT, CLIENT.into()));
+}
+
+#[test]
+fn a_session_put_away_keeps_its_draft_and_a_deleted_one_loses_it() {
+    let mut owner = Owner::new(Dir::new());
+    let (away, gone) = (owner.created(), owner.created());
+    owner.follow(&away);
+    owner.keep(&away, "for later", 9);
+    assert_eq!(owner.drafted().0, "for later");
+
+    // A draft is told only to whoever follows that session.
+    owner.connection.take(Up::Leave {
+        session: away.clone(),
+    });
+    owner.connection.take(Up::Subscribe {
+        session: gone.clone(),
+        after: None,
+    });
+    owner.keep(&gone, "for never", 0);
+    assert_eq!(owner.drafted().0, "for never");
+
+    let (reply, done) = channel();
+    let post = Post::Archive {
+        id: away.clone(),
+        back: false,
+        reply: reply.into(),
+    };
+    owner.inbox.send(post).ok().unwrap();
+    done.recv_timeout(WAIT).expect("an archive").unwrap();
+
+    // The draft travelled with the session's directory.
+    let shelf = owner
+        .dir
+        .0
+        .path()
+        .join("archive")
+        .join(&away)
+        .join(lh_daemon::draft::NAME);
+    assert!(shelf.exists(), "{}", shelf.display());
+
+    // Back it comes, with the draft it was put away with.
+    let (reply, done) = channel();
+    let post = Post::Archive {
+        id: away.clone(),
+        back: true,
+        reply: reply.into(),
+    };
+    owner.inbox.send(post).ok().unwrap();
+    done.recv_timeout(WAIT).expect("a restore").unwrap();
+    assert!(draft_of(&owner, &away).exists());
+
+    // A delete takes the draft with every other file of the session.
+    let (reply, done) = channel();
+    let post = Post::Delete {
+        id: gone.clone(),
+        reply: reply.into(),
+    };
+    owner.inbox.send(post).ok().unwrap();
+    done.recv_timeout(WAIT).expect("a delete").unwrap();
+    assert!(!draft_of(&owner, &gone).exists());
+    assert!(!owner.dir.0.path().join("sessions").join(&gone).exists());
+}
+
+impl Owner {
+    /// The text the session's draft file holds, if it holds one.
+    fn draft_of_text(&self, session: &str) -> Option<String> {
+        let bytes = std::fs::read(draft_of(self, session)).ok()?;
+        let kept: lh_daemon::draft::Draft = serde_json::from_slice(&bytes).ok()?;
+
+        Some(kept.text)
+    }
+}

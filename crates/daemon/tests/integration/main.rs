@@ -8,6 +8,7 @@ mod client;
 mod connection;
 mod credential_grants;
 mod dialect_matrix;
+mod drafts;
 mod journal;
 mod mcp;
 mod network;

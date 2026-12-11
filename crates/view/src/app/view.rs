@@ -164,12 +164,14 @@ impl View {
         );
 
         // The session went back: the prompt that stood there is the
-        // person's to send again, unless they have begun another.
+        // person's to send again, where they are now rather than in place of
+        // what they have typed since.
         let rewound = in_order_record
             && matches!(&event, Event::Record { record, .. }
                 if matches!(**record, Record::Rewind { .. }));
+        let mut rewind = None;
         if rewound && let Some((_, draft)) = self.rewinding.take() {
-            self.restore(draft);
+            rewind = Some(self.restore(draft));
         }
 
         // Prompts that waited were given back: this client's, or any this
@@ -177,6 +179,11 @@ impl View {
         let mut withdrawn_files = Vec::new();
         let told = match &event {
             Event::Record { record, .. } if in_order_record => match &**record {
+                Record::Rewind { .. } => match rewind {
+                    Some(Restored::After) => Some("rewound: added after the draft".into()),
+                    Some(Restored::Unfit) => Some("rewound: recall has it".into()),
+                    Some(Restored::Alone) | None => None,
+                },
                 Record::Withdrawn { inputs } => {
                     let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
 

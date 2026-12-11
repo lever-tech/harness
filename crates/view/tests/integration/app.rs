@@ -1045,3 +1045,4 @@ mod border;
 /// The screen stands on the terminal's own ground; only the person's own
 /// selection paints a background, and it is a low-glare palette gray.
 mod grounds;
+mod drafts;

@@ -147,3 +147,41 @@ fn an_owner_that_keeps_none_recalls_none() {
 
     assert!(recalled(&mut connection, &down).is_empty());
 }
+
+/// What a person cleared from a draft, or put away with its session, is kept
+/// like a prompt written and never sent: recall lists it, and says so.
+#[test]
+fn what_was_never_sent_is_recalled_as_one_nobody_sent() {
+    let dir = Dir::new();
+    let (mut connection, down, _posts) = connected(&dir);
+
+    connection.read(prompt(1, "sent once").to_string().as_bytes());
+    let dropped = json!({
+        "type": "unsent",
+        "session": "abcd1234",
+        "text": "half a thought\nand the rest of it",
+    });
+    connection.read(dropped.to_string().as_bytes());
+
+    // The newest first, and the two are told apart.
+    let prompts = recalled(&mut connection, &down);
+    assert_eq!(
+        texts(prompts.clone()),
+        ["half a thought\nand the rest of it", "sent once"]
+    );
+    assert!(prompts[0].unsent && !prompts[1].unsent, "{prompts:?}");
+
+    // It is the journal's, as a prompt is: another start of the owner recalls
+    // the same, and nothing of it needed a session.
+    let kept = std::fs::read_to_string(dir.0.path().join("journal.jsonl")).unwrap();
+    let kept: Vec<Value> = kept
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(kept[1]["up"], dropped);
+
+    let (mut connection, down, _posts) = connected(&dir);
+    let again = recalled(&mut connection, &down);
+    assert_eq!(texts(again.clone()), texts(prompts));
+    assert!(again[0].unsent);
+}
