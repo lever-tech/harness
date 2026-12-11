@@ -895,13 +895,22 @@ impl<W: Workers> Actor<W> {
                     .log
                     .dir()
                     .and_then(|dir| crate::draft::write(&dir, &draft));
-                if kept.is_ok() {
+                let moved = kept.is_ok();
+                if moved {
                     self.draft_by = by;
                     self.draft = draft;
+                }
+
+                // What the save replaced is kept with the prompts written
+                // before by the answer itself, and it is written before any
+                // client is told the draft moved: a client that asks recall
+                // on hearing of it finds the text there.
+                reply.send(kept.map(|()| Save::Kept { replaced }));
+
+                if moved {
                     let event = self.draft_event();
                     self.publish(event);
                 }
-                reply.send(kept.map(|()| Save::Kept { replaced }));
             }
 
             Mail::Subscribe { after, mut view } => {
