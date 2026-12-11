@@ -521,6 +521,7 @@ mod tests {
     use super::*;
     use lh_session::record::VERSION;
     use serde_json::json;
+    use std::io::Write as _;
 
     #[test]
     fn a_session_is_named_to_a_cache_by_how_its_log_begins() {
@@ -713,6 +714,89 @@ mod tests {
             waited.as_deref(),
             Some("74s since the provider's last progress")
         );
+        peer.finish();
+    }
+
+    /// A reply its peer wrote nothing of, past the bound it began with, is
+    /// stalled on the idle bound: no progress ever came, so the wait is the
+    /// one `IDLE_TIMEOUT_S` measures from the start.
+    #[test]
+    fn a_reply_that_never_progressed_stalls_on_the_idle_bound() {
+        // The reply is measured on the test clock, whose bound is the one
+        // under test; the transport's own wait is real time, and is given a
+        // deadline short enough to end it while the test runs.
+        let clock = Clock::test(None);
+        let client = http::Client::new(None, false, Clock::default()).unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let peer = lh_testkit::Peer::serve(1, move |_, stream| {
+            // The head, and nothing after it: the reply is the wait itself.
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Content-Length: 5\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            // Held open, as a provider with nothing to say, until the test is
+            // told what it waited past.
+            let _ = held.recv_timeout(lh_testkit::HANG);
+        });
+        let flag = Flag::new(false);
+        let response = client
+            .post(
+                &peer.url,
+                http::Request {
+                    body: b"",
+                    deadline: Some(
+                        std::time::Instant::now() + std::time::Duration::from_millis(100),
+                    ),
+                    timeout_ms: 50,
+                    ..http::Request::default()
+                },
+                &flag,
+            )
+            .unwrap();
+        let (back, _mailbox) = crate::actor::mailbox();
+        let mut shown = empty(Error::new("FixtureReply"));
+        let started = clock.moment();
+        let mut reply = Response {
+            response,
+            head: Head {
+                status: 200,
+                event_stream: true,
+                retry_after: None,
+                request_id: None,
+                affinity: None,
+            },
+            clock: &clock,
+            secret: None,
+            id: 1,
+            back: &back,
+            started,
+            // Nothing of the reply came: no progress, and no event begun.
+            progress: None,
+            receiving: None,
+            settled: 0,
+            shown: &mut shown,
+        };
+
+        let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S) + 14;
+        clock.advance(std::time::Duration::from_secs(idle));
+        let stalled = reply.waited().unwrap_err();
+        let waited = stalled.facts().iter().find_map(|fact| match fact {
+            Fact::Detail("waited", said) => Some(said.clone()),
+            _ => None,
+        });
+
+        assert_eq!(stalled.name(), "Stalled");
+        assert_eq!(waited.as_deref(), Some("314s and no progress"));
+
+        // The wait the transport gave up on fails on the same bound.
+        let mut bytes = [0u8; 5];
+        let refused = reply.read(&mut bytes).unwrap_err();
+        assert!(refused.to_string().contains("Stalled"), "{refused}");
+        assert!(refused.to_string().contains("Stalled"), "{refused}");
+
+        drop(release);
         peer.finish();
     }
 
