@@ -1017,19 +1017,32 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
     const call = document.querySelector('.block[data-kind="call"][data-active="true"]');
     const moving = [...document.querySelectorAll('[data-motion]')];
     const mark = moving.length === 1 ? moving[0] : null;
-    const rail = mark === null ? null : getComputedStyle(mark.querySelector(':scope > details > summary'), '::after');
+    const head = mark === null ? null : mark.querySelector(':scope > details > summary .head');
     return {
       one: moving.length,
       at: mark !== null && (mark === call || mark.contains(call)),
       motion: mark?.dataset.motion ?? null,
-      animated: rail !== null && rail.animationName !== 'none',
+      animated: head !== null && getComputedStyle(head).animationName === 'shine',
       still: [...document.querySelectorAll('#sidebar *')].every(node => {
         const css = getComputedStyle(node);
         return css.animationName === 'none' && css.transitionDuration === '0s';
       }),
     };
-  })()`), {one: 1, at: true, motion: 'rail', animated: true, still: true},
-  'the call in flight is the one thing that moves, and nothing in the sidebar does');
+  })()`), {one: 1, at: true, motion: 'shine', animated: true, still: true},
+  'the call in flight shines on its head, and nothing in the sidebar moves');
+
+  // A person who asked for no motion gets the same row standing still: the
+  // window that would cross it is gone, and its words keep the colour they
+  // rest in rather than the transparent one a frozen shine leaves.
+  await mobile.media([{name:'prefers-reduced-motion', value:'reduce'}]);
+  assert.deepEqual(await mobile.js(`(() => {
+    const mark = document.querySelector('[data-motion]');
+    const head = mark.querySelector(':scope > details > summary .head');
+    const css = getComputedStyle(head);
+    return {motion: mark.dataset.motion, animation: css.animationName, ink: css.color !== 'rgba(0, 0, 0, 0)'};
+  })()`), {motion: 'shine', animation: 'none', ink: true},
+  'with motion off the work in flight stands still, in the colour it rests in');
+  await mobile.media([]);
   await mobile.js(`(() => {
     const transcript = document.getElementById('transcript');
     transcript.scrollTop = 80;
@@ -1561,12 +1574,15 @@ try {
     // A thumb, for the strip that captures the pointer: the drag it holds is
     // the browser's own touch, and its capture the browser's too.
     const emulate = enabled => call('Emulation.setTouchEmulationEnabled',{enabled,maxTouchPoints:5},sessionId);
+    // What the person's own settings say of the page: prefers-reduced-motion,
+    // as the sheets ask it.
+    const media = features => call('Emulation.setEmulatedMedia',{features},sessionId);
     // The window is the emulated one, so a resize is the device's own metrics.
     const resize = async (width, height) => {
       await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile},sessionId);
       await js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
     };
-    return {js,wait,click,press,touch,pointer,resize,emulate,sessionId,type:text=>call('Input.insertText',{text},sessionId),close:()=>call('Target.closeTarget',{targetId})};
+    return {js,wait,click,press,touch,pointer,resize,emulate,media,sessionId,type:text=>call('Input.insertText',{text},sessionId),close:()=>call('Target.closeTarget',{targetId})};
   };
   const {first} = await exercise({
     direct:() => page(address,false), viaProxy:() => page(`http://127.0.0.1:${proxy}/workspace/`,true),
@@ -1808,8 +1824,8 @@ try {
       off: chip.querySelector('[data-detach]') !== null,
       detach: document.getElementById('draft').value,
     };
-  })()`), {shown: true, name: 'fixture note.txt', size: '23 B', off: true, detach: ''},
-  'a file picked on the device is a chip with its name, its size and a way off');
+  })()`), {shown: true, name: 'fixture-note.txt', size: '23 B', off: true, detach: ''},
+  'a file picked on the device is a chip with the name it is stored and sent under, its size and a way off');
   await wide.click('#attachments .attachment [data-detach]');
   await wide.wait(`document.querySelectorAll('#attachments .attachment').length === 0`);
   assert.equal(await wide.js(`document.getElementById('attachments').hidden`), true,
