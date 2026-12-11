@@ -1,24 +1,41 @@
-//! Feedback uses the surface's clock, not elapsed wall time.
+//! What the person is told in passing: it stands on the border of the draft
+//! for a moment, takes no row of the history, and is kept to be read again.
 use super::*;
+use lh_front::width::columns;
 
-/// Read the screen at a chosen instant without advancing any other state.
-fn shown(app: &mut App, now_ms: u64) -> String {
-    app.screen(now_ms)
-        .lines
+/// Every row of the screen at `now_ms`, without what trails them.
+fn screen(app: &mut App, now_ms: u64) -> Vec<String> {
+    let lines = app.screen(now_ms).lines;
+
+    lines
         .iter()
-        .map(Line::text)
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|line| line.text().trim_end().to_owned())
+        .collect()
 }
 
-/// Give the app a refusal not associated with a history request.
-fn failed(app: &mut App, now_ms: u64) {
+/// The whole screen at `now_ms`.
+fn shown(app: &mut App, now_ms: u64) -> String {
+    screen(app, now_ms).join("\n")
+}
+
+/// The draft's border at `now_ms`: the row over the draft's one empty row.
+fn said(app: &mut App, now_ms: u64) -> String {
+    let rows = screen(app, now_ms);
+
+    assert_eq!(rows.last().map(String::as_str), Some(""), "an empty draft");
+
+    rows[rows.len() - 2].clone()
+}
+
+/// A refusal not associated with anything this client asked: the person is
+/// told `summary`.
+fn refused(app: &mut App, summary: &str, now_ms: u64) {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
             error: lh_session::protocol::WireError {
                 code: "Error".into(),
-                summary: "cannot do that".into(),
+                summary: summary.into(),
                 detail: None,
             },
         }),
@@ -26,21 +43,67 @@ fn failed(app: &mut App, now_ms: u64) {
     );
 }
 
-/// Repaints and unrelated occurrences leave the original six-second deadline alone.
-#[test]
-fn feedback_expires_exactly_six_seconds_after_the_occurrence() {
+/// A session whose history fills more than a row.
+fn worked() -> App {
     let mut app = following();
-    failed(&mut app, 1_700);
+    let records = [
+        started(1),
+        user("what the border says"),
+        answer(
+            "a notice stands on the border of the draft, and no row of\nthe history is spent on it",
+        ),
+        done(1),
+    ];
 
-    assert_eq!(app.due(1_700), Some(7_700));
-    assert!(shown(&mut app, 2_000).contains("cannot do that"));
-    app.handle(
-        Occurrence::Resize {
-            width: 60,
-            height: 18,
-        },
-        3_000,
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    app
+}
+
+/// The border is one row, and the history keeps every row it had: what is
+/// said in passing costs no line of what was said and done.
+#[test]
+fn a_notice_takes_no_row_of_the_history() {
+    let mut app = worked();
+    let before = screen(&mut app, 0);
+    let border_at = before.len() - 2;
+
+    refused(&mut app, "cannot do that", 1_000);
+    let after = screen(&mut app, 1_000);
+
+    assert_eq!(before.len(), after.len(), "{after:?}");
+    assert_eq!(before[..border_at], after[..border_at], "{after:?}");
+    assert!(
+        after[border_at].contains("cannot do that"),
+        "the notice stands on the border: {:?}",
+        after[border_at]
     );
+    assert!(!before[border_at].contains("cannot do that"));
+}
+
+/// The border says the notice where it said what the session runs on, and
+/// says that again once the notice's three seconds are over.
+#[test]
+fn the_border_says_a_notice_for_three_seconds_and_then_the_session_again() {
+    let mut app = following();
+    let calm = said(&mut app, 0);
+
+    refused(&mut app, "cannot do that", 1_000);
+
+    assert!(said(&mut app, 1_000).contains("cannot do that"));
+    assert!(said(&mut app, 3_999).contains("cannot do that"));
+    assert_eq!(said(&mut app, 4_000), calm);
+    assert_eq!(app.due(4_000), None);
+}
+
+/// An occurrence that comes at the deadline retires the notice before the
+/// next screen is asked for.
+#[test]
+fn a_notice_is_retired_by_an_occurrence_at_its_deadline() {
+    let mut app = following();
+    refused(&mut app, "cannot do that", 1_000);
     app.handle(
         event(Event::Status {
             status: None,
@@ -48,31 +111,29 @@ fn feedback_expires_exactly_six_seconds_after_the_occurrence() {
         }),
         4_000,
     );
-    assert_eq!(app.due(4_000), Some(7_700));
-    assert!(shown(&mut app, 7_699).contains("cannot do that"));
-    assert!(!shown(&mut app, 7_700).contains("cannot do that"));
-    assert_eq!(app.due(7_700), None);
+
+    assert_eq!(app.due(4_000), None);
+    assert!(!shown(&mut app, 4_000).contains("cannot do that"));
 }
 
-/// Repeating the same refusal is new feedback, not the old notice's clock.
+/// Repeating the same refusal is a new notice, with its own three seconds.
 #[test]
-fn identical_feedback_restarts_its_deadline_without_needing_a_repaint() {
+fn identical_notices_restart_their_deadline() {
     let mut app = following();
-    failed(&mut app, 1_000);
-    failed(&mut app, 5_000);
+    refused(&mut app, "cannot do that", 1_000);
+    refused(&mut app, "cannot do that", 3_000);
 
-    assert_eq!(app.due(5_000), Some(11_000));
-    assert!(shown(&mut app, 7_000).contains("cannot do that"));
-    assert!(!shown(&mut app, 11_000).contains("cannot do that"));
-    assert_eq!(app.due(11_000), None);
+    assert_eq!(app.due(3_000), Some(6_000));
+    assert!(shown(&mut app, 5_000).contains("cannot do that"));
+    assert!(!shown(&mut app, 6_000).contains("cannot do that"));
 }
 
-/// Input dismisses feedback immediately and cancels its scheduled repaint.
+/// Input takes the notice away before its time, and its deadline with it.
 #[test]
-fn a_key_or_paste_clears_feedback_before_its_deadline() {
+fn a_key_or_a_paste_retires_a_notice_before_its_deadline() {
     for occurrence in [Occurrence::Key(char('x')), Occurrence::Paste("x".into())] {
         let mut app = following();
-        failed(&mut app, 1_000);
+        refused(&mut app, "cannot do that", 1_000);
 
         assert!(app.handle(occurrence, 1_001).is_empty());
         assert!(!shown(&mut app, 1_001).contains("cannot do that"));
@@ -80,102 +141,92 @@ fn a_key_or_paste_clears_feedback_before_its_deadline() {
     }
 }
 
-/// Keyboard feedback is timed just like feedback from the owner.
+/// A connection that went says so on the border, and goes on saying it:
+/// it is not a notice with a deadline. A notice that comes stands over it
+/// for its three seconds, and then it is said again.
 #[test]
-fn the_zoom_notice_uses_the_key_occurrences_clock() {
-    let mut app = following();
-    assert!(asked(app.handle(Occurrence::Key(control('t')), 250)).is_empty());
-
-    assert_eq!(app.due(250), Some(6_250));
-    assert!(shown(&mut app, 6_249).contains("steps: a line for each call"));
-    assert!(!shown(&mut app, 6_250).contains("steps: a line for each call"));
-    assert_eq!(app.due(6_250), None);
-}
-
-/// The next repaint is whichever happens first: a status tick or feedback expiring.
-#[test]
-fn feedback_and_live_status_share_the_earliest_repaint_deadline() {
-    let mut app = following();
-    status(&mut app, Phase::Thinking, None);
-    failed(&mut app, 1);
-
-    assert_eq!(app.due(1), Some(75));
-    assert_eq!(app.due(6_000), Some(6_001));
-    assert!(shown(&mut app, 6_000).contains("cannot do that"));
-    assert!(!shown(&mut app, 6_001).contains("cannot do that"));
-    assert_eq!(app.due(6_001), Some(6_075));
-}
-
-#[test]
-fn losing_the_connection_replaces_stale_feedback() {
-    let mut app = following();
-    failed(&mut app, 100);
-    app.handle(Occurrence::Lost(None), 200);
-
-    let screen = shown(&mut app, 200);
-    assert!(screen.contains("the connection to lh is gone"));
-    assert!(!screen.contains("cannot do that"));
-}
-
-/// A lost connection is said for as long as it lasts; feedback shows over it and leaves.
-#[test]
-fn a_lost_connection_is_said_until_it_is_found_again() {
+fn a_lost_connection_stays_on_the_border_under_a_notice() {
     let mut app = following();
     app.handle(Occurrence::Lost(None), 200);
-    assert!(shown(&mut app, u64::MAX).contains("the connection to lh is gone"));
+    assert!(
+        said(&mut app, 1_000_000).contains("the connection to lh is gone"),
+        "a problem that is not resolved does not expire"
+    );
 
-    failed(&mut app, 300);
-    assert!(!shown(&mut app, 300).contains("the connection to lh is gone"));
-    assert!(shown(&mut app, 300 + 6_000).contains("the connection to lh is gone"));
+    refused(&mut app, "cannot do that", 300);
+    let overridden = said(&mut app, 300);
+    assert!(overridden.contains("cannot do that"), "{overridden}");
+    assert!(!overridden.contains("connection"), "{overridden}");
+
+    assert!(said(&mut app, 3_300).contains("the connection to lh is gone"));
 
     app.handle(Occurrence::Found, 7_000);
     assert!(!shown(&mut app, 7_000).contains("connection"));
 }
 
-/// Expiration also happens while a menu, rather than history, is being painted.
+/// The log keeps the twenty last said, and no more: what was said before
+/// them is gone, and the newest is among what is read.
 #[test]
-fn feedback_expires_behind_an_open_menu() {
-    let mut app = following();
-    app.handle(Occurrence::Key(char('/')), 0);
-    failed(&mut app, 1_000);
-    assert_eq!(app.focus(), Focus::Menu);
+fn the_log_keeps_the_last_twenty_notices() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 40).unwrap();
+    app.open();
+    app.handle(head(0), 0);
 
-    shown(&mut app, 7_000);
-    assert_eq!(app.due(7_000), None);
-}
+    for n in 1_u64..=25 {
+        refused(&mut app, &format!("refused {n:02}"), n * 10);
+    }
 
-/// Behind a menu, feedback stands over the border of its query, as it does
-/// over the draft's, and the list gives it a row.
-#[test]
-fn feedback_behind_a_menu_stands_over_the_border() {
-    let mut app = following();
-    app.handle(Occurrence::Key(char('/')), 0);
-    failed(&mut app, 1_000);
+    press(&mut app, control('p'));
+    kind(&mut app, "help");
+    enter(&mut app);
+    kind(&mut app, "refused");
 
-    let screen = shown(&mut app, 2_000);
-    let rows: Vec<&str> = screen.lines().collect();
-    let notice = rows
-        .iter()
-        .rposition(|row| *row == "cannot do that")
-        .unwrap();
-
-    assert_eq!(notice, rows.len() - 2, "{screen}");
-    assert!(rows[rows.len() - 1].starts_with("─ commands "), "{screen}");
-}
-
-/// An occurrence can retire expired feedback before the next screen is requested.
-#[test]
-fn handling_an_occurrence_at_the_deadline_retires_feedback() {
-    let mut app = following();
-    failed(&mut app, 1_000);
-    app.handle(
-        event(Event::Status {
-            status: None,
-            runtime: Default::default(),
-        }),
-        7_000,
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 20, "{rows:?}");
+    for gone in 1..=5 {
+        let gone = format!("refused {gone:02}");
+        assert!(
+            !rows.iter().any(|row| row.contains(&gone)),
+            "{gone} is not kept: {rows:?}"
+        );
+    }
+    assert!(
+        rows.iter().any(|row| row.contains("refused 25")),
+        "{rows:?}"
     );
+}
 
-    assert_eq!(app.due(7_000), None);
-    assert!(!shown(&mut app, 7_000).contains("cannot do that"));
+/// A notice too long for its room ends in a mark, and the log holds the
+/// whole of it for a screen wide enough to say it.
+#[test]
+fn a_narrow_border_cuts_a_long_notice_and_the_log_keeps_it_whole() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 30, 18).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    let long = "not sent: the answer is longer than the border of the draft";
+
+    refused(&mut app, long, 1_000);
+    let cut = said(&mut app, 1_000);
+
+    assert!(columns(&cut) <= 30, "{cut:?}");
+    assert!(cut.contains('…'), "a cut notice ends in a mark: {cut:?}");
+    assert!(!cut.contains(long), "{cut:?}");
+
+    app.handle(
+        Occurrence::Resize {
+            width: 120,
+            height: 20,
+        },
+        1_100,
+    );
+    press(&mut app, control('p'));
+    kind(&mut app, "help");
+    enter(&mut app);
+    kind(&mut app, "not sent");
+
+    let rows = listed(&mut app);
+    assert!(
+        rows.iter().any(|row| row.contains(long)),
+        "the whole notice is in the log: {rows:?}"
+    );
 }

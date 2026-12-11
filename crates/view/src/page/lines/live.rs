@@ -15,8 +15,6 @@ use lh_session::{client::Mirror, history::Called};
 pub enum Weight {
     /// What waits on the person's answer.
     Asked,
-    /// What the client says of what they just did.
-    Told,
     /// What went wrong.
     Wrong,
     /// What is good to know and can be done without.
