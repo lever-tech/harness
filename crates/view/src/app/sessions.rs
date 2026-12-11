@@ -540,8 +540,16 @@ impl App {
     }
 
     /// The left badge: `identity`, then what `pieces` holds that `room`
-    /// columns take whole.
-    pub(super) fn left(&self, identity: Line, waiting: usize, room: usize) -> Line {
+    /// columns take whole, then what a plan has left where any room is still
+    /// going spare. A reading is the last thing said and the first given up:
+    /// no count, and no frame, is ever spent on it.
+    pub(super) fn left(
+        &self,
+        identity: Line,
+        waiting: usize,
+        room: usize,
+        plan: Option<(Style, String)>,
+    ) -> Line {
         let mut line = identity;
         let mut room = room.saturating_sub(columns(&line.text()));
 
@@ -552,6 +560,11 @@ impl App {
                 break;
             }
             room -= width;
+            line = line.and(style, text);
+        }
+        if let Some((style, text)) = plan
+            && columns(&text) <= room
+        {
             line = line.and(style, text);
         }
 

@@ -290,6 +290,7 @@ impl Stage {
             Mail::Retire => "retire".into(),
             Mail::Close => "close".into(),
             Mail::Context { .. } => "context".into(),
+            Mail::Limits { .. } => "limits".into(),
         })
         .collect()
     }

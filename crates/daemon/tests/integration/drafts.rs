@@ -65,9 +65,21 @@ impl Owner {
 
     /// Replaces the owner with one that died: its actors are closed and its
     /// thread ends, and what is on disk is what the next one finds.
-    fn stop(self) -> Dir {
+    ///
+    /// A crash takes the actors with the process. These threads outlive the
+    /// registry that made them, and `session`'s log is theirs until they let
+    /// it go: it is waited for here, so that the next owner finds the session
+    /// as free as a crash leaves it.
+    fn stop(self, session: &str) -> Dir {
         self.inbox.send(Post::Close).ok().unwrap();
         self.owner.join().expect("the owner ended");
+
+        let dir = lh_host::file::Directory::open(&self.dir.0.path().join("sessions").join(session))
+            .unwrap();
+        assert!(
+            lh_testkit::until(|| lh_daemon::log::Log::open(&dir).is_ok()),
+            "the departed owner let go of the log of {session}"
+        );
 
         self.dir
     }
@@ -112,14 +124,16 @@ impl Owner {
         });
 
         loop {
-            if matches!(
-                Self::heard(&self.down),
+            match Self::heard(&self.down) {
                 Down::Event {
                     event: Event::Head { .. },
                     ..
-                }
-            ) {
-                return;
+                } => return,
+                Down::Event {
+                    event: Event::Fault(fault),
+                    ..
+                } => panic!("the owner refused the subscribe: {fault}"),
+                _ => {}
             }
         }
     }
@@ -226,7 +240,7 @@ fn a_draft_is_kept_beside_the_session_and_is_there_after_the_owner_dies() {
 
     // The owner dies: what it held is on disk, and the next one reads it and
     // tells a client that opens the session.
-    let dir = owner.stop();
+    let dir = owner.stop(&session);
     let mut owner = Owner::new(dir);
     owner.follow(&session);
 

@@ -7,6 +7,7 @@
 mod agent;
 mod consult;
 mod freeze;
+mod limits;
 mod load;
 mod mcp;
 mod media;
@@ -84,6 +85,8 @@ struct Settings {
     servers: Arc<Servers>,
     /// Private, transient ChatGPT routing state. Never logged or persisted.
     affinity: Mutex<Option<String>>,
+    /// When the declared `limits` command last ran, by the wall.
+    limits: limits::Runs,
 }
 
 impl Settings {
@@ -177,6 +180,7 @@ impl Host {
                 servers,
                 clock,
                 affinity: Mutex::new(None),
+                limits: limits::Runs::default(),
             }),
             files,
             model_override: None,
@@ -259,6 +263,8 @@ impl Host {
             clock: old.clock.clone(),
             servers,
             affinity: Mutex::new(None),
+            // The provider may be another: its interval begins again.
+            limits: limits::Runs::default(),
         }));
     }
     /// Gives asynchronous child calls the registry that owns this session.

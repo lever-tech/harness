@@ -316,6 +316,70 @@ fn stopped_by(signal: libc::c_int) {
     assert_eq!(worker.finish().len(), 1);
 }
 
+/// A client that only goes on with a session holds no prompt of its own, and
+/// an id of none: what a signal ends is the turn it went on with, which the
+/// session stops, and with it the children that turn began.
+#[test]
+fn a_continue_client_stops_the_turn_it_went_on_with_and_its_children() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let wait = "sh -c 'printf $$ > grandchild; exec sleep 60'";
+    let refused = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let lead = Peer::start(vec![refused, calling("wait", wait)]);
+    let worker = Peer::start(vec![]);
+    team(dir, (&lead, &worker), (json!({}), json!({})));
+
+    // The session's first turn ends unfinished: the model refused it, and
+    // that is a turn a client can go on with.
+    let first = run(dir, "first");
+    assert!(!first.status.success());
+
+    // The next client goes on with the session and sends no prompt: its
+    // request is the `Continue`, which names no prompt of its own.
+    let mut command = lh(dir);
+    command.args([
+        "run",
+        "--config",
+        "config",
+        "--session",
+        "./session",
+        "--continue",
+    ]);
+    let mut client = command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut pid = None;
+    let started = lh_testkit::until(|| {
+        pid = fs::read_to_string(dir.join("grandchild"))
+            .ok()
+            .and_then(|text| text.trim().parse::<libc::pid_t>().ok());
+        pid.is_some()
+    });
+    assert!(started, "the turn's command never started");
+    let pid = pid.unwrap();
+
+    // Ctrl-C mid-turn, and the turn the client went on with ends with the
+    // command it began.
+    // SAFETY: the child is not reaped, so its PID is still this fixture's.
+    assert_eq!(unsafe { libc::kill(client.id() as libc::pid_t, libc::SIGINT) }, 0);
+    assert_eq!(exited(&mut client), Some(130));
+    assert!(gone(pid), "the command outlived the turn it was begun by");
+
+    // The turn's own end is the session's: it is written after the client
+    // goes, so it is waited for on the log.
+    let log = crate::command::session(dir).join("log.jsonl");
+    let mut last = Value::Null;
+    lh_testkit::until(|| {
+        last = records(&log).last().cloned().unwrap_or_default();
+        last["type"] == "done"
+    });
+    assert_eq!([&last["type"], &last["outcome"]], ["done", "cancelled"]);
+    assert_eq!(lead.finish().len(), 2, "the turn was asked for");
+}
+
 #[test]
 fn a_child_never_sees_its_own_key_or_the_parents() {
     let tmp = lh_testkit::tempdir();
