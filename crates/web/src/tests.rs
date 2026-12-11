@@ -1596,6 +1596,35 @@ fn a_page_shows_a_call_that_asks_for_a_schema() {
     );
 }
 
+/// A page's summary is one row as the terminal's is: a command longer than
+/// the row is read whole under the head that clipped it.
+#[test]
+fn a_page_reads_a_clipped_request_whole_under_its_head() {
+    let command = format!("printf '{}'", "past-the-one-row-a-page-keeps-".repeat(8));
+    let mut page = page([started(1)]);
+    page.down(&record(
+        2,
+        called_with("a", "shell", &json!({"command": command}).to_string()),
+    ));
+    let answer = page.down(&record(
+        3,
+        record_of(json!({"type": "message", "message": {
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "model saw this",
+            "result": {"status": "exited", "exit_code": 0},
+        }})),
+    ));
+
+    let call = block(&answer, "2:call0");
+    let head = call["head"].as_str().expect("a head");
+
+    // The head is the one row, clipped where it ends, and nothing of the
+    // command is left out of what stands under it.
+    assert!(head.len() < command.len(), "{head:?}");
+    assert_eq!(call["text"], format!("request · {command}\nmodel saw this"));
+}
+
 /// How a block went is a fact of the log, not of its words: a call that
 /// ended other than cleanly and the turn it ended are faults, and a call
 /// the owner says waits for the person is an ask. Neither is read off the
