@@ -1501,10 +1501,11 @@ fn a_file_taken_up_again_drops_what_the_last_one_said() {
     actor.deliver(reading(vec![window(0.37, None)]), now(1_000));
     assert!(plans(&events).last().is_some_and(|plan| plan.is_some()));
 
-    // The same provider, another file: what it said is not said again until
-    // its next request says it.
+    // The file read again with a provider that declares no `limits`: the
+    // change a reload sends, and not one thing it said before is this file's
+    // to say. The next request reads afresh.
     let change = SettingsChange {
-        profile: Some("other".into()),
+        config: Some(config()),
         ..SettingsChange::default()
     };
     actor.deliver(
@@ -1514,6 +1515,21 @@ fn a_file_taken_up_again_drops_what_the_last_one_said() {
         now(2_000),
     );
     assert!(std::mem::take(&mut actor.workers().asked).contains(&Asked::Adopt));
+    assert!(plans(&events).last().is_some_and(|plan| plan.is_none()));
+
+    // Another profile, and the same: what a provider said is not another's.
+    actor.deliver(reading(vec![window(0.37, None)]), now(3_000));
+    assert!(plans(&events).last().is_some_and(|plan| plan.is_some()));
+    let change = SettingsChange {
+        profile: Some("other".into()),
+        ..SettingsChange::default()
+    };
+    actor.deliver(
+        Mail::Input(Input::Settings {
+            change: Box::new(change),
+        }),
+        now(4_000),
+    );
     assert!(plans(&events).last().is_some_and(|plan| plan.is_none()));
     drop(dir);
 }
