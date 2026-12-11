@@ -43,11 +43,17 @@ pub enum Style {
     /// Where the person is: the block or the menu row under the cursor, and
     /// a floating piece such as the way back from a scroll.
     Selection,
+    /// The words of a header work is still going in leaves behind while the
+    /// shine sweeps over them: its base, an edge either side of its crown,
+    /// and the crown.
+    ShineBase,
+    ShineEdge,
+    ShineCore,
 }
 
 impl Style {
     /// The roles a theme names, each with its name there.
-    pub const ROLES: [(Self, &'static str); 15] = [
+    pub const ROLES: [(Self, &'static str); 18] = [
         (Self::Text, "text"),
         (Self::Prompt, "prompt"),
         (Self::Paper, "paper"),
@@ -63,6 +69,9 @@ impl Style {
         (Self::Notice, "notice"),
         (Self::Fault, "fault"),
         (Self::Selection, "selection"),
+        (Self::ShineBase, "shine_base"),
+        (Self::ShineEdge, "shine_edge"),
+        (Self::ShineCore, "shine_core"),
     ];
 }
 
@@ -415,9 +424,9 @@ impl Line {
 
         row.map(|row| (row.index, from..to))
     }
-    /// The same row with `from_col..to_col` on the selection ground, split at
-    /// display cluster seams so no cluster is ever halved.
-    pub fn selected(&self, from_col: usize, to_col: usize) -> Line {
+    /// The same row with `from_col..to_col` in `style`, split at display
+    /// cluster seams so no cluster is ever halved.
+    pub fn restyle(&self, from_col: usize, to_col: usize, style: Style) -> Line {
         if from_col >= to_col {
             return self.clone();
         }
@@ -440,7 +449,7 @@ impl Line {
                 if at < low {
                     spans.push(span.part(0, low - at, span.style));
                 }
-                spans.push(span.part(low - at, high - at, Style::Selection));
+                spans.push(span.part(low - at, high - at, style));
                 if high < end {
                     spans.push(span.part(high - at, end - at, span.style));
                 }
@@ -453,6 +462,10 @@ impl Line {
             paper: self.paper,
             dim: self.dim,
         }
+    }
+    /// The same row with `from_col..to_col` on the selection ground.
+    pub fn selected(&self, from_col: usize, to_col: usize) -> Line {
+        self.restyle(from_col, to_col, Style::Selection)
     }
     /// Full-layout callers collect every start. Viewport and copy callers
     /// keep sparse source/selected-row geometry through `wrap_range` below.
