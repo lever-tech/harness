@@ -167,6 +167,7 @@ pub(super) fn idle(mark: u64) -> Report {
             profile: "reviewer".into(),
             ..Glance::default()
         },
+        attended: true,
         context_tokens: None,
         context_used: None,
         phase: None,

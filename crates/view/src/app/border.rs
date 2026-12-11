@@ -58,11 +58,23 @@ impl App {
     fn parts(&self, waiting: usize, width: usize) -> (Line, Line) {
         let identity = self.identity();
         let right = self.right(&identity, width);
+        let left = self.left(identity, waiting, left_room(width, &right));
 
-        (
-            self.left(identity, waiting, left_room(width, &right)),
-            right,
-        )
+        // The status slot speaks over the right, in the room the right had
+        // and the left gave up: nothing of the left changes for it, and no
+        // row of the history is spent on it.
+        let right = match self.saying() {
+            Some((severity, text)) => severity.line(text, self.slot_room(width, &left)),
+            None => right,
+        };
+
+        (left, right)
+    }
+
+    /// The columns the status slot has beside `left`: one of them is the
+    /// rule that stands between the two sides where both are said.
+    fn slot_room(&self, width: usize, left: &Line) -> usize {
+        width.saturating_sub(columns(&left.text()) + 1)
     }
 
     /// What the border says at its right: phase and what the session runs on

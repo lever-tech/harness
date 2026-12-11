@@ -85,11 +85,11 @@ impl App {
     pub(super) fn attach_path(&mut self, path: String, intents: &mut Vec<Intent>) {
         let path = unescape_path(path.trim());
         if path.is_empty() {
-            self.tell("not attached: give a file path".into());
+            self.tell_problem("not attached: give a file path".into());
             return;
         }
         if self.lost.is_some() {
-            self.tell("not attached: there is no connection to lh yet".into());
+            self.tell_problem("not attached: there is no connection to lh yet".into());
             return;
         }
         let session = self.view.session.clone();
@@ -98,7 +98,7 @@ impl App {
             .count(&session)
             .saturating_add(self.local_reads.file_count(&session));
         if total >= FILES_LIMIT {
-            self.tell(format!("at most {FILES_LIMIT} files can be attached"));
+            self.tell_problem(format!("at most {FILES_LIMIT} files can be attached"));
             return;
         }
         let Some(id) = self.local_reads.start(session.clone(), ReadKind::File) else {
@@ -149,7 +149,7 @@ impl App {
                 self.tell("clipboard is empty".into());
             }
             ClipboardOutcome::Error(why) => {
-                self.tell(why);
+                self.tell_problem(why);
             }
             ClipboardOutcome::Media { ext, data } => {
                 self.clip_seq = self.clip_seq.saturating_add(1);
@@ -176,7 +176,7 @@ impl App {
         }
         match result {
             Ok(file) => self.send_upload(session, file.name, file.data, note, intents),
-            Err(why) => self.tell(why),
+            Err(why) => self.tell_problem(why),
         }
     }
 
@@ -200,11 +200,11 @@ impl App {
         intents: &mut Vec<Intent>,
     ) {
         if self.lost.is_some() {
-            self.tell("not attached: there is no connection to lh yet".into());
+            self.tell_problem("not attached: there is no connection to lh yet".into());
             return;
         }
         if self.orphan && session == self.view.session {
-            self.tell("not attached: the session is gone".into());
+            self.tell_problem("not attached: the session is gone".into());
             return;
         }
         self.tag += 1;
@@ -214,7 +214,7 @@ impl App {
             .start_upload(tag, session.clone(), name.clone())
             .is_err()
         {
-            self.tell(format!("at most {FILES_LIMIT} files can be attached"));
+            self.tell_problem(format!("at most {FILES_LIMIT} files can be attached"));
             return;
         }
         if let Some(note) = note {
@@ -251,9 +251,9 @@ impl App {
         };
         let why = crate::error_words(error);
         if pending.session == self.view.session {
-            self.tell(format!("{}: {why}", pending.name));
+            self.tell_problem(format!("{}: {why}", pending.name));
         } else {
-            self.tell(format!(
+            self.tell_problem(format!(
                 "{}: {}: {why}",
                 self.label(&pending.session),
                 pending.name

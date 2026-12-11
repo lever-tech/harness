@@ -6,7 +6,7 @@ use super::{
     media_parts, thinking, typed_event,
 };
 use crate::{
-    conversation::{self, Call, CallKind, Function, Message, Replay, Role},
+    conversation::{self, Call, CallKind, Function, Message, Prompt, Replay, Role},
     json::{self, field, text},
     usage::Usage,
 };
@@ -428,6 +428,14 @@ pub(crate) fn request(
                 let text = message.content.as_deref().unwrap_or_default();
                 let files = message.files.iter().map(|file| (String::new(), file));
                 Some(json!({"role":"user","content":blocks(text, files, urls)}))
+            }
+            // Anthropic requires the first message to use the `user` role.
+            // A compaction checkpoint is plain text with no tool calls or
+            // provider state, so send it as `user`.
+            Role::Assistant if message.prompt == Some(Prompt::Checkpoint) => {
+                let text = message.content.as_deref().unwrap_or_default();
+                let content = blocks(text, std::iter::empty(), urls);
+                (!content.is_empty()).then(|| json!({"role":"user","content":content}))
             }
             Role::Assistant => assistant(message, &prefix, &mut unsent, digest)?,
             Role::Tool => {
