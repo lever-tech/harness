@@ -960,11 +960,12 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
 
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
-        ["thinking · hm ⠋"]
+        ["thinking · hm"]
     );
+    // A frame moves the shine across the words and never the words.
     assert_eq!(
-        words(Lines::new(&mirror, &env).at(125).head(&Key::Thinking, 40)),
-        ["thinking · hm ⠙"]
+        words(Lines::new(&mirror, &env).at(75).head(&Key::Thinking, 40)),
+        ["thinking · hm"]
     );
 
     mirror.apply(
@@ -1066,15 +1067,12 @@ fn only_the_call_a_decision_let_run_shows_work_still_going() {
     assert_eq!(rows(replied(), Some(working())), ["2 calls", "ls", "pwd"]);
 
     // The first is decided: it runs, and only its row and its list turn.
-    assert_eq!(
-        rows(decided(), Some(working())),
-        ["2 calls ⠋", "ls ⠋", "pwd"]
-    );
+    assert_eq!(rows(decided(), Some(working())), ["2 calls", "ls", "pwd"]);
 
     // Its result lets the next be decided: the mark moves with the run.
     let next = || [decided(), vec![clean("a"), ruled("b", "allow", None)]].concat();
 
-    assert_eq!(rows(next(), Some(working())), ["2 calls ⠋", "ls", "pwd ⠋"]);
+    assert_eq!(rows(next(), Some(working())), ["2 calls", "ls", "pwd"]);
 
     // The last result is here: the list owes nothing, and nothing turns.
     assert_eq!(
@@ -1122,7 +1120,7 @@ fn an_ask_turns_only_once_the_person_allows_it() {
 
     assert_eq!(
         words(Lines::new(&allowed, &env).at(0).head(&key, 40)),
-        ["ls ⠋"]
+        ["ls"]
     );
 }
 
@@ -1499,4 +1497,127 @@ fn open_multiline_agent_send_keeps_attach_and_store_on_the_header_line() {
     assert_eq!(body[0], "request · review (fast) < \"diff\"");
     assert_eq!(body[1], "first line");
     assert_eq!(body[2], "second line");
+}
+
+/// The display columns `line` draws in `style`.
+fn styled_at(line: &Line, style: Style) -> Vec<usize> {
+    let mut at = 0;
+    let mut covered = Vec::new();
+
+    for span in &line.spans {
+        let cells = columns(&span.text);
+        if span.style == style {
+            covered.extend(at..at + cells);
+        }
+        at += cells;
+    }
+    covered
+}
+
+/// Whether the shine owns every word of `line`.
+fn shines(line: &Line) -> bool {
+    line.spans.iter().all(|span| {
+        matches!(
+            span.style,
+            Style::ShineBase | Style::ShineEdge | Style::ShineCore
+        )
+    })
+}
+
+/// The columns a window whose crown stands at `crown` covers with its edge:
+/// two either side of it that the row `cells` wide has.
+fn edges(crown: usize, cells: usize) -> Vec<usize> {
+    [crown - 2, crown - 1, crown + 1, crown + 2]
+        .into_iter()
+        .filter(|at| *at < cells)
+        .collect()
+}
+
+/// Work still going shines across the header's words rather than beside them:
+/// no glyph is added to them, no cell either, and the window is somewhere else
+/// half a sweep on. Its crown is one cell, an edge two either side of it, and
+/// the words it leaves are the base it comes back to.
+#[test]
+fn a_running_headers_words_shine_and_the_window_moves() {
+    let mut mirror = mirror(vec![started(1), user("go")]);
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Status {
+            status: Some(lh_core::status::Status {
+                phase: lh_core::status::Phase::Thinking,
+                ..working()
+            }),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
+    let env = Env::default();
+    let at = |now_ms: u64| Lines::new(&mirror, &env).at(now_ms).head(&Key::Thinking, 40);
+
+    let (start, half, whole) = (at(0), at(1_200), at(2_400));
+    let row = &start[0];
+
+    // The words of a shining header are the words of a settled one: the mark
+    // costs no cell, and it is no frame of an animation standing beside them.
+    assert_eq!(words(start.clone()), ["thinking · hm"]);
+    assert_eq!(words(half.clone()), ["thinking · hm"]);
+    assert_eq!(columns(&row.text()), 13);
+
+    // The window begins on the left, is half a sweep along at 1.2 s, and a
+    // whole period puts it back where it started.
+    assert_eq!(styled_at(row, Style::ShineCore), [2]);
+    assert_eq!(styled_at(&half[0], Style::ShineCore), [11]);
+    assert_eq!(styled_at(&whole[0], Style::ShineCore), [2]);
+
+    // Its edge is the two columns either side of the crown, and everything
+    // the window leaves is the base the words keep while the work goes.
+    assert_eq!(styled_at(row, Style::ShineEdge), edges(2, 13));
+    assert_eq!(styled_at(&half[0], Style::ShineEdge), edges(11, 13));
+    assert!(shines(row) && shines(&half[0]));
+
+    // Only the header's first row wears it.
+    let body = Lines::new(&mirror, &env).at(0).body(&Key::Thinking, 40);
+    assert!(!body.iter().any(shines));
+}
+
+/// A block whose work is done wears no shine: its header is the words it was
+/// written as.
+#[test]
+fn a_block_whose_work_is_done_wears_no_shine() {
+    let env = Env::default();
+    let records = || {
+        vec![
+            started(1),
+            user("go"),
+            call("shell", json!({"command": "ls"})),
+            ruled("a", "allow", None),
+        ]
+    };
+    let key = node(2, Part::Call(0));
+
+    // Allowed, the call runs, and its header shines.
+    let mut running = mirror(records());
+    running.status = Some(working());
+    assert!(Lines::new(&running, &env).active(&key));
+    assert!(shines(&Lines::new(&running, &env).at(0).head(&key, 40)[0]));
+
+    // Its result is here: the row says what it did, and says it the same on
+    // any frame, with no shine left on it.
+    let mut done = mirror([records(), vec![result("a")]].concat());
+    done.status = Some(working());
+    let settled = |now_ms: u64| words(Lines::new(&done, &env).at(now_ms).head(&key, 40));
+    let row = &Lines::new(&done, &env).at(0).head(&key, 40)[0];
+
+    assert!(!Lines::new(&done, &env).active(&key));
+    assert_eq!(settled(0), settled(1_200));
+    assert!(settled(0)[0].ends_with("exited"));
+    assert!(!shines(row));
+    assert!(row.spans.iter().any(|span| span.style == Style::Muted));
 }

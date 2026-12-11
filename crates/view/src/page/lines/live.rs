@@ -1,6 +1,6 @@
 //! Pending consent and faults for the header, and phase for the border.
 use super::{calls, format};
-use crate::spinner;
+use crate::shine;
 use lh_core::{
     conversation::Call,
     status::{Phase, Status},
@@ -238,7 +238,7 @@ impl<'a> Live<'a> {
         )
     }
 
-    /// The phase in the composer border: the word alone, since the frames are
+    /// The phase in the composer border: the word alone, since the shine is
     /// the transcript's and the border spends no cell on an animation.
     /// Approval already has its own controls.
     pub fn phase(&self, now_ms: u64) -> Option<String> {
@@ -261,7 +261,7 @@ impl<'a> Live<'a> {
             return None;
         }
         if phase_active(status.phase) {
-            return spinner::due(now_ms);
+            return shine::due(now_ms);
         }
 
         let delta = now_ms.saturating_sub(self.at_ms);
@@ -305,7 +305,7 @@ pub fn phase_label(phase: Phase) -> &'static str {
     }
 }
 
-/// Whether `phase` represents active ongoing work (animates a spinner).
+/// Whether `phase` represents active ongoing work (animates the shine).
 pub fn phase_active(phase: Phase) -> bool {
     !matches!(
         phase,

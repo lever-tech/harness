@@ -448,7 +448,7 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
     let call = node(2, Part::Call(1));
 
     // Nothing is owed while the owner reports no phase.
-    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
+    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 75));
 
     mirror.apply(
         Event::Status {
@@ -460,7 +460,7 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
         0,
     );
 
-    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
+    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 75));
 
     let allowed = serde_json::from_value(ruled("b", "allow", None)).unwrap();
     mirror.apply(
@@ -475,9 +475,9 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
 
     // The authorized call and its list turn; the undecided call did not.
     let slack = stamp_at(&mirror, call, 0).unwrap();
-    assert_ne!(Some(slack), stamp_at(&mirror, call, 125));
+    assert_ne!(Some(slack), stamp_at(&mirror, call, 75));
     let group = stamp_at(&mirror, node(2, Part::Work(1)), 0).unwrap();
-    assert_ne!(Some(group), stamp_at(&mirror, node(2, Part::Work(1)), 125));
+    assert_ne!(Some(group), stamp_at(&mirror, node(2, Part::Work(1)), 75));
 
     // The result is here: nothing turns, whatever the clock says.
     let said: Record = serde_json::from_value(result("b")).unwrap();
@@ -491,10 +491,10 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
         0,
     );
 
-    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
+    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 75));
     assert_eq!(
         stamp_at(&mirror, node(2, Part::Work(1)), 0),
-        stamp_at(&mirror, node(2, Part::Work(1)), 125)
+        stamp_at(&mirror, node(2, Part::Work(1)), 75)
     );
 }
 
@@ -661,7 +661,7 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call");
-    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call ⠋"]);
+    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call"]);
 
     let unnamed_stamp = stamp_at(&mirror, Key::Calling, 0).unwrap();
 
@@ -676,7 +676,7 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
 
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call · shell");
-    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell ⠋"]);
+    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell"]);
 
     mirror.apply(
         Event::Live(Live::Delta(Delta::Call(Some("mcp".into())))),
@@ -689,10 +689,7 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
 
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call · shell, mcp");
-    assert_eq!(
-        words(lines.head(&Key::Calling, 40)),
-        ["call · shell, mcp ⠋"]
-    );
+    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell, mcp"]);
 
     // Zoom::Story folds Key::Calling into the closed Work group; Steps/All keep it open.
     assert_eq!(
@@ -739,7 +736,7 @@ fn non_active_phases_stop_history_spinners() {
     assert!(Lines::new(&mirror, &env).active(&call_key));
     assert_ne!(
         stamp_at(&mirror, call_key, 0),
-        stamp_at(&mirror, call_key, 125)
+        stamp_at(&mirror, call_key, 75)
     );
 
     for phase in [
@@ -755,7 +752,7 @@ fn non_active_phases_stop_history_spinners() {
         );
         assert_eq!(
             stamp_at(&mirror, call_key, 0),
-            stamp_at(&mirror, call_key, 125)
+            stamp_at(&mirror, call_key, 75)
         );
     }
 }
@@ -787,7 +784,7 @@ fn arriving_steps_fold_counts_and_spinners_after_work_and_edit() {
 
     let work = node(2, Part::Work(1));
     let lines = Lines::new(&after_work, &env);
-    assert_eq!(words(lines.head(&work, 40)), ["3 calls ⠋"]);
+    assert_eq!(words(lines.head(&work, 40)), ["3 calls"]);
 
     // After an Edit (compaction), Zoom::Story groups [Edit, Calling] into Key::Between(edit)
     // with the arriving count and spinner, while Edit itself stays still in Zoom::Steps.
@@ -822,7 +819,7 @@ fn arriving_steps_fold_counts_and_spinners_after_work_and_edit() {
     let lines = Lines::new(&after_edit, &env);
     assert!(!lines.active(&Key::Node(edit_id)));
     assert!(lines.active(&between));
-    assert_eq!(words(lines.head(&between, 40)), ["1 call · 1 compaction ⠋"]);
+    assert_eq!(words(lines.head(&between, 40)), ["1 call · 1 compaction"]);
 
     let story_stamp = |now_ms| {
         let whole = page::Shown::whole(&after_edit);
@@ -856,7 +853,7 @@ fn live_thinking_switches_label_to_thought_when_thinking_stops() {
     let active_stamp = stamp_at(&mirror, Key::Thinking, 0).unwrap();
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Thinking), "thinking · hm");
-    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thinking · hm ⠋"]);
+    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thinking · hm"]);
 
     // Once phase moves to Generating, label flips back to "thought" and stamp updates.
     mirror.apply(phase_status(Phase::Generating), None, 0, 0);
