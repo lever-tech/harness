@@ -1087,9 +1087,9 @@ export class TranscriptView {
   /**
    * Puts motion on the one block whose work is in progress where it shows:
    * the last running block of the page, or, where it is open, the last
-   * running block inside it, down to the one whose work is out of sight. An
-   * agent and a folded list shine through their words; a tool's command has
-   * a rail under it.
+   * running block inside it, down to the one whose work is out of sight.
+   * Whatever the block is — a call, an agent, a folded list — its words
+   * shine, so the same work looks the same whichever row it is on.
    */
   paintMotion() {
     let li = null;
@@ -1114,7 +1114,7 @@ export class TranscriptView {
     const next = entry !== null && entry.details !== null ? entry : null;
 
     if (this.moving !== null && this.moving !== next) delete this.moving.li.dataset.motion;
-    if (next !== null) next.li.dataset.motion = next.kind === 'call' ? 'rail' : 'shine';
+    if (next !== null) next.li.dataset.motion = 'shine';
 
     this.moving = next;
   }
