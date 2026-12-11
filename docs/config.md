@@ -123,8 +123,10 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
     default. `metered` is charged by the token, so a price the provider reports is a price and its
     zero against tokens spent is no price at all. `plan` is not billed per token: no dollar is
     shown for it anywhere, no estimate stands in for one, and what it spent is counted in tokens.
-    `lh stats` reads this from the file as it is now, by the endpoint a session log names, since
-    the log holds no billing: an attempt whose endpoint the file no longer names is read as
+    `lh stats` reads this from the file as it is now, since the log holds no billing: a model is
+    looked up by the endpoint it was served at and its id, so one id served by two endpoints
+    bills as each of them says, and the record that counts is the one written — in a `models`
+    map, or in place in a profile. An attempt whose endpoint the file no longer names is read as
     metered and counted apart, and `lh stats` says how many there are, because a plan's dollars
     would be fiction.
 

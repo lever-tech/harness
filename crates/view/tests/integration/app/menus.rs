@@ -1301,6 +1301,54 @@ fn stats_rows_are_short_enough_to_keep_their_aside() {
 }
 
 #[test]
+fn a_provider_the_file_no_longer_names_is_a_row_and_a_saving_says_its_class() {
+    let summary = lh_session::stats::StatsBucket {
+        key: "total".into(),
+        attempts: 10,
+        ok_attempts: 10,
+        requests: 10,
+        // Three of them met an endpoint the configuration no longer names,
+        // and nothing priced their money but a local rate.
+        unmapped: 3,
+        cache_hit_pct: 90.0,
+        cache_saved_usd: 1.0,
+        cache_saved: Some("$1.00".into()),
+        estimated_cache_saved_usd: 0.5,
+        estimated_cache_saved: Some("$0.50".into()),
+        ..lh_session::stats::StatsBucket::default()
+    };
+    let report = lh_session::stats::StatsReport {
+        group_by: lh_session::stats::GroupBy::Model,
+        range: None,
+        purpose: None,
+        logs_scanned: 1,
+        skipped_lines: 0,
+        all_time_attempts: summary.attempts,
+        summary,
+        buckets: Vec::new(),
+    };
+    let mut app = following();
+    app.handle(Occurrence::Stats(Ok(report)), 0);
+
+    let rows = listed(&mut app);
+    let row = |name: &str| {
+        rows.iter()
+            .find(|row| row.starts_with(name))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // The row the report and the page already had: a guess is said to be one.
+    let billing = row("billing");
+    assert!(billing.contains("3 attempts"), "{billing}");
+    assert!(billing.contains("provider not in the file"), "{billing}");
+    // A saving nobody priced against is said to be an estimate, and is never
+    // added to the one beside it.
+    let cache = row("cache");
+    assert!(cache.contains("$1.00 · est. $0.50"), "{cache}");
+}
+
+#[test]
 fn a_plan_row_says_what_it_used_and_never_a_dollar() {
     let summary = lh_session::stats::StatsBucket {
         key: "total".into(),

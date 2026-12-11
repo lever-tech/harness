@@ -24,6 +24,11 @@ const METERED: &str = "https://api.anthropic.com/v1/messages";
 const PLAN: &str = "https://opencode.ai/zen/v1/chat/completions";
 /// An endpoint the configuration does not name at all.
 const NAMELESS: &str = "https://example.invalid/v1/chat/completions";
+/// Two endpoints that serve one model id, and bill differently.
+const TWIN_PLAN: &str = "https://plan.invalid/v1/chat/completions";
+const TWIN_METERED: &str = "https://tokens.invalid/v1/chat/completions";
+/// An endpoint whose model is written in place in a profile.
+const IN_PLACE: &str = "https://in-place.invalid/v1/chat/completions";
 
 fn frame(model: &str, endpoint: &str, wire: Wire, ttl: Option<CacheTtl>) -> Record {
     Record::Frame(Frame {
@@ -158,6 +163,65 @@ fn state(root: &Path) -> PathBuf {
         ],
     );
     config(root);
+    state
+}
+
+/// A state whose two endpoints serve one model id, one as a plan and one by
+/// the token, and whose third is written in place in a profile rather than in
+/// any `models` map.
+fn twin_state(root: &Path) -> PathBuf {
+    let state = root.join("state/lh");
+
+    log(
+        &state,
+        "remote",
+        &[
+            header(),
+            frame("shared-model", TWIN_PLAN, Wire::ChatCompletions, None),
+            attempt(100_000, 1_000, None, Some(1.20)),
+        ],
+    );
+    log(
+        &state,
+        "local",
+        &[
+            header(),
+            frame("shared-model", TWIN_METERED, Wire::ChatCompletions, None),
+            attempt(100_000, 1_000, Some(0.10), None),
+        ],
+    );
+    log(
+        &state,
+        "in-place",
+        &[
+            header(),
+            frame("in-place-model", IN_PLACE, Wire::ChatCompletions, None),
+            attempt(50_000, 500, None, Some(0.40)),
+        ],
+    );
+    write(
+        &root.join("config.json"),
+        json!({
+            "providers": {
+                "plan": { "endpoint": TWIN_PLAN, "billing": "plan" },
+                "tokens": { "endpoint": TWIN_METERED },
+            },
+            "models": {
+                "remote": { "id": "shared-model", "provider": "providers/plan" },
+                "local": { "id": "shared-model", "provider": "providers/tokens" },
+            },
+            // The daemon reads a model written here and in no `models` map;
+            // `lh stats` reads the same record.
+            "profiles": {
+                "in-place": {
+                    "model": {
+                        "id": "in-place-model",
+                        "provider": { "endpoint": IN_PLACE, "billing": "plan" },
+                    },
+                },
+            },
+        }),
+    );
     state
 }
 
@@ -371,6 +435,86 @@ fn jsonl_writes_a_line_an_attempt_in_the_class_it_came_in() {
 }
 
 #[test]
+fn one_model_id_on_two_providers_bills_as_each_of_them_says() {
+    let root = tempdir();
+    twin_state(root.path());
+    let (out, err, code) = run(root.path(), &["--jsonl"]);
+
+    assert_eq!(code, 0, "{err}");
+    let rows: Vec<Value> = (out.lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let billing = |session: &str| {
+        let row = rows
+            .iter()
+            .find(|row| row["session_id"] == session)
+            .unwrap();
+
+        (
+            row["model"].as_str().unwrap().to_owned(),
+            row["provider"].as_str().unwrap().to_owned(),
+            row["billing"].clone(),
+            row["price"].as_str().unwrap().to_owned(),
+        )
+    };
+
+    // The same id, two endpoints: one bills by the token and one does not,
+    // and neither answer is taken from the other.
+    assert_eq!(
+        billing("remote"),
+        (
+            "shared-model".into(),
+            "plan.invalid".into(),
+            json!("plan"),
+            "included".into()
+        )
+    );
+    assert_eq!(
+        billing("local"),
+        (
+            "shared-model".into(),
+            "tokens.invalid".into(),
+            json!("metered"),
+            "reported".into()
+        )
+    );
+    // A model written in place in a profile is read as the daemon reads it.
+    assert_eq!(
+        billing("in-place"),
+        (
+            "in-place-model".into(),
+            "in-place.invalid".into(),
+            json!("plan"),
+            "included".into()
+        )
+    );
+
+    let (out, err, code) = run(root.path(), &["--json", "--group-by", "provider"]);
+
+    assert_eq!(code, 0, "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    let summary = &report["summary"];
+
+    // Nothing is unmapped, and the plan's share is counted apart from the
+    // dollars the metered endpoint spent.
+    assert_eq!(summary["unmapped"], 0, "{summary}");
+    assert_eq!(summary["plan_attempts"], 2, "{summary}");
+    assert_eq!(summary["cost"], "$0.10", "{summary}");
+    // A plan is no dollar at all, not even one a local rate guessed at: the
+    // estimate written beside its attempt is not money.
+    assert_eq!(summary["estimated"], 0, "{summary}");
+    assert_eq!(summary["estimated_cost"], Value::Null, "{summary}");
+    let plan = report["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|bucket| bucket["key"] == "plan.invalid")
+        .unwrap();
+
+    assert_eq!(plan["plan_attempts"], 1, "{plan}");
+}
+
+#[test]
 fn a_narrow_page_breaks_its_rows_rather_than_its_columns() {
     let root = tempdir();
     state(root.path());
@@ -387,4 +531,13 @@ fn a_narrow_page_breaks_its_rows_rather_than_its_columns() {
         "{out}"
     );
     assert!(out.contains("cost"), "{out}");
+
+    // Narrower than the table: the key column is cut with `…` rather than a
+    // row running past the page, and nothing at all goes past it.
+    let out = on_a_terminal(root.path(), 40);
+
+    for line in out.lines() {
+        assert!(line.chars().count() <= 40, "{line:?} in\n{out}");
+    }
+    assert!(out.lines().any(|line| line.starts_with("mod…")), "{out}");
 }

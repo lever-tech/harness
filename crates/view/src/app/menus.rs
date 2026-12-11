@@ -305,6 +305,13 @@ impl App {
         }
 
         let saved = s.cache_saved.clone().unwrap_or_else(|| "-".into());
+        // A saving on an attempt nobody priced is a local rate's through and
+        // through: it is said to be an estimate and never added to the line
+        // beside it.
+        let saved = match &s.estimated_cache_saved {
+            Some(estimated) => format!("{saved} · est. {estimated}"),
+            None => saved,
+        };
         let mut items = vec![
             item(
                 "attempts",
@@ -376,6 +383,16 @@ impl App {
                     fmt_count(s.plan_tokens)
                 ),
                 "not billed per token".into(),
+                Choice::None,
+            ));
+        }
+        // An endpoint the file no longer names is read as metered, which is
+        // only a guess: the row says how much of the money rests on it.
+        if s.unmapped > 0 {
+            items.push(item(
+                "billing",
+                &lh_session::stats::plural(s.unmapped, "attempt", "attempts"),
+                "provider not in the file".into(),
                 Choice::None,
             ));
         }

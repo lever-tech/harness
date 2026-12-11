@@ -1374,7 +1374,8 @@ impl<W: Workers> Actor<W> {
                             input_tokens: glance.usage.prompt,
                             cached_tokens: glance.usage.cached,
                             output_tokens: glance.usage.completion,
-                            cost_usd: glance.usage.money().unwrap_or_default(),
+                            cost_usd: glance.usage.cost_number(),
+                            cost: glance.usage.money().unwrap_or_default(),
                         });
                     self.workers.run(*request, self.inbox.clone());
                 }
