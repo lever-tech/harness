@@ -1364,7 +1364,7 @@ mod tests {
             grants: pair::Grants::in_state(state),
             codes: Mutex::default(),
             state: state.to_path_buf(),
-            billings: Billings::default(),
+            billings: Ok(Billings::default()),
             launch: Launch {
                 program: PathBuf::new(),
                 config: None,
