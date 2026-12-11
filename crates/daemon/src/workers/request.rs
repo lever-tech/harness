@@ -614,6 +614,78 @@ mod tests {
         assert_eq!(*host.settings.affinity.lock().unwrap(), None);
     }
 
+    /// A reply's wait fails on bytes that arrived and did not advance it, and
+    /// on nothing else: with no byte past `settled`, a clock that moved past
+    /// `STALL_S` alone does not fail a wait no byte has ended.
+    #[test]
+    fn a_reply_stalls_on_bytes_that_arrive_without_progress() {
+        let clock = Clock::test(None);
+        let client = http::Client::new(None, false, clock.clone()).unwrap();
+        let peer = lh_testkit::Peer::start(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
+        ]);
+        let flag = Flag::new(false);
+        let response = client
+            .post(
+                &peer.url,
+                http::Request {
+                    body: b"",
+                    ..http::Request::default()
+                },
+                &flag,
+            )
+            .unwrap();
+        let (back, _mailbox) = crate::actor::mailbox();
+        let mut shown = empty(Error::new("FixtureReply"));
+        let started = clock.moment();
+        let mut reply = Response {
+            response,
+            head: Head {
+                status: 200,
+                event_stream: true,
+                retry_after: None,
+                request_id: None,
+                affinity: None,
+            },
+            clock: &clock,
+            secret: None,
+            id: 1,
+            back: &back,
+            started,
+            // The reply advanced once, before any byte of the body arrived.
+            progress: Some(started),
+            receiving: None,
+            settled: 0,
+            shown: &mut shown,
+        };
+
+        // No byte has arrived since, and the wait the clock alone would fail
+        // is not one this reply has been waiting on.
+        clock.advance(std::time::Duration::from_secs(
+            u64::from(lh_config::settings::STALL_S) + 14,
+        ));
+        assert!(reply.alive().is_ok());
+
+        // Bytes that arrive and do not advance it are what it fails.
+        let mut bytes = [0u8; 5];
+        reply.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"hello");
+        assert_eq!((reply.response.bytes, reply.settled), (5, 0));
+
+        let stalled = reply.alive().unwrap_err();
+        let waited = stalled.facts().iter().find_map(|fact| match fact {
+            Fact::Detail("waited", said) => Some(said.clone()),
+            _ => None,
+        });
+
+        assert_eq!(stalled.name(), "Stalled");
+        assert_eq!(
+            waited.as_deref(),
+            Some("74s since the provider's last progress")
+        );
+        peer.finish();
+    }
+
     #[test]
     fn provider_requests_use_idle_timeout_within_retry_budget() {
         let idle = lh_config::settings::IDLE_TIMEOUT_S;
