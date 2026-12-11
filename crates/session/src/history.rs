@@ -163,6 +163,45 @@ pub enum End {
     Cut,
 }
 
+/// The record whose context a state is: what says how far along the
+/// conversation it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// Before the window's first record: what this window cannot say. A
+    /// window that begins mid-log holds no record that set the context it
+    /// begins in.
+    Earlier,
+    /// Before every record: the beginning of the log.
+    Start,
+    /// The record that changed the context last.
+    At(Seq),
+}
+
+impl Origin {
+    /// Whether the window places this state at all.
+    fn known(self) -> bool {
+        !matches!(self, Self::Earlier)
+    }
+
+    /// Whether this state stands after `other` on the way the conversation
+    /// went. One the window cannot place stands after nothing and before
+    /// nothing: it is what the window begins in.
+    fn after(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Earlier, _) => false,
+            (_, Self::Earlier) => true,
+            (Self::Start, _) => false,
+            (_, Self::Start) => true,
+            (Self::At(one), Self::At(other)) => one > other,
+        }
+    }
+
+    /// Whether this state stands before `other`.
+    fn before(self, other: Self) -> bool {
+        other.after(self)
+    }
+}
+
 /// One state of the conversation a person can stand at again: before a
 /// prompt, or where a branch a rewind left ended.
 pub struct Point {
@@ -176,9 +215,9 @@ pub struct Point {
     pub parent: Option<usize>,
     /// How far beneath its root it stands, in a tree of them.
     pub depth: usize,
-    /// The record whose context it stands at: prompts sent from one state
-    /// share it, and a state no point stands at is between two of them.
-    origin: Option<Seq>,
+    /// The state it stands at: prompts sent from one state share it, and a
+    /// state no point stands at is between two of them.
+    origin: Origin,
 }
 
 /// The points the conversation can be taken back to, as the tree they make: a
@@ -186,26 +225,37 @@ pub struct Point {
 /// rewind left under the last prompt of it.
 ///
 /// Every branch opens from a state on the path the conversation is on: the
-/// points of it are the ones that path reaches.
+/// points of it are the ones that path reaches. A window of the log that
+/// begins mid-conversation holds no record of the state it begins in, so the
+/// points of it are placed no further back than the window can say.
 pub struct Timeline {
     points: Vec<Point>,
     /// The points on the way to the one the conversation stands at, root
     /// first: the last of them is that one.
     path: Vec<usize>,
-    /// The record whose context the conversation is in now.
-    origin: Option<Seq>,
-    /// The context each record that changed it left, by its number: a message
+    /// The state the conversation is in now.
+    origin: Origin,
+    /// The state each record that changed it left, by its number: a message
     /// or an edit is its own, and a rewind is the one it went back to.
-    origins: Vec<(Seq, Option<Seq>)>,
+    origins: Vec<(Seq, Origin)>,
+    /// The window begins the log: nothing changed the context before it.
+    begins: bool,
 }
 
 impl Timeline {
-    fn new() -> Self {
+    /// The points of a window of the log that begins at record `first`.
+    fn new(first: Seq) -> Self {
+        let begins = first == 0;
+
         Self {
             points: Vec::new(),
             path: Vec::new(),
-            origin: None,
+            origin: match begins {
+                true => Origin::Start,
+                false => Origin::Earlier,
+            },
             origins: Vec::new(),
+            begins,
         }
     }
 
@@ -215,73 +265,174 @@ impl Timeline {
         &self.points
     }
 
-    /// The point the conversation stands at, if a prompt came before.
+    /// The point the conversation is on: the deepest of the path `here`
+    /// holds for, so that what is marked is what going there would change
+    /// nothing. A state no point stands at, or one the window cannot place,
+    /// marks none.
     pub fn current(&self) -> Option<usize> {
+        (self.path.iter().copied().rev()).find(|index| self.here(*index))
+    }
+
+    /// The point at the end of the way to where the conversation stands: the
+    /// last state it passed through. It is the point before a state no point
+    /// stands at, and the one the conversation is on where that state is some
+    /// point's.
+    pub fn tip(&self) -> Option<usize> {
         self.path.last().copied()
     }
 
     /// Whether the conversation is at the state `index` stands at now: going
     /// there would change nothing, and where a prompt was sent from, two
-    /// points share it.
+    /// points share it. A state the window cannot place is no state's own.
     pub fn here(&self, index: usize) -> bool {
-        (self.points.get(index)).is_some_and(|point| point.origin == self.origin)
+        let Some(point) = self.points.get(index) else {
+            return false;
+        };
+
+        point.origin.known() && self.origin.known() && point.origin == self.origin
+    }
+
+    /// Whether the conversation stands before the window's first record, so
+    /// that no point of the timeline says where it is.
+    pub fn earlier(&self) -> bool {
+        !self.origin.known()
+    }
+
+    /// Whether the window says what state `index` stands at. One it cannot
+    /// place is no state to go back to: the records it holds do not say what
+    /// going there would leave.
+    pub fn placed(&self, index: usize) -> bool {
+        self.points
+            .get(index)
+            .is_some_and(|point| point.origin.known())
     }
 
     /// A prompt the model got: a point before it, hung where it was sent
-    /// from.
+    /// from. One sent where a branch ended goes on with that branch: what
+    /// stood there as the end of it is no end any more, and the prompt takes
+    /// its row.
     fn asked(&mut self, seq: Seq, message: &Message) {
-        let parent = self.under(self.origin);
-        let written = message.content.as_deref().unwrap_or_default();
-        let point = Point {
-            to: seq.saturating_sub(1),
-            prompt: Some(Message::written(written, message.own).to_owned()),
-            parent,
-            depth: self.depth(parent),
-            origin: self.origin,
-        };
+        let origin = self.origin;
+        let written = Message::written(message.content.as_deref().unwrap_or_default(), message.own)
+            .to_owned();
+        let to = seq.saturating_sub(1);
 
-        self.points.push(point);
-        self.path.push(self.points.len() - 1);
+        // The branch goes on where it ended: the end it stood at is no end
+        // any more, and what goes on with it stands where that end stood.
+        let continues = (self.path.last().copied()).filter(|&end| {
+            let end = &self.points[end];
+
+            end.prompt.is_none()
+                && end.origin.known()
+                && origin.known()
+                && !origin.before(end.origin)
+        });
+
+        match continues {
+            Some(end) => {
+                let point = &mut self.points[end];
+
+                point.to = to;
+                point.prompt = Some(written);
+                point.origin = origin;
+            }
+            None => {
+                let parent = self.under(origin);
+
+                self.points.push(Point {
+                    to,
+                    prompt: Some(written),
+                    parent,
+                    depth: self.depth(parent),
+                    origin,
+                });
+                self.path.push(self.points.len() - 1);
+            }
+        }
+
         self.changed(seq);
     }
 
     /// The context grew by a message that is no prompt, or by an edit: no
-    /// point stands at it.
+    /// prompt stands at it, and the end of the branch the conversation is on
+    /// is the state it left. That row moves on with the conversation, and is
+    /// a new one under the prompt it left where there is none.
     fn changed(&mut self, seq: Seq) {
-        self.origin = Some(seq);
+        self.origin = Origin::At(seq);
         self.origins.push((seq, self.origin));
+
+        let Some(end) = self.path.last().copied() else {
+            return;
+        };
+
+        // The row that stands at the end of the branch moves on with the
+        // conversation; where a prompt was the last thing on the path, the
+        // end it left is a row of its own.
+        if self.points[end].prompt.is_none() {
+            let tip = &mut self.points[end];
+
+            tip.to = seq;
+            tip.origin = self.origin;
+            return;
+        }
+
+        let (parent, depth) = (Some(end), self.points[end].depth + 1);
+
+        self.points.push(Point {
+            to: seq,
+            prompt: None,
+            parent,
+            depth,
+            origin: self.origin,
+        });
+        self.path.push(self.points.len() - 1);
     }
 
     /// The context went back to what it was at record `to`: where the
-    /// conversation leaves is a point, unless nothing stands there already,
-    /// and the path is the one to where it went.
+    /// conversation leaves is a point, unless one stands there already, and
+    /// the path is the one to where it went.
     fn rewound(&mut self, seq: Seq, to: Seq) {
         let origin = self.origin_at(to);
-        let stands = self.points.iter().any(|point| point.origin == self.origin);
+        let left = self.origin;
 
         // A state that is some point's already needs no point of its own:
-        // going back to it is going back to that one.
-        if !stands {
-            let parent = self.under(self.origin);
+        // going back to it is going back to that one. One the window cannot
+        // place is no row either: where it hangs would be a guess.
+        if left.known() && !self.stands(left) {
+            let parent = self.under(left);
+
             self.points.push(Point {
                 to: seq.saturating_sub(1),
                 prompt: None,
                 parent,
                 depth: self.depth(parent),
-                origin: self.origin,
+                origin: left,
             });
         }
 
         self.origin = origin;
         self.origins.push((seq, origin));
 
-        match self.points.iter().position(|point| point.to == to) {
+        // The row the conversation went to is the one that names `to`, and
+        // failing that the one that stands at the state `to` carries: a
+        // record that changed nothing names the point before it too.
+        let landed = self
+            .points
+            .iter()
+            .position(|point| point.to == to)
+            .or_else(|| {
+                self.points
+                    .iter()
+                    .position(|point| origin.known() && point.origin == origin)
+            });
+
+        match landed {
             Some(index) => self.path = self.chain(index),
-            // A point the log does not name exactly: the path is what stands
-            // before the state the rewind went to.
+            // No row stands where the rewind went: the path is what stands
+            // before it.
             None => {
                 while let Some(last) = self.path.last().copied() {
-                    if self.points[last].origin <= origin {
+                    if !self.points[last].origin.after(origin) {
                         break;
                     }
                     self.path.pop();
@@ -290,12 +441,17 @@ impl Timeline {
         }
     }
 
+    /// Whether a point stands at `origin`.
+    fn stands(&self, origin: Origin) -> bool {
+        self.points.iter().any(|point| point.origin == origin)
+    }
+
     /// The point a state hangs under: the deepest on the path whose context
     /// stands before it.
-    fn under(&self, origin: Option<Seq>) -> Option<usize> {
+    fn under(&self, origin: Origin) -> Option<usize> {
         let last = self.path.last().copied()?;
 
-        match self.points[last].origin < origin {
+        match self.points[last].origin.before(origin) {
             true => Some(last),
             false => self.points[last].parent,
         }
@@ -318,13 +474,22 @@ impl Timeline {
         chain
     }
 
-    /// The record whose context record `to` carries.
-    fn origin_at(&self, to: Seq) -> Option<Seq> {
+    /// The state record `to` carries.
+    fn origin_at(&self, to: Seq) -> Origin {
         let changed = self.origins.partition_point(|(seq, _)| *seq <= to);
 
-        self.origins
-            .get(changed.checked_sub(1)?)
-            .and_then(|(_, origin)| *origin)
+        changed
+            .checked_sub(1)
+            .map_or(self.start(), |at| self.origins[at].1)
+    }
+
+    /// The state before the window's first record: the beginning of the log
+    /// where the window holds it, and what the window cannot say otherwise.
+    fn start(&self) -> Origin {
+        match self.begins {
+            true => Origin::Start,
+            false => Origin::Earlier,
+        }
     }
 }
 
@@ -408,7 +573,7 @@ impl History {
             unmeasured: None,
             last_attempt: None,
             unreplied: None,
-            timeline: Timeline::new(),
+            timeline: Timeline::new(first),
         }
     }
 
