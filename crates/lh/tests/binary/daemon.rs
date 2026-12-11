@@ -1133,7 +1133,10 @@ fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
     let Down::Recall { prompts, .. } = next(&connection) else {
         panic!("expected recall");
     };
-    assert_eq!(prompts.first().map(String::as_str), Some("kept across cap"));
+    assert_eq!(
+        prompts.first().map(|prompt| prompt.text.as_str()),
+        Some("kept across cap")
+    );
 
     // daemon.log was rotated to daemon.log.1 and fresh daemon.log is small.
     let log_path = state.join(lh_daemon::socket::LOG);

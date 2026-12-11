@@ -120,6 +120,42 @@ fn ctrl_navigation_keys_decode_from_legacy_and_kitty_forms() {
     }
 }
 
+/// A terminal cannot send Alt+`[`: `ESC [` begins every arrow and function
+/// key, so the pair waits for a sequence that never comes. Any other
+/// character after `ESC` is Alt held with it, so a chord has a key to bind.
+#[test]
+fn alt_bracket_waits_for_a_sequence_and_another_character_is_alt() {
+    let mut decoder = Decoder::default();
+    decoder.push(b"\x1b[");
+    assert!(
+        decoder.next(false).is_none(),
+        "the start of a sequence may still be one"
+    );
+    assert!(
+        decoder.next(true).is_none(),
+        "and flushed, it is no key either"
+    );
+
+    // The two keys the sessions step with, in every form a terminal sends a
+    // character with Alt held: the legacy pair, kitty's `CSI CODE;MOD u`, and
+    // xterm's modifyOtherKeys `CSI 27;MOD;CODE~`.
+    for (bytes, ch) in [
+        (b"\x1b,".as_slice(), ','),
+        (b"\x1b.", '.'),
+        (b"\x1b[44;3u", ','),
+        (b"\x1b[46;3u", '.'),
+        (b"\x1b[27;3;44~", ','),
+        (b"\x1b[27;3;46~", '.'),
+    ] {
+        let expected = Key {
+            alt: true,
+            ..Key::new(Code::Char(ch))
+        };
+
+        assert_eq!(decode(bytes), vec![Input::Key(expected)], "{bytes:?}");
+    }
+}
+
 /// Kitty's event types say a key is held rather than pressed anew, and a key
 /// that came up is what its press already said: the release is dropped as it is
 /// decoded, so no editor and no binding hears of one.
@@ -690,6 +726,9 @@ fn wait_reports_wake_and_resize_and_keeps_batch_bounded() {
     );
 }
 
+/// A signal to end gives the terminal back and waits: what the caller holds
+/// is kept before the process ends with it, and nothing is dropped for a
+/// hangup that arrives while the terminal is still the person's.
 #[test]
 fn handled_termination_restores_before_forwarding_to_process() {
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -726,8 +765,13 @@ fn handled_termination_restores_before_forwarding_to_process() {
         assert!(
             matches!(terminal.wait(Some(wake.as_fd()), None), Err(error) if error.name() == "TerminalInterrupted")
         );
-        assert_eq!(FORWARDED.load(Ordering::SeqCst), signal);
+        // The terminal is the shell's again, and the signal has not gone on:
+        // whoever holds it keeps what it has first.
         same_modes(before, pty.modes());
+        assert_eq!(FORWARDED.load(Ordering::SeqCst), 0);
+
+        terminal.end();
+        assert_eq!(FORWARDED.load(Ordering::SeqCst), signal);
         drop(terminal);
         modes_balanced(&pty, 1);
         drop(previous);

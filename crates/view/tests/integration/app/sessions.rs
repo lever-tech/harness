@@ -79,10 +79,11 @@ fn subscribe(session: &str) -> Intent {
     })
 }
 
-fn alt(ch: char) -> Key {
-    Key {
-        alt: true,
-        ..char(ch)
+/// The next and the previous session that needs the person.
+fn waiting(way: Way) -> Key {
+    match way {
+        Way::On => Key::parse("alt+.").unwrap(),
+        Way::Back => Key::parse("alt+,").unwrap(),
     }
 }
 
@@ -108,18 +109,36 @@ fn another_session_is_shown_and_each_keeps_its_draft() {
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
     kind(&mut app, "for the first");
 
-    assert_eq!(choose(&mut app, "other"), [subscribe("other")]);
+    // Leaving a session saves what was typed in it first: the draft is the
+    // owner's before the next one takes the screen.
+    let saved = Intent::Send(Up::Draft {
+        tag: 3,
+        session: "root".into(),
+        text: "for the first".into(),
+        caret: 13,
+        from: 0,
+    });
+    assert_eq!(choose(&mut app, "other"), [saved, subscribe("other")]);
     assert_eq!(app.focus(), Focus::Composer);
     assert!(!text(&mut app).contains("for the first"));
 
     app.handle(head_of("other", 0), 0);
     kind(&mut app, "for the second");
 
-    // The first was followed all along: coming back asks for nothing.
-    assert!(press(&mut app, control('o')).is_empty());
+    // The first was followed all along: coming back asks the owner for
+    // nothing but the draft this session held, which is saved as it is left.
+    let saved = Intent::Send(Up::Draft {
+        tag: 4,
+        session: "other".into(),
+        text: "for the second".into(),
+        caret: 14,
+        from: 0,
+    });
+    assert_eq!(press(&mut app, control('o')), [saved]);
     assert!(text(&mut app).contains("for the first"));
     assert!(!text(&mut app).contains("for the second"));
 
+    // The first was saved when it was left, so going back asks for nothing.
     assert!(press(&mut app, control('o')).is_empty());
     assert!(text(&mut app).contains("for the second"));
 }
@@ -358,7 +377,7 @@ fn the_cursor_stays_on_its_session_when_the_list_changes_under_it() {
 fn the_next_session_that_needs_the_person_is_one_key_away() {
     let mut app = following();
 
-    assert!(press(&mut app, alt(']')).is_empty());
+    assert!(press(&mut app, waiting(Way::On)).is_empty());
     assert!(text(&mut app).contains("no other session needs you"));
 
     known(
@@ -373,13 +392,13 @@ fn the_next_session_that_needs_the_person_is_one_key_away() {
     );
     assert!(text(&mut app).contains("root 2 waiting 1 running"));
 
-    assert_eq!(press(&mut app, alt(']')), [subscribe("asks")]);
-    assert_eq!(press(&mut app, alt(']')), [subscribe("ended")]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("asks")]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("ended")]);
 
     // Around the end of the list, and back the other way.
-    assert!(press(&mut app, alt(']')).is_empty());
+    assert!(press(&mut app, waiting(Way::On)).is_empty());
     assert!(text(&mut app).contains("asks 1 waiting"));
-    assert!(press(&mut app, alt('[')).is_empty());
+    assert!(press(&mut app, waiting(Way::Back)).is_empty());
     assert!(text(&mut app).contains("ended 1 waiting"));
 }
 
@@ -399,9 +418,9 @@ fn a_question_put_off_is_asked_again_on_coming_back_for_it() {
     assert_eq!(app.focus(), Focus::Composer);
 
     // With another that needs the person, the key goes there first.
-    assert_eq!(press(&mut app, alt(']')), [subscribe("other")]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("other")]);
 
-    assert_eq!(press(&mut app, alt(']')), [Intent::DiscardInput]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [Intent::DiscardInput]);
     assert_eq!(app.focus(), Focus::Question);
 }
 
@@ -445,8 +464,16 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
         tag: 3,
         session: "copy".into(),
     };
+    // The draft of the session shown goes before the copy takes the screen.
+    let saved = Intent::Send(Up::Draft {
+        tag: 4,
+        session: "root".into(),
+        text: "kept".into(),
+        caret: 4,
+        from: 0,
+    });
     let sent = asked(app.handle(Occurrence::Down(made), 0));
-    assert_eq!(sent, [subscribe("copy")]);
+    assert_eq!(sent, [saved, subscribe("copy")]);
     assert!(border(&mut app).starts_with("─ copy "));
 
     // The draft stays with the session it was written in.
@@ -603,7 +630,7 @@ fn passing_through_or_looking_away_marks_nothing() {
     );
 
     // Through it, and out before a second is over.
-    assert_eq!(press(&mut app, alt(']')), [subscribe("other")]);
+    assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("other")]);
     app.handle(head_of("other", 5), 100);
     assert_eq!(app.due(100), Some(1_100));
     app.handle(Occurrence::Key(control('o')), 600);

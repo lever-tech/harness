@@ -160,7 +160,7 @@ fields!(ROOT {
     border: "[PART...]" => "What the border of the draft says of a session, at its right.",
     notify: "boolean" => "Whether the terminal client tells you when a session you are not looking at needs you; default true.",
     zoom: "story | steps | everything" => "How much of a session the terminal client shows when it opens: the story is prompts and answers, steps a line for each call, everything every output and thought; default story.",
-    keys: "text map" => "Key sequences, each bound to a command of the terminal client.",
+    keys: "text map" => "Key sequences of one key or two, each bound to a command of the terminal client; a command name of nothing unbinds the sequence.",
     default: "PROFILE name or {profile, model}" => "What a command starts when it names no profile: the profile, and the model it runs on.",
 });
 

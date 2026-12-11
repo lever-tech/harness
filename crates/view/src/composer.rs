@@ -11,10 +11,153 @@ use undo::Undo;
 
 pub(crate) const RECALL_BYTES: usize = 1024 * 1024;
 
+/// What one of the draft's own chords does. A chord is a key the draft answers
+/// itself, one the keymap leaves alone and no binding may take: a key pressed
+/// with a modifier, or the named key its editor moves and erases with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chord {
+    /// The start or the end of the line.
+    Start,
+    End,
+    /// One character, either way.
+    Before,
+    After,
+    /// One word, either way.
+    WordBack,
+    WordForward,
+    /// The row above or below.
+    Up,
+    Down,
+    /// One character, either way, gone.
+    EraseBefore,
+    EraseAfter,
+    /// One word, either way, gone.
+    EraseWordBack,
+    EraseWordAfter,
+    /// To the end of the line.
+    Kill,
+    /// What the last kill took, back.
+    Yank,
+    Undo,
+    Redo,
+    /// The line broken.
+    Newline,
+}
+
+/// A key of the table below: a code with the one modifier its row is about,
+/// which `Key::new` leaves clear.
+const fn ctrl(code: Code) -> Key {
+    Key {
+        control: true,
+        ..Key::new(code)
+    }
+}
+
+const fn alt(code: Code) -> Key {
+    Key {
+        alt: true,
+        ..Key::new(code)
+    }
+}
+
+const fn shifted(key: Key) -> Key {
+    Key { shift: true, ..key }
+}
+
+/// Every key the draft answers itself, and what each does there: the one list,
+/// which `chord` reads for the editor, `kept` for a binding that would take a
+/// key the editor uses, and help to say what the keys do.
+///
+/// A row is the key as a terminal names it, so a Ctrl letter is the lower one:
+/// Ctrl+Shift+Z is its own row, and Ctrl+Shift+A is the row of Ctrl+A. Enter
+/// and Tab are no rows: the table rules them, and a binding says so. Neither
+/// is Ctrl+P, which is the palette's: the draft gives it up.
+static CHORDS: &[(Key, Chord)] = &[
+    (ctrl(Code::Char('a')), Chord::Start),
+    (Key::new(Code::Home), Chord::Start),
+    (ctrl(Code::Char('e')), Chord::End),
+    (Key::new(Code::End), Chord::End),
+    (ctrl(Code::Char('b')), Chord::Before),
+    (Key::new(Code::Left), Chord::Before),
+    (ctrl(Code::Char('f')), Chord::After),
+    (Key::new(Code::Right), Chord::After),
+    (Key::new(Code::Up), Chord::Up),
+    (ctrl(Code::Char('n')), Chord::Down),
+    (Key::new(Code::Down), Chord::Down),
+    (ctrl(Code::Char('h')), Chord::EraseBefore),
+    (Key::new(Code::Backspace), Chord::EraseBefore),
+    (ctrl(Code::Char('d')), Chord::EraseAfter),
+    (Key::new(Code::Delete), Chord::EraseAfter),
+    (alt(Code::Char('b')), Chord::WordBack),
+    (ctrl(Code::Left), Chord::WordBack),
+    (alt(Code::Left), Chord::WordBack),
+    (alt(Code::Char('f')), Chord::WordForward),
+    (ctrl(Code::Right), Chord::WordForward),
+    (alt(Code::Right), Chord::WordForward),
+    (ctrl(Code::Char('w')), Chord::EraseWordBack),
+    (alt(Code::Backspace), Chord::EraseWordBack),
+    (alt(Code::Char('d')), Chord::EraseWordAfter),
+    (ctrl(Code::Char('k')), Chord::Kill),
+    (ctrl(Code::Char('y')), Chord::Yank),
+    (ctrl(Code::Char('z')), Chord::Undo),
+    (ctrl(Code::Char('_')), Chord::Undo),
+    (shifted(ctrl(Code::Char('z'))), Chord::Redo),
+    (alt(Code::Enter), Chord::Newline),
+    (ctrl(Code::Char('j')), Chord::Newline),
+    // A terminal that sends Ctrl with Enter by its letter sends Ctrl+M, which
+    // is Enter as Ctrl+H is Backspace: the row is here for the one that does.
+    (ctrl(Code::Char('m')), Chord::Newline),
+];
+
+/// The chord `key` is in the draft, where it is one: the table above, so that
+/// the keymap cannot take a key the editor uses.
+pub fn chord(key: &Key) -> Option<Chord> {
+    let key = low(key.for_binding());
+    // Shift says a capital letter more often than a key of its own: a key the
+    // table has without it is the one the draft answers.
+    let mut plain = key;
+    plain.shift = false;
+
+    found(&key).or_else(|| found(&plain))
+}
+
+/// Every key the draft answers itself, and what each does there, as the table
+/// has them: what help lists, since no command reaches them.
+pub fn chords() -> &'static [(Key, Chord)] {
+    CHORDS
+}
+
+/// `key` as the table names it: a terminal says Ctrl with a letter by its
+/// code, and the letter it names is the lower one, Shift or not.
+fn low(mut key: Key) -> Key {
+    if let (true, Code::Char(ch)) = (key.control, key.code) {
+        key.code = Code::Char(ch.to_ascii_lowercase());
+    }
+
+    key
+}
+
+/// The chord the table has for `key`, which is spelled as a row is.
+fn found(key: &Key) -> Option<Chord> {
+    (CHORDS.iter())
+        .find(|(row, _)| row == key)
+        .map(|(_, chord)| *chord)
+}
+
 /// Why an atomic insertion was refused; the existing text and caret are unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     PromptLimit,
+}
+
+/// Where a prompt given back to the draft came to stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Given {
+    /// The draft was empty, and is the text now.
+    Alone,
+    /// The draft had text: the text follows it after a blank line, as one
+    /// step of undo.
+    After,
 }
 
 /// The visible prompt rows and a viewport-relative caret; zero geometry has no caret.
@@ -26,7 +169,8 @@ pub struct Laid {
     pub total_rows: usize,
 }
 
-/// A pure editor. Unbound vertical keys use the width of its most recent layout.
+/// A pure editor. An unbound vertical key, the arrows and Ctrl+N, uses the
+/// width of its most recent layout.
 #[derive(Default)]
 pub struct Composer {
     text: String,
@@ -77,6 +221,11 @@ impl Composer {
         &self.text
     }
 
+    /// Where the caret is, in bytes from the beginning of the text.
+    pub fn caret(&self) -> usize {
+        self.cursor
+    }
+
     /// Whether sending would supply no text.
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
@@ -102,6 +251,46 @@ impl Composer {
         self.history.end();
         self.draft = None;
         self.reset();
+        Ok(())
+    }
+
+    /// Take a whole prompt with its caret where it was left: what another
+    /// connection saved, which the person goes on from.
+    pub fn adopt(&mut self, text: String, caret: usize) -> Result<(), Refused> {
+        self.set(text)?;
+        self.cursor = motion::ceil(&self.text, caret.min(self.text.len()));
+        Ok(())
+    }
+
+    /// Give a prompt back to the draft: in an empty one it is the draft, and
+    /// where something is typed it follows a blank line as one step of undo.
+    /// It is refused as a whole where the two together are over the limit.
+    pub fn give(&mut self, text: &str) -> Result<Given, Refused> {
+        let given = if self.text.trim().is_empty() {
+            self.set(text.to_owned())?;
+            Given::Alone
+        } else {
+            let joined = format!("{}\n\n{text}", self.text);
+
+            self.replace(joined)?;
+            Given::After
+        };
+
+        Ok(given)
+    }
+
+    /// Puts `head` above what is written, a blank line between, as one step
+    /// of undo, with the caret left where it was in what the person wrote:
+    /// the two texts are joined, and the person goes on from their own place
+    /// in the lower of them.
+    pub fn join(&mut self, head: &str) -> Result<(), Refused> {
+        let at = self.cursor;
+        let joined = format!("{head}\n\n{}", self.text);
+        let caret = head.len() + 2 + at;
+
+        self.replace(joined)?;
+        self.cursor = motion::ceil(&self.text, caret.min(self.text.len()));
+
         Ok(())
     }
 
@@ -199,70 +388,15 @@ impl Composer {
     /// Refused printable/yank/newline insertions are handled and exposed through refusal().
     pub fn key(&mut self, key: Key) -> bool {
         self.refused = None;
-        if key.control && !key.alt {
-            let code = match key.code {
-                Code::Char(ch) => ch.to_ascii_lowercase(),
-                Code::Left => return self.move_word(false),
-                Code::Right => return self.move_word(true),
-                _ => return false,
-            };
-            match code {
-                'a' => self.focus(self.start()),
-                'e' => self.focus(self.end()),
-                'b' => self.focus(motion::before(&self.text, self.cursor)),
-                'f' => self.focus(motion::after(&self.text, self.cursor)),
-                'p' => self.vertical(false, !key.repeat),
-                'n' => self.vertical(true, !key.repeat),
-                'h' => self.erase(motion::before(&self.text, self.cursor), self.cursor),
-                'd' => self.erase(self.cursor, motion::after(&self.text, self.cursor)),
-                'k' => self.kill(self.cursor, self.kill_end(), false),
-                'w' => self.kill(
-                    motion::word_back(&self.text, self.cursor),
-                    self.cursor,
-                    true,
-                ),
-                'y' => {
-                    self.stop();
-                    let text = self.killed.clone();
-                    let _ = self.insert(&text, false);
-                }
-                'z' if key.shift => self.restore(true),
-                // A terminal keeps Ctrl+Z to suspend: the byte above the
-                // letters, Ctrl+_, is the undo it sends instead.
-                'z' | '_' => self.restore(false),
-                'j' | 'm' if !self.single_line => {
-                    self.stop();
-                    let _ = self.insert("\n", false);
-                }
-                _ => return false,
-            }
-            return true;
+
+        if let Some(chord) = chord(&key) {
+            return self.chord(chord, &key);
         }
-        if key.alt && !key.control {
-            match key.code {
-                Code::Char('b') | Code::Left => return self.move_word(false),
-                Code::Char('f') | Code::Right => return self.move_word(true),
-                Code::Char('d') => self.kill(
-                    self.cursor,
-                    motion::word_forward(&self.text, self.cursor),
-                    false,
-                ),
-                Code::Backspace => self.kill(
-                    motion::word_back(&self.text, self.cursor),
-                    self.cursor,
-                    true,
-                ),
-                Code::Enter if !self.single_line => {
-                    self.stop();
-                    let _ = self.insert("\n", false);
-                }
-                _ => return false,
-            }
-            return true;
-        }
+
         if key.control || key.alt {
             return false;
         }
+
         match key.code {
             Code::Char(ch) if !ch.is_control() => {
                 self.killing = false;
@@ -277,15 +411,50 @@ impl Composer {
                 self.stop();
                 let _ = self.insert("\t", false);
             }
-            Code::Backspace => self.erase(motion::before(&self.text, self.cursor), self.cursor),
-            Code::Delete => self.erase(self.cursor, motion::after(&self.text, self.cursor)),
-            Code::Left => self.focus(motion::before(&self.text, self.cursor)),
-            Code::Right => self.focus(motion::after(&self.text, self.cursor)),
-            Code::Home => self.focus(self.start()),
-            Code::End => self.focus(self.end()),
-            Code::Up => self.vertical(false, !key.repeat),
-            Code::Down => self.vertical(true, !key.repeat),
             _ => return false,
+        }
+        true
+    }
+
+    /// Does what `chord` does, where the draft does it now: a line breaks only
+    /// where it holds more than one, and a page turns only on a fresh press.
+    fn chord(&mut self, chord: Chord, key: &Key) -> bool {
+        match chord {
+            Chord::Start => self.focus(self.start()),
+            Chord::End => self.focus(self.end()),
+            Chord::Before => self.focus(motion::before(&self.text, self.cursor)),
+            Chord::After => self.focus(motion::after(&self.text, self.cursor)),
+            Chord::WordBack => return self.move_word(false),
+            Chord::WordForward => return self.move_word(true),
+            Chord::Up => self.vertical(false, !key.repeat),
+            Chord::Down => self.vertical(true, !key.repeat),
+            Chord::EraseBefore => self.erase(motion::before(&self.text, self.cursor), self.cursor),
+            Chord::EraseAfter => self.erase(self.cursor, motion::after(&self.text, self.cursor)),
+            Chord::EraseWordBack => self.kill(
+                motion::word_back(&self.text, self.cursor),
+                self.cursor,
+                true,
+            ),
+            Chord::EraseWordAfter => self.kill(
+                self.cursor,
+                motion::word_forward(&self.text, self.cursor),
+                false,
+            ),
+            Chord::Kill => self.kill(self.cursor, self.kill_end(), false),
+            Chord::Yank => {
+                self.stop();
+                let text = self.killed.clone();
+                let _ = self.insert(&text, false);
+            }
+            // A terminal keeps Ctrl+Z to suspend: the byte above the letters,
+            // Ctrl+_, is the undo it sends instead.
+            Chord::Undo => self.restore(false),
+            Chord::Redo => self.restore(true),
+            Chord::Newline if self.single_line => return false,
+            Chord::Newline => {
+                self.stop();
+                let _ = self.insert("\n", false);
+            }
         }
         true
     }

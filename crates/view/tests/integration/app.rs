@@ -17,8 +17,8 @@ use lh_session::{
 };
 use lh_view::{
     app::{App, Intent, Occurrence, Origin},
-    command::Focus,
-    keys::Keymap,
+    command::{Focus, Way},
+    keys::{Keymap, PENDING_MS},
     page::lines::Env,
 };
 use std::collections::BTreeMap;
@@ -268,6 +268,18 @@ fn control(ch: char) -> Key {
     }
 }
 
+fn alt(ch: char) -> Key {
+    Key {
+        alt: true,
+        ..char(ch)
+    }
+}
+
+/// The next session that needs the person.
+fn next_waiting() -> Key {
+    Key::parse("alt+.").unwrap()
+}
+
 fn kind(app: &mut App, text: &str) {
     for ch in text.chars() {
         assert!(press(app, char(ch)).is_empty());
@@ -293,6 +305,14 @@ fn closes(rows: &[&str]) -> usize {
 fn border(app: &mut App) -> String {
     let screen = text(app);
     let rows: Vec<&str> = screen.lines().collect();
+
+    rows[closes(&rows)].trim_end().to_owned()
+}
+
+/// The draft's border at `now_ms`, where what stands on it is timing.
+fn border_at(app: &mut App, now_ms: u64) -> String {
+    let lines: Vec<String> = app.screen(now_ms).lines.iter().map(Line::text).collect();
+    let rows: Vec<&str> = lines.iter().map(String::as_str).collect();
 
     rows[closes(&rows)].trim_end().to_owned()
 }
@@ -491,7 +511,7 @@ fn a_paste_is_text_and_never_sends() {
 }
 
 #[test]
-fn a_refused_prompt_comes_back_unless_another_was_begun() {
+fn a_refused_prompt_comes_back_after_what_is_typed_now() {
     let refused = |tag| {
         Occurrence::Down(Down::Failed {
             tag,
@@ -512,19 +532,29 @@ fn a_refused_prompt_comes_back_unless_another_was_begun() {
     assert!(shown.contains("first"));
     assert!(shown.contains("not sent: QueueFull"));
 
-    // A draft begun meanwhile is kept, and the refusal still shows.
+    // A draft begun meanwhile is kept, and what was refused follows it a
+    // blank line below, as one step of the draft's own undo.
     let mut app = following();
     kind(&mut app, "first");
     press(&mut app, Key::new(Code::Enter));
     kind(&mut app, "next");
     app.handle(refused(3), 0);
     let shown = text(&mut app);
-    assert!(shown.contains("next") && !shown.contains("first"));
-    assert!(shown.contains("not sent: QueueFull"));
+    assert!(shown.contains("next") && shown.contains("first"));
+    assert!(shown.contains("next\n"));
+    assert!(shown.contains("not sent: QueueFull: added after the draft"));
+
+    // Undo takes it back whole, and leaves what was typed.
+    press(&mut app, control('z'));
+    let shown = text(&mut app);
+    assert!(
+        shown.contains("next") && !shown.contains("first"),
+        "{shown}"
+    );
 }
 
 #[test]
-fn a_prompt_given_back_returns_to_the_draft_unless_another_was_begun() {
+fn a_prompt_given_back_returns_to_the_draft_after_what_is_typed_now() {
     let input = |id: u64, client: &str, text: &str| {
         let input = serde_json::json!({
             "type": "input", "id": id, "client": client, "key": id, "text": text, "at_ms": 1,
@@ -552,15 +582,17 @@ fn a_prompt_given_back_returns_to_the_draft_unless_another_was_begun() {
     assert!(shown.contains("mine") && !shown.contains("theirs"));
     assert!(shown.contains("did not end well: back in the draft"));
 
-    // A draft begun meanwhile is kept: recall has the other.
+    // A draft begun meanwhile is kept, and the prompt follows it: no word
+    // typed here is ever taken away.
     let mut app = following();
     waited(&mut app);
     kind(&mut app, "next");
     app.handle(given_back(), 0);
 
     let shown = text(&mut app);
-    assert!(shown.contains("next") && !shown.contains("mine"));
-    assert!(shown.contains("did not end well: recall has it"));
+    assert!(shown.contains("next") && shown.contains("mine"));
+    // Said on the draft's border, as much of it as the row holds.
+    assert!(shown.contains("added after the"), "{shown}");
 }
 
 #[test]
@@ -591,7 +623,7 @@ fn a_new_question_takes_the_keys_and_none_typed_before_it() {
 
     // Answered, it is not come back to while the owner still shows it.
     assert!(!text(&mut app).contains("answer"));
-    press(&mut app, Key::parse("alt+]").unwrap());
+    press(&mut app, next_waiting());
     assert_eq!(app.focus(), Focus::Composer);
 
     assert_eq!(ask(&mut app, "c2"), [Intent::DiscardInput]);
@@ -617,7 +649,7 @@ fn later_answers_nothing_and_a_paste_cannot_answer() {
 #[test]
 fn a_question_put_off_is_come_back_to_from_the_draft() {
     let mut app = following();
-    let waiting = Key::parse("alt+]").unwrap();
+    let waiting = next_waiting();
 
     // With nothing asked there is nothing to come back to.
     press(&mut app, waiting);
@@ -1032,6 +1064,10 @@ mod approvals;
 /// The border says where things are with space, not with marks.
 mod border;
 
+mod drafts;
 /// The screen stands on the terminal's own ground; only the person's own
 /// selection paints a background, and it is a low-glare palette gray.
 mod grounds;
+
+/// Two keys make one command: the first waits on the border for the second.
+mod prefix;

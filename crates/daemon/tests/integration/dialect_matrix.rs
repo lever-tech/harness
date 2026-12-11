@@ -1,6 +1,7 @@
 //! Cross-layer `(Wire, Dialect) × Fault` contract matrix driving real loopback
 //! HTTP exchanges through `lh-config`, `lh-wire`, `lh-host`, `lh-session`, and
 //! `lh-daemon` on the injected test clock.
+use super::common::now;
 use lh_core::{
     conversation::Role,
     error::Error,
@@ -50,7 +51,7 @@ impl MatrixSession {
         let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
         let dir = Directory::open(root.path()).unwrap();
         let workers = Host::new(config, root.path(), &opening[0], clock.clone());
-        let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
+        let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers, now(0)).unwrap();
         Self {
             actor,
             mailbox,

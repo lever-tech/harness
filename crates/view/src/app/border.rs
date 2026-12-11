@@ -64,7 +64,7 @@ impl App {
         // and the left gave up: nothing of the left changes for it, and no
         // row of the history is spent on it.
         let right = match self.saying() {
-            Some((severity, text)) => severity.line(text, self.slot_room(width, &left)),
+            Some((severity, text)) => severity.line(&text, self.slot_room(width, &left)),
             None => right,
         };
 

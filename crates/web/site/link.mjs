@@ -104,8 +104,12 @@ export class Link {
 
   /** Where drafts for this server live: isolated per server in a bundled app,
    *  and unchanged (`pathname`) for a same-origin browser tab. */
-  draftsKey(pathname = globalThis.location?.pathname ?? '/') {
-    return `lh.drafts.v1:${this.sameOrigin() ? pathname : this.base.href}`;
+  /**
+   * Where the one draft the page alone keeps - the new session's - is held.
+   * A session's draft is the owner's, and no name of this server's.
+   */
+  newDraftKey(pathname = globalThis.location?.pathname ?? '/') {
+    return `lh.new-draft.v1:${this.sameOrigin() ? pathname : this.base.href}`;
   }
 
   /**

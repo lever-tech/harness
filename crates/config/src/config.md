@@ -609,7 +609,29 @@ says `notify: false`.
 
 ```yaml
 keys:
-  ctrl+n: new
+  alt+c: compact
+```
+
+A sequence is one key or two, `ctrl+s` or `alt+g t`: the first waits a moment
+for the second, and the border of the draft says which keys are waiting until
+it comes or the moment passes. Which commands have two keys, and what reaches
+each, is what the client's help lists under every key.
+
+The draft answers some keys itself, and those are no binding: a bare
+character, which the draft is typed in; a chord of its editor, as `alt+b`
+moves a word and `ctrl+k` kills a line; and the named keys it moves and erases
+with, as `left` and `backspace`. `ctrl+n` goes down a row there, so it is the
+draft's too; `ctrl+p` opens the palette, and the draft gives it up for that.
+`enter` and `tab` are the client's: a file may have them. One that binds a key
+of the draft is refused.
+
+A command name of nothing unbinds the sequence, so that a file may take a key
+away as well as give one:
+
+```yaml
+keys:
+  ctrl+s: ''
+  alt+g t: ''
 ```
 
 A file with no `keys` binds none.
