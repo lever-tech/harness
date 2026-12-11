@@ -406,73 +406,68 @@ fn a_tree_opens_closed_and_only_what_has_children_has_a_chevron() {
     let mut menu = sessions();
     let listed = rows(&mut menu, 12);
 
-    // Every branch opens closed: the roots alone show, and a chevron stands
-    // only where something waits beneath.
+    // Every branch opens closed: the roots alone show, climbing up from the
+    // query, and a chevron stands only where something waits beneath.
     assert_eq!(listed.len(), 2);
-    assert!(listed[0].starts_with("▸ build"), "{}", listed[0]);
-    assert!(listed[1].starts_with("  older"), "{}", listed[1]);
+    assert!(listed[0].starts_with("  older"), "{}", listed[0]);
+    assert!(listed[1].starts_with("▸ build"), "{}", listed[1]);
+    assert_eq!(menu.chosen(), Some(&"build"));
 
-    // Opened, what `build` holds stands under it, each set in by how far
-    // beneath its root it is, and its own branch stays closed.
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
+    // Opened where the cursor opens on it, what `build` holds stands under
+    // it, each set in by how far beneath its root it is, and its own branch
+    // stays closed.
     assert!(menu.fold());
     let listed = rows(&mut menu, 12);
     assert_eq!(listed.len(), 4);
-    assert!(listed[0].starts_with("▾ build"), "{}", listed[0]);
-    assert!(listed[1].starts_with("  ▸ lint"), "{}", listed[1]);
-    assert!(listed[2].starts_with("    docs"), "{}", listed[2]);
-    assert!(listed[3].starts_with("  older"), "{}", listed[3]);
+    assert!(listed[0].starts_with("  older"), "{}", listed[0]);
+    assert!(listed[1].starts_with("▾ build"), "{}", listed[1]);
+    assert!(listed[2].starts_with("  ▸ lint"), "{}", listed[2]);
+    assert!(listed[3].starts_with("    docs"), "{}", listed[3]);
 
-    // And under `lint`, opened in turn, the one it holds.
+    // And under `lint`, opened in turn, the one it holds: nearest its own
+    // parent, above what stands beside it.
     menu.step(Way::On);
     assert!(menu.fold());
     let listed = rows(&mut menu, 12);
     assert_eq!(listed.len(), 5);
-    assert!(listed[2].starts_with("      test"), "{}", listed[2]);
+    assert!(listed[3].starts_with("      test"), "{}", listed[3]);
+    assert!(listed[4].starts_with("    docs"), "{}", listed[4]);
 }
 #[test]
 fn closing_a_row_leaves_what_is_beneath_it_out_and_keeps_the_row_chosen() {
     let mut menu = sessions();
 
-    // It opens at the foot, on `older`: a row with nothing beneath it is no
-    // fold, and no chevron: it is the choice itself.
-    assert_eq!(menu.chosen(), Some(&"older"));
-    assert!(!menu.fold());
-    assert_eq!(menu.chosen(), Some(&"older"));
-
-    // Up to `build`, a branch: opened where it stands, and the row keeps
-    // the cursor.
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
+    // It opens on `build`, the branch against the query: opened where it
+    // stands, and the row keeps the cursor.
     assert_eq!(menu.chosen(), Some(&"build"));
     assert!(menu.fold());
     assert_eq!(menu.chosen(), Some(&"build"));
     assert_eq!(
         said(&mut menu, 12),
         [
+            "older idle 5m",
             "▾ build running 1m",
             "▸ lint asks you 2m",
-            "docs done 4m",
-            "older idle 5m"
+            "docs done 4m"
         ]
     );
 
     // The row is still the one the cursor is on: the same key closes it.
     assert!(menu.fold());
-    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+    assert_eq!(said(&mut menu, 12), ["older idle 5m", "▸ build running 1m"]);
+
+    // A row with nothing beneath it is no fold, and no chevron: it is the
+    // choice itself.
+    menu.step(Way::Back);
+    assert_eq!(menu.chosen(), Some(&"older"));
+    assert!(!menu.fold());
+    assert_eq!(menu.chosen(), Some(&"older"));
 }
 #[test]
 fn a_fold_inside_a_closed_row_is_as_it_was_when_the_row_opens_again() {
     let mut menu = sessions();
 
-    // Up from the foot to `build`, opened, and in to `lint`, opened over the
-    // one it holds.
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
+    // On `build`, opened, and in to `lint`, opened over the one it holds.
     assert!(menu.fold());
     menu.step(Way::On);
     assert_eq!(menu.chosen(), Some(&"lint"));
@@ -484,16 +479,16 @@ fn a_fold_inside_a_closed_row_is_as_it_was_when_the_row_opens_again() {
     menu.step(Way::Back);
     assert_eq!(menu.chosen(), Some(&"build"));
     assert!(menu.fold());
-    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+    assert_eq!(said(&mut menu, 12), ["older idle 5m", "▸ build running 1m"]);
     assert!(menu.fold());
     assert_eq!(
         said(&mut menu, 12),
         [
+            "older idle 5m",
             "▾ build running 1m",
             "▾ lint asks you 2m",
             "test idle 3m",
-            "docs done 4m",
-            "older idle 5m"
+            "docs done 4m"
         ]
     );
 }
@@ -501,10 +496,7 @@ fn a_fold_inside_a_closed_row_is_as_it_was_when_the_row_opens_again() {
 fn the_arrows_close_the_branch_the_cursor_is_on_and_open_it_again() {
     let mut menu = sessions();
 
-    // Up from the foot to `build`, the branch the arrows act on.
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
+    // It opens on `build`, the branch the arrows act on.
     assert_eq!(menu.chosen(), Some(&"build"));
 
     // In under a branch closed over what it holds: opened where it stands,
@@ -516,21 +508,19 @@ fn the_arrows_close_the_branch_the_cursor_is_on_and_open_it_again() {
     // Out of a branch open over them: closed again, the row still chosen.
     assert!(menu.browse(Way::Back));
     assert_eq!(menu.chosen(), Some(&"build"));
-    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+    assert_eq!(said(&mut menu, 12), ["older idle 5m", "▸ build running 1m"]);
 
     // Out of a branch closed, with no branch above it: nothing to move to.
     assert!(menu.browse(Way::Back));
     assert_eq!(menu.chosen(), Some(&"build"));
-    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+    assert_eq!(said(&mut menu, 12), ["older idle 5m", "▸ build running 1m"]);
 }
 #[test]
 fn in_under_an_open_branch_is_its_first_row_and_out_of_a_row_is_the_branch_it_is_in() {
     let mut menu = sessions();
 
-    // Up from the foot to `build`, opened over the two rows it holds.
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
+    // On `build`, the branch against the query, opened over the two rows it
+    // holds.
     assert_eq!(menu.chosen(), Some(&"build"));
     assert!(menu.browse(Way::On));
     assert_eq!(rows(&mut menu, 12).len(), 4);
@@ -557,10 +547,10 @@ fn in_under_an_open_branch_is_its_first_row_and_out_of_a_row_is_the_branch_it_is
     assert_eq!(
         said(&mut menu, 12),
         [
+            "older idle 5m",
             "▾ build running 1m",
             "▸ lint asks you 2m",
-            "docs done 4m",
-            "older idle 5m"
+            "docs done 4m"
         ]
     );
 
@@ -576,17 +566,14 @@ fn in_under_an_open_branch_is_its_first_row_and_out_of_a_row_is_the_branch_it_is
 
     // And out of build, open over both of them: closed with them.
     assert!(menu.browse(Way::Back));
-    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+    assert_eq!(said(&mut menu, 12), ["older idle 5m", "▸ build running 1m"]);
 }
 #[test]
 fn in_at_a_row_with_nothing_beneath_it_is_the_row_after_what_its_branch_holds() {
     let mut menu = sessions();
 
-    // Up from the foot to `build`, and the tree opened as the rows are
-    // walked into.
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
+    // On `build`, the branch against the query, and the tree opened as the
+    // rows are walked into.
     assert_eq!(menu.chosen(), Some(&"build"));
     assert!(menu.browse(Way::On));
     menu.step(Way::On);
@@ -600,14 +587,20 @@ fn in_at_a_row_with_nothing_beneath_it_is_the_row_after_what_its_branch_holds() 
     assert!(menu.browse(Way::On));
     assert_eq!(menu.chosen(), Some(&"docs"));
 
-    // docs holds nothing: past everything build holds is older, and nothing
-    // stands after that.
+    // docs holds nothing, and the branch that comes first stands last:
+    // there is no row after what build holds, so in from it keeps the row,
+    // and out of it is the branch it stands in.
     assert!(menu.browse(Way::On));
-    assert_eq!(menu.chosen(), Some(&"older"));
-    assert!(menu.browse(Way::On));
-    assert_eq!(menu.chosen(), Some(&"older"));
+    assert_eq!(menu.chosen(), Some(&"docs"));
     assert!(menu.browse(Way::Back));
+    assert_eq!(menu.chosen(), Some(&"build"));
+
+    // An earlier branch stands above it: in from a row of it with nothing
+    // beneath is the row after all that branch holds, there.
+    menu.step(Way::Back);
     assert_eq!(menu.chosen(), Some(&"older"));
+    assert!(menu.browse(Way::On));
+    assert_eq!(menu.chosen(), Some(&"build"));
 }
 #[test]
 fn a_query_and_a_flat_list_leave_the_arrows_to_the_caret() {
@@ -621,9 +614,6 @@ fn a_query_and_a_flat_list_leave_the_arrows_to_the_caret() {
     // A tree the query has narrowed is flat: the row stands, the folds
     // stand, and the caret is the key's.
     let mut menu = sessions();
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
     assert!(menu.fold());
     menu.step(Way::On);
     assert!(menu.fold());
@@ -640,17 +630,14 @@ fn a_query_and_a_flat_list_leave_the_arrows_to_the_caret() {
 
     // Nothing typed again: the tree as the folds left it.
     menu.clear();
-    assert_eq!(said(&mut menu, 12)[2], "test idle 3m");
+    assert_eq!(said(&mut menu, 12)[3], "test idle 3m");
 }
 #[test]
 fn what_is_typed_searches_every_row_and_clearing_it_brings_the_folds_back() {
     let mut menu = sessions();
 
-    // Up from the foot to `build`, opened, and in to `lint`, opened and
-    // closed again over the one it holds.
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
+    // On `build`, opened, and in to `lint`, opened and closed again over
+    // the one it holds.
     assert!(menu.fold());
     menu.step(Way::On);
     assert!(menu.fold());
@@ -666,7 +653,7 @@ fn what_is_typed_searches_every_row_and_clearing_it_brings_the_folds_back() {
 
     // Nothing typed: the tree again, with the row still closed.
     menu.clear();
-    assert!(rows(&mut menu, 12)[1].starts_with("  ▸ lint"));
+    assert!(rows(&mut menu, 12)[2].starts_with("  ▸ lint"));
 
     // A name is found by what it is called, not by how far in it stands.
     kind(&mut menu, "lin");
@@ -675,9 +662,6 @@ fn what_is_typed_searches_every_row_and_clearing_it_brings_the_folds_back() {
 #[test]
 fn an_open_row_stays_open_when_the_list_changes_and_is_left_where_it_is_no_parent() {
     let mut menu = sessions();
-    for _ in 0..4 {
-        menu.step(Way::Back);
-    }
     assert!(menu.fold());
     menu.step(Way::On);
     assert!(menu.fold());
@@ -692,13 +676,13 @@ fn an_open_row_stays_open_when_the_list_changes_and_is_left_where_it_is_no_paren
     ]);
     menu.relist(listed, same);
     assert_eq!(menu.chosen(), Some(&"lint"));
-    assert!(rows(&mut menu, 12)[1].starts_with("  ▾ lint"));
+    assert!(rows(&mut menu, 12)[2].starts_with("  ▾ lint"));
 
     // The agent beneath `lint` goes: it is no parent any more, and has no
     // chevron to open.
     let listed = named(&[("build", 0), ("lint", 1), ("docs", 1), ("older", 0)]);
     menu.relist(listed, same);
-    assert!(rows(&mut menu, 12)[1].starts_with("    lint"));
+    assert!(rows(&mut menu, 12)[2].starts_with("    lint"));
     assert!(!menu.fold());
 
     // A new agent beneath it arrives closed, as every branch does.
@@ -710,7 +694,7 @@ fn an_open_row_stays_open_when_the_list_changes_and_is_left_where_it_is_no_paren
         ("older", 0),
     ]);
     menu.relist(listed, same);
-    assert!(rows(&mut menu, 12)[1].starts_with("  ▸ lint"));
+    assert!(rows(&mut menu, 12)[2].starts_with("  ▸ lint"));
 }
 #[test]
 fn a_press_on_the_chevron_folds_and_a_press_elsewhere_on_the_row_chooses() {
@@ -720,26 +704,26 @@ fn a_press_on_the_chevron_folds_and_a_press_elsewhere_on_the_row_chooses() {
     // The roots stand against the border, the blanks above them: a press on
     // a row chooses it, and only a chevron folds.
     assert_eq!(menu.hit(7, 0, 40), None);
-    assert_eq!(menu.hit(8, 0, 40), Some(Hit::Fold));
-    assert_eq!(menu.chosen(), Some(&"build"));
-    assert_eq!(menu.hit(8, 5, 40), Some(Hit::Item));
-    assert_eq!(menu.hit(9, 0, 40), Some(Hit::Item));
+    assert_eq!(menu.hit(8, 0, 40), Some(Hit::Item));
     assert_eq!(menu.chosen(), Some(&"older"));
+    assert_eq!(menu.hit(9, 0, 40), Some(Hit::Fold));
+    assert_eq!(menu.chosen(), Some(&"build"));
+    assert_eq!(menu.hit(9, 5, 40), Some(Hit::Item));
+    assert_eq!(menu.chosen(), Some(&"build"));
     assert_eq!(menu.hit(10, 0, 40), None);
 
     // Opened, what it holds stands under it, and a nested chevron is
     // distinct from its indent.
-    menu.step(Way::Back);
     assert!(menu.fold());
     menu.screen(40, 12, None);
-    assert_eq!(menu.hit(6, 0, 40), Some(Hit::Fold));
-    assert_eq!(menu.hit(7, 2, 40), Some(Hit::Fold));
-    assert_eq!(menu.chosen(), Some(&"lint"));
-    assert_eq!(menu.hit(7, 4, 40), Some(Hit::Item));
-    assert_eq!(menu.hit(8, 0, 40), Some(Hit::Item));
-    assert_eq!(menu.chosen(), Some(&"docs"));
-    assert_eq!(menu.hit(9, 0, 40), Some(Hit::Item));
+    assert_eq!(menu.hit(6, 0, 40), Some(Hit::Item));
     assert_eq!(menu.chosen(), Some(&"older"));
+    assert_eq!(menu.hit(7, 0, 40), Some(Hit::Fold));
+    assert_eq!(menu.hit(8, 2, 40), Some(Hit::Fold));
+    assert_eq!(menu.chosen(), Some(&"lint"));
+    assert_eq!(menu.hit(8, 4, 40), Some(Hit::Item));
+    assert_eq!(menu.hit(9, 0, 40), Some(Hit::Item));
+    assert_eq!(menu.chosen(), Some(&"docs"));
 
     // A query cannot use the hit map of the previous frame.
     kind(&mut menu, "bui");
