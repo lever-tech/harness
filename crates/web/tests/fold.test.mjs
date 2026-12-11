@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 // what a fold says needs one.
 globalThis.matchMedia = () => ({ matches: false });
 
-const { foldText, rowCut } = await import('../site/views/transcript.mjs');
+const { foldText, rowCut, rowDue } = await import('../site/views/transcript.mjs');
 
 /** A head whose request runs past the row a page draws it in. */
 const HEAD = 'db select * from the-table-whose-name-also-runs-past-the-row';
@@ -53,4 +53,19 @@ test('a measured row says its width and what it cuts', () => {
 
   assert.deepEqual(rowCut(wide), { width: 40, cut: true });
   assert.deepEqual(rowCut(held), { width: 40, cut: false });
+});
+
+test('a row no page measures asks nothing again, and a wider one asks once', () => {
+  const unread = { foldDue: true, cutWidth: 40 };
+  const same = { width: 40, cut: false };
+  const other = { width: 30, cut: true };
+
+  // Inside a fold that is closed, or out of the page: the fold stops asking.
+  assert.equal(rowDue(unread, null), false);
+  // A head or text that changed asks; so does a width no row was read at.
+  assert.equal(rowDue({ foldDue: true, cutWidth: 40 }, same), true);
+  assert.equal(rowDue({ foldDue: false, cutWidth: 30 }, same), true);
+  assert.equal(rowDue({ foldDue: false, cutWidth: null }, other), true);
+  // Nothing changed: nothing is read.
+  assert.equal(rowDue({ foldDue: false, cutWidth: 40 }, same), false);
 });
