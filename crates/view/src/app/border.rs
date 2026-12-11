@@ -236,30 +236,19 @@ impl App {
     }
 
     /// For how long the provider still has the context, to the minute, or
-    /// why the last request found none of it, or that lh's countdown has run
-    /// out and what the next request costs for it.
+    /// what the last request found of it, or that lh's countdown has run out
+    /// and what the next request costs for it.
     fn cache(&self) -> Option<String> {
         crate::cache_warmth(&self.view.mirror, self.wall_ms())
     }
 
-    /// For how long lh's countdown has the provider holding the context:
-    /// nothing once it is out.
-    fn held_ms(&self) -> Option<u64> {
-        crate::cache_held_ms(&self.view.mirror, self.wall_ms())
-    }
-
-    /// When the border next changes with nothing happening: when a minute
-    /// of what the provider still holds is over, where lh's countdown is what
-    /// it says. A request that found the cache cold keeps it cold: no minute
-    /// changes that.
+    /// When the border next changes with nothing happening: when the cache
+    /// part says something else, where lh's countdown is what it goes by. A
+    /// minute of a countdown, the end of the countdown a request that read
+    /// nothing was counted at, and nothing past either.
     pub(super) fn border_due(&self, now_ms: u64) -> Option<u64> {
-        let held = self.held_ms().filter(|held| *held > 0)?;
-
-        if crate::cache_miss(&self.view.mirror).is_some() {
-            return None;
-        }
-
-        Some(now_ms.saturating_add((held - 1) % 60_000 + 1))
+        crate::cache_due_in(&self.view.mirror, self.wall_ms())
+            .map(|in_ms| now_ms.saturating_add(in_ms))
     }
 }
 

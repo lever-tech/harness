@@ -858,12 +858,49 @@ fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
 }
 
 #[test]
+fn the_glance_carries_the_cache_outcome_and_an_old_head_reads_without_it() {
+    use lh_session::protocol::CacheOutcome;
+
+    let glance = |outcome: Option<CacheOutcome>| Glance {
+        profile: "dev".into(),
+        model: "m".into(),
+        cache_outcome: outcome,
+        ..Glance::default()
+    };
+    let outcome =
+        |outcome: Option<CacheOutcome>| written(&glance(outcome))["cache_outcome"].clone();
+
+    for (found, said) in [
+        (CacheOutcome::Hit, json!({"what": "hit"})),
+        (CacheOutcome::Wrote, json!({"what": "wrote"})),
+        (CacheOutcome::Rebuilt, json!({"what": "rebuilt"})),
+        (CacheOutcome::Lapsed, json!({"what": "lapsed"})),
+        (CacheOutcome::Unexplained, json!({"what": "unexplained"})),
+        (CacheOutcome::Unknown, json!({"what": "unknown"})),
+    ] {
+        assert_eq!(outcome(Some(found)), said);
+    }
+
+    // Nothing found is nothing said: the field is left out, and a head written
+    // before it existed reads as one with nothing to say.
+    assert_eq!(outcome(None), Value::Null);
+
+    let mut old = to_value(glance(None)).unwrap();
+    let removed = old.as_object_mut().unwrap().remove("cache_outcome");
+    assert!(removed.is_none());
+
+    let read: Glance = from_value(old.clone()).unwrap();
+    assert!(read.cache_outcome.is_none());
+    assert_eq!(to_value(&read).unwrap(), old);
+}
+
+#[test]
 fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_core::argv::{Argv, InputMode, Shell};
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 33);
+    assert_eq!(VERSION, 34);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -872,7 +909,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 33})
+        json!({"type": "hello", "version": 34})
     );
 
     let hello_some = Down::Hello {
@@ -881,7 +918,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 33, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 34, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).
