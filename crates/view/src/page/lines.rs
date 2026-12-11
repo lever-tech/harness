@@ -12,7 +12,7 @@ use super::{Arriving, Key, Shown, actions_active, arriving, thought_active};
 use crate::outline::Content;
 use crate::spinner;
 use lh_core::conversation::Message;
-use lh_front::{Line, line::Style, width::columns};
+use lh_front::{Line, line::Style};
 use lh_session::{
     client::Mirror,
     history::{Called, End, Id, Kind, Tried, Turn},
@@ -296,8 +296,7 @@ impl<'a> Lines<'a> {
         format::ledger_detail(turn, done, self.env)
     }
 
-    /// A block's words, before any mark of work still going is put to them.
-    /// Every row it holds is named here, in reading order.
+    /// A block's words. Every row it holds is named here, in reading order.
     fn words(&self, key: &Key, width: usize) -> Vec<Line> {
         let mut next = 0;
         match key {
@@ -531,14 +530,15 @@ impl Content<Key> for Lines<'_> {
     type Line = Line;
 
     /// A block's visible text, clipped or wrapped to the outline's content
-    /// width, with the mark of work still going where the block shows it.
+    /// width.
     fn head(&self, key: &Key, width: usize) -> Vec<Line> {
-        let mut lines = self.words(key, width);
+        self.words(key, width)
+    }
 
-        if self.active(key) {
-            marked(&mut lines, width, spinner::frame(self.now_ms));
-        }
-        lines
+    /// The frame of work still going at this client's time: it stands in the
+    /// block's gutter, where its chevron comes back once the work is done.
+    fn going(&self, key: &Key) -> Option<&'static str> {
+        self.active(key).then(|| spinner::mark(self.now_ms))
     }
 
     /// An unfolded block's detail, retaining the same source and width bound.
@@ -591,21 +591,5 @@ impl Content<Key> for Lines<'_> {
             }
             _ => Vec::new(),
         }
-    }
-}
-
-/// Put the mark of work still going at the end of the block's last row.
-fn marked(lines: &mut Vec<Line>, width: usize, frame: &str) {
-    let after = match width {
-        0 => return,
-        // A screen too narrow for a space keeps the mark alone.
-        1 => frame.to_owned(),
-        _ => format!(" {frame}"),
-    };
-    let room = width.saturating_sub(columns(&after));
-
-    match lines.pop() {
-        Some(last) => lines.push(last.clip(room).and(Style::Muted, after)),
-        None => lines.push(Line::new(Style::Muted, &after)),
     }
 }

@@ -53,6 +53,14 @@ pub trait Content<K> {
 
     /// What an open leaf shows under its header.
     fn body(&self, key: &K, width: usize) -> Vec<Self::Line>;
+
+    /// The mark of work still going, which takes the block's first row in
+    /// the cell its chevron comes back to: one frame and a space, as wide as
+    /// a chevron and its space, so nothing moves when the work ends. Lines
+    /// that never show work still going say none.
+    fn going(&self, _key: &K) -> Option<&'static str> {
+        None
+    }
 }
 
 /// What stands in a row's first column.
@@ -71,6 +79,8 @@ pub enum Glyph {
     Rail,
     /// Beside the further lines of the last.
     Blank,
+    /// A frame of work still going, where the block's mark comes back.
+    Going(&'static str),
 }
 
 impl Glyph {
@@ -85,6 +95,7 @@ impl Glyph {
             Self::Last => "└ ",
             Self::Rail => "│ ",
             Self::Blank => "  ",
+            Self::Going(frame) => frame,
         }
     }
 }
@@ -297,10 +308,12 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             }
 
             let parent = groups.last().copied();
+            let going = content.going(&block.key);
             let open = self.is_open(block);
             let last = is_last(blocks, index);
 
-            let marked = block.depth > 0 || block.shape != Shape::Plain;
+            // Work still going takes a cell, as the chevron it stands for does.
+            let marked = block.depth > 0 || block.shape != Shape::Plain || going.is_some();
             // A narrow screen still keeps a column for the text.
             let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
             let room = width.saturating_sub(gutter);
@@ -344,7 +357,10 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                 rows.push(Row {
                     key: Some(block.key),
                     part: Part::Head(line),
-                    glyph: if line == 0 { first } else { further },
+                    glyph: match line {
+                        0 => going.map_or(first, Glyph::Going),
+                        _ => further,
+                    },
                     gutter,
                     parent,
                     lines: Some(lines.head.clone()),

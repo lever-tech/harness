@@ -888,11 +888,15 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
 
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
-        ["thinking · hm ⠋"]
+        ["thinking · hm"]
     );
     assert_eq!(
-        words(Lines::new(&mirror, &env).at(125).head(&Key::Thinking, 40)),
-        ["thinking · hm ⠙"]
+        Lines::new(&mirror, &env).at(0).going(&Key::Thinking),
+        Some("⠋ ")
+    );
+    assert_eq!(
+        Lines::new(&mirror, &env).at(125).going(&Key::Thinking),
+        Some("⠙ ")
     );
 
     mirror.apply(
@@ -947,6 +951,7 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
         ["thought · hm"]
     );
+    assert_eq!(Lines::new(&mirror, &env).at(0).going(&Key::Thinking), None);
 }
 
 /// A reply's calls run one at a time: only the call a recorded decision let
@@ -981,33 +986,53 @@ fn only_the_call_a_decision_let_run_shows_work_still_going() {
         ];
 
         keys.into_iter()
-            .flat_map(|key| words(lines.head(&key, 40)))
-            .collect::<Vec<_>>()
+            .map(|key| (words(lines.head(&key, 40)).join(" "), lines.going(&key)))
+            .collect::<Vec<(String, Option<&'static str>)>>()
     };
 
     let decided = || [replied(), vec![ruled("a", "allow", None)]].concat();
 
+    // The words of a row, and no mark: nothing of it is still going.
+    let quiet = |rows: [&str; 3]| -> Vec<(String, Option<&'static str>)> {
+        rows.into_iter().map(|row| (row.into(), None)).collect()
+    };
+    let frame = Some("⠋ ");
+
     // The owner reports no phase: nothing goes, whatever the log decided.
-    assert_eq!(rows(decided(), None), ["2 calls", "ls", "pwd"]);
+    assert_eq!(rows(decided(), None), quiet(["2 calls", "ls", "pwd"]));
 
     // Neither call is decided yet: both wait, and neither turns.
-    assert_eq!(rows(replied(), Some(working())), ["2 calls", "ls", "pwd"]);
+    assert_eq!(
+        rows(replied(), Some(working())),
+        quiet(["2 calls", "ls", "pwd"])
+    );
 
     // The first is decided: it runs, and only its row and its list turn.
     assert_eq!(
         rows(decided(), Some(working())),
-        ["2 calls ⠋", "ls ⠋", "pwd"]
+        [
+            ("2 calls".into(), frame),
+            ("ls".into(), frame),
+            ("pwd".into(), None),
+        ]
     );
 
     // Its result lets the next be decided: the mark moves with the run.
     let next = || [decided(), vec![clean("a"), ruled("b", "allow", None)]].concat();
 
-    assert_eq!(rows(next(), Some(working())), ["2 calls ⠋", "ls", "pwd ⠋"]);
+    assert_eq!(
+        rows(next(), Some(working())),
+        [
+            ("2 calls".into(), frame),
+            ("ls".into(), None),
+            ("pwd".into(), frame),
+        ]
+    );
 
     // The last result is here: the list owes nothing, and nothing turns.
     assert_eq!(
         rows([next(), vec![clean("b")]].concat(), Some(working())),
-        ["2 calls", "ls", "pwd"]
+        quiet(["2 calls", "ls", "pwd"])
     );
 }
 
@@ -1048,10 +1073,9 @@ fn an_ask_turns_only_once_the_person_allows_it() {
     let mut allowed = mirror(asked(Some(ruled("a", "ask", Some("allow_once")))));
     allowed.status = Some(working());
 
-    assert_eq!(
-        words(Lines::new(&allowed, &env).at(0).head(&key, 40)),
-        ["ls ⠋"]
-    );
+    let lines = Lines::new(&allowed, &env).at(0);
+    assert_eq!(words(lines.head(&key, 40)), ["ls"]);
+    assert_eq!(lines.going(&key), Some("⠋ "));
 }
 
 /// A closed list counts a call that did not run apart from one that failed,

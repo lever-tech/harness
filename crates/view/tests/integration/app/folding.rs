@@ -284,9 +284,11 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
         0,
     );
 
-    // Steps: the work list is open, every call and thinking inside it is folded.
+    // Steps: the work list is open, every call and thinking inside it is
+    // folded. Thinking is still going, so its frame stands where its chevron
+    // will come back.
     let steps = text(&mut app);
-    assert!(steps.contains("▸ thinking · preview"), "{steps}");
+    assert!(steps.contains("⠋ thinking · preview"), "{steps}");
     assert!(!steps.contains("live detail"), "{steps}");
     assert!(!steps.contains("ok"), "{steps}");
 
@@ -294,7 +296,7 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
     // when recorded.
     press(&mut app, key("ctrl+t"));
     let all = text(&mut app);
-    assert!(all.contains("▾ thinking · preview"), "{all}");
+    assert!(all.contains("⠋ thinking · preview"), "{all}");
     assert!(all.contains("live detail"), "{all}");
     assert!(all.contains("ok"), "{all}");
 
@@ -308,7 +310,7 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
     // Back to steps, then record the thought: it stays folded rather than
     // popping open.
     press(&mut app, key("ctrl+t"));
-    assert!(text(&mut app).contains("▸ thinking · preview"));
+    assert!(text(&mut app).contains("⠋ thinking · preview"));
     let reply = message(serde_json::json!({
         "role": "assistant", "reasoning": "preview\nfinal detail",
     }));

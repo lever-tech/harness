@@ -1,13 +1,26 @@
 //! Painting never owns folds, scrolling or a cursor glyph.
+use super::common::*;
+use lh_core::status::{Phase, Status};
 use lh_front::{
     Line,
     line::{Span, Style},
     width::columns,
 };
+use lh_session::{
+    client::Mirror,
+    history::Part,
+    machine::{Delta, Live},
+    protocol::Event,
+};
 use lh_view::{
-    outline::{Block, Content, Outline, Shape},
+    outline::{Block, Content, Outline, Part as Row, Shape},
+    page::{
+        self, Key,
+        lines::{Env, Lines},
+    },
     paint::paint,
 };
+use serde_json::json;
 
 struct Words;
 
@@ -259,4 +272,162 @@ fn a_mark_is_content_relative_and_never_covers_the_gutter() {
     assert!(painted.iter().enumerate().all(|(row, line)| {
         row == at || line.spans.iter().all(|span| span.style != Style::Selection)
     }));
+}
+
+/// The screen a mirror's tree paints at `now_ms`, each row with the block it
+/// belongs to.
+fn screen(mirror: &Mirror, now_ms: u64) -> Vec<(Option<Key>, Line)> {
+    let env = Env::default();
+    let blocks = page::blocks_at(mirror, page::Zoom::All, now_ms, &page::Shown::whole(mirror));
+    let content = Lines::new(mirror, &env).at(now_ms);
+
+    let mut outline = Outline::default();
+    outline.lay(&blocks, &content, 40, 20);
+    let painted = paint(&outline, 20, &[]);
+
+    (outline.screen().iter().zip(painted))
+        .filter(|(row, _)| row.part != Row::Gap)
+        .map(|(row, line)| (row.key, line))
+        .collect()
+}
+
+/// The rows `key` stands on, as painted.
+fn rows(screen: &[(Option<Key>, Line)], key: Key) -> Vec<Line> {
+    (screen.iter().filter(|(at, _)| *at == Some(key)))
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+/// A block whose work is going shows its frame where its chevron will come
+/// back, and its last row carries no mark: the gutter never moves.
+#[test]
+fn going_takes_the_cell_its_chevron_comes_back_to() {
+    let key = node(2, Part::Call(0));
+    let records = vec![
+        started(1),
+        user("go"),
+        call("shell", json!({"command": "ls"})),
+        ruled("a", "allow", None),
+    ];
+
+    let mut going = mirror(records.clone());
+    going.apply(
+        Event::Status {
+            status: Some(Status {
+                phase: Phase::Tool,
+                ..working()
+            }),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
+    assert!(Lines::new(&going, &Env::default()).active(&key));
+
+    let live = rows(&screen(&going, 0), key);
+    assert_eq!(live[0].text(), "⠋ ls", "the frame stands in the gutter");
+    assert!(
+        live[0]
+            .spans
+            .iter()
+            .any(|span| (span.style, span.text.as_str()) == (Style::Muted, "⠋ ")),
+        "the frame keeps the look it had at the end of a row: {:?}",
+        live[0].spans
+    );
+    let last = live.last().expect("the block is on screen").text();
+    assert!(
+        !last.ends_with('⠋'),
+        "nothing trails the block's last row: {last:?}"
+    );
+
+    // Its result ends the work: the chevron comes back to that same cell, and
+    // the words begin at the same column.
+    let mut done = mirror([records, vec![result("a")]].concat());
+    done.status = None;
+
+    let settled = rows(&screen(&done, 0), key);
+    let head = settled.first().expect("the block is on screen").text();
+    assert!(head.starts_with("▾ ls"), "the chevron is back: {head:?}");
+
+    // Both marks take the columns before the words: one cell and its space.
+    let after = |row: &str, mark: &str| columns(&row[..mark.len()]);
+    assert_eq!(after(&live[0].text(), "⠋ "), 2);
+    assert_eq!(after(&head, "▾ "), 2);
+}
+
+/// A block of several rows marks the first of them, and leaves the last as
+/// words: what is still going is said once, in the gutter.
+#[test]
+fn a_going_block_marks_only_its_first_row() {
+    let mut mirror = mirror(vec![started(1), user("go")]);
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Status {
+            status: Some(Status {
+                phase: Phase::Thinking,
+                ..working()
+            }),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
+
+    let key = Key::Thinking;
+    assert!(Lines::new(&mirror, &Env::default()).active(&key));
+
+    let live: Vec<String> = (rows(&screen(&mirror, 0), key).iter())
+        .map(Line::text)
+        .collect();
+    assert_eq!(
+        live.len(),
+        2,
+        "a header and the reasoning under it: {live:?}"
+    );
+    assert_eq!(live[0], "⠋ thinking · hm");
+    assert!(
+        !live[1].contains('⠋'),
+        "the last row says only what it holds: {:?}",
+        live[1]
+    );
+}
+
+/// A block with no chevron to replace takes the cell one would: the call that
+/// is still being written stands where its record will.
+#[test]
+fn a_going_block_with_no_chevron_takes_the_cell_one_would() {
+    let mut mirror = mirror(vec![started(1), user("go")]);
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Status {
+            status: Some(Status {
+                phase: Phase::Generating,
+                ..working()
+            }),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
+
+    let key = Key::Calling;
+    assert!(Lines::new(&mirror, &Env::default()).active(&key));
+
+    let live: Vec<String> = (rows(&screen(&mirror, 0), key).iter())
+        .map(Line::text)
+        .collect();
+    assert_eq!(live, ["⠋ call · shell"]);
 }

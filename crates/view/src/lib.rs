@@ -327,9 +327,12 @@ pub fn has_unshown_pending_settings(
 // A paint-only clock; it never changes the owner's phase or history.
 mod spinner {
     pub(crate) const FRAME_MS: u64 = 125;
-    const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    /// Each frame with the space after it: one cell of mark, as wide as a
+    /// chevron and the space beside it.
+    const FRAMES: [&str; 8] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ "];
 
-    pub(crate) fn frame(now_ms: u64) -> &'static str {
+    /// The mark of work still going at `now_ms`.
+    pub(crate) fn mark(now_ms: u64) -> &'static str {
         FRAMES[(now_ms / FRAME_MS % FRAMES.len() as u64) as usize]
     }
 

@@ -1,5 +1,5 @@
 //! Terminal lines from the outline's already-scrolled screen.
-use crate::outline::Outline;
+use crate::outline::{Glyph, Outline};
 use lh_front::{Line, line::Style};
 use std::ops::Range;
 
@@ -24,11 +24,21 @@ pub fn paint<K: Copy + Ord>(
         };
         let glyph_width = if glyph.is_empty() { 0 } else { 2 };
         let indent = gutter.saturating_sub(glyph_width);
-        // The gutter is spaces and a mark of the tree: already escaped.
-        let mut prefix = " ".repeat(indent);
-        prefix.push_str(glyph);
 
-        let mut line = Line::raw(Style::Chrome, prefix);
+        // The gutter is spaces and a mark: already escaped. Work still going
+        // stands in the cell the block's mark comes back to, and keeps the
+        // muted look its frame had at the end of a row; the tree's own marks
+        // are chrome, and take their spaces with them.
+        let mut line = match row.glyph {
+            Glyph::Going(frame) if !glyph.is_empty() => {
+                Line::raw(Style::Chrome, " ".repeat(indent)).and(Style::Muted, frame.to_owned())
+            }
+            _ => {
+                let mut prefix = " ".repeat(indent);
+                prefix.push_str(glyph);
+                Line::raw(Style::Chrome, prefix)
+            }
+        };
 
         if let Some(content) = row.line() {
             let content = match marks.get(index).and_then(Option::as_ref) {

@@ -91,6 +91,7 @@ impl Tree {
                     Glyph::Last => "└ ",
                     Glyph::Rail => "│ ",
                     Glyph::Blank => "  ",
+                    Glyph::Going(frame) => frame,
                 };
                 let glyph_width = if glyph.is_empty() { 0 } else { 2 };
                 let indent = " ".repeat(row.gutter().saturating_sub(glyph_width));

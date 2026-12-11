@@ -661,7 +661,8 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call");
-    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call ⠋"]);
+    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call"]);
+    assert_eq!(lines.going(&Key::Calling), Some("⠋ "));
 
     let unnamed_stamp = stamp_at(&mirror, Key::Calling, 0).unwrap();
 
@@ -676,7 +677,8 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
 
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call · shell");
-    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell ⠋"]);
+    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell"]);
+    assert_eq!(lines.going(&Key::Calling), Some("⠋ "));
 
     mirror.apply(
         Event::Live(Live::Delta(Delta::Call(Some("mcp".into())))),
@@ -689,10 +691,8 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
 
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call · shell, mcp");
-    assert_eq!(
-        words(lines.head(&Key::Calling, 40)),
-        ["call · shell, mcp ⠋"]
-    );
+    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell, mcp"]);
+    assert_eq!(lines.going(&Key::Calling), Some("⠋ "));
 
     // Zoom::Story folds Key::Calling into the closed Work group; Steps/All keep it open.
     assert_eq!(
@@ -787,7 +787,8 @@ fn arriving_steps_fold_counts_and_spinners_after_work_and_edit() {
 
     let work = node(2, Part::Work(1));
     let lines = Lines::new(&after_work, &env);
-    assert_eq!(words(lines.head(&work, 40)), ["3 calls ⠋"]);
+    assert_eq!(words(lines.head(&work, 40)), ["3 calls"]);
+    assert_eq!(lines.going(&work), Some("⠋ "));
 
     // After an Edit (compaction), Zoom::Story groups [Edit, Calling] into Key::Between(edit)
     // with the arriving count and spinner, while Edit itself stays still in Zoom::Steps.
@@ -822,7 +823,8 @@ fn arriving_steps_fold_counts_and_spinners_after_work_and_edit() {
     let lines = Lines::new(&after_edit, &env);
     assert!(!lines.active(&Key::Node(edit_id)));
     assert!(lines.active(&between));
-    assert_eq!(words(lines.head(&between, 40)), ["1 call · 1 compaction ⠋"]);
+    assert_eq!(words(lines.head(&between, 40)), ["1 call · 1 compaction"]);
+    assert_eq!(lines.going(&between), Some("⠋ "));
 
     let story_stamp = |now_ms| {
         let whole = page::Shown::whole(&after_edit);
@@ -851,12 +853,13 @@ fn live_thinking_switches_label_to_thought_when_thinking_stops() {
     assert_eq!(lines.statement(&Key::Thinking), "thought · hm");
     assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thought · hm"]);
 
-    // During Phase::Thinking, label is "thinking" with spinner.
+    // During Phase::Thinking, label is "thinking" with a spinner in the gutter.
     mirror.apply(phase_status(Phase::Thinking), None, 0, 0);
     let active_stamp = stamp_at(&mirror, Key::Thinking, 0).unwrap();
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Thinking), "thinking · hm");
-    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thinking · hm ⠋"]);
+    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thinking · hm"]);
+    assert_eq!(lines.going(&Key::Thinking), Some("⠋ "));
 
     // Once phase moves to Generating, label flips back to "thought" and stamp updates.
     mirror.apply(phase_status(Phase::Generating), None, 0, 0);
