@@ -73,6 +73,7 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
             .map(|value| u64::from(value.0)),
         compaction: config.profile.compaction.clone(),
         compact_prompt: Some(config.prompts.compact.clone()),
+        billing: config.profile.billing,
         efforts: config.profile.efforts.clone(),
         default_effort: config.profile.effort,
     };

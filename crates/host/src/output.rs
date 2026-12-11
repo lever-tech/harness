@@ -92,3 +92,18 @@ pub fn text(out: &mut dyn Write, text: &str) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+
+/// How many columns standard output has, where it is a terminal that will
+/// say. A pipe or a file has none: what is read there is written for the
+/// width a page has, not for a window.
+pub fn columns() -> Option<usize> {
+    // SAFETY: a winsize is integers all through, and the ioctl below writes
+    // every one of them before any is read.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+
+    // SAFETY: TIOCGWINSZ fills the winsize it is handed or fails, and reads
+    // nothing else.
+    let asked = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+
+    (asked == 0 && size.ws_col > 0).then(|| usize::from(size.ws_col))
+}

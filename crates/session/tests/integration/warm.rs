@@ -637,7 +637,7 @@ fn a_cut_warm_keeps_usage_clean_and_updates_measured_len_after_rewind() {
     assert_eq!(glance.measured.unwrap().prompt_tokens, 80);
     assert_eq!(glance.measured_ms, attempt.ended_unix_ms);
     assert!(glance.usage.complete);
-    assert!(!glance.usage.unpriced);
+    assert_eq!(glance.usage.unknown, 0);
     assert_eq!(
         session.machine.state().measured_len(),
         session.machine.state().context().len()

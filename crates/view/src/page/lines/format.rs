@@ -1,6 +1,6 @@
 //! Width-bounded leaf rendering and recorded turn facts.
 use super::{Env, calendar, table};
-use lh_core::usage::{Rate, dollars};
+use lh_core::usage::Rate;
 use lh_front::{
     Line,
     line::{Cell, Row, RowKind, Span, Style, tokens},
@@ -406,11 +406,8 @@ pub(super) fn footer_line(turn: &Turn, env: &Env) -> Option<(String, Style)> {
     ));
 
     let usage = &turn.usage;
-    if usage.priced && usage.unpriced {
-        // The spine does not yet carry an unpriced-token subtotal.
-        parts.push(format!("{} + unpriced tokens", dollars(usage.cost_usd)));
-    } else if let Some(cost) = usage.cost() {
-        parts.push(cost);
+    if let Some(money) = usage.money() {
+        parts.push(money);
     } else if usage.prompt > 0 || usage.completion > 0 {
         parts.push(format!(
             "{} tok",
