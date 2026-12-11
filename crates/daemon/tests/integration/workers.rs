@@ -1291,6 +1291,9 @@ fn consultation_adds_an_existing_frozen_path() {
     assert_eq!(input["loads"][0]["value"], json!(value));
 }
 
+#[path = "workers/limits.rs"]
+mod limits;
+
 #[path = "workers/values.rs"]
 mod values;
 

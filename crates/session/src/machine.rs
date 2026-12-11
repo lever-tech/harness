@@ -553,6 +553,7 @@ impl Machine {
             pending: self.pending_settings.glance(self.pending_compact.is_some()),
             efforts,
             moving_shells: Some(moving_shells),
+            limits: None,
         }
     }
 
