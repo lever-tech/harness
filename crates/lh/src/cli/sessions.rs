@@ -393,13 +393,50 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
     let taking = Taking::read(invocation)?;
     let picked = matches!(taking, Taking::Filter(_));
     let mut connection = connect(invocation)?;
-    let ids = taken(&mut connection, taking)?;
+    let mut ids = taken(&mut connection, taking)?;
+    let mut put_away: Vec<String> = Vec::new();
+
+    // A session put away is out of the list, and `delete` is the one command
+    // that takes it from there: a filter reaches the shelf too.
+    if let (Change::Delete, Taking::Filter(filter)) = (how, taking) {
+        let shelf = shelf(&mut connection)?;
+
+        // A sweep that cannot see every session on the shelf does not start:
+        // the one it cannot read may be the one the filter picks.
+        if !shelf.unreadable.is_empty() || shelf.unnamed > 0 {
+            unreadable(&shelf)?;
+            let left = shelf.unreadable.len() as u64 + shelf.unnamed;
+            let why = format!("{left} sessions put away could not be read: nothing was deleted");
+
+            return Err(Error::new("SessionsNotListed").with(Fact::Reason(why)));
+        }
+
+        put_away = (shelf.briefs.values())
+            .filter(|brief| brief.parent().is_none() && filter.takes(brief))
+            .map(|brief| brief.id.clone())
+            .collect();
+
+        ids.extend(put_away.iter().cloned());
+        ids.sort();
+        ids.dedup();
+    }
+
     let mut done: Vec<&str> = Vec::new();
     let mut undone: Vec<&str> = Vec::new();
     let mut first = None;
 
     for session in &ids {
-        match apply_on(&mut connection, how, session) {
+        let from_shelf = put_away.iter().any(|id| id == session);
+
+        // The owner deletes what is in the list: one put away comes back for
+        // the moment it takes to delete it.
+        let changed = match from_shelf {
+            true => apply_on(&mut connection, Change::Restore, session)
+                .and_then(|_| apply_on(&mut connection, how, session)),
+            false => apply_on(&mut connection, how, session),
+        };
+
+        match changed {
             Ok(_) => done.push(session),
             Err(error) => {
                 undone.push(session);
@@ -574,29 +611,38 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     }
 }
 
-/// `--archived`: the sessions put away, each printed once by the list's own
-/// rules. Nothing of them runs, so the owner reads their logs, and what only a
-/// running configuration gives — the context window a summary fills — is not
-/// there to print.
-fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let mut connection = connect(invocation)?;
-    let mut briefs: BTreeMap<String, Brief> = BTreeMap::new();
-    let mut unreadable: Vec<(String, WireError)> = Vec::new();
-    let mut unnamed = 0;
+/// What the owner has put away: the sessions it read, the ones it could not,
+/// and how many more it could not name.
+struct Shelf {
+    briefs: BTreeMap<String, Brief>,
+    unreadable: Vec<(String, WireError)>,
+    unnamed: u64,
+}
+
+/// Asks the owner what it has put away. Nothing of a session on the shelf
+/// runs, so the owner reads its log and says what the log says.
+fn shelf(connection: &mut Connection) -> Result<Shelf> {
+    let mut shelf = Shelf {
+        briefs: BTreeMap::new(),
+        unreadable: Vec::new(),
+        unnamed: 0,
+    };
     let mut keep = |down: &Down| {
         match down {
             Down::Archived { brief, .. } => {
-                briefs.insert(brief.id.clone(), brief.clone());
+                shelf.briefs.insert(brief.id.clone(), brief.clone());
             }
-            Down::Unreadable { id, error, .. } => unreadable.push((id.clone(), error.clone())),
-            Down::Unnamed { count, .. } => unnamed = *count,
+            Down::Unreadable { id, error, .. } => {
+                shelf.unreadable.push((id.clone(), error.clone()));
+            }
+            Down::Unnamed { count, .. } => shelf.unnamed = *count,
             _ => {}
         }
         Ok(())
     };
 
     resolve::ask(
-        &mut connection,
+        connection,
         &Up::Archived { tag: ASKED },
         Some(SLOW),
         &mut keep,
@@ -613,35 +659,56 @@ fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     )
     .map_err(|error| resolve::slow(error, "the listing of the archive", SLOW))?;
 
+    Ok(shelf)
+}
+
+/// Names the sessions on the shelf the owner could not read, and why, so that
+/// nothing is dropped without a word.
+fn unreadable(shelf: &Shelf) -> Result<()> {
+    for (id, error) in &shelf.unreadable {
+        let why = error.display_detail();
+
+        writeln!(std::io::stderr(), "lh: {}: {id}: {why}", error.code)?;
+    }
+    if shelf.unnamed > 0 {
+        writeln!(
+            std::io::stderr(),
+            "lh: SessionUnreadable: {} more could not be named",
+            shelf.unnamed
+        )?;
+    }
+
+    Ok(())
+}
+
+/// `--archived`: the sessions put away, each printed once by the list's own
+/// rules. Nothing of them runs, so the owner reads their logs, and what only a
+/// running configuration gives — the context window a summary fills — is not
+/// there to print.
+fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let shelf = shelf(&mut connection)?;
     let json = invocation.has("json");
-    print(out, &briefs, None, json, Clock::from_env().wall_ms())?;
+
+    print(out, &shelf.briefs, None, json, Clock::from_env().wall_ms())?;
 
     // Nothing on the shelf is dropped without a word: each one the owner could
     // not read is named, and the command says it did not print the whole shelf.
-    for (id, error) in &unreadable {
-        if json {
+    if json {
+        for (id, error) in &shelf.unreadable {
             output::json(
                 out,
                 &json!({"type": "unreadable", "id": id, "error": error}),
             )?;
-        } else {
-            let why = error.display_detail();
+        }
+        if shelf.unnamed > 0 {
+            output::json(out, &json!({"type": "unnamed", "count": shelf.unnamed}))?;
+        }
+    } else {
+        unreadable(&shelf)?;
+    }
 
-            writeln!(std::io::stderr(), "lh: {}: {id}: {why}", error.code)?;
-        }
-    }
-    // The owner names a bounded number of them; the rest is said as a count.
-    if unnamed > 0 {
-        if json {
-            output::json(out, &json!({"type": "unnamed", "count": unnamed}))?;
-        } else {
-            writeln!(
-                std::io::stderr(),
-                "lh: SessionUnreadable: {unnamed} more could not be named"
-            )?;
-        }
-    }
-    if unreadable.is_empty() && unnamed == 0 {
+    if shelf.unreadable.is_empty() && shelf.unnamed == 0 {
         return Ok(0);
     }
 

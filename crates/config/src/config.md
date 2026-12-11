@@ -139,7 +139,10 @@ it is headless no more. A session nobody is at ended with nobody to tell: it
 ranks idle rather than unseen, though a failure still asks.
 `lh archive` and `lh delete` take those filters too, `--idle` with them, and
 leave out any session something runs in; `lh delete` with a filter needs
-`--yes`.
+`--yes`. The list holds no session put away, so `lh sessions seen` and
+`lh archive` read only what is not; `lh delete` with a filter reaches the
+shelf as well, bringing each session back for the moment it takes to delete
+it.
 
 A session put away is out of the list and no beginning of its id names it:
 `lh restore ID` names it whole. Until then the commands that would change it
