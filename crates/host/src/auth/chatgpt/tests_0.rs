@@ -1,5 +1,5 @@
 use super::*;
-use lh_testkit::{Peer, TempDir, response};
+use lh_testkit::{Peer, Refused, TempDir, response};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
 fn record() -> Record {
@@ -125,13 +125,12 @@ fn rotation_marks_uncertainty_before_network_and_never_retries() {
 fn a_refresh_that_never_connects_can_be_tried_again() {
     let (_tmp, path) = auth();
     expired_store(&path);
-    // A port nothing listens on: the request never leaves.
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    // A port nothing answers on, and nothing else may: the request never
+    // leaves, whichever way the two tries fall.
+    let issuer = Refused::open();
     let client = client(Clock::test(None));
     for _ in 0..2 {
-        let result = credential_at(&client, &path, &Flag::new(false), &issuer);
+        let result = credential_at(&client, &path, &Flag::new(false), issuer.url());
         assert_eq!(result.err().unwrap().name(), "ConnectFailed");
     }
     assert!(state(&path) == State::Ready);
