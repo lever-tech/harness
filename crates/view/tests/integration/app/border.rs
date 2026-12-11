@@ -284,7 +284,7 @@ fn planned(app: &mut App, windows: Vec<lh_core::limits::Window>) {
             runtime: Runtime {
                 context_used: Some(48_000),
                 context_tokens: Some(200_000),
-                limits: Some(lh_core::limits::Limits { at_ms: 0, windows }),
+                limits: Some(lh_core::limits::Limits { windows }),
                 ..Runtime::default()
             },
         }),
@@ -335,22 +335,86 @@ fn a_border_with_no_reading_is_the_border_it_was() {
     }
 }
 
-#[test]
-fn a_plan_reading_stands_beside_the_context_and_never_stale() {
+/// The border at `width`, with a plan reading `used` of one window where one
+/// is given.
+fn row_at(width: usize, used: Option<f64>) -> String {
     let mut app = spent();
-    planned(&mut app, vec![window(0.37, None)]);
+    if let Some(used) = used {
+        planned(&mut app, vec![window(used, None)]);
+    }
     app.handle(
         Occurrence::Resize {
-            width: 40,
+            width: width.try_into().expect("a width"),
             height: 18,
         },
         0,
     );
+    edge(&mut app)
+}
 
-    assert_eq!(edge(&mut app), "root $1.24 48k/200k 5h 37% ──── fake max");
+/// A reading is the last thing on the left and the first given up: what
+/// stands without one stands with one, at every width, and the frame is the
+/// frame either way.
+#[test]
+fn a_reading_costs_no_count_and_flips_no_frame() {
+    for (width, without, with) in [
+        (
+            40,
+            "─ root $1.24 48k/200k ─────── fake max ─",
+            "─ root $1.24 48k/200k ─────── fake max ─",
+        ),
+        (
+            48,
+            "root $1.24 48k/200k 1 agent at work ─── fake max",
+            "root $1.24 48k/200k 1 agent at work ─── fake max",
+        ),
+        (
+            52,
+            "─ root $1.24 48k/200k 1 agent at work ─── fake max ─",
+            "─ root $1.24 48k/200k 1 agent at work ─── fake max ─",
+        ),
+        (
+            60,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
+        ),
+        (
+            80,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────── fake max ─",
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 5h 37% ──── fake max ─",
+        ),
+    ] {
+        assert_eq!(row_at(width, None), without, "at {width}");
+        assert_eq!(row_at(width, Some(0.37)), with, "at {width}");
 
-    // A window that reset is gone from the border, and what is left of a
-    // reading still stands: the second window has no reset to pass.
+        // At every width, a reading costs no piece and no frame: where it
+        // does not fit, the row is the one it was.
+        let bare = row_at(width, None);
+        let read = row_at(width, Some(0.37));
+        for piece in ["root", "$1.24", "48k/200k", "fake max"] {
+            assert_eq!(
+                read.contains(piece),
+                bare.contains(piece),
+                "{piece} at {width}: {read:?}"
+            );
+        }
+        assert_eq!(
+            read.starts_with("─ "),
+            bare.starts_with("─ "),
+            "the frame at {width}: {read:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plan_reading_stands_after_the_counts_and_never_stale() {
+    // Room for everything, so the reading stands after the counts.
+    assert_eq!(
+        row_at(80, Some(0.37)),
+        "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 5h 37% ──── fake max ─"
+    );
+    // A window that reset is gone, and what is left of a reading still
+    // stands: the second window has no reset to pass.
     let mut app = spent();
     planned(
         &mut app,
@@ -365,13 +429,16 @@ fn a_plan_reading_stands_beside_the_context_and_never_stale() {
     );
     app.handle(
         Occurrence::Resize {
-            width: 40,
+            width: 80,
             height: 18,
         },
         0,
     );
 
-    assert_eq!(edge(&mut app), "root $1.24 48k/200k 7d 12% ──── fake max");
+    assert_eq!(
+        edge(&mut app),
+        "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 7d 12% ──── fake max ─"
+    );
 
     // Four fifths used is said in the voice of a question, and nineteen
     // twentieths in the voice of a fault: the palette's own words.
@@ -384,7 +451,7 @@ fn a_plan_reading_stands_beside_the_context_and_never_stale() {
         planned(&mut app, vec![window(used, None)]);
         app.handle(
             Occurrence::Resize {
-                width: 40,
+                width: 80,
                 height: 18,
             },
             0,
@@ -399,4 +466,49 @@ fn a_plan_reading_stands_beside_the_context_and_never_stale() {
 
         assert_eq!(said.style, style, "{used}: {:?}", border.text());
     }
+}
+
+/// A reading that names a reset is a reason for a frame at the instant the
+/// window closes, and at no other: the border asks for the one frame that
+/// takes the spent window off it, and for none after that.
+#[test]
+fn the_border_is_due_when_its_window_has_reset() {
+    let mut app = spent();
+
+    assert_eq!(
+        app.due(0),
+        None,
+        "a session with nothing to pass asks for none"
+    );
+
+    // Thirty seconds after the wall this client began on, the window closes.
+    planned(&mut app, vec![window(0.37, Some(10 * DAY_MS + 30_000))]);
+    assert_eq!(app.due(0), Some(30_000));
+
+    // The frame it asked for is the one it stands at: the window is spent,
+    // and the border asks for nothing more.
+    app.screen(30_000);
+    assert_eq!(app.due(30_000), None);
+
+    // A window that names no reset names no instant either: nothing on the
+    // wall makes it due.
+    let mut app = spent();
+    planned(&mut app, vec![window(0.37, None)]);
+    assert_eq!(app.due(0), None);
+
+    // Two windows due at different instants: the first it is due is the
+    // first of them.
+    let mut app = spent();
+    planned(
+        &mut app,
+        vec![
+            window(0.37, Some(10 * DAY_MS + 90_000)),
+            lh_core::limits::Window {
+                label: "7d".into(),
+                used: 0.12,
+                reset_ms: Some(10 * DAY_MS + 30_000),
+            },
+        ],
+    );
+    assert_eq!(app.due(0), Some(30_000));
 }
