@@ -506,13 +506,17 @@ impl Coordinator {
         self.connection == Connection::Online && self.shown()
     }
 
-    /// The session shown has said nothing: the log it follows begins where
-    /// that log would. A head whose records are still to come draws no block
-    /// and has said nothing all the same, so it is the head that answers this
-    /// and not what is drawn.
+    /// The session shown has said nothing: the window begins where the log
+    /// does, and no turn has begun in it. A head whose records are still to
+    /// come begins past the log's own first record, and a log gone back
+    /// before its first turn still holds it: neither is a session that said
+    /// nothing.
     fn blank(&self) -> bool {
-        self.current()
-            .is_some_and(|hot| hot.mirror.head() == Some(0))
+        self.ready()
+            && !self.older()
+            && self
+                .current()
+                .is_some_and(|hot| hot.mirror.glance.turns == 0)
     }
 
     /// The session shown has sent its own glance. Until it does, the empty

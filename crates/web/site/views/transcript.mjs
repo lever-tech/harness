@@ -137,6 +137,16 @@ function previewPrompt(text) {
   return flat.length > 42 ? `${flat.slice(0, 42)}…` : flat;
 }
 
+/**
+ * Whether the session shown has said nothing: the state says its log holds no
+ * turn and that the window begins where that log does, and nothing of it is
+ * drawn here. What is drawn is this page's to know — a queued prompt is a
+ * block before any turn has begun — so the two are taken together.
+ */
+export function saysNothing(state, blocks) {
+  return Boolean(state?.blank) && blocks.length === 0;
+}
+
 const REDUCED_MOTION = matchMedia('(prefers-reduced-motion: reduce)');
 
 function reducedMotion() {
@@ -746,11 +756,12 @@ export class TranscriptView {
       return;
     }
 
-    // Nothing drawn before the session says where its records begin is not
-    // nothing said: the mark waits for that, and the state says which it is.
-    // A window empty while its records are still to come draws nothing and
-    // hides nothing: a pane hidden under the caret is a pane that takes it.
-    const isEmpty = Boolean(state.blank);
+    // A session that has said nothing shows the mark and gives the pane up
+    // for it; one whose records have not arrived, and one gone back before
+    // its first turn, are neither. The state says whether the log has said
+    // anything, and what is drawn here says whether anything is showing: a
+    // window with nothing drawn yet draws nothing and hides nothing.
+    const isEmpty = saysNothing(state, blocks);
 
     this.dom.app.dataset.empty = String(isEmpty);
     this.dom.viewportWrap.hidden = isEmpty;
