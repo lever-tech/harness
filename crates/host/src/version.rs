@@ -141,6 +141,28 @@ fn date(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The repository states its version once, in the workspace it builds from:
+    /// the desktop, which is no member of that workspace and carries its own
+    /// graph, states the same number rather than one of its own.
+    #[test]
+    fn the_desktop_states_the_version_the_workspace_does() {
+        let version = env!("CARGO_PKG_VERSION");
+        let package = include_str!("../../../desktop/src-tauri/Cargo.toml");
+        let config = include_str!("../../../desktop/src-tauri/tauri.conf.json");
+
+        let states = |text: &str, form: &str| {
+            (text.lines()).any(|line| line.trim().trim_end_matches(',') == form)
+        };
+        assert!(
+            states(package, &format!("version = \"{version}\"")),
+            "desktop/src-tauri/Cargo.toml states no version = \"{version}\""
+        );
+        assert!(
+            states(config, &format!("\"version\": \"{version}\"")),
+            "desktop/src-tauri/tauri.conf.json states no version {version}"
+        );
+    }
+
     /// The version alone, for the facts a build has without a date.
     fn version(cargo: &str, describe: Option<&str>, rev: Option<&str>, dirty: bool) -> String {
         let facts = Facts {
