@@ -26,7 +26,7 @@ use lh_session::{
     protocol::{Down, Loadable, Up, WireError},
     record::{Done, Outcome},
 };
-use resume::{Mine, Step};
+use resume::{Halt, Mine, Step};
 use std::{
     io::Write,
     sync::{atomic::Ordering, mpsc::RecvTimeoutError},
@@ -285,7 +285,12 @@ fn follow(
                 session,
             } = running;
 
-            return mine.over(invocation, link, session);
+            // A time that ran out with the session yet to say which prompt
+            // is this run's goes on for the same bound: the turn this run
+            // began is ended by the stop that name makes possible.
+            if let Some(code) = mine.over(invocation, link, session)? {
+                return Ok(code);
+            }
         }
     }
 }
@@ -301,7 +306,11 @@ fn idle(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
     if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
         return Ok(Keep::End(130));
     }
-    if mine.untold() && cancel::requested() && !ask_stop(invocation, mine, link, session)? {
+    if mine.untold()
+        && (cancel::requested() || mine.stopping)
+        && !ask_stop(invocation, mine, link, session)?
+        && cancel::requested()
+    {
         return Ok(Keep::End(130));
     }
 
@@ -328,7 +337,11 @@ fn away(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
     }
     // A stop asked for goes in again on the connection that came back: what
     // the one before it was told is that connection's, not this one's.
-    if mine.untold() && cancel::requested() && !link.halt(invocation, mine, session)? {
+    if mine.untold()
+        && (cancel::requested() || mine.stopping)
+        && !link.halt(invocation, mine, session)?
+        && cancel::requested()
+    {
         return Ok(Keep::End(130));
     }
 
@@ -356,9 +369,11 @@ fn message(
     if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
         return Ok(Keep::End(130));
     }
-    if mine.untold() && cancel::requested() {
-        *printing = false;
-        if !ask_stop(invocation, mine, link, session)? {
+    if mine.untold() && (cancel::requested() || mine.stopping) {
+        if cancel::requested() {
+            *printing = false;
+        }
+        if !ask_stop(invocation, mine, link, session)? && cancel::requested() {
             return Ok(Keep::End(130));
         }
     }
@@ -509,24 +524,22 @@ impl Link {
 /// taken back, and only the turn that took it is stopped, with the agents it
 /// began. Whether anything is left to wait for.
 fn stop(connection: &mut Connection, session: &str, mine: &mut Mine) -> Result<bool> {
-    let Some(id) = mine.id else {
-        // The session has not said where the prompt went, so it is still this
-        // run's: the stop goes in when it does. A run that sent none has
-        // nothing of its own to end.
-        return Ok(mine.text.is_some());
-    };
     let session = session.to_owned();
 
-    if mine.taken() {
-        connection.send(&Up::Stop {
-            session,
-            children: true,
-        })?;
-    } else {
-        connection.send(&Up::Withdraw {
+    match mine.halt() {
+        // A prompt the session has not named yet is still this run's: the
+        // stop goes in when the name does, and a run that sent no prompt has
+        // nothing of its own to end.
+        Halt::Nothing => return Ok(false),
+        Halt::Waiting => return Ok(true),
+        Halt::Withdraw(id) => connection.send(&Up::Withdraw {
             session,
             inputs: vec![id],
-        })?;
+        })?,
+        Halt::Stop => connection.send(&Up::Stop {
+            session,
+            children: true,
+        })?,
     }
     mine.told = Some(mine.generation);
 

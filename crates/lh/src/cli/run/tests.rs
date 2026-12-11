@@ -854,3 +854,82 @@ fn the_timeout_is_a_whole_number_of_seconds() {
         );
     }
 }
+
+#[test]
+fn a_prompt_the_session_has_not_named_waits_to_be_stopped() {
+    let clock = Clock::default();
+    let mut mine = begun(Some("go"));
+
+    // Sent, and the session has not said which prompt it is: there is no
+    // request to end it by, and a stop now would be for whatever runs.
+    assert_eq!(mine.halt(), Halt::Waiting);
+    mine.stop_requested(&clock);
+    assert!(!mine.released(&clock), "a stop waits for the name");
+    assert_eq!(mine.wait(&clock), LOOK, "a look waits for a message");
+
+    // The bound on waiting is the bound a stop no turn answers has: past it
+    // the run goes, and says the session never named the prompt.
+    mine.stopped_at = clock.now().checked_sub(STOP_LIMIT);
+    mine.deadline = clock.now().checked_sub(Duration::from_secs(1));
+    assert!(mine.released(&clock), "the name is not waited on for ever");
+    assert_eq!(mine.wait(&clock), SLICE, "and the run goes at once");
+}
+
+#[test]
+fn what_ending_this_run_takes_follows_what_the_session_says() {
+    let clock = Clock::default();
+    let mut mine = begun(Some("go"));
+    assert_eq!(mine.halt(), Halt::Waiting);
+
+    // The session names the prompt: it waits for a turn, and is taken back by
+    // that name.
+    assert!(matches!(
+        mine.take(at(4, Record::Input(accepted(1))), SESSION, CLIENT),
+        Ok(Step::Wait)
+    ));
+    assert_eq!(mine.halt(), Halt::Withdraw(1));
+    assert!(!mine.released(&clock), "a withdraw waits to be sent");
+
+    // A turn took it, and only the session's stop ends that turn.
+    assert!(matches!(
+        mine.take(
+            at(5, Record::Started { turn: 1, at_ms: 0 }),
+            SESSION,
+            CLIENT
+        ),
+        Ok(Step::Wait)
+    ));
+    assert!(matches!(
+        mine.take(
+            at(6, message(Role::Assistant, "finished", Some(1))),
+            SESSION,
+            CLIENT
+        ),
+        Ok(Step::Wait)
+    ));
+    assert_eq!(mine.halt(), Halt::Stop);
+}
+
+#[test]
+fn a_run_that_sent_nothing_has_nothing_to_end() {
+    let clock = Clock::default();
+    let mine = Mine::default();
+
+    assert_eq!(mine.halt(), Halt::Nothing);
+    assert!(mine.released(&clock), "nothing waits for nothing");
+}
+
+#[test]
+fn a_stop_that_did_not_go_in_is_not_said_to_have() {
+    for (timed_out, told) in [(true, true), (true, false), (false, true), (false, false)] {
+        let said = super::resume::over_said(SESSION, 1, timed_out, told);
+        let claimed =
+            said.contains("was asked to stop") && !said.contains("nothing was asked to stop");
+
+        assert_eq!(
+            claimed, told,
+            "a stop is said only where it went in: {said:?}"
+        );
+        assert_eq!(said.contains("over its 1 s"), timed_out, "{said:?}");
+    }
+}
