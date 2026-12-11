@@ -427,6 +427,19 @@ fn unsupported_fields_are_refused_and_never_advertised() {
 }
 
 #[test]
+fn the_manual_says_nothing_warms_a_session_on_its_own() {
+    // Where the paragraph wraps is the manual's business: read it as one line.
+    let manual = manual().split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // `lh config help` and the man page carry this paragraph, and it is where
+    // a reader looks for what a cache costs: warming is only what a person
+    // asks for, and no setting makes a session warm itself.
+    assert!(manual.contains("is the only warm there is"), "{manual}");
+    assert!(manual.contains("There is no automatic warming"), "{manual}");
+    assert!(manual.contains("no setting turns it on"), "{manual}");
+}
+
+#[test]
 fn notify_and_keys_are_root_fields_and_are_checked() {
     let file = |extra: &str| {
         format!(
@@ -892,13 +905,19 @@ fn schema_docs_and_limits_agree_with_shared_constants() {
         }
     }
 
-    // PROVIDER, MODEL, and PROFILE have disjoint field names so Record::owns is unambiguous.
+    // PROVIDER, MODEL, and PROFILE have disjoint field names so Record::owns is
+    // unambiguous, bar `billing`: an endpoint and one model on it both say how
+    // they charge, and `Record::wrote` sends an error to whichever wrote it.
+    const SHARED: [&str; 1] = ["billing"];
     for (left, right) in [
         (crate::schema::PROVIDER, crate::schema::MODEL),
         (crate::schema::PROVIDER, crate::schema::PROFILE),
         (crate::schema::MODEL, crate::schema::PROFILE),
     ] {
         for entry in left {
+            if SHARED.contains(&entry.name) {
+                continue;
+            }
             assert!(
                 !right.iter().any(|other| other.name == entry.name),
                 "duplicate field `{}`",
@@ -1164,8 +1183,9 @@ fn provider_dialect_auto_detects_accepts_explicit_and_rejects_mismatched_wires()
     );
 }
 
-#[path = "tests/agents.rs"]
 mod agents;
+#[path = "tests/billing.rs"]
+mod billing;
 #[path = "tests/border.rs"]
 mod border;
 #[path = "tests/closed.rs"]

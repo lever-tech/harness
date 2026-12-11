@@ -76,9 +76,6 @@ impl Coordinator {
                     self.loadable = files.into_iter().filter(Loadable::spelled).collect();
                     self.loadable_dirty = true;
                 }
-                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
-                    self.load(command);
-                }
             }
             Down::Recall { tag, prompts } => {
                 if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {

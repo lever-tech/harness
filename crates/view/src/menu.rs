@@ -32,7 +32,8 @@ pub enum Reading {
 }
 
 /// The widest a column of names is, so that what stands after it lines up:
-/// this, or a third of a narrower screen.
+/// this, or a third of a narrower screen. A name that does not fit inside it
+/// stands in a column of its own.
 const NAMES: usize = 24;
 
 /// What a long `about` keeps at least, in columns, beside an aside.
@@ -691,7 +692,9 @@ impl<T> Menu<T> {
         }
 
         // The column what an item is begins in, after its name and what
-        // stands before it.
+        // stands before it. A name wider than that column is no row's to
+        // widen: it says its own about after itself, and the rows under it
+        // keep the column they share.
         let tree = self.tree();
         let names = self
             .left
@@ -699,8 +702,9 @@ impl<T> Menu<T> {
             .copied()
             .filter(|index| !self.items[*index].about.is_empty())
             .map(|index| self.gutter(index, width, tree) + columns(&self.items[index].name))
+            .filter(|begins| *begins <= NAMES)
             .max();
-        let names = names.unwrap_or(0).min(NAMES).min(width / 3);
+        let names = names.unwrap_or(NAMES).min(width / 3);
 
         self.shown = self.left.len().saturating_sub(self.top).min(room);
         // The list stands against the query under it: the blanks are above.

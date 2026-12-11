@@ -8,7 +8,8 @@
 use crate::abi::{Engine, ROOM_MOST};
 use lh_core::{
     argv::{Argv, InputMode, Shell},
-    model::Effort,
+    model::{Dialect, Effort, Wire},
+    record::{Frame, Settings},
     status::{Phase, Status},
     usage::UsageTotal,
     value::{Id, Kind as ValueKind, Load, Ref},
@@ -159,6 +160,34 @@ fn event(session: &str, event: Event) -> Down {
         session: session.into(),
         event,
     }
+}
+
+/// The three records every log opens with, as `open::configured` writes them:
+/// what the session is, what its requests carry, and what it is set to.
+/// Nothing of them draws a block.
+fn opening() -> Vec<Record> {
+    vec![
+        session_header(),
+        Record::Frame(Frame {
+            endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
+            wire: Wire::ChatCompletions,
+            dialect: Dialect::default(),
+            model: "fixture".into(),
+            max_tokens: None,
+            instructions: String::new(),
+            tools: Vec::new(),
+            extra_body: None,
+            cache_ttl: None,
+        }),
+        Record::Settings(Settings {
+            name: None,
+            profile: "fixture".into(),
+            effort: None,
+            shells: None,
+            off: BTreeMap::new(),
+            agent_descriptions: BTreeMap::new(),
+        }),
+    ]
 }
 
 /// The head of [`SESSION`], whose window begins the log.
@@ -1142,6 +1171,129 @@ fn a_page_for_a_session_no_longer_shown_changes_nothing() {
     );
     assert_eq!(answer["state"]["ready"], json!(false));
     assert_eq!(sent(&answer, "read").len(), 0);
+}
+
+#[test]
+fn a_session_that_has_opened_and_said_nothing_is_blank() {
+    let (_, answer) = opened();
+
+    assert_eq!(answer["state"]["ready"], json!(true));
+    assert_eq!(
+        answer["state"]["blank"],
+        json!(true),
+        "the window begins where the log does, and no turn has begun"
+    );
+    assert_eq!(blocks(&answer).len(), 0, "and nothing of it is drawn");
+}
+
+#[test]
+fn a_head_whose_records_are_still_to_come_is_no_blank_session() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+
+    // The head arrives with its records behind it, and a first head carries
+    // none of them: the window begins past the log's own first record, so
+    // nothing is drawn and nothing is said of it either.
+    let answer = page.down(&head_of(SESSION, 3));
+
+    assert_eq!(answer["state"]["ready"], json!(true));
+    assert_eq!(
+        answer["state"]["blank"],
+        json!(false),
+        "there are records before the window"
+    );
+    assert_eq!(blocks(&answer).len(), 0);
+}
+
+#[test]
+fn a_window_that_begins_mid_log_is_no_blank_session() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head_of(SESSION, 9));
+
+    let answer = page.down(&page_of(SESSION, 1, 6, vec![started(4)]));
+
+    assert_eq!(
+        answer["state"]["blank"],
+        json!(false),
+        "six records of it are behind the window"
+    );
+    assert_eq!(blocks(&answer).len(), 0, "a turn beginning draws no block");
+}
+
+#[test]
+fn a_session_that_says_something_is_no_blank_session() {
+    let (mut page, _) = opened();
+
+    // A prompt, the turn it begins, and the message that is the person's: the
+    // records a session that has been spoken to holds.
+    page.down(&record(
+        3,
+        Record::Input(accepted(CLIENT, 1, "the first thing")),
+    ));
+    page.down(&record(4, started(1)));
+    let answer = page.down(&record(
+        5,
+        record_of(json!({
+            "type": "message",
+            "input": 1,
+            "message": {"role": "user", "content": "the first thing"},
+        })),
+    ));
+
+    assert_eq!(answer["state"]["blank"], json!(false));
+    assert!(!blocks(&answer).is_empty(), "and what was said is drawn");
+}
+
+#[test]
+fn a_log_gone_back_before_its_first_turn_is_no_blank_session() {
+    let (mut page, _) = opened();
+
+    page.down(&record(
+        3,
+        Record::Input(accepted(CLIENT, 1, "the first thing")),
+    ));
+    page.down(&record(4, started(1)));
+    page.down(&record(
+        5,
+        record_of(json!({
+            "type": "message",
+            "input": 1,
+            "message": {"role": "user", "content": "the first thing"},
+        })),
+    ));
+
+    // Back to before it: nothing of the turn is drawn, and the log holds it
+    // all the same, so the mark is not this session's.
+    let answer = page.down(&record(6, record_of(json!({"type": "rewind", "to": 3}))));
+
+    assert_eq!(blocks(&answer).len(), 0, "nothing is drawn of the turn");
+    assert_eq!(
+        answer["state"]["blank"],
+        json!(false),
+        "and the log still holds what it said"
+    );
+}
+
+/// A page following [`SESSION`] from the log's own beginning: the head of a
+/// session whose three opening records are all it has said, and the page read
+/// back from it.
+fn opened() -> (Page, Value) {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+
+    let answer = page.down(&head_of(SESSION, 3));
+    let read = sent(&answer, "read").pop().expect("a page of the log");
+    let tag = read["tag"].as_u64().expect("a tag");
+    let before = read["before"].as_u64().expect("a before");
+    let limit = read["limit"].as_u64().expect("a limit");
+    let from = before.saturating_sub(limit);
+
+    assert_eq!(from, 0, "the window begins the log");
+
+    let answer = page.down(&page_of(SESSION, tag, from, opening()));
+
+    (page, answer)
 }
 
 #[test]
@@ -2393,7 +2545,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         ..Glance::default()
     };
     glance.usage.cost_usd = 0.42;
-    glance.usage.priced = true;
+    glance.usage.reported = 1;
     let runtime = Runtime {
         context_used: Some(12_000),
         context_tokens: Some(200_000),
@@ -2569,6 +2721,19 @@ fn the_clipboard_and_the_editor_are_the_terminals_and_are_not_offered() {
     assert!(!names.contains(&"edit"), "{names:?}");
 }
 
+/// A file of a mount goes with a prompt as `@name` in the draft: the page's
+/// palette lists no command that picks one.
+#[test]
+fn the_palette_lists_no_load_command() {
+    let offered: Vec<(String, String)> =
+        serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
+
+    assert!(
+        !offered.iter().any(|(name, _)| name == "load"),
+        "{offered:?}"
+    );
+}
+
 #[test]
 fn every_offered_command_does_something_when_given_nothing() {
     let offered: Vec<(String, String)> =
@@ -2627,13 +2792,6 @@ fn a_command_that_needs_something_asks_for_it() {
     assert_eq!(ask("timeline", Some(&point))["choices"], sure);
     let delete = json!([[format!("delete {SESSION}"), SESSION]]);
     assert_eq!(ask("delete", None)["choices"], delete);
-
-    let nothing = run(&mut page, "load", None);
-    assert!(nothing.get("ask").is_none());
-    assert_eq!(
-        nothing["state"]["notice"],
-        "load: there is nothing to choose"
-    );
 }
 
 #[test]
@@ -3123,16 +3281,11 @@ fn files_of_the_profile_load_by_name_and_go_with_the_prompt_that_mentions_them()
         name: name.into(),
         about: String::new(),
     };
-    // Asked while the files are read, the reply asks.
-    assert!(run(&mut page, "load", None).get("ask").is_none());
     let listed = page.down(&Down::Loadable {
         tag: loadable[0]["tag"].as_u64().unwrap(),
         files: vec![file("skill/review.md"), file("bad name/file.md")],
     });
-    let review = json!([["skill/review.md", "skill/review.md"]]);
-    assert_eq!(listed["ask"]["choices"], review);
-    let chosen = run(&mut page, "load", Some("skill/review.md"));
-    assert_eq!(chosen["insert"], "@skill/review.md ");
+    assert_eq!(listed["state"]["loadable"][0]["name"], "skill/review.md");
 
     let text = "Please run @skill/review.md. Also ignore @unknown/file.md";
     let send = page.act(json!({"type": "send", "session": SESSION, "text": text}));
@@ -4968,7 +5121,7 @@ fn a_session_that_cannot_act_says_which_commands_are_inert() {
     }
 
     // A command no fact speaks of is always offered.
-    for name in ["edit", "name", "load", "new", "zoom", "recall"] {
+    for name in ["edit", "name", "new", "zoom", "recall"] {
         assert!(!names.contains(&name), "{name} is inert: {names:?}");
     }
 }

@@ -217,7 +217,8 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   order.** `alt+↑` and `alt+↓` step through the sessions from wherever the
   person is, the composer included; `ctrl+shift+←` and `ctrl+shift+→` do the
   same where the caret is not in a field, so a draft keeps its own word-wise
-  selection; `alt+[` and `alt+]` stay the plain list step; the palette's
+  selection; `alt+[`, `alt+]`, `alt+,` and `alt+.` stay the plain list
+  step, the bracket pair and the pair the terminal client binds; the palette's
   `previous session` / `next session` call the same function, and the phone's
   swipe is its own way to it. That function asks `roster::list`'s order — an ask
   before a fault, a fault before a turn nobody has seen, that before what runs,

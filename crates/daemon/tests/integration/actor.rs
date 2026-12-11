@@ -274,7 +274,8 @@ impl Workers for Notes {
 
 fn create(dir: &Dir) -> Actor<Notes> {
     let path = dir.log();
-    let (actor, _mailbox) = Actor::create(&dir.0, &opening(), config(), Notes::at(&path)).unwrap();
+    let (actor, _mailbox) =
+        Actor::create(&dir.0, &opening(), config(), Notes::at(&path), now(0)).unwrap();
     actor
 }
 
@@ -562,7 +563,7 @@ fn a_thread_runs_the_session_until_it_is_closed() {
     let mut notes = Notes::at(&path);
     notes.script = vec![answer("hi")];
 
-    let (actor, mailbox) = Actor::create(&dir.0, &opening(), config(), notes).unwrap();
+    let (actor, mailbox) = Actor::create(&dir.0, &opening(), config(), notes, now(0)).unwrap();
     let handle = actor.handle();
 
     let (view, events) = sync_channel(64);
@@ -599,7 +600,7 @@ fn a_session_must_begin_with_its_header() {
     let path = dir.log();
 
     let headless = &opening()[1..];
-    let refused = Actor::create(&dir.0, headless, config(), Notes::at(&path));
+    let refused = Actor::create(&dir.0, headless, config(), Notes::at(&path), now(0));
 
     assert!(refused.is_err());
     assert!(!path.exists(), "a refused opening leaves no file");

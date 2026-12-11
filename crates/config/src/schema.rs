@@ -44,6 +44,7 @@ fields!(MODEL {
     context_tokens: "1 to 1000000000" => "Model window: the compaction threshold derives from it, and the border shows the context against it.",
     max_tokens: "1 to 4294967295" => "Reply cap, smaller than the window; required for Claude.",
     cost: "rates record" => "Nonnegative USD per million tokens, for displayed estimates only.",
+    billing: "metered | plan" => "How the provider charges: by the token, else not at all; default metered. A plan shows no dollars and never estimates one.",
     media: "[MIME...]" => "Supported media types, without repeats.",
     cache_ttl: "5m | 1h" => "How long the provider keeps a prompt it has seen: Claude is asked for it, default 1h; elsewhere it is your word, and says when a session has gone cold.",
     extra_body: "JSON map" => "Extra request fields, at most 4096 bytes, excluding wire-owned keys.",
@@ -63,6 +64,7 @@ fields!(PROVIDER {
     ca_file: "PATH" => "CA roots replacing the system roots.",
     allow_http: "boolean" => "Allow plaintext to non-loopback hosts; default false.",
     proxy_env: "boolean" => "Use proxy environment variables; default false.",
+    billing: "metered | plan" => "How this provider charges; a model's own `billing` overrides it.",
 });
 fields!(SERVER {
     command: "[PROGRAM, ARG...]" => "Stdio transport, exclusive with url; starts only when used.",
@@ -158,7 +160,7 @@ fields!(ROOT {
     border: "[PART...]" => "What the border of the draft says of a session, at its right.",
     notify: "boolean" => "Whether the terminal client tells you when a session you are not looking at needs you; default true.",
     zoom: "story | steps | everything" => "How much of a session the terminal client shows when it opens: the story is prompts and answers, steps a line for each call, everything every output and thought; default story.",
-    keys: "text map" => "Key sequences, each bound to a command of the terminal client.",
+    keys: "text map" => "Key sequences of one key or two, each bound to a command of the terminal client; a command name of nothing unbinds the sequence.",
     default: "PROFILE name or {profile, model}" => "What a command starts when it names no profile: the profile, and the model it runs on.",
 });
 
@@ -276,6 +278,12 @@ impl<'a> Record<'a> {
     }
     pub(crate) fn owns(&self, error: &Error) -> bool {
         error_field(error).is_some_and(|name| self.schema.iter().any(|field| field.name == name))
+    }
+    /// Whether this record wrote the field `error` names, rather than merely
+    /// taking a field of that name: `billing` is a provider's and a model's
+    /// both, and the record that wrote it is the one an error is about.
+    pub(crate) fn wrote(&self, error: &Error) -> bool {
+        self.owns(error) && error_field(error).is_some_and(|name| self.get(name).is_some())
     }
     pub(crate) fn locate(&self, error: Error) -> Error {
         let name = error_field(&error).unwrap_or("");

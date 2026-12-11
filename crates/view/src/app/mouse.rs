@@ -21,15 +21,13 @@ impl App {
         now_ms: u64,
         intents: &mut Vec<Intent>,
     ) {
-        // Every pointer occurrence ends a chord and the esc gesture: what is
-        // pressed here is not a continuation of either.
+        // Every pointer occurrence ends a chord and the esc gesture: a wheel
+        // step, a drag and a release are no more a key of either than a press.
         self.last_esc = None;
+        self.pending.clear();
 
-        if kind == MouseKind::Press {
-            if self.focus() == Focus::Question {
-                return;
-            }
-            self.pending.clear();
+        if kind == MouseKind::Press && self.focus() == Focus::Question {
+            return;
         }
         let (column, row) = (usize::from(column), usize::from(row));
 

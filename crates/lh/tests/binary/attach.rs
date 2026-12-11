@@ -614,7 +614,8 @@ fn attach_approval_allow_then_later_return_and_deny() {
     tty.send(b"\x1b");
     tty.shown("approval deferred");
     assert!(!root.path().join("forbidden").exists());
-    tty.send(b"\x1b]");
+    // The next session that needs the person: Alt+`.` is `ESC .`.
+    tty.send(b"\x1b.");
     tty.shown(ANSWERS);
     tty.send(b"n");
     tty.finished(&owner.state, &session, 2);

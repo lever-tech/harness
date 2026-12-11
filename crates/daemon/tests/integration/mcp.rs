@@ -1,4 +1,5 @@
 //! The old MCP contracts through addressed daemon effects and the real stdio leaf.
+use super::common::now;
 use lh_core::{
     argv::Argv,
     conversation::{McpArguments, Message, Status},
@@ -88,7 +89,7 @@ impl Fixture {
         let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
         let workers = Host::new(config, root.path(), &opening[0], clock);
         let dir = Directory::open(root.path()).unwrap();
-        let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
+        let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers, now(0)).unwrap();
         Self {
             actor,
             mailbox,
@@ -484,7 +485,7 @@ fn failing_stdio_server_is_not_spawned_twice_on_tool_call() {
     let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
     let workers = Host::new(config, root.path(), &opening[0], clock);
     let dir = Directory::open(root.path()).unwrap();
-    let (mut actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
+    let (mut actor, mailbox) = Actor::create(&dir, &opening, machine, workers, now(0)).unwrap();
 
     let call = Job {
         grant: actor.machine().state().grant().unwrap().clone(),
@@ -558,7 +559,7 @@ fn stdio_server_rejecting_initialize_with_jsonrpc_error_is_not_spawned_twice() {
     let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
     let workers = Host::new(config, root.path(), &opening[0], clock);
     let dir = Directory::open(root.path()).unwrap();
-    let (mut actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
+    let (mut actor, mailbox) = Actor::create(&dir, &opening, machine, workers, now(0)).unwrap();
 
     let call = Job {
         grant: actor.machine().state().grant().unwrap().clone(),
