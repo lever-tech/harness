@@ -505,6 +505,20 @@ fn a_command_names_the_filters_it_offers_and_its_values_as_its_usage_does() {
 }
 
 #[test]
+fn the_notes_say_what_a_headless_session_is() {
+    let notes = NOTES.join(" ");
+
+    assert!(
+        notes.contains("--headless is a root that no attended client began or prompted"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("one attended prompt makes it attended for good"),
+        "{notes}"
+    );
+}
+
+#[test]
 fn help_is_generated_from_the_reduced_commands() {
     let mut out = Vec::new();
     help(&mut out).unwrap();

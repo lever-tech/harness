@@ -133,8 +133,10 @@ only if this command starts it.
 
 A turn that ended wants the person until it is seen: `lh sessions seen`
 marks what `--unseen`, `--failed`, `--headless` or `--all` picks, or the ids
-it names. A session nobody is at, as `lh run` begins one, ended with nobody
-to tell: it ranks idle rather than unseen, though a failure still asks.
+it names. `--headless` is a root that no attended client began or prompted,
+as `lh run` begins one; one attended prompt makes it attended for good, and
+it is headless no more. A session nobody is at ended with nobody to tell: it
+ranks idle rather than unseen, though a failure still asks.
 `lh archive` and `lh delete` take those filters too, `--idle` with them, and
 leave out any session something runs in; `lh delete` with a filter needs
 `--yes`.
