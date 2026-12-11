@@ -141,26 +141,69 @@ fn date(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The repository states its version once, in the workspace it builds from:
-    /// the desktop, which is no member of that workspace and carries its own
-    /// graph, states the same number rather than one of its own.
+    /// The repository states its version once, in the workspace it builds
+    /// from: the desktop, which is no member of that workspace and carries its
+    /// own graph, states the same number rather than one of its own. Its files
+    /// are read here and not included, so nothing of the desktop's is this
+    /// crate's to compile.
     #[test]
     fn the_desktop_states_the_version_the_workspace_does() {
+        let desktop =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/src-tauri");
         let version = env!("CARGO_PKG_VERSION");
-        let package = include_str!("../../../desktop/src-tauri/Cargo.toml");
-        let config = include_str!("../../../desktop/src-tauri/tauri.conf.json");
 
-        let states = |text: &str, form: &str| {
-            (text.lines()).any(|line| line.trim().trim_end_matches(',') == form)
-        };
-        assert!(
-            states(package, &format!("version = \"{version}\"")),
-            "desktop/src-tauri/Cargo.toml states no version = \"{version}\""
+        let package = read(&desktop.join("Cargo.toml"));
+        assert_eq!(
+            package_version(&package).as_deref(),
+            Some(version),
+            "{}",
+            desktop.join("Cargo.toml").display()
         );
-        assert!(
-            states(config, &format!("\"version\": \"{version}\"")),
-            "desktop/src-tauri/tauri.conf.json states no version {version}"
+
+        let config = read(&desktop.join("tauri.conf.json"));
+        let config: serde_json::Value =
+            serde_json::from_str(&config).expect("the desktop's config is JSON");
+
+        assert_eq!(
+            config["version"].as_str(),
+            Some(version),
+            "{}",
+            desktop.join("tauri.conf.json").display()
         );
+    }
+
+    /// What the file says, or a failure that names it.
+    fn read(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    /// The version a Cargo manifest states for the package it is, taken from
+    /// the `[package]` the manifest begins with and no table after it.
+    fn package_version(manifest: &str) -> Option<String> {
+        let mut package = false;
+
+        for line in manifest.lines() {
+            let line = line.trim();
+
+            if line.starts_with('[') {
+                package = line == "[package]";
+                continue;
+            }
+            if !package {
+                continue;
+            }
+
+            let Some(stated) = line.strip_prefix("version").map(str::trim_start) else {
+                continue;
+            };
+            let Some(value) = stated.strip_prefix('=') else {
+                continue;
+            };
+
+            return Some(value.trim().trim_matches('"').to_owned());
+        }
+
+        None
     }
 
     /// The version alone, for the facts a build has without a date.
