@@ -229,6 +229,7 @@ about the one after it.
 A wire that counts no cache at all leaves the countdown to say what it says,
 and so does the first request of a session, which finds nothing because
 there is nothing yet: a cold start is not a cache lh saw go.
+
 Before a long session's next prompt you see whether to go on, to `/compact`
 first (with `compaction.summary_model`, by a cheaper model) or to begin anew.
 Measured in November 2026: the ChatGPT endpoint still had a prompt after an
@@ -241,6 +242,114 @@ another `cache_ttl`. There is no automatic warming, and no setting turns it
 on: a warm pays the whole prefix read to keep a cache that the hour-long TTL
 usually keeps anyway, so it is worth it only when a prompt is known to come
 after the provider has let go. Nothing warms a session on its own.
+
+## Limits
+
+A subscription is not a bill: what a plan allows is spent in windows, and a
+provider that tells you so is not charged by the token. `limits`, under a
+provider, says where it tells you: the response headers it writes it in, a
+command that prints it, or both.
+
+```yaml
+providers:
+  codex:
+    endpoint: https://chatgpt.com/backend-api/codex
+    wire: openai_responses
+    dialect: chatgpt
+    billing: plan
+    limits:
+      headers:
+        - {label: 5h, used: x-codex-primary-used-percent, scale: percent,
+           reset: {header: x-codex-primary-reset-at, form: epoch}}
+        - {label: 7d, used: x-codex-secondary-used-percent, scale: percent,
+           reset: {header: x-codex-secondary-reset-at, form: epoch}}
+```
+
+Each window is a `label` the border calls it by, 1 to 16 bytes without
+spaces (`5h`), the `used` header, and how that header writes it: `scale:
+percent` for `37`, `scale: fraction` for `0.37`. `reset` names the header
+that says when the window starts again, and how it writes it: `epoch` for
+Unix seconds, `rfc3339` for `2027-01-01T00:00:00Z`, or `seconds_after` for
+how many seconds from the response the window resets. A header that does not
+read is that window left out; the others still stand. At most 8 windows, each
+label once.
+
+A provider whose data is not in its headers is asked by a command, which
+prints the same windows as JSON on stdout and nothing else:
+
+```yaml
+    limits:
+      command: [/home/you/.local/bin/plan-windows, --json]
+      timeout_s: 5
+      max_bytes: 16384
+      interval_s: 60
+```
+
+```json
+{"windows": [{"label": "5h", "used": 0.37, "reset_ms": 1767225600000},
+             {"label": "7d", "used": 0.12}]}
+```
+
+`used` is the part of the window used, `reset_ms` optional Unix
+milliseconds. The command runs with lh's own environment, from `/`, and
+never through a shell, so the program is the argv's first word and no
+quoting reaches it: write it as `[/path/to/program, arg...]`. It runs at most
+once every `interval_s` (10 to 3600, default 60, and never less than
+`timeout_s`, so that two runs cannot overlap), only when a session on that
+provider makes a request, in a thread of its own: no turn waits for it. It is
+killed at `timeout_s` (1 to 30, default 5), and of what it prints only the
+first `max_bytes` (512 to 65536, default 16384) are read. What it writes to
+stderr is captured and bounded, and reaches no surface at all: not the
+border, not the model. It runs no earlier than a request: loading, checking
+and showing a configuration run no command.
+
+Both the border of the terminal client and the header of the web page say
+what the last reading was, after the counts they say of the session:
+
+```text
+─ root · $1.50 · 124k/1M · 5h 37% · 7d 12% ───── claude · max ─
+```
+
+A window at four fifths of its limit or more is said in the color of a
+question, and at nineteen twentieths or more in the color of a fault. It is
+what the border gives up first: a reading stands after every count the border
+says of the session, and where the columns do not hold both, the reading goes
+and the counts stay, with the frame of the border as it was. A reading is
+kept by the daemon for the session's provider and is dropped where it is not
+the provider the session runs at any more.
+
+Where nothing is known, nothing is said: no `limits` in the file, no reading
+yet, a command that failed or printed what is not that JSON, a header that is
+not there, or a window that has reset, all cost not one column: no
+placeholder, no dash, no empty separator. A window that has reset is never
+shown from the reading it was in, and a reading with one window still open
+says that one alone. The reading is not kept across a restart of the daemon:
+a session shows its plan again from the first request it makes. A window
+that names no reset stands an hour from the reading that said it, and is not
+said after that: nothing shows for ever on the strength of one header.
+
+Examples, and how each was checked:
+
+- ChatGPT/Codex: the family above, `x-codex-{primary,secondary}-used-percent`
+  with `x-codex-{primary,secondary}-reset-at` beside it. The names are from
+  the Codex client's own strings (0.163.0 and 0.172.0): the `primary-...`
+  and `secondary-...` fragments are in both, and the `x-codex-` prefix is
+  what the client builds them with. Unverified here against a live
+  response: `scale: percent` and `form: epoch` are read off the name and the
+  client's own event, which says `used_percent` and `resets_at`. The client
+  also carries `x-codex-window-id`, `x-codex-rate-limit-reached-type`,
+  `x-codex-promo-message` and `x-codex-credits-{has-credits,unlimited,balance}`,
+  none of which the border shows.
+- Claude subscriptions: the upstream names are
+  `anthropic-ratelimit-unified-*`, unverified: nothing offline here was read
+  to confirm them, and a plan's window may not be in them at all. An
+  intermediary that forwards upstream `anthropic-ratelimit-*` headers
+  verbatim can be declared as any other provider's headers are; lh knows
+  nothing of the intermediary, and a header it does not declare is not read.
+- OpenCode Go: there is no per-request header to read, so only `command`
+  can serve it: a program of yours asking the provider's own account
+  endpoint and printing the JSON above. The same holds for any provider
+  whose plan is only visible where you logged in.
 
 ## Shells
 
@@ -291,7 +400,7 @@ session began; a record written in the file says what it says, and no more.
   built-in description of a shell applies, which a version brings anew.
 - `timeout_s` is the deadline of a call that names no `timeout`, 0 to 86400 (0 for no limit; default 60)
 - `max_timeout_s` is the longest `timeout` a call may ask for, 0 to 86400 (0 for no limit; default 86400)
-- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost}`, `{cost_usd}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512). `{cost}` is the money as every surface writes it, an estimate named as one (`$0.25 · est. $0.10`); `{cost_usd}` is the exact spend as a bare number with four decimals (`0.0500`), so a template writes its own sign as `${cost_usd}`. Both are empty for a plan, which has no dollars at all, and empty until a response has a price.
+- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost}`, `{cost_usd}`, `{limits}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512). `{cost}` is the money as every surface writes it, an estimate named as one (`$0.25 · est. $0.10`); `{cost_usd}` is the exact spend as a bare number with four decimals (`0.0500`), so a template writes its own sign as `${cost_usd}`. Both are empty for a plan, which has no dollars at all, and empty until a response has a price. `{limits}` is the plan's rate windows as the border says them (`5h 37% · 7d 12%`), and empty where the provider says nothing, no reading has come, or every window has reset. An empty placeholder spends nothing on itself: it takes one separator beside it with it — the first to its right, else the last to its left — where a separator is exactly one space, `·` or `|`, and one space. Placeholders that stand together, with nothing between them but spaces and marks, are one hole: the whole run spends one separator, and a mark between them goes with it. So `ctx 50% · {limits}` reads `ctx 50%` when the plan says nothing, `{limits} | {cost} | ctx` keeps one `|` between what is still said, and `a · {limits}{cost} · b` reads `a · b`. A `·` or `|` written without a space either side is the template's own text, and a hole spends none of it, with two exceptions: a mark standing between two empty placeholders goes with them (`a·{limits}·{cost}·y` reads `a·y`), and two of the same mark hugging a hole are one mark (`x·{limits}·y` reads `x·y`). Where a hole had no separator beside it, the space it stood in closes up; and what the template wrote before its first word stands, since only the end of a footer is closed.
   seconds, 60 unless said.
 - `output_bytes` is the output the model reads of a call, 1024 to 1048576,
   32768 unless said.
@@ -592,7 +701,8 @@ The cost is said once any response has a price, and it is the known sum,
 plainly, with no mark for what a failed call or an unpriced response may have
 spent besides. The context is said once the provider has counted one, against
 the model's `context_tokens` where the profile states a window (`41k` alone
-where it does not).
+where it does not). After it, what the provider last said of the plan's rate
+windows, where the provider's record declares `limits`; see Limits.
 
 `border` lists what the border says of the session at its right, in the order
 written. A part with nothing to say is left out, and where the columns run

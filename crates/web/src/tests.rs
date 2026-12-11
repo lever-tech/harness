@@ -2585,6 +2585,14 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     let runtime = Runtime {
         context_used: Some(12_000),
         context_tokens: Some(200_000),
+        // A plan's window, which a border says after the cache's own part.
+        limits: Some(lh_core::limits::Limits {
+            windows: vec![lh_core::limits::Window {
+                label: "5h".into(),
+                used: 0.37,
+                reset_ms: None,
+            }],
+        }),
         pending_settings: true,
         ..Runtime::default()
     };
@@ -2600,6 +2608,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     };
     let meta = |answer: Value| answer["state"]["meta"].as_str().unwrap().to_owned();
     let line = "dev · claude-opus · high · $0.42 · 12k/200k";
+    let plan = " · 5h 37%";
 
     // Without the page's wall clock there is no telling the cache's warmth.
     let headed = page.down(&event(SESSION, head));
@@ -2609,13 +2618,13 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         |wall_ms: u64| meta(page.act(json!({"type": "sight", "now_ms": 1.0, "wall_ms": wall_ms})));
     assert_eq!(
         at(1_060_000),
-        format!("{line} · warm 4m · settings pending")
+        format!("{line} · warm 4m{plan} · settings pending")
     );
     // lh's countdown is out: the page says which clock ran out, as the
     // terminal's border does.
     assert_eq!(
         at(1_500_000),
-        format!("{line} · stale $0.12 · settings pending")
+        format!("{line} · stale $0.12{plan} · settings pending")
     );
 
     for zoom in [" · steps", " · everything", ""] {
@@ -2623,7 +2632,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         assert!(zoomed["state"].get("blocks").is_some());
         assert_eq!(
             meta(zoomed),
-            format!("{line} · stale $0.12{zoom} · settings pending")
+            format!("{line} · stale $0.12{plan}{zoom} · settings pending")
         );
     }
 
@@ -2652,11 +2661,11 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         };
         assert_eq!(
             sight(&mut page, 1_060_000),
-            format!("{line} · {said} · settings pending")
+            format!("{line} · {said}{plan} · settings pending")
         );
         assert_eq!(
             sight(&mut page, 1_120_000),
-            format!("{line} · {said} · settings pending")
+            format!("{line} · {said}{plan} · settings pending")
         );
     }
 
@@ -5980,6 +5989,149 @@ fn a_prompt_the_owner_recalls_is_said_to_be_there_and_one_past_it_is_not() {
 
     // One past the window the owner sent is nowhere else, and says so.
     assert_eq!(recalling(&["something else"]), json!(false));
+}
+
+#[test]
+fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
+    use lh_core::limits::{Limits, Window};
+    use lh_session::protocol::Runtime;
+
+    let runtime = |limits| Runtime {
+        context_used: Some(12_000),
+        context_tokens: Some(200_000),
+        limits,
+        ..Runtime::default()
+    };
+    let headed = |runtime| Event::Head {
+        next: 0,
+        glance: Box::new(Glance {
+            profile: "dev".into(),
+            model: "m".into(),
+            ..Glance::default()
+        }),
+        status: None,
+        runtime,
+        catchup: Vec::new(),
+    };
+    let answered = |limits| {
+        let mut page = online();
+        page.act(json!({"type": "select", "session": SESSION}));
+        // A wall the readings are counted from: a reset before it is past.
+        page.act(json!({"type": "sight", "now_ms": 1.0, "wall_ms": 1_000_000}));
+
+        page.down(&event(SESSION, headed(runtime(limits))))
+    };
+    let reading = |used: f64, reset_ms: Option<u64>| {
+        Some(Limits {
+            windows: vec![
+                Window {
+                    label: "5h".into(),
+                    used,
+                    reset_ms,
+                },
+                Window {
+                    label: "7d".into(),
+                    used: 0.12,
+                    reset_ms: None,
+                },
+            ],
+        })
+    };
+
+    // No reading: no field, and the line is the one it was.
+    let none = answered(None);
+
+    assert!(none["state"].get("limits").is_none(), "{none}");
+    assert_eq!(none["state"]["meta"], "dev · m · 12k/200k");
+
+    // A reading: the words a border says, in the palette's own word.
+    let quiet = answered(reading(0.37, None));
+
+    assert_eq!(quiet["state"]["limits"]["text"], "5h 37% · 7d 12%");
+    assert_eq!(quiet["state"]["limits"]["level"], "muted");
+    assert_eq!(
+        quiet["state"]["meta"],
+        "dev · m · 12k/200k · 5h 37% · 7d 12%"
+    );
+
+    let loud = answered(reading(0.96, None));
+
+    assert_eq!(loud["state"]["limits"]["level"], "fault");
+    let near = answered(reading(0.80, None));
+
+    assert_eq!(near["state"]["limits"]["level"], "ask");
+
+    // A window that reset is dropped, and a reading with nothing left is no
+    // reading at all.
+    let half = answered(reading(0.37, Some(999_000)));
+
+    assert_eq!(half["state"]["limits"]["text"], "7d 12%");
+    let stale = answered(Some(Limits {
+        windows: vec![Window {
+            label: "5h".into(),
+            used: 0.37,
+            reset_ms: Some(999_000),
+        }],
+    }));
+
+    assert!(stale["state"].get("limits").is_none(), "{stale}");
+    assert_eq!(stale["state"]["meta"], "dev · m · 12k/200k");
+}
+
+#[test]
+fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
+    use lh_core::limits::{Limits, Window};
+    use lh_session::protocol::Runtime;
+
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    // The page's own clock says where it stands: 1_000 ms since it loaded,
+    // and a wall a reading is counted from.
+    page.act(json!({"type": "sight", "now_ms": 1_000.0, "wall_ms": 1_000_000}));
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(Glance {
+            profile: "dev".into(),
+            model: "m".into(),
+            ..Glance::default()
+        }),
+        status: None,
+        runtime: Runtime {
+            context_used: Some(12_000),
+            context_tokens: Some(200_000),
+            // The window resets thirty seconds after the wall the page said.
+            limits: Some(Limits {
+                windows: vec![Window {
+                    label: "5h".into(),
+                    used: 0.37,
+                    reset_ms: Some(1_030_000),
+                }],
+            }),
+            ..Runtime::default()
+        },
+        catchup: Vec::new(),
+    };
+    let sight = |page: &mut Page, now_ms: f64, wall_ms: u64| {
+        page.act(json!({"type": "sight", "now_ms": now_ms, "wall_ms": wall_ms}))
+    };
+    let headed = page.down(&event(SESSION, head));
+
+    assert_eq!(headed["state"]["limits"]["text"], "5h 37%");
+    // The instant the page is to look again, on its own clock: thirty
+    // seconds after the one it sent.
+    assert_eq!(headed["state"]["limits"]["due"], 31_000);
+
+    // Nothing of the owner's arrives: the page only looks again, and the
+    // window it was told about has reset.
+    let later = sight(&mut page, 31_000.0, 1_030_000);
+
+    assert!(later["state"].get("limits").is_none(), "{later}");
+    assert_eq!(later["state"]["meta"], "dev · m · 12k/200k");
+
+    // A reading whose windows name no reset has no instant to look again at.
+    let quiet = sight(&mut page, 32_000.0, 1_031_000);
+
+    assert!(quiet["state"].get("limits").is_none(), "{quiet}");
 }
 
 #[test]

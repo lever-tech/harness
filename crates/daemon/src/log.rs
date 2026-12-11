@@ -20,7 +20,9 @@ pub const DRAFT: &str = "log.draft";
 pub const RECORD_LIMIT: usize = crate::transport::RECORD_LIMIT;
 
 pub struct Log {
-    file: Locked,
+    /// The locked file, until the session gives it up on leaving: what a
+    /// session still holds is what a start of it again cannot take.
+    file: Option<Locked>,
     /// The session's directory, kept to promote a draft.
     path: PathBuf,
     /// The file is `DRAFT` until the session's first record.
@@ -53,7 +55,7 @@ impl Log {
         dir.sync()?;
 
         Ok(Self {
-            file,
+            file: Some(file),
             path: dir.path().to_owned(),
             draft,
             promote: false,
@@ -96,7 +98,7 @@ impl Log {
         lh_host::objects::Objects::open(dir.path())?.sweep()?;
 
         let log = Self {
-            file,
+            file: Some(file),
             path: dir.path().to_owned(),
             draft,
             promote: false,
@@ -115,6 +117,25 @@ impl Log {
 
     pub fn is_draft(&self) -> bool {
         self.draft
+    }
+
+    /// Gives the file back: a session that leaves is one whoever holds its
+    /// mail can start again, and what it wrote is on disk already, since every
+    /// input that writes is synced as it ends.
+    pub fn close(&mut self) {
+        // Every input that writes is synced as it ends, so a record still
+        // waiting here is one nobody would write: the file goes back with
+        // the session's last word on disk, not in this process.
+        debug_assert!(!self.dirty, "a log lets its file go synced");
+        self.file = None;
+        // Nothing is left to promote: the rename a draft waits for is the
+        // file it still holds, and a closed log holds none.
+        self.promote = false;
+    }
+
+    /// The file while the log holds it.
+    fn held(&self) -> Result<&Locked> {
+        self.file.as_ref().ok_or_else(|| Error::new("LogClosed"))
     }
 
     /// Makes the next sync rename the draft to the session's log.
@@ -140,7 +161,7 @@ impl Log {
             return Err(Error::new("RecordLimit"));
         }
         let end = self.offsets[self.offsets.len() - 1];
-        self.file.write_all_at(&line, end)?;
+        self.held()?.write_all_at(&line, end)?;
 
         let seq = self.len();
         self.offsets.push(end + line.len() as u64);
@@ -150,8 +171,12 @@ impl Log {
     }
 
     pub fn sync(&mut self) -> Result<()> {
+        // A closed log writes nothing, and renames nothing: what it holds is
+        // on disk already, and a sync of it is a caller that has lost it.
+        self.held()?;
+
         if self.dirty {
-            file::sync(&self.file)?;
+            file::sync(self.held()?)?;
             self.dirty = false;
         }
 
@@ -230,7 +255,8 @@ impl Log {
         }
 
         let mut bytes = vec![0; (self.offsets[last] - self.offsets[first]) as usize];
-        self.file.read_exact_at(&mut bytes, self.offsets[first])?;
+        self.held()?
+            .read_exact_at(&mut bytes, self.offsets[first])?;
 
         let mut records = Vec::with_capacity(last - first);
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
@@ -288,4 +314,38 @@ fn parse(file: &File, mut each: impl FnMut(Seq, Record, u64) -> Result<()>) -> R
 /// One writer per log: a second owner fails here instead of interleaving.
 fn lock(file: File) -> Result<Locked> {
     Locked::take(file)?.map_err(|_| Error::new("SessionBusy"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record() -> Record {
+        serde_json::from_value(json!({"type": "started", "turn": 1, "at_ms": 0})).unwrap()
+    }
+
+    /// A log gives its file back once, and a caller that writes or syncs it
+    /// after is told it holds nothing: the records it wrote are on disk, and
+    /// nothing it says goes in behind the next holder of the session.
+    #[test]
+    fn a_write_after_close_is_refused() {
+        let root = lh_testkit::tempdir();
+        let dir = Directory::open(root.path()).unwrap();
+        let mut log = Log::draft(&dir).unwrap();
+        log.append(&record()).unwrap();
+        log.sync().unwrap();
+        log.promote();
+        log.close();
+
+        let written = log.append(&record()).unwrap_err();
+        assert_eq!(written.name(), "LogClosed", "{written}");
+
+        // A sync of a closed log is refused too, and an armed promotion goes
+        // with the file: nothing is renamed by a log that holds nothing.
+        let synced = log.sync().unwrap_err();
+        assert_eq!(synced.name(), "LogClosed", "{synced}");
+        assert!(log.is_draft(), "a closed log promoted nothing");
+        assert!(!dir.path().join(NAME).exists(), "nothing was renamed");
+    }
 }

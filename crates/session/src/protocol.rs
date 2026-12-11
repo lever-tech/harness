@@ -32,7 +32,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 34;
+pub const VERSION: u32 = 35;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -211,7 +211,7 @@ impl PendingGlance {
 
 /// Authoritative runtime affordances and gauges derived from the owner's
 /// `State` and configuration, rather than re-derived by clients.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Runtime {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
@@ -219,6 +219,11 @@ pub struct Runtime {
     pub can_continue: bool,
     #[serde(default)]
     pub can_compact: bool,
+    /// What the provider last said of its plan's rate windows, where its
+    /// record declares where to read them: how much of each window is used,
+    /// and when it resets. One past its reset is a view's to drop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<lh_core::limits::Limits>,
     /// Whether `Warm` would be taken now: a prefix to keep, and no turn or
     /// call of the session's own in the way. An owner that predates this
     /// says nothing, which is not the same as "cannot".

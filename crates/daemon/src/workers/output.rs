@@ -402,6 +402,7 @@ mod tests {
             directory: dir.path().into(),
             key: String::new(),
             affinity: std::sync::Mutex::new(None),
+            limits: crate::workers::limits::Runs::default(),
         };
         let oversized = Load {
             slot: "stdin".into(),
