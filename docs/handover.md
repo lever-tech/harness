@@ -121,3 +121,53 @@ His words are in `decisions.md`; these are the patterns that matter.
   nothing reads them. Its configuration format is not read either.
 - Provider spend of the overhaul: about $250 of a $100 budget the owner
   said "can be spent more if needed": ask before a costly live run.
+
+## Subscription usage on the border (branch `wt/usage-*`)
+
+A plan's rate windows are shown where the session border already says what it
+spent: `5h 37% · 7d 12%`, after the context (`─ root · $1.50 · 124k/1M · 5h
+37% · 7d 12% ─── claude · max ─`), and in the web page's toolbar beside the
+context count. A window at four fifths is said in `ask`, at nineteen
+twentieths in `fault`; below that in `muted`.
+
+- The mechanism is declared, never inferred: `limits` under a provider, with
+  `headers` (label, `used` header, `scale: percent|fraction`, optional
+  `reset: {header, form: epoch|rfc3339|seconds_after}`) and/or a `command`
+  printing `{"windows": [{"label", "used", "reset_ms"}]}` on stdout, bounded
+  by `timeout_s` (5), `max_bytes` (16384) and `interval_s` (60). Nothing in
+  lh names a provider's headers: the manual's examples are a file a person
+  copies, not a table lh carries.
+- Parsing is `lh_core::limits` (pure, no I/O): `Spec::read` asks a header
+  getter for the declared names only, so nothing else of a response is
+  looked at; `decode` is the command's JSON. Expiry, the line's words and the
+  voice live there too, so the two borders and the meter cannot disagree.
+- Capture: `workers/request.rs` reads the declared headers off the response
+  head and mails `Mail::Limits { endpoint, reading }` to the session actor,
+  which keeps the latest reading for the provider the frame names and drops
+  it the moment the session runs elsewhere. The reading rides the protocol's
+  `Runtime` (`VERSION` 34; the record format is unchanged) and reaches both
+  clients without a record and without a file.
+- The command is `workers/limits.rs`: a thread of its own per interval, so no
+  turn waits for it; `Runs` marks the run as it begins. Its stderr is
+  captured, bounded (4 KiB), and goes nowhere yet: there is no daemon
+  diagnostic channel, and `lh config check` runs no command by rule 12 of
+  `docs/config.md`.
+- Nothing is shown where nothing is known, and the tests pin it: the
+  terminal's border with no reading is byte-identical to what it was (five
+  widths in `crates/view/tests/integration/app/border.rs`), and the web's
+  state carries no `limits` key and the same `meta` line
+  (`crates/web/src/tests.rs`).
+- Header names, checked offline and no further: the Codex client's strings
+  (`codex-0.163.0`, `codex-0.172.0`) hold `-primary-used-percent`,
+  `-secondary-used-percent`, `-primary-window-minutes`,
+  `-secondary-window-minutes`, `-primary-reset-at`, `-secondary-reset-at`,
+  and the `x-codex-` prefix it builds them with; the unit (`percent`) and the
+  reset's form (`epoch`) are unverified against a live response. Claude's
+  `anthropic-ratelimit-unified-*` is documented as unverified. OpenCode Go
+  has no per-request data: only `command` can serve it.
+- Not done: the `{limits}` placeholder of a profile's `meter` template. It is
+  a handful of lines in `crates/daemon/src/workers/meter.rs`, which the stats
+  branch was expected to edit; the text it renders is `lh_core::limits`'
+  `line`, the same one both borders say. Persisting a reading across a daemon
+  restart was left out on purpose: a session says its plan again from its
+  first request, and a stale reading is worse than none.
