@@ -201,25 +201,34 @@ own time in flight is already gone from it. `warm` is lh's countdown, not
 the provider's word, so it is right to within a request's length.
 
 When that countdown is out and nothing has measured the cache since, the
-border says `lapsed`, with what the next request costs if the provider has
-let go (`lapsed $0.34`, with rates). That cost is a bound; the lapse is
-lh's own clock, and whether the provider still holds the prompt, nothing
-says.
+border says `stale`, with what the next request costs if the provider has
+let go (`stale $0.34`, with rates). That cost is a bound; `stale` is lh's
+own countdown being past its end, and whether the provider still holds the
+prompt, nothing says.
 
 A request that comes back says what the provider did, and the border repeats
-that in place of the countdown, whatever the countdown says:
+that in place of the countdown while lh's countdown for that request has
+anything left — ten columns at most, so it never costs the row a part it
+had:
 
 - `warm 43m`: it served part of the prompt from what it kept, or wrote the
   prefix anew (`cache_write_tokens`), so the next request finds one again.
-- `cold · rebuilt`: it served none, after what is sent was made anew between
-  the two requests — an edit, a rewind, a new frame, or a prompt that came
-  back shorter.
-- `cold · lapsed`: it served none, and lh's countdown had run out before the
+- `miss:new`: it served none, after what is sent was made anew between the
+  two requests — an edit, a rewind, a new frame, or a prompt that came back
+  shorter.
+- `miss:timer`: it served none, and lh's countdown had run out before the
   request went.
-- `cold · dropped`: it served none, and no record lh holds says why: the
-  provider let go early, never had the prefix, or keys it another way.
+- `miss`: it served none, and no record lh holds says why. The word claims
+  nothing beyond that: the provider may have let go early, or key the same
+  prefix in a way lh cannot see.
 
-A wire that counts no cache at all leaves the countdown to say what it says.
+Once the countdown lh counted for that request is out, the part says
+`stale` with its bound again: a miss is what a request found, not a promise
+about the one after it.
+
+A wire that counts no cache at all leaves the countdown to say what it says,
+and so does the first request of a session, which finds nothing because
+there is nothing yet: a cold start is not a cache lh saw go.
 Before a long session's next prompt you see whether to go on, to `/compact`
 first (with `compaction.summary_model`, by a cheaper model) or to begin anew.
 Measured in November 2026: the ChatGPT endpoint still had a prompt after an
@@ -597,9 +606,9 @@ border: [profile, model, effort, cache]
   file opens it at; see Zoom.
 - `profile`, `model`, `effort`: what the session runs on; the effort only
   when you or the profile chose one.
-- `cache`: for how long the provider still has it, or why the last request
-  found none of it, or that lh's countdown has run out and what the next
-  request costs for it; see `cache_ttl` under Cost.
+- `cache`: for how long the provider still has it, what the last request
+  found of it, or that lh's countdown has run out and what the next request
+  costs for it; see `cache_ttl` under Cost.
 
 A file with no `border` says the profile and the effort it chose, since the
 model is what the profile names; `border: []` says nothing at its right. Like
