@@ -1172,6 +1172,8 @@ mod border;
 mod closed;
 #[path = "tests/keys.rs"]
 mod keys;
+#[path = "tests/limits.rs"]
+mod limits;
 #[path = "tests/notify.rs"]
 mod notify;
 #[path = "tests/shells.rs"]

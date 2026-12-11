@@ -157,6 +157,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "ca_file": profile.ca_file.as_ref().map(|path| path_value(path)),
         "allow_http": profile.allow_http,
         "proxy_env": profile.proxy_env,
+        "limits": profile.limits,
     });
     rows(
         &mut out,

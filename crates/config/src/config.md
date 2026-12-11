@@ -202,6 +202,106 @@ long session's next prompt you see whether to go on, to `/compact` first
 Measured in November 2026: the ChatGPT endpoint still had a prompt after an
 hour, and not always after an hour and a half.
 
+## Limits
+
+A subscription is not a bill: what a plan allows is spent in windows, and a
+provider that tells you so is not charged by the token. `limits`, under a
+provider, says where it tells you: the response headers it writes it in, a
+command that prints it, or both.
+
+```yaml
+providers:
+  codex:
+    endpoint: https://chatgpt.com/backend-api/codex
+    dialect: chatgpt
+    limits:
+      headers:
+        - {label: 5h, used: x-codex-primary-used-percent, scale: percent,
+           reset: {header: x-codex-primary-reset-at, form: epoch}}
+        - {label: 7d, used: x-codex-secondary-used-percent, scale: percent,
+           reset: {header: x-codex-secondary-reset-at, form: epoch}}
+```
+
+Each window is a `label` the border calls it by, 1 to 16 bytes without
+spaces (`5h`), the `used` header, and how that header writes it: `scale:
+percent` for `37`, `scale: fraction` for `0.37`. `reset` names the header
+that says when the window starts again, and how it writes it: `epoch` for
+Unix seconds, `rfc3339` for `2027-01-01T00:00:00Z`, or `seconds_after` for
+how many seconds from the response the window resets. A header that does not
+read is that window left out; the others still stand. At most 8 windows, each
+label once.
+
+A provider whose data is not in its headers is asked by a command, which
+prints the same windows as JSON on stdout and nothing else:
+
+```yaml
+    limits:
+      command: [/home/you/.local/bin/plan-windows, --json]
+      timeout_s: 5
+      max_bytes: 16384
+      interval_s: 60
+```
+
+```json
+{"windows": [{"label": "5h", "used": 0.37, "reset_ms": 1767225600000},
+             {"label": "7d", "used": 0.12}]}
+```
+
+`used` is the part of the window used, `reset_ms` optional Unix
+milliseconds. The command runs with lh's own environment, from `/`, and
+never through a shell, so the program is the argv's first word and no
+quoting reaches it: write it as `[/path/to/program, arg...]`. It runs at most
+once every `interval_s` (10 to 3600, default 60), only when a session on that
+provider makes a request, in a thread of its own: no turn waits for it. It is
+killed at `timeout_s` (1 to 30, default 5), and of what it prints only the
+first `max_bytes` (512 to 65536, default 16384) are read. What it writes to
+stderr is kept, bounded, for a diagnostic, and never shown on a border. It
+runs no earlier than a request: loading, checking and showing a
+configuration run no command.
+
+Both the border of the terminal client and the header of the web page say
+what the last reading was, beside the context:
+
+```text
+─ root · $1.50 · 124k/1M · 5h 37% · 7d 12% ───── claude · max ─
+```
+
+A window at four fifths of its limit or more is said in the color of a
+question, and at nineteen twentieths or more in the color of a fault. A
+reading is kept by the daemon for the session's provider and is dropped
+where it is not the provider the session runs at any more.
+
+Where nothing is known, nothing is said: no `limits` in the file, no reading
+yet, a command that failed or printed what is not that JSON, a header that is
+not there, or a window that has reset, all cost not one column: no
+placeholder, no dash, no empty separator. A window that has reset is never
+shown from the reading it was in, and a reading with one window still open
+says that one alone. The reading is not kept across a restart of the daemon:
+a session shows its plan again from the first request it makes.
+
+Examples, and how each was checked:
+
+- ChatGPT/Codex: the family above, `x-codex-{primary,secondary}-used-percent`
+  with `x-codex-{primary,secondary}-reset-at` beside it. The names are from
+  the Codex client's own strings (0.163.0 and 0.172.0): the `primary-...`
+  and `secondary-...` fragments are in both, and the `x-codex-` prefix is
+  what the client builds them with. Unverified here against a live
+  response: `scale: percent` and `form: epoch` are read off the name and the
+  client's own event, which says `used_percent` and `resets_at`. The client
+  also carries `x-codex-window-id`, `x-codex-rate-limit-reached-type`,
+  `x-codex-promo-message` and `x-codex-credits-{has-credits,unlimited,balance}`,
+  none of which the border shows.
+- Claude subscriptions: the upstream names are
+  `anthropic-ratelimit-unified-*`, unverified: nothing offline here was read
+  to confirm them, and a plan's window may not be in them at all. An
+  intermediary that forwards upstream `anthropic-ratelimit-*` headers
+  verbatim can be declared as any other provider's headers are; lh knows
+  nothing of the intermediary, and a header it does not declare is not read.
+- OpenCode Go: there is no per-request header to read, so only `command`
+  can serve it: a program of yours asking the provider's own account
+  endpoint and printing the JSON above. The same holds for any provider
+  whose plan is only visible where you logged in.
+
 ## Shells
 
 ```yaml
@@ -552,7 +652,8 @@ The cost is said once any response has a price, and it is the known sum,
 plainly, with no mark for what a failed call or an unpriced response may have
 spent besides. The context is said once the provider has counted one, against
 the model's `context_tokens` where the profile states a window (`41k` alone
-where it does not).
+where it does not). After it, what the provider last said of the plan's rate
+windows, where the provider's record declares `limits`; see Limits.
 
 `border` lists what the border says of the session at its right, in the order
 written. A part with nothing to say is left out, and where the columns run

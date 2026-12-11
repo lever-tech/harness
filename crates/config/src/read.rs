@@ -16,6 +16,7 @@ use lh_core::{
     argv::{self, Argv, InputMode},
     error::{Error, Fact, Result},
     json::Int,
+    limits::{self, Form, Scale},
     model::{Dialect, Effort, Wire},
     policy::Policy,
 };
@@ -473,6 +474,7 @@ fn resolved(
     }
     let model: String = tree.typed(m.need("id")?)?;
     let mut paths = Paths::default();
+    let limits = limits(&provider, &mut paths)?;
     let shells = shells(p, &mut paths)?;
     let selected = servers(p, &mut paths)?;
     let description = profile_description(p)?;
@@ -557,6 +559,7 @@ fn resolved(
         compact: paths.list(p, "compact")?,
         mounts: mounts(p, &mut paths)?,
         policy: policy(p, &mut paths)?,
+        limits,
         ca_file: paths.optional(&provider, "ca_file")?,
         allow_http: provider.typed("allow_http")?.unwrap_or(false),
         proxy_env: provider.typed("proxy_env")?.unwrap_or(false),
@@ -798,6 +801,149 @@ fn meter(p: &Record<'_>, paths: &mut Paths) -> Result<Option<MeterSpec>> {
         timeout_s,
         max_bytes,
     }))
+}
+
+/// A provider's declared rate windows: the response headers that say them,
+/// and the command that prints them as JSON, each with its bounds. A block
+/// that declares neither, or a deadline for no command, is refused.
+fn limits(provider: &Record<'_>, paths: &mut Paths) -> Result<Option<limits::Spec>> {
+    let Some(at) = provider.get("limits") else {
+        return Ok(None);
+    };
+    let tree = provider.tree;
+    let record = Record::read(tree, at, schema::LIMITS)?;
+    let headers = match record.get("headers") {
+        None => Vec::new(),
+        Some(list) => windows(tree, list)?,
+    };
+    let command = match record.get("command") {
+        None => None,
+        Some(command_at) => {
+            let mut argv: Argv = tree.typed(command_at)?;
+            resolve_program(tree, command_at, &mut argv, paths)?;
+            let timeout_s = record
+                .typed::<Int<1, 30>>("timeout_s")?
+                .unwrap_or(Int(limits::TIMEOUT_S));
+            let max_bytes = record
+                .typed::<Int<512, 65_536>>("max_bytes")?
+                .unwrap_or(Int(limits::OUTPUT_LIMIT as u32));
+            let interval_s = record
+                .typed::<Int<10, 3600>>("interval_s")?
+                .unwrap_or(Int(limits::INTERVAL_S));
+
+            Some(limits::Command {
+                argv,
+                timeout_s: timeout_s.0,
+                max_bytes: max_bytes.0 as usize,
+                interval_s: interval_s.0,
+            })
+        }
+    };
+
+    // A deadline and a size are a command's: with none there is nothing to
+    // bound.
+    if command.is_none() {
+        for name in ["timeout_s", "max_bytes", "interval_s"] {
+            if let Some(field_at) = record.get(name) {
+                let reason = "only a limits command has a deadline, a size or an interval";
+
+                return Err(tree.fail(field_at, "InvalidConfig", reason).field(name));
+            }
+        }
+    }
+    if headers.is_empty() && command.is_none() {
+        let reason = "limits needs headers, command, or both";
+
+        return Err(tree.fail(at, "InvalidConfig", reason).field("limits"));
+    }
+
+    Ok(Some(limits::Spec { headers, command }))
+}
+
+/// The windows a provider declares, in the order written: at most
+/// [`limits::WINDOWS`], each with a label that says it once and a header that
+/// can be read.
+fn windows(tree: &Tree, list: At<'_>) -> Result<Vec<limits::WindowSpec>> {
+    let mut windows = Vec::new();
+    for (index, at) in tree.items(list)?.into_iter().enumerate() {
+        if index >= limits::WINDOWS {
+            let reason = format!("at most {} limits windows", limits::WINDOWS);
+
+            return Err(tree.fail(at, "InvalidConfig", &reason).field("headers"));
+        }
+        let record = Record::read(tree, at, schema::LIMIT_WINDOW)?;
+        let label_at = record.need("label")?;
+        let label: String = tree.typed(label_at)?;
+        if !label_token(&label) {
+            let reason = format!(
+                "a window's label is 1 to {} bytes of anything but space and control",
+                limits::LABEL_LIMIT
+            );
+
+            return Err(tree.fail(label_at, "InvalidConfig", &reason).field("label"));
+        }
+        if windows
+            .iter()
+            .any(|other: &limits::WindowSpec| other.label == label)
+        {
+            let reason = format!("`{label}` is a window already");
+
+            return Err(tree.fail(label_at, "InvalidConfig", &reason).field("label"));
+        }
+        let used_at = record.need("used")?;
+        let used: String = tree.typed(used_at)?;
+        if !header_name(&used) {
+            let reason =
+                "a window's used field names one response header, 1 to 64 bytes of A-Z a-z 0-9 - _";
+
+            return Err(tree.fail(used_at, "InvalidConfig", reason).field("used"));
+        }
+        let scale: Scale = tree.typed(record.need("scale")?)?;
+        let reset = match record.get("reset") {
+            None => None,
+            Some(reset_at) => {
+                let reset = Record::read(tree, reset_at, schema::LIMIT_RESET)?;
+                let name_at = reset.need("header")?;
+                let name: String = tree.typed(name_at)?;
+                if !header_name(&name) {
+                    let reason =
+                        "a reset names one response header, 1 to 64 bytes of A-Z a-z 0-9 - _";
+
+                    return Err(tree.fail(name_at, "InvalidConfig", reason).field("reset"));
+                }
+                let form: Form = tree.typed(reset.need("form")?)?;
+
+                Some(limits::Reset { name, form })
+            }
+        };
+
+        windows.push(limits::WindowSpec {
+            label,
+            used,
+            scale,
+            reset,
+        });
+    }
+
+    Ok(windows)
+}
+
+/// Whether `label` is a window's name: 1 to [`limits::LABEL_LIMIT`] bytes,
+/// none of them a space or a control.
+fn label_token(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= limits::LABEL_LIMIT
+        && !label.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Whether `name` is a response header's: 1 to [`limits::NAME_LIMIT`] bytes
+/// of `A-Z a-z 0-9 - _`.
+fn header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= limits::NAME_LIMIT
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn launcher(tree: &Tree, record: &Record<'_>, paths: &mut Paths) -> Result<Argv> {
