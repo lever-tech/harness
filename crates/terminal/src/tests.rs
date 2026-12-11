@@ -113,10 +113,83 @@ fn ctrl_navigation_keys_decode_from_legacy_and_kitty_forms() {
             shift: false,
             alt: false,
             control: true,
+            repeat: false,
         };
 
         assert_eq!(decode(bytes), vec![Input::Key(expected)], "{bytes:?}");
     }
+}
+
+/// Kitty's event types say a key is held rather than pressed anew, and a key
+/// that came up is what its press already said: the release is dropped as it is
+/// decoded, so no editor and no binding hears of one.
+#[test]
+fn kitty_event_types_mark_a_repeat_and_drop_a_release() {
+    for (bytes, key) in [
+        // A press is the key every other terminal sends, and an event type this
+        // protocol does not name is taken for one too.
+        (b"\x1b[1;1:1A".as_slice(), Key::new(Code::Up)),
+        (b"\x1b[1;1:9A", Key::new(Code::Up)),
+        (
+            b"\x1b[1;1:2A",
+            Key {
+                repeat: true,
+                ..Key::new(Code::Up)
+            },
+        ),
+        (
+            b"\x1b[57352;1:2u",
+            Key {
+                repeat: true,
+                ..Key::new(Code::Up)
+            },
+        ),
+        (
+            b"\x1b[99;5:2u",
+            Key {
+                repeat: true,
+                ..Key::control('c')
+            },
+        ),
+        (
+            b"\x1b[97;1:2u",
+            Key {
+                repeat: true,
+                ..Key::new(Code::Char('a'))
+            },
+        ),
+    ] {
+        assert_eq!(decode(bytes), vec![Input::Key(key)], "{bytes:?}");
+    }
+
+    // Every key a terminal reports a press of, it reports the coming up of as
+    // well: arrows, functional keys and letters, in every form the decoder knows.
+    for bytes in [
+        b"\x1b[1;1:3A".as_slice(),
+        b"\x1b[1;5:3B",
+        b"\x1b[57352;1:3u",
+        b"\x1b[99;5:3u",
+        b"\x1b[97;1:3u",
+        b"\x1b[27;1:3u",
+        b"\x1b[13;1:3u",
+        b"\x1b[9;1:3u",
+        b"\x1b[3;1:3~",
+        b"\x1b[27;2:3;13~",
+    ] {
+        assert_eq!(decode(bytes), Vec::<Input>::new(), "{bytes:?}");
+    }
+
+    // What a held key sends between its press and its coming up is the one key.
+    assert_eq!(
+        decode(b"\x1b[1;1:1A\x1b[1;1:3A\x1b[1;1:2A"),
+        vec![
+            Input::Key(Key::new(Code::Up)),
+            Input::Key(Key {
+                repeat: true,
+                ..Key::new(Code::Up)
+            }),
+        ]
+    );
 }
 
 /// The kitty functional block carries the keys an xterm sends as arrow and tilde sequences.
@@ -483,7 +556,7 @@ fn modes_balanced(pty: &Pty, cycles: usize) {
         ("\x1b[?1000h", "\x1b[?1000l"),
         ("\x1b[?1002h", "\x1b[?1002l"),
         ("\x1b[?1006h", "\x1b[?1006l"),
-        ("\x1b[>1u", "\x1b[<1u"),
+        ("\x1b[>3u", "\x1b[<1u"),
         ("\x1b[22;0t", "\x1b[23;0t"),
     ] {
         assert_eq!(output.matches(enter).count(), cycles, "{output:?}");

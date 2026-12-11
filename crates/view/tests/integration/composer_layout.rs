@@ -52,7 +52,7 @@ fn snapshots_at_two_widths() {
     );
 }
 
-/// Visual arrows stay in the wrapped prompt until the outer edge reaches recall.
+/// Visual arrows stay in the wrapped prompt, complete it, and only then reach recall.
 #[test]
 fn wrapped_arrows_before_recall() {
     let mut editor = Composer::new();
@@ -63,6 +63,12 @@ fn wrapped_arrows_before_recall() {
     press(&mut editor, "up");
     assert_eq!(editor.text(), "abcdefghijklmno");
     assert_eq!(editor.lay(12, 3).cursor, Some((0, 3)));
+
+    // The caret on the first row completes the draft before it looks back.
+    press(&mut editor, "up");
+    assert_eq!(editor.text(), "abcdefghijklmno");
+    assert_eq!(editor.lay(12, 3).cursor, Some((0, 0)));
+
     press(&mut editor, "up");
     assert_eq!(editor.text(), "sent");
     press(&mut editor, "down");

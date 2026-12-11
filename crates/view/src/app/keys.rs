@@ -1,6 +1,6 @@
 //! Keys and commands change the app, never the terminal directly.
 use super::{
-    App, CTRL_C_MS, ESC_MS, Intent, along,
+    App, CTRL_C_MS, ESC_MS, HOLD_MS, Intent, along,
     menus::{self, StageKind},
     review::Review,
     view::Fetch,
@@ -19,6 +19,10 @@ impl App {
     /// Gives a key to the command map or the focused editor.
     pub(super) fn key(&mut self, key: Key, intents: &mut Vec<Intent>) {
         self.notice = None;
+
+        // What a terminal without event types cannot say: the same vertical key
+        // again within `HOLD_MS` is the one key still held down.
+        let key = self.held_key(key);
 
         let focus = self.focus();
 
@@ -621,6 +625,29 @@ impl App {
         self.lay();
     }
 
+    /// The key, marked when no fresh press of it is what arrived. A terminal
+    /// that reports event types says when a key is held; one that does not sends
+    /// the same key again and again, so the vertical key that came last, again
+    /// within `HOLD_MS`, is that key still down. Any other key ends the hold,
+    /// and a press that follows one this closely is taken for another repeat:
+    /// the only step it can cost is the first one into what was sent.
+    fn held_key(&mut self, key: Key) -> Key {
+        let bound = key.for_binding();
+        if !vertical(&bound) {
+            self.holding = None;
+            return key;
+        }
+
+        let before = self.holding.replace((bound, self.now_ms));
+        let held = before
+            .is_some_and(|(last, at)| last == bound && self.now_ms.saturating_sub(at) <= HOLD_MS);
+
+        Key {
+            repeat: key.repeat || held,
+            ..key
+        }
+    }
+
     /// The draft's `esc`: alone it does nothing, and a second one within
     /// `ESC_MS` goes back to a point of the conversation.
     fn escape(&mut self, intents: &mut Vec<Intent>) {
@@ -638,5 +665,16 @@ impl App {
         if let Some(rewind) = (COMMANDS.iter()).find(|command| command.action == Action::Rewind) {
             self.invoke(rewind, intents);
         }
+    }
+}
+
+/// The keys the draft reads as motion in its rows: the arrows, and the Ctrl+P
+/// and Ctrl+N that stand for them. A Ctrl or Alt arrow is a command of its own
+/// and never the draft's.
+fn vertical(key: &Key) -> bool {
+    match key.code {
+        Code::Up | Code::Down => !key.control && !key.alt,
+        Code::Char('p' | 'n') => key.control && !key.alt,
+        _ => false,
     }
 }
