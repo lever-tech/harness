@@ -226,8 +226,14 @@ impl Coordinator {
             // to: before a prompt, or where a branch ended.
             (Action::Timeline, None) => {
                 let timeline = self.current_mirror().history().timeline();
-                let points = timeline.points().iter();
-                let points = points.map(|point| {
+                let current = timeline.current();
+                let points = timeline.points().iter().enumerate();
+                // The point the conversation is in is no point to go back
+                // to, and neither is one the window cannot place: what going
+                // there leaves is not for it to say.
+                let points =
+                    points.filter(|(index, _)| Some(*index) != current && timeline.placed(*index));
+                let points = points.map(|(_, point)| {
                     let what = match &point.prompt {
                         Some(text) => shortened(text),
                         None => "end".to_owned(),

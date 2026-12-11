@@ -2315,7 +2315,11 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             Some("  keep  "),
             json!({"type": "compact", "focus": "keep"}),
         ),
-        ("timeline", Some(&*point), json!({"type": "rewind", "to": 4})),
+        (
+            "timeline",
+            Some(&*point),
+            json!({"type": "rewind", "to": 4}),
+        ),
         (
             "name",
             Some("refactor"),
