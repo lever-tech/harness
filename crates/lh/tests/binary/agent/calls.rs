@@ -204,6 +204,7 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
         r#"5  4 bytes, 2 lines  shell {"command":"cat","read":"0"}"#,
         r#"7  4 bytes, 0 lines  shell {"command":"printf kept","store":"kept"}"#,
         "kept  4 bytes, 0 lines",
+        "/log  session log (JSONL)",
     ];
     assert_eq!(
         result(1, "listed"),
@@ -313,7 +314,7 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
     assert_eq!(result("directory"), "exit 0\n\nSKILL.md  46 bytes\n");
     assert_eq!(
         result("counted"),
-        "exit 0\n\nargs  17 bytes, 0 lines\nskills/\n"
+        "exit 0\n\nargs  17 bytes, 0 lines\nskills/\n/log  session log (JSONL)\n"
     );
     assert_eq!(
         result("unmounted"),
