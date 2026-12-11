@@ -284,7 +284,7 @@ fn output_exit_timeout_and_limit() {
             assert_eq!(result.exit_code, Some(7));
         }
         if i == 1 {
-            assert_eq!(text, "timed out\ntime limit 1s; timeout can be up to 1800");
+            assert_eq!(text, "timed out\ntime limit 1s; timeout can be up to 86400");
         }
         if i == 2 {
             assert_eq!(result.error.as_deref(), Some("OutputLimit"));

@@ -695,7 +695,13 @@ mod tests {
             "data: {\"type\":\"message_stop\"}\n\n",
         );
         let mut reply = FakeReply::new(head.clone(), anthropic_sse.as_bytes());
-        decode(anthropic::Decoder::default(), &mut reply, Moment::from_millis(0)).result.unwrap();
+        decode(
+            anthropic::Decoder::default(),
+            &mut reply,
+            Moment::from_millis(0),
+        )
+        .result
+        .unwrap();
         // 1: start(thinking), 2: thinking_delta, 3: signature_delta, 4: stop(0),
         // 5: start(text), 6: text_delta, 7: stop(1), 8: stop_reason(end_turn)
         assert_eq!(reply.progressed, 8);
@@ -725,7 +731,13 @@ mod tests {
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}]},{\"id\":\"m_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
         );
         let mut reply = FakeReply::new(head.clone(), responses_sse.as_bytes());
-        decode(responses::Decoder::default(), &mut reply, Moment::from_millis(0)).result.unwrap();
+        decode(
+            responses::Decoder::default(),
+            &mut reply,
+            Moment::from_millis(0),
+        )
+        .result
+        .unwrap();
         // 1: added(rs_1), 2: reasoning delta, 3: first summary done (second ignored),
         // 4: done(rs_1), 5: added(m_1), 6: text delta, 7: done(m_1), 8: completed
         assert_eq!(reply.progressed, 8);
@@ -757,7 +769,13 @@ mod tests {
             "data: [DONE]\n\n",
         );
         let mut reply = FakeReply::new(head, gemini_sse.as_bytes());
-        decode(crate::gemini::Decoder::default(), &mut reply, Moment::from_millis(0)).result.unwrap();
+        decode(
+            crate::gemini::Decoder::default(),
+            &mut reply,
+            Moment::from_millis(0),
+        )
+        .result
+        .unwrap();
         // 1: start(thought), 2: summary, 3: signature, 4: stop(0),
         // 5: start(model_output), 6: text, 7: stop(1), 8: completed
         assert_eq!(reply.progressed, 8);
