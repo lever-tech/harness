@@ -927,8 +927,9 @@ fn deferred_approval_border_omits_key_teaching_and_keeps_muted_runs() {
     );
 }
 
-/// Faults, disconnect banners, and notices stay visible during a full-height
-/// approval review instead of being starved to zero rows.
+/// Faults stay visible in their own rows during a full-height approval review
+/// instead of being starved to zero rows, and a notice still says its piece on
+/// the border under it.
 #[test]
 fn full_height_review_keeps_faults_and_notices_visible() {
     let mut app = reviewed(40);
@@ -997,30 +998,26 @@ fn border_badges_sanitize_control_chars_and_tabs() {
     }
 }
 
-/// A short approval review yields unused header budget to faults and notices
-/// instead of truncating them at `most / 2`.
+/// A short approval review yields unused header budget to faults instead of
+/// truncating them at `most / 2`.
 #[test]
-fn short_review_yields_unused_header_budget_to_faults_and_notices() {
-    use lh_session::protocol::Down;
-
+fn short_review_yields_unused_header_budget_to_faults() {
     // Height 14 -> most = 7 (`most / 2 = 3`, `most.div_ceil(2) = 4`).
-    // A 3-line review yields its unused 4th row to facts so a 4-row notice
-    // renders completely alongside the full 3-line review with no truncation.
+    // A 3-line review yields its unused 4th row to the header, so a 4-row
+    // fault renders completely beside the whole review.
     let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 30, 14).unwrap();
     app.open();
     app.handle(head(0), 0);
     ask_call(&mut app, "c1", r#"{"command":"ls"}"#, "ask", Vec::new());
     press(&mut app, reading());
     app.handle(
-        Occurrence::Down(Down::Failed {
-            tag: 1,
-            error: lh_session::protocol::WireError {
-                code: "Error".into(),
-                summary: "alpha beta gamma delta epsilon zeta eta theta iota kappa tailmarker"
-                    .into(),
-                detail: None,
-            },
-        }),
+        event(Event::Fault(lh_session::protocol::WireError {
+            code: "Error".into(),
+            summary: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi \
+                      tailmarker"
+                .into(),
+            detail: None,
+        })),
         10,
     );
 
@@ -1029,10 +1026,7 @@ fn short_review_yields_unused_header_budget_to_faults_and_notices() {
         full.contains("tool · shell"),
         "review header missing:\n{full}"
     );
-    assert!(
-        full.contains("tailmarker"),
-        "4-row notice truncated:\n{full}"
-    );
+    assert!(full.contains("tailmarker"), "4-row fault cut:\n{full}");
     assert!(!full.contains("… +"), "unexpected truncation:\n{full}");
 }
 

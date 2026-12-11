@@ -5,10 +5,26 @@ fn local(ms: u64, offset_seconds: i32) -> i128 {
     i128::from(ms / 1000) + i128::from(offset_seconds)
 }
 
+/// The hour, minute and second of a local day, wrapping negative offsets
+/// across midnight.
+fn clock(ms: u64, offset_seconds: i32) -> (i128, i128, i128) {
+    let day = local(ms, offset_seconds).rem_euclid(86_400);
+
+    (day / 3600, day % 3600 / 60, day % 60)
+}
+
 /// Show a local hour and minute, wrapping negative offsets across midnight.
 pub(super) fn time(ms: u64, offset_seconds: i32) -> String {
-    let day = local(ms, offset_seconds).rem_euclid(86_400);
-    format!("{:02}:{:02}", day / 3600, day % 3600 / 60)
+    let (hour, minute, _) = clock(ms, offset_seconds);
+
+    format!("{hour:02}:{minute:02}")
+}
+
+/// Show a local hour, minute and second: two of the same minute tell apart.
+pub(crate) fn second(ms: u64, offset_seconds: i32) -> String {
+    let (hour, minute, second) = clock(ms, offset_seconds);
+
+    format!("{hour:02}:{minute:02}:{second:02}")
 }
 
 /// Convert epoch days through March-based Gregorian eras of exactly 400 years.
