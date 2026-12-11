@@ -190,7 +190,9 @@ impl Theme {
     }
 
     /// The look `style` is drawn with on `paper`: the colors it does not
-    /// name are the paper's, and those of `text` beyond them.
+    /// name are the paper's, and those of `text` beyond them. A terminal
+    /// without colors draws a ground's background as reverse, so a role on
+    /// that ground reverses with it.
     pub fn ink(&self, style: Style, paper: Option<Style>) -> Look {
         let own = self.stated(style);
         let ground = paper.map_or_else(|| self.stated(Style::Text), |paper| self.look(paper));
@@ -198,6 +200,7 @@ impl Theme {
         Look {
             fg: own.fg.or(ground.fg),
             bg: own.bg.or(ground.bg),
+            reverse: own.reverse || ground.reverse,
             ..own
         }
     }
