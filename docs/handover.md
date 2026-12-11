@@ -63,6 +63,15 @@ His words are in `decisions.md`; these are the patterns that matter.
 - A client of `lh run` reattaches after its connection to the owner drops,
   instead of failing where it stood.
 - One test: `nix develop -c cargo test --offline --locked -p CRATE --test NAME -- FILTER`.
+- The version a build carries is the source it came from:
+  `crates/host/build.rs` stamps `v0.1.0` at the tag and
+  `v<tag or 0.0.0>+<commits past it>.<short sha>` otherwise, `.dirty` over
+  uncommitted changes; `lh --version` adds the commit's date and the banner
+  keeps the short form. Nix passes `LH_GIT_DESCRIBE`/`LH_GIT_REV`/
+  `LH_GIT_DATE`/`LH_GIT_DIRTY` in place of the `.git` it strips, and sees no
+  tags: a clean tree builds as `v<Cargo version>+<revCount>.<shortRev>`, a
+  dirty one has no count to give. The exact `v0.1.0` comes from a `cargo build`
+  at the tag, or from `LH_RELEASE=1` where the Cargo version is the release's.
 - A killed run leaves processes: `pkill -9 -f 'target/debug'` in the
   worktree's terms, and remove `/private/tmp/lh-t-*`. Find processes with
   `ps -axo pid,command | awk`, never `pgrep -f`.
