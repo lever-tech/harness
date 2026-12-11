@@ -2,7 +2,7 @@
 //! and the sessions put away from it, brought back, deleted, made again, or
 //! warmed: their present prefix sent to the provider, so that it keeps it.
 use super::{
-    Invocation,
+    Invocation, Spec, groups, positionals,
     resolve::{self, Wanted},
 };
 use lh_core::error::{Error, Fact, Result};
@@ -257,10 +257,33 @@ impl<'a> Taking<'a> {
             (None, ids) if !ids.is_empty() => Ok(Self::Named(ids)),
             (Some(_), _) => Err(super::invalid("a filter with an id", Some(invocation.spec))),
             (None, _) => Err(super::invalid(
-                "--all, --unseen, --failed, --idle, --headless or ID",
+                &offered(invocation.spec),
                 Some(invocation.spec),
             )),
         }
+    }
+}
+
+/// What a command offers to say what it takes, in the words of its own usage
+/// line: the filters it holds, and the name of the values it takes.
+fn offered(spec: &Spec) -> String {
+    let holds = |option: &str| {
+        (groups(spec.1))
+            .iter()
+            .any(|(_, _, options)| (options.iter()).any(|(name, _)| *name == option))
+    };
+    let filters: Vec<String> = (FILTERS.iter())
+        .filter(|(name, _)| holds(name))
+        .map(|(name, _)| format!("--{name}"))
+        .collect();
+    let value = (positionals(spec.1).first())
+        .map(|(meta, ..)| (*meta).to_owned())
+        .unwrap_or_default();
+
+    match (filters.is_empty(), value.is_empty()) {
+        (true, _) => value,
+        (false, true) => filters.join(", "),
+        (false, false) => format!("{} or {value}", filters.join(", ")),
     }
 }
 

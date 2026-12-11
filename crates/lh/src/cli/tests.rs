@@ -469,6 +469,42 @@ fn a_command_that_takes_many_sessions_asks_for_ids_or_one_filter() {
 }
 
 #[test]
+fn a_command_names_the_filters_it_offers_and_its_values_as_its_usage_does() {
+    for (line, offered) in [
+        (
+            "archive",
+            "--all, --unseen, --failed, --idle, --headless or SESSION",
+        ),
+        (
+            "delete",
+            "--all, --unseen, --failed, --idle, --headless or SESSION",
+        ),
+        (
+            "sessions seen",
+            "--all, --unseen, --failed, --headless or SESSION",
+        ),
+    ] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+        let said = error.report(false);
+
+        assert!(said.contains(offered), "{line}: {said}");
+    }
+
+    // The filters a command does not offer are not named to it.
+    let words = args("sessions seen");
+    let invocation = parse(&words).unwrap();
+    let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+        .err()
+        .unwrap();
+
+    assert!(!error.report(false).contains("--idle"));
+}
+
+#[test]
 fn help_is_generated_from_the_reduced_commands() {
     let mut out = Vec::new();
     help(&mut out).unwrap();
