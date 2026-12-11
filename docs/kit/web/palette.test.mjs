@@ -15,7 +15,7 @@ const COMMANDS = [
   ['effort', 'change the effort'],
   ['profile', 'go on as another profile'],
   ['shell', "change what a shell's commands run through"],
-  ['load', 'send a file of a mount along'],
+  ['attach', 'attach a local file to the prompt'],
   ['compact', 'summarize the context now'],
 ];
 
@@ -72,9 +72,9 @@ test('a state without the new facts lists what it always did', () => {
 });
 
 test('a command the coordinator names inert leaves both lists', () => {
-  const palette = view({ ...SESSION, inert: ['profile', 'load', 'compact'] });
+  const palette = view({ ...SESSION, inert: ['profile', 'attach', 'compact'] });
 
-  assert.deepEqual(names(palette.commandRows()).filter((name) => ['profile', 'load', 'compact'].includes(name)), []);
+  assert.deepEqual(names(palette.commandRows()).filter((name) => ['profile', 'attach', 'compact'].includes(name)), []);
   assert.deepEqual(names(palette.settingRows()), ['effort']);
 });
 

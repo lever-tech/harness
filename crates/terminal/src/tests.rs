@@ -120,6 +120,31 @@ fn ctrl_navigation_keys_decode_from_legacy_and_kitty_forms() {
     }
 }
 
+/// A terminal cannot send Alt+`[`: `ESC [` begins every arrow and function
+/// key, so the pair waits for a sequence that never comes. Any other
+/// character after `ESC` is Alt held with it, so a chord has a key to bind.
+#[test]
+fn alt_bracket_waits_for_a_sequence_and_another_character_is_alt() {
+    let mut decoder = Decoder::default();
+    decoder.push(b"\x1b[");
+    assert!(
+        decoder.next(false).is_none(),
+        "the start of a sequence may still be one"
+    );
+    assert!(
+        decoder.next(true).is_none(),
+        "and flushed, it is no key either"
+    );
+
+    assert_eq!(
+        decode(b"\x1b."),
+        vec![Input::Key(Key {
+            alt: true,
+            ..Key::new(Code::Char('.'))
+        })]
+    );
+}
+
 /// Kitty's event types say a key is held rather than pressed anew, and a key
 /// that came up is what its press already said: the release is dropped as it is
 /// decoded, so no editor and no binding hears of one.

@@ -17,8 +17,8 @@ use lh_session::{
 };
 use lh_view::{
     app::{App, Intent, Occurrence, Origin},
-    command::Focus,
-    keys::Keymap,
+    command::{Focus, Way},
+    keys::{Keymap, PENDING_MS},
     page::lines::Env,
 };
 use std::collections::BTreeMap;
@@ -268,6 +268,11 @@ fn control(ch: char) -> Key {
     }
 }
 
+/// The next session that needs the person.
+fn next_waiting() -> Key {
+    Key::parse("alt+.").unwrap()
+}
+
 fn kind(app: &mut App, text: &str) {
     for ch in text.chars() {
         assert!(press(app, char(ch)).is_empty());
@@ -293,6 +298,14 @@ fn closes(rows: &[&str]) -> usize {
 fn border(app: &mut App) -> String {
     let screen = text(app);
     let rows: Vec<&str> = screen.lines().collect();
+
+    rows[closes(&rows)].trim_end().to_owned()
+}
+
+/// The draft's border at `now_ms`, where what stands on it is timing.
+fn border_at(app: &mut App, now_ms: u64) -> String {
+    let lines: Vec<String> = app.screen(now_ms).lines.iter().map(Line::text).collect();
+    let rows: Vec<&str> = lines.iter().map(String::as_str).collect();
 
     rows[closes(&rows)].trim_end().to_owned()
 }
@@ -591,7 +604,7 @@ fn a_new_question_takes_the_keys_and_none_typed_before_it() {
 
     // Answered, it is not come back to while the owner still shows it.
     assert!(!text(&mut app).contains("answer"));
-    press(&mut app, Key::parse("alt+]").unwrap());
+    press(&mut app, next_waiting());
     assert_eq!(app.focus(), Focus::Composer);
 
     assert_eq!(ask(&mut app, "c2"), [Intent::DiscardInput]);
@@ -617,7 +630,7 @@ fn later_answers_nothing_and_a_paste_cannot_answer() {
 #[test]
 fn a_question_put_off_is_come_back_to_from_the_draft() {
     let mut app = following();
-    let waiting = Key::parse("alt+]").unwrap();
+    let waiting = next_waiting();
 
     // With nothing asked there is nothing to come back to.
     press(&mut app, waiting);
@@ -1035,3 +1048,6 @@ mod border;
 /// The screen stands on the terminal's own ground; only the person's own
 /// selection paints a background, and it is a low-glare palette gray.
 mod grounds;
+
+/// Two keys make one command: the first waits on the border for the second.
+mod prefix;
