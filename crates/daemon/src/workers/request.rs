@@ -364,6 +364,14 @@ impl Read for Response<'_, '_> {
         self.alive()?;
         let read = self.response.read(bytes);
         self.shown.bytes = self.response.bytes;
+
+        // A wait the transport gave up on, in a reply that has shown nothing
+        // yet, is the wait the reply's own bound is on: that bound is the one
+        // the exchange fails on, whatever end the transport called it. Past
+        // its first progress the transport's idle bound is the one to say so.
+        if read.is_err() && self.progress.is_none() && self.receiving.is_none() {
+            self.waited()?;
+        }
         read
     }
 }
@@ -449,11 +457,21 @@ impl Response<'_, '_> {
     /// Only bytes that arrived and did not advance the reply are what this
     /// fails: a wait that reads nothing is the transport's idle bound to end,
     /// so no answer here turns on where the thread that reads happened to be
-    /// when the clock moved.
+    /// when the clock moved. A reply that has shown nothing at all is the one
+    /// exception, and `read` gives it this bound when the transport gives up
+    /// the wait: the two bounds are the same one there, and only this one says
+    /// what the reply waited past.
     fn alive(&self) -> Result<()> {
         if self.response.bytes == self.settled {
             return Ok(());
         }
+        self.waited()
+    }
+
+    /// The reply's own bound, and what it waited past: `STALL_S` after its
+    /// last progress, `IDLE_TIMEOUT_S` from its start before any, or `STALL_S`
+    /// to finish an event its first bytes began.
+    fn waited(&self) -> Result<()> {
         let (since, limit_s, how) = match (self.receiving, self.progress) {
             (Some(at), _) => (at, lh_config::settings::STALL_S, "for an unfinished event"),
             (None, Some(at)) => (
