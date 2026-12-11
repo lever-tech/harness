@@ -820,6 +820,13 @@ fn an_approval_shows_the_command_and_not_its_arguments() {
             r#" → "out" · timeout 1m30s"#,
         ),
         ("shell", r#"{"command":7}"#, r#"{"command":7}"#, ""),
+        // A call that asks what a tool takes says so here too.
+        (
+            "mcp",
+            r#"{"server":"docs","tool":"find","schema":true}"#,
+            "docs find",
+            " · schema",
+        ),
     ];
 
     for (name, arguments, call, asks) in cases {
@@ -1554,6 +1561,37 @@ fn a_call_block_states_what_it_ran_and_keeps_the_policy_it_was_asked_under() {
     assert_eq!(
         call["text"],
         "outside workspace\nrequest · printf first\nprintf second\nmodel saw this"
+    );
+}
+
+/// A page shows the words the terminal does, and a call that asks a tool
+/// for its schema says so in them: no script of the page adds a word.
+#[test]
+fn a_page_shows_a_call_that_asks_for_a_schema() {
+    let mut page = page([started(1)]);
+    page.down(&record(
+        2,
+        called_with(
+            "c1",
+            "mcp",
+            r#"{"server":"docs","tool":"find","schema":true}"#,
+        ),
+    ));
+    let answer = page.down(&record(
+        3,
+        record_of(json!({"type": "message", "message": {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "what the tool takes",
+            "result": {"status": "exited", "exit_code": 0},
+        }})),
+    ));
+
+    let call = block(&answer, "2:call0");
+    assert_eq!(call["head"], "docs find · schema");
+    assert_eq!(
+        call["text"],
+        "request · docs find · schema\nwhat the tool takes"
     );
 }
 

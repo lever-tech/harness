@@ -230,7 +230,7 @@ fn a_wrapped_cell_copies_as_one_cell_and_never_between_columns() {
     let table = "| A | B |\n| --- | --- |\n| one two three | x |";
 
     assert_eq!(
-        table_copies(table, "one", "three", 20),
+        table_copies(table, "one", "three", 16),
         "| one two three | x |"
     );
 }
@@ -504,30 +504,23 @@ fn the_selection_shows_while_dragging_and_is_gone_after_the_release() {
 }
 
 #[test]
-fn the_box_of_a_table_is_no_part_of_what_a_drag_selects() {
+fn a_drag_across_a_table_copies_its_cells_and_never_a_rule() {
     let mut app = said(TABLE, 60, 18);
-    let start = at(&mut app, "b");
-    let end = at(&mut app, "c");
+    let start = at(&mut app, "a");
+    let end = after(&mut app, "d");
 
-    down(&mut app, start, 0);
-    moved(&mut app, end, 0);
-
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
     let screen = app.screen(0);
-    let boxed = screen
-        .lines
-        .iter()
-        .filter(|line| line.text().starts_with('\u{2502}'))
-        .count();
 
-    assert!(boxed > 0, "the table is drawn as a box");
-    for line in &screen.lines {
-        let spans = &line.spans;
-        // The last column of a boxed row is its border, and no border the
-        // selection does not reach is on the selection ground.
-        if let Some(last) = spans.last() {
-            assert_ne!(last.style, Style::Selection, "{:?}", line.text());
-        }
-    }
+    // The table is drawn with the rules between its cells, and those rules
+    // are no part of what a drag copies: the cells are, as the table writes
+    // them, and no column is ever taken between two of them.
+    assert!(
+        screen.lines.iter().any(|line| line.text().contains('┼')),
+        "the table is drawn with the rule between its rows"
+    );
+    assert_eq!(copied, "| a | b |\n| --- | --- |\n| c | d |");
+    assert!(!copied.contains(['─', '┼', '│']), "{copied:?}");
 }
 
 #[test]
