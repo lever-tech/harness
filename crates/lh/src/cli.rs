@@ -43,8 +43,8 @@ use std::{
 /// in capitals, `[NAME=]VALUE` or `A|B` one of either kind. A bare option is
 /// required, `(a | b)` exactly one of them, `[a | b]` at most one, and `...`
 /// after one makes it repeat. Capitals after no option are ordered values,
-/// `[A]` optional; after `--` all are values. A `TEXT` value is free text: the
-/// next word is its value even when it begins with `--`.
+/// `[A]` optional and `[A]...` many; after `--` all are values. A `TEXT` value
+/// is free text: the next word is its value even when it begins with `--`.
 /// Usage shared by bare `lh` and `lh attach`.
 const ATTACH_USAGE: &str = "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--model NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--prompt TEXT | --prompt-file FILE]";
 

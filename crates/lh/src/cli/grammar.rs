@@ -68,8 +68,9 @@ fn valid_session_id(id: &str) -> bool {
     lh_host::session::id::valid_id(id) && !id.starts_with("~/")
 }
 
-/// A usage line's values that follow no option, and whether each is required.
-pub(super) fn positionals(usage: &str) -> Vec<(&str, bool)> {
+/// A usage line's values that follow no option: what each is called, whether
+/// it is required, and whether a `...` after it lets it be written many times.
+pub(super) fn positionals(usage: &str) -> Vec<(&str, bool, bool)> {
     let mut found = Vec::new();
     let mut inside = false;
     let mut after_bare_option = false;
@@ -90,7 +91,9 @@ pub(super) fn positionals(usage: &str) -> Vec<(&str, bool)> {
         let is_meta = bare == "ID|new"
             || (!bare.is_empty() && bare.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'));
         if !inside && !after_bare_option && is_meta {
-            found.push((bare, !trimmed.starts_with('[')));
+            let repeats = trimmed.len() < token.len();
+
+            found.push((bare, !trimmed.starts_with('['), repeats));
         }
 
         inside = (inside || opened) && !closed;
@@ -98,6 +101,15 @@ pub(super) fn positionals(usage: &str) -> Vec<(&str, bool)> {
     }
 
     found
+}
+
+/// The last value of a usage line, when its `...` lets it be written many
+/// times: what the values past the ones it names are called.
+fn many<'a>(positionals: &[(&'a str, bool, bool)]) -> Option<(&'a str, bool)> {
+    positionals
+        .last()
+        .filter(|(_, _, repeats)| *repeats)
+        .map(|(meta, required, _)| (*meta, *required))
 }
 
 pub(super) struct Invocation<'a> {
@@ -121,7 +133,7 @@ impl<'a> Invocation<'a> {
     }
     /// Reject the exact option/group or session id that failed, with its
     /// command's usage.
-    fn validate(&self, groups: &[Group], positionals: &[(&str, bool)]) -> Result<()> {
+    fn validate(&self, groups: &[Group], positionals: &[(&str, bool, bool)]) -> Result<()> {
         for (required, _, options) in groups {
             let count = options.iter().filter(|option| self.has(option.0)).count();
             if count > 1 || (*required && count == 0) {
@@ -142,8 +154,10 @@ impl<'a> Invocation<'a> {
                 }
             }
         }
-        for (value, (meta, _)) in self.values.iter().zip(positionals) {
-            if is_session_id(meta) && !valid_session_id(value) {
+        for (index, value) in self.values.iter().enumerate() {
+            let meta = positionals.get(index).map(|(meta, ..)| *meta);
+            let meta = meta.or_else(|| many(positionals).map(|(meta, _)| meta));
+            if meta.is_some_and(is_session_id) && !valid_session_id(value) {
                 return Err(invalid(value, Some(self.spec)));
             }
         }
@@ -284,7 +298,7 @@ pub(super) fn parse(args: &[String]) -> Result<Invocation<'_>> {
             continue;
         }
         if ended || !arg.starts_with("--") {
-            if invocation.values.len() == positionals.len() {
+            if invocation.values.len() >= positionals.len() && many(&positionals).is_none() {
                 let late = spec.0.is_empty().then(|| late(arg)).flatten();
 
                 return Err(late.unwrap_or_else(|| invalid(arg, Some(spec))));
@@ -334,7 +348,10 @@ pub(super) fn parse(args: &[String]) -> Result<Invocation<'_>> {
         values.push(value);
         rest = tail;
     }
-    let required = positionals.iter().filter(|(_, required)| *required).count();
+    let required = positionals
+        .iter()
+        .filter(|(_, required, _)| *required)
+        .count();
     invocation.validate(&groups, &positionals)?;
     if invocation.values.len() < required {
         return Err(invalid(positionals[invocation.values.len()].0, Some(spec)));

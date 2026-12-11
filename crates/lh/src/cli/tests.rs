@@ -502,13 +502,24 @@ fn prose_wraps_at_spaces_and_keeps_long_words_whole() {
 
 #[test]
 fn positionals_handles_repeated_flags_and_union_metavars() {
-    assert_eq!(positionals("[--flag]... POS"), vec![("POS", true)]);
-    assert_eq!(positionals("[--json] [SERVER]"), vec![("SERVER", false)]);
+    assert_eq!(positionals("[--flag]... POS"), vec![("POS", true, false)]);
+    assert_eq!(
+        positionals("[--json] [SERVER]"),
+        vec![("SERVER", false, false)]
+    );
     assert_eq!(
         positionals("[--config FILE] ID|new [A|B]"),
-        vec![("ID|new", true), ("A|B", false)]
+        vec![("ID|new", true, false), ("A|B", false, false)]
     );
-    assert_eq!(positionals("--session ID|new POS"), vec![("POS", true)]);
+    assert_eq!(
+        positionals("--session ID|new POS"),
+        vec![("POS", true, false)]
+    );
+    assert_eq!(positionals("[ID]..."), vec![("ID", false, true)]);
+    assert_eq!(
+        positionals("[--config FILE] --session ID|new [ID]..."),
+        vec![("ID", false, true)]
+    );
 }
 
 #[test]
