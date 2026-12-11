@@ -50,7 +50,12 @@ pub fn error_words(error: &WireError) -> String {
         "NothingToContinue" => "nothing to go on with: the last answer was finished".into(),
         "NothingToRewind" => "that is where the session is".into(),
         "NotAPoint" => "that is no place the conversation can stand".into(),
+        "NothingToCompact" => "nothing to summarize now".into(),
         "NothingToWarm" => "nothing to warm: the conversation has not begun".into(),
+        // The one reason a summary or a warm is refused where the
+        // conversation has everything it needs: a call the reply made has no
+        // result yet, and the turn goes on with it.
+        "CallsPending" => "a call is still to come: send to go on".into(),
         "ShellUnchangeable" => {
             "that shell runs where its record says: a where changes nothing".into()
         }
@@ -416,6 +421,18 @@ mod tests {
         assert_eq!(
             error_words(&WireError::code("NothingToContinue")),
             "nothing to go on with: the last answer was finished"
+        );
+        assert_eq!(
+            error_words(&WireError::code("NothingToCompact")),
+            "nothing to summarize now"
+        );
+        assert_eq!(
+            error_words(&WireError::code("NothingToWarm")),
+            "nothing to warm: the conversation has not begun"
+        );
+        assert_eq!(
+            error_words(&WireError::code("CallsPending")),
+            "a call is still to come: send to go on"
         );
         assert_eq!(
             error_words(&WireError::new("Other", "custom summary", None)),

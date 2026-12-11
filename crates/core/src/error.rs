@@ -330,6 +330,7 @@ impl Class {
             | "NothingToContinue"
             | "NothingToCompact"
             | "NothingToWarm"
+            | "CallsPending"
             | "InvalidSession"
             | "SessionProfileMismatch" => Self::Invalid,
             Error::INVALID_INVOCATION => Self::Invocation,
@@ -538,6 +539,7 @@ mod tests {
             ("NothingToContinue", Class::Invalid, 1),
             ("NothingToCompact", Class::Invalid, 1),
             ("NothingToWarm", Class::Invalid, 1),
+            ("CallsPending", Class::Invalid, 1),
             ("ViewLimit", Class::Unavailable, 1),
             ("PromptLimit", Class::TooLarge, 1),
             ("InvalidPrompt", Class::Invalid, 1),

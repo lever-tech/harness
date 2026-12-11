@@ -332,7 +332,7 @@ fn a_compact_at_a_call_still_to_come_is_refused_and_the_call_still_runs() {
     // A summary cannot be made of a context that waits on a call: the request
     // is refused where it stands, and no record is written for it.
     session.feed(Input::Compact { focus: None });
-    refused(&mut session, "NothingToCompact", records);
+    refused(&mut session, "CallsPending", records);
     assert!(!session.machine.runtime().can_compact);
 
     // The session goes on: nothing typed runs the call the reply made, and
@@ -356,7 +356,7 @@ fn a_warm_at_a_call_still_to_come_is_refused() {
     // The prefix a warm would keep is no context a provider takes, because
     // the reply's calls have no results yet.
     session.feed(Input::Warm);
-    refused(&mut session, "NothingToWarm", records);
+    refused(&mut session, "CallsPending", records);
     assert_eq!(session.machine.runtime().can_warm, Some(false));
 }
 
