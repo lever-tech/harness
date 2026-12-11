@@ -5794,3 +5794,242 @@ fn a_prompt_the_owner_recalls_is_said_to_be_there_and_one_past_it_is_not() {
     // One past the window the owner sent is nowhere else, and says so.
     assert_eq!(recalling(&["something else"]), json!(false));
 }
+
+#[test]
+fn the_timeline_gives_up_its_oldest_rows_first() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    page.down(&record(0, started(1)));
+    for at in 1..=300u64 {
+        page.down(&record(at, told(&format!("prompt {at}"))));
+    }
+
+    let rows = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    let rows = rows.as_array().cloned().expect("rows to choose");
+    let values: Vec<&str> = (rows.iter())
+        .map(|row| row[1].as_str().expect("a value"))
+        .collect();
+
+    // The list has room for a bounded number of rows, and what goes is the
+    // oldest of them: the row nearest where the conversation stands, and the
+    // newest, are both still offered.
+    assert_eq!(rows.len(), crate::coordinator::CHOICES_MOST);
+    assert_eq!(values.last(), Some(&format!("{SESSION}:299").as_str()));
+    assert_eq!(values[values.len() - 2], format!("{SESSION}:298"));
+    assert!(
+        rows.last().expect("a row")[0]
+            .as_str()
+            .expect("a label")
+            .ends_with("prompt 300")
+    );
+    assert!(
+        !values.contains(&format!("{SESSION}:0").as_str()),
+        "the oldest row gave way"
+    );
+}
+
+#[test]
+fn the_timeline_keeps_the_rows_nearest_where_the_conversation_went_back_to() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    page.down(&record(0, started(1)));
+    for at in 1..=200u64 {
+        page.down(&record(at, told(&format!("a{at}"))));
+    }
+    // A longer branch written after it, and the conversation back inside the
+    // first one.
+    page.down(&record(
+        201,
+        record_of(json!({"type": "rewind", "to": 100})),
+    ));
+    for at in 202..=501u64 {
+        page.down(&record(at, told(&format!("b{}", at - 201))));
+    }
+    page.down(&record(502, record_of(json!({"type": "rewind", "to": 50}))));
+
+    let rows = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    let values: Vec<String> = rows
+        .as_array()
+        .expect("rows to choose")
+        .iter()
+        .map(|row| row[1].as_str().unwrap_or_default().to_owned())
+        .collect();
+
+    assert!(
+        values.contains(&format!("{SESSION}:49")),
+        "the row the conversation stands beside is offered"
+    );
+    assert!(
+        values.contains(&format!("{SESSION}:501")),
+        "and the newest of the branch written after it"
+    );
+    assert!(values.len() <= crate::coordinator::CHOICES_MOST);
+}
+
+#[test]
+fn a_prompt_the_conversation_stands_on_is_no_way_back_and_a_later_one_is() {
+    // Two prompts, and the conversation taken back to the state the first was
+    // sent from: going there again changes nothing, and the branch the second
+    // left is still a way back.
+    let mut page = page([
+        started(1),
+        told("first"),
+        said("one"),
+        told("second"),
+        said("two"),
+        record_of(json!({"type": "rewind", "to": 1})),
+    ]);
+
+    let rows = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    let values: Vec<String> = rows
+        .as_array()
+        .cloned()
+        .expect("rows to choose")
+        .iter()
+        .map(|row| row[1].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(!values.contains(&format!("{SESSION}:1")));
+    assert!(values.contains(&format!("{SESSION}:3")));
+
+    let answer = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert_eq!(answer["state"]["rewindable"], json!(["4:user"]));
+
+    // A click that arrives on the prompt the conversation stands on says why
+    // it does nothing.
+    let refused = raw(
+        &mut page,
+        &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"2:user"}}"#),
+    );
+    assert!(refused.get("ask").is_none());
+    assert_eq!(refused["state"]["notice"], "already here");
+}
+
+#[test]
+fn a_point_the_window_cannot_place_is_no_way_back() {
+    // The window begins mid-log, and the state it begins in is one it holds no
+    // record of: the prompt sent from it stands at a state the page cannot say
+    // the leaving of.
+    let mut page = page([]);
+    let head = page.down(&head_of(SESSION, 13));
+    let read = sent(&head, "read").pop().expect("a page of the log");
+    let tag = read["tag"].as_u64().expect("a tag");
+    page.down(&page_of(
+        SESSION,
+        tag,
+        9,
+        vec![
+            started(2),
+            told("first prompt"),
+            said("one"),
+            told("second prompt"),
+        ],
+    ));
+
+    let rows = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    let values: Vec<String> = rows
+        .as_array()
+        .cloned()
+        .expect("rows to choose")
+        .iter()
+        .map(|row| row[1].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        !values.contains(&format!("{SESSION}:9")),
+        "the unplaced point is no row"
+    );
+    assert!(values.contains(&format!("{SESSION}:11")));
+
+    let answer = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert_eq!(answer["state"]["rewindable"], json!(["12:user"]));
+
+    let refused = raw(
+        &mut page,
+        &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"10:user"}}"#),
+    );
+    assert!(refused.get("ask").is_none());
+    assert_eq!(
+        refused["state"]["notice"],
+        "not rewound: that is no point of the session shown"
+    );
+}
+
+#[test]
+fn a_row_set_in_deeper_than_the_list_shows_stops_where_it_can_be_read() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    let mut seq = 0;
+    for turn in 1..=6u64 {
+        page.down(&record(seq, started(turn)));
+        page.down(&record(seq + 1, told(&format!("prompt {turn}"))));
+        page.down(&record(seq + 2, said("answer")));
+        page.down(&record(seq + 3, done(turn)));
+        seq += 4;
+    }
+
+    let rows = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    let labels: Vec<String> = rows
+        .as_array()
+        .cloned()
+        .expect("rows to choose")
+        .iter()
+        .map(|row| row[0].as_str().unwrap_or_default().to_owned())
+        .collect();
+    let nest = |label: &str| (label.chars().take_while(|ch| *ch == '\u{a0}')).count() / 2;
+
+    // Each prompt stands a row deeper than the one before it, until the nest
+    // is as deep as a row of the list can show and be read at.
+    assert_eq!(nest(&labels[0]), 0);
+    assert_eq!(nest(&labels[3]), 3);
+    assert_eq!(nest(&labels[4]), 4);
+    assert_eq!(nest(&labels[5]), 4, "a row past the nest stops at it");
+    assert!(labels[5].ends_with("prompt 6"));
+}
+
+#[test]
+fn rows_that_differ_past_the_cut_are_told_apart_by_the_order_they_were_written_in() {
+    let cut = "a".repeat(120);
+    let mut page = page([
+        started(1),
+        told(&format!("{cut} one")),
+        said("one"),
+        told(&format!("{cut} two")),
+        said("two"),
+    ]);
+
+    let rows = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    let labels: Vec<String> = rows
+        .as_array()
+        .cloned()
+        .expect("rows to choose")
+        .iter()
+        .map(|row| row[0].as_str().unwrap_or_default().to_owned())
+        .collect();
+
+    // The two prompts read as one row, and are told apart by their order all
+    // the same: the ordinal is not the part the cut takes away.
+    assert_eq!(labels.len(), 2);
+    assert!(labels[0].ends_with("(1 of 2)"), "{:?}", labels[0]);
+    assert!(labels[1].ends_with("(2 of 2)"), "{:?}", labels[1]);
+}
+
+#[test]
+fn a_jump_the_stream_took_away_is_no_longer_waited_on() {
+    let mut page = page([started(1), told("first prompt"), said("an answer"), done(1)]);
+    let answer = run(&mut page, "timeline", Some(&format!("{SESSION}:1")));
+    assert_eq!(sent(&answer, "rewind").len(), 1);
+
+    // The stream goes before the owner writes the jump down: nothing here can
+    // settle it, and it is no jump this page waits on.
+    page.act(json!({"type": "lost"}));
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    page.down(&briefs(vec![brief(SESSION)]));
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head_of(SESSION, 5));
+
+    // The log says the jump landed all the same: the prompt is not this page's
+    // to put in the draft twice.
+    let back = page.down(&record(5, record_of(json!({"type": "rewind", "to": 1}))));
+    assert_eq!(back["returned"], Value::Null);
+    assert!(back.get("insert").is_none());
+}

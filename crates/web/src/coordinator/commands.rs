@@ -244,7 +244,10 @@ impl Coordinator {
             (Action::Timeline, None) => {
                 let timeline = self.current_mirror().history().timeline();
                 let earlier = timeline.earlier();
-                let mut rows = timeline_rows(&session, timeline);
+                // The row that says the window begins mid-log keeps its place
+                // at the head of a full list.
+                let room = CHOICES_MOST.saturating_sub(usize::from(earlier));
+                let mut rows = timeline_rows(&session, timeline, room);
 
                 if earlier {
                     if self.older()
@@ -747,33 +750,45 @@ fn cut(text: &str, most: usize) -> String {
 /// Why going to the point `to` of `timeline` is no way back, or which point
 /// that is. The palette's rows and the transcript's control keep one rule, so
 /// that neither offers a jump the other refuses.
+///
+/// Two points can share a state: where a prompt was sent from, the end of the
+/// branch it went on with stands at the same one. Going there is one jump,
+/// and any of them makes it.
 pub(super) fn point_at(timeline: &Timeline, to: Seq) -> Result<usize, &'static str> {
-    let at = timeline.points().iter().position(|point| point.to == to);
-    // A point the window cannot place is no state to go back to: what going
-    // there leaves is not for it to say.
-    let Some(at) = at.filter(|at| timeline.placed(*at)) else {
-        return Err("not rewound: that is no point of the session shown");
-    };
-    // The point the conversation is on changes nothing, and neither does the
-    // one on the way to it.
-    if timeline.here(at) || timeline.tip() == Some(at) {
-        return Err("already here");
+    let mut why = "not rewound: that is no point of the session shown";
+
+    for (at, point) in timeline.points().iter().enumerate() {
+        if point.to != to {
+            continue;
+        }
+        // A point the window cannot place is no state to go back to: what
+        // going there leaves is not for it to say.
+        if !timeline.placed(at) {
+            continue;
+        }
+        // The point the conversation is on changes nothing, and neither does
+        // the one on the way to it.
+        if timeline.here(at) || timeline.tip() == Some(at) {
+            why = "already here";
+            continue;
+        }
+
+        return Ok(at);
     }
 
-    Ok(at)
+    Err(why)
 }
 
 /// The rows of the timeline, as the tree the points make: a prompt under the
 /// state it was sent from, the calls of a reply under the prompt that made
 /// them, and where a branch ended under the last of them, oldest first and
-/// set in by how deep they stand. A point standing where the conversation is,
-/// or one the window cannot place, changes nothing by going there and is no
-/// row.
-fn timeline_rows(session: &str, timeline: &Timeline) -> Vec<(String, String)> {
+/// set in by how deep they stand. A point `point_at` refuses is no row: going
+/// there changes nothing, or the window cannot say what it would leave. The
+/// list is given room for `room` rows, and says which ones it keeps.
+fn timeline_rows(session: &str, timeline: &Timeline, room: usize) -> Vec<(String, String)> {
     let points = timeline.points();
     let rows: Vec<(usize, String)> = (points.iter().enumerate())
-        .filter(|(index, _)| timeline.placed(*index))
-        .filter(|(index, _)| !timeline.here(*index) && timeline.tip() != Some(*index))
+        .filter(|(index, point)| point_at(timeline, point.to) == Ok(*index))
         .map(|(index, point)| {
             let (name, about, went) = lh_view::point_words(point, false);
             let said: Vec<String> = [name, about, went]
@@ -796,36 +811,70 @@ fn timeline_rows(session: &str, timeline: &Timeline) -> Vec<(String, String)> {
                 false => said,
             };
 
-            (index, said)
+            // What the row shows is what it is told apart by: two prompts that
+            // differ past the cut read as one row here, and are told apart by
+            // the order they were written in.
+            (index, shortened(&said))
         })
         .collect();
 
-    // Rows that read alike are told apart by the order they were written in:
-    // one prompt sent again from the state it was sent from reads as it did.
     let totals: Vec<usize> = (rows.iter())
         .map(|(_, said)| (rows.iter()).filter(|(_, row)| row == said).count())
         .collect();
     let mut told: BTreeMap<String, usize> = BTreeMap::new();
-    let mut out = Vec::with_capacity(rows.len());
+    let rows: Vec<(usize, String)> = (rows.iter().zip(totals))
+        .map(|((index, said), total)| {
+            let said = match total {
+                1 => said.clone(),
+                _ => {
+                    let nth = told.entry(said.clone()).or_insert(0);
+                    *nth += 1;
 
-    for ((index, said), total) in rows.iter().zip(totals) {
-        let said = shortened(said);
-        let said = match total {
-            1 => said,
-            _ => {
-                let nth = told.entry(said.clone()).or_insert(0);
-                *nth += 1;
+                    format!("{said} ({} of {total})", *nth)
+                }
+            };
 
-                format!("{said} ({} of {total})", *nth)
-            }
-        };
-        let point = &points[*index];
-        let nest = NEST.repeat(point.depth.min(NEST_MOST));
+            (*index, said)
+        })
+        .collect();
+    let near = timeline.current().or_else(|| timeline.tip());
+    let rows = spent(rows, room, near);
 
-        out.push((format!("{nest}{said}"), format!("{session}:{}", point.to)));
+    (rows.into_iter())
+        .map(|(index, said)| {
+            let point = &points[index];
+            let nest = NEST.repeat(point.depth.min(NEST_MOST));
+
+            (format!("{nest}{said}"), format!("{session}:{}", point.to))
+        })
+        .collect()
+}
+
+/// What a list with room for `room` rows keeps of `rows`, which are in the
+/// order they were written, and which `near` is the point the conversation
+/// stands nearest of: the newest rows, and the ones nearest that point where
+/// it is further back. A branch a person went back to keeps the rows it can
+/// go back along, even where a longer one was written after it; where both
+/// sets are one, the newest fills the room there is.
+fn spent(rows: Vec<(usize, String)>, room: usize, near: Option<usize>) -> Vec<(usize, String)> {
+    let len = rows.len();
+    if len <= room {
+        return rows;
     }
+    let half = room / 2;
+    let near = near.and_then(|point| (rows.iter()).rposition(|(at, _)| *at <= point));
+    // The point the conversation stands on is with the newest rows: they are
+    // what is kept, as many as there is room for.
+    let Some(near) = near.filter(|near| *near < len - room) else {
+        return (rows.into_iter()).skip(len - room).collect();
+    };
+    let head = len - (room - half);
+    let around = near.saturating_sub(half.saturating_sub(1))..(near + 1).min(head);
 
-    out
+    (rows.into_iter().enumerate())
+        .filter(|(at, _)| around.contains(at) || *at >= head)
+        .map(|(_, row)| row)
+        .collect()
 }
 
 /// A prompt written before, in one row: its first line, and that nothing
