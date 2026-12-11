@@ -124,10 +124,11 @@ pub struct State {
     pub uploading: bool,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
-    /// What a Continue must say to be about the turn the log ended last and
-    /// no other, where that turn failed or was stopped, nothing runs, and no
-    /// prompt of this page's is in flight.
-    pub continue_token: Option<String>,
+    /// Whether nothing typed would go on with the turn the log ended last:
+    /// the session is idle, it waits on the model, and no prompt of this
+    /// page's is in flight. An empty send is the one way to say it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_continue: bool,
     /// The call waiting for the person, with everything it would run, or
     /// nothing where the call is not on screen whole.
     pub question: Option<QuestionOut>,

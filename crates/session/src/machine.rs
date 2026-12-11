@@ -879,6 +879,11 @@ impl Machine {
 
     fn finish(&mut self, outcome: Outcome, error: Option<Error>, now: Now) -> Result<()> {
         let turn = self.state.turn().expect("only a running turn ends");
+        // A turn cannot end with calls the reply made unanswered: the record
+        // that ended it would be one no log folds. What became of them is
+        // theirs to say, as a log read back says it.
+        self.conclude_calls()?;
+
         let timing = match self.ledger.take() {
             Some(ledger) => ledger.finish(now.at, now.wall.millis()),
             None => Timing {
@@ -1004,9 +1009,16 @@ impl Machine {
             return Ok(());
         }
 
-        // A call without a decision never started. A call its decision let
-        // through may have run, and there is at most one. Any other decision
-        // ends as it says.
+        self.conclude_calls()?;
+
+        self.finish(Outcome::Failed, Some(Error::new("Interrupted")), now)
+    }
+
+    /// Writes what became of the calls the reply made and no result answers,
+    /// in the order the model made them. A call without a decision never
+    /// started. A call its decision let through may have run, and there is at
+    /// most one. Any other decision ends as it says.
+    fn conclude_calls(&mut self) -> Result<()> {
         let open: Vec<(String, Option<Skip>)> = (self.state.open_calls().iter())
             .map(|call| {
                 let skip = match self.state.decision(&call.id) {
@@ -1031,6 +1043,6 @@ impl Machine {
             self.message(message)?;
         }
 
-        self.finish(Outcome::Failed, Some(Error::new("Interrupted")), now)
+        Ok(())
     }
 }

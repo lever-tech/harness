@@ -19,9 +19,13 @@ use lh_core::{
 
 impl Machine {
     /// Whether the session holds a prefix worth sending: a frame, and the
-    /// conversation a turn has written so far.
+    /// conversation a turn has written so far. A context that ends with calls
+    /// whose results are still to come is no prefix a provider takes: the turn
+    /// goes on with them first.
     pub(super) fn warmable(&self) -> bool {
-        self.state.frame().is_some() && !self.state.context().is_empty()
+        self.state.frame().is_some()
+            && !self.state.context().is_empty()
+            && self.state.pending_calls().is_empty()
     }
 
     /// Sends the present prefix for the least answer a provider takes, in

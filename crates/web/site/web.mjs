@@ -156,7 +156,6 @@ const dom = {
   reconnect: byId('reconnect'),
   navConnection: byId('nav-connection'),
   navReconnect: byId('nav-reconnect'),
-  continue: byId('continue'),
   steer: byId('steer'),
   stop: byId('stop'),
   send: byId('send'),
@@ -637,11 +636,6 @@ const composerView = new ComposerView(dom, {
   onStop: () => {
     if (state?.selected && state.stop_token) {
       dispatch({ type: 'stop', session: state.selected, token: state.stop_token });
-    }
-  },
-  onContinue: () => {
-    if (state?.selected && state.continue_token) {
-      dispatch({ type: 'continue', session: state.selected, token: state.continue_token });
     }
   },
   onRetryPrompt: () => dispatch({ type: 'retry_prompt' }),
