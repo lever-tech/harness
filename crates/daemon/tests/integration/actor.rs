@@ -444,6 +444,20 @@ fn a_log_has_one_owner() {
     assert!(Log::open(&dir.0).is_ok());
 }
 
+/// A session that says it has gone has given up its log: the registry starts
+/// it again for the mail that came while it left, and a log the owner that
+/// left still held would answer that start with `SessionBusy`.
+#[test]
+fn a_session_that_has_gone_holds_no_log() {
+    for mail in [Mail::Retire, Mail::Close] {
+        let (dir, mut actor) = actor();
+
+        // Idle, and nobody viewing it: the mail that ends it is enough.
+        assert!(!actor.deliver(mail, now(0)));
+        assert!(Log::open(&dir.0).is_ok());
+    }
+}
+
 #[test]
 fn a_torn_last_line_is_cut_off() {
     let dir = Dir::new();
