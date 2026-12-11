@@ -203,6 +203,13 @@ impl Coordinator {
         }
         let has_files = !self.tray.staged(session).is_empty();
         if text.trim().is_empty() && !has_files {
+            // Nothing written says what nothing written means: a session
+            // that waits on the model goes on, and one that does not has
+            // nothing to send.
+            if let Some(token) = self.continue_token() {
+                return self.continue_turn(session, &token);
+            }
+
             self.notice = Some("not sent: nothing was written".into());
             return;
         }

@@ -139,10 +139,6 @@ impl Coordinator {
                 Some(token) => self.stop(&session, &token),
                 None => self.notice = Some("nothing runs to stop".into()),
             },
-            (Action::Continue, _) => match self.continue_token() {
-                Some(token) => self.continue_turn(&session, &token),
-                None => self.notice = Some("there is no turn to go on with".into()),
-            },
             (Action::Warm, _) => {
                 if self.warming_tag.is_some() {
                     self.notice = Some("already warming".into());

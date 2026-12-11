@@ -982,6 +982,47 @@ fn continue_is_about_the_turn_the_log_ended_last() {
 }
 
 #[test]
+fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
+    let mut page = page([]);
+
+    page.down(&record(1, started(1)));
+    page.down(&record(2, ended(1, "failed")));
+
+    // Nothing written, and the owner would take a turn to go on with: the
+    // send is that turn.
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                can_continue: true,
+                ..Default::default()
+            },
+        },
+    });
+
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": ""}));
+    assert_eq!(sent(&answer, "continue").len(), 1);
+    assert_eq!(sent(&answer, "prompt").len(), 0);
+
+    // A session that waits on nothing is told there is nothing to send.
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime::default(),
+        },
+    });
+
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": ""}));
+    assert_eq!(sent(&answer, "continue").len(), 0);
+    assert_eq!(
+        answer["state"]["notice"],
+        json!("not sent: nothing was written")
+    );
+}
+
+#[test]
 fn continue_waits_for_the_prompt_in_flight() {
     let mut page = page([]);
 
@@ -4675,8 +4716,7 @@ fn a_session_that_cannot_act_says_which_commands_are_inert() {
     let names = inert(&answer);
 
     for name in [
-        "stop", "continue", "warm", "withdraw", "compact", "timeline", "shell", "mcp", "agent",
-        "before",
+        "stop", "warm", "withdraw", "compact", "timeline", "shell", "mcp", "agent", "before",
     ] {
         assert!(names.contains(&name), "{name} is not inert: {names:?}");
     }
@@ -4717,7 +4757,7 @@ fn a_session_that_can_act_says_no_command_is_inert() {
 
     let names = inert(&answer);
     for name in [
-        "stop", "continue", "warm", "withdraw", "compact", "shell", "profile", "effort",
+        "stop", "warm", "withdraw", "compact", "shell", "profile", "effort",
     ] {
         assert!(!names.contains(&name), "{name} is inert: {names:?}");
     }
