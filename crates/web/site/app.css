@@ -400,8 +400,8 @@ summary > .head { user-select: text; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; }
 
-  /* Frozen, the shine leaves its words transparent: it takes its colour
-     back and says what runs in the base alone. */
+  /* Frozen, the shine leaves its words transparent: they take the base
+     colour back, and the row still says its work is running. */
   [data-motion="shine"] > details > summary .head { background: none; color: var(--shine-base); }
 }
 
