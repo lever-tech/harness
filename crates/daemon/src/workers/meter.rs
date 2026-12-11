@@ -168,6 +168,21 @@ fn render(
     text::prefix(&joined, max_bytes).to_owned()
 }
 
+/// What stands between two things a footer says, where a template writes
+/// one: a space, the mark, and a space.
+const SEPARATORS: [char; 2] = ['·', '|'];
+
+/// One run of a template: what it wrote, or what a placeholder holds.
+enum Piece<'a> {
+    Text(String),
+    Value(&'a str),
+}
+
+/// The template with each placeholder's value in it. A placeholder that is
+/// empty takes one separator beside it with it — the first to its right,
+/// else the last to its left — so that a footer never reads `ctx 50% · ` for
+/// want of a plan. A `·` or a `|` the template wrote without a space either
+/// side is its own text, not a separator, and no placeholder spends it.
 fn expand_template(template: &str, data: &MeterData<'_>) -> String {
     let turn = data.turn.to_string();
     let calls = data.calls.to_string();
@@ -209,28 +224,118 @@ fn expand_template(template: &str, data: &MeterData<'_>) -> String {
         }
     };
 
-    let mut out = String::with_capacity(template.len());
+    let mut pieces = Vec::new();
     let mut rest = template;
     while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
+        pieces.push(Piece::Text(rest[..open].to_owned()));
         rest = &rest[open + 1..];
-        if let Some(close) = rest.find('}') {
-            let key = &rest[..close];
-            if let Some(val) = lookup(key) {
-                out.push_str(val);
-            } else {
-                out.push('{');
-                out.push_str(key);
-                out.push('}');
+        match rest.find('}') {
+            Some(close) => {
+                let key = &rest[..close];
+                match lookup(key) {
+                    Some(value) => pieces.push(Piece::Value(value)),
+                    None => pieces.push(Piece::Text(format!("{{{key}}}"))),
+                }
+                rest = &rest[close + 1..];
             }
-            rest = &rest[close + 1..];
-        } else {
-            out.push('{');
-            break;
+            None => {
+                pieces.push(Piece::Text("{".to_owned()));
+                rest = "";
+                break;
+            }
         }
     }
-    out.push_str(rest);
-    out
+    pieces.push(Piece::Text(rest.to_owned()));
+
+    for index in 0..pieces.len() {
+        let empty = matches!(&pieces[index], Piece::Value(value) if value.is_empty());
+        if !empty {
+            continue;
+        }
+        pieces[index] = Piece::Text(String::new());
+        take_separator(&mut pieces, index);
+    }
+
+    let said: String = pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Text(text) => text.as_str(),
+            Piece::Value(value) => value,
+        })
+        .collect();
+
+    said.trim().to_owned()
+}
+
+/// Takes what stood beside the empty piece at `index`: the first separator to
+/// its right, else the last to its left, and a space where neither side wrote
+/// one, so that nothing said leaves no double space behind it.
+fn take_separator(pieces: &mut [Piece<'_>], index: usize) {
+    for piece in &mut pieces[index + 1..] {
+        match piece {
+            // A thing said: the empty one is beside it, with nothing between.
+            Piece::Value(_) => break,
+            Piece::Text(text) if text.is_empty() => continue,
+            Piece::Text(text) => {
+                if !strip_front(text) {
+                    break;
+                }
+
+                return;
+            }
+        }
+    }
+    for piece in pieces[..index].iter_mut().rev() {
+        match piece {
+            Piece::Value(_) => break,
+            Piece::Text(text) if text.is_empty() => continue,
+            Piece::Text(text) => {
+                if !strip_back(text) {
+                    break;
+                }
+
+                return;
+            }
+        }
+    }
+}
+
+/// Whether `text` began with a separator or a space, which it no longer does.
+fn strip_front(text: &mut String) -> bool {
+    for mark in SEPARATORS {
+        let separator = format!(" {mark} ");
+        if let Some(rest) = text.strip_prefix(&separator) {
+            *text = rest.to_owned();
+
+            return true;
+        }
+    }
+    let rest = text.trim_start_matches(' ');
+    if rest.len() == text.len() {
+        return false;
+    }
+    *text = rest.to_owned();
+
+    true
+}
+
+/// Whether `text` ended with a separator or a space, which it no longer does.
+fn strip_back(text: &mut String) -> bool {
+    for mark in SEPARATORS {
+        let separator = format!(" {mark} ");
+        if let Some(head) = text.strip_suffix(&separator) {
+            *text = head.to_owned();
+
+            return true;
+        }
+    }
+    let head = text.trim_end_matches(' ');
+    if head.len() == text.len() {
+        return false;
+    }
+    *text = head.to_owned();
+
+    true
 }
 
 fn run_command(
@@ -324,6 +429,72 @@ mod tests {
             rendered,
             "[meter] shell #7 turn 3 ctx 5000/10000 (50%) $0.05 $0.0500 [5h 37% · 7d 12%] {unknown}"
         );
+    }
+
+    /// A footer with nothing said of the plan and a cost of its own, so that
+    /// the one placeholder under test is the one that is empty.
+    fn said<'a>(limits: &'a str, cost: &'a str) -> MeterData<'a> {
+        MeterData {
+            session_id: "s1",
+            profile: "main",
+            model: "m1",
+            tool: "shell",
+            turn: 3,
+            calls: 7,
+            context_tokens: 5000,
+            context_window: 10000,
+            context_pct: 50,
+            input_tokens: 12000,
+            cached_tokens: 8000,
+            output_tokens: 1500,
+            cost_usd: Some(0.05),
+            cost: cost.into(),
+            limits,
+            elapsed_ms: 250,
+            cwd: "/tmp".into(),
+        }
+    }
+
+    #[test]
+    fn an_empty_placeholder_takes_one_separator_with_it() {
+        let rendered = |template: &str, limits: &str, cost: &str| {
+            expand_template(template, &said(limits, cost))
+        };
+
+        // At the end, in the middle, at the start: one separator goes, the
+        // other stays where two things are still said.
+        assert_eq!(rendered("ctx 50% · {limits}", "", "$0.05"), "ctx 50%");
+        assert_eq!(
+            rendered("ctx 50% · {limits} · {cost}", "", "$0.05"),
+            "ctx 50% · $0.05"
+        );
+        assert_eq!(rendered("{limits} · ctx 50%", "", "$0.05"), "ctx 50%");
+        assert_eq!(rendered("{cost} · ctx 50%", "5h 37%", ""), "ctx 50%");
+
+        // Two empties in a row leave the one separator between them.
+        assert_eq!(rendered("ctx 50% · {limits} · {cost}", "", ""), "ctx 50%");
+        assert_eq!(rendered("a · {limits} · {cost} · b", "", ""), "a · b");
+        assert_eq!(rendered("a · {limits} {cost} · b", "", ""), "a · b");
+
+        // `|` is a separator as `·` is.
+        assert_eq!(rendered("a | {limits} | b", "", "$0.05"), "a | b");
+
+        // A mark the template wrote without spaces either side is its own
+        // text, and no placeholder spends it.
+        assert_eq!(rendered("a·b {limits}", "", "$0.05"), "a·b");
+        assert_eq!(rendered("{limits} a·b", "", "$0.05"), "a·b");
+        assert_eq!(rendered("a · b {limits}", "", "$0.05"), "a · b");
+
+        // What is said keeps every separator it was written with.
+        assert_eq!(
+            rendered("ctx 50% · {limits} · {cost}", "5h 37%", "$0.05"),
+            "ctx 50% · 5h 37% · $0.05"
+        );
+        // A placeholder with no separator beside it closes the space up
+        // instead, so a footer is never left saying `ctx 50%  ` or `  ctx`.
+        assert_eq!(rendered("ctx 50% {limits}", "", "$0.05"), "ctx 50%");
+        assert_eq!(rendered("{limits} ctx 50%", "", "$0.05"), "ctx 50%");
+        assert_eq!(rendered("{limits}{cost}", "", ""), "");
     }
 
     #[test]
