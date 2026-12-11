@@ -1,5 +1,5 @@
 use super::*;
-use lh_testkit::{Rng, fuzz};
+use lh_testkit::{Rng, fuzz, until};
 
 #[test]
 fn direct_reads_bound_actual_bytes_and_share_the_capture_report() {
@@ -580,14 +580,16 @@ fn a_pair_made_beside_spawns_is_in_no_child() {
 
         // An end that is dropped ends the other, unless a child holds a
         // copy of it. A child that is being started may, until its exec:
-        // with no start in flight, only one that keeps it does.
+        // with no start in flight, only one that keeps it does, and a copy
+        // a start still holds is let go at its exec. So the pair is looked
+        // at again, within the bound a start has to reach exec.
         let leaked = (0..400).any(|_| {
             let (mut input, output) = pair().unwrap();
             input.set_nonblocking(true).unwrap();
             drop(output);
 
             let _idle = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
-            input.read(&mut [0u8; 1]).ok() != Some(0)
+            !until(|| input.read(&mut [0u8; 1]).ok() == Some(0))
         });
         done.store(true, Ordering::Relaxed);
 
