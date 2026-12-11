@@ -13,8 +13,8 @@ use lh_core::{
 use lh_session::{
     machine::{Input, settings::SettingsChange},
     protocol::{
-        Attached, Down, Greeting, LOAD_LIMIT, Launch, UPLOAD_LIMIT, Up, Uploaded, VERSION,
-        WireError, valid_client,
+        Attached, DRAFT_LIMIT, Down, Greeting, LOAD_LIMIT, Launch, UPLOAD_LIMIT, Up, Uploaded,
+        VERSION, WireError, valid_client,
     },
     record::{Record, Seq},
 };
@@ -327,6 +327,18 @@ impl Connection {
                 self.output.send(Down::Recall { tag, prompts });
             }
 
+            // The journal has it already: a prompt dropped from a draft is
+            // one nobody sent, and recall reads it from there.
+            Up::Unsent { .. } => {}
+
+            Up::Draft {
+                tag,
+                session,
+                text,
+                caret,
+                revision,
+            } => self.draft(tag, session, text, caret, revision, client),
+
             Up::Archive { tag, session } => self.archive(tag, session, false),
             Up::Delete { tag, session } => self.delete(tag, session),
             Up::Restore { tag, session } => self.archive(tag, session, true),
@@ -617,6 +629,52 @@ impl Connection {
                 reply,
             },
         );
+    }
+
+    /// Keeps what the person has typed in `session` and not sent, beside the
+    /// session, and tells every client following it. A draft over
+    /// [`DRAFT_LIMIT`] is refused here, before any session is asked: the bound
+    /// of a draft is the same for every one.
+    fn draft(
+        &self,
+        tag: u64,
+        session: String,
+        text: String,
+        caret: usize,
+        revision: u64,
+        by: String,
+    ) {
+        if text.len() > DRAFT_LIMIT {
+            let error = Error::new("InvalidDraft").with(Fact::Reason(format!(
+                "a draft is at most {} KiB",
+                DRAFT_LIMIT / 1024
+            )));
+
+            self.output.send(Down::Failed {
+                tag,
+                error: WireError::from(&error),
+            });
+            return;
+        }
+
+        let output = self.output.clone();
+        let reply = Sink::new(move |kept: Result<()>| match kept {
+            // A draft taken is answered by the `draft` every client following
+            // the session is told, this one included.
+            Ok(()) => true,
+            Err(error) => output.send(Down::Failed {
+                tag,
+                error: WireError::from(&error),
+            }),
+        });
+
+        let draft = crate::draft::Draft {
+            caret: crate::draft::caret(&text, caret),
+            text,
+            revision,
+        };
+
+        self.mail(session, Mail::Draft { draft, by, reply });
     }
 
     /// Changes how `session` goes on. Words no launcher could be run with

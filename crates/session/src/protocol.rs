@@ -32,7 +32,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 31;
+pub const VERSION: u32 = 32;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -56,6 +56,11 @@ pub const LOAD_LIMIT: usize = 64;
 /// The most raw bytes of one file a person uploads: what a prompt is sent
 /// with, and what `objects/` keeps of it.
 pub const UPLOAD_LIMIT: usize = 8 * 1024 * 1024;
+
+/// The most bytes of a draft: what a person has typed and not sent. It is
+/// the most a prompt holds, because a draft is a prompt that nothing has
+/// taken, and one over it is refused rather than kept in part.
+pub const DRAFT_LIMIT: usize = lh_core::conversation::PROMPT_LIMIT;
 
 /// Maximum UTF-8 bytes of a [`WireError`] code.
 pub const ERROR_CODE_LIMIT: usize = 64;
@@ -496,6 +501,26 @@ pub enum Up {
     /// alone, so nothing of it runs and nothing on disk changes: one
     /// `Archived` each, then `Done`, or `Failed`.
     Archived { tag: u64 },
+    /// What the person has typed in `session` and not sent, kept beside the
+    /// session so that nothing typed is lost when the client goes: the text,
+    /// `caret` in bytes from its beginning, and `revision`, this client's own
+    /// count of its saves, which the owner keeps as it is given. The last
+    /// writer wins, whatever the revision. A draft longer than
+    /// [`DRAFT_LIMIT`] is refused, and `Failed` answers one by `tag`; one that
+    /// is taken is answered by the `draft` that every client following the
+    /// session is told, this one included.
+    Draft {
+        tag: u64,
+        session: String,
+        text: String,
+        caret: usize,
+        revision: u64,
+    },
+    /// `text` was dropped from the draft of `session` before it was sent,
+    /// and kept with the prompts written before: one nobody sent, which
+    /// `Recall` lists so that it can be taken again. It changes nothing of
+    /// the session, and is answered by nothing.
+    Unsent { session: String, text: String },
 }
 
 /// What comes down to a client.
@@ -546,11 +571,11 @@ pub enum Down {
         tag: u64,
         files: Vec<Loadable>,
     },
-    /// The prompts the owner was sent before, the newest first, each once:
-    /// as many as it gives at a time. None where it kept none.
+    /// The prompts written before, the newest first, each once: as many as
+    /// it gives at a time. None where it kept none.
     Recall {
         tag: u64,
-        prompts: Vec<String>,
+        prompts: Vec<Recalled>,
     },
     /// What was asked with `tag` is done, where nothing more is to say.
     Done {
@@ -657,6 +682,27 @@ impl Offer {
     }
 }
 
+/// A prompt written before, as `Recall` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recalled {
+    pub text: String,
+    /// It was dropped from a draft and never sent: the person wrote it and
+    /// nothing took it, which a list says so that the two are told apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
+}
+
+impl Recalled {
+    /// A prompt a session took.
+    pub fn sent(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            unsent: false,
+        }
+    }
+}
+
 /// A file a person can send along with a prompt.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -726,6 +772,19 @@ pub enum Event {
     Status {
         status: Option<Status>,
         runtime: Runtime,
+    },
+    /// The draft of the session: what the person has typed in it and not
+    /// sent, told to a client that begins to follow the session, and to
+    /// every client following it whenever it changes. `by` is the client
+    /// whose save it is, empty where the owner does not know which one wrote
+    /// it (a draft kept from before it started): a client reads its own
+    /// `by` as the answer to its save, and another one's as a draft it may
+    /// take only where nothing of its own is unsaved.
+    Draft {
+        text: String,
+        caret: usize,
+        revision: u64,
+        by: String,
     },
     /// The session stopped on an error it could not explain or write.
     Fault(WireError),

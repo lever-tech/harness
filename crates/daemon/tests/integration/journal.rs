@@ -6,7 +6,7 @@ use lh_daemon::{
     journal::Journal,
 };
 use lh_host::{clock::Clock, file::Open};
-use lh_session::protocol::{Down, VERSION};
+use lh_session::protocol::{Down, Recalled, VERSION};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -32,7 +32,12 @@ fn prompt(key: u64, text: &str) -> Value {
     json!({"type": "prompt", "tag": key, "session": "abcd1234", "key": key, "text": text})
 }
 
-fn recalled(connection: &mut Connection, down: &Receiver<Down>) -> Vec<String> {
+/// The words of what was recalled, and nothing of how each came to be.
+fn texts(prompts: Vec<Recalled>) -> Vec<String> {
+    prompts.into_iter().map(|prompt| prompt.text).collect()
+}
+
+fn recalled(connection: &mut Connection, down: &Receiver<Down>) -> Vec<Recalled> {
     connection.read(br#"{"type":"recall","tag":1}"#);
 
     match down.try_iter().last() {
@@ -60,7 +65,10 @@ fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
     }
 
     // The newest first, each once.
-    assert_eq!(recalled(&mut connection, &down), ["fix the login", "go on"]);
+    assert_eq!(
+        texts(recalled(&mut connection, &down)),
+        ["fix the login", "go on"]
+    );
 
     // What only looks is not kept. The rest is, with when and from whom.
     let kept = std::fs::read_to_string(dir.0.path().join("journal.jsonl")).unwrap();
@@ -76,7 +84,10 @@ fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
 
     // Another start of the owner recalls the same.
     let (mut connection, down, _posts) = connected(&dir);
-    assert_eq!(recalled(&mut connection, &down), ["fix the login", "go on"]);
+    assert_eq!(
+        texts(recalled(&mut connection, &down)),
+        ["fix the login", "go on"]
+    );
 }
 
 #[test]
@@ -121,7 +132,7 @@ fn a_line_that_is_no_message_now_is_passed_over() {
     file.write_all(old.as_bytes()).unwrap();
 
     let (mut connection, down, _posts) = connected(&dir);
-    assert_eq!(recalled(&mut connection, &down), ["kept"]);
+    assert_eq!(texts(recalled(&mut connection, &down)), ["kept"]);
 }
 
 #[test]

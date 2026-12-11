@@ -2789,8 +2789,8 @@ fn a_reply_finishes_what_a_command_began() {
     // A choice is a row: the first line, bounded, of as many as are kept.
     let recall = tag(&run(&mut page, "recall", None), "recall");
     let long = format!("{}\nmore", "y".repeat(150));
-    let mut prompts = vec![long.clone()];
-    prompts.extend((1..300).map(|at| at.to_string()));
+    let mut prompts = vec![lh_session::protocol::Recalled::sent(long.clone())];
+    prompts.extend((1..300).map(|at| lh_session::protocol::Recalled::sent(at.to_string())));
     let recalled = page.down(&Down::Recall {
         tag: recall,
         prompts,

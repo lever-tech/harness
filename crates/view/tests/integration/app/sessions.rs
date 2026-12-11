@@ -106,18 +106,36 @@ fn another_session_is_shown_and_each_keeps_its_draft() {
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
     kind(&mut app, "for the first");
 
-    assert_eq!(choose(&mut app, "other"), [subscribe("other")]);
+    // Leaving a session saves what was typed in it first: the draft is the
+    // owner's before the next one takes the screen.
+    let saved = Intent::Send(Up::Draft {
+        tag: 3,
+        session: "root".into(),
+        text: "for the first".into(),
+        caret: 13,
+        revision: 1,
+    });
+    assert_eq!(choose(&mut app, "other"), [saved, subscribe("other")]);
     assert_eq!(app.focus(), Focus::Composer);
     assert!(!text(&mut app).contains("for the first"));
 
     app.handle(head_of("other", 0), 0);
     kind(&mut app, "for the second");
 
-    // The first was followed all along: coming back asks for nothing.
-    assert!(press(&mut app, control('o')).is_empty());
+    // The first was followed all along: coming back asks the owner for
+    // nothing but the draft this session held, which is saved as it is left.
+    let saved = Intent::Send(Up::Draft {
+        tag: 4,
+        session: "other".into(),
+        text: "for the second".into(),
+        caret: 14,
+        revision: 1,
+    });
+    assert_eq!(press(&mut app, control('o')), [saved]);
     assert!(text(&mut app).contains("for the first"));
     assert!(!text(&mut app).contains("for the second"));
 
+    // The first was saved when it was left, so going back asks for nothing.
     assert!(press(&mut app, control('o')).is_empty());
     assert!(text(&mut app).contains("for the second"));
 }
@@ -393,8 +411,16 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
         tag: 3,
         session: "copy".into(),
     };
+    // The draft of the session shown goes before the copy takes the screen.
+    let saved = Intent::Send(Up::Draft {
+        tag: 4,
+        session: "root".into(),
+        text: "kept".into(),
+        caret: 4,
+        revision: 1,
+    });
     let sent = asked(app.handle(Occurrence::Down(made), 0));
-    assert_eq!(sent, [subscribe("copy")]);
+    assert_eq!(sent, [saved, subscribe("copy")]);
     assert!(border(&mut app).starts_with("─ copy "));
 
     // The draft stays with the session it was written in.

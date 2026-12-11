@@ -7,7 +7,7 @@ use super::{CHOICES_MOST, Connection, Coordinator};
 use crate::state::Ask;
 use lh_core::{conversation::PROMPT_LIMIT, model::Effort, record::Switch, text::prefix};
 use lh_session::{
-    protocol::{Offer, Up},
+    protocol::{Offer, Recalled, Up},
     record::Seq,
 };
 use lh_view::{
@@ -292,7 +292,7 @@ impl Coordinator {
             }
             (Action::Recall, Some(at)) => {
                 let text = at.parse::<usize>().ok().and_then(|at| self.recall.get(at));
-                self.insert = text.cloned();
+                self.insert = text.map(|prompt| prompt.text.clone());
             }
 
             (Action::Fork, _) => {
@@ -542,10 +542,10 @@ impl Coordinator {
     }
 
     /// Asks which of the prompts written before goes into the draft.
-    pub(super) fn recalled(&mut self, command: &'static Command, mut prompts: Vec<String>) {
+    pub(super) fn recalled(&mut self, command: &'static Command, mut prompts: Vec<Recalled>) {
         prompts.truncate(CHOICES_MOST);
         let choices = prompts.iter().enumerate();
-        let choices = choices.map(|(at, text)| (shortened(text), at.to_string()));
+        let choices = choices.map(|(at, prompt)| (recalled_row(prompt), at.to_string()));
         self.ask(command, None, choices.collect());
         self.recall = prompts;
     }
@@ -684,6 +684,17 @@ fn shortened(text: &str) -> String {
         format!("{shown}…")
     } else {
         shown.to_owned()
+    }
+}
+
+/// A prompt written before, in one row: its first line, and that nothing
+/// ever sent it where nothing did.
+fn recalled_row(prompt: &Recalled) -> String {
+    let row = shortened(&prompt.text);
+
+    match prompt.unsent {
+        true => format!("{row} · unsent"),
+        false => row,
     }
 }
 
