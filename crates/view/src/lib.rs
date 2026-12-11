@@ -28,6 +28,10 @@ pub mod settings;
 /// What a drag over the history selects, and the text it copies.
 mod selection;
 
+mod limits;
+#[allow(clippy::useless_attribute, clippy::pub_use)]
+pub use limits::{Plan, limits, next_reset};
+
 use lh_core::{
     argv::{InputMode, Shell},
     conversation::Message,

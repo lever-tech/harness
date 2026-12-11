@@ -9,6 +9,7 @@
 use super::sessions::{at, brief, known};
 use super::*;
 use lh_core::usage::UsageTotal;
+use lh_front::line::Style;
 use lh_session::protocol::Runtime;
 use lh_view::page::Zoom;
 use std::collections::BTreeSet;
@@ -272,4 +273,242 @@ fn a_zoom_says_nothing_at_the_level_a_file_with_no_zoom_opens_at() {
 
     press_at(&mut app, control('t'), 8_000);
     assert_eq!(named_at(&mut app, 11_000), None);
+}
+
+/// What the daemon says of a plan at this moment: `windows` as the provider
+/// last put them, and when.
+fn planned(app: &mut App, windows: Vec<lh_core::limits::Window>) {
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Runtime {
+                context_used: Some(48_000),
+                context_tokens: Some(200_000),
+                limits: Some(lh_core::limits::Limits { windows }),
+                ..Runtime::default()
+            },
+        }),
+        0,
+    );
+}
+
+/// One window of a plan, `used` of it spent.
+fn window(used: f64, reset_ms: Option<u64>) -> lh_core::limits::Window {
+    lh_core::limits::Window {
+        label: "5h".into(),
+        used,
+        reset_ms,
+    }
+}
+
+#[test]
+fn a_border_with_no_reading_is_the_border_it_was() {
+    for (width, row) in [
+        (24, "root $1.24 ──── fake max"),
+        (40, "─ root $1.24 48k/200k ─────── fake max ─"),
+        (
+            60,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
+        ),
+        (
+            80,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────── fake max ─",
+        ),
+        (
+            120,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────────────────────────────────────────────── fake max ─",
+        ),
+    ] {
+        let mut app = spent();
+        app.handle(Occurrence::Resize { width, height: 18 }, 0);
+        assert_eq!(edge(&mut app), row, "at {width}");
+
+        // A reading with no window in it, and one whose only window reset
+        // before the wall this session began on, spend no cell either.
+        for windows in [Vec::new(), vec![window(0.37, Some(2))]] {
+            let mut app = spent();
+            planned(&mut app, windows);
+            app.handle(Occurrence::Resize { width, height: 18 }, 0);
+
+            assert_eq!(edge(&mut app), row, "said nothing at {width}");
+        }
+    }
+}
+
+/// The border at `width`, with a plan reading `used` of one window where one
+/// is given.
+fn row_at(width: usize, used: Option<f64>) -> String {
+    let mut app = spent();
+    if let Some(used) = used {
+        planned(&mut app, vec![window(used, None)]);
+    }
+    app.handle(
+        Occurrence::Resize {
+            width: width.try_into().expect("a width"),
+            height: 18,
+        },
+        0,
+    );
+    edge(&mut app)
+}
+
+/// A reading is the last thing on the left and the first given up: what
+/// stands without one stands with one, at every width, and the frame is the
+/// frame either way.
+#[test]
+fn a_reading_costs_no_count_and_flips_no_frame() {
+    for (width, without, with) in [
+        (
+            40,
+            "─ root $1.24 48k/200k ─────── fake max ─",
+            "─ root $1.24 48k/200k ─────── fake max ─",
+        ),
+        (
+            48,
+            "root $1.24 48k/200k 1 agent at work ─── fake max",
+            "root $1.24 48k/200k 1 agent at work ─── fake max",
+        ),
+        (
+            52,
+            "─ root $1.24 48k/200k 1 agent at work ─── fake max ─",
+            "─ root $1.24 48k/200k 1 agent at work ─── fake max ─",
+        ),
+        (
+            60,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
+        ),
+        (
+            80,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────── fake max ─",
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 5h 37% ──── fake max ─",
+        ),
+    ] {
+        assert_eq!(row_at(width, None), without, "at {width}");
+        assert_eq!(row_at(width, Some(0.37)), with, "at {width}");
+
+        // At every width, a reading costs no piece and no frame: where it
+        // does not fit, the row is the one it was.
+        let bare = row_at(width, None);
+        let read = row_at(width, Some(0.37));
+        for piece in ["root", "$1.24", "48k/200k", "fake max"] {
+            assert_eq!(
+                read.contains(piece),
+                bare.contains(piece),
+                "{piece} at {width}: {read:?}"
+            );
+        }
+        assert_eq!(
+            read.starts_with("─ "),
+            bare.starts_with("─ "),
+            "the frame at {width}: {read:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plan_reading_stands_after_the_counts_and_never_stale() {
+    // Room for everything, so the reading stands after the counts.
+    assert_eq!(
+        row_at(80, Some(0.37)),
+        "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 5h 37% ──── fake max ─"
+    );
+    // A window that reset is gone, and what is left of a reading still
+    // stands: the second window has no reset to pass.
+    let mut app = spent();
+    planned(
+        &mut app,
+        vec![
+            window(0.37, Some(2)),
+            lh_core::limits::Window {
+                label: "7d".into(),
+                used: 0.12,
+                reset_ms: None,
+            },
+        ],
+    );
+    app.handle(
+        Occurrence::Resize {
+            width: 80,
+            height: 18,
+        },
+        0,
+    );
+
+    assert_eq!(
+        edge(&mut app),
+        "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 7d 12% ──── fake max ─"
+    );
+
+    // Four fifths used is said in the voice of a question, and nineteen
+    // twentieths in the voice of a fault: the palette's own words.
+    for (used, style) in [
+        (0.37, Style::Muted),
+        (0.80, Style::Ask),
+        (0.95, Style::Fault),
+    ] {
+        let mut app = spent();
+        planned(&mut app, vec![window(used, None)]);
+        app.handle(
+            Occurrence::Resize {
+                width: 80,
+                height: 18,
+            },
+            0,
+        );
+        let mut screen = app.screen(0);
+        let border = screen.lines.swap_remove(screen.lines.len() - 2);
+        let said = border
+            .spans
+            .iter()
+            .find(|span| span.text.contains("5h "))
+            .expect("the window's words");
+
+        assert_eq!(said.style, style, "{used}: {:?}", border.text());
+    }
+}
+
+/// A reading that names a reset is a reason for a frame at the instant the
+/// window closes, and at no other: the border asks for the one frame that
+/// takes the spent window off it, and for none after that.
+#[test]
+fn the_border_is_due_when_its_window_has_reset() {
+    let mut app = spent();
+
+    assert_eq!(
+        app.due(0),
+        None,
+        "a session with nothing to pass asks for none"
+    );
+
+    // Thirty seconds after the wall this client began on, the window closes.
+    planned(&mut app, vec![window(0.37, Some(10 * DAY_MS + 30_000))]);
+    assert_eq!(app.due(0), Some(30_000));
+
+    // The frame it asked for is the one it stands at: the window is spent,
+    // and the border asks for nothing more.
+    app.screen(30_000);
+    assert_eq!(app.due(30_000), None);
+
+    // A window that names no reset names no instant either: nothing on the
+    // wall makes it due.
+    let mut app = spent();
+    planned(&mut app, vec![window(0.37, None)]);
+    assert_eq!(app.due(0), None);
+
+    // Two windows due at different instants: the first it is due is the
+    // first of them.
+    let mut app = spent();
+    planned(
+        &mut app,
+        vec![
+            window(0.37, Some(10 * DAY_MS + 90_000)),
+            lh_core::limits::Window {
+                label: "7d".into(),
+                used: 0.12,
+                reset_ms: Some(10 * DAY_MS + 30_000),
+            },
+        ],
+    );
+    assert_eq!(app.due(0), Some(30_000));
 }

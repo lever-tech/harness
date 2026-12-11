@@ -588,6 +588,11 @@ summary > .head { user-select: text; }
 .chip :is(#chip-profile, #chip-effort):empty { display: none; }
 
 .ctx { font-variant-numeric: tabular-nums; }
+/* A plan's rate windows: muted until a window is near its limit, then the
+   palette's own words for a warning and for the limit itself. */
+.limits { font-variant-numeric: tabular-nums; color: var(--lv-muted); white-space: nowrap; }
+.limits[data-level="ask"] { color: var(--lv-ask); }
+.limits[data-level="fault"] { color: var(--lv-fault); }
 
 /* The head's own line: the state word, what just happened and the way back.
    It belongs to the pane, not to the composer: a draft's row says what the
@@ -781,7 +786,7 @@ summary:hover,
    keep the size a desk draws them at — `--lv-target-plane`, which this frame
    never raises — so the composer and its one action are the same box here as
    there, and no row of the dock is a different height for a thumb. */
-  .ctx { display: none; }
+  .ctx, .limits { display: none; }
 
   #app { grid-template-rows: minmax(0, 1fr) auto; }
   #sidebar, main { grid-row: 1; }
