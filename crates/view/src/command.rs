@@ -28,8 +28,6 @@ pub enum Argument {
     /// Free text, which may be empty.
     Text,
     Effort,
-    /// A point of the history a rewind can go back to.
-    Point,
     /// One of what the session's grant holds of a tool.
     Held,
 }
@@ -70,7 +68,8 @@ pub enum Action {
     /// Take a queued prompt back before the turn runs it.
     Withdraw,
     Compact,
-    Rewind,
+    /// Stand the conversation where a branch of it was, or before a prompt.
+    Timeline,
     Name,
     Effort,
     /// Go on as another profile of the owner's.
@@ -117,7 +116,7 @@ pub enum Action {
     Help,
     Stats,
     /// A lone `esc` in the draft: nothing yet. A second one within the
-    /// window is the rewind.
+    /// window opens the timeline.
     Escape,
     Quit,
 
@@ -278,10 +277,10 @@ pub static COMMANDS: &[Command] = &[
         &[],
     ),
     named(
-        "rewind",
-        "take the context back to a point",
-        Action::Rewind,
-        Argument::Point,
+        "timeline",
+        "the conversation's branches, to stand in one again",
+        Action::Timeline,
+        Argument::None,
         &[],
     ),
     named(

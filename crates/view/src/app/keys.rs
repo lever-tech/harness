@@ -340,9 +340,11 @@ impl App {
             Action::Delete { listed } => self.delete(listed),
             Action::Waiting(way) => self.waiting(way),
 
-            // These say what they need in the menu, and run from there. A
-            // rewind that is offered no menu has no point to go back to.
-            Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
+            // These say what they need in the menu, and run from there.
+            Action::Timeline => match self.timeline() {
+                Some(stage) => self.menus.push(stage),
+                None => self.tell("there is no prompt to go back to yet".into()),
+            },
             Action::Switch("mcp") => self.tell("this session has no MCP server".into()),
             Action::Switch(_) => self.tell("this session has no profile for agents".into()),
             Action::Explain => {}
@@ -662,8 +664,8 @@ impl App {
 
         self.last_esc = None;
 
-        if let Some(rewind) = (COMMANDS.iter()).find(|command| command.action == Action::Rewind) {
-            self.invoke(rewind, intents);
+        if let Some(timeline) = (COMMANDS.iter()).find(|c| c.action == Action::Timeline) {
+            self.invoke(timeline, intents);
         }
     }
 }

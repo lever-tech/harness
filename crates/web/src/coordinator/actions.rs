@@ -396,17 +396,18 @@ impl Coordinator {
             self.notice = Some("not rewound: that is not a prompt".into());
             return;
         };
-        let points = lh_view::prompts(self.current_mirror().history().nodes());
-        let Some(text) = points
-            .into_iter()
-            .find(|(at, _)| *at == to)
-            .map(|(_, text)| text.to_owned())
-        else {
+        let timeline = self.current_mirror().history().timeline();
+        let text = timeline
+            .points()
+            .iter()
+            .find(|point| point.to == to)
+            .and_then(|point| point.prompt.clone());
+        let Some(text) = text else {
             self.notice = Some("not rewound: that is no point of the session shown".into());
             return;
         };
 
-        self.rewind_confirm(session, to, &text);
+        self.rewind_confirm(session, to, Some(&text));
     }
 
     /// Asks the session to go on with the turn that failed or was stopped,

@@ -1698,11 +1698,10 @@ fn a_turn_end_carries_its_facts_and_its_ledger_apart() {
         "ended · 1970-01-01 00:00\n0 in · 0 out · 0 cached"
     );
 
-    // What a rewind left behind stands as the list it is, and says so.
+    // What a rewind left behind is not drawn: going back to record 0 leaves
+    // no block of the turn, and no group said of it.
     let answer = page.down(&record(4, record_of(json!({"type": "rewind", "to": 0}))));
-    let rewound = block(&answer, "4:rewind");
-    assert_eq!(rewound["kind"], "rewound");
-    assert_eq!(rewound["head"], "rewound · 1 turn left behind");
+    assert_eq!(answer["state"]["blocks"], json!([]), "{}", answer["state"]);
 }
 
 #[test]
@@ -2275,7 +2274,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     reach_head(&mut page, glance, None);
 
     let switch = json!({"tool": "mcp", "name": "slack", "on": true});
-    let rewind = format!("{SESSION}:4!");
+    let point = format!("{SESSION}:4!");
     let cases = [
         ("withdraw", None, json!({"type": "withdraw", "inputs": [7]})),
         (
@@ -2283,7 +2282,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             Some("  keep  "),
             json!({"type": "compact", "focus": "keep"}),
         ),
-        ("rewind", Some(&*rewind), json!({"type": "rewind", "to": 4})),
+        ("timeline", Some(&*point), json!({"type": "rewind", "to": 4})),
         (
             "name",
             Some("refactor"),
@@ -2331,7 +2330,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     let refused = [
         ("effort", Some("loud"), "there is no effort loud"),
         (
-            "rewind",
+            "timeline",
             Some("nope"),
             "not rewound: that is no point of the session shown",
         ),
@@ -2406,11 +2405,11 @@ fn a_command_that_needs_something_asks_for_it() {
     );
     let point = format!("{SESSION}:0");
     assert_eq!(
-        ask("rewind", None)["choices"],
+        ask("timeline", None)["choices"],
         json!([["first prompt", point]])
     );
     let sure = json!([["back to before: first prompt", format!("{point}!")]]);
-    assert_eq!(ask("rewind", Some(&point))["choices"], sure);
+    assert_eq!(ask("timeline", Some(&point))["choices"], sure);
     let delete = json!([[format!("delete {SESSION}"), SESSION]]);
     assert_eq!(ask("delete", None)["choices"], delete);
 
@@ -3568,14 +3567,14 @@ fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
     assert_eq!(
         asked["ask"],
         json!({
-            "name": "rewind",
+            "name": "timeline",
             "text": null,
             "choices": [["back to before: second prompt", format!("{SESSION}:5!")]],
         })
     );
 
     // The confirmation is the palette's own: the same line goes out.
-    let rewound = run(&mut page, "rewind", Some(&format!("{SESSION}:5!")));
+    let rewound = run(&mut page, "timeline", Some(&format!("{SESSION}:5!")));
     assert_eq!(sent(&rewound, "rewind")[0]["to"], 5);
     assert_eq!(sent(&rewound, "rewind")[0]["session"], SESSION);
 
@@ -3626,17 +3625,16 @@ fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
     };
     page.down(&stopped);
 
-    // What a rewind left behind is no longer the session's: going back to it
-    // again would go nowhere.
+    // What a rewind left behind is still a point of the timeline: the branch
+    // it left can be gone back to.
     page.down(&record(7, record_of(json!({"type": "rewind", "to": 1}))));
-    let rewound = raw(
+    let branch = raw(
         &mut page,
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"6:user"}}"#),
     );
-    assert!(rewound.get("ask").is_none());
-    assert_eq!(
-        rewound["state"]["notice"],
-        "not rewound: that is no point of the session shown"
+    assert!(
+        branch.get("ask").is_some(),
+        "the prompt the rewind left behind is still a point"
     );
 }
 
@@ -4640,7 +4638,7 @@ fn a_session_that_cannot_act_says_which_commands_are_inert() {
     let names = inert(&answer);
 
     for name in [
-        "stop", "continue", "warm", "withdraw", "compact", "rewind", "shell", "mcp", "agent",
+        "stop", "continue", "warm", "withdraw", "compact", "timeline", "shell", "mcp", "agent",
         "before",
     ] {
         assert!(names.contains(&name), "{name} is not inert: {names:?}");
