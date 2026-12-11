@@ -843,8 +843,12 @@ pub struct Glance {
     pub usage: UsageTotal,
     /// What the provider counted for the context, until it is made anew.
     pub measured: Option<Usage>,
-    /// When it counted that, on the wall, and what the same prompt costs
-    /// with none of it cached, where the rates say.
+    /// When the request that counted it began, on the wall, and what the same
+    /// prompt costs with none of it cached, where the rates say. A provider
+    /// counts a cache from when it received the prefix, not from when it
+    /// answered, so the end of an exchange has already spent some of its
+    /// lifetime: `Attempt::ms` is the request's own duration, and the start
+    /// is the recorded end less it.
     pub measured_ms: u64,
     pub cold_usd: Option<f64>,
     /// How long the provider keeps a prompt it has seen, where the model's
@@ -936,7 +940,7 @@ impl Glance {
                     && attempt.usage.is_some();
                 if measures {
                     self.measured = attempt.usage;
-                    self.measured_ms = attempt.ended_unix_ms;
+                    self.measured_ms = attempt.ended_unix_ms.saturating_sub(attempt.ms);
                     self.cold_usd = attempt.cold_usd_estimate;
                 }
             }
