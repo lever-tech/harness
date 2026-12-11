@@ -43,12 +43,8 @@ pub(super) fn archive(invocation: &Invocation<'_>, out: &mut dyn Write) -> Resul
 }
 
 /// `delete`: removes a session and its agents, files and all, or those a
-/// filter picks. A filter deletes whatever it finds, so it needs `--yes`.
+/// filter picks.
 pub(super) fn delete(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    if Filter::read(invocation).is_some() && !invocation.has("yes") {
-        return Err(super::invalid("--yes", Some(invocation.spec)));
-    }
-
     change_many(invocation, Change::Delete, out)
 }
 
@@ -419,6 +415,19 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
         ids.extend(put_away.iter().cloned());
         ids.sort();
         ids.dedup();
+    }
+
+    // A filter deletes every session it picks, so it is said with --yes, and
+    // a refusal says how many it would take. One named outright is explicit
+    // enough on its own.
+    if picked && matches!(how, Change::Delete) && !invocation.has("yes") {
+        let why = match ids.len() {
+            0 => "a filter deletes every session it picks, and --yes says so".to_owned(),
+            1 => "1 session stands so, and --yes says to delete it".to_owned(),
+            n => format!("{n} sessions stand so, and --yes says to delete them"),
+        };
+
+        return Err(super::invalid("--yes", Some(invocation.spec)).with(Fact::Reason(why)));
     }
 
     let mut done: Vec<&str> = Vec::new();

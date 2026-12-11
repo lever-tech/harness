@@ -551,11 +551,14 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     assert_eq!(standing(&list, &away), Attention::Unseen);
     assert_eq!(standing(&list, &tool_root), Attention::Idle);
 
-    // A filter that deletes every session it picks says so outright.
-    let refused = lh_at(root.path(), &["delete", "--failed"]);
+    // A filter that deletes every session it picks says so outright, and
+    // says how many it would take.
+    let refused = lh_at(root.path(), &["delete", "--all"]);
     let said = String::from_utf8(refused.stderr).unwrap();
     assert_eq!(refused.status.code(), Some(2));
     assert!(said.contains("--yes"), "{said}");
+    assert!(said.contains("2 sessions stand so"), "{said}");
+    assert_eq!(listed(root.path()).len(), 2, "nothing was deleted");
 
     // Putting away what is unseen says what it did, and leaves the rest.
     let archived = lh_at(root.path(), &["archive", "--unseen"]);
@@ -616,15 +619,21 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     release.send(()).unwrap();
     daemon::brief(&mut tool, |brief| brief.id == busy && brief.phase.is_none());
 
+    // Everything, the shelf included: the two put away above come back for
+    // the moment it takes to delete them.
     let deleted = lh_at(root.path(), &["delete", "--all", "--yes"]);
     lh_testkit::succeeded(&deleted);
-    let mut both = [kept.clone(), busy.clone()];
-    both.sort();
+    let mut all = [away.clone(), tool_root.clone(), kept.clone(), busy.clone()];
+    all.sort();
     assert_eq!(
         String::from_utf8(deleted.stdout).unwrap(),
-        format!("deleted 2: {} {}\n", both[0], both[1])
+        format!("deleted 4: {} {} {} {}\n", all[0], all[1], all[2], all[3])
     );
     assert!(listed(root.path()).is_empty());
+
+    let shelf = lh_at(root.path(), &["sessions", "--archived", "--json"]);
+    lh_testkit::succeeded(&shelf);
+    assert!(shelf.stdout.is_empty());
 
     drop(tool);
     drop(person);
