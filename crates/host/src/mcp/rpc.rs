@@ -182,7 +182,7 @@ impl Server {
         let params = json!({
             "protocolVersion": VERSIONS[0],
             "capabilities": {},
-            "clientInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name": NAME, "version": VERSION},
         });
         // An answer lh cannot read whole is no start: it is stopped with
         // the rest of a partial start, and reported as the server's own

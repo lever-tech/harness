@@ -169,6 +169,42 @@ mod tests {
         assert_eq!(env(Some(""), None).theme(&theme), theme);
     }
 
+    /// The shine is three steps the first sixteen entries carry, and three
+    /// attributes alone on a screen that is shown no color at all.
+    #[test]
+    fn the_shine_keeps_to_the_sixteen_and_to_attributes_without_color() {
+        let theme = Theme::default();
+
+        // Bright black for the words it leaves, white for the edge, bright
+        // white and bold for the crown: nothing a terminal with sixteen
+        // entries must approximate.
+        for colorterm in [None, Some("truecolor"), Some("24bit")] {
+            let shown = env(None, colorterm).theme(&theme);
+            let base = shown.stated(Style::ShineBase);
+            let edge = shown.stated(Style::ShineEdge);
+            let core = shown.stated(Style::ShineCore);
+
+            assert_eq!((base.fg, base.dim), (Some(Color::Index(8)), true));
+            assert_eq!(
+                (edge.fg, edge.dim, edge.bold),
+                (Some(Color::Index(7)), false, false)
+            );
+            assert_eq!((core.fg, core.bold), (Some(Color::Index(15)), true));
+        }
+
+        // With no color, the three steps are dim, plain and bold.
+        for colorterm in [None, Some("truecolor")] {
+            let shown = env(Some("1"), colorterm).theme(&theme);
+            let base = shown.stated(Style::ShineBase);
+            let edge = shown.stated(Style::ShineEdge);
+            let core = shown.stated(Style::ShineCore);
+
+            assert_eq!((base.fg, base.dim, base.bold), (None, true, false));
+            assert_eq!((edge.fg, edge.dim, edge.bold), (None, false, false));
+            assert_eq!((core.fg, core.dim, core.bold), (None, false, true));
+        }
+    }
+
     #[test]
     fn no_color_leaves_attributes_and_reverses_what_a_background_set_apart() {
         let theme = text(Color::Index(7), rgb(0x000000));

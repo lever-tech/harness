@@ -10,6 +10,20 @@
       pkgsFor = system: nixpkgs.legacyPackages.${system};
       version =
         (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+      # Nix strips `.git`, so a build here is told the commit it fetched
+      # instead: its sha, its date, and whether the tree has changes. Tags are
+      # not in the source either, so all it can say of one is the describe git
+      # would print at a commit no tag reaches: the version, the whole
+      # history's count, the sha.
+      gitDirty = self ? dirtyRev || self ? dirtyShortRev;
+      gitRev =
+        builtins.replaceStrings [ "-dirty" ] [ "" ]
+          (self.shortRev or self.dirtyShortRev or "");
+      gitCount = self.revCount or null;
+      gitDescribe =
+        if gitCount == null || gitRev == ""
+        then ""
+        else "v${version}-${toString gitCount}-g${gitRev}";
       # The build artifact, built hermetically with vendored-by-lockfile deps.
       # `meta.mainProgram` is what `nix run` execs. Tests are off unless a
       # build asks for them: they spawn the binary and bind loopback, which
@@ -25,6 +39,14 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           inherit doCheck;
+          # The source the version names, since the source carries no `.git`.
+          # A tag is known only where the build says it is: `LH_RELEASE=1`
+          # stamps the workspace's version alone.
+          LH_GIT_DESCRIBE = gitDescribe;
+          LH_GIT_REV = gitRev;
+          # `lastModifiedDate` carries a time the version does not show.
+          LH_GIT_DATE = builtins.substring 0 8 (self.lastModifiedDate or "");
+          LH_GIT_DIRTY = if gitDirty then "1" else "";
           cargoBuildFlags = [ "-p" "lh" "--bin" "lh" ]
             ++ lib.optionals (!doCheck) [ "--features" "web" ];
           # Every workspace crate's tests, as `mk test` runs them.

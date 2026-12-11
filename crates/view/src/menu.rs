@@ -6,11 +6,12 @@
 //! and the results standing up from it at the foot of the screen. A tree can fold under its chevrons, and the arrows go out of a
 //! row's branch or in under what it holds; a query searches the whole tree
 //! and lists its matches directly, the best against it at the foot of the
-//! list, where the arrows stay the query's own. A list that is no tree grows
-//! up from the query: the first of it stands against the query, the rest climb
-//! away from it, and the cursor opens on that first one, browsed upward. A
-//! tree reads downward instead, each branch hanging what it holds under it,
-//! and every branch opens closed.
+//! list, where the arrows stay the query's own. A list grows up from the
+//! query: the first of it stands against the query, the rest climb away from
+//! it, and the cursor opens on that first one, browsed upward. A tree grows
+//! up the same way, a branch at a time: the branch that comes first stands
+//! against the query, each hanging what it holds under it, and every branch
+//! opens closed.
 use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
 use lh_front::{Line, keys::Key, line::Style, width::columns};
 use std::collections::BTreeSet;
@@ -178,7 +179,7 @@ impl<T> Menu<T> {
 
         self.filter();
         self.at = (self.left.iter().position(|item| Some(*item) == was))
-            .unwrap_or(self.left.len().saturating_sub(1));
+            .unwrap_or_else(|| self.against());
     }
 
     /// Empty the query as one undo step, from any caret, and list what
@@ -271,7 +272,7 @@ impl<T> Menu<T> {
             .and_then(|place| self.left.iter().position(|item| *item == place));
         self.at = match kept {
             Some(kept) => kept,
-            None if empty => named.unwrap_or(self.left.len().saturating_sub(1)),
+            None if empty => named.unwrap_or_else(|| self.against()),
             None => at.min(self.left.len().saturating_sub(1)),
         };
         self.top = top;
@@ -499,8 +500,8 @@ impl<T> Menu<T> {
     /// Those whose name begins with the first word stand last, against the
     /// query; the order is otherwise the one given, above them. Nothing
     /// typed lists the tree as it stands, every branch closed. Either way the
-    /// cursor stands at the foot of the list, against the query, unless the
-    /// surface named the item it opens on.
+    /// cursor opens on the row against the query, unless the surface named
+    /// the item it opens on.
     fn filter(&mut self) {
         let query = self.query.text().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
@@ -519,22 +520,46 @@ impl<T> Menu<T> {
         }
 
         begins.extend(holds);
-        // A list that is no tree grows up from the query: one within reach of
-        // the query stands against it and is read first, and the weaker
-        // matches climb away above it. A tree reads downward, and the best
-        // match of a query comes first of all.
-        if !self.tree() {
-            begins.reverse();
-        }
-
-        self.left = self.shown(begins);
+        self.left = self.shown(self.rising(begins));
         self.at = self
             .now
             .take()
             .and_then(|place| self.left.iter().position(|item| *item == place))
-            .unwrap_or(self.left.len().saturating_sub(1));
+            .unwrap_or_else(|| self.against());
         self.top = 0;
         self.shown = 0;
+    }
+
+    /// `listed` as the list is read: up from the query, so that what stands
+    /// first stands last, against it. A list that is no tree turns over
+    /// whole. A tree turns over its branches alone, each keeping its own
+    /// rows, what it holds right under it.
+    fn rising(&self, listed: Vec<usize>) -> Vec<usize> {
+        if !self.tree() {
+            return listed.into_iter().rev().collect();
+        }
+
+        let mut branches: Vec<&[usize]> = listed
+            .chunk_by(|_, index| self.items[*index].depth > 0)
+            .collect();
+        branches.reverse();
+
+        branches.concat()
+    }
+
+    /// The place of the row against the query, where the cursor opens: the
+    /// foot of a list that is no tree; of a tree, the row its first branch
+    /// begins with, which stands there over what the branch holds.
+    fn against(&self) -> usize {
+        let foot = self.left.len().saturating_sub(1);
+
+        if !self.tree() {
+            return foot;
+        }
+
+        (self.left.iter())
+            .rposition(|index| self.items[*index].depth == 0)
+            .unwrap_or(foot)
     }
 
     /// `listed` with what stands beneath a closed item left out, while the

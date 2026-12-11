@@ -234,7 +234,10 @@ fn a_menu_says_what_waits_without_taking_the_query_or_hiding_a_notice() {
     kind(&mut app, "zoom");
     let screen = text(&mut app);
     assert!(screen.contains("zoom"), "{screen}");
-    assert!(!screen.contains("write the draft in your editor"), "{screen}");
+    assert!(
+        !screen.contains("write the draft in your editor"),
+        "{screen}"
+    );
     assert!(screen.contains("approval waits"), "{screen}");
 
     // What the person should read comes before it, and leaves on its own

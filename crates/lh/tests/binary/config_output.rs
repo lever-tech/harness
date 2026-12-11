@@ -65,7 +65,7 @@ retry_budget_s: 300  # default
 
 /// The one shell of a profile that names none, as `show` prints it: its
 /// record, with every field the default gives it.
-const SHELLS: &str = r#"shells: [{"command":["/bin/sh","-c"],"cwd":"$target","input":"arg","name":"shell","output_bytes":32768,"target":"$PWD","timeout_s":60}]  # default"#;
+const SHELLS: &str = r#"shells: [{"command":["/bin/sh","-c"],"cwd":"$target","input":"arg","max_timeout_s":86400,"name":"shell","output_bytes":32768,"target":"$PWD","timeout_s":60}]  # default"#;
 
 #[test]
 fn show_reads_only_reachable_profiles_and_shows_absence_home_paths_and_defaults() {
@@ -158,7 +158,7 @@ fn one_record_reports_every_unknown_field_with_its_position() {
         error(&shown),
         concat!(
             "lh: InvalidConfig: unknown field `first` at line 3, column 5; unknown field `second` at line 4, column 5; allowed fields: ",
-            "model, description, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, mounts, private_mounts, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
+            "model, description, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, meter, mounts, private_mounts, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
             "  path: ~/config.yaml\n  line: 3, column 5\n"
         )
     );

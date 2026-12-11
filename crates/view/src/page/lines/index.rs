@@ -17,8 +17,11 @@ pub(super) struct Counts {
     pub denied: usize,
     /// Calls nothing ran: the turn stopped, or the call could not run.
     pub unrun: usize,
-    /// A call a tool still owes its result, with a decision that lets it run.
-    pub going: bool,
+    /// Calls a tool still owes the result of, with a decision that lets them
+    /// run.
+    pub going: usize,
+    /// Of those, the ones whose own work is paused while it waits on a child.
+    pub waiting: usize,
     pub thoughts: usize,
     /// Requests that failed.
     pub faults: usize,
@@ -34,11 +37,23 @@ impl Counts {
         self.failed += other.failed;
         self.denied += other.denied;
         self.unrun += other.unrun;
-        self.going |= other.going;
+        self.going += other.going;
+        self.waiting += other.waiting;
         self.thoughts += other.thoughts;
         self.faults += other.faults;
         self.turns += other.turns;
         self.compacted += other.compacted;
+    }
+
+    /// What the block shows while it owes a result: work going, or work
+    /// paused while it waits on a child. A list that holds only waits swells
+    /// as a whole, and one that holds any work at all shines.
+    pub(super) fn motion(&self) -> Option<page::Motion> {
+        match (self.going, self.waiting) {
+            (0, _) => None,
+            (going, waiting) if waiting == going => Some(page::Motion::Breathe),
+            _ => Some(page::Motion::Shine),
+        }
     }
 
     /// What was done, in one line: the head of a closed list. A call that
@@ -88,7 +103,9 @@ impl Counts {
     fn add_arriving(&mut self, incoming: Arriving, live: bool) {
         self.thoughts += incoming.thoughts;
         self.calls += incoming.calls;
-        self.going |= live && incoming.going;
+        if live && incoming.going {
+            self.going += incoming.calls;
+        }
     }
 }
 
@@ -155,7 +172,10 @@ fn collect<'a>(
                     Some(_) => counts.unrun += 1,
                     None => counts.failed += usize::from(calls::failed(called)),
                 }
-                counts.going |= node_live && calls::going(called);
+                if node_live && calls::going(called) {
+                    counts.going += 1;
+                    counts.waiting += usize::from(calls::waiting(called));
+                }
             }
             Kind::Edit(edited) => {
                 counts.compacted += usize::from(edited.kind() == EditKind::Compaction);
