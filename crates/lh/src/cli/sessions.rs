@@ -287,14 +287,16 @@ fn offered(spec: &Spec) -> String {
     }
 }
 
-/// Whether anything runs in `brief` or in an agent beneath it: the owner
-/// moves no tree while one does, so the commands that take many leave it.
-fn runs(briefs: &[Brief], brief: &Brief) -> bool {
+/// The session that keeps `brief` from being taken: it, or an agent beneath
+/// it, has a turn running, and the owner moves no tree while one does.
+fn running<'a>(briefs: &'a [Brief], brief: &'a Brief) -> Option<&'a str> {
     let beneath = format!("{}/", brief.id);
 
-    (briefs.iter()).any(|other| {
-        (other.id == brief.id || other.id.starts_with(&beneath)) && other.phase.is_some()
-    })
+    (briefs.iter())
+        .find(|other| {
+            (other.id == brief.id || other.id.starts_with(&beneath)) && other.phase.is_some()
+        })
+        .map(|other| other.id.as_str())
 }
 
 /// Whether a name that matched nothing is still a session the owner decides
@@ -311,7 +313,7 @@ fn taken(connection: &mut Connection, taking: Taking<'_>) -> Result<Vec<String>>
     match taking {
         Taking::Filter(filter) => Ok((briefs.iter())
             .filter(|brief| brief.parent().is_none() && filter.takes(brief))
-            .filter(|brief| !runs(&briefs, brief))
+            .filter(|brief| running(&briefs, brief).is_none())
             .map(|brief| brief.id.clone())
             .collect()),
 
@@ -343,12 +345,24 @@ fn ending(connection: &mut Connection, taking: Taking<'_>) -> Result<Vec<(String
     match taking {
         Taking::Filter(filter) => Ok((briefs.iter())
             .filter(|brief| brief.parent().is_none() && filter.takes(brief))
-            .filter(|brief| !runs(&briefs, brief))
+            .filter(|brief| running(&briefs, brief).is_none())
             .filter_map(ended)
             .collect()),
 
+        // One named outright is answered with what keeps it: a turn at work
+        // is no end to look at, and saying so names it.
         Taking::Named(ids) => (ids.iter())
-            .map(|text| ended(&resolve::matched(&briefs, text)?).ok_or_else(no_news))
+            .map(|text| {
+                let brief = resolve::matched(&briefs, text)?;
+
+                if let Some(running) = running(&briefs, &brief) {
+                    let why = format!("{running} is running; stop it first");
+
+                    return Err(Error::new("SessionRuns").with(Fact::Reason(why)));
+                }
+
+                ended(&brief).ok_or_else(no_news)
+            })
             .collect(),
     }
 }

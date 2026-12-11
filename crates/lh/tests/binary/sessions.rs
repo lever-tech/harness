@@ -591,6 +591,13 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     observed.recv_timeout(HANG).unwrap();
     daemon::brief(&mut tool, |brief| brief.id == busy && brief.phase.is_some());
 
+    // Naming one that is at work says so, and which.
+    let running = lh_at(root.path(), &["sessions", "seen", &busy]);
+    let said = String::from_utf8(running.stderr).unwrap();
+    assert_eq!(running.status.code(), Some(1));
+    assert!(said.contains("SessionRuns"), "{said}");
+    assert!(said.contains(&busy), "{said}");
+
     // Two roots are headless, and only the one nothing runs in goes.
     let headless = lh_at(root.path(), &["archive", "--headless"]);
     lh_testkit::succeeded(&headless);
