@@ -98,6 +98,9 @@ pub struct Profile {
     pub shells: Vec<ShellSpec>,
     /// Opt-in per-tool-result status footer (off by default).
     pub meter: Option<MeterSpec>,
+    /// Where the provider says how much of a subscription's rate window is
+    /// used; unset says nothing on the border.
+    pub limits: Option<lh_core::limits::Spec>,
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,

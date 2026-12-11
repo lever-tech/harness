@@ -292,6 +292,13 @@ pub enum Mail {
     /// A point in the mail: the next report names it, and so says that it
     /// holds everything mailed before.
     Mark(u64),
+    /// What a provider said of its plan's rate windows, from an exchange its
+    /// session made: kept where `endpoint` is still the one the session runs
+    /// at, and told to every view as the runtime changes.
+    Limits {
+        endpoint: String,
+        reading: Box<lh_core::limits::Limits>,
+    },
     /// Leave if no turn runs. Either way the next report answers.
     Retire,
     Close,
@@ -541,8 +548,18 @@ fn at(status: Status) -> At {
     (status.phase, status.call)
 }
 
+/// What a provider said of its plan's rate windows, which provider said it,
+/// and when: a session that goes on as another profile shows none of it, and
+/// a window without a reset grows stale from the mark it came with.
+#[derive(Clone)]
+struct Latest {
+    endpoint: String,
+    heard: Moment,
+    reading: lh_core::limits::Limits,
+}
+
 /// What of a status or runtime affordances a view cannot count by itself.
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct Shown {
     status: Option<(u64, lh_core::status::Phase, u32, Option<String>)>,
     retry: Option<u32>,
@@ -592,6 +609,9 @@ pub struct Actor<W> {
     home: Option<PathBuf>,
     /// The directory each shell currently runs in, by name.
     current_cwd: BTreeMap<String, PathBuf>,
+    /// What the provider last said of its plan's rate windows, and which
+    /// provider said it.
+    latest: Option<Latest>,
     /// The directory each shell ran in before, by name: where a target of
     /// `-` goes back to.
     previous_cwd: BTreeMap<String, PathBuf>,
@@ -740,6 +760,7 @@ impl<W: Workers> Actor<W> {
             fault: None,
             home,
             current_cwd,
+            latest: None,
             previous_cwd: BTreeMap::new(),
             draft,
             draft_by: String::new(),
@@ -794,9 +815,25 @@ impl<W: Workers> Actor<W> {
         &mut self.workers
     }
 
-    /// When the actor wants `Input::Tick` unless other mail comes first.
+    /// When the actor wants `Input::Tick` unless other mail comes first: what
+    /// the machine waits for, or the mark a reading without a reset grows
+    /// stale at.
     pub fn deadline(&self) -> Option<Moment> {
-        self.machine.deadline()
+        let aging = self.latest.as_ref().filter(|latest| {
+            latest
+                .reading
+                .windows
+                .iter()
+                .any(|window| window.reset_ms.is_none())
+        });
+
+        [
+            self.machine.deadline(),
+            aging.map(|latest| latest.heard.after(lh_core::limits::AGE_MS)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The thread's body: mail until `Close`, a tick when one is due.
@@ -815,6 +852,7 @@ impl<W: Workers> Actor<W> {
         let mut leaves = false;
         let mut asked = false;
 
+        self.age(now);
         match mail {
             Mail::Input(input) => {
                 // What nobody keyed has nobody to hear of it.
@@ -940,7 +978,7 @@ impl<W: Workers> Actor<W> {
                     next: self.log.len(),
                     glance: Box::new(self.glance()),
                     status: self.machine.status(now.at),
-                    runtime: self.machine.runtime(),
+                    runtime: self.runtime(),
                     catchup,
                 };
                 if let Event::Head { catchup, .. } = &head
@@ -1001,6 +1039,14 @@ impl<W: Workers> Actor<W> {
 
             Mail::Mark(mark) => self.mark = mark,
 
+            Mail::Limits { endpoint, reading } => {
+                self.latest = Some(Latest {
+                    endpoint,
+                    heard: now.at,
+                    reading: *reading,
+                })
+            }
+
             Mail::Retire => {
                 asked = true;
                 self.subscribers.retain(Sink::is_alive);
@@ -1010,7 +1056,7 @@ impl<W: Workers> Actor<W> {
                 let idle = status.is_none();
                 self.publish(Event::Status {
                     status,
-                    runtime: self.machine.runtime(),
+                    runtime: self.runtime(),
                 });
 
                 leaves = idle && self.subscribers.is_empty();
@@ -1020,10 +1066,15 @@ impl<W: Workers> Actor<W> {
         }
 
         let at = self.show_status(now);
-        let gone = leaves || self.fault.is_some();
-        self.tell(at, gone, asked);
+        if leaves || self.fault.is_some() {
+            let report = self.report(at, true, asked);
+            self.leave(report);
 
-        !gone
+            return false;
+        }
+        self.tell(at, false, asked);
+
+        true
     }
 
     /// Takes one input, with the files it is sent with, and says what
@@ -1330,7 +1381,14 @@ impl<W: Workers> Actor<W> {
                 }
 
                 Effect::Sync => {}
-                Effect::Adopt => self.workers.adopt(),
+                Effect::Adopt => {
+                    // Another profile, or another file: what the last provider
+                    // said of its plan is not this one's, and a file that
+                    // drops `limits` must stop saying what it said. The next
+                    // request reads it afresh.
+                    self.latest = None;
+                    self.workers.adopt();
+                }
 
                 Effect::Request { id, request } => {
                     self.workers.request(id, *request, self.inbox.clone());
@@ -1376,6 +1434,10 @@ impl<W: Workers> Actor<W> {
                             output_tokens: glance.usage.completion,
                             cost_usd: glance.usage.cost_number(),
                             cost: glance.usage.money().unwrap_or_default(),
+                            limits: self
+                                .limits()
+                                .and_then(|limits| limits.line(now.wall.millis()))
+                                .unwrap_or_default(),
                         });
                     self.workers.run(*request, self.inbox.clone());
                 }
@@ -1413,11 +1475,50 @@ impl<W: Workers> Actor<W> {
         Ok(())
     }
 
+    /// What the provider last said of its plan's windows, where it is still
+    /// the provider this session's frame names.
+    fn limits(&self) -> Option<lh_core::limits::Limits> {
+        let endpoint = self.machine.state().frame().map(|frame| &frame.endpoint);
+        let latest = self
+            .latest
+            .as_ref()
+            .filter(|latest| endpoint == Some(&latest.endpoint))?;
+
+        Some(latest.reading.clone())
+    }
+
+    /// Drops what the provider no longer stands behind: a window that names
+    /// no reset is only as good as the reading it came in, and one that names
+    /// one is the reset's to end. What is left of a reading with nothing in it
+    /// is no reading.
+    fn age(&mut self, now: Now) {
+        let Some(latest) = &mut self.latest else {
+            return;
+        };
+        if now.at.since(latest.heard) < lh_core::limits::AGE_MS {
+            return;
+        }
+        latest.reading.windows.retain(|w| w.reset_ms.is_some());
+        if latest.reading.windows.is_empty() {
+            self.latest = None;
+        }
+    }
+
+    /// What a view is told of the runtime, with what the provider says of its
+    /// plan's windows where the session still runs at that provider.
+    fn runtime(&self) -> Runtime {
+        let mut runtime = self.machine.runtime();
+
+        runtime.limits = self.limits();
+
+        runtime
+    }
+
     /// Tells the views a status they have not been told, and returns where
     /// it says the turn is.
     fn show_status(&mut self, now: Now) -> Option<At> {
         let status = self.machine.status(now.at);
-        let runtime = self.machine.runtime();
+        let runtime = self.runtime();
         let shown = Shown::of(&status, self.machine.deadline(), runtime.clone());
 
         if shown != self.shown {
@@ -1432,9 +1533,33 @@ impl<W: Workers> Actor<W> {
 
     /// Reports, if there is news or `always`.
     fn tell(&mut self, at: Option<At>, gone: bool, always: bool) {
-        let Some(watcher) = &self.watcher else {
-            return;
-        };
+        let report = self.report(at, gone, always);
+        self.say(report);
+    }
+
+    /// Gives the watcher `report`, if there is one.
+    /// Lets the log go and says the session has gone, in that order and with
+    /// nothing between them.
+    ///
+    /// The registry starts the session again for the mail that came while it
+    /// left, and a log its last owner holds is not free to take: the log goes
+    /// first. And the word goes in before this owner is gone in every way:
+    /// a panic between the two would leave the registry holding a session
+    /// that is gone, with nothing behind it, so nothing is done between them.
+    fn leave(&mut self, report: Option<Report>) {
+        self.log.close();
+        self.say(report);
+    }
+
+    fn say(&self, report: Option<Report>) {
+        if let (Some(watcher), Some(report)) = (&self.watcher, report) {
+            watcher(report);
+        }
+    }
+
+    /// What the watcher is to hear, if there is news or `always`.
+    fn report(&mut self, at: Option<At>, gone: bool, always: bool) -> Option<Report> {
+        self.watcher.as_ref()?;
 
         let asked = (!gone && self.fault.is_none())
             .then(|| self.machine.waiting_approval())
@@ -1448,14 +1573,14 @@ impl<W: Workers> Actor<W> {
             self.mark,
         );
         if about == self.told && !gone && !always {
-            return;
+            return None;
         }
         self.told = about.clone();
 
         let (phase, call) = about.1.unzip();
         let state = self.machine.state();
 
-        watcher(Report {
+        Some(Report {
             glance: self.glance(),
             attended: state.grant().is_some_and(|grant| grant.tree.attended),
             context_tokens: self.machine.compaction_threshold(),
@@ -1470,7 +1595,7 @@ impl<W: Workers> Actor<W> {
             gone,
             saved: !self.log.is_draft(),
             fault: self.fault.clone(),
-        });
+        })
     }
 
     /// Whether `event` for `session` fits one transport line.

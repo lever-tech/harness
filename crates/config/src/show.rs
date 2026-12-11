@@ -159,6 +159,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "allow_http": profile.allow_http,
         "proxy_env": profile.proxy_env,
         "billing": provider.typed::<Billing>("billing")?,
+        "limits": profile.limits,
     });
     rows(
         &mut out,

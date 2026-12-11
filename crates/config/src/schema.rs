@@ -65,6 +65,24 @@ fields!(PROVIDER {
     allow_http: "boolean" => "Allow plaintext to non-loopback hosts; default false.",
     proxy_env: "boolean" => "Use proxy environment variables; default false.",
     billing: "metered | plan" => "How this provider charges; a model's own `billing` overrides it.",
+    limits: "{headers, command}" => "Subscription rate windows, read off response headers or printed by a command; unset says nothing on the border.",
+});
+fields!(LIMITS {
+    headers: "[WINDOW...]" => "Windows read off response headers, at most 8 and at least one where there is no command.",
+    command: "[PROGRAM, ARG...]" => "Prints the windows as JSON on stdout; run by the daemon, never through a shell.",
+    timeout_s: "1 to 30" => "The command's deadline in seconds; default 5.",
+    max_bytes: "512 to 65536" => "The most stdout bytes of the command read; default 16384.",
+    interval_s: "10 to 3600" => "The least seconds between two runs of the command, no less than its deadline; default 60.",
+});
+fields!(LIMIT_WINDOW {
+    label: "text" => "What the border calls the window, such as `5h`: 1 to 16 bytes without spaces.",
+    used: "HEADER" => "Required response header that says how much of the window is used.",
+    scale: "percent | fraction" => "Required: whether that header writes `37` or `0.37`.",
+    reset: "{header, form}" => "The header that says when the window resets, where the provider says.",
+});
+fields!(LIMIT_RESET {
+    header: "HEADER" => "Required response header that says when the window resets.",
+    form: "epoch | rfc3339 | seconds_after" => "Required: Unix seconds, a date and time, or seconds from the response.",
 });
 fields!(SERVER {
     command: "[PROGRAM, ARG...]" => "Stdio transport, exclusive with url; starts only when used.",
@@ -170,6 +188,9 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Default", DEFAULT),
     ("Model", MODEL),
     ("Provider", PROVIDER),
+    ("Limits", LIMITS),
+    ("Limits window", LIMIT_WINDOW),
+    ("Limits reset", LIMIT_RESET),
     ("Server", SERVER),
     ("Policy", POLICY),
     ("Tool descriptions", TOOLS),
