@@ -1043,6 +1043,31 @@ mod calls {
         assert_eq!(words(lines.body(&key, 20)), ["model saw this"]);
     }
 
+    /// A surface with no width of its own is told where the detail carries
+    /// the request, rather than reading the words it holds for it.
+    #[test]
+    fn a_detail_says_where_it_carries_the_request() {
+        let long = "y".repeat(240);
+
+        for (command, carried) in [
+            ("ls -l", false),
+            ("printf first\nprintf second", true),
+            (long.as_str(), true),
+        ] {
+            let mirror = mirror(vec![
+                started(1),
+                call("shell", json!({ "command": command })),
+                tool_result(json!({"status": "exited", "exit_code": 0})),
+            ]);
+            let env = Env::default();
+            let lines = Lines::new(&mirror, &env);
+
+            assert_eq!(lines.carried(&node(1, Part::Call(0))), carried, "{command}");
+            // A block whose words are its own carries nothing.
+            assert!(!lines.carried(&node(1, Part::User)), "{command}");
+        }
+    }
+
     /// A command the head holds whole is said once: nothing under the head
     /// says it again.
     #[test]

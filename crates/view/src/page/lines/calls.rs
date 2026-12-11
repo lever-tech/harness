@@ -432,11 +432,13 @@ fn clipped(called: &Called, width: usize) -> bool {
     columns(&said.text()) > room(width, columns(&facts.text()))
 }
 
-/// What a call holds below its head: why policy asked, the request whole
+/// What a call holds below its head — why policy asked, the request whole
 /// where the head clipped it, then exactly the tool text retained for the
-/// model. Each piece is the log's own text.
-fn pieces(called: &Called, width: usize) -> Vec<String> {
+/// model — and whether the request is one of those pieces. Each piece is the
+/// log's own text.
+fn pieces(called: &Called, width: usize) -> (Vec<String>, bool) {
     let mut pieces = Vec::new();
+    let mut asked = false;
     if let Some(decision) = &called.decision
         && matches!(decision.decision, Some(Action::Ask | Action::Deny))
         && let Some(why) = &decision.why
@@ -489,6 +491,7 @@ fn pieces(called: &Called, width: usize) -> Vec<String> {
     };
     if let Some(details) = details {
         pieces.push(format!("request · {details}"));
+        asked = true;
     }
     if let Some(result) = &called.result {
         if let Some(content) = result
@@ -502,13 +505,15 @@ fn pieces(called: &Called, width: usize) -> Vec<String> {
             pieces.push(format!("attached · {}", file.label()));
         }
     }
-    pieces
+    (pieces, asked)
 }
 
 /// The policy reason, the arguments no tool could read, then exactly the tool
 /// text retained for the model, wrapped to a width.
 pub(super) fn body(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
-    pieces(called, width)
+    let (pieces, _) = pieces(called, width);
+
+    pieces
         .into_iter()
         .flat_map(|piece| format::text(&piece, Style::Muted, width, next))
         .collect()
@@ -517,7 +522,17 @@ pub(super) fn body(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
 /// The same pieces with no width, for a surface that places its own: the row
 /// it clips the statement to is the one a page is given.
 pub(super) fn detail(called: &Called) -> String {
-    pieces(called, STATEMENT_MOST).join("\n")
+    let (pieces, _) = pieces(called, STATEMENT_MOST);
+
+    pieces.join("\n")
+}
+
+/// Whether the detail carries the request already, because the statement a
+/// surface with no width of its own bounds could not hold it.
+pub(super) fn carried(called: &Called) -> bool {
+    let (_, request) = pieces(called, STATEMENT_MOST);
+
+    request
 }
 
 /// The whole request formatted for approval review: real shell newlines,

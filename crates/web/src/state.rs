@@ -214,6 +214,11 @@ pub struct BlockOut {
     /// What it holds below that: recorded words and facts, the log's own
     /// lines, never wrapped to a terminal's width.
     pub text: String,
+    /// What it was asked for is in `text` already, because the head the log
+    /// bounded could not hold it: a page needs to say it once, not under the
+    /// head. Left out when it is not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub carried: bool,
     /// 0 at the left edge.
     pub depth: usize,
     /// Its work is not done, and how that reads: `shine` where it goes,
