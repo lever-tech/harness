@@ -982,6 +982,67 @@ mod calls {
         );
     }
 
+    /// A row a shell names is that much narrower for the command: one that
+    /// fills the width alone does not fill the row, and is read under it.
+    #[test]
+    fn a_named_shells_row_is_as_narrow_as_the_name_it_draws() {
+        let command = "x".repeat(20);
+        let mirror = mirror(vec![
+            started(1),
+            call("db", json!({ "command": command })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        // `db ` takes three of the row's twenty columns, so the command is
+        // cut in it where the bare command would have ended at its edge.
+        assert_eq!(words(lines.head(&key, 20, true)), ["db xxxxxxxxxxxxxxxxx"]);
+        assert_eq!(
+            unwrapped(&words(lines.body(&key, 20))),
+            unwrapped(&[format!("request · {command} model saw this")])
+        );
+    }
+
+    /// The row draws the escaped command, a tab taking four cells: what fits
+    /// as the log has it does not fit as the row shows it.
+    #[test]
+    fn a_tabs_four_cells_count_in_the_row() {
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({ "command": "printf\txyz" })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(words(lines.head(&key, 12, true)), ["printf    xy"]);
+        assert_eq!(
+            unwrapped(&words(lines.body(&key, 12))),
+            unwrapped(&["request · printf\txyz model saw this".to_owned()])
+        );
+    }
+
+    /// A row the request fills to its last column holds all of it: nothing
+    /// under the head says it again.
+    #[test]
+    fn a_request_that_fills_its_row_exactly_is_not_said_again() {
+        let command = "x".repeat(20);
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({ "command": command })),
+            tool_result(json!({"status": "exited", "exit_code": 0})),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(words(lines.head(&key, 20, true)), [command]);
+        assert_eq!(words(lines.body(&key, 20)), ["model saw this"]);
+    }
+
     /// A command the head holds whole is said once: nothing under the head
     /// says it again.
     #[test]
