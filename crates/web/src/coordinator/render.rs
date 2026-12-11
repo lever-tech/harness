@@ -12,8 +12,8 @@ use crate::{
     abi::ANSWER_MOST,
     blocks::{name, project},
     state::{
-        Answer, AttachmentOut, BlockOut, FileOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row,
-        SettingOut, SettingsOut, ShellOut, State,
+        Answer, AttachmentOut, BlockOut, FileOut, LimitsOut, PendingOut, PhaseOut, QuestionOut,
+        RetryOut, Row, SettingOut, SettingsOut, ShellOut, State,
     },
 };
 use lh_core::{conversation::Call, model::Effort, status::Phase, value::Load};
@@ -483,6 +483,9 @@ impl Coordinator {
             lh_view::context(mirror),
             self.wall_ms
                 .and_then(|now| lh_view::cache_warmth(mirror, now)),
+            self.wall_ms
+                .and_then(|now| lh_view::limits(mirror, now))
+                .map(|plan| plan.text),
             (self.zoom != Zoom::default()).then(|| self.zoom.name().to_owned()),
             pending_settings.then(|| "settings pending".to_owned()),
             pending.compact.then(|| "compacting next".to_owned()),
@@ -545,6 +548,14 @@ impl Coordinator {
                 in_ms: retry.in_ms,
             });
         let fault = mirror.fault.as_ref().map(|fault| fault.summary.clone());
+        let limits = hot
+            .filter(|hot| hot.mirror.head().is_some())
+            .zip(self.wall_ms)
+            .and_then(|(hot, now)| lh_view::limits(&hot.mirror, now))
+            .map(|plan| LimitsOut {
+                text: plan.text,
+                level: plan.word,
+            });
 
         let reading = hot.is_some_and(|hot| hot.mirror.reading());
         let trimmed = hot.is_some_and(|hot| hot.mirror.trimmed());
@@ -595,6 +606,7 @@ impl Coordinator {
             uploading: self.uploading(),
             context_percent: self.context_percent(),
             context: self.context(),
+            limits,
             phase,
             retry,
             fault,

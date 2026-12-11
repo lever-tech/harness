@@ -599,6 +599,11 @@ impl App {
         if let Some(context) = crate::context(&self.view.mirror) {
             said.push((Style::Muted, format!("{context} ")));
         }
+        // A plan's windows, where its provider says them: nothing at all
+        // where it says nothing.
+        if let Some(plan) = crate::limits(&self.view.mirror, self.wall_ms()) {
+            said.push((plan.style, format!("{} ", plan.text)));
+        }
         if agents > 0 {
             let agents = page::count(agents, "agent");
 

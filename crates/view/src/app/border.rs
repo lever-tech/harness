@@ -247,12 +247,20 @@ impl App {
         crate::cache_held_ms(&self.view.mirror, self.wall_ms())
     }
 
-    /// When the border next changes with nothing happening: when a minute
-    /// of what the provider still holds is over.
+    /// When the border next changes with nothing happening: when a minute of
+    /// what the provider still holds is over, or when a plan's window resets.
     pub(super) fn border_due(&self, now_ms: u64) -> Option<u64> {
-        let held = self.held_ms().filter(|held| *held > 0)?;
+        let held = self
+            .held_ms()
+            .filter(|held| *held > 0)
+            .map(|held| now_ms.saturating_add((held - 1) % 60_000 + 1));
+        let reset = crate::next_reset(&self.view.mirror, self.wall_ms())
+            .map(|left| now_ms.saturating_add(left));
 
-        Some(now_ms.saturating_add((held - 1) % 60_000 + 1))
+        match (held, reset) {
+            (Some(held), Some(reset)) => Some(held.min(reset)),
+            (due, None) | (None, due) => due,
+        }
     }
 }
 
