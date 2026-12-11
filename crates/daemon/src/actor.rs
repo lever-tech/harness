@@ -1021,12 +1021,8 @@ impl<W: Workers> Actor<W> {
 
         let at = self.show_status(now);
         if leaves || self.fault.is_some() {
-            // The log is let go before the registry hears the session has
-            // gone: it starts the session again for the mail that came while
-            // it left, and a log its last owner holds is not free to take.
             let report = self.report(at, true, asked);
-            self.log.close();
-            self.say(report);
+            self.leave(report);
 
             return false;
         }
@@ -1446,6 +1442,19 @@ impl<W: Workers> Actor<W> {
     }
 
     /// Gives the watcher `report`, if there is one.
+    /// Lets the log go and says the session has gone, in that order and with
+    /// nothing between them.
+    ///
+    /// The registry starts the session again for the mail that came while it
+    /// left, and a log its last owner holds is not free to take: the log goes
+    /// first. And the word goes in before this owner is gone in every way:
+    /// a panic between the two would leave the registry holding a session
+    /// that is gone, with nothing behind it, so nothing is done between them.
+    fn leave(&mut self, report: Option<Report>) {
+        self.log.close();
+        self.say(report);
+    }
+
     fn say(&self, report: Option<Report>) {
         if let (Some(watcher), Some(report)) = (&self.watcher, report) {
             watcher(report);
