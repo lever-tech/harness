@@ -251,6 +251,21 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// Whether a block's detail carries what its head was drawn from, because
+    /// the statement a surface with no width of its own bounds left it out: a
+    /// call's request, where the one row could not hold it. A surface that has
+    /// a width of its own reads its own row instead.
+    pub fn carried(&self, key: &Key) -> bool {
+        let Key::Node(id) = key else {
+            return false;
+        };
+
+        match self.nodes.get(id).map(|entry| &entry.node.kind) {
+            Some(Kind::Call(called)) => calls::carried(called),
+            _ => false,
+        }
+    }
+
     /// The node's one row, where its words are not its own.
     fn statement_of(&self, entry: &index::Entry<'_>) -> String {
         match &entry.node.kind {

@@ -1,5 +1,5 @@
 //! Call labels and facts come from their arguments, policy and result, never a clock.
-use super::format;
+use super::{STATEMENT_MOST, format};
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
@@ -295,6 +295,16 @@ pub(super) fn head(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
     vec![row(called, width, Some(next))]
 }
 
+/// The room the one row leaves the request, its facts standing to the right
+/// of it: at most half the row for the facts, and the rest for the request.
+fn room(width: usize, fact_width: usize) -> usize {
+    if fact_width == 0 || width < 6 {
+        return width;
+    }
+
+    width.saturating_sub((width / 2).min(fact_width) + 1)
+}
+
 /// Clip the call and its recorded facts into a single row, the request in it
 /// named when a caller asks for one.
 fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
@@ -306,19 +316,12 @@ fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
     let facts = facts(called);
     let fact_line = Line::new(Style::Muted, &facts);
     let fact_width = columns(&fact_line.text());
+    let line = said.clip(room(width, fact_width));
+    let used = columns(&line.text());
 
     if fact_width == 0 {
-        return said.clip(width);
+        return line;
     }
-
-    let said_room = if width >= 6 {
-        let fact_room = (width / 2).min(fact_width);
-        width.saturating_sub(fact_room + 1)
-    } else {
-        width
-    };
-    let line = said.clip(said_room);
-    let used = columns(&line.text());
 
     if used == 0 {
         return fact_line.clip(width);
@@ -417,11 +420,25 @@ fn unrun(reason: Option<Skip>) -> &'static str {
     }
 }
 
-/// What a call holds below its head: why policy asked, the request whole
+/// Whether the head's one row, given `width`, cuts the request short: the row
+/// it draws — a named shell's name, and the escaped text it reads — is wider
+/// than the room the facts beside it leave. What is asked beside the request
+/// is in the same row, and a call that asks for anything carries the request
+/// under its head already.
+fn clipped(called: &Called, width: usize) -> bool {
+    let (said, _) = asked_line(called);
+    let facts = Line::new(Style::Muted, &facts(called));
+
+    columns(&said.text()) > room(width, columns(&facts.text()))
+}
+
+/// What a call holds below its head — why policy asked, the request whole
 /// where the head clipped it, then exactly the tool text retained for the
-/// model. Each piece is the log's own text.
-fn pieces(called: &Called) -> Vec<String> {
+/// model — and whether the request is one of those pieces. Each piece is the
+/// log's own text.
+fn pieces(called: &Called, width: usize) -> (Vec<String>, bool) {
     let mut pieces = Vec::new();
+    let mut asked = false;
     if let Some(decision) = &called.decision
         && matches!(decision.decision, Some(Action::Ask | Action::Deny))
         && let Some(why) = &decision.why
@@ -453,16 +470,19 @@ fn pieces(called: &Called) -> Vec<String> {
             }
             _ => {
                 let (what, extra) = agent(&args);
+                let held = !extra.is_empty() || what.contains('\n') || clipped(called, width);
 
-                (!extra.is_empty() || what.contains('\n')).then(|| what + &extra)
+                held.then(|| what + &extra)
             }
         },
         Ok(tool) => {
             let (what, extra) = request(&tool);
             let arguments =
                 matches!(&tool, Tool::Mcp(args) if args.arguments.is_some() || args.from.is_some());
+            let held =
+                !extra.is_empty() || what.contains('\n') || arguments || clipped(called, width);
 
-            (!extra.is_empty() || what.contains('\n') || arguments).then(|| what + &extra)
+            held.then(|| what + &extra)
         }
         Err(_) => {
             let arguments = call.function.arguments.trim();
@@ -471,6 +491,7 @@ fn pieces(called: &Called) -> Vec<String> {
     };
     if let Some(details) = details {
         pieces.push(format!("request · {details}"));
+        asked = true;
     }
     if let Some(result) = &called.result {
         if let Some(content) = result
@@ -484,21 +505,34 @@ fn pieces(called: &Called) -> Vec<String> {
             pieces.push(format!("attached · {}", file.label()));
         }
     }
-    pieces
+    (pieces, asked)
 }
 
 /// The policy reason, the arguments no tool could read, then exactly the tool
 /// text retained for the model, wrapped to a width.
 pub(super) fn body(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
-    pieces(called)
+    let (pieces, _) = pieces(called, width);
+
+    pieces
         .into_iter()
         .flat_map(|piece| format::text(&piece, Style::Muted, width, next))
         .collect()
 }
 
-/// The same pieces with no width, for a surface that places its own.
+/// The same pieces with no width, for a surface that places its own: the row
+/// it clips the statement to is the one a page is given.
 pub(super) fn detail(called: &Called) -> String {
-    pieces(called).join("\n")
+    let (pieces, _) = pieces(called, STATEMENT_MOST);
+
+    pieces.join("\n")
+}
+
+/// Whether the detail carries the request already, because the statement a
+/// surface with no width of its own bounds could not hold it.
+pub(super) fn carried(called: &Called) -> bool {
+    let (_, request) = pieces(called, STATEMENT_MOST);
+
+    request
 }
 
 /// The whole request formatted for approval review: real shell newlines,
