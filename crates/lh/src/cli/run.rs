@@ -524,24 +524,32 @@ impl Link {
 /// taken back, and only the turn that took it is stopped, with the agents it
 /// began. Whether anything is left to wait for.
 fn stop(connection: &mut Connection, session: &str, mine: &mut Mine) -> Result<bool> {
-    let session = session.to_owned();
-
-    match mine.halt() {
+    let halt = mine.halt();
+    let Some(class) = halt.class() else {
         // A prompt the session has not named yet is still this run's: the
         // stop goes in when the name does, and a run that sent no prompt has
         // nothing of its own to end.
-        Halt::Nothing => return Ok(false),
-        Halt::Waiting => return Ok(true),
-        Halt::Withdraw(id) => connection.send(&Up::Withdraw {
-            session,
-            inputs: vec![id],
-        })?,
-        Halt::Stop => connection.send(&Up::Stop {
-            session,
-            children: true,
-        })?,
+        return Ok(matches!(halt, Halt::Waiting));
+    };
+
+    // What this connection was told goes in once: a withdraw waits for the
+    // session's word that the prompt went back, and a stop for the turn's
+    // end, and neither is asked for again while it is the same request.
+    if mine.untold() {
+        let session = session.to_owned();
+        let up = match halt {
+            Halt::Withdraw(id) => Up::Withdraw {
+                session,
+                inputs: vec![id],
+            },
+            _ => Up::Stop {
+                session,
+                children: true,
+            },
+        };
+        connection.send(&up)?;
+        mine.told = Some((mine.generation, class));
     }
-    mine.told = Some(mine.generation);
 
     Ok(true)
 }

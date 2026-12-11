@@ -1,8 +1,8 @@
-use super::resume::{KEY, LOOK, SLICE, STOP_LIMIT, SUBMIT, TAIL_PAGES};
+use super::resume::{Class, KEY, LOOK, SLICE, STOP_LIMIT, SUBMIT, TAIL_PAGES};
 use super::*;
 use lh_core::{
     conversation::{Message, Role},
-    error::Class,
+    error::Class as ErrorClass,
     record::{Failure, InputOrigin},
     status::Timing,
 };
@@ -796,7 +796,7 @@ fn a_completed_turn_the_owner_would_not_archive_says_so() {
         saying.starts_with("lh: ab completed; not archived: RuntimeStopping: ab is stopping"),
         "{saying}"
     );
-    assert_eq!(code, Class::of("RuntimeStopping").exit_code());
+    assert_eq!(code, ErrorClass::of("RuntimeStopping").exit_code());
 
     // A refusal whose class is not the wrapper's: the code is the owner's,
     // never this run's guess at one.
@@ -805,7 +805,7 @@ fn a_completed_turn_the_owner_would_not_archive_says_so() {
 
     assert!(saying.ends_with(Error::CANCELLED), "{saying}");
     assert_eq!(code, 130, "the owner's own code");
-    assert_ne!(code, Class::of("SessionNotArchived").exit_code());
+    assert_ne!(code, ErrorClass::of("SessionNotArchived").exit_code());
 }
 
 #[test]
@@ -910,6 +910,80 @@ fn what_ending_this_run_takes_follows_what_the_session_says() {
     assert_eq!(mine.halt(), Halt::Stop);
 }
 
+/// A withdraw that went in stands for no stop: the turn may have taken the
+/// prompt between the log this run read and the session's word, and then the
+/// stop is what ends it -- sent once, and only then is the run released.
+#[test]
+fn a_withdraw_that_went_in_does_not_stand_for_the_stop_after_it() {
+    let clock = Clock::default();
+    let mut mine = begun(Some("go"));
+    mine.stop_requested(&clock);
+    assert!(matches!(
+        mine.take(at(4, Record::Input(accepted(1))), SESSION, CLIENT),
+        Ok(Step::Wait)
+    ));
+    assert_eq!(mine.halt(), Halt::Withdraw(1));
+
+    // The withdraw went in on this run's connection, and sending it is not
+    // the prompt going back: nothing says it did.
+    mine.told = Some((mine.generation, Class::Withdraw));
+    assert!(
+        !mine.released(&clock),
+        "sending a withdraw releases nothing"
+    );
+    assert_eq!(mine.wait(&clock), LOOK, "the word is waited on");
+
+    // The turn took the prompt meanwhile: the stop is owed and unsent, and
+    // the withdraw that went in does not stand for it.
+    assert!(matches!(
+        mine.take(
+            at(5, message(Role::Assistant, "finished", Some(1))),
+            SESSION,
+            CLIENT
+        ),
+        Ok(Step::Wait)
+    ));
+    assert_eq!(mine.halt(), Halt::Stop);
+    assert!(mine.untold(), "a withdraw is not a stop");
+    assert!(!mine.stopped());
+    assert!(!mine.released(&clock), "the stop waits to be sent");
+    assert_eq!(mine.wait(&clock), LOOK);
+
+    // The stop goes in, and only then is there nothing left to tell.
+    mine.told = Some((mine.generation, Class::Stop));
+    assert!(mine.stopped());
+    assert!(mine.released(&clock));
+}
+
+/// The session's record of a prompt going back is the word that nothing of
+/// the run's is left to end, and a withdraw sent before it is not.
+#[test]
+fn a_prompt_the_session_took_back_has_nothing_left_to_end() {
+    let clock = Clock::default();
+    let mut mine = begun(Some("go"));
+    mine.stop_requested(&clock);
+    assert!(matches!(
+        mine.take(at(4, Record::Input(accepted(1))), SESSION, CLIENT),
+        Ok(Step::Wait)
+    ));
+    mine.told = Some((mine.generation, Class::Withdraw));
+    assert!(!mine.released(&clock));
+
+    assert!(matches!(
+        mine.take(
+            at(5, Record::Withdrawn { inputs: vec![1] }),
+            SESSION,
+            CLIENT
+        ),
+        Ok(Step::Done(130))
+    ));
+    // The record ends the run and leaves nothing of it to end: no cancel of
+    // a turn this run never began.
+    assert_eq!(mine.halt(), Halt::Nothing);
+    assert!(mine.released(&clock));
+    assert!(!mine.stopped());
+}
+
 #[test]
 fn a_continue_run_stops_the_turn_it_went_on_with() {
     let clock = Clock::default();
@@ -945,15 +1019,17 @@ fn a_run_that_sent_nothing_has_nothing_to_end() {
 
 #[test]
 fn a_stop_that_did_not_go_in_is_not_said_to_have() {
-    for (timed_out, told) in [(true, true), (true, false), (false, true), (false, false)] {
-        let said = super::resume::over_said(SESSION, 1, timed_out, told);
-        let claimed =
-            said.contains("was asked to stop") && !said.contains("nothing was asked to stop");
+    for (timed_out, stopped) in [(true, true), (true, false), (false, true), (false, false)] {
+        let said = super::resume::over_said(SESSION, 1, timed_out, stopped);
 
+        // The word is the stop's alone: a withdraw that went in is not one,
+        // and a stop that did not go in is not said to have.
         assert_eq!(
-            claimed, told,
+            said.contains("asked to stop"),
+            stopped,
             "a stop is said only where it went in: {said:?}"
         );
+        assert_eq!(said.contains("no stop went in"), !stopped, "{said:?}");
         assert_eq!(said.contains("over its 1 s"), timed_out, "{said:?}");
     }
 }
