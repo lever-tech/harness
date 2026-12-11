@@ -1623,6 +1623,34 @@ fn a_page_reads_a_clipped_request_whole_under_its_head() {
     // command is left out of what stands under it.
     assert!(head.len() < command.len(), "{head:?}");
     assert_eq!(call["text"], format!("request · {command}\nmodel saw this"));
+    // The page is told the detail carries it, rather than reading the words.
+    assert_eq!(call["carried"], json!(true));
+}
+
+/// A call the row holds whole says so by saying nothing: the page is not told
+/// its detail carries a request it does not.
+#[test]
+fn a_page_is_not_told_a_short_calls_detail_carries_its_request() {
+    let mut page = page([started(1)]);
+    page.down(&record(
+        2,
+        called_with("a", "shell", r#"{"command":"ls -l"}"#),
+    ));
+    let answer = page.down(&record(
+        3,
+        record_of(json!({"type": "message", "message": {
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "model saw this",
+            "result": {"status": "exited", "exit_code": 0},
+        }})),
+    ));
+
+    let call = block(&answer, "2:call0");
+
+    assert_eq!(call["head"], "ls -l");
+    assert_eq!(call["text"], "model saw this");
+    assert!(call.get("carried").is_none(), "{call}");
 }
 
 /// How a block went is a fact of the log, not of its words: a call that
