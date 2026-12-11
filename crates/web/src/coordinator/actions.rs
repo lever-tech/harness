@@ -437,31 +437,22 @@ impl Coordinator {
             self.notice = Some("not rewound: that is not a prompt".into());
             return;
         };
+        // What stands at the point before the prompt is what the confirmation
+        // says: the person's own words, or what a call asks for. A branch end
+        // stands before nothing, and the confirmation says that too.
         let text = {
             let timeline = self.current_mirror().history().timeline();
-            let at = point_at(timeline, to);
-            at.map(|at| {
-                let point = &timeline.points()[at];
-                point.prompt()?;
-                lh_view::point_before(point)
-            })
+            point_at(timeline, to).map(|at| lh_view::point_before(&timeline.points()[at]))
         };
         let text = match text {
-            Ok(Some(text)) => text,
-            // The point before it holds no prompt of the person's: what going
-            // there runs is a call's, and no prompt of the transcript draws
-            // that way back.
-            Ok(None) => {
-                self.notice = Some("not rewound: that is not a prompt".into());
-                return;
-            }
+            Ok(text) => text,
             Err(why) => {
                 self.notice = Some(why.into());
                 return;
             }
         };
 
-        self.rewind_confirm(session, to, Some(&text));
+        self.rewind_confirm(session, to, text.as_deref());
     }
 
     /// Asks the session to go on with the turn that failed or was stopped,

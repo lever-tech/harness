@@ -98,6 +98,9 @@ impl Coordinator {
         self.loadable_profile = None;
         self.asking = None;
         self.warming_tag = None;
+        // A jump the owner took but did not write is one nothing here can
+        // settle: the page waits on it no longer.
+        self.rewinding = None;
         self.review_focus = None;
         self.tray.lost();
         self.blocks_dirty = true;
