@@ -1353,7 +1353,14 @@ impl<W: Workers> Actor<W> {
                 }
 
                 Effect::Sync => {}
-                Effect::Adopt => self.workers.adopt(),
+                Effect::Adopt => {
+                    // Another profile, or another file: what the last provider
+                    // said of its plan is not this one's, and a file that
+                    // drops `limits` must stop saying what it said. The next
+                    // request reads it afresh.
+                    self.latest = None;
+                    self.workers.adopt();
+                }
 
                 Effect::Request { id, request } => {
                     self.workers.request(id, *request, self.inbox.clone());

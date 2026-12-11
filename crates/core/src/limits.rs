@@ -6,7 +6,6 @@
 use crate::argv::Argv;
 use crate::error::{Error, Fact, Result};
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 /// The most windows one provider may declare, and one reading may hold.
 pub const WINDOWS: usize = 8;
@@ -83,11 +82,6 @@ pub struct Spec {
     pub command: Option<Command>,
 }
 impl Spec {
-    /// Whether the file declares nothing to read.
-    pub fn is_empty(&self) -> bool {
-        self.headers.is_empty() && self.command.is_none()
-    }
-
     /// The windows `header` reports at `now_ms`, in the order declared, each
     /// whose used header is present and reads. Only the names this spec
     /// declares are asked for: nothing else of a response is kept. A window
@@ -138,17 +132,17 @@ pub struct Window {
 }
 impl Window {
     /// Whether the window reset at or before `now_ms`: what it said is past.
-    pub fn spent(&self, now_ms: u64) -> bool {
+    fn spent(&self, now_ms: u64) -> bool {
         self.reset_ms.is_some_and(|reset| now_ms >= reset)
     }
 
     /// How much of the window is used, in whole percent.
-    pub fn percent(&self) -> i64 {
+    fn percent(&self) -> i64 {
         (self.used * 100.0).round() as i64
     }
 
     /// The window as a border says it: `5h 37%`.
-    pub fn said(&self) -> String {
+    fn said(&self) -> String {
         format!("{} {}%", self.label, self.percent())
     }
 }
@@ -244,7 +238,7 @@ pub fn decode(body: &[u8], now_ms: u64) -> Result<Limits> {
 /// The fraction `bytes` reports, at `scale`. A percent may carry a trailing
 /// `%`, which some providers write. Anything that is not a nonnegative
 /// number is no reading at all.
-pub fn used(bytes: &[u8], scale: Scale) -> Option<f64> {
+fn used(bytes: &[u8], scale: Scale) -> Option<f64> {
     let text = std::str::from_utf8(bytes).ok()?.trim();
     let text = text.strip_suffix('%').unwrap_or(text).trim();
     let value: f64 = text.parse().ok()?;
@@ -260,7 +254,7 @@ pub fn used(bytes: &[u8], scale: Scale) -> Option<f64> {
 
 /// When `bytes` says the window resets, in Unix milliseconds, from a
 /// response received at `now_ms`. A form that does not read is no reset.
-pub fn at(bytes: &[u8], form: Form, now_ms: u64) -> Option<u64> {
+fn at(bytes: &[u8], form: Form, now_ms: u64) -> Option<u64> {
     let text = std::str::from_utf8(bytes).ok()?.trim();
 
     match form {
@@ -368,25 +362,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + day_of_year;
 
     era * 146_097 + day_of_era - 719_468
-}
-
-impl fmt::Display for Scale {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Percent => "percent",
-            Self::Fraction => "fraction",
-        })
-    }
-}
-
-impl fmt::Display for Form {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Epoch => "epoch",
-            Self::Rfc3339 => "rfc3339",
-            Self::SecondsAfter => "seconds_after",
-        })
-    }
 }
 
 #[cfg(test)]

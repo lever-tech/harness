@@ -255,9 +255,9 @@ once every `interval_s` (10 to 3600, default 60), only when a session on that
 provider makes a request, in a thread of its own: no turn waits for it. It is
 killed at `timeout_s` (1 to 30, default 5), and of what it prints only the
 first `max_bytes` (512 to 65536, default 16384) are read. What it writes to
-stderr is kept, bounded, for a diagnostic, and never shown on a border. It
-runs no earlier than a request: loading, checking and showing a
-configuration run no command.
+stderr is captured and bounded, and reaches no surface at all: not the
+border, not the model. It runs no earlier than a request: loading, checking
+and showing a configuration run no command.
 
 Both the border of the terminal client and the header of the web page say
 what the last reading was, beside the context:
