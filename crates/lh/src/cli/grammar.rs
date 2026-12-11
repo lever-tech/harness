@@ -45,7 +45,7 @@ pub(super) fn groups(usage: &str) -> Vec<Group<'_>> {
 
 /// The metavar an option's next word names: capitals, `A|B`, or a value
 /// written with its own brackets, as `[NAME=]VALUE`, before any `...`.
-fn metavar(next: &str) -> Option<&str> {
+pub(super) fn metavar(next: &str) -> Option<&str> {
     let next = next.strip_suffix("...").unwrap_or(next);
     let next = next.trim_end_matches([']', ')']);
     // Bracketed, and not another option: what stands in the brackets is a
@@ -94,9 +94,8 @@ pub(super) fn positionals(usage: &str) -> Vec<(&str, bool, bool)> {
             continue;
         }
 
-        let is_meta = bare == "ID|new"
-            || (!bare.is_empty() && bare.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'));
-        if !inside && !after_bare_option && is_meta {
+        // A value alone on the line is read as an option's value is.
+        if !inside && !after_bare_option && metavar(token).is_some() {
             let repeats = trimmed.len() < token.len();
 
             found.push((bare, !trimmed.starts_with('['), repeats));
@@ -109,13 +108,13 @@ pub(super) fn positionals(usage: &str) -> Vec<(&str, bool, bool)> {
     found
 }
 
-/// The last value of a usage line, when its `...` lets it be written many
-/// times: what the values past the ones it names are called.
-fn many<'a>(positionals: &[(&'a str, bool, bool)]) -> Option<(&'a str, bool)> {
+/// The name of a usage line's last value, when its `...` lets it be written
+/// many times: what the values past the ones it names are called.
+fn many<'a>(positionals: &[(&'a str, bool, bool)]) -> Option<&'a str> {
     positionals
         .last()
         .filter(|(_, _, repeats)| *repeats)
-        .map(|(meta, required, _)| (*meta, *required))
+        .map(|(meta, _, _)| *meta)
 }
 
 pub(super) struct Invocation<'a> {
@@ -162,7 +161,7 @@ impl<'a> Invocation<'a> {
         }
         for (index, value) in self.values.iter().enumerate() {
             let meta = positionals.get(index).map(|(meta, ..)| *meta);
-            let meta = meta.or_else(|| many(positionals).map(|(meta, _)| meta));
+            let meta = meta.or_else(|| many(positionals));
             if meta.is_some_and(is_session_id) && !valid_session_id(value) {
                 return Err(invalid(value, Some(self.spec)));
             }
