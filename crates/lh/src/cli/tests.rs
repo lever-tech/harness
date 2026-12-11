@@ -399,9 +399,6 @@ fn grammar_rejects_ambiguity() {
         "--session a --session b",
         "--profile",
         "--auto x",
-        "archive",
-        "delete",
-        "delete a b",
         "fork",
         "fork a b",
         "restore a b",
@@ -418,6 +415,47 @@ fn grammar_rejects_ambiguity() {
         "auth login --method device",
     ] {
         assert!(parse(&args(line)).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn a_command_that_takes_many_sessions_asks_for_ids_or_one_filter() {
+    // Neither: what to act on is unsaid.
+    for line in ["archive", "delete", "sessions seen"] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+
+        assert_eq!(error.name(), Error::INVALID_INVOCATION, "{line}");
+    }
+
+    // Both: two answers to one question.
+    for line in [
+        "archive --unseen a",
+        "delete --all --yes a",
+        "sessions seen --failed a",
+    ] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+
+        assert_eq!(error.name(), Error::INVALID_INVOCATION, "{line}");
+    }
+
+    // A filter that deletes every session it picks says so with --yes first.
+    for line in ["delete --failed", "delete --all", "delete --idle"] {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+
+        assert_eq!(error.name(), Error::INVALID_INVOCATION, "{line}");
+        assert!(error.report(false).contains("--yes"), "{line}");
     }
 }
 
