@@ -220,6 +220,7 @@ fn open(
     let notify = looks.notify;
     let zoom = looks.zoom;
     let stats_state = super::state_dir(invocation).ok();
+    let stats_billings = super::setup::billings(invocation).unwrap_or_default();
 
     let mut terminal = Terminal::enter()?;
     terminal.dress(&looks.theme);
@@ -403,13 +404,15 @@ fn open(
                     Intent::Stats(query) => {
                         let tx = worker_tx.clone();
                         let state = stats_state.clone();
+                        let billings = stats_billings.clone();
                         let guard = WorkerGuard::enter(&active_workers);
                         let spawned =
                             thread::Builder::new()
                                 .name("attach-stats".into())
                                 .spawn(move || {
                                     let _guard = guard;
-                                    let outcome = run_tui_stats(state.as_deref(), &query);
+                                    let outcome =
+                                        run_tui_stats(state.as_deref(), &billings, &query);
                                     let _ = tx.send(Occurrence::Stats(outcome));
                                 });
                         if let Err(err) = spawned {
@@ -963,12 +966,14 @@ fn probe_local_media(
 
 fn run_tui_stats(
     state: Option<&Path>,
+    billings: &lh_core::usage::Billings,
     query: &str,
 ) -> std::result::Result<lh_session::stats::StatsReport, String> {
     let state = state.ok_or_else(|| "stats unavailable: no local state directory".to_owned())?;
     let now = super::stats::now_ms();
     let mut filter = lh_session::stats::StatsFilter {
         since_ms: lh_session::stats::parse_time_bound("30d", now, false)?,
+        range: Some("30d".into()),
         ..lh_session::stats::StatsFilter::default()
     };
     for token in query.split_whitespace() {
@@ -977,12 +982,15 @@ fn run_tui_stats(
         } else if let Ok(purpose) = super::stats::parse_purpose(token) {
             filter.purpose = Some(purpose);
         } else if let Ok(bound) = lh_session::stats::parse_time_bound(token, now, false) {
+            // The word the person typed is what the title says the range is.
+            filter.range = bound.map(|_| token.to_owned());
             filter.since_ms = bound;
         } else {
             filter.model = Some(token.to_owned());
         }
     }
-    super::stats::collect(state, filter, true, &mut |_| {}).map_err(|err| err.report(false))
+    super::stats::collect(state, filter, billings, true, now, &mut |_| {})
+        .map_err(|err| err.report(false))
 }
 
 #[cfg(test)]
