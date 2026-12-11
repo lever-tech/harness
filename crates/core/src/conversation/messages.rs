@@ -473,7 +473,10 @@ pub struct Transcript {
     ids: HashSet<String>,
 }
 impl Transcript {
-    pub(crate) fn new<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Result<Self> {
+    /// The transcript `messages` make: their results answer the calls before
+    /// them, and no call ID is used twice. What it holds unanswered is
+    /// `pending`.
+    pub fn new<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Result<Self> {
         let mut transcript = Self::default();
         for message in messages {
             transcript.push(message)?;

@@ -8,7 +8,6 @@
 //! - every message a turn showed stands as itself, and what it did between
 //!   two of them is a group: a list of calls folds to one line and a lone
 //!   call stands for itself;
-//! - what a rewind left behind is a closed group;
 //! - the reply that is no record yet stands where its record will put it,
 //!   and the prompts that wait come after the turn.
 //!
@@ -356,17 +355,6 @@ fn node_blocks(
         }
 
         Kind::Work => work(node, &node.children, tail, depth, zoom, fresh, blocks),
-
-        Kind::Rewind { .. } => {
-            let open = zoom == Zoom::All;
-            blocks.push(block(Shape::Group { open }, 0));
-            let fresh = Fresh {
-                running: false,
-                thinking: false,
-                ..*fresh
-            };
-            nodes(&node.children, depth + 1, zoom, &[], &fresh, blocks);
-        }
 
         // A prompt sent with files holds them as its detail.
         Kind::User(said) if said.own.is_some() => blocks.push(block(leaf, 0)),

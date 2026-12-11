@@ -131,7 +131,12 @@ impl Machine {
         }
 
         match &self.stage {
-            Stage::Idle | Stage::Rest(_) => self.has_new_work(),
+            // A summary is made of a context a provider could take, and one
+            // that ends with calls whose results are still to come is not one:
+            // where nothing runs to answer them, the compaction is refused, and
+            // where it is staged it waits for the step that does.
+            Stage::Idle | Stage::Rest(_) => self.has_new_work() && self.all_calls_answered(),
+
             Stage::Request(request) => match request.call.mode {
                 RequestMode::Summary(_) => false,
                 RequestMode::Warm => self.has_new_work(),
@@ -144,6 +149,12 @@ impl Machine {
             },
             Stage::Freeze(_) | Stage::Consult(_) | Stage::Approval(_) | Stage::Run(_) => true,
         }
+    }
+
+    /// Whether every call the context ends with has a result: a summary made
+    /// of a batch of calls needs them all.
+    fn all_calls_answered(&self) -> bool {
+        self.state.pending_calls().is_empty()
     }
 
     /// Validates `configured` + `focus` and builds the summary instruction within `PROMPT_LIMIT`.
@@ -178,8 +189,8 @@ impl Machine {
     /// reply, and otherwise stages it for the next step boundary.
     pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
         if !self.can_compact() {
-            self.effects
-                .push(Effect::Refused(Error::new("NothingToCompact")));
+            let error = self.refusal("NothingToCompact");
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 

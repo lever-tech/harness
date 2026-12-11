@@ -59,9 +59,6 @@ pub enum Action {
     },
     /// Stop the turn of `session`, if `token` is the one shown for it.
     Stop { session: String, token: String },
-    /// Go on with the turn that failed or was stopped, if `token` is the one
-    /// shown for it.
-    Continue { session: String, token: String },
     /// Answer the waiting call of `session`, if `token` is the one shown.
     Answer {
         session: String,

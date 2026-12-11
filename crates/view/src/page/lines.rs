@@ -128,8 +128,6 @@ impl<'a> Lines<'a> {
             Some(Kind::Failure(_)) => "failed",
             Some(Kind::Edit(_)) => "note",
             Some(Kind::Work) => "work",
-            // What a rewind left behind stands as the closed list it is.
-            Some(Kind::Rewind { .. }) => "rewound",
             Some(Kind::Turn(_)) | None => "",
         }
     }
@@ -182,7 +180,7 @@ impl<'a> Lines<'a> {
                 text
             }
             Kind::Call(called) => calls::source(called),
-            Kind::Work | Kind::Rewind { .. } | Kind::Turn(_) => String::new(),
+            Kind::Work | Kind::Turn(_) => String::new(),
         }
     }
 
@@ -247,7 +245,7 @@ impl<'a> Lines<'a> {
                 text
             }
             Kind::Text(said) => said.content.clone().unwrap_or_default(),
-            Kind::Work | Kind::Rewind { .. } | Kind::Turn(_) => String::new(),
+            Kind::Work | Kind::Turn(_) => String::new(),
         }
     }
 
@@ -274,10 +272,6 @@ impl<'a> Lines<'a> {
             Kind::Failure(tried) => failure(tried, entry.retried),
             Kind::Edit(edited) => format::edit(edited),
             Kind::Work => entry.counts.summary(),
-            Kind::Rewind { .. } => {
-                let turns = crate::page::count(entry.counts.turns, "turn");
-                format!("rewound · {turns} left behind")
-            }
             _ => String::new(),
         }
     }
@@ -361,8 +355,6 @@ impl<'a> Lines<'a> {
             Key::Saying | Key::Queued(_) | Key::Footer(_) => None,
             Key::Between(id) => self.between.get(id).and_then(index::Counts::motion),
             Key::Node(id) => match self.nodes.get(id) {
-                // What a rewind left behind is not going anywhere.
-                Some(entry) if matches!(entry.node.kind, Kind::Rewind { .. }) => None,
                 Some(entry) => entry.counts.motion(),
                 None => None,
             },
@@ -477,7 +469,7 @@ impl<'a> Lines<'a> {
             Kind::Turn(_) => Vec::new(),
             // What stands for work, and a request that failed, say what
             // they were in one row of their own.
-            Kind::Failure(_) | Kind::Edit(_) | Kind::Work | Kind::Rewind { .. } => {
+            Kind::Failure(_) | Kind::Edit(_) | Kind::Work => {
                 format::text(&self.statement_of(entry), Style::Muted, width, next)
             }
         }
