@@ -49,6 +49,15 @@ pub struct Answer<'a> {
     pub upload_tag: Option<u64>,
 }
 
+/// A plan's rate windows as the header says them: `5h 37% · 7d 12%`, and the
+/// palette word that says how near the limit they are.
+#[derive(Serialize)]
+pub struct LimitsOut {
+    pub text: String,
+    /// `muted`, `ask` near the limit, or `fault` at it.
+    pub level: &'static str,
+}
+
 /// A session as it stands now.
 #[derive(Serialize)]
 pub struct State {
@@ -113,6 +122,10 @@ pub struct State {
     /// the session shown has said: what the bar draws, as numbers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// How much of the plan's rate windows is used, where its provider says:
+    /// the words a border says, and how loud they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<LimitsOut>,
     /// What its running turn is doing, where it runs.
     pub phase: Option<PhaseOut>,
     /// A scheduled provider retry, when one is waiting.

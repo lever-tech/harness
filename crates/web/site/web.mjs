@@ -141,6 +141,7 @@ const dom = {
   chipProfile: byId('chip-profile'),
   chipEffort: byId('chip-effort'),
   context: byId('context'),
+  limits: byId('limits'),
   approvalQueue: byId('approval-queue'),
   approvalPrev: byId('approval-prev'),
   approvalMeta: byId('approval-meta'),

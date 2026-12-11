@@ -9,6 +9,7 @@
 use super::sessions::{at, brief, known};
 use super::*;
 use lh_core::usage::UsageTotal;
+use lh_front::line::Style;
 use lh_session::protocol::Runtime;
 use lh_view::page::Zoom;
 use std::collections::BTreeSet;
@@ -272,4 +273,130 @@ fn a_zoom_says_nothing_at_the_level_a_file_with_no_zoom_opens_at() {
 
     press_at(&mut app, control('t'), 8_000);
     assert_eq!(named_at(&mut app, 11_000), None);
+}
+
+/// What the daemon says of a plan at this moment: `windows` as the provider
+/// last put them, and when.
+fn planned(app: &mut App, windows: Vec<lh_core::limits::Window>) {
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Runtime {
+                context_used: Some(48_000),
+                context_tokens: Some(200_000),
+                limits: Some(lh_core::limits::Limits { at_ms: 0, windows }),
+                ..Runtime::default()
+            },
+        }),
+        0,
+    );
+}
+
+/// One window of a plan, `used` of it spent.
+fn window(used: f64, reset_ms: Option<u64>) -> lh_core::limits::Window {
+    lh_core::limits::Window {
+        label: "5h".into(),
+        used,
+        reset_ms,
+    }
+}
+
+#[test]
+fn a_border_with_no_reading_is_the_border_it_was() {
+    for (width, row) in [
+        (24, "root $1.24 ──── fake max"),
+        (40, "─ root $1.24 48k/200k ─────── fake max ─"),
+        (
+            60,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
+        ),
+        (
+            80,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────── fake max ─",
+        ),
+        (
+            120,
+            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────────────────────────────────────────────── fake max ─",
+        ),
+    ] {
+        let mut app = spent();
+        app.handle(Occurrence::Resize { width, height: 18 }, 0);
+        assert_eq!(edge(&mut app), row, "at {width}");
+
+        // A reading with no window in it, and one whose only window reset
+        // before the wall this session began on, spend no cell either.
+        for windows in [Vec::new(), vec![window(0.37, Some(2))]] {
+            let mut app = spent();
+            planned(&mut app, windows);
+            app.handle(Occurrence::Resize { width, height: 18 }, 0);
+
+            assert_eq!(edge(&mut app), row, "said nothing at {width}");
+        }
+    }
+}
+
+#[test]
+fn a_plan_reading_stands_beside_the_context_and_never_stale() {
+    let mut app = spent();
+    planned(&mut app, vec![window(0.37, None)]);
+    app.handle(
+        Occurrence::Resize {
+            width: 40,
+            height: 18,
+        },
+        0,
+    );
+
+    assert_eq!(edge(&mut app), "root $1.24 48k/200k 5h 37% ──── fake max");
+
+    // A window that reset is gone from the border, and what is left of a
+    // reading still stands: the second window has no reset to pass.
+    let mut app = spent();
+    planned(
+        &mut app,
+        vec![
+            window(0.37, Some(2)),
+            lh_core::limits::Window {
+                label: "7d".into(),
+                used: 0.12,
+                reset_ms: None,
+            },
+        ],
+    );
+    app.handle(
+        Occurrence::Resize {
+            width: 40,
+            height: 18,
+        },
+        0,
+    );
+
+    assert_eq!(edge(&mut app), "root $1.24 48k/200k 7d 12% ──── fake max");
+
+    // Four fifths used is said in the voice of a question, and nineteen
+    // twentieths in the voice of a fault: the palette's own words.
+    for (used, style) in [
+        (0.37, Style::Muted),
+        (0.80, Style::Ask),
+        (0.95, Style::Fault),
+    ] {
+        let mut app = spent();
+        planned(&mut app, vec![window(used, None)]);
+        app.handle(
+            Occurrence::Resize {
+                width: 40,
+                height: 18,
+            },
+            0,
+        );
+        let mut screen = app.screen(0);
+        let border = screen.lines.swap_remove(screen.lines.len() - 2);
+        let said = border
+            .spans
+            .iter()
+            .find(|span| span.text.contains("5h "))
+            .expect("the window's words");
+
+        assert_eq!(said.style, style, "{used}: {:?}", border.text());
+    }
 }
