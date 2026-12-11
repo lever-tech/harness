@@ -221,7 +221,9 @@ command that prints it, or both.
 providers:
   codex:
     endpoint: https://chatgpt.com/backend-api/codex
+    wire: openai_responses
     dialect: chatgpt
+    billing: plan
     limits:
       headers:
         - {label: 5h, used: x-codex-primary-used-percent, scale: percent,
