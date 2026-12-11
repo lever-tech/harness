@@ -4,8 +4,8 @@ import { once, setMaxListeners } from 'node:events';
 import { watch } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
 
 // Runs a local fake provider, a scratch daemon and an isolated browser.
 const [binary, chromium] = process.argv.slice(2);
@@ -821,6 +821,8 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await desktop.wait(online);
   assert.equal(await desktop.js(visible('connection')), false);
   assert.equal(await desktop.js(visible('empty')), true, 'a page with nothing open shows the mark');
+  assert.equal(await desktop.js(`document.getElementById('app').dataset.empty`), 'true',
+    'and the page says so, which is what the pane and the mark are drawn from');
   assert.equal(await desktop.js(visible('draft')), true, 'and the composer, where a new session starts');
   assert.equal(await desktop.js(newSessionCurrent), true, 'the new-session row is the one on screen');
   assert.deepEqual(await desktop.js(`(() => {
@@ -859,6 +861,18 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await desktop.wait(enable('send'));
   await desktop.click('#send');
   await desktop.wait(contains('blocks', 'First fixture chunk.'));
+  // A session that has said something draws a block and keeps its pane: the
+  // mark and a conversation are never both the page, and a pane that says it
+  // is empty under a caret takes the caret with it.
+  assert.deepEqual(await desktop.js(`(() => {
+    const blocks = document.querySelectorAll('#blocks .block').length;
+    return {
+      empty: document.getElementById('app').dataset.empty,
+      drawn: blocks > 0,
+      pane: document.getElementById('transcript').checkVisibility(),
+    };
+  })()`), {empty: 'false', drawn: true, pane: true},
+  'a session that has said something is no mark, and its pane is the page');
   await checkComposer(desktop);
   await checkComposerFrame(desktop);
   await checkMarkdown(desktop);
@@ -1150,7 +1164,21 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait(contains('blocks', 'cancelled'));
   await mobile.wait('document.getElementById("stop").hidden && document.getElementById("phase").hidden');
   assert.equal(requests(),4);
-  await checkDraftBounds(mobile);
+  await checkDraftLimit(mobile);
+
+  // A list with more than one way back in it for what follows: each session
+  // here is a prompt the fixture answers.
+  for (let index = 0; index < 15; index += 1) {
+    await mobile.click('#back');
+    await createSession(mobile);
+    await fill(mobile, 'draft', 'Seed ' + index);
+    await mobile.wait(enable('send'));
+    await mobile.click('#send');
+    await mobile.wait(contains('blocks', 'Seed reply.'));
+  }
+  const seeded = await mobile.js(`document.querySelectorAll(${JSON.stringify(roster)}).length`);
+  assert.equal(seeded, 17, 'seventeen sessions are a list to step through');
+
   await checkLocalRecovery(mobile, owner, viaProxy);
   await mobile.close();
   assert.equal(requests(),19);
@@ -1158,7 +1186,11 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   return {first};
 }
 
-async function checkDraftBounds(page) {
+// One draft is one prompt: what the field takes, what an edit past it does,
+// and what a paste the draft cannot hold does — refused before the browser
+// can cut it somewhere in the middle, with the draft and the caret as they
+// were. The limit is the prompt's, in bytes, and the owner states it.
+async function checkDraftLimit(page) {
   const size = await page.js('document.getElementById("draft").maxLength');
   assert.equal(size, 256 * 1024);
   const exact = '😀'.repeat(size / 4);
@@ -1196,18 +1228,6 @@ async function checkDraftBounds(page) {
     'an accepted paste is the browser\'s to insert, not the page\'s');
   await fill(page, 'draft', '');
 
-  // Seed saved sessions so the roster stays a list with more than one way
-  // back in it.
-  for (let index = 0; index < 15; index += 1) {
-    await page.click('#back');
-    await createSession(page);
-    await fill(page, 'draft', 'Seed ' + index);
-    await page.wait(enable('send'));
-    await page.click('#send');
-    await page.wait(contains('blocks', 'Seed reply.'));
-  }
-  const ids = await page.js(`Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session)`);
-  assert.equal(ids.length, 17);
 }
 
 // A draft is the owner's, kept beside that session's log: what is typed here
@@ -1318,9 +1338,11 @@ const heard = (child, streams) => {
   for (const index of streams) {
     child.stdio[index].setEncoding('utf8');
     child.stdio[index].on('data', (chunk) => {
-      if (bytes >= SAID_MOST) return;
-      bytes += chunk.length;
-      kept.push(chunk);
+      const room = SAID_MOST - bytes;
+
+      if (room <= 0) return;
+      kept.push(chunk.slice(0, room));
+      bytes += Math.min(chunk.length, room);
     });
   }
   said.set(child, kept);
@@ -1560,6 +1582,9 @@ try {
       const beat = setInterval(check, 25);
       const observer = new MutationObserver(check);
       observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
+      // A page that is taken away mid-wait is a promise nobody keeps: the
+      // beat and the observer go with it.
+      addEventListener('pagehide', settle, {once:true});
       check();
     })`);
     await wait('document.readyState !== "loading" && document.querySelector("textarea")');
@@ -2145,12 +2170,18 @@ try {
   console.log(`Chromium workflow passed; ${count} local provider requests, Wasm ${bytes.byteLength} bytes.`);
 } catch (error) {
   const key = address ? new URL(address).pathname : '';
-  const redact = text => text.replaceAll(key || '@__never__@', '[private path]');
+  // What a run prints is the page's, not the machine it ran on: the address
+  // a room is under, and where the person's own directory is.
+  const redact = text => text
+    .replaceAll(key || '@__never__@', '[private path]')
+    .replaceAll(homedir(), '~');
+  const named = child => [basename(child.spawnargs[0]), ...child.spawnargs.slice(1, 3)].join(' ');
+
   console.error(stage + ": " + redact(error.message));
   for (const [child, kept] of said) {
     const text = redact(kept.join('')).trim();
 
-    if (text !== '') console.error(`${redact(child.spawnargs.slice(0, 3).join(' '))}: ${text}`);
+    if (text !== '') console.error(`${named(child)}: ${text}`);
   }
   process.exitCode = 1;
 } finally {
