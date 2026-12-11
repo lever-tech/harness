@@ -1385,3 +1385,135 @@ fn event_status_publishes_runtime_transitions_for_pending_settings_rewind_and_co
         "after rewinding to a completed turn, can_continue must flip false: {last:?}"
     );
 }
+
+/// The provider the opening's frame runs at.
+const ENDPOINT: &str = "https://example.test/v1";
+
+/// One window of a plan, `used` of it spent, resetting at `reset_ms` where
+/// the provider says.
+fn window(used: f64, reset_ms: Option<u64>) -> lh_core::limits::Window {
+    lh_core::limits::Window {
+        label: "5h".into(),
+        used,
+        reset_ms,
+    }
+}
+
+/// What the daemon heard of a provider's plan.
+fn reading(windows: Vec<lh_core::limits::Window>) -> Mail {
+    Mail::Limits {
+        endpoint: ENDPOINT.into(),
+        reading: Box::new(lh_core::limits::Limits { windows }),
+    }
+}
+
+/// What each runtime a view was told said of the plan, in order.
+fn plans(events: &Receiver<Event>) -> Vec<Option<lh_core::limits::Limits>> {
+    events
+        .try_iter()
+        .filter_map(|event| match event {
+            Event::Status { runtime, .. } | Event::Head { runtime, .. } => Some(runtime.limits),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_reading_says_nothing_new_again_until_it_says_another_thing() {
+    let (dir, mut actor) = actor();
+    let events = subscribe(&mut actor, 64);
+    plans(&events);
+
+    // The first reading is news, and the same one read again is not: no view
+    // shows anything it was not already showing.
+    actor.deliver(reading(vec![window(0.37, None)]), now(1_000));
+    actor.deliver(reading(vec![window(0.37, None)]), now(60_000));
+    let told = plans(&events);
+
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0]
+            .as_ref()
+            .and_then(|limits| limits.line(1_000_000))
+            .as_deref(),
+        Some("5h 37%")
+    );
+
+    // Another number is another thing to say.
+    actor.deliver(reading(vec![window(0.40, None)]), now(120_000));
+    let told = plans(&events);
+
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0]
+            .as_ref()
+            .and_then(|limits| limits.line(1_000_000))
+            .as_deref(),
+        Some("5h 40%")
+    );
+    drop(dir);
+}
+
+#[test]
+fn a_window_with_no_reset_stands_an_hour_and_then_is_not_said() {
+    let (_dir, mut actor) = actor();
+    let events = subscribe(&mut actor, 64);
+    plans(&events);
+
+    // One window that names no reset, and one that does: only the first is the
+    // reading's age to end.
+    actor.deliver(
+        reading(vec![window(0.37, None), window(0.12, Some(u64::MAX))]),
+        now(1_000),
+    );
+    // The actor wakes when the reading ages, and not before.
+    assert_eq!(
+        actor.deadline(),
+        Some(lh_core::Moment::from_millis(
+            1_000 + lh_core::limits::AGE_MS
+        ))
+    );
+    plans(&events);
+
+    actor.deliver(
+        Mail::Input(Input::Tick),
+        now(1_000 + lh_core::limits::AGE_MS),
+    );
+    let told = plans(&events);
+
+    let last = told.last().expect("a runtime").as_ref().expect("a reading");
+    assert_eq!(last.windows, [window(0.12, Some(u64::MAX))]);
+    // What is left is the reset's to end, so the reading no longer ages.
+    assert_ne!(
+        actor.deadline(),
+        Some(lh_core::Moment::from_millis(
+            1_000 + lh_core::limits::AGE_MS
+        ))
+    );
+}
+
+#[test]
+fn a_file_taken_up_again_drops_what_the_last_one_said() {
+    let (dir, mut actor) = actor();
+    let events = subscribe(&mut actor, 64);
+    plans(&events);
+
+    actor.deliver(reading(vec![window(0.37, None)]), now(1_000));
+    assert!(plans(&events).last().is_some_and(|plan| plan.is_some()));
+
+    // The same provider, another file: what it said is not said again until
+    // its next request says it.
+    let change = SettingsChange {
+        profile: Some("other".into()),
+        ..SettingsChange::default()
+    };
+    actor.deliver(
+        Mail::Input(Input::Settings {
+            change: Box::new(change),
+        }),
+        now(2_000),
+    );
+    assert!(std::mem::take(&mut actor.workers().asked).contains(&Asked::Adopt));
+    assert!(plans(&events).last().is_some_and(|plan| plan.is_none()));
+    drop(dir);
+}

@@ -119,7 +119,7 @@ fn read(
         return None;
     }
 
-    limits::decode(&out, clock.wall_ms()).ok()
+    limits::decode(&out).ok()
 }
 
 #[cfg(test)]
