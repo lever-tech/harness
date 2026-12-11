@@ -285,6 +285,7 @@ fn expand_template(template: &str, data: &MeterData<'_>) -> String {
             *piece = Piece::Text(String::new());
         }
         take_separator(&mut pieces, end, start);
+        drop_bare_mark(&mut pieces, end, start);
         index = end + 1;
     }
 
@@ -337,6 +338,40 @@ fn take_separator(pieces: &mut [Piece<'_>], end: usize, start: usize) {
             }
         }
     }
+}
+
+/// Two of the same mark, written without a space either side of a hole, are
+/// one mark: a hole between `x·` and `·y` is `x·y` and not `x··y`.
+fn drop_bare_mark(pieces: &mut [Piece<'_>], end: usize, start: usize) {
+    let Some(Piece::Text(left)) = start.checked_sub(1).and_then(|index| pieces.get(index)) else {
+        return;
+    };
+    let Some(mark) = bare_back(left) else {
+        return;
+    };
+    let Some(Piece::Text(right)) = pieces.get_mut(end + 1) else {
+        return;
+    };
+    if bare_front(right) != Some(mark) {
+        return;
+    }
+    right.remove(0);
+}
+
+/// The mark `text` ends with, where no space stands between them.
+fn bare_back(text: &str) -> Option<char> {
+    let mut chars = text.chars().rev();
+    let mark = chars.next().filter(|ch| SEPARATORS.contains(ch))?;
+
+    (!matches!(chars.next(), Some(' '))).then_some(mark)
+}
+
+/// The mark `text` begins with, where no space stands between them.
+fn bare_front(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let mark = chars.next().filter(|ch| SEPARATORS.contains(ch))?;
+
+    (!matches!(chars.next(), Some(' '))).then_some(mark)
 }
 
 /// Whether `text` began with a separator or a space, which it no longer does.
@@ -553,6 +588,16 @@ mod tests {
         // A mark inside the run goes with it, and the run still spends one.
         assert_eq!(rendered("a · {limits} · {cost} · b", "", ""), "a · b");
         assert_eq!(rendered("a · {limits} {cost} · b", "", ""), "a · b");
+
+        // Two of the same mark, hugging either side of a hole, are one mark:
+        // the template's own text, and not two of them where one hole stands.
+        assert_eq!(rendered("x·{limits}·{cost}·y", "", ""), "x·y");
+        assert_eq!(rendered("a·{limits}·{cost}·y", "", ""), "a·y");
+        assert_eq!(
+            rendered("x·{limits}·{cost}·y", "5h 37%", "5h 37%"),
+            "x·5h 37%·5h 37%·y"
+        );
+        assert_eq!(rendered("x·{limits}·y", "", "$0.05"), "x·y");
     }
 
     #[test]
