@@ -722,11 +722,12 @@ mod tests {
     /// one `IDLE_TIMEOUT_S` measures from the start.
     #[test]
     fn a_reply_that_never_progressed_stalls_on_the_idle_bound() {
-        // The reply is measured on the test clock, whose bound is the one
-        // under test; the transport's own wait is real time, and is given a
-        // deadline short enough to end it while the test runs.
+        // One clock for the reply and for the transport that reads it: the
+        // bound under test is the reply's, and the transport's own wait is
+        // ended by moving that clock past the deadline, as a sleep would.
         let clock = Clock::test(None);
-        let client = http::Client::new(None, false, Clock::default()).unwrap();
+        let client = http::Client::new(None, false, clock.clone()).unwrap();
+        let deadline = clock.now() + std::time::Duration::from_secs(1);
         let (release, held) = std::sync::mpsc::channel::<()>();
         let peer = lh_testkit::Peer::serve(1, move |_, stream| {
             // The head, and nothing after it: the reply is the wait itself.
@@ -746,10 +747,7 @@ mod tests {
                 &peer.url,
                 http::Request {
                     body: b"",
-                    deadline: Some(
-                        std::time::Instant::now() + std::time::Duration::from_millis(100),
-                    ),
-                    timeout_ms: 50,
+                    deadline: Some(deadline),
                     ..http::Request::default()
                 },
                 &flag,
@@ -779,6 +777,8 @@ mod tests {
             shown: &mut shown,
         };
 
+        // Past the transport's deadline and past the reply's own bound: the
+        // wait the transport gave up on is the reply's to name.
         let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S) + 14;
         clock.advance(std::time::Duration::from_secs(idle));
         let stalled = reply.waited().unwrap_err();
@@ -790,11 +790,15 @@ mod tests {
         assert_eq!(stalled.name(), "Stalled");
         assert_eq!(waited.as_deref(), Some("314s and no progress"));
 
-        // The wait the transport gave up on fails on the same bound.
+        // The wait the transport gave up on fails on the same bound, and
+        // says what it waited past.
         let mut bytes = [0u8; 5];
         let refused = reply.read(&mut bytes).unwrap_err();
         assert!(refused.to_string().contains("Stalled"), "{refused}");
-        assert!(refused.to_string().contains("Stalled"), "{refused}");
+        assert!(
+            refused.to_string().contains("314s and no progress"),
+            "{refused}"
+        );
 
         drop(release);
         peer.finish();
