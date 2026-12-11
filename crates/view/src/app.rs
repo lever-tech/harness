@@ -1084,7 +1084,13 @@ impl App {
         // spared.
         let shown = self.menus.is_empty().then(|| {
             let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
-            let turning = self.view.outline.turning().filter(|due| *due > now_ms);
+            // A lay from a past time names a turn that has already come: the
+            // screen is owed a draw now, rather than a mark that never moves.
+            let turning = match self.view.outline.turning() {
+                Some(turn) if turn > now_ms => Some(turn),
+                Some(_) => Some(now_ms),
+                None => None,
+            };
 
             [
                 live.retry_due(now_ms),
