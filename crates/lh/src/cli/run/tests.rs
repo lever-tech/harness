@@ -911,6 +911,30 @@ fn what_ending_this_run_takes_follows_what_the_session_says() {
 }
 
 #[test]
+fn a_continue_run_stops_the_turn_it_went_on_with() {
+    let clock = Clock::default();
+    let mut mine = begun(None);
+
+    // A run that only goes on with a session has no prompt of its own, and
+    // nothing of the session's to end until the turn it asked for begins.
+    assert_eq!(mine.halt(), Halt::Nothing);
+
+    // The turn began: it is the session's to stop, and the stop needs no id
+    // of its own -- the prompt this run went on with is the session's.
+    assert!(matches!(
+        mine.take(
+            at(4, Record::Started { turn: 1, at_ms: 0 }),
+            SESSION,
+            CLIENT
+        ),
+        Ok(Step::Wait)
+    ));
+    assert_eq!(mine.halt(), Halt::Stop);
+    mine.stop_requested(&clock);
+    assert!(!mine.released(&clock), "a stop waits to be sent");
+}
+
+#[test]
 fn a_run_that_sent_nothing_has_nothing_to_end() {
     let clock = Clock::default();
     let mine = Mine::default();

@@ -207,16 +207,19 @@ impl Mine {
     /// not named is not sent a stop for: the stop would be for whatever runs
     /// instead, and the turn this run began would go on without it.
     pub(super) fn halt(&self) -> Halt {
-        let Some(id) = self.id else {
-            return match self.text.is_some() {
+        // A turn that took the prompt is ended by the session's stop, whether
+        // or not the prompt was ever named: a run that only goes on with a
+        // session sent none of its own, and only a withdraw needs an id.
+        if self.taken() {
+            return Halt::Stop;
+        }
+
+        match self.id {
+            Some(id) => Halt::Withdraw(id),
+            None => match self.text.is_some() {
                 true => Halt::Waiting,
                 false => Halt::Nothing,
-            };
-        };
-
-        match self.taken() {
-            true => Halt::Stop,
-            false => Halt::Withdraw(id),
+            },
         }
     }
 
