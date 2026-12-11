@@ -24,15 +24,21 @@ pub struct Answer<'a> {
     /// One-line notification when a session transitions to needing attention.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
-    /// A queued prompt of this page's withdrawn back to the draft.
+    /// A prompt of this page's given back to the draft: something of it was
+    /// asked for again, and it is not lost by leaving it unsaid.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub withdrawn: Option<&'a Withdrawn>,
+    pub returned: Option<&'a Returned>,
     /// What a command the person ran asks of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<&'a Ask>,
     /// Text for the draft, at its caret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insert: Option<&'a str>,
+    /// The draft the owner holds for the session shown, where another
+    /// connection wrote it: the page takes it only where nothing of its own
+    /// is unsaved, and says so where it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftOut>,
     /// This page's own number for the file it is to upload for
     /// [`Action::StartUpload`](crate::action::Action::StartUpload): the page
     /// sends the bytes under it, and the owner answers them by it.
@@ -372,6 +378,16 @@ pub struct Recovered {
     pub text: String,
 }
 
+/// The draft the owner holds, as the page reads it.
+#[derive(Serialize, Clone)]
+pub struct DraftOut {
+    pub session: String,
+    pub text: String,
+    /// Where the caret was left, in the units the page counts: the same ones
+    /// it sent.
+    pub caret: usize,
+}
+
 /// A prompt of this page's the owner did not take.
 #[derive(Serialize, Clone)]
 pub struct Refused {
@@ -394,9 +410,14 @@ pub struct RetryOut {
     pub in_ms: u64,
 }
 
-/// A queued prompt of this page's that was withdrawn and returned to the draft.
+/// A prompt of this page's that was given back to the draft, and why: a
+/// queued prompt withdrawn, one the owner would not take, or a prompt a
+/// rewind took out of the transcript.
 #[derive(Serialize)]
-pub struct Withdrawn {
+pub struct Returned {
     pub session: String,
     pub text: String,
+    /// `withdrawn`, `not sent` or `rewound`, said where the text is added
+    /// below what is already written.
+    pub why: &'static str,
 }

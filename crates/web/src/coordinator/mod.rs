@@ -16,7 +16,7 @@
 //! with the fact that it may have arrived, and the page's one slot is free.
 use crate::{
     action::Action,
-    state::{Ask, QuestionOut, Recovered, Refused, Withdrawn},
+    state::{Ask, DraftOut, QuestionOut, Recovered, Refused, Returned},
 };
 use lh_core::model::Effort;
 use lh_session::{
@@ -215,7 +215,11 @@ pub struct Coordinator {
     up: VecDeque<Up>,
     submitted: bool,
     refused: Option<Refused>,
-    withdrawn: Option<Withdrawn>,
+    returned: Option<Returned>,
+    /// The session and point this page asked to go back to before, and the
+    /// prompt that stood there: given back to the draft once the session
+    /// went back to that point.
+    rewinding: Option<(String, Seq, String)>,
     /// Per-session staged and in-flight uploads, shared with the terminal view.
     tray: lh_view::attachments::Tray,
     /// The tag the next answer carries for the file a page is to upload.
@@ -224,6 +228,13 @@ pub struct Coordinator {
     ask: Option<Ask>,
     /// Text for the draft at its caret, for the next answer.
     insert: Option<String>,
+    /// The draft the owner holds for the session shown, as another
+    /// connection saved it: told to the page once, which takes it only where
+    /// nothing of its own is unsaved.
+    draft: Option<DraftOut>,
+    /// This page's count of the drafts it has saved, which the owner keeps
+    /// as the draft's revision.
+    saved: u64,
 }
 
 impl Default for Coordinator {
@@ -274,11 +285,14 @@ impl Default for Coordinator {
             up: VecDeque::new(),
             submitted: false,
             refused: None,
-            withdrawn: None,
+            returned: None,
+            rewinding: None,
             tray: lh_view::attachments::Tray::new(),
             upload_tag: None,
             ask: None,
             insert: None,
+            draft: None,
+            saved: 0,
         }
     }
 }
@@ -340,6 +354,11 @@ impl Coordinator {
             Action::Profiles => self.profiles(),
             Action::Create => self.create(),
             Action::Send { session, text } => self.send_prompt(&session, text),
+            Action::Draft {
+                session,
+                text,
+                caret,
+            } => self.save_draft(&session, text, caret),
             Action::StartUpload { session, name } => self.start_upload(&session, &name),
             Action::CancelUpload { tag } => self.cancel_upload(tag),
             Action::Detach { session, id, slot } => self.detach(&session, id.as_deref(), slot),

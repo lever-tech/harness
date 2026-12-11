@@ -242,6 +242,34 @@ impl Coordinator {
         self.submitted = true;
     }
 
+    /// Keeps what is typed in `session` and not sent as the session's draft,
+    /// beside the session's log, so that a page that goes does not take it.
+    /// The owner keeps the last writer's, so another connection's draft is
+    /// never refused here: what this page does not take back is said by the
+    /// draft it is told of later.
+    pub(super) fn save_draft(&mut self, session: &str, text: String, caret: usize) {
+        // Nothing is sent over a connection that is not there: the page holds
+        // the text, and saves it when one is.
+        if self.connection != Connection::Online {
+            return;
+        }
+        if text.len() > PROMPT_LIMIT {
+            self.notice = Some("not saved: the draft is longer than a prompt may be".into());
+            return;
+        }
+
+        self.saved = self.saved.saturating_add(1);
+        self.tag = self.tag.saturating_add(1);
+        let (revision, tag) = (self.saved, self.tag);
+        self.send(Up::Draft {
+            tag,
+            session: session.to_owned(),
+            caret: bytes_at(&text, caret),
+            text,
+            revision,
+        });
+    }
+
     /// Sends the unresolved prompt again, under the key it already has.
     pub(super) fn retry(&mut self) {
         if !self.ready() {
@@ -521,4 +549,29 @@ impl Coordinator {
         });
         true
     }
+}
+
+/// The byte a text field's caret is at: a page counts the text in the units
+/// its fields do, and the owner counts bytes.
+pub(super) fn bytes_at(text: &str, at: usize) -> usize {
+    let mut units = 0;
+
+    for (index, ch) in text.char_indices() {
+        if units >= at {
+            return index;
+        }
+        units += ch.len_utf16();
+    }
+
+    text.len()
+}
+
+/// The place in the units a text field counts that the byte `at` is at.
+pub(super) fn page_at(text: &str, at: usize) -> usize {
+    let at = at.min(text.len());
+
+    (text.char_indices())
+        .take_while(|(index, _)| *index < at)
+        .map(|(_, ch)| ch.len_utf16())
+        .sum()
 }

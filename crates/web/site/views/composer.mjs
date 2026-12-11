@@ -1,12 +1,10 @@
-// The composer: the draft, what is about it (a prompt in flight, one refused,
-// files, an approval), and one row under it of what the session runs on and
-// the one action that fits now.
+// The composer: the draft, what is about it (a prompt in flight, files, an
+// approval), and one row under it of what the session runs on and the one
+// action that fits now.
 
-import { utf8Length, wellFormed, MAX_VISITED } from '../drafts.mjs';
+import { utf8Length, wellFormed } from '../drafts.mjs';
 import { setText } from './sidebar.mjs';
 
-const NO_SLOT =
-  `${MAX_VISITED} sessions hold drafts. Clear one to write here, in its session or from the ones held here.`;
 const MENTION_MOST = 8;
 
 /** A device whose pointer is a finger: its keyboard is on the screen. */
@@ -34,7 +32,6 @@ export class ComposerView {
     this.parkedDraft = null;
     this.ready = false;
     this.fatal = false;
-    this.noSlot = false;
     this.loadable = [];
     // Whether the profile's files were read at all: read and none is a page
     // that has nothing to mention, which is not the same as not read yet.
@@ -101,7 +98,6 @@ export class ComposerView {
     this.dom.steer.addEventListener('click', () => this.handlers.onSteer());
     this.dom.continue.addEventListener('click', () => this.handlers.onContinue());
     this.dom.retry.addEventListener('click', () => this.handlers.onRetryPrompt());
-    this.dom.dismissRefusal.addEventListener('click', () => this.handlers.onDismissRefusal());
     this.dom.settingsChip.addEventListener('click', () => this.handlers.onSettings());
 
     // A device file arrives two ways: the `+` row, and a drop or a paste of
@@ -295,7 +291,7 @@ export class ComposerView {
     // A prompt waits for its file: the owner is not asked to send what it has
     // not received. And a note too long to send cannot go with a denial.
     const canSend =
-      !asking && !this.fatal && !this.noSlot && this.ready && hasContent && fault === '' && !this.uploading;
+      !asking && !this.fatal && this.ready && hasContent && fault === '' && !this.uploading;
     const denyOk = !asking || fault === '';
     // Typing runs through here on every keystroke, and a stream's frame on
     // every exchange: what the slot offers is written when it changed, so a
@@ -352,7 +348,7 @@ export class ComposerView {
   }
 
   submitDraft() {
-    if (this.activeQuestion || !this.ready || this.noSlot || this.fatal || this.uploading) return;
+    if (this.activeQuestion || !this.ready || this.fatal || this.uploading) return;
 
     const text = this.dom.draft.value;
     const hasContent = text.trim().length > 0 || this.hasAttachments;
@@ -587,7 +583,7 @@ export class ComposerView {
    * Draws the composer for `state`. `opening` is a session being made for the
    * draft written with none selected: until it is, the draft waits.
    */
-  render(state, refusalText, retryLabel, fatal = false, noSlot = false, opening = false, held = []) {
+  render(state, retryLabel, fatal = false, opening = false, held = []) {
     const selected = state?.selected ?? null;
     const online = state?.connection === 'online';
 
@@ -611,7 +607,6 @@ export class ComposerView {
 
     this.activeQuestion = question;
     this.fatal = fatal;
-    this.noSlot = noSlot && !question;
     // With no session, the first send makes one: ready is the owner's
     // connection and no session already being made. A session just made for
     // the draft takes it on its own, files first, so nothing is sent twice.
@@ -629,7 +624,7 @@ export class ComposerView {
     };
 
     // Typing is allowed while the head loads; only an explicit reason locks it.
-    this.dom.draft.readOnly = fatal || !online || this.noSlot;
+    this.dom.draft.readOnly = fatal || !online;
 
     // Park the user's unsent draft while the textarea serves as an optional denial note.
     if (!prevQuestion && question) {
@@ -658,7 +653,7 @@ export class ComposerView {
 
     this.renderContext(state, selected, question);
     this.renderApproval(question, approvalHadFocus, !prevQuestion && question !== null, rest);
-    this.renderNotes(state, selected, refusalText, online);
+    this.renderNotes(state, selected, online);
 
     // The first send of a new session makes it first: the row says so while the
     // owner makes it, so a press that takes a round trip is answered visibly.
@@ -748,8 +743,8 @@ export class ComposerView {
     if (arrived && rest) this.dom.approval.focus({ preventScroll: true });
   }
 
-  /** A prompt in flight, one the owner refused, a fault, and the no-slot reason. */
-  renderNotes(state, selected, refusalText, online) {
+  /** A prompt in flight, and a fault. */
+  renderNotes(state, selected, online) {
     const fault = selected ? state.fault ?? '' : '';
 
     this.dom.fault.hidden = fault === '';
@@ -764,13 +759,7 @@ export class ComposerView {
       this.dom.retry.hidden = !pending.uncertain || !online;
     }
 
-    this.dom.refused.hidden = !refusalText;
-    if (refusalText) setText(this.dom.refusedText, refusalText);
 
-    const noSlotText = this.noSlot ? NO_SLOT : '';
-
-    setText(this.dom.draftLimit, noSlotText);
-    this.dom.draftLimit.hidden = noSlotText === '';
   }
 
   /** The files this session holds, and whether one is still arriving. */

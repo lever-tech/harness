@@ -6,8 +6,11 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello};
-use crate::{blocks::name, state::Withdrawn};
+use super::{Connection, Coordinator, Hello, actions::page_at};
+use crate::{
+    blocks::name,
+    state::{DraftOut, Returned},
+};
 use lh_session::{
     client::{EventOutcome, PageOutcome, WantStep},
     protocol::{Down, Event, Loadable, Up},
@@ -124,7 +127,7 @@ impl Coordinator {
 
         // Recover queued prompts of this client (or explicitly withdrawn by
         // this page) before `apply` removes them from `glance.queue`.
-        let mut withdrawn = None;
+        let mut returned = None;
         let mut withdrawn_notice = None;
         let mut settled_withdrawing: Vec<u64> = Vec::new();
         if let Event::Record { seq, record } = &event
@@ -141,9 +144,13 @@ impl Coordinator {
                             self.tray.restore_media(&session, &given.files);
                         }
                         if !given.text.is_empty() {
-                            withdrawn = Some(Withdrawn {
+                            returned = Some(Returned {
                                 session: session.clone(),
                                 text: given.text,
+                                why: match given.manual {
+                                    true => "withdrawn",
+                                    false => "not sent",
+                                },
                             });
                         }
                         withdrawn_notice = Some(if given.manual {
@@ -162,11 +169,60 @@ impl Coordinator {
             }
         }
 
+        // A prompt this page asked to go back to before leaves the
+        // transcript with the rewind, and is the person's to send again: it
+        // is given back the moment the session went back, not before.
+        let went_back = match &event {
+            Event::Record { record, .. } => match **record {
+                Record::Rewind { to } => Some(to),
+                _ => None,
+            },
+            Event::Head { catchup, .. } => catchup.iter().find_map(|record| match **record {
+                Record::Rewind { to } => Some(to),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some(to) = went_back
+            && self
+                .rewinding
+                .as_ref()
+                .is_some_and(|(asked, at, _)| asked == &session && *at == to)
+            && let Some((_, _, text)) = self.rewinding.take()
+            && !text.is_empty()
+        {
+            returned = Some(Returned {
+                session: session.clone(),
+                text,
+                why: "rewound",
+            });
+        }
+
         let recorded = if is_selected {
             page::recorded(&hot.mirror, &event)
         } else {
             Vec::new()
         };
+
+        // The draft another connection saved: told to the page for the
+        // session it shows, which takes it only where nothing of its own is
+        // unsaved. This page's own save is its own echo, and no news.
+        if let Event::Draft {
+            text,
+            caret,
+            revision,
+            by,
+        } = &event
+            && is_selected
+            && Some(by.as_str()) != client
+        {
+            self.draft = Some(DraftOut {
+                session: session.clone(),
+                text: text.clone(),
+                caret: page_at(text, *caret),
+            });
+            let _ = revision;
+        }
 
         // The page keeps no status clock: `now_ms` is 0.
         let had_pending = hot.mirror.pending().is_some();
@@ -201,8 +257,8 @@ impl Coordinator {
             }
         }
 
-        if let Some(withdrawn) = withdrawn {
-            self.withdrawn = Some(withdrawn);
+        if let Some(returned) = returned {
+            self.returned = Some(returned);
         }
         if let Some(notice) = withdrawn_notice {
             self.notice = Some(if is_selected {
