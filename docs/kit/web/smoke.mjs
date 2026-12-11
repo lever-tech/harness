@@ -4,8 +4,8 @@ import { once, setMaxListeners } from 'node:events';
 import { watch } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
 
 // Runs a local fake provider, a scratch daemon and an isolated browser.
 const [binary, chromium] = process.argv.slice(2);
@@ -788,6 +788,10 @@ async function checkAppearance(page) {
   await page.js(`[...document.querySelectorAll('#palette-list .palette-item')]
     .find(item => item.querySelector('.name').textContent === 'layout').click()`);
   await page.wait(`document.getElementById('palette-heading').textContent === 'layout'`);
+  // The pointer walks the page too: resting where a row of the new list now
+  // stands, it would show that row and take the walk back. It is parked off
+  // the list, so what the page shows is the caret's.
+  await page.pointer('mouseMoved', 8, 8);
   await page.press('ArrowDown', 0, 'ArrowDown');
   await page.wait(`document.documentElement.dataset.layout === 'bento'`);
   assert.equal(await page.js(`document.documentElement.dataset.layout`), 'bento',
@@ -817,6 +821,8 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await desktop.wait(online);
   assert.equal(await desktop.js(visible('connection')), false);
   assert.equal(await desktop.js(visible('empty')), true, 'a page with nothing open shows the mark');
+  assert.equal(await desktop.js(`document.getElementById('app').dataset.empty`), 'true',
+    'and the page says so, which is what the pane and the mark are drawn from');
   assert.equal(await desktop.js(visible('draft')), true, 'and the composer, where a new session starts');
   assert.equal(await desktop.js(newSessionCurrent), true, 'the new-session row is the one on screen');
   assert.deepEqual(await desktop.js(`(() => {
@@ -855,6 +861,18 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await desktop.wait(enable('send'));
   await desktop.click('#send');
   await desktop.wait(contains('blocks', 'First fixture chunk.'));
+  // A session that has said something draws a block and keeps its pane: the
+  // mark and a conversation are never both the page, and a pane that says it
+  // is empty under a caret takes the caret with it.
+  assert.deepEqual(await desktop.js(`(() => {
+    const blocks = document.querySelectorAll('#blocks .block').length;
+    return {
+      empty: document.getElementById('app').dataset.empty,
+      drawn: blocks > 0,
+      pane: document.getElementById('transcript').checkVisibility(),
+    };
+  })()`), {empty: 'false', drawn: true, pane: true},
+  'a session that has said something is no mark, and its pane is the page');
   await checkComposer(desktop);
   await checkComposerFrame(desktop);
   await checkMarkdown(desktop);
@@ -1017,19 +1035,32 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
     const call = document.querySelector('.block[data-kind="call"][data-active="true"]');
     const moving = [...document.querySelectorAll('[data-motion]')];
     const mark = moving.length === 1 ? moving[0] : null;
-    const rail = mark === null ? null : getComputedStyle(mark.querySelector(':scope > details > summary'), '::after');
+    const head = mark === null ? null : mark.querySelector(':scope > details > summary .head');
     return {
       one: moving.length,
       at: mark !== null && (mark === call || mark.contains(call)),
       motion: mark?.dataset.motion ?? null,
-      animated: rail !== null && rail.animationName !== 'none',
+      animated: head !== null && getComputedStyle(head).animationName === 'shine',
       still: [...document.querySelectorAll('#sidebar *')].every(node => {
         const css = getComputedStyle(node);
         return css.animationName === 'none' && css.transitionDuration === '0s';
       }),
     };
-  })()`), {one: 1, at: true, motion: 'rail', animated: true, still: true},
-  'the call in flight is the one thing that moves, and nothing in the sidebar does');
+  })()`), {one: 1, at: true, motion: 'shine', animated: true, still: true},
+  'the call in flight shines on its head, and nothing in the sidebar moves');
+
+  // A person who asked for no motion gets the same row standing still: the
+  // window that would cross it is gone, and its words keep the colour they
+  // rest in rather than the transparent one a frozen shine leaves.
+  await mobile.media([{name:'prefers-reduced-motion', value:'reduce'}]);
+  assert.deepEqual(await mobile.js(`(() => {
+    const mark = document.querySelector('[data-motion]');
+    const head = mark.querySelector(':scope > details > summary .head');
+    const css = getComputedStyle(head);
+    return {motion: mark.dataset.motion, animation: css.animationName, ink: css.color !== 'rgba(0, 0, 0, 0)'};
+  })()`), {motion: 'shine', animation: 'none', ink: true},
+  'with motion off the work in flight stands still, in the colour it rests in');
+  await mobile.media([]);
   await mobile.js(`(() => {
     const transcript = document.getElementById('transcript');
     transcript.scrollTop = 80;
@@ -1133,15 +1164,33 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
   await mobile.wait(contains('blocks', 'cancelled'));
   await mobile.wait('document.getElementById("stop").hidden && document.getElementById("phase").hidden');
   assert.equal(requests(),4);
-  await checkDraftBounds(mobile);
-  await checkLocalRecovery(mobile, owner);
+  await checkDraftLimit(mobile);
+
+  // A list with more than one way back in it for what follows: each session
+  // here is a prompt the fixture answers.
+  for (let index = 0; index < 15; index += 1) {
+    await mobile.click('#back');
+    await createSession(mobile);
+    await fill(mobile, 'draft', 'Seed ' + index);
+    await mobile.wait(enable('send'));
+    await mobile.click('#send');
+    await mobile.wait(contains('blocks', 'Seed reply.'));
+  }
+  const seeded = await mobile.js(`document.querySelectorAll(${JSON.stringify(roster)}).length`);
+  assert.equal(seeded, 17, 'seventeen sessions are a list to step through');
+
+  await checkLocalRecovery(mobile, owner, viaProxy);
   await mobile.close();
   assert.equal(requests(),19);
 
   return {first};
 }
 
-async function checkDraftBounds(page) {
+// One draft is one prompt: what the field takes, what an edit past it does,
+// and what a paste the draft cannot hold does — refused before the browser
+// can cut it somewhere in the middle, with the draft and the caret as they
+// were. The limit is the prompt's, in bytes, and the owner states it.
+async function checkDraftLimit(page) {
   const size = await page.js('document.getElementById("draft").maxLength');
   assert.equal(size, 256 * 1024);
   const exact = '😀'.repeat(size / 4);
@@ -1179,50 +1228,18 @@ async function checkDraftBounds(page) {
     'an accepted paste is the browser\'s to insert, not the page\'s');
   await fill(page, 'draft', '');
 
-  // Seed saved sessions so the roster remains a way back to every draft.
-  for (let index = 0; index < 15; index += 1) {
-    await page.click('#back');
-    await createSession(page);
-    await fill(page, 'draft', 'Seed ' + index);
-    await page.wait(enable('send'));
-    await page.click('#send');
-    await page.wait(contains('blocks', 'Seed reply.'));
-  }
-  const ids = await page.js(`Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session)`);
-  assert.equal(ids.length, 17);
-  const choose = async id => {
-    await page.click('#back');
-    const selector = `${roster}[data-session=${JSON.stringify(id)}]`;
-    await page.click(selector);
-    await page.wait(`document.querySelector(${JSON.stringify(selector)}).getAttribute('aria-current') === 'true'`);
-  };
-  for (const id of ids.slice(0,16)) {
-    await choose(id);
-    await fill(page, 'draft', 'Unsent ' + id);
-    assert.equal(await page.js('document.getElementById("draft").value'), 'Unsent ' + id);
-  }
-  await choose(ids[16]);
-  await page.wait(contains('draft-limit', '16 sessions hold drafts.'));
-  assert.equal(await page.js('document.getElementById("draft").readOnly'), true);
-  await choose(ids[0]);
-  assert.equal(await page.js('document.getElementById("draft").value'), 'Unsent ' + ids[0]);
-  await fill(page, 'draft', '');
-  await choose(ids[16]);
-  assert.equal(await page.js('document.getElementById("draft").readOnly'), false);
-  await fill(page, 'draft', 'A freed slot');
-  assert.equal(await page.js('document.getElementById("draft").value'), 'A freed slot');
 }
 
-// A session that leaves the list takes its row, not its draft: the text is
-// held in the page under the id it had, and comes back with it. A deleted
-// session has no id to return to, so its text is the person's to copy or
-// discard, and a session nothing was sent to has no row and still a way back.
-async function checkLocalRecovery(page, owner) {
-  const heldText = `document.querySelector('#recovery-items [data-kind="draft"] .held-text')?.textContent ?? null`;
-  const heldSession = `document.querySelector('#recovery-items [data-kind="draft"] .held-session')?.textContent ?? null`;
-  const openShown = `document.querySelectorAll('#recovery-items [data-kind="draft"] button[data-act=open]:not([hidden])').length`;
+// A draft is the owner's, kept beside that session's log: what is typed here
+// is there in another document, and a session put away and brought back has
+// it. A session deleted has no log to come back to, so nothing of it is held,
+// and a session nothing was sent to is not made yet: its text is the page's
+// own, held under the new-session row until its first send makes the session.
+async function checkLocalRecovery(page, owner, viaProxy) {
   const listed = id => `document.querySelector(${JSON.stringify(roster + '[data-session=' + JSON.stringify(id) + ']')})`;
   const ids = await page.js(`Array.from(document.querySelectorAll(${JSON.stringify(roster)}), row => row.dataset.session)`);
+  assert.ok(ids.length >= 2, 'the seeded sessions are the list');
+
   const back = async () => {
     if (await page.js(view('conversation'))) await page.click('#back');
   };
@@ -1231,56 +1248,55 @@ async function checkLocalRecovery(page, owner) {
     await page.click(`${roster}[data-session=${JSON.stringify(id)}]`);
     await page.wait(`${active}?.dataset.session === ${JSON.stringify(id)}`);
   };
-  const seeded = [];
+  const [kept, gone] = ids;
+  const keptName = await page.js(`document.querySelector('#roster .row[data-session="${kept}"] .title').textContent`);
+  const keptDraft = 'a draft the owner keeps';
 
-  for (const id of ids) {
-    await choose(id);
+  // Typed here, kept there: another document of the same session is told the
+  // text without a word of it being typed in it.
+  await choose(kept);
+  await fill(page, 'draft', keptDraft);
+  await choose(gone);
 
-    const value = await page.js('document.getElementById("draft").value');
+  const twin = await viaProxy();
+  await twin.wait(online);
+  await twin.wait(`document.querySelector(${JSON.stringify(roster)})`);
+  await twin.click('#back');
+  await twin.wait(`${view('roster')} && ${visible('sidebar')}`);
+  await twin.click(`${roster}[data-session=${JSON.stringify(kept)}]`);
+  await twin.wait(`document.getElementById('draft').value === ${JSON.stringify(keptDraft)}`);
+  assert.equal(await twin.js(`document.title.includes(${JSON.stringify(keptName)})`), true,
+    'a draft is the session\'s own, and a page that never typed it is told it');
+  await twin.close();
 
-    if (value !== '') seeded.push({ id, value });
-  }
+  // Put away: its row leaves the list and its draft goes with the session,
+  // which the page keeps nothing of: the text comes back from the owner.
+  await choose(kept);
+  await owner('archive', kept);
+  await page.wait(`${view('roster')} && !${listed(kept)}`);
+  assert.equal(await page.js(visible('recovery')), false,
+    'a session put away holds no text of its own: the owner has it');
+  await owner('restore', kept);
+  await page.wait(listed(kept));
+  await choose(kept);
+  await page.wait(`document.getElementById('draft').value === ${JSON.stringify(keptDraft)}`);
 
-  assert.ok(seeded.length >= 2, 'the drafts above are still in their sessions');
-
-  const [kept, gone] = seeded;
-
-  // Put away: out of the list and back with the draft it had, under the name
-  // it was listed by.
-  await choose(kept.id);
-  const keptName = await page.js(`document.querySelector('#roster .row[data-session="${kept.id}"] .title').textContent`);
-  await owner('archive', kept.id);
-  await page.wait(`${view('roster')} && ${visible('recovery')}`);
-  assert.equal(await page.js(heldSession), keptName, 'the held draft says which session it was');
-  assert.equal(await page.js(heldText), kept.value);
-  assert.equal(await page.js(openShown), 0, 'a session the list does not hold is none to open');
-  await owner('restore', kept.id);
-  await page.wait(listed(kept.id));
-  await choose(kept.id);
-  assert.equal(await page.js('document.getElementById("draft").value'), kept.value);
-
-  // Deleted: no id to return to, and the text is still the person's.
-  await choose(gone.id);
-  await owner('delete', gone.id);
-  await page.wait(`${view('roster')} && ${visible('recovery')}`);
-  assert.equal(await page.js(heldText), gone.value);
-  assert.equal(await page.js(openShown), 0);
-  await page.click('#recovery-items [data-kind="draft"] button[data-act=copy]');
-  await page.wait(`/(copied|selected)/i.test(document.getElementById('transport').textContent)`);
-  await page.click('#recovery-items [data-kind="draft"] button[data-act=discard]');
-  await page.wait(`!${visible('recovery')}`);
+  // Deleted: no log to come back to, and nothing held for it.
+  await choose(gone);
+  await fill(page, 'draft', 'a draft a deletion takes with it');
+  await owner('delete', gone);
+  await page.wait(`${view('roster')} && !${listed(gone)}`);
+  assert.equal(await page.js(visible('recovery')), false,
+    'a session deleted takes its draft with it, and no text is held here for it');
 
   // A session nothing was sent to is not made yet: its draft is the
-  // new-session row's, held there and no text to recover.
+  // new-session row's, kept by the page itself, and no text to recover.
   await back();
   await createSession(page);
   await fill(page, 'draft', 'Created but not sent');
   await page.wait(enable('send'));
   await page.click('#back');
   assert.equal(await page.js(visible('recovery')), false, 'a draft for a session not made yet is held by its row');
-  await choose(kept.id);
-  assert.equal(await page.js('document.getElementById("draft").value'), kept.value);
-  await back();
   await createSession(page);
   await page.wait(`document.getElementById('draft').value === 'Created but not sent'`);
   await fill(page, 'draft', '');
@@ -1296,7 +1312,10 @@ let finish;
 let finishCall;
 const held = new Set();
 let nextStream;
-const cutoff = AbortSignal.timeout(35000);
+// What one whole run may take before it is called hung. A desk runs it in
+// about twenty seconds; the bound is the page's, not the machine's, and a
+// loaded one must not be mistaken for a stuck one.
+const cutoff = AbortSignal.timeout(90000);
 setMaxListeners(0, cutoff);
 const bounded = promise => Promise.race([promise, new Promise((_, reject) => {
   if (cutoff.aborted) reject(new Error('smoke deadline'));
@@ -1307,6 +1326,29 @@ const run = (file, args, stdio, env = process.env) => {
   children.push(child);
   return child;
 };
+// What a child of this run said where nothing else reads it — a daemon's
+// complaint, a command's reason for exiting — kept bounded, drained so the
+// pipe never fills, and printed by a run that fails: a one-off exit is then
+// worth what it said rather than its number alone.
+const SAID_MOST = 8 * 1024;
+const said = new Map();
+const heard = (child, streams) => {
+  const kept = [];
+  let bytes = 0;
+  for (const index of streams) {
+    child.stdio[index].setEncoding('utf8');
+    child.stdio[index].on('data', (chunk) => {
+      const room = SAID_MOST - bytes;
+
+      if (room <= 0) return;
+      kept.push(chunk.slice(0, room));
+      bytes += Math.min(chunk.length, room);
+    });
+  }
+  said.set(child, kept);
+  return child;
+};
+const saidBy = child => (said.get(child) ?? []).join('');
 const delta = (delta, finish_reason) => 'data: ' + JSON.stringify({choices:[{index:0,delta,finish_reason}]}) + '\n\n';
 const end = 'data: [DONE]\n\n';
 const listen = async server => {
@@ -1404,10 +1446,10 @@ try {
     check();
   });
   stage = "owner socket";
-  run(resolve(binary), ['daemon', ...common,'--rest','0'], 'ignore', env);
+  heard(run(resolve(binary), ['daemon', ...common,'--rest','0'], ['ignore','pipe','pipe'], env), [1, 2]);
   try { await bounded(ready); } finally { dir.close(); }
   stage = "bridge address";
-  const bridge = run(resolve(binary), ['serve', ...common, '--listen','127.0.0.1:0'], ['ignore','pipe','ignore'], env);
+  const bridge = heard(run(resolve(binary), ['serve', ...common, '--listen','127.0.0.1:0'], ['ignore','pipe','pipe'], env), [1, 2]);
   const outgoing = await bounded(once(bridge.stdout,'data'));
   address = String(outgoing[0]).trim();
   assert(/^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]+\/$/.test(address), 'expected a private loopback address');
@@ -1526,11 +1568,23 @@ try {
       if (reply.exceptionDetails) throw Error((reply.exceptionDetails.exception?.description?.split('\n')[0] || reply.exceptionDetails.text) + ' ' + errors.join('; '));
       return reply.result.value;
     };
+    // A fact the page states is asked for when the page moves, and on a beat
+    // as well: an input's value and the caret's place are stated by nothing
+    // the document observer sees, so a wait on one of them would stand on a
+    // mutation another change happens to bring.
     const wait = async condition => js(`new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { observer.disconnect(); reject(Error(${JSON.stringify('waiting for ' + condition + '; ')} + ['connection','transport','notice'].map(id=>document.getElementById(id)?.textContent).join(' | '))); }, 8000);
-      const check = () => {if (${condition}) { clearTimeout(timer); observer.disconnect(); resolve(true); }};
+      const settle = () => { clearTimeout(timer); clearInterval(beat); observer.disconnect(); };
+      const check = () => {if (${condition}) { settle(); resolve(true); }};
+      const timer = setTimeout(() => {
+        settle();
+        reject(Error(${JSON.stringify('waiting for ' + condition + '; ')} + ['connection','transport','notice'].map(id=>document.getElementById(id)?.textContent).join(' | ')));
+      }, 8000);
+      const beat = setInterval(check, 25);
       const observer = new MutationObserver(check);
       observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
+      // A page that is taken away mid-wait is a promise nobody keeps: the
+      // beat and the observer go with it.
+      addEventListener('pagehide', settle, {once:true});
       check();
     })`);
     await wait('document.readyState !== "loading" && document.querySelector("textarea")');
@@ -1561,19 +1615,22 @@ try {
     // A thumb, for the strip that captures the pointer: the drag it holds is
     // the browser's own touch, and its capture the browser's too.
     const emulate = enabled => call('Emulation.setTouchEmulationEnabled',{enabled,maxTouchPoints:5},sessionId);
+    // What the person's own settings say of the page: prefers-reduced-motion,
+    // as the sheets ask it.
+    const media = features => call('Emulation.setEmulatedMedia',{features},sessionId);
     // The window is the emulated one, so a resize is the device's own metrics.
     const resize = async (width, height) => {
       await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile},sessionId);
       await js('new Promise(settle => requestAnimationFrame(() => requestAnimationFrame(settle)))');
     };
-    return {js,wait,click,press,touch,pointer,resize,emulate,sessionId,type:text=>call('Input.insertText',{text},sessionId),close:()=>call('Target.closeTarget',{targetId})};
+    return {js,wait,click,press,touch,pointer,resize,emulate,media,sessionId,type:text=>call('Input.insertText',{text},sessionId),close:()=>call('Target.closeTarget',{targetId})};
   };
   const {first} = await exercise({
     direct:() => page(address,false), viaProxy:() => page(`http://127.0.0.1:${proxy}/workspace/`,true),
     owner: async (command, id) => {
-      const child = run(resolve(binary), [command, ...common, id], 'ignore', env);
+      const child = heard(run(resolve(binary), [command, ...common, id], ['ignore','pipe','pipe'], env), [1, 2]);
       const [code] = await once(child, 'exit');
-      assert.equal(code, 0, `${command} ${id} exited ${code}`);
+      assert.equal(code, 0, `${command} ${id} exited ${code}: ${saidBy(child).trim()}`);
     },
     drop:() => {
       assert(held.size > 0);
@@ -1808,8 +1865,8 @@ try {
       off: chip.querySelector('[data-detach]') !== null,
       detach: document.getElementById('draft').value,
     };
-  })()`), {shown: true, name: 'fixture note.txt', size: '23 B', off: true, detach: ''},
-  'a file picked on the device is a chip with its name, its size and a way off');
+  })()`), {shown: true, name: 'fixture-note.txt', size: '23 B', off: true, detach: ''},
+  'a file picked on the device is a chip with the name it is stored and sent under, its size and a way off');
   await wide.click('#attachments .attachment [data-detach]');
   await wide.wait(`document.querySelectorAll('#attachments .attachment').length === 0`);
   assert.equal(await wide.js(`document.getElementById('attachments').hidden`), true,
@@ -1933,6 +1990,13 @@ try {
       next: ids[(at + 1) % ids.length]};
   })()`).then(pair => pair.now === pair.next), true, 'Alt+] opens the session after this one');
   await wide.press('[', 1, 'BracketLeft');
+  await wide.wait(`${active}?.dataset.session === ${JSON.stringify(before)}`);
+
+  // The terminal's two chords for that step are the page's as well: one hand
+  // moving between the two clients keeps what it learned in either.
+  await wide.press('.', 1, 'Period');
+  await wide.wait(`${active}?.dataset.session !== ${JSON.stringify(before)}`);
+  await wide.press(',', 1, 'Comma');
   await wide.wait(`${active}?.dataset.session === ${JSON.stringify(before)}`);
 
   // Alt+arrow is the same step from anywhere, the composer included: another
@@ -2106,8 +2170,19 @@ try {
   console.log(`Chromium workflow passed; ${count} local provider requests, Wasm ${bytes.byteLength} bytes.`);
 } catch (error) {
   const key = address ? new URL(address).pathname : '';
-  const report = error.message.replaceAll(key || '@__never__@', '[private path]');
-  console.error(stage + ": " + report);
+  // What a run prints is the page's, not the machine it ran on: the address
+  // a room is under, and where the person's own directory is.
+  const redact = text => text
+    .replaceAll(key || '@__never__@', '[private path]')
+    .replaceAll(homedir(), '~');
+  const named = child => [basename(child.spawnargs[0]), ...child.spawnargs.slice(1, 3)].join(' ');
+
+  console.error(stage + ": " + redact(error.message));
+  for (const [child, kept] of said) {
+    const text = redact(kept.join('')).trim();
+
+    if (text !== '') console.error(`${named(child)}: ${text}`);
+  }
   process.exitCode = 1;
 } finally {
   for (const socket of held) socket.destroy();
@@ -2117,5 +2192,8 @@ try {
   const hard = setTimeout(() => { for (const child of children) child.kill('SIGKILL'); }, 1500);
   await Promise.all(ends);
   clearTimeout(hard);
-  await fs.rm(root,{force:true,recursive:true});
+  // A browser still writing its profile as it dies can leave a directory the
+  // sweep finds not empty yet: the scratch tree is the sweep's, not the
+  // browser's last word.
+  await fs.rm(root,{force:true,recursive:true,maxRetries:10,retryDelay:100});
 }
