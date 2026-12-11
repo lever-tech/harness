@@ -505,9 +505,9 @@ impl Link {
     }
 }
 
-/// Ends this run's own work, never another's: the prompt it sent is taken
-/// back where the session still holds it waiting, and the turn that took it is
-/// ended where it went on. Whether anything is left to wait for.
+/// Ends this run's own work, never another's: a prompt no turn has taken is
+/// taken back, and only the turn that took it is stopped, with the agents it
+/// began. Whether anything is left to wait for.
 fn stop(connection: &mut Connection, session: &str, mine: &mut Mine) -> Result<bool> {
     let Some(id) = mine.id else {
         // The session has not said where the prompt went, so it is still this
@@ -515,11 +515,19 @@ fn stop(connection: &mut Connection, session: &str, mine: &mut Mine) -> Result<b
         // nothing of its own to end.
         return Ok(mine.text.is_some());
     };
+    let session = session.to_owned();
 
-    connection.send(&Up::Withdraw {
-        session: session.to_owned(),
-        inputs: vec![id],
-    })?;
+    if mine.taken() {
+        connection.send(&Up::Stop {
+            session,
+            children: true,
+        })?;
+    } else {
+        connection.send(&Up::Withdraw {
+            session,
+            inputs: vec![id],
+        })?;
+    }
     mine.told = Some(mine.generation);
 
     Ok(true)
