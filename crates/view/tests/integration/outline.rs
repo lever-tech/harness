@@ -13,7 +13,7 @@ struct Text {
 impl Content<u32> for Text {
     type Line = String;
 
-    fn head(&self, key: &u32, width: usize) -> Vec<String> {
+    fn head(&self, key: &u32, width: usize, _mover: bool) -> Vec<String> {
         self.asked.set(self.asked.get() + 1);
         self.room.set(width);
         self.lines[key]
@@ -660,7 +660,7 @@ fn showing_an_exact_width_plain_block_at_the_bottom_does_not_rewrap() {
     impl Content<u8> for ExactWidth {
         type Line = Line;
 
-        fn head(&self, key: &u8, width: usize) -> Vec<Line> {
+        fn head(&self, key: &u8, width: usize, _mover: bool) -> Vec<Line> {
             let text = match key {
                 2 => "abcdefghij",
                 1 => "first",
@@ -720,7 +720,7 @@ fn revealing_with_tail_space_keeps_the_head_of_a_tall_final_block_visible() {
     impl Content<u8> for Tall {
         type Line = Line;
 
-        fn head(&self, key: &u8, _: usize) -> Vec<Line> {
+        fn head(&self, key: &u8, _: usize, _mover: bool) -> Vec<Line> {
             match key {
                 1 => vec![Line::new(Style::Text, "first")],
                 2 => (0..4)

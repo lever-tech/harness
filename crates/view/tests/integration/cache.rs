@@ -73,7 +73,7 @@ impl Content<u8> for Counted {
     type Line = String;
 
     /// Count header layouts and expose which environment revision was used.
-    fn head(&self, key: &u8, _: usize) -> Vec<String> {
+    fn head(&self, key: &u8, _: usize, _mover: bool) -> Vec<String> {
         self.heads.set(self.heads.get() + 1);
         vec![format!("{key} head {}", self.revision.get())]
     }

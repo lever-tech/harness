@@ -595,7 +595,7 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
         let lines = Lines::new(&mirror, &env);
 
         for width in [0, 1, 2, 5, 12, 24, 40, 80] {
-            let head = lines.head(&key, width);
+            let head = lines.head(&key, width, true);
             assert_eq!(head.len(), 1, "width {width} produced {} rows", head.len());
             assert!(
                 columns(&head[0].text()) <= width,
@@ -616,7 +616,7 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
         tool_result(json!({"status": "exited", "exit_code": 1, "elapsed_ms": 200})),
     ]);
     let agent_lines = Lines::new(&agent_mirror, &env);
-    let head = words(agent_lines.head(&key, 48));
+    let head = words(agent_lines.head(&key, 48, true));
     assert_eq!(head.len(), 1);
     assert!(head[0].starts_with("review: first line second line "));
     assert!(head[0].ends_with("failed · 0.2s"));
@@ -639,7 +639,7 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
         ),
         tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
     ]);
-    let wait_head = words(Lines::new(&wait_mirror, &env).head(&key, 40));
+    let wait_head = words(Lines::new(&wait_mirror, &env).head(&key, 40, true));
     assert_eq!(wait_head, ["wait for review · timeout 30s       0.2s"]);
 
     // Narrow terminals clip facts onto the same row instead of spilling onto a second row.
@@ -648,7 +648,7 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
         call("shell", json!({"command": "ls"})),
         tool_result(json!({"status": "interrupted"})),
     ]);
-    let narrow_head = words(Lines::new(&narrow_mirror, &env).head(&key, 12));
+    let narrow_head = words(Lines::new(&narrow_mirror, &env).head(&key, 12, true));
     assert_eq!(narrow_head, ["ls interrupt"]);
 }
 
@@ -661,7 +661,7 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call");
-    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call"]);
+    assert_eq!(words(lines.head(&Key::Calling, 40, true)), ["call"]);
 
     let unnamed_stamp = stamp_at(&mirror, Key::Calling, 0).unwrap();
 
@@ -676,7 +676,7 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
 
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call · shell");
-    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell"]);
+    assert_eq!(words(lines.head(&Key::Calling, 40, true)), ["call · shell"]);
 
     mirror.apply(
         Event::Live(Live::Delta(Delta::Call(Some("mcp".into())))),
@@ -689,7 +689,10 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
 
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Calling), "call · shell, mcp");
-    assert_eq!(words(lines.head(&Key::Calling, 40)), ["call · shell, mcp"]);
+    assert_eq!(
+        words(lines.head(&Key::Calling, 40, true)),
+        ["call · shell, mcp"]
+    );
 
     // Zoom::Story folds Key::Calling into the closed Work group; Steps/All keep it open.
     assert_eq!(
@@ -784,7 +787,7 @@ fn arriving_steps_fold_counts_and_shine_after_work_and_edit() {
 
     let work = node(2, Part::Work(1));
     let lines = Lines::new(&after_work, &env);
-    assert_eq!(words(lines.head(&work, 40)), ["3 calls"]);
+    assert_eq!(words(lines.head(&work, 40, true)), ["3 calls"]);
 
     // After an Edit (compaction), Zoom::Story groups [Edit, Calling] into Key::Between(edit)
     // with the arriving count and shine, while Edit itself stays still in Zoom::Steps.
@@ -819,7 +822,10 @@ fn arriving_steps_fold_counts_and_shine_after_work_and_edit() {
     let lines = Lines::new(&after_edit, &env);
     assert!(!lines.active(&Key::Node(edit_id)));
     assert!(lines.active(&between));
-    assert_eq!(words(lines.head(&between, 40)), ["1 call · 1 compaction"]);
+    assert_eq!(
+        words(lines.head(&between, 40, true)),
+        ["1 call · 1 compaction"]
+    );
 
     let story_stamp = |now_ms| {
         let whole = page::Shown::whole(&after_edit);
@@ -846,14 +852,20 @@ fn live_thinking_switches_label_to_thought_when_thinking_stops() {
     // Without active Thinking phase, label is "thought" and nothing shines.
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Thinking), "thought · hm");
-    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thought · hm"]);
+    assert_eq!(
+        words(lines.head(&Key::Thinking, 40, true)),
+        ["thought · hm"]
+    );
 
     // During Phase::Thinking, label is "thinking" and its row shines.
     mirror.apply(phase_status(Phase::Thinking), None, 0, 0);
     let active_stamp = stamp_at(&mirror, Key::Thinking, 0).unwrap();
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Thinking), "thinking · hm");
-    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thinking · hm"]);
+    assert_eq!(
+        words(lines.head(&Key::Thinking, 40, true)),
+        ["thinking · hm"]
+    );
 
     // Once phase moves to Generating, label flips back to "thought" and stamp updates.
     mirror.apply(phase_status(Phase::Generating), None, 0, 0);
@@ -861,7 +873,10 @@ fn live_thinking_switches_label_to_thought_when_thinking_stops() {
     assert_ne!(settled_stamp, active_stamp);
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Thinking), "thought · hm");
-    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thought · hm"]);
+    assert_eq!(
+        words(lines.head(&Key::Thinking, 40, true)),
+        ["thought · hm"]
+    );
 }
 
 #[test]
@@ -872,7 +887,7 @@ fn wrapped_markdown_lists_use_hanging_indent() {
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
-    let rendered = words(lines.head(&node(1, Part::Text), 14));
+    let rendered = words(lines.head(&node(1, Part::Text), 14, true));
 
     assert_eq!(
         rendered,
@@ -908,7 +923,7 @@ fn streaming_calling_row_stays_single_line_at_narrow_width_and_collapses_newline
 
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
-    let narrow = lines.head(&Key::Calling, 12);
+    let narrow = lines.head(&Key::Calling, 12, true);
     assert_eq!(narrow.len(), 1, "{narrow:?}");
     assert!(
         !narrow[0].text().contains('\n'),
@@ -916,7 +931,7 @@ fn streaming_calling_row_stays_single_line_at_narrow_width_and_collapses_newline
         narrow[0].text()
     );
 
-    let wide = words(lines.head(&Key::Calling, 80));
+    let wide = words(lines.head(&Key::Calling, 80, true));
     assert_eq!(wide.len(), 1);
     assert!(
         wide[0].starts_with("call · first tool, second_very_long_tool_name"),
@@ -1037,7 +1052,7 @@ fn folded_tool_call_with_long_command_and_long_error_preserves_error_on_single_r
     let key = node(1, Part::Call(0));
 
     for width in [80usize, 40, 12, 6, 4, 1] {
-        let head = lines.head(&key, width);
+        let head = lines.head(&key, width, true);
         assert_eq!(head.len(), 1, "width {width}: folded call took >1 row");
         let text = head[0].text();
         assert!(

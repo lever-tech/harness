@@ -15,7 +15,7 @@ impl Content<u8> for Words {
     type Line = Line;
 
     /// Give every block two head rows so continuation gutters are visible.
-    fn head(&self, key: &u8, _: usize) -> Vec<Line> {
+    fn head(&self, key: &u8, _: usize, _mover: bool) -> Vec<Line> {
         vec![
             Line::new(Style::Text, &format!("item {key}")),
             Line::new(Style::Code, "continued"),
@@ -34,7 +34,7 @@ struct Papered;
 impl Content<u8> for Papered {
     type Line = Line;
 
-    fn head(&self, _: &u8, _: usize) -> Vec<Line> {
+    fn head(&self, _: &u8, _: usize, _mover: bool) -> Vec<Line> {
         vec![Line::new(Style::Prompt, "asked").on(Some(Style::Paper))]
     }
 
@@ -142,7 +142,7 @@ struct Wrapped;
 impl Content<u8> for Wrapped {
     type Line = Line;
 
-    fn head(&self, _: &u8, width: usize) -> Vec<Line> {
+    fn head(&self, _: &u8, width: usize, _mover: bool) -> Vec<Line> {
         Line::new(Style::Text, "abcdefghij")
             .wrap(width)
             .into_iter()
@@ -203,7 +203,7 @@ struct Sourced;
 impl Content<u8> for Sourced {
     type Line = Line;
 
-    fn head(&self, _key: &u8, _width: usize) -> Vec<Line> {
+    fn head(&self, _key: &u8, _width: usize, _mover: bool) -> Vec<Line> {
         vec![Line::new(Style::Text, "sourced").own(0)]
     }
 

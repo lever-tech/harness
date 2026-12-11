@@ -331,7 +331,7 @@ impl<'a> Lines<'a> {
 
     /// What a block shows of work still going: a call the log let run and a
     /// tool owes its result, the reply still arriving, and whatever list
-    /// holds either. Nothing turns once the owner reports no phase.
+    /// holds either. Nothing moves once the owner reports no phase.
     pub fn active(&self, key: &Key) -> bool {
         if !actions_active(self.mirror) {
             return false;
@@ -529,14 +529,22 @@ fn parts(said: &Message) -> (&str, Option<&str>) {
 impl Content<Key> for Lines<'_> {
     type Line = Line;
 
+    /// Whether the block shows work that is not done: its own, or what a
+    /// closed group stands for.
+    fn moving(&self, key: &Key) -> bool {
+        self.active(key)
+    }
+
     /// A block's visible text, clipped or wrapped to the outline's content
     /// width, with the mark of work still going where the block shows it.
-    fn head(&self, key: &Key, width: usize) -> Vec<Line> {
+    fn head(&self, key: &Key, width: usize, mover: bool) -> Vec<Line> {
         let mut lines = self.words(key, width);
 
-        // The mark of work still going is a shine across the block's first
+        // The mark of work still going is a motion across the block's first
         // row: it costs no cell, and the chevron before it stays a chevron.
-        if self.active(key)
+        // Only the one block of a chain the person sees moving wears it.
+        if mover
+            && self.active(key)
             && let Some(first) = lines.first_mut()
         {
             *first = shine::across(first, self.now_ms);
