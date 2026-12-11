@@ -87,7 +87,6 @@ impl Coordinator {
         };
 
         facts.previous = Some(self.previous_listed());
-        facts.loadable = self.loadable_known().then(|| self.loadables().len());
 
         facts
     }
@@ -311,8 +310,6 @@ impl Coordinator {
             (Action::Shell, None) => self.ask_shell(command),
             (Action::Shell, Some(text)) => self.move_shell(command, &session, &text),
 
-            (Action::Load, None) => self.load(command),
-            (Action::Load, Some(name)) => self.insert = Some(format!("@{name} ")),
             (Action::Recall, None) => {
                 let tag = self.tagged("read", |tag| Up::Recall { tag });
                 self.asking = tag.map(|tag| (tag, command));
@@ -554,20 +551,6 @@ impl Coordinator {
         let sure = (what, format!("{session}:{to}!"));
 
         self.ask(command, None, vec![sure]);
-    }
-
-    /// Asks which file of the profile to load, once they are read.
-    pub(super) fn load(&mut self, command: &'static Command) {
-        if let Some(tag) = self.loadable_tag {
-            self.asking = Some((tag, command));
-            return;
-        }
-        let files = self.loadable.iter().map(|file| match file.about.as_str() {
-            "" => (file.name.clone(), file.name.clone()),
-            about => (format!("{} · {about}", file.name), file.name.clone()),
-        });
-        let files = files.collect();
-        self.ask(command, None, files);
     }
 
     /// Asks which of the prompts written before goes into the draft.

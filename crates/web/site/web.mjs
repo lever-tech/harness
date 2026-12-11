@@ -1710,10 +1710,13 @@ document.addEventListener('keydown', (event) => {
 
   const typing = inField(event.target);
 
-  // Alt+[ and Alt+] step through the sessions.
+  // Alt+[ and Alt+] step through the sessions, and so do the terminal's
+  // Alt+, and Alt+.: a browser can type the brackets, and the keys the two
+  // clients share are worth having in both.
   if (event.altKey && !event.ctrlKey && !event.metaKey && !typing) {
-    if (event.key === ']' || event.key === '[') {
-      if (!stepSession(event.key === ']' ? 'next' : 'prev')) return;
+    const forward = event.key === ']' || event.key === '.';
+    if (forward || event.key === '[' || event.key === ',') {
+      if (!stepSession(forward ? 'next' : 'prev')) return;
       event.preventDefault();
       return;
     }

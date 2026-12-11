@@ -538,10 +538,14 @@ fn help_lists_every_key_by_where_it_is_one() {
 
     // The list stands against the foot of the screen, and the key every
     // session begins with is the one against the query, where the cursor
-    // opens: the rest climb away above it.
+    // opens: the rest climb away above it. Every row gives way to the
+    // gutter of the tree, in which the draft's own keys hang.
     let foot = listed(&mut app);
     let first = foot.last().cloned().unwrap();
-    assert!(first.starts_with("enter  ") && first.contains("  send the draft  "));
+    assert!(
+        first.trim_start().starts_with("enter  ") && first.contains("  send the draft  "),
+        "{first:?}"
+    );
     assert!(first.ends_with("  in the draft"));
 
     kind(&mut app, "question deny");
@@ -910,32 +914,14 @@ fn offered(app: &mut App, name: &str) -> bool {
     found
 }
 
-/// `before` and `load` are the two commands whose facts only this client
-/// keeps: a session it left behind, and the profile's files once read.
+/// `before` is the one command whose fact only this client keeps: the
+/// session it left behind.
 #[test]
-fn before_and_load_are_offered_only_where_the_app_holds_what_they_act_on() {
-    let mut app = app();
-    app.open();
-    let intents = app.handle(head(0), 0);
-    let tag = intents
-        .iter()
-        .find_map(|intent| match intent {
-            Intent::Send(Up::Loadable { tag, .. }) => Some(*tag),
-            _ => None,
-        })
-        .expect("the profile's files are asked for");
-    app.handle(
-        Occurrence::Down(Down::Loadable {
-            tag,
-            files: Vec::new(),
-        }),
-        0,
-    );
+fn before_is_offered_only_where_the_app_holds_the_session_it_left() {
+    let mut app = following();
 
-    // Files read, and the profile has none; and no session was left behind.
-    for name in ["load", "before"] {
-        assert!(!offered(&mut app, name), "{name} is offered");
-    }
+    // No session was left behind.
+    assert!(!offered(&mut app, "before"), "before is offered");
 
     // A session shown and left is one to go back to.
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
@@ -993,7 +979,7 @@ fn a_command_that_cannot_act_is_not_offered() {
     }
 
     // What it can act on stays, so the palette is not simply empty.
-    for name in ["edit", "name", "load", "recall", "new", "zoom"] {
+    for name in ["edit", "name", "recall", "new", "zoom"] {
         assert!(offered(&mut app, name), "{name} is not offered");
     }
 }
@@ -1210,34 +1196,228 @@ fn the_border_says_a_deferred_change_it_shows_and_no_notice_repeats_it() {
     );
 }
 
-#[test]
-fn stats_says_a_bucket_only_where_there_is_more_than_one() {
-    use lh_session::stats::{GroupBy, StatsBucket, StatsReport};
-
-    let bucket = |key: &str| StatsBucket {
+/// One bucket of what the stats rows are of, with what a test names.
+fn spent(key: &str, attempts: u64) -> lh_session::stats::StatsBucket {
+    lh_session::stats::StatsBucket {
         key: key.into(),
-        ..StatsBucket::default()
+        attempts,
+        ok_attempts: attempts,
+        requests: attempts,
+        prompt_tokens: 1_000_000,
+        total_tokens: 1_010_000,
+        cost: Some("$0.25".into()),
+        ..lh_session::stats::StatsBucket::default()
+    }
+}
+
+fn spend_report(buckets: &[&str]) -> lh_session::stats::StatsReport {
+    let summary = spent("total", 3);
+
+    lh_session::stats::StatsReport {
+        group_by: lh_session::stats::GroupBy::Model,
+        range: Some("30d".into()),
+        purpose: None,
+        logs_scanned: 4,
+        skipped_lines: 0,
+        all_time_attempts: summary.attempts,
+        summary,
+        buckets: buckets.iter().map(|key| spent(key, 3)).collect(),
+    }
+}
+
+#[test]
+fn stats_says_what_it_is_of_and_never_how_to_ask() {
+    let mut app = following();
+    app.handle(Occurrence::Stats(Ok(spend_report(&["qwen4"]))), 0);
+
+    // The title is the scope and the grouping; how to ask for them is what
+    // help is for, and does not sit over every reading of the numbers.
+    let screen = text(&mut app);
+    assert!(screen.contains("stats · 30d · model"), "{screen}");
+    assert!(!screen.contains("e.g."), "{screen}");
+}
+
+#[test]
+fn stats_rows_are_short_enough_to_keep_their_aside() {
+    let summary = lh_session::stats::StatsBucket {
+        attempts: 108_844,
+        ok_attempts: 106_000,
+        failed_attempts: 2_844,
+        requests: 106_041,
+        total_tokens: 10_670_000_000,
+        prompt_tokens: 10_560_000_000,
+        completion_tokens: 109_750_000,
+        cache_hit_pct: 98.4,
+        estimated_cost: Some("$160.72".into()),
+        estimated: 104_255,
+        unknown: 7_432,
+        ttft_p50_ms: Some(1_664),
+        avg_decode_tok_s: Some(109.3),
+        tool_calls: 144_610,
+        tool_failures: 285,
+        ..lh_session::stats::StatsBucket::default()
     };
-    let report = |keys: &[&str]| StatsReport {
-        group_by: GroupBy::Model,
-        sessions_scanned: 1,
-        summary: bucket("all"),
-        buckets: keys.iter().map(|key| bucket(key)).collect(),
+    let report = lh_session::stats::StatsReport {
+        group_by: lh_session::stats::GroupBy::Model,
+        range: None,
+        purpose: None,
+        logs_scanned: 1_711,
+        skipped_lines: 0,
+        all_time_attempts: summary.attempts,
+        summary,
+        buckets: Vec::new(),
     };
     let mut app = following();
+    app.handle(Occurrence::Stats(Ok(report)), 0);
 
-    // One bucket repeats the summary: only the four rows above it stand.
-    app.handle(Occurrence::Stats(Ok(report(&["qwen4"]))), 0);
+    let rows = listed(&mut app);
+    let row = |name: &str| {
+        rows.iter()
+            .find(|row| row.starts_with(name))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // A count is short, and the aside it leaves room for is still there.
+    let attempts = row("attempts");
+    assert!(attempts.contains("108.8K"), "{attempts}");
+    assert!(attempts.contains("106,041 requests"), "{attempts}");
+    assert!(!attempts.contains("108844"), "{attempts}");
+    // A price says which class it is in: nobody gave one here, so the money
+    // is the estimate, named as one, with what is known of the rest beside
+    // it. No `≥` stands in for a total that is not one.
+    let cost = row("cost");
+    assert!(cost.contains("est. $160.72"), "{cost}");
+    assert!(cost.contains("104.3K est"), "{cost}");
+    assert!(cost.contains("7.4K unknown"), "{cost}");
+    assert!(!text(&mut app).contains('≥'), "{}", text(&mut app));
+    // A latency is seconds, not milliseconds.
+    assert!(row("latency").contains("1.66s"), "{:?}", row("latency"));
+    // The cache writes say how long the provider keeps them, and the split
+    // has a row of its own so the aside beside it survives.
+    let write = row("write");
+    assert!(write.contains("1h 0"), "{write}");
+    assert!(write.contains("5m 0"), "{write}");
+}
+
+#[test]
+fn a_provider_the_file_no_longer_names_is_a_row_and_a_saving_says_its_class() {
+    let summary = lh_session::stats::StatsBucket {
+        key: "total".into(),
+        attempts: 10,
+        ok_attempts: 10,
+        requests: 10,
+        // Three of them met an endpoint the configuration no longer names,
+        // and nothing priced their money but a local rate.
+        unmapped: 3,
+        cache_hit_pct: 90.0,
+        cache_saved_usd: 1.0,
+        cache_saved: Some("$1.00".into()),
+        estimated_cache_saved_usd: 0.5,
+        estimated_cache_saved: Some("$0.50".into()),
+        ..lh_session::stats::StatsBucket::default()
+    };
+    let report = lh_session::stats::StatsReport {
+        group_by: lh_session::stats::GroupBy::Model,
+        range: None,
+        purpose: None,
+        logs_scanned: 1,
+        skipped_lines: 0,
+        all_time_attempts: summary.attempts,
+        summary,
+        buckets: Vec::new(),
+    };
+    let mut app = following();
+    app.handle(Occurrence::Stats(Ok(report)), 0);
+
+    let rows = listed(&mut app);
+    let row = |name: &str| {
+        rows.iter()
+            .find(|row| row.starts_with(name))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // The row the report and the page already had: a guess is said to be one.
+    let billing = row("billing");
+    assert!(billing.contains("3 attempts"), "{billing}");
+    assert!(billing.contains("provider not in the file"), "{billing}");
+    // A saving nobody priced against is said to be an estimate, and is never
+    // added to the one beside it.
+    let cache = row("cache");
+    assert!(cache.contains("$1.00 · est. $0.50"), "{cache}");
+}
+
+#[test]
+fn a_plan_row_says_what_it_used_and_never_a_dollar() {
+    let summary = lh_session::stats::StatsBucket {
+        key: "total".into(),
+        attempts: 1_350,
+        ok_attempts: 1_350,
+        requests: 1_350,
+        total_tokens: 151_000_000,
+        prompt_tokens: 149_000_000,
+        completion_tokens: 2_000_000,
+        plan_attempts: 1_350,
+        plan_tokens: 151_000_000,
+        ..lh_session::stats::StatsBucket::default()
+    };
+    let report = lh_session::stats::StatsReport {
+        group_by: lh_session::stats::GroupBy::Model,
+        range: None,
+        purpose: None,
+        logs_scanned: 12,
+        skipped_lines: 0,
+        all_time_attempts: summary.attempts,
+        summary,
+        buckets: Vec::new(),
+    };
+    let mut app = following();
+    app.handle(Occurrence::Stats(Ok(report)), 0);
+
+    // A subscription bills by the month: the row says what it used, and the
+    // money it is not billed by the token is said as such, once.
+    let rows = listed(&mut app);
+    let plan = rows
+        .iter()
+        .find(|row| row.starts_with("plan"))
+        .cloned()
+        .unwrap_or_default();
+    assert!(plan.contains("1,350 attempts"), "{plan}");
+    assert!(plan.contains("151.00M"), "{plan}");
+    assert!(plan.contains("not billed per token"), "{plan}");
+    assert!(!text(&mut app).contains('$'), "{}", text(&mut app));
+}
+
+#[test]
+fn nothing_matched_is_one_row_of_what_there_was_to_match() {
+    let mut report = spend_report(&[]);
+    report.summary = spent("total", 0);
+    report.all_time_attempts = 111_036;
+
+    let mut app = following();
+    app.handle(Occurrence::Stats(Ok(report)), 0);
+
+    // The one row: no summary of zeros, and no tools nobody used.
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("no attempts match"), "{rows:?}");
+    assert!(rows[0].contains("111,036 in all time"), "{rows:?}");
+}
+
+#[test]
+fn stats_says_a_bucket_only_where_there_is_more_than_one() {
+    let mut app = following();
+
+    // One bucket repeats the summary: only the rows above it stand.
+    app.handle(Occurrence::Stats(Ok(spend_report(&["qwen4"]))), 0);
     let rows = listed(&mut app);
     assert!(!rows.iter().any(|row| row.starts_with("qwen4")), "{rows:?}");
-    assert!(
-        rows.iter().any(|row| row.starts_with("total spend")),
-        "{rows:?}"
-    );
+    assert!(rows.iter().any(|row| row.starts_with("cost")), "{rows:?}");
     press(&mut app, Key::new(Code::Esc));
 
     // Two buckets say what the summary cannot.
-    app.handle(Occurrence::Stats(Ok(report(&["qwen4", "opus"]))), 0);
+    app.handle(Occurrence::Stats(Ok(spend_report(&["qwen4", "opus"]))), 0);
     let rows = listed(&mut app);
     assert!(rows.iter().any(|row| row.starts_with("qwen4")), "{rows:?}");
     assert!(rows.iter().any(|row| row.starts_with("opus")), "{rows:?}");
@@ -1990,4 +2170,79 @@ fn border_shows_settings_pending_for_unshown_staged_changes() {
     );
     let line = border(&mut custom);
     assert!(line.contains("settings pending"), "{line}");
+}
+
+/// The draft breaks the line with chords no binding may take, so the row that
+/// says how is where help names them; the rest of the draft's chords reach no
+/// command, and stand under one branch of their own, closed.
+#[test]
+fn help_names_the_chords_the_draft_answers_itself() {
+    // A screen tall enough for the list: the branch stands at its top.
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 80, 80).unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    press(&mut app, control('p'));
+    kind(&mut app, "help");
+    enter(&mut app);
+
+    let rows = listed(&mut app);
+    let line = rows
+        .iter()
+        .find(|row| row.contains("break the line"))
+        .unwrap_or_else(|| panic!("the row of the line break is not listed: {rows:?}"));
+
+    for keys in ["shift+enter", "alt+enter", "ctrl+j"] {
+        assert!(line.contains(keys), "{keys} is not on the row: {line:?}");
+    }
+
+    // The chords that reach no command stand under one branch, and the
+    // branch is closed: the list is the commands until it is opened.
+    let branch = rows
+        .iter()
+        .position(|row| row.starts_with("▸ draft keys"))
+        .unwrap_or_else(|| panic!("the branch is not listed: {rows:?}"));
+    assert_eq!(branch, 0, "the branch stands first: {rows:?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("one word back")),
+        "a closed branch lists nothing: {rows:?}"
+    );
+
+    // Opened, it lists the draft's keys, and what each does there.
+    for _ in 0..rows.len() {
+        press(&mut app, Key::new(Code::Up));
+    }
+    press(&mut app, Key::new(Code::Right));
+
+    let rows = listed(&mut app);
+    assert!(rows[0].starts_with("▾ draft keys"), "{:?}", rows[0]);
+
+    for (keys, does) in [
+        ("alt+b", "one word back"),
+        ("backspace", "the character before, gone"),
+        ("ctrl+y", "what the kill took, back"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| key_of(row) == keys && row.contains(does)),
+            "{keys} is not listed: {rows:?}"
+        );
+    }
+
+    // The line-break chords are on the row that says how already, and a
+    // terminal sends Ctrl+H and Ctrl+M as Backspace and Enter: the named
+    // key's row says what those do, so none of them is a row here.
+    for gone in ["alt+enter", "ctrl+j", "ctrl+h", "ctrl+m"] {
+        assert!(
+            !rows.iter().any(|row| key_of(row) == gone),
+            "{gone} is listed: {rows:?}"
+        );
+    }
+}
+
+/// The key a row of help stands under, past the gutter of its tree.
+fn key_of(row: &str) -> &str {
+    let rest = row.trim_start();
+    let end = rest.find("  ").unwrap_or(rest.len());
+
+    &rest[..end]
 }

@@ -106,6 +106,19 @@ pub(super) fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
     }
 }
 
+/// How the file `--config` names, or the person's own, says every provider
+/// bills. A report over logs lives without one: the file is read when it is
+/// there, and a name it no longer holds is unknown rather than guessed. A
+/// file named out loud that cannot be read is an error, not an empty answer.
+pub(super) fn billings(invocation: &Invocation<'_>) -> Result<Billings> {
+    let path = config_path(invocation)?;
+
+    if invocation.get("config").is_none() && !path.try_exists()? {
+        return Ok(Billings::default());
+    }
+    lh_host::config::Config::billings(&path)
+}
+
 /// Validates upfront that an explicit `--config` path exists, even when a
 /// daemon is already listening on the socket.
 fn ensure_explicit_config(explicit: Option<&Path>) -> Result<()> {

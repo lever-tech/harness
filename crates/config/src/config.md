@@ -202,6 +202,14 @@ long session's next prompt you see whether to go on, to `/compact` first
 Measured in November 2026: the ChatGPT endpoint still had a prompt after an
 hour, and not always after an hour and a half.
 
+`lh warm SESSION` (and `/warm`) is the only warm there is: it sends the
+prefix the next turn would send, as that turn sends it, and asks for the
+least answer a provider takes, so that the provider keeps the prefix for
+another `cache_ttl`. There is no automatic warming, and no setting turns it
+on: a warm pays the whole prefix read to keep a cache that the hour-long TTL
+usually keeps anyway, so it is worth it only when a prompt is known to come
+after the provider has let go. Nothing warms a session on its own.
+
 ## Shells
 
 ```yaml
@@ -251,7 +259,7 @@ session began; a record written in the file says what it says, and no more.
   built-in description of a shell applies, which a version brings anew.
 - `timeout_s` is the deadline of a call that names no `timeout`, 0 to 86400 (0 for no limit; default 60)
 - `max_timeout_s` is the longest `timeout` a call may ask for, 0 to 86400 (0 for no limit; default 86400)
-- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost_usd}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512).
+- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost}`, `{cost_usd}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512). `{cost}` is the money as every surface writes it, an estimate named as one (`$0.25 · est. $0.10`); `{cost_usd}` is the exact spend as a bare number with four decimals (`0.0500`), so a template writes its own sign as `${cost_usd}`. Both are empty for a plan, which has no dollars at all, and empty until a response has a price.
   seconds, 60 unless said.
 - `output_bytes` is the output the model reads of a call, 1024 to 1048576,
   32768 unless said.
@@ -609,7 +617,29 @@ says `notify: false`.
 
 ```yaml
 keys:
-  ctrl+n: new
+  alt+c: compact
+```
+
+A sequence is one key or two, `ctrl+s` or `alt+g t`: the first waits a moment
+for the second, and the border of the draft says which keys are waiting until
+it comes or the moment passes. Which commands have two keys, and what reaches
+each, is what the client's help lists under every key.
+
+The draft answers some keys itself, and those are no binding: a bare
+character, which the draft is typed in; a chord of its editor, as `alt+b`
+moves a word and `ctrl+k` kills a line; and the named keys it moves and erases
+with, as `left` and `backspace`. `ctrl+n` goes down a row there, so it is the
+draft's too; `ctrl+p` opens the palette, and the draft gives it up for that.
+`enter` and `tab` are the client's: a file may have them. One that binds a key
+of the draft is refused.
+
+A command name of nothing unbinds the sequence, so that a file may take a key
+away as well as give one:
+
+```yaml
+keys:
+  ctrl+s: ''
+  alt+g t: ''
 ```
 
 A file with no `keys` binds none.

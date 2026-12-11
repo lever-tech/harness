@@ -6,12 +6,14 @@
 use super::{App, Intent, along};
 use crate::{
     command::{Action, Argument, COMMANDS, Command, Focus},
+    composer::{self, Chord},
     menu::{Item, Menu, Reading},
     page,
     settings::Change,
 };
 use lh_core::{argv::Shell, model::Effort, policy::Approval, record::Switch};
 use lh_front::keys::{Code, Key};
+use lh_session::stats::{fmt_age, fmt_count, fmt_ms, fmt_number, fmt_rate};
 use lh_session::{
     history::{Id, Node, Point},
     protocol::Up,
@@ -34,10 +36,9 @@ pub(super) enum StageKind {
         session: String,
         call: String,
     },
-    /// It lists files of a mount to send along with the prompt.
-    Load {
-        inline: bool,
-    },
+    /// It lists files of a mount to send along with the prompt, as `@`
+    /// typed in the draft asks for one.
+    Load,
     /// It lists the sessions, and is kept up to what is known of them.
     Sessions,
     /// It lists the session's lines, from `listed` on: see `search`.
@@ -108,6 +109,73 @@ pub(super) fn item(name: &str, about: &str, aside: String, value: Choice) -> Ite
     }
 }
 
+/// The keys the draft answers itself, as help lists them: what a terminal can
+/// tell apart, since it sends Ctrl+H as Backspace and Ctrl+M as Enter where it
+/// cannot, and the named key's own row says what the key does then.
+fn answers() -> impl Iterator<Item = (Key, Chord)> {
+    (composer::chords().iter())
+        .filter(|(key, _)| !crate::keys::legacy_control_alias(key))
+        .map(|(key, what)| (*key, *what))
+}
+
+/// The draft's keys for what `chord` does, as a binding reads them.
+fn draft(chord: Chord) -> impl Iterator<Item = String> {
+    answers()
+        .filter(move |(_, what)| *what == chord)
+        .map(|(key, _)| crate::keys::name(std::slice::from_ref(&key)))
+}
+
+/// The chords of the draft that reach no command, under one branch: the ones
+/// that break the line are left to the row that says so. Nothing is listed
+/// where the draft answers nothing of its own.
+fn draft_keys() -> Vec<Item<Choice>> {
+    let mut keys = answers()
+        .filter(|(_, what)| *what != Chord::Newline)
+        .peekable();
+
+    if keys.peek().is_none() {
+        return Vec::new();
+    }
+
+    let mut items = vec![item(
+        "draft keys",
+        "the chords the draft answers itself",
+        String::new(),
+        Choice::None,
+    )];
+
+    items.extend(keys.map(|(key, what)| {
+        let name = crate::keys::name(std::slice::from_ref(&key));
+
+        item(&name, about(what), String::new(), Choice::None).at(1)
+    }));
+
+    items
+}
+
+/// What a chord does, in the words help uses for it.
+fn about(chord: Chord) -> &'static str {
+    match chord {
+        Chord::Start => "the start of the line",
+        Chord::End => "the end of the line",
+        Chord::Before => "one character back",
+        Chord::After => "one character forward",
+        Chord::WordBack => "one word back",
+        Chord::WordForward => "one word forward",
+        Chord::Up => "the row above",
+        Chord::Down => "the row below",
+        Chord::EraseBefore => "the character before, gone",
+        Chord::EraseAfter => "the character after, gone",
+        Chord::EraseWordBack => "the word before, gone",
+        Chord::EraseWordAfter => "the word after, gone",
+        Chord::Kill => "the rest of the line, gone",
+        Chord::Yank => "what the kill took, back",
+        Chord::Undo => "one step back",
+        Chord::Redo => "one step forward",
+        Chord::Newline => "the line broken",
+    }
+}
+
 pub(super) fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
     Stage {
         menu: Menu::new(title, items),
@@ -122,10 +190,8 @@ impl App {
     pub(super) fn palette(&self) -> Stage {
         let mut facts = crate::acts::Facts::of(&self.view.mirror, self.listed_profiles());
 
-        // The two facts only this client keeps: the session it left last, and
-        // the files of the profile it has read.
+        // The one fact only this client keeps: the session it left last.
         facts.previous = Some(self.last_shown().is_some());
-        facts.loadable = self.along.read(&self.view.mirror.glance.profile);
         let attached = !self.detach_items().is_empty();
         let named = COMMANDS.iter().filter(|command| {
             let local = command.action != Action::Detach || attached;
@@ -151,9 +217,10 @@ impl App {
     }
 
     /// Every key, by where it is one, and what the status slot has said of
-    /// late. The keys come first: they are what is looked for, and what a
+    /// late. The commands come first: they are what is looked for, and what a
     /// narrow screen must not cut. The notices hang under one branch at the
-    /// foot of the list, closed: they are read when they are asked for.
+    /// foot of the list, and the draft's own chords under another at its top,
+    /// each closed: they are read when they are asked for.
     pub(super) fn help(&self) -> Stage {
         let places = [
             (Focus::Composer, "in the draft"),
@@ -166,7 +233,14 @@ impl App {
 
         for (focus, place) in places {
             for command in COMMANDS {
-                let keys = self.keymap.keys(command, focus);
+                let mut keys = self.keymap.keys(command, focus);
+
+                // The draft breaks the line with chords of its own, which no
+                // binding may take: the row that says how says which, and no
+                // other names them.
+                if focus == Focus::Composer && command.action == Action::Newline {
+                    keys.extend(draft(Chord::Newline));
+                }
 
                 if !keys.is_empty() {
                     let keys = keys.join(" · ");
@@ -175,6 +249,10 @@ impl App {
             }
         }
 
+        // The draft's other chords reach no command, so no row of the table
+        // above has anywhere to say them: one branch at the top of the list
+        // holds them all, closed, and the commands keep the foot.
+        items.extend(draft_keys());
         listed("keys", items)
     }
 
@@ -202,61 +280,143 @@ impl App {
     }
 
     pub(super) fn stats_menu(&self, report: &lh_session::stats::StatsReport) -> Stage {
+        let (about, aside) = (
+            self.money_about(&report.summary),
+            self.money_aside(&report.summary),
+        );
+
         let s = &report.summary;
-        let fmt_ms = |ms: Option<u64>| match ms {
-            None => "-".into(),
-            Some(v) if v >= 1000 => format!("{:.2}s", v as f64 / 1000.0),
-            Some(v) => format!("{v}ms"),
-        };
-        let fmt_rate = |r: Option<f64>| match r {
-            None => "-".into(),
-            Some(v) => format!("{v:.1} t/s"),
+        // What the rows are of: the range and the grouping, never how to ask
+        // for them, which is help's to say.
+        let title = format!("stats · {} · {}", report.scope(), report.group_by.label());
+
+        // Nothing matched is one row, said once, with what there was to
+        // match: a table of zeros would read as a session that spent none.
+        if s.attempts == 0 {
+            return listed(
+                &title,
+                vec![item(
+                    "no attempts match",
+                    &format!("{} in all time", fmt_number(report.all_time_attempts)),
+                    String::new(),
+                    Choice::None,
+                )],
+            );
+        }
+
+        let saved = s.cache_saved.clone().unwrap_or_else(|| "-".into());
+        // A saving on an attempt nobody priced is a local rate's through and
+        // through: it is said to be an estimate and never added to the line
+        // beside it.
+        let saved = match &s.estimated_cache_saved {
+            Some(estimated) => format!("{saved} · est. {estimated}"),
+            None => saved,
         };
         let mut items = vec![
             item(
-                "total spend",
+                "attempts",
                 &format!(
-                    "${:.4} (est. cache saved ${:.4})",
-                    s.cost_usd, s.cache_saved_usd
+                    "{} · {} ok · {} failed · {} retried",
+                    fmt_count(s.attempts),
+                    fmt_count(s.ok_attempts),
+                    fmt_count(s.failed_attempts),
+                    fmt_count(s.retried_attempts)
                 ),
-                format!("{} sessions", s.sessions),
+                lh_session::stats::plural(s.requests, "request", "requests"),
                 Choice::None,
             ),
             item(
                 "tokens",
                 &format!(
-                    "{} in · {} cached ({:.1}%) · {} out · {} reasoning",
-                    s.prompt_tokens,
-                    s.cached_tokens,
-                    s.cache_hit_pct,
-                    s.completion_tokens,
-                    s.reasoning_tokens
+                    "{} in ({} read) · {} out",
+                    fmt_count(s.prompt_tokens),
+                    fmt_count(s.cached_tokens),
+                    fmt_count(s.completion_tokens)
                 ),
-                format!("{} total", s.total_tokens),
+                format!("{} total", fmt_count(s.total_tokens)),
                 Choice::None,
             ),
             item(
-                "latency & speed",
-                &format!(
-                    "TTFT p50 {} / p95 {} · enc {} · dec {}",
-                    fmt_ms(s.ttft_p50_ms),
-                    fmt_ms(s.ttft_p95_ms),
-                    fmt_rate(s.avg_encode_tok_s),
-                    fmt_rate(s.avg_decode_tok_s),
-                ),
+                "write",
+                &format!("{} written", fmt_count(s.cache_write_tokens)),
                 format!(
-                    "{} reqs ({} err, {} retry)",
-                    s.requests, s.failed_requests, s.retried_requests
+                    "1h {} · 5m {}",
+                    fmt_count(s.cache_write_1h_tokens),
+                    fmt_count(s.cache_write_5m_tokens)
                 ),
                 Choice::None,
             ),
+            item("cost", &about, aside, Choice::None),
             item(
-                "tools",
-                &format!("{} calls ({} failed)", s.tool_calls, s.tool_failures),
-                format!("by {}", report.group_by.label()),
+                "cache",
+                &format!("{:.0}% hit · {saved} saved", s.cache_hit_pct),
+                match s.last_miss_age_ms {
+                    Some(age) => format!(
+                        "{} (last {} ago)",
+                        lh_session::stats::plural(s.cache_misses, "miss", "misses"),
+                        fmt_age(age)
+                    ),
+                    None => lh_session::stats::plural(s.cache_misses, "miss", "misses"),
+                },
+                Choice::None,
+            ),
+            item(
+                "latency",
+                &format!(
+                    "ttft p50 {} / p95 {}",
+                    fmt_ms(s.ttft_p50_ms),
+                    fmt_ms(s.ttft_p95_ms)
+                ),
+                format!("dec {} t/s", fmt_rate(s.avg_decode_tok_s)),
                 Choice::None,
             ),
         ];
+
+        // A plan is not billed per token: what it used is said, and nothing
+        // of it is a dollar.
+        if s.plan_attempts > 0 {
+            items.push(item(
+                "plan",
+                &format!(
+                    "{} · {} tokens",
+                    lh_session::stats::plural(s.plan_attempts, "attempt", "attempts"),
+                    fmt_count(s.plan_tokens)
+                ),
+                "not billed per token".into(),
+                Choice::None,
+            ));
+        }
+        // An endpoint the file no longer names is read as metered, which is
+        // only a guess: the row says how much of the money rests on it.
+        if s.unmapped > 0 {
+            items.push(item(
+                "billing",
+                &lh_session::stats::plural(s.unmapped, "attempt", "attempts"),
+                "provider not in the file".into(),
+                Choice::None,
+            ));
+        }
+        // A purpose and a tool call are counted of every attempt or of no
+        // view at all: a view that picks one purpose holds neither.
+        if report.purpose.is_none() {
+            items.push(item(
+                "purpose",
+                &format!(
+                    "reply {} · summary {} · warm {}",
+                    fmt_count(s.reply_attempts),
+                    fmt_count(s.summary_attempts),
+                    fmt_count(s.warm_attempts)
+                ),
+                lh_session::stats::plural(s.logs, "log", "logs"),
+                Choice::None,
+            ));
+            items.push(item(
+                "tools",
+                &lh_session::stats::plural(s.tool_calls, "call", "calls"),
+                format!("{} failed", fmt_count(s.tool_failures)),
+                Choice::None,
+            ));
+        }
         // One bucket is the summary said again: only a split of two or more
         // says something the rows above do not.
         let buckets = match report.buckets.len() > 1 {
@@ -266,17 +426,50 @@ impl App {
         for b in buckets {
             let detail = format!(
                 "{} reqs · {} tok ({:.1}%) · cache {:.1}% · ttft {} · dec {}",
-                b.requests,
-                b.total_tokens,
+                fmt_count(b.requests),
+                fmt_count(b.total_tokens),
                 b.token_share_pct,
                 b.cache_hit_pct,
                 fmt_ms(b.ttft_p50_ms),
                 fmt_rate(b.avg_decode_tok_s),
             );
-            let cost = format!("${:.4} ({:.1}%)", b.cost_usd, b.cost_share_pct);
+            let cost = format!("{} ({:.1}%)", self.money_about(b), b.cost_share_pct);
             items.push(item(&b.key, &detail, cost, Choice::None));
         }
-        listed(&format!("stats · by {}", report.group_by.label()), items)
+        listed(&title, items)
+    }
+
+    /// What the money of a report is, in its row's own words: the exact sum
+    /// the provider gave, an estimate named as one beside it, or `plan` where
+    /// nothing bills by the token.
+    fn money_about(&self, s: &lh_session::stats::StatsBucket) -> String {
+        match (&s.cost, &s.estimated_cost) {
+            (Some(cost), Some(estimated)) => format!("{cost} · est. {estimated}"),
+            (Some(cost), None) => cost.clone(),
+            (None, Some(estimated)) => format!("est. {estimated}"),
+            (None, None) => match s.plan_attempts > 0 {
+                true => "plan".into(),
+                false => "-".into(),
+            },
+        }
+    }
+
+    /// How much of the row the money is: what the provider priced, what a
+    /// local rate had to stand in for, and what nobody priced at all.
+    fn money_aside(&self, s: &lh_session::stats::StatsBucket) -> String {
+        let mut parts = Vec::new();
+        let priced = s.reported + s.included;
+
+        if priced > 0 {
+            parts.push(format!("{} priced", fmt_count(priced)));
+        }
+        if s.estimated > 0 {
+            parts.push(format!("{} est", fmt_count(s.estimated)));
+        }
+        if s.unknown > 0 {
+            parts.push(format!("{} unknown", fmt_count(s.unknown)));
+        }
+        parts.join(" · ")
     }
 
     /// The stage that asks for what `command` needs, if it needs anything.
@@ -293,9 +486,7 @@ impl App {
             (Argument::None, _) => return None,
 
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
-            (Argument::Text, Action::Stats) => {
-                typed("stats · e.g. 7d provider (blank = 30d model)", "")
-            }
+            (Argument::Text, Action::Stats) => typed("stats", ""),
             (Argument::Text, Action::Explain) => {
                 let (session, call) = self.waiting_target()?;
                 let title = match lh_session::approvals::relative_child(&self.view.session, session)
@@ -561,12 +752,10 @@ impl App {
 
         stage.menu.key(key);
 
-        // In an inline `@` mention, Space ends the token and inserts literal
-        // text into the draft; zero-match letters stay open so Backspace can
-        // fix typos in place. Explicit `/load` never auto-ejects.
-        if matches!(stage.kind, StageKind::Load { inline: true })
-            && bound == Key::new(Code::Char(' '))
-        {
+        // In an `@` mention, Space ends the token and inserts literal text
+        // into the draft; zero-match letters stay open so Backspace can fix
+        // typos in place.
+        if matches!(stage.kind, StageKind::Load) && bound == Key::new(Code::Char(' ')) {
             let typed = format!("{}{}", along::SIGIL, stage.menu.query());
 
             self.menus.clear();
@@ -599,6 +788,15 @@ impl App {
         // the text is the choice only when it names nothing listed.
         let chosen = stage.menu.chosen().cloned();
 
+        // A mention that names no file listed is the text it was: `@` and
+        // what was typed after it go into the draft.
+        if matches!(stage.kind, StageKind::Load) && chosen.is_none() {
+            let typed = format!("{}{}", along::SIGIL, stage.menu.query());
+
+            self.menus.clear();
+            return self.write(&typed);
+        }
+
         // A shell runs where any text says, a word of what is listed too: a
         // shell is chosen from the list only while nothing is typed.
         let typed = !stage.menu.query().trim().is_empty();
@@ -619,8 +817,7 @@ impl App {
 
         let text_action = match stage.kind {
             StageKind::Text(action) => Some(action),
-            StageKind::Load { inline: true } => Some(Action::Load),
-            StageKind::Load { inline: false }
+            StageKind::Load
             | StageKind::Explain { .. }
             | StageKind::List
             | StageKind::SlashPalette
@@ -888,13 +1085,6 @@ impl App {
             Action::Attach => self.attach_path(text.unwrap_or_default(), intents),
 
             Action::Stats => intents.push(Intent::Stats(text.unwrap_or_default())),
-
-            // No file is named so: it is text.
-            Action::Load => {
-                let typed = format!("{}{}", along::SIGIL, text.unwrap_or_default());
-
-                self.write(&typed);
-            }
 
             _ => {}
         }

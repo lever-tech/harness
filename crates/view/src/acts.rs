@@ -41,9 +41,6 @@ pub struct Facts {
     /// Whether another session was shown before this one, and is still
     /// listed.
     pub previous: Option<bool>,
-    /// How many files of the profile's mounts can be sent along, where they
-    /// were read.
-    pub loadable: Option<usize>,
 }
 
 impl Facts {
@@ -89,7 +86,6 @@ impl Facts {
                     .any(|node| matches!(node.kind, Kind::Turn(_))),
             ),
             previous: None,
-            loadable: None,
         }
     }
 
@@ -143,7 +139,6 @@ impl Facts {
             // A conversation that has not begun has nothing to edit.
             Action::EditContext => self.conversation.unwrap_or(true),
             Action::Before => self.previous.unwrap_or(true),
-            Action::Load => self.loadable.is_none_or(|files| files > 0),
 
             _ => true,
         }
@@ -196,7 +191,6 @@ mod tests {
             points: Some(false),
             conversation: Some(false),
             previous: Some(false),
-            loadable: Some(0),
         }
     }
 
@@ -305,15 +299,12 @@ mod tests {
     }
 
     #[test]
-    fn before_needs_a_previous_session_and_load_a_file() {
+    fn before_needs_a_previous_session() {
         let mut facts = quiet();
         assert!(!acts(command(Action::Before), &facts));
-        assert!(!acts(command(Action::Load), &facts));
 
         facts.previous = Some(true);
-        facts.loadable = Some(2);
         assert!(acts(command(Action::Before), &facts));
-        assert!(acts(command(Action::Load), &facts));
     }
 
     #[test]
@@ -348,7 +339,6 @@ mod tests {
                     | Action::Review
                     | Action::EditContext
                     | Action::Before
-                    | Action::Load
             );
 
             if !known {
