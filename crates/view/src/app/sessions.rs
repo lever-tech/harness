@@ -17,7 +17,7 @@ use crate::{
     page::{self, Key, lines::Lines},
     roster,
 };
-use lh_core::usage::dollars;
+use lh_core::usage::{Billing, UsageTotal, money_parts};
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     protocol::Up,
@@ -570,12 +570,11 @@ impl App {
         let beneath = format!("{session}/");
         let own = self.briefs.get(session);
         let (mut running, mut agents) = (0, 0);
-        let (mut spent, mut priced) = (0.0, false);
+        let mut spend = Spend::default();
 
         for brief in self.briefs.values() {
             if brief.id == *session || brief.id.starts_with(&beneath) {
-                spent += brief.usage.cost_usd;
-                priced |= brief.usage.priced;
+                spend.add(&brief.usage);
 
                 if brief.id != *session && brief.attention() == Attention::Running {
                     agents += 1;
@@ -587,14 +586,12 @@ impl App {
 
         // The shown session before its brief is heard: what the view holds.
         if own.is_none() {
-            let usage = &self.view.mirror.glance.usage;
-            spent += usage.cost_usd;
-            priced |= usage.priced;
+            spend.add(&self.view.mirror.glance.usage);
         }
 
         let mut said = Vec::new();
-        if priced {
-            said.push((Style::Muted, format!("{} ", dollars(spent))));
+        if let Some(money) = spend.said() {
+            said.push((Style::Muted, format!("{money} ")));
         }
         if let Some(context) = crate::context(&self.view.mirror) {
             said.push((Style::Muted, format!("{context} ")));
@@ -616,5 +613,40 @@ impl App {
             said.push((Style::Muted, format!("{running} running ")));
         }
         said
+    }
+}
+
+/// What a tree of sessions has spent, each under its own billing: a plan's
+/// part is no dollars at all, and an estimate stays named as one.
+#[derive(Default)]
+struct Spend {
+    exact: f64,
+    estimated: f64,
+    exact_count: u64,
+    estimated_count: u64,
+    unknown: u64,
+}
+
+impl Spend {
+    fn add(&mut self, usage: &UsageTotal) {
+        if usage.billing == Billing::Plan {
+            return;
+        }
+        self.exact += usage.cost_usd;
+        self.estimated += usage.estimated_usd;
+        self.exact_count += usage.reported + usage.included;
+        self.estimated_count += usage.estimated;
+        self.unknown += usage.unknown;
+    }
+
+    /// The money in parts, or nothing when nothing in the tree had a price.
+    fn said(&self) -> Option<String> {
+        money_parts(
+            self.exact,
+            self.estimated,
+            self.exact_count,
+            self.estimated_count,
+            self.unknown,
+        )
     }
 }

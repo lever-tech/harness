@@ -44,6 +44,7 @@ use lh_core::{
     status::{Ledger, Phase, Status, Timing},
     time::{Moment, Wall},
     tool::ShellCall,
+    usage::Billing,
     usage::Usage,
     value::{Load, Ref},
 };
@@ -82,6 +83,9 @@ pub struct Config {
     pub compaction: lh_core::compaction::Policy,
     /// Overrides the built-in summary instruction; focus always augments it.
     pub compact_prompt: Option<String>,
+    /// How the provider this profile's model runs on bills: a plan has no
+    /// dollars at all, and a border shows none.
+    pub billing: Billing,
     /// The efforts the profile offers; unset, those its wire takes.
     pub efforts: Option<Vec<Effort>>,
     /// The profile's default effort, when settings carry none.
@@ -558,6 +562,12 @@ impl Machine {
     /// The owner's configured trigger for automatic compaction.
     pub fn compaction_threshold(&self) -> Option<u64> {
         self.config.compact_threshold
+    }
+
+    /// How the provider this session's model runs on bills what it uses: a
+    /// plan has no dollars at all.
+    pub fn billing(&self) -> Billing {
+        self.config.billing
     }
 
     /// When the machine wants a `Tick`.

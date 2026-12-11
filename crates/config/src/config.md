@@ -202,6 +202,14 @@ long session's next prompt you see whether to go on, to `/compact` first
 Measured in November 2026: the ChatGPT endpoint still had a prompt after an
 hour, and not always after an hour and a half.
 
+`lh warm SESSION` (and `/warm`) is the only warm there is: it sends the
+prefix the next turn would send, as that turn sends it, and asks for the
+least answer a provider takes, so that the provider keeps the prefix for
+another `cache_ttl`. There is no automatic warming, and no setting turns it
+on: a warm pays the whole prefix read to keep a cache that the hour-long TTL
+usually keeps anyway, so it is worth it only when a prompt is known to come
+after the provider has let go. Nothing warms a session on its own.
+
 ## Limits
 
 A subscription is not a bill: what a plan allows is spent in windows, and a
@@ -351,7 +359,7 @@ session began; a record written in the file says what it says, and no more.
   built-in description of a shell applies, which a version brings anew.
 - `timeout_s` is the deadline of a call that names no `timeout`, 0 to 86400 (0 for no limit; default 60)
 - `max_timeout_s` is the longest `timeout` a call may ask for, 0 to 86400 (0 for no limit; default 86400)
-- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost_usd}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512).
+- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost}`, `{cost_usd}`, `{limits}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512). `{cost}` is the money as every surface writes it, an estimate named as one (`$0.25 · est. $0.10`); `{cost_usd}` is the exact spend as a bare number with four decimals (`0.0500`), so a template writes its own sign as `${cost_usd}`. Both are empty for a plan, which has no dollars at all, and empty until a response has a price. `{limits}` is the plan's rate windows as the border says them (`5h 37% · 7d 12%`), and empty where the provider says nothing, no reading has come, or every window has reset.
   seconds, 60 unless said.
 - `output_bytes` is the output the model reads of a call, 1024 to 1048576,
   32768 unless said.

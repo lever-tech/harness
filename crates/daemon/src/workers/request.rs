@@ -5,7 +5,7 @@ use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
     model::{CacheTtl, Dialect, Wire},
-    usage::{Cost, Usage},
+    usage::{Billing, Cost, Usage, price},
 };
 use lh_host::{
     auth,
@@ -282,15 +282,27 @@ fn perform(
     let claude = frame.wire == Wire::AnthropicMessages;
     let written = claude.then(|| frame.cache_ttl.unwrap_or_default());
     let rates = config.profile.rates(&frame.model);
+    let billing = config.profile.billing;
     let priced = decoded.usage.zip(rates);
 
-    evidence.cost_usd_estimate = priced
-        .filter(|(usage, _)| !usage.reports_cost())
-        .and_then(|(usage, rates)| usage.estimate(&rates, written));
-
-    // Cold, the prompt is a write only where the provider counts one.
-    evidence.cold_usd_estimate = priced
-        .and_then(|(usage, rates)| cold_estimate(frame.wire, frame.cache_ttl, &usage, &rates));
+    // A price the provider gave is the price: an estimate stands in only
+    // where it gave none, and a plan gives none at all. Nothing is recorded
+    // for a plan, so nothing later reads an estimate of its as spend.
+    match billing {
+        Billing::Plan => {
+            evidence.cost_usd_estimate = None;
+            evidence.cold_usd_estimate = None;
+        }
+        Billing::Metered => {
+            evidence.cost_usd_estimate = priced
+                .filter(|(usage, _)| !price(Some(*usage), None, billing).0.exact())
+                .and_then(|(usage, rates)| usage.estimate(&rates, written));
+            // Cold, the prompt is a write only where the provider counts one.
+            evidence.cold_usd_estimate = priced.and_then(|(usage, rates)| {
+                cold_estimate(frame.wire, frame.cache_ttl, &usage, &rates)
+            });
+        }
+    }
     Ok(())
 }
 

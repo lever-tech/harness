@@ -13,9 +13,12 @@ use lh_config::{
     settings::{self, LIMIT, Profile},
     tree::{Source, Tree},
 };
-use lh_core::argv::{Argv, Shell};
 use lh_core::conversation::PROMPT_LIMIT;
 use lh_core::error::{Error, Result};
+use lh_core::{
+    argv::{Argv, Shell},
+    usage::Billings,
+};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -171,6 +174,16 @@ impl Config {
     pub fn authentication(path: &Path) -> Result<(Option<PathBuf>, bool)> {
         let path = absolute(path)?;
         settings::authentication(&tree(&path)?.0, confined)
+    }
+
+    /// How every provider and model the file at `path` holds bills, keyed by
+    /// the endpoint and the model id a session log keeps: `lh stats` reads
+    /// logs it already has, and can only ask the file what those mean now.
+    pub fn billings(path: &Path) -> Result<Billings> {
+        let path = absolute(path)?;
+        let (tree, _) = tree(&path)?;
+
+        lh_config::billing::billings(&tree).map_err(|error| root_place(error, &path))
     }
 
     /// Every listed profile from `path`, parsing the configuration tree once.

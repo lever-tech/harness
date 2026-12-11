@@ -421,7 +421,7 @@ pub static COMMANDS: &[Command] = &[
     ),
     named(
         "stats",
-        "usage, cost, cache, TTFT, speeds",
+        "usage, cost, cache, TTFT, speeds; then a range and a grouping: 7d provider",
         Action::Stats,
         Argument::Text,
         &[(C, "alt+g s")],

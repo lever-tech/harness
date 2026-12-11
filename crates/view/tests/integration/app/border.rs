@@ -65,12 +65,12 @@ fn named_at(app: &mut App, now_ms: u64) -> Option<Zoom> {
         .find(|level| row.ends_with(level.name()))
 }
 
-/// A brief that spent `usd` on priced responses.
+/// A brief that spent `usd` on responses the provider priced.
 fn paid(id: &str, usd: f64) -> Brief {
     Brief {
         usage: UsageTotal {
             cost_usd: usd,
-            priced: true,
+            reported: 1,
             ..UsageTotal::default()
         },
         ..brief(id, 1)
