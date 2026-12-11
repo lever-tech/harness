@@ -2,7 +2,6 @@
 //! name and version, shells, and MCP servers. It sits at the top of the
 //! scrollable history and stays there as the conversation grows.
 use super::App;
-use lh_core::argv::Shell;
 use lh_front::{
     Line,
     line::{Span, Style},
@@ -50,24 +49,17 @@ impl App {
 
         // The mark stands beside the program (with muted version) and what
         // the session has: its shells' variables and its MCP servers, each
-        // said where it has one. A line that would only read `none` is left
-        // out: it says nothing that can change.
-        let mut lines = vec![title_line(&self.origin.program, !marked)];
-        if let Some(shells) = shells(&mirror.glance.shells, room) {
-            lines.push(Line::new(Style::Muted, &shells));
-        }
-        if let Some(mcp) = mcp(&mirror.glance, room) {
-            lines.push(Line::new(Style::Muted, &mcp));
-        }
+        // said where it has one and said to have none where it has not. The
+        // three rows are the mark's three, whole.
+        let glance = &mirror.glance;
+        let lines = vec![
+            title_line(&self.origin.program, !marked),
+            Line::new(Style::Muted, &shells(glance, room)),
+            Line::new(Style::Muted, &mcp(glance, room)),
+        ];
 
         if !marked {
             return lines.into_iter().map(|line| clip(line, width)).collect();
-        }
-
-        // The mark is three rows tall: a line left out because it would only
-        // read `none` leaves its row's text empty, not the mark short.
-        while lines.len() < MARK.len() {
-            lines.push(Line::default());
         }
 
         let pad = " ".repeat(PAD_X);
@@ -115,18 +107,21 @@ fn title_line(program: &str, small: bool) -> Line {
 
 /// Every shell of the session on one line showing only its variables (`cwd`,
 /// `env`, `stdin`), omitting the verbose launcher command; fits into `width`
-/// with `[N more]` when items overflow. Nothing where the session runs none.
-fn shells(shells: &[Shell], width: usize) -> Option<String> {
+/// with `[N more]` when items overflow, and says `no shells` where the session
+/// runs none.
+fn shells(glance: &Glance, width: usize) -> String {
+    let shells = glance.shells.as_slice();
+
     if shells.is_empty() {
-        return None;
+        return "no shells".into();
     }
 
     if let [only] = shells {
         let vars = crate::shell_vars(only);
         if vars.is_empty() {
-            return Some(only.name.clone());
+            return only.name.clone();
         }
-        return Some(fit_list(&format!("{}: ", only.name), &vars, ", ", width));
+        return fit_list(&format!("{}: ", only.name), &vars, ", ", width);
     }
 
     let parts: Vec<String> = shells
@@ -141,13 +136,13 @@ fn shells(shells: &[Shell], width: usize) -> Option<String> {
         })
         .collect();
 
-    Some(fit_list("", &parts, " · ", width))
+    fit_list("", &parts, " · ", width)
 }
 
 /// The MCP servers the conversation holds, and those turned off; fits into
-/// `width` with `[N more]` when servers overflow. Nothing where it holds
-/// none.
-fn mcp(glance: &Glance, width: usize) -> Option<String> {
+/// `width` with `[N more]` when servers overflow, and says `no mcp` where it
+/// holds none.
+fn mcp(glance: &Glance, width: usize) -> String {
     let held = glance
         .held
         .get("mcp")
@@ -155,7 +150,7 @@ fn mcp(glance: &Glance, width: usize) -> Option<String> {
         .unwrap_or_default();
 
     if held.is_empty() {
-        return None;
+        return "no mcp".into();
     }
 
     let is_off = |name: &&String| glance.off.get("mcp").is_some_and(|off| off.contains(*name));
@@ -163,7 +158,7 @@ fn mcp(glance: &Glance, width: usize) -> Option<String> {
 
     if off.is_empty() {
         let items: Vec<String> = on.into_iter().cloned().collect();
-        return Some(fit_list("mcp: ", &items, ", ", width));
+        return fit_list("mcp: ", &items, ", ", width);
     }
 
     let join = |names: &[&String]| match names {
@@ -176,21 +171,18 @@ fn mcp(glance: &Glance, width: usize) -> Option<String> {
     };
     let full = format!("mcp: {} · off: {}", join(&on), join(&off));
     if columns(&full) <= width {
-        return Some(full);
+        return full;
     }
 
     let mut items: Vec<String> = on.into_iter().cloned().collect();
     items.extend(off.into_iter().map(|name| format!("{name} (off)")));
-    Some(fit_list("mcp: ", &items, ", ", width))
+    fit_list("mcp: ", &items, ", ", width)
 }
 
-/// Joins `items` after `prefix` separated by `sep` within `width` columns,
-/// appending ` [N more]` when trailing items do not fit.
+/// Joins `items`, which no caller leaves empty, after `prefix` separated by
+/// `sep` within `width` columns, appending ` [N more]` when trailing items do
+/// not fit.
 fn fit_list(prefix: &str, items: &[String], sep: &str, width: usize) -> String {
-    if items.is_empty() {
-        return format!("{prefix}none");
-    }
-
     let full = format!("{prefix}{}", items.join(sep));
     if columns(&full) <= width || items.len() == 1 {
         return full;
