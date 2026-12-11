@@ -178,11 +178,14 @@ enum Piece<'a> {
     Value(&'a str),
 }
 
-/// The template with each placeholder's value in it. A placeholder that is
-/// empty takes one separator beside it with it — the first to its right,
-/// else the last to its left — so that a footer never reads `ctx 50% · ` for
-/// want of a plan. A `·` or a `|` the template wrote without a space either
-/// side is its own text, not a separator, and no placeholder spends it.
+/// The template with each placeholder's value in it. Placeholders that are
+/// empty and stand together — nothing between them but spaces and marks — are
+/// one hole: the run spends one separator, the first to its right or else the
+/// last to its left, and a separator inside the run goes with it, so that a
+/// footer never reads `ctx 50% · ` for want of a plan. A `·` or a `|` the
+/// template wrote without a space either side is its own text, not a
+/// separator, and no placeholder spends it. What the template wrote before
+/// its first word stands: only the end of a footer is closed.
 fn expand_template(template: &str, data: &MeterData<'_>) -> String {
     let turn = data.turn.to_string();
     let calls = data.calls.to_string();
@@ -247,13 +250,42 @@ fn expand_template(template: &str, data: &MeterData<'_>) -> String {
     }
     pieces.push(Piece::Text(rest.to_owned()));
 
-    for index in 0..pieces.len() {
-        let empty = matches!(&pieces[index], Piece::Value(value) if value.is_empty());
-        if !empty {
+    let mut index = 0;
+    while index < pieces.len() {
+        if !matches!(&pieces[index], Piece::Value(value) if value.is_empty()) {
+            index += 1;
+
             continue;
         }
-        pieces[index] = Piece::Text(String::new());
-        take_separator(&mut pieces, index);
+        let start = index;
+        let mut end = index;
+        let mut next = index + 1;
+        // The run reaches as far as one empty stands from the next with
+        // nothing but spaces and marks between them.
+        loop {
+            let mut far = next;
+            while far < pieces.len() && matches!(&pieces[far], Piece::Text(text) if glue(text)) {
+                far += 1;
+            }
+            let joined = far > next
+                && far < pieces.len()
+                && matches!(&pieces[far], Piece::Value(value) if value.is_empty());
+            if !joined {
+                break;
+            }
+            for piece in &mut pieces[next..far] {
+                if let Piece::Text(text) = piece {
+                    text.clear();
+                }
+            }
+            end = far;
+            next = far + 1;
+        }
+        for piece in &mut pieces[start..=end] {
+            *piece = Piece::Text(String::new());
+        }
+        take_separator(&mut pieces, end, start);
+        index = end + 1;
     }
 
     let said: String = pieces
@@ -264,14 +296,21 @@ fn expand_template(template: &str, data: &MeterData<'_>) -> String {
         })
         .collect();
 
-    said.trim().to_owned()
+    said.trim_end().to_owned()
 }
 
-/// Takes what stood beside the empty piece at `index`: the first separator to
-/// its right, else the last to its left, and a space where neither side wrote
-/// one, so that nothing said leaves no double space behind it.
-fn take_separator(pieces: &mut [Piece<'_>], index: usize) {
-    for piece in &mut pieces[index + 1..] {
+/// Whether `text` is nothing a footer says: spaces and marks, which is what
+/// may stand between two placeholders that are one hole.
+fn glue(text: &str) -> bool {
+    text.chars()
+        .all(|ch| ch.is_whitespace() || SEPARATORS.contains(&ch))
+}
+
+/// Takes what stood beside the empty run `start..=end`: the first separator
+/// to its right, else the last to its left, and a space where neither side
+/// wrote one, so that nothing said leaves no double space behind it.
+fn take_separator(pieces: &mut [Piece<'_>], end: usize, start: usize) {
+    for piece in &mut pieces[end + 1..] {
         match piece {
             // A thing said: the empty one is beside it, with nothing between.
             Piece::Value(_) => break,
@@ -285,7 +324,7 @@ fn take_separator(pieces: &mut [Piece<'_>], index: usize) {
             }
         }
     }
-    for piece in pieces[..index].iter_mut().rev() {
+    for piece in pieces[..start].iter_mut().rev() {
         match piece {
             Piece::Value(_) => break,
             Piece::Text(text) if text.is_empty() => continue,
@@ -495,6 +534,36 @@ mod tests {
         assert_eq!(rendered("ctx 50% {limits}", "", "$0.05"), "ctx 50%");
         assert_eq!(rendered("{limits} ctx 50%", "", "$0.05"), "ctx 50%");
         assert_eq!(rendered("{limits}{cost}", "", ""), "");
+    }
+
+    #[test]
+    fn placeholders_that_stand_together_are_one_hole() {
+        let rendered = |template: &str, limits: &str, cost: &str| {
+            expand_template(template, &said(limits, cost))
+        };
+
+        // Two empties with nothing between them spend one separator between
+        // the things still said, and not one each: both of the marks beside
+        // the hole are not the hole's to take.
+        assert_eq!(rendered("a · {limits}{cost} · b", "", ""), "a · b");
+        assert_eq!(rendered("a | {limits}{cost} | b", "", ""), "a | b");
+        assert_eq!(rendered("a · {limits}{cost}", "", ""), "a");
+        assert_eq!(rendered("{limits}{cost} · b", "", ""), "b");
+
+        // A mark inside the run goes with it, and the run still spends one.
+        assert_eq!(rendered("a · {limits} · {cost} · b", "", ""), "a · b");
+        assert_eq!(rendered("a · {limits} {cost} · b", "", ""), "a · b");
+    }
+
+    #[test]
+    fn what_the_template_wrote_before_its_first_word_stands() {
+        let rendered = |template: &str| expand_template(template, &said("", "$0.05"));
+
+        // Only the end of a footer is closed: the room a template makes for
+        // itself at the start is the template's, not a hole's.
+        assert_eq!(rendered("  └ {tool}"), "  └ shell");
+        assert_eq!(rendered("\t{tool}"), "\tshell");
+        assert_eq!(rendered("  {tool}: {limits}"), "  shell:");
     }
 
     #[test]

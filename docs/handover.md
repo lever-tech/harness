@@ -216,7 +216,13 @@ at nineteen twentieths in `fault`; below that in `muted`.
   say, or empty (`crates/daemon/src/workers/meter.rs`), and the JSON its
   `command` reads on stdin carries them too. An empty placeholder takes one
   ` · ` or ` | ` beside it with it, so `ctx 50% · {limits}` never ends in a
-  separator; the manual's `meter` line lists the placeholders and the rule.
+  separator; placeholders that stand together are one hole and spend one
+  separator between them, not one each; and what a template wrote before its
+  first word stands. This is a deliberate change to the meter: an empty
+  `{cost}` or `{cost_usd}` — a plan has no dollars, and a meter that runs
+  before a response is priced — now spends a separator of its own too, where
+  before it left `ctx 50% · ` behind. The manual's `meter` line lists the
+  placeholders and the rule.
 - Not done, on purpose: a reading is not kept across a restart of the daemon.
   A session says its plan again from its first request, and a reading that
   outlived its provider is worse than none.
