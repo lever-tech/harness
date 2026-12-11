@@ -47,6 +47,8 @@ mod config_output;
 
 mod sessions;
 
+mod stats;
+
 mod serve;
 
 mod rewind;

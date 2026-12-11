@@ -6,6 +6,7 @@ use crate::model::CacheTtl;
 use crate::record::Attempt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -204,13 +205,6 @@ impl Usage {
 
         cold.estimate(cost, written)
     }
-    /// Whether the reported cost is a price: a provider's zero against
-    /// non-zero tokens is a hole in its accounting, not a free request.
-    pub fn reports_cost(&self) -> bool {
-        self.cost_usd.is_some_and(|cost| {
-            cost != 0.0 || (self.prompt_tokens == 0 && self.completion_tokens == 0)
-        })
-    }
     /// A nonsensical reported cost is discarded, not propagated or guessed.
     /// Cache counts that exceed the prompt total are dropped as inconsistent,
     /// and so is a reasoning count that exceeds the output.
@@ -266,6 +260,100 @@ impl Usage {
         )
     }
 }
+/// How a provider bills a request: by the token, or not at all. A plan counts
+/// what a request used and charges nothing for it, so a provider that says
+/// `cost: 0` on every success is saying so.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    /// Charged by the token: a price is a real one, and a zero against real
+    /// tokens is a hole in the provider's accounting.
+    #[default]
+    Metered,
+    /// Not billed per token: no dollars anywhere, and a reported zero is the
+    /// truth about the request rather than a hole.
+    Plan,
+}
+
+/// What class a response's price falls in. Every response is exactly one of
+/// these, so the four counts add up to the responses counted beside them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Price {
+    /// The provider priced it, above zero.
+    Reported,
+    /// The provider charged nothing for it: an exact zero, never a bound.
+    Included,
+    /// Nobody priced it and local rates did.
+    Estimated,
+    /// Nobody priced it and no rate could: the spend is unknown.
+    Unknown,
+}
+
+impl Price {
+    /// Whether the price is exact: a provider's own figure, zero or not.
+    pub fn exact(self) -> bool {
+        matches!(self, Self::Reported | Self::Included)
+    }
+}
+
+/// How a configuration says each provider and model bills, keyed by what a
+/// session log keeps of them: the endpoint a frame names, and the model id.
+/// A model's own record wins over its provider's, as it does in the file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Billings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    endpoints: BTreeMap<String, Billing>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    models: BTreeMap<String, Billing>,
+}
+
+impl Billings {
+    pub fn endpoint(&mut self, endpoint: &str, billing: Billing) {
+        self.endpoints.insert(endpoint.to_owned(), billing);
+    }
+
+    pub fn model(&mut self, id: &str, billing: Billing) {
+        self.models.insert(id.to_owned(), billing);
+    }
+
+    /// How the provider of a frame bills: by the model it names, else by
+    /// where the request went. Nothing when the file no longer holds either,
+    /// which is what a provider renamed or dropped after the fact leaves.
+    pub fn of(&self, endpoint: &str, model: &str) -> Option<Billing> {
+        self.models
+            .get(model)
+            .or_else(|| self.endpoints.get(endpoint))
+            .copied()
+    }
+}
+
+/// What one response cost, and which class that is. The provider's own price
+/// wins; a zero it reported is exact where its billing says so (a plan, or a
+/// request that spent nothing) and a hole otherwise, where the estimate
+/// recorded with the response stands in. Never a bill.
+pub fn price(usage: Option<Usage>, estimate: Option<f64>, billing: Billing) -> (Price, f64) {
+    let sane = |cost: &f64| cost.is_finite() && (0.0..=1_000_000.0).contains(cost);
+    let estimate = estimate.filter(sane);
+    let Some(usage) = usage.map(Usage::sanitize) else {
+        return match estimate {
+            Some(cost) => (Price::Estimated, cost),
+            None => (Price::Unknown, 0.0),
+        };
+    };
+    let spent = usage.prompt_tokens != 0 || usage.completion_tokens != 0;
+    let estimated = || match estimate {
+        Some(cost) => (Price::Estimated, cost),
+        None => (Price::Unknown, 0.0),
+    };
+
+    match usage.cost_usd.filter(sane) {
+        Some(cost) if cost != 0.0 => (Price::Reported, cost),
+        Some(_) if billing == Billing::Plan || !spent => (Price::Included, 0.0),
+        _ => estimated(),
+    }
+}
+
 /// The shortest span a measured rate may cover. A shorter one is a burst: the
 /// stream arrived at once, so its timing says nothing about the model.
 const MEASURED_MIN_MS: u64 = 1000;
@@ -342,15 +430,22 @@ pub struct UsageTotal {
     /// sums did not overflow. A failure makes it false unless it is a cancel
     /// that reported its usage.
     pub complete: bool,
-    /// Sum of the costs of the responses that had one: the provider's, else
-    /// the estimate recorded with it.
+    /// How the provider bills what this total counts: a plan has no dollars
+    /// at all, and a zero it reports is exact rather than a hole.
+    #[serde(default)]
+    pub billing: Billing,
+    /// Sum of the prices the provider gave, its exact zeroes included.
     pub cost_usd: f64,
-    /// Some response had a cost, some had an estimate, some had none.
-    pub priced: bool,
-    pub estimated: bool,
-    /// Some cost is unknown: a response had none, or a failed exchange may
-    /// have spent more than it metered. `cost_usd` is then a lower bound.
-    pub unpriced: bool,
+    /// Sum of the local estimates that stood in where nobody gave a price.
+    pub estimated_usd: f64,
+    /// How many responses fell in each class: `reported` and `included` are
+    /// exact, `estimated` is a local rate's, `unknown` is nobody's. A failed
+    /// exchange that may have metered less than it spent is counted unknown
+    /// too: what it cost is not pinned down either.
+    pub reported: u64,
+    pub included: u64,
+    pub estimated: u64,
+    pub unknown: u64,
     /// Metered prompt plus completion tokens whose response had no price.
     #[serde(default, skip_serializing_if = "zero_tokens")]
     pub unpriced_tokens: u64,
@@ -375,10 +470,13 @@ impl Default for UsageTotal {
             reasoning: 0,
             last: None,
             complete: true,
+            billing: Billing::default(),
             cost_usd: 0.0,
-            priced: false,
-            estimated: false,
-            unpriced: false,
+            estimated_usd: 0.0,
+            reported: 0,
+            included: 0,
+            estimated: 0,
+            unknown: 0,
             unpriced_tokens: 0,
             unmetered: false,
             encode: Rate::default(),
@@ -399,39 +497,41 @@ impl UsageTotal {
     }
 
     /// Adds one response's usage, and the cost estimated for it when it was
-    /// recorded. Recorded usage gets the same checks as usage fresh from the
-    /// wire.
+    /// recorded, in the class `price` reads under the billing in force.
+    /// Recorded usage gets the same checks as usage fresh from the wire.
     pub(crate) fn add(&mut self, usage: Option<Usage>, estimate: Option<f64>) {
         let usage = usage.map(Usage::sanitize);
         self.last = usage;
-        let Some(usage) = usage else {
-            self.complete = false;
-            self.unpriced = true;
-            self.unmetered = true;
-            return;
-        };
-        let sane = |cost: &f64| cost.is_finite() && (0.0..=1_000_000.0).contains(cost);
-        let estimate = estimate.filter(sane).map(|cost| (cost, true));
-        // A reported zero against non-zero tokens prices nothing: the
-        // estimate recorded with the response takes its place, so the total
-        // never reads `$0.00` for a request that spent tokens.
-        let reported = usage
-            .cost_usd
-            .filter(|_| usage.reports_cost())
-            .map(|cost| (cost, false));
-        match reported.or(estimate) {
-            Some((cost, estimated)) => {
-                self.cost_usd += cost;
-                self.priced = true;
-                self.estimated |= estimated;
-            }
-            None => {
-                self.unpriced = true;
+        let (class, cost) = price(usage, estimate, self.billing);
 
-                let tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+        match class {
+            Price::Reported => {
+                self.cost_usd += cost;
+                self.reported += 1;
+            }
+            Price::Included => {
+                self.cost_usd += cost;
+                self.included += 1;
+            }
+            Price::Estimated => {
+                self.estimated_usd += cost;
+                self.estimated += 1;
+            }
+            Price::Unknown => {
+                self.unknown += 1;
+
+                let tokens = usage.map_or(0, |usage| {
+                    usage.prompt_tokens.saturating_add(usage.completion_tokens)
+                });
                 self.unpriced_tokens = self.unpriced_tokens.saturating_add(tokens);
             }
         }
+
+        let Some(usage) = usage else {
+            self.complete = false;
+            self.unmetered = true;
+            return;
+        };
         match (
             self.prompt.checked_add(usage.prompt_tokens),
             self.completion.checked_add(usage.completion_tokens),
@@ -465,25 +565,53 @@ impl UsageTotal {
         self.encode.add(speed.encode.unwrap_or_default());
         self.decode.add(speed.decode.unwrap_or_default());
     }
-    /// The cost so far: `$X` when every price is known and no failure may
-    /// have left spend unmeasured; `≥ $X` when some response had no price or
-    /// a failed exchange may have, so the sum is a lower bound. Nothing when
-    /// no response had a price.
-    pub fn cost(&self) -> Option<String> {
-        money(self.cost_usd, self.priced, self.unpriced)
+    /// The money so far in parts: the exact sum the provider gave, the
+    /// estimate beside it named as one, and how much spending nobody pinned
+    /// down. Nothing on a plan, which is not billed per token, and nothing
+    /// before a response has a price.
+    pub fn money(&self) -> Option<String> {
+        if self.billing == Billing::Plan {
+            return None;
+        }
+        let exact = self.reported + self.included;
+
+        money_parts(
+            self.cost_usd,
+            self.estimated_usd,
+            exact,
+            self.estimated,
+            self.unknown,
+        )
     }
 }
-/// A spend as a person reads it: `dollars`, and `≥ ` where some of it had no
-/// price, so the sum is only a lower bound. Nothing where no part of it had
-/// one. The one form of a price, for a status line and for `lh stats` alike.
-pub fn money(cost_usd: f64, priced: bool, unpriced: bool) -> Option<String> {
-    let dollars = dollars(cost_usd);
-    match (priced, unpriced) {
-        (false, _) => None,
-        (true, true) => Some(format!("≥ {dollars}")),
-        (true, false) => Some(dollars),
+/// A spend in parts: the exact sum the provider gave, the estimate beside it
+/// named as one, and how much spending nobody pinned down. Nothing when there
+/// is no dollar and no unknown in it at all.
+pub fn money_parts(
+    cost_usd: f64,
+    estimated_usd: f64,
+    exact: u64,
+    estimated: u64,
+    unknown: u64,
+) -> Option<String> {
+    let mut parts = Vec::new();
+
+    if exact > 0 {
+        parts.push(dollars(cost_usd));
+    }
+    if estimated > 0 {
+        parts.push(format!("est. {}", dollars(estimated_usd)));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} unknown"));
+    }
+    match parts.is_empty() {
+        true => None,
+        // Parts of one spend, not a sum: the classes never add up.
+        false => Some(parts.join(" · ")),
     }
 }
+
 /// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`), and below
 /// that down to the first digit that is not zero (`$0.002`, `$0.0004`). Every
 /// amount rounds up, never down, so a positive spend never reads as less
@@ -671,7 +799,7 @@ mod tests {
             assert!(total.complete);
             assert_eq!(total.cached, if valid { read } else { 0 });
             assert_eq!(total.cache_write, if valid { write } else { 0 });
-            assert_eq!(total.cost().as_deref(), Some("$0.25"));
+            assert_eq!(total.money().as_deref(), Some("$0.25"));
         }
     }
 
@@ -942,89 +1070,153 @@ mod tests {
 
     #[test]
     fn a_total_costs_what_each_response_cost_when_it_was_recorded() {
-        assert_eq!(total(&[]).cost(), None);
+        assert_eq!(total(&[]).money(), None);
         let (paid, estimated) = ((priced(Some(0.5)), Some(9.0)), (priced(None), Some(0.25)));
         let unpriced = (priced(None), None);
-        let cost = |responses: &[_]| total(responses).cost();
+        let money = |responses: &[_]| total(responses).money();
         let both = [paid, estimated];
-        assert_eq!(cost(&both[..1]).as_deref(), Some("$0.50"));
-        assert_eq!(cost(&both).as_deref(), Some("$0.75"));
-        let floor = [&both[..], &[unpriced]].concat();
-        assert_eq!(cost(&floor).as_deref(), Some("≥ $0.75"));
-        let split = total(&floor);
+        assert_eq!(money(&both[..1]).as_deref(), Some("$0.50"));
+        // An estimate is named as one: never folded into the price the
+        // provider gave.
+        assert_eq!(money(&both).as_deref(), Some("$0.50 · est. $0.25"));
+        let mixed = [&both[..], &[unpriced]].concat();
+        assert_eq!(
+            money(&mixed).as_deref(),
+            Some("$0.50 · est. $0.25 · 1 unknown")
+        );
+        let split = total(&mixed);
+        assert_eq!(
+            (
+                split.reported,
+                split.included,
+                split.estimated,
+                split.unknown
+            ),
+            (1, 0, 1, 1)
+        );
         assert_eq!(split.unpriced_tokens, 11);
         assert!(!split.unmetered);
+
         let mut failed = UsageTotal::default();
         failed.count(&Attempt {
             error: Some("ConnectFailed".into()),
             ..Default::default()
         });
         assert!(failed.unmetered);
+        assert_eq!(failed.unknown, 1);
         assert_eq!(failed.unpriced_tokens, 0);
         // Spent but never counted is no price either.
         let unknown = total(&[(priced(Some(1.0)), None), (None, None)]);
-        assert_eq!(unknown.cost().as_deref(), Some("≥ $1.00"));
+        assert_eq!(unknown.money().as_deref(), Some("$1.00 · 1 unknown"));
         assert_eq!(unknown.unpriced_tokens, 0);
         assert!(unknown.unmetered);
-        assert_eq!(total(&[(priced(None), None)]).cost(), None);
+        // A response nobody priced at all is unknown spend, and the total
+        // says so rather than showing nothing.
+        assert_eq!(
+            total(&[(priced(None), None)]).money().as_deref(),
+            Some("1 unknown")
+        );
     }
 
     #[test]
-    fn a_zero_cost_against_real_tokens_takes_the_recorded_estimate() {
+    fn a_zero_is_a_hole_on_a_metered_provider_and_the_truth_on_a_plan() {
         let usage = |prompt: u64, completion: u64, cost: f64| {
             Some(json!({"prompt_tokens":prompt,"completion_tokens":completion,"cost":cost}))
         };
-        for (usage, estimate, cost) in [
-            // The provider accounts for the request with a zero: the estimate
-            // recorded with it is the price, and the total says so.
-            (usage(1_000, 40, 0.0), Some(0.0004), Some("$0.0004")),
-            // With no rates to fall back on, a zero is no price at all, never
-            // a free request.
-            (usage(1_000, 40, 0.0), None, None),
-            // Nothing spent and nothing charged is the provider's own `$0.00`.
-            (usage(0, 0, 0.0), Some(0.0004), Some("$0.00")),
-            // A real price above zero is untouched by the estimate beside it.
-            (usage(1_000, 40, 0.5), Some(9.0), Some("$0.50")),
-        ] {
-            assert_eq!(total(&[(usage, estimate)]).cost().as_deref(), cost);
-        }
+        let class = |usage: Option<Value>, estimate: Option<f64>, billing: Billing| {
+            let mut total = UsageTotal {
+                billing,
+                ..UsageTotal::default()
+            };
+            total.add(usage.map(log), estimate);
+            let class = match (
+                total.reported,
+                total.included,
+                total.estimated,
+                total.unknown,
+            ) {
+                (1, 0, 0, 0) => Price::Reported,
+                (0, 1, 0, 0) => Price::Included,
+                (0, 0, 1, 0) => Price::Estimated,
+                (0, 0, 0, 1) => Price::Unknown,
+                other => panic!("{other:?}"),
+            };
+
+            (class, total.money(), total.estimated_usd)
+        };
+        let metered = Billing::Metered;
+        let plan = Billing::Plan;
+
+        // The provider accounts for the request with a zero: on a provider
+        // that charges by the token that is a hole, and the estimate recorded
+        // with the response is the price.
+        let hole = (usage(1_000, 40, 0.0), Some(0.0004));
+        assert_eq!(class(hole.0.clone(), hole.1, metered).0, Price::Estimated);
+        // With no rates to fall back on a zero is no price at all.
+        let unpriced = class(hole.0.clone(), None, metered);
+        assert_eq!(
+            (unpriced.0, unpriced.1.as_deref()),
+            (Price::Unknown, Some("1 unknown"))
+        );
+        // Nothing spent and nothing charged is the provider's own `$0.00`.
+        let free = class(usage(0, 0, 0.0), Some(0.0004), metered);
+        assert_eq!(
+            (free.0, free.1.as_deref()),
+            (Price::Included, Some("$0.00"))
+        );
+        // A real price above zero is untouched by the estimate beside it.
+        let real = class(usage(1_000, 40, 0.5), Some(9.0), metered);
+        assert_eq!(
+            (real.0, real.1.as_deref()),
+            (Price::Reported, Some("$0.50"))
+        );
+
+        // A plan charges nothing by the token: its zero is exact, and it has
+        // no dollars at all, so an estimate beside it is never used.
+        let planned = class(usage(1_000, 40, 0.0), Some(0.0004), plan);
+        assert_eq!(
+            (planned.0, planned.1, planned.2),
+            (Price::Included, None, 0.0)
+        );
+        let unpriced_plan = class(None, Some(0.0004), plan);
+        assert_eq!((unpriced_plan.0, unpriced_plan.1), (Price::Estimated, None));
     }
 
     #[test]
-    fn a_spend_is_written_one_way_and_says_when_it_is_a_floor() {
-        // Another crate's report of a spend reads exactly as a status line's:
-        // the same dollars, the same `≥` for a price nobody reported.
-        for (cost, priced, unpriced, text) in [
-            (0.0, false, false, None),
-            (0.0, false, true, None),
-            (0.0, true, false, Some("$0.00")),
-            (0.005, true, true, Some("≥ $0.01")),
-            (12.346, true, false, Some("$12.35")),
-            (1234.5, true, false, Some("$1234.50")),
+    fn a_response_is_priced_once_and_its_class_is_its_billings() {
+        for (prompt, completion, spent) in [
+            (0, 0, false),
+            (0, 1, true),
+            (1, 0, true),
+            (u64::MAX, 1, true),
+            (1, u64::MAX, true),
         ] {
-            assert_eq!(money(cost, priced, unpriced).as_deref(), text, "{cost}");
-        }
-    }
+            let usage = json!({"prompt_tokens": prompt, "completion_tokens": completion,
+                "cost": 0.0});
+            let metered = price(Some(log(usage.clone())), Some(0.125), Billing::Metered);
+            let plan = price(Some(log(usage)), Some(0.125), Billing::Plan);
+            let class = match spent {
+                true => (Price::Estimated, 0.125),
+                false => (Price::Included, 0.0),
+            };
 
-    #[test]
-    fn zero_cost_checks_do_not_add_untrusted_token_counts() {
-        for (prompt, completion, free) in [
-            (0, 0, true),
-            (0, 1, false),
-            (1, 0, false),
-            (u64::MAX, 1, false),
-            (1, u64::MAX, false),
-            (u64::MAX, u64::MAX, false),
-        ] {
-            let usage =
-                json!({"prompt_tokens": prompt, "completion_tokens": completion, "cost": 0.0});
-            assert_eq!(Usage::parse(&usage).unwrap().reports_cost(), free);
-            let total = total(&[(Some(usage), Some(0.125))]);
-            assert_eq!(total.prompt, prompt);
-            assert_eq!(total.completion, completion);
-            let cost = if free { "$0.00" } else { "$0.13" };
-            assert_eq!(total.cost().as_deref(), Some(cost));
-            assert_eq!(total.estimated, !free);
+            assert_eq!(metered, class, "{prompt}/{completion}");
+            assert_eq!(plan, (Price::Included, 0.0), "{prompt}/{completion}");
         }
+        // No usage at all is no price unless a rate gave one, whatever the
+        // bill.
+        for billing in [Billing::Metered, Billing::Plan] {
+            assert_eq!(price(None, None, billing), (Price::Unknown, 0.0));
+            assert_eq!(price(None, Some(3.0), billing), (Price::Estimated, 3.0));
+        }
+        // A cost nobody could have meant is not a price either.
+        let nan = Usage {
+            cost_usd: Some(f64::NAN),
+            ..log(json!({"prompt_tokens": 10, "completion_tokens": 1, "cost": 0.5}))
+        };
+        assert_eq!(
+            price(Some(nan), None, Billing::Metered),
+            (Price::Unknown, 0.0)
+        );
     }
 }

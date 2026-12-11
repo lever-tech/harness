@@ -28,7 +28,9 @@ pub struct MeterSnapshot {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
-    pub cost_usd: f64,
+    /// What the session has spent, in the one form every surface shows, and
+    /// empty for a plan, which has no dollars at all.
+    pub cost_usd: String,
 }
 
 #[derive(Serialize)]
@@ -94,7 +96,7 @@ pub(super) fn append(
         input_tokens: snap.input_tokens,
         cached_tokens: snap.cached_tokens,
         output_tokens: snap.output_tokens,
-        cost_usd: format!("{:.4}", snap.cost_usd),
+        cost_usd: snap.cost_usd.clone(),
         elapsed_ms,
         cwd: cwd_text,
     };
@@ -289,17 +291,17 @@ mod tests {
             input_tokens: 12000,
             cached_tokens: 8000,
             output_tokens: 1500,
-            cost_usd: "0.0420".into(),
+            cost_usd: "$0.05".into(),
             elapsed_ms: 250,
             cwd: "/tmp".into(),
         };
         let rendered = expand_template(
-            "[meter] {tool} #{calls} turn {turn} ctx {context_tokens}/{context_window} ({context_pct}%) ${cost_usd} {unknown}",
+            "[meter] {tool} #{calls} turn {turn} ctx {context_tokens}/{context_window} ({context_pct}%) {cost_usd} {unknown}",
             &data,
         );
         assert_eq!(
             rendered,
-            "[meter] shell #7 turn 3 ctx 5000/10000 (50%) $0.0420 {unknown}"
+            "[meter] shell #7 turn 3 ctx 5000/10000 (50%) $0.05 {unknown}"
         );
     }
 
@@ -319,7 +321,7 @@ mod tests {
             input_tokens: 200,
             cached_tokens: 50,
             output_tokens: 30,
-            cost_usd: "0.0010".into(),
+            cost_usd: "$0.01".into(),
             elapsed_ms: 12,
             cwd: "/tmp".into(),
         };

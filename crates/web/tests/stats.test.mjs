@@ -85,9 +85,13 @@ function attempt(overrides = {}) {
     cost: '$0.25',
     cache_saved_usd: 1.5,
     cache_saved: '$1.50',
-    priced: 0,
-    estimated: 3,
-    unpriced: 0,
+    reported: 3,
+    included: 0,
+    estimated: 0,
+    unknown: 0,
+    plan_attempts: 0,
+    plan_tokens: 0,
+    unmapped: 0,
     cost_share_pct: 100,
     token_share_pct: 100,
     ttft_p50_ms: 200,
@@ -130,7 +134,7 @@ test('nothing matched is one line, and how much there was to match', () => {
 test('a spend is shown where it was counted, never rounded by the page', () => {
   // Four decimals wrote a fraction of a cent as one, and a four-figure spend
   // with digits it never had. The report carries the one form instead.
-  for (const cost of ['≥ $1234.50', '$0.0004', '$0.01']) {
+  for (const cost of ['$1234.50', '$0.0004', '$0.01']) {
     const view = drawn(report({ summary: attempt({ cost }) }));
 
     assert.ok(words(view.body).includes(cost), `${cost} in ${words(view.body)}`);
@@ -140,11 +144,60 @@ test('a spend is shown where it was counted, never rounded by the page', () => {
 
 test('a spend with no price reads as none, not as zero', () => {
   const view = drawn(
-    report({ summary: attempt({ cost: undefined, cache_saved: undefined, unpriced: 3, estimated: 0 }) }),
+    report({
+      summary: attempt({ cost: undefined, cache_saved: undefined, reported: 0, estimated: 0, unknown: 3 }),
+    }),
   );
 
   assert.ok(!words(view.body).includes('$0.00'), words(view.body));
-  assert.ok(words(view.body).includes('3 unpriced'), words(view.body));
+  assert.ok(words(view.body).includes('3 unknown'), words(view.body));
+});
+
+test('an estimate is named as one, and a plan is no dollar at all', () => {
+  // Nobody priced this: the money is a local rate's, and says so wherever it
+  // stands. What is left over is counted, not guessed at.
+  const guessed = drawn(
+    report({
+      summary: attempt({
+        cost: undefined,
+        estimated_cost: '$160.72',
+        reported: 0,
+        estimated: 104255,
+        unknown: 7432,
+      }),
+    }),
+  );
+
+  assert.ok(words(guessed.body).includes('est. $160.72'), words(guessed.body));
+  assert.ok(words(guessed.body).includes('104,255 est'), words(guessed.body));
+  assert.ok(words(guessed.body).includes('7,432 unknown'), words(guessed.body));
+
+  // A subscription bills by the month: the page says what it used, and no
+  // figure of money stands for it.
+  const subscribed = attempt({
+    key: 'opencode',
+    cost: undefined,
+    estimated_cost: undefined,
+    cache_saved: undefined,
+    reported: 0,
+    included: 0,
+    plan_attempts: 1350,
+    plan_tokens: 151000000,
+  });
+  const plan = drawn(report({ summary: subscribed, buckets: [subscribed] }));
+
+  assert.ok(!words(plan.body).includes('$'), words(plan.body));
+  assert.ok(words(plan.body).includes('1,350 attempts · 151.00M tokens'), words(plan.body));
+  assert.ok(words(plan.body).includes('not billed per token'), words(plan.body));
+});
+
+test('a provider the configuration no longer names is said, not billed', () => {
+  const view = drawn(report({ summary: attempt({ unmapped: 12 }) }));
+
+  assert.ok(
+    words(view.status).includes('12 attempts whose provider the configuration no longer names'),
+    words(view.status),
+  );
 });
 
 test('the cache writes are split by how long the provider keeps them', () => {

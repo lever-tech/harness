@@ -34,6 +34,20 @@ function fmtRate(r) {
   return r == null ? '-' : `${r.toFixed(1)}`;
 }
 
+/**
+ * What a bucket's money is, in its own cell: the price the provider gave, the
+ * estimate beside it named as one, or `plan` where nothing bills by the token.
+ */
+function costCell(b) {
+  const parts = [];
+  if (b.cost) parts.push(b.cost);
+  if (b.estimated_cost) parts.push(`est. ${b.estimated_cost}`);
+
+  if (parts.length) return parts.join(' · ');
+
+  return b.plan_attempts > 0 ? 'plan' : '-';
+}
+
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
 
@@ -182,11 +196,17 @@ export class StatsView {
     const skipped = report.skipped_lines
       ? ` · ${fmtNumber(report.skipped_lines)} lines could not be read`
       : '';
+    // A log names its endpoint and model, and the money it spent means what
+    // today's file says that endpoint charges: one it no longer names may be
+    // a plan, so its dollars are said to be unmapped rather than billed.
+    const unmapped = s.unmapped
+      ? ` · ${plural(s.unmapped, 'attempt', 'attempts')} whose provider the configuration no longer names: a plan's dollars would be fiction`
+      : '';
 
     this.status.textContent =
       `${plural(report.logs_scanned, 'log', 'logs')} scanned (${fmtNumber(s.logs)} matched) · ` +
       `${plural(s.attempts, 'attempt', 'attempts')} (${fmtNumber(s.failed_attempts)} failed, ${fmtNumber(s.retried_attempts)} retried) · ` +
-      `${plural(s.requests, 'request', 'requests')}${skipped}`;
+      `${plural(s.requests, 'request', 'requests')}${skipped}${unmapped}`;
 
     const card = (label, value, sub = '') => el(
       'div',
@@ -198,14 +218,23 @@ export class StatsView {
 
     // A price, and a spend saved, are written where they were counted: the
     // page shows the one form every surface shows and rounds nothing itself.
+    // The four classes stand apart, so an estimate is never read as a price.
+    const plan = s.plan_attempts > 0
+      ? card(
+          'plan',
+          `${plural(s.plan_attempts, 'attempt', 'attempts')} · ${fmtCount(s.plan_tokens)} tokens`,
+          'not billed per token',
+        )
+      : null;
     const cards = el(
       'div',
       { class: 'stats-cards' },
       card(
         'cost',
-        s.cost ?? '-',
-        `${fmtNumber(s.priced)} priced · ${fmtNumber(s.estimated)} estimated · ${fmtNumber(s.unpriced)} unpriced`,
+        [s.cost, s.estimated_cost ? `est. ${s.estimated_cost}` : null].filter(Boolean).join(' + ') || '-',
+        `${fmtNumber(s.reported + s.included)} priced · ${fmtNumber(s.estimated)} est · ${fmtNumber(s.unknown)} unknown`,
       ),
+      plan,
       card('tokens', fmtCount(s.total_tokens), `${fmtCount(s.prompt_tokens)} in · ${fmtCount(s.completion_tokens)} out`),
       card('cache hit rate', `${s.cache_hit_pct.toFixed(0)}%`, `${fmtCount(s.cached_tokens)} read · ${fmtCount(s.cache_write_1h_tokens)} 1h · ${fmtCount(s.cache_write_5m_tokens)} 5m write`),
       card('cache saved', s.cache_saved ?? '-', `${plural(s.cache_misses, 'miss', 'misses')} · ${fmtCount(s.recached_tokens)} re-cached`),
@@ -237,7 +266,7 @@ export class StatsView {
       td(fmtCount(b.total_tokens)),
       td(`${b.token_share_pct.toFixed(1)}%`),
       td(`${b.cache_hit_pct.toFixed(1)}%`),
-      td(b.cost ?? '-'),
+      td(costCell(b)),
       td(`${b.cost_share_pct.toFixed(1)}%`),
       td(fmtMs(b.ttft_p50_ms)),
       td(fmtRate(b.avg_decode_tok_s)),

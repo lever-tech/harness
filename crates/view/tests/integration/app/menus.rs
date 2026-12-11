@@ -1258,10 +1258,9 @@ fn stats_rows_are_short_enough_to_keep_their_aside() {
         prompt_tokens: 10_560_000_000,
         completion_tokens: 109_750_000,
         cache_hit_pct: 98.4,
-        cost: Some("≥ $160.72".into()),
-        priced: 0,
+        estimated_cost: Some("$160.72".into()),
         estimated: 104_255,
-        unpriced: 7_432,
+        unknown: 7_432,
         ttft_p50_ms: Some(1_664),
         avg_decode_tok_s: Some(109.3),
         tool_calls: 144_610,
@@ -1294,9 +1293,14 @@ fn stats_rows_are_short_enough_to_keep_their_aside() {
     assert!(attempts.contains("108.8K"), "{attempts}");
     assert!(attempts.contains("106,041 requests"), "{attempts}");
     assert!(!attempts.contains("108844"), "{attempts}");
-    // A price is the one form the report counted it in, `≥` and all.
-    assert!(row("cost").contains("≥ $160.72"), "{:?}", row("cost"));
-    assert!(row("cost").contains("104.3K est"), "{:?}", row("cost"));
+    // A price says which class it is in: nobody gave one here, so the money
+    // is the estimate, named as one, with what is known of the rest beside
+    // it. No `≥` stands in for a total that is not one.
+    let cost = row("cost");
+    assert!(cost.contains("est. $160.72"), "{cost}");
+    assert!(cost.contains("104.3K est"), "{cost}");
+    assert!(cost.contains("7.4K unknown"), "{cost}");
+    assert!(!text(&mut app).contains('≥'), "{}", text(&mut app));
     // A latency is seconds, not milliseconds.
     assert!(row("latency").contains("1.66s"), "{:?}", row("latency"));
     // The cache writes say how long the provider keeps them, and the split
@@ -1304,6 +1308,47 @@ fn stats_rows_are_short_enough_to_keep_their_aside() {
     let write = row("write");
     assert!(write.contains("1h 0"), "{write}");
     assert!(write.contains("5m 0"), "{write}");
+}
+
+#[test]
+fn a_plan_row_says_what_it_used_and_never_a_dollar() {
+    let summary = lh_session::stats::StatsBucket {
+        key: "total".into(),
+        attempts: 1_350,
+        ok_attempts: 1_350,
+        requests: 1_350,
+        total_tokens: 151_000_000,
+        prompt_tokens: 149_000_000,
+        completion_tokens: 2_000_000,
+        plan_attempts: 1_350,
+        plan_tokens: 151_000_000,
+        ..lh_session::stats::StatsBucket::default()
+    };
+    let report = lh_session::stats::StatsReport {
+        group_by: lh_session::stats::GroupBy::Model,
+        range: None,
+        purpose: None,
+        logs_scanned: 12,
+        skipped_lines: 0,
+        all_time_attempts: summary.attempts,
+        summary,
+        buckets: Vec::new(),
+    };
+    let mut app = following();
+    app.handle(Occurrence::Stats(Ok(report)), 0);
+
+    // A subscription bills by the month: the row says what it used, and the
+    // money it is not billed by the token is said as such, once.
+    let rows = listed(&mut app);
+    let plan = rows
+        .iter()
+        .find(|row| row.starts_with("plan"))
+        .cloned()
+        .unwrap_or_default();
+    assert!(plan.contains("1,350 attempts"), "{plan}");
+    assert!(plan.contains("151.00M"), "{plan}");
+    assert!(plan.contains("not billed per token"), "{plan}");
+    assert!(!text(&mut app).contains('$'), "{}", text(&mut app));
 }
 
 #[test]

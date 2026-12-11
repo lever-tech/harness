@@ -1251,7 +1251,7 @@ fn wait_and_notice_never_expose_cost_and_collapse_already_given_children() {
 
     let priced_done = |mark: u64, seq: u64, text: &str| {
         let mut report = done(mark, seq, text);
-        report.glance.usage.priced = true;
+        report.glance.usage.reported = 1;
         report.glance.usage.cost_usd = 4.79;
         report
     };
@@ -1266,7 +1266,7 @@ fn wait_and_notice_never_expose_cost_and_collapse_already_given_children() {
     stage.says(&stage.child("b"), priced_done(1, 6, "b answer"));
     let mut stopped_c = idle(1);
     stopped_c.glance.turns = 1;
-    stopped_c.glance.usage.priced = true;
+    stopped_c.glance.usage.reported = 1;
     stopped_c.glance.usage.cost_usd = 2.50;
     stopped_c.ended = Some(Ended {
         seq: 6,
