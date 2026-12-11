@@ -300,7 +300,7 @@ impl App {
                 let effective = crate::effective_shells(&self.view.mirror);
                 let shell = |shell: &Shell| {
                     let choice = Choice::Shell(shell.name.clone());
-                    let about = crate::shell_about(shell);
+                    let about = crate::shell_about(shell, glance.home.as_deref());
                     let committed = glance.shells.iter().find(|s| s.name == shell.name);
                     let moved = committed != Some(shell);
 

@@ -10,11 +10,8 @@ use std::path::Path;
 /// `Fact::Path` escapes it.
 fn place(path: &Path) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    match (home.as_deref()).and_then(|home| path.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
+
+    lh_core::path::shown(path, home.as_deref())
 }
 
 /// Shows `path` with the home directory as `~`.

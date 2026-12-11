@@ -670,7 +670,12 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
         assert_eq!(turns[1].children.len(), 1, "the prompt, and no reply yet");
     }
     assert_eq!(early.glance, late.glance);
-    assert_eq!(&late.glance, actor.machine().state().glance());
+
+    // What the owner sends names this host's home; a glance folded from the
+    // log's own records never holds it.
+    let mut sent = late.glance.clone();
+    sent.home = None;
+    assert_eq!(&sent, actor.machine().state().glance());
     assert_eq!(
         early.history().first(),
         3,

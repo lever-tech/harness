@@ -217,7 +217,10 @@ impl View {
             (Some(shell), true) => {
                 let Shell { name, .. } = shell;
 
-                Some(format!("{name} now runs commands as `{}`", shell.display()))
+                Some(format!(
+                    "{name} now runs commands as `{}`",
+                    shell.display(glance.home.as_deref())
+                ))
             }
             _ => told,
         };

@@ -73,8 +73,8 @@ His words are in `decisions.md`; these are the patterns that matter.
 - Style: a blank line between steps, small named functions, files under 800
   lines, comments that say why in plain words (read a few files first and
   match them), crates deny `unreachable_pub`.
-- A change of the log's format bumps `session::record::VERSION` (now 31); of
-  the protocol, `protocol::VERSION` (now 28), and new pinned messages go at
+- A change of the log's format bumps `session::record::VERSION` (now 32); of
+  the protocol, `protocol::VERSION` (now 31), and new pinned messages go at
   the END of `downs`/`ups` in `crates/session/tests/integration/protocol.rs`.
 - A text a model reads changes only after a measured trial on real models:
   `research/model-facing.md`. Such texts are pinned in
