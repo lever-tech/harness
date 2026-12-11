@@ -188,19 +188,22 @@ fn timeline(history: &History) -> Vec<String> {
                 Some(text) => format!("{text:?}"),
                 None => "end".to_owned(),
             };
-            let under = point.parent.map_or_else(|| "-".into(), |parent| parent.to_string());
+            let under = point
+                .parent
+                .map_or_else(|| "-".into(), |parent| parent.to_string());
 
             format!("{}{index} {what} under {under}", "  ".repeat(point.depth))
         })
         .collect()
 }
 
-/// The place of the point the conversation stands at, by what it is.
+/// What stands at the point the conversation is in: a prompt's words, or
+/// the end of the branch it is on.
 fn current(history: &History) -> Option<&str> {
     let points = history.timeline().points();
     let current = history.timeline().current()?;
 
-    points[current].prompt.as_deref()
+    Some(points[current].prompt.as_deref().unwrap_or("end"))
 }
 
 fn two_turns() -> Vec<Arc<Record>> {
@@ -363,9 +366,13 @@ fn a_rewind_leaves_the_path_the_conversation_is_on() {
             "  1 \"thanks\" under 0",
             "    2 end under 1",
             "  3 \"other way\" under 0",
+            "    4 end under 3",
         ]
     );
-    assert_eq!(current(&history), Some("other way"));
+    // The end the branch it left stood at is no end of the conversation's:
+    // the row `other way` goes on from is a branch's, and the end of the
+    // branch the conversation is on is the one it stands in.
+    assert_eq!(current(&history), Some("end"));
 
     // Every end the tree held was after the point it went to: none of them
     // stands in it now.
@@ -395,7 +402,7 @@ fn going_back_to_the_end_of_a_branch_stands_the_conversation_there() {
     // The point it went to is the one the conversation stands at, and the
     // state it left is a branch of its own.
     assert_eq!(history.timeline().current(), Some(2));
-    assert_eq!(current(&history), None);
+    assert_eq!(current(&history), Some("end"));
     // The end it stands at is a point of the timeline already: the one the
     // conversation went to, and no other.
     assert_eq!(history.timeline().points().len(), 5);
@@ -459,52 +466,155 @@ fn branches_of_a_branch_hang_where_they_were_sent_from() {
             "    5 \"deeper\" under 4",
             "      6 end under 5",
             "  7 \"third way\" under 0",
+            "    8 end under 7",
         ]
     );
-    assert_eq!(current(&history), Some("third way"));
+    assert_eq!(current(&history), Some("end"));
 }
 
 #[test]
-fn a_rewind_past_the_window_takes_everything_shown() {
+fn a_window_that_begins_mid_log_marks_no_state_it_cannot_place() {
     let mut records = two_turns();
-    records.push(Arc::new(Record::Rewind { to: 8 }));
+    // Back to before the first prompt, which the window does not hold.
+    records.push(Arc::new(Record::Rewind { to: 1 }));
 
-    let window = History::of(15, &records[15..]);
-
-    assert!(window.nodes().is_empty());
-
-    // What the window makes of the rewind is the end of the branch it left,
-    // under the one prompt it holds.
+    // The window begins inside the first turn. The state `thanks` was sent
+    // from is no record of it, so that point stands at a state the window
+    // cannot place: no row says the conversation is there.
+    let window = History::of(9, &records[9..]);
     assert_eq!(
         timeline(&window),
         ["0 \"thanks\" under -", "  1 end under 0"]
     );
-    assert_eq!(current(&window), Some("thanks"));
+    assert_eq!(window.timeline().current(), None);
+    assert!(
+        window.timeline().earlier(),
+        "the state is before the window"
+    );
+    for index in 0..window.timeline().points().len() {
+        assert!(!window.timeline().here(index), "point {index} is placed");
+    }
+}
+
+#[test]
+fn a_window_places_a_point_the_records_it_holds_say() {
+    let mut records = two_turns();
+    records.push(Arc::new(Record::Rewind { to: 1 })); // 20
+    // A turn of its own where the conversation went, which begins with the
+    // note that says what it works with: a record the window holds.
+    records.push(Arc::new(Record::Started { turn: 3, at_ms: 1 })); // 21
+    records.push(Arc::new(said(Message::note("these tools".into())))); // 22
+    records.push(Arc::new(user("third"))); // 23
+
+    let window = History::of(9, &records[9..]);
+
+    // `thanks` is still unplaced; `third` was sent from the note's state,
+    // which the window holds, so it hangs under `thanks` and is where the
+    // conversation stands.
+    assert_eq!(
+        timeline(&window),
+        [
+            "0 \"thanks\" under -",
+            "  1 end under 0",
+            "  2 \"third\" under 0",
+            "    3 end under 2",
+        ]
+    );
+    assert_eq!(current(&window), Some("end"));
+    assert!(!window.timeline().earlier());
+}
+
+#[test]
+fn a_branch_that_goes_on_takes_the_row_its_end_stood_at() {
+    let records = log(vec![
+        started(1),                                // 0
+        user("one"),                               // 1
+        reply("", "first", &[]),                   // 2
+        done(1),                                   // 3
+        started(2),                                // 4
+        user("two"),                               // 5
+        reply("", "second", &[]),                  // 6
+        done(2),                                   // 7
+        Record::Rewind { to: 4 },                  // 8
+        Record::Rewind { to: 7 },                  // 9
+        Record::Started { turn: 3, at_ms: 1 },     // 10
+        said(Message::note("these tools".into())), // 11
+        user("again"),                             // 12
+    ]);
+
+    let history = History::of(0, &records);
+
+    // The branch ended where it stood when the first rewind left it, and the
+    // conversation went back there. What goes on from that end is the branch
+    // going on: the row that said it ended is no end any more, and the
+    // prompt takes its place under the branch's last prompt.
+    assert_eq!(
+        timeline(&history),
+        [
+            "0 \"one\" under -",
+            "  1 \"two\" under 0",
+            "    2 \"again\" under 1",
+            "      3 end under 2",
+        ]
+    );
+    assert_eq!(current(&history), Some("end"));
+    let current = history.timeline().current().unwrap();
+    assert!(
+        history.timeline().here(current),
+        "the end is where it stands"
+    );
+
+    // The prompt stands where the end it went on from stood: under the
+    // branch's last prompt, at the depth that end had.
+    let again = &history.timeline().points()[2];
+    assert_eq!(
+        (again.prompt.as_deref(), again.parent, again.depth),
+        (Some("again"), Some(1), 2)
+    );
 }
 
 #[test]
 fn a_conversation_with_no_rewind_is_one_line_of_points() {
     let history = History::of(0, &two_turns());
+    let timeline = history.timeline();
 
+    // The branch ends where the conversation stands: a row of its own, which
+    // is the one the conversation is in.
     assert_eq!(
-        timeline(&history),
-        ["0 \"list\" under -", "  1 \"thanks\" under 0"]
+        self::timeline(&history),
+        [
+            "0 \"list\" under -",
+            "  1 \"thanks\" under 0",
+            "    2 end under 1",
+        ]
     );
-    assert_eq!(current(&history), Some("thanks"));
-    assert_eq!(history.timeline().current(), Some(1));
+    assert_eq!(current(&history), Some("end"));
+    assert!(timeline.here(2));
 }
 
 #[test]
 fn a_state_between_points_stands_the_point_before_it() {
     // A rewind into the middle of a turn: the state is no point's, and the
-    // point before it is the one the conversation stands at.
+    // point before it is the one the way ends at.
     let mut records = two_turns();
     records.push(Arc::new(Record::Rewind { to: 8 }));
 
     let history = History::of(0, &records);
+    let timeline = history.timeline();
 
-    assert_eq!(current(&history), Some("list"));
-    assert_eq!(history.timeline().points().len(), 3);
+    assert_eq!(timeline.points().len(), 3);
+
+    // No row says the conversation is on it: it is past the point before it,
+    // and going there would change the conversation. `here` and `current`
+    // agree of every row there is, and the row the way ends at is the one
+    // the timeline opens on.
+    assert_eq!(timeline.current(), None);
+    let tip = timeline.tip().unwrap();
+    assert_eq!(timeline.points()[tip].prompt.as_deref(), Some("list"));
+    for index in 0..timeline.points().len() {
+        assert!(!timeline.here(index), "point {index} is where it stands");
+        assert_ne!(timeline.current(), Some(index), "point {index}");
+    }
 }
 
 mod mirror {

@@ -2,10 +2,10 @@
 use super::common::*;
 use lh_core::conversation::Status;
 use lh_session::{
-    fold::State,
+    fold::{Slot, State},
     history::History,
     machine::{Effect, Input},
-    record::{Record, Seq},
+    record::{Record, Seq, Source},
 };
 use std::sync::Arc;
 
@@ -69,6 +69,7 @@ fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
     assert!(matches!(session.log.last(), Some(Record::Rewind { to }) if *to == first));
     assert!(matches!(session.effects.last(), Some(Effect::Sync)));
     assert_eq!(context(&session), ["one", "first"]);
+    placed(&session);
 
     // The next prompt goes on from there, and the log still replays.
     session.prompt("three");
@@ -85,6 +86,7 @@ fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
     // What was left behind is still in the log: a rewind returns to it.
     rewind(&mut session, second);
     assert_eq!(context(&session), ["one", "first", "two", "second"]);
+    placed(&session);
 
     // The beginning is a point too: nothing is said there, the note of
     // what the session works with neither, so the next turn says it again.
@@ -94,9 +96,37 @@ fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
     assert!(State::replay(&session.log).is_ok());
 }
 
+/// The timeline of a session says the conversation is at a point exactly
+/// when the fold's own context there is the one in force: where the timeline
+/// places a point and where the fold does cannot disagree.
+fn placed(session: &Session) {
+    let state = session.machine.state();
+    let now = sources(state.context());
+    let history = folded(session);
+
+    for (index, point) in history.timeline().points().iter().enumerate() {
+        let then = (state.context_at(point.to)).map(|slots| sources(&slots));
+
+        assert_eq!(
+            history.timeline().here(index),
+            then.as_ref() == Some(&now),
+            "point {index} at record {}",
+            point.to
+        );
+    }
+}
+
+/// The records a context holds, by the record each came from.
+fn sources(slots: &[Slot]) -> Vec<Source> {
+    slots.iter().map(|slot| slot.source).collect()
+}
+
 /// The records of `session`, as a history folds them.
 fn folded(session: &Session) -> History {
-    let records = (session.log.iter()).cloned().map(Arc::new).collect::<Vec<_>>();
+    let records = (session.log.iter())
+        .cloned()
+        .map(Arc::new)
+        .collect::<Vec<_>>();
 
     History::of(0, &records)
 }
@@ -125,6 +155,7 @@ fn going_to_where_a_branch_ended_restores_its_context() {
     rewind(&mut session, to);
     assert_eq!(context(&session), ["one", "first", "two", "second"]);
     assert!(State::replay(&session.log).is_ok());
+    placed(&session);
 
     // Every point of the timeline is a context a request could send, and the
     // one the conversation stands at is the one it went to.
@@ -151,11 +182,12 @@ fn to_before_a_prompt_the_context_is_what_it_was_before_it() {
     ] {
         rewind(&mut session, prompt - 1);
         assert_eq!(context(&session), before, "{text}");
+        placed(&session);
     }
 }
 
 #[test]
-fn a_batch_of_calls_the_point_is_in_is_kept_whole() {
+fn a_point_inside_a_batch_of_calls_is_no_place_the_conversation_can_stand() {
     let mut session = Session::new(auto());
 
     session.prompt("go");
@@ -168,17 +200,26 @@ fn a_batch_of_calls_the_point_is_in_is_kept_whole() {
     let called = session.log.iter().position(|record| {
         matches!(record, Record::Message { message, .. } if !message.tool_calls.is_empty())
     });
+    let records = session.log.len();
+    let whole = context(&session);
 
-    // From the reply that made the calls, and from the first result.
+    // From the reply that made the calls, and from the first result: a
+    // request could send neither, and the point is refused where it stands
+    // rather than moved to the end of the batch.
     for inside in [called.unwrap() as Seq, at(&session, "a")] {
         rewind(&mut session, inside);
-
-        assert!(matches!(session.log.last(), Some(Record::Rewind { to }) if *to == last));
-        assert_eq!(context(&session).len(), 4);
-
-        rewind(&mut session, prompt);
-        assert_eq!(context(&session), ["go"]);
+        refused(&mut session, "NotAPoint", records);
     }
+    assert_eq!(context(&session), whole, "nothing moved");
+
+    // The batch's last result is a place it can stand, and so is before the
+    // prompt.
+    rewind(&mut session, last);
+    assert_eq!(context(&session).len(), whole.len() - 1);
+    placed(&session);
+
+    rewind(&mut session, prompt);
+    assert_eq!(context(&session), ["go"]);
 }
 
 #[test]
