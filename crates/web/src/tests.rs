@@ -4971,24 +4971,27 @@ fn a_draft_is_saved_to_the_owner_and_another_connections_is_told_once() {
         "session": SESSION,
         "text": "➡ then",
         "caret": 1,
+        "from": 0,
     }));
     let saved = sent(&answer, "draft");
     assert_eq!(saved.len(), 1, "{answer}");
     assert_eq!(saved[0]["session"], SESSION);
     assert_eq!(saved[0]["text"], "➡ then");
     assert_eq!(saved[0]["caret"], 3, "bytes, where the owner counts them");
-    assert_eq!(saved[0]["revision"], 1);
+    assert_eq!(saved[0]["from"], 0, "written from the draft it knew");
 
-    // The same text again is another save, and its own count.
+    // The same text again is another save, from the revision the owner named.
     let again = page.act(json!({
         "type": "draft",
         "session": SESSION,
         "text": "➡ then",
         "caret": 0,
+        "from": 1,
     }));
-    assert_eq!(sent(&again, "draft")[0]["revision"], 2);
+    assert_eq!(sent(&again, "draft")[0]["from"], 1);
 
-    // This page's own echo says nothing: it knows what it saved.
+    // This page's own echo is the answer to its save: what the owner holds,
+    // at the revision it holds it under.
     let echo = page.down(&event(
         SESSION,
         Event::Draft {
@@ -4998,7 +5001,12 @@ fn a_draft_is_saved_to_the_owner_and_another_connections_is_told_once() {
             by: CLIENT.into(),
         },
     ));
-    assert_eq!(echo["draft"], Value::Null);
+    assert_eq!(
+        echo["draft"],
+        json!({"session": SESSION, "text": "➡ then", "caret": 1,
+               "revision": 2, "own": true}),
+        "its own save, answered"
+    );
 
     // Another connection's is the page's to take, or to say it could not.
     let other = page.down(&event(
@@ -5006,13 +5014,14 @@ fn a_draft_is_saved_to_the_owner_and_another_connections_is_told_once() {
         Event::Draft {
             text: "➡ then, and more".into(),
             caret: 3,
-            revision: 1,
+            revision: 3,
             by: "fedcba9876543210".into(),
         },
     ));
     assert_eq!(
         other["draft"],
-        json!({"session": SESSION, "text": "➡ then, and more", "caret": 1}),
+        json!({"session": SESSION, "text": "➡ then, and more", "caret": 1,
+               "revision": 3, "own": false}),
         "the caret comes back in the units the page counts"
     );
 
@@ -5020,6 +5029,67 @@ fn a_draft_is_saved_to_the_owner_and_another_connections_is_told_once() {
     // it has it.
     let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
     assert_eq!(next["draft"], Value::Null);
+}
+
+/// A save written from another draft is answered with the one the owner
+/// holds, which the page joins with its own: no text of anyone's is replaced.
+#[test]
+fn a_save_from_another_draft_comes_back_to_be_joined() {
+    let mut page = page([]);
+    let answer = page.act(json!({
+        "type": "draft",
+        "session": SESSION,
+        "text": "theirs",
+        "caret": 6,
+        "from": 0,
+    }));
+    assert_eq!(sent(&answer, "draft")[0]["from"], 0);
+
+    let said = page.down(&Down::DraftConflict {
+        session: SESSION.into(),
+        text: "➡ mine".into(),
+        caret: 3,
+        revision: 4,
+    });
+
+    // The draft held, and the revision a join is saved from: the page puts
+    // its own text after it rather than over it.
+    assert_eq!(
+        said["conflict"],
+        json!({"session": SESSION, "text": "➡ mine", "caret": 1, "revision": 4}),
+        "the caret comes back in the units the page counts"
+    );
+    let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert_eq!(next["conflict"], Value::Null, "said once");
+}
+
+/// A save the owner did not keep is said, and the page is told to save what
+/// is typed again: nothing is left only in the page.
+#[test]
+fn a_save_the_owner_did_not_keep_is_said_and_asked_for_again() {
+    let mut page = page([]);
+    let answer = page.act(json!({
+        "type": "draft",
+        "session": SESSION,
+        "text": "kept nowhere",
+        "caret": 0,
+        "from": 0,
+    }));
+    let tag = sent(&answer, "draft")[0]["tag"].as_u64().expect("a tag");
+
+    let said = page.down(&Down::Failed {
+        tag,
+        error: lh_session::protocol::WireError::code("DraftUnwritable"),
+    });
+    assert_eq!(said["draft_failed"], json!(SESSION));
+    assert!(
+        said["state"]["notice"]
+            .as_str()
+            .is_some_and(|line| line.starts_with("draft not saved")),
+        "{said}"
+    );
+    let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
+    assert_eq!(next["draft_failed"], Value::Null, "said once");
 }
 
 #[test]
@@ -5030,6 +5100,7 @@ fn a_draft_is_not_saved_with_no_connection_and_one_too_long_is_refused() {
         "session": SESSION,
         "text": "held here",
         "caret": 0,
+        "from": 0,
     }));
     assert!(sent(&answer, "draft").is_empty(), "{answer}");
     assert_eq!(answer["state"]["notice"], Value::Null);
@@ -5041,6 +5112,7 @@ fn a_draft_is_not_saved_with_no_connection_and_one_too_long_is_refused() {
         "session": SESSION,
         "text": long,
         "caret": 0,
+        "from": 0,
     }));
     assert!(sent(&answer, "draft").is_empty(), "nothing is sent");
     assert!(

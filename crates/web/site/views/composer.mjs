@@ -758,8 +758,6 @@ export class ComposerView {
       setText(this.dom.pendingNote, pending.uncertain ? 'delivery uncertain' : 'sending');
       this.dom.retry.hidden = !pending.uncertain || !online;
     }
-
-
   }
 
   /** The files this session holds, and whether one is still arriving. */

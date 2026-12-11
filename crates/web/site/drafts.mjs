@@ -52,7 +52,8 @@ export class Visits {
 
   /**
    * Holds `id`, and returns its entry. `saved` is the text the owner is known
-   * to hold: what is typed and not in it is the page's alone.
+   * to hold, at the revision `revision`: what is typed and neither in it nor
+   * on its way (`sent`) is the page's alone.
    */
   touch(id) {
     const entry = this.visits.get(id);
@@ -66,6 +67,8 @@ export class Visits {
     const fresh = {
       draft: '',
       saved: '',
+      sent: null,
+      revision: 0,
       start: 0,
       end: 0,
       scrollTop: null,

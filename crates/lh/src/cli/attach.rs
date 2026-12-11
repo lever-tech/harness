@@ -254,9 +254,9 @@ fn open(
     let mut now = || lived.millis(&clock);
 
     let mut connection = Some(connection);
-    // The last draft sent for each session, and not heard kept yet: what a
-    // client going waits for, a bounded while.
-    let mut saved: BTreeMap<String, u64> = BTreeMap::new();
+    // The drafts sent and not heard kept yet: what a client going waits for,
+    // a bounded while.
+    let mut sent = Sent::default();
     let mut intents = VecDeque::from(app.open());
     // What the person wrote on the way in goes as if written here first.
     intents.extend(prompt.into_iter().flat_map(|prompt| app.begin(prompt)));
@@ -308,18 +308,15 @@ fn open(
                     // connection was left to send it on: a prompt is never
                     // dropped in silence.
                     Intent::Send(up) => {
-                        if let Up::Draft {
-                            session, revision, ..
-                        } = &up
-                        {
-                            saved.insert(session.clone(), *revision);
+                        if let Up::Draft { session, from, .. } = &up {
+                            sent.saved(session, *from);
                         }
 
-                        let sent = connection
+                        let took = connection
                             .as_mut()
                             .is_some_and(|connection| connection.send(&up).is_ok());
 
-                        if !sent {
+                        if !took {
                             connection = None;
                             happened.push_back(Occurrence::Lost(None));
                         }
@@ -517,9 +514,10 @@ fn open(
                         return leave(
                             &mut terminal,
                             &mut app,
+                            &Clock::default(),
                             &mut connection,
                             &client,
-                            &mut saved,
+                            &mut sent,
                         );
                     }
                 }
@@ -575,9 +573,10 @@ fn open(
                 return leave(
                     &mut terminal,
                     &mut app,
+                    &Clock::default(),
                     &mut connection,
                     &client,
-                    &mut saved,
+                    &mut sent,
                 );
             }
             Err(error) => return Err(error),
@@ -609,7 +608,7 @@ fn open(
 
                 Input::Woken => {
                     if let Some(heard) = connection.as_ref()
-                        && !hear(heard, &mut happened)
+                        && !hear(heard, &mut sent, &client, &mut happened)
                     {
                         // A closed connection stays readable: stop waiting on it.
                         connection = None;
@@ -627,20 +626,22 @@ fn open(
 }
 
 /// The client is going: every draft typed and not saved is sent, and the
-/// owner is given a bounded while to say it kept each of them. The terminal
-/// is given back before anything is said of it, and a signal that ended the
-/// loop goes on after that.
+/// owner is given a bounded while to say it kept each of them. The screen is
+/// the person's again before anything is said of it — a notice printed while
+/// the full screen holds the terminal is a notice nobody sees — and a signal
+/// that ended the loop goes on after all of it.
 fn leave(
     terminal: &mut Terminal,
     app: &mut App,
+    clock: &Clock,
     connection: &mut Option<Connection>,
     client: &str,
-    saved: &mut BTreeMap<String, u64>,
+    sent: &mut Sent,
 ) -> Result<u8> {
-    let kept = keep(app, connection, client, saved);
+    terminal.give_back();
+    let kept = keep(app, clock, connection, client, sent);
 
-    terminal.end();
-    let draft = format!("the draft of {}", names(saved));
+    let draft = format!("the draft of {}", names(app, sent));
     match kept {
         Kept::All => {}
         Kept::Unconfirmed => {
@@ -649,6 +650,7 @@ fn leave(
         Kept::Unsent => eprintln!("lh: {draft} could not be sent: there is no owner to keep it"),
     }
 
+    terminal.end();
     Ok(0)
 }
 
@@ -662,58 +664,64 @@ enum Kept {
     Unsent,
 }
 
-/// The sessions whose drafts the owner has not said it kept, named.
-fn names(saved: &BTreeMap<String, u64>) -> String {
-    let names: Vec<&str> = (saved.keys()).map(String::as_str).collect();
+/// How many messages a client leaving reads at most while it waits: a session
+/// busy enough to fill the channel is no reason to wait on past the bound.
+const HEARD_MOST: usize = 64;
+
+/// The sessions whose drafts the owner has not said it kept, named as the
+/// person knows them.
+fn names(app: &App, sent: &Sent) -> String {
+    let names: Vec<String> = (sent.0.keys()).map(|session| app.label(session)).collect();
 
     match names.len() {
-        0 | 1 => names.join(""),
+        0 => String::new(),
+        1 => names.join(""),
         _ => format!("{} and {} more", names[0], names.len() - 1),
     }
 }
 
 /// Sends the drafts typed and not saved, then waits at most [`KEEP_MS`] for
-/// the owner to say it kept every draft sent and not answered.
+/// the owner to say it kept every draft sent and not answered. The clock is
+/// the caller's: a client of a test is given one that stands, and the wait is
+/// the same bound of real time either way.
 fn keep(
     app: &mut App,
+    clock: &Clock,
     connection: &mut Option<Connection>,
     client: &str,
-    saved: &mut BTreeMap<String, u64>,
+    sent: &mut Sent,
 ) -> Kept {
     for up in app.flush().into_iter().filter_map(|intent| match intent {
         Intent::Send(up) => Some(up),
         _ => None,
     }) {
-        if let Up::Draft {
-            session, revision, ..
-        } = &up
-        {
-            saved.insert(session.clone(), *revision);
+        if let Up::Draft { session, from, .. } = &up {
+            sent.saved(session, *from);
         }
 
-        let sent = connection
+        let took = connection
             .as_mut()
             .is_some_and(|connection| connection.send(&up).is_ok());
 
-        if !sent {
+        if !took {
             return Kept::Unsent;
         }
     }
 
-    if saved.is_empty() {
+    if sent.is_empty() {
         return Kept::All;
     }
     let Some(connection) = connection else {
         return Kept::Unsent;
     };
-    // The wait is real whatever clock the view reads: a client on its way
-    // out hears the owner for a while that no test's clock decides, and the
-    // view a client left on a clock that stands does not change that.
-    let real = Clock::default();
-    let until = real.now() + Duration::from_millis(KEEP_MS);
+    let until = clock.now() + Duration::from_millis(KEEP_MS);
 
-    while !saved.is_empty() {
-        let left = until.saturating_duration_since(real.now());
+    for _ in 0..HEARD_MOST {
+        if sent.is_empty() {
+            return Kept::All;
+        }
+
+        let left = until.saturating_duration_since(clock.now());
         if left.is_zero() {
             return Kept::Unconfirmed;
         }
@@ -722,18 +730,12 @@ fn keep(
             return Kept::Unconfirmed;
         };
         // The owner's own word that it kept the draft this client saved.
-        if let Down::Event {
-            session,
-            event: Event::Draft { revision, by, .. },
-        } = &down
-            && by == client
-            && saved.get(session) == Some(revision)
-        {
-            saved.remove(session);
-        }
+        sent.heard(&down, client);
     }
-
-    Kept::All
+    match sent.is_empty() {
+        true => Kept::All,
+        false => Kept::Unconfirmed,
+    }
 }
 
 /// The size of a terminal that was away, which may have changed unseen.
@@ -744,7 +746,12 @@ fn resized(terminal: &Terminal) -> Occurrence {
 }
 
 /// Takes every message that has come, and whether more can.
-fn hear(connection: &Connection, happened: &mut VecDeque<Occurrence>) -> bool {
+fn hear(
+    connection: &Connection,
+    sent: &mut Sent,
+    client: &str,
+    happened: &mut VecDeque<Occurrence>,
+) -> bool {
     let mut bytes = [0u8; 256];
     let wake = connection.wake_fd().as_raw_fd();
 
@@ -754,10 +761,52 @@ fn hear(connection: &Connection, happened: &mut VecDeque<Occurrence>) -> bool {
 
     loop {
         match connection.events.try_recv() {
-            Ok(down) => happened.push_back(Occurrence::Down(down)),
+            Ok(down) => {
+                sent.heard(&down, client);
+                happened.push_back(Occurrence::Down(down));
+            }
             Err(TryRecvError::Empty) => return true,
             Err(TryRecvError::Disconnected) => return false,
         }
+    }
+}
+
+/// The drafts this client sent that the owner has not said it kept yet, by
+/// session: what a client leaving waits for, a bounded while.
+///
+/// A save is answered by the `draft` the owner tells every client following
+/// the session, this one included: its own save, come back with its name on
+/// it. That answer is read wherever a message is, on the loop's own path as
+/// much as on the one a client leaving waits on, so a draft already kept is
+/// never waited for again.
+#[derive(Default)]
+struct Sent(BTreeMap<String, u64>);
+
+impl Sent {
+    /// The save of `session` written from the draft at `from`: the owner
+    /// keeps it under the next revision, and says so under that one.
+    fn saved(&mut self, session: &str, from: u64) {
+        self.0.insert(session.to_owned(), from.saturating_add(1));
+    }
+
+    /// The owner's word that it kept a save of this client's, if this is it.
+    fn heard(&mut self, down: &Down, client: &str) -> bool {
+        let Down::Event {
+            session,
+            event: Event::Draft { by, revision, .. },
+        } = down
+        else {
+            return false;
+        };
+        if by != client || self.0.get(session) != Some(revision) {
+            return false;
+        }
+
+        self.0.remove(session).is_some()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -923,7 +972,44 @@ fn run_tui_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::slept;
+    use super::{Sent, slept};
+    use lh_session::protocol::{Down, Event};
+
+    /// The owner's word that it kept a save of a session, by its author and
+    /// under its revision.
+    fn kept(session: &str, revision: u64, by: &str) -> Down {
+        Down::Event {
+            session: session.into(),
+            event: Event::Draft {
+                text: String::new(),
+                caret: 0,
+                revision,
+                by: by.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_save_the_owner_kept_is_no_longer_waited_for() {
+        const CLIENT: &str = "00000000000000aa";
+        let mut sent = Sent::default();
+
+        // A save written from the draft at 2 is kept under 3, and nothing
+        // else answers for it.
+        sent.saved("root", 2);
+        assert!(!sent.is_empty());
+        assert!(!sent.heard(&kept("root", 3, "00000000000000bb"), CLIENT));
+        assert!(
+            !sent.heard(&kept("root", 2, CLIENT), CLIENT),
+            "another save"
+        );
+        assert!(!sent.is_empty());
+
+        // Its own save, at the revision it was written from: nothing waits
+        // for it any more, and waiting on it would say it was not kept.
+        assert!(sent.heard(&kept("root", 3, CLIENT), CLIENT));
+        assert!(sent.is_empty());
+    }
 
     #[test]
     fn a_sleep_is_what_the_wall_has_more_than_the_count() {

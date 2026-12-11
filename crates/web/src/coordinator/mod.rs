@@ -16,7 +16,7 @@
 //! with the fact that it may have arrived, and the page's one slot is free.
 use crate::{
     action::Action,
-    state::{Ask, DraftOut, QuestionOut, Recovered, Refused, Returned},
+    state::{Ask, ConflictOut, DraftOut, QuestionOut, Recovered, Refused, Returned},
 };
 use lh_core::model::Effort;
 use lh_session::{
@@ -228,13 +228,18 @@ pub struct Coordinator {
     ask: Option<Ask>,
     /// Text for the draft at its caret, for the next answer.
     insert: Option<String>,
-    /// The draft the owner holds for the session shown, as another
-    /// connection saved it: told to the page once, which takes it only where
-    /// nothing of its own is unsaved.
+    /// The draft the owner holds for the session shown: told to the page
+    /// once, which takes another connection's only where nothing of its own
+    /// is unsaved.
     draft: Option<DraftOut>,
-    /// This page's count of the drafts it has saved, which the owner keeps
-    /// as the draft's revision.
-    saved: u64,
+    /// The draft the owner holds, where a save was written from another one:
+    /// the page joins the two and saves the join from this revision.
+    conflict: Option<ConflictOut>,
+    /// The session whose save the owner did not keep: what is typed is the
+    /// page's still, and goes again.
+    draft_failed: Option<String>,
+    /// The tag of each session's draft save the owner has not answered yet.
+    drafting: BTreeMap<String, u64>,
 }
 
 impl Default for Coordinator {
@@ -292,7 +297,9 @@ impl Default for Coordinator {
             ask: None,
             insert: None,
             draft: None,
-            saved: 0,
+            conflict: None,
+            draft_failed: None,
+            drafting: BTreeMap::new(),
         }
     }
 }
@@ -358,7 +365,8 @@ impl Coordinator {
                 session,
                 text,
                 caret,
-            } => self.save_draft(&session, text, caret),
+                from,
+            } => self.save_draft(&session, text, caret, from),
             Action::StartUpload { session, name } => self.start_upload(&session, &name),
             Action::CancelUpload { tag } => self.cancel_upload(tag),
             Action::Detach { session, id, slot } => self.detach(&session, id.as_deref(), slot),

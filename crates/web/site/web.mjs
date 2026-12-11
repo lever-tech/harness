@@ -192,7 +192,10 @@ let warmthTimer = 0;
 let saveDraftTimer = 0;
 let draftSaveFailed = false;
 /** How long after the last edit what is typed is the owner's: the most a page
- * that goes can lose. A session left, and a page hidden, save at once. */
+ * that goes can lose. A session left, a page hidden and a prompt sent save at
+ * once. A tab closed while the connection stalls can still lose the last edit
+ * typed inside this window: the page holds it and the owner does not have it
+ * yet, and a page that is gone cannot hand it over. */
 const DRAFT_SAVE_MS = 300;
 let frame = 0;
 let wantedSession = hashSession();
@@ -220,15 +223,18 @@ function noteDraftSave(result) {
 
 /**
  * What is typed in `session` is the owner's, beside that session's log: the
- * page holds it only until it is saved, and a save of what is already there
- * is no line at all.
+ * page holds it only until it is saved, and a save of what is already there,
+ * or of what is already on its way, is no line at all. A save is written from
+ * the revision of the draft the page knows: the owner takes it only from the
+ * one it holds, and answers a save from another with that draft, which is
+ * joined with this page's rather than written over it.
  */
 function saveDraft(session, entry) {
-  if (!session || !entry || entry.draft === entry.saved) return;
+  if (!session || !entry || entry.draft === entry.saved || entry.draft === entry.sent) return;
   if (state?.connection !== 'online') return;
 
-  entry.saved = entry.draft;
-  dispatch({ type: 'draft', session, text: entry.draft, caret: entry.end });
+  entry.sent = entry.draft;
+  dispatch({ type: 'draft', session, text: entry.draft, caret: entry.end, from: entry.revision });
 }
 
 /** Every draft typed and not saved yet is the owner's, except the one with
@@ -279,7 +285,9 @@ function scheduleDraftSave() {
 
 /**
  * The draft the owner holds, as another connection saved it: the page takes
- * it only where nothing of its own is unsaved, and says so where it cannot.
+ * it only where what is written here is still what it last knew the owner
+ * held — a draft it went on from is followed, and nothing of this page's is
+ * replaced under the person. It says so where it cannot take it.
  * One this page saved is its own echo, and the coordinator never sends it.
  */
 function adoptDraft(draft) {
@@ -292,12 +300,66 @@ function adoptDraft(draft) {
 
   entry.draft = draft.text;
   entry.saved = draft.text;
+  entry.sent = null;
+  entry.revision = draft.revision;
   entry.start = draft.caret;
   entry.end = draft.caret;
   if (state?.selected === draft.session) {
     composerView.setDraftText(draft.text, draft.caret, draft.caret);
   }
   schedule();
+}
+
+/**
+ * What the owner holds, as this page's own save came back: the save is kept
+ * at the revision it was given, and what is typed since goes from there.
+ */
+function ownDraft(draft) {
+  const entry = visits.touch(draft.session);
+
+  entry.saved = draft.text;
+  entry.sent = null;
+  entry.revision = draft.revision;
+  if (entry.draft !== entry.saved && draft.session === state?.selected) {
+    scheduleDraftSave();
+  }
+}
+
+/**
+ * The owner holds another draft than the one saved from: nothing was
+ * replaced, and the two are joined here, the owner's first, a blank line
+ * between — what neither could replace is not lost by either. The join is the
+ * draft's now, and is saved again from the revision the owner named.
+ */
+function joinDraft(conflict) {
+  const entry = visits.touch(conflict.session);
+  const mine = entry.draft;
+  const next = mine.trim() === '' ? conflict.text : `${conflict.text}\n\n${mine}`;
+
+  entry.draft = next;
+  entry.saved = conflict.text;
+  entry.sent = null;
+  entry.revision = conflict.revision;
+  entry.start = next.length;
+  entry.end = next.length;
+  if (state?.selected === conflict.session) {
+    composerView.setDraftText(next, next.length, next.length);
+    if (mine.trim() !== '') flashStatus('draft changed elsewhere: added after it');
+  }
+  scheduleDraftSave();
+}
+
+/**
+ * A save the owner did not keep: what is typed is the person's still, and it
+ * goes again once this page has heard why.
+ */
+function retryDraft(failed) {
+  const entry = visits.get(failed);
+
+  if (!entry) return;
+
+  entry.sent = null;
+  if (failed === state?.selected) scheduleDraftSave();
 }
 
 let newDraftTimer = 0;
@@ -1201,7 +1263,17 @@ function apply(answer, sent) {
     }
   }
 
-  if (answer.draft && answer.draft.session === next.selected) adoptDraft(answer.draft);
+  if (answer.draft) {
+    if (answer.draft.own) ownDraft(answer.draft);
+    else adoptDraft(answer.draft);
+  }
+
+  // The owner holds another draft than the one saved from: the two are
+  // joined here, and saved again from the revision it named.
+  if (answer.conflict) joinDraft(answer.conflict);
+
+  // A save it did not keep goes again, and the notice says why it did not.
+  if (answer.draftFailed) retryDraft(answer.draftFailed);
 
   // A prompt the owner did not take is the person's again: in an empty draft
   // it is the draft, and where something is written it follows a blank line
