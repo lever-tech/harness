@@ -158,7 +158,7 @@ impl Row {
 pub struct Span {
     pub style: Style,
     pub text: String,
-    /// `None` for chrome: a gutter, a rule, padding, a spinner mark.
+    /// `None` for chrome: a gutter, a rule, padding, a mark of work going.
     pub slot: Option<Slot>,
 }
 impl Span {

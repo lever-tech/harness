@@ -963,10 +963,9 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         ["thinking · hm"]
     );
     // A frame moves the shine across the words and never the words.
-    assert_eq!(
-        words(Lines::new(&mirror, &env).at(75).head(&Key::Thinking, 40)),
-        ["thinking · hm"]
-    );
+    assert!(shines(
+        &Lines::new(&mirror, &env).at(75).head(&Key::Thinking, 40)[0]
+    ));
 
     mirror.apply(
         Event::Status {
@@ -986,10 +985,9 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         0,
         0,
     );
-    assert_eq!(
-        words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
-        ["thought · hm"]
-    );
+    let settled = Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40);
+    assert_eq!(words(settled.clone()), ["thought · hm"]);
+    assert!(!shines(&settled[0]));
 
     // A message is a message: its own text carries no mark, and a prompt of
     // the person's never does.
@@ -1054,7 +1052,7 @@ fn only_the_call_a_decision_let_run_shows_work_still_going() {
         ];
 
         keys.into_iter()
-            .flat_map(|key| words(lines.head(&key, 40)))
+            .flat_map(|key| marked(lines.head(&key, 40)))
             .collect::<Vec<_>>()
     };
 
@@ -1063,25 +1061,28 @@ fn only_the_call_a_decision_let_run_shows_work_still_going() {
     // The owner reports no phase: nothing goes, whatever the log decided.
     assert_eq!(rows(decided(), None), ["2 calls", "ls", "pwd"]);
 
-    // Neither call is decided yet: both wait, and neither turns.
+    // Neither call is decided yet: both wait, and neither shines.
     assert_eq!(rows(replied(), Some(working())), ["2 calls", "ls", "pwd"]);
 
-    // The first is decided: it runs, and only its row and its list turn.
-    assert_eq!(rows(decided(), Some(working())), ["2 calls", "ls", "pwd"]);
+    // The first is decided: it runs, and only its row and its list shine.
+    assert_eq!(
+        rows(decided(), Some(working())),
+        ["2 calls ✦", "ls ✦", "pwd"]
+    );
 
     // Its result lets the next be decided: the mark moves with the run.
     let next = || [decided(), vec![clean("a"), ruled("b", "allow", None)]].concat();
 
-    assert_eq!(rows(next(), Some(working())), ["2 calls", "ls", "pwd"]);
+    assert_eq!(rows(next(), Some(working())), ["2 calls ✦", "ls", "pwd ✦"]);
 
-    // The last result is here: the list owes nothing, and nothing turns.
+    // The last result is here: the list owes nothing, and nothing shines.
     assert_eq!(
         rows([next(), vec![clean("b")]].concat(), Some(working())),
         ["2 calls", "ls", "pwd"]
     );
 }
 
-/// An ask is still while the person is asked, and turns once they allow it
+/// An ask is still while the person is asked, and shines once they allow it
 /// once, without going on saying that it needs approval.
 #[test]
 fn an_ask_turns_only_once_the_person_allows_it() {
@@ -1109,19 +1110,17 @@ fn an_ask_turns_only_once_the_person_allows_it() {
         why: "outside workspace".into(),
     });
 
-    assert_eq!(
-        words(Lines::new(&waiting, &env).at(0).head(&key, 40)),
-        [format!("ls{:>38}", "needs approval")]
-    );
+    let held = Lines::new(&waiting, &env).at(0).head(&key, 40);
+    assert_eq!(words(held.clone()), [format!("ls{:>38}", "needs approval")]);
+    assert!(!shines(&held[0]));
 
-    // Allowed once, it runs: the row stops asking, and its mark turns.
+    // Allowed once, it runs: the row stops asking, and its words shine.
     let mut allowed = mirror(asked(Some(ruled("a", "ask", Some("allow_once")))));
     allowed.status = Some(working());
 
-    assert_eq!(
-        words(Lines::new(&allowed, &env).at(0).head(&key, 40)),
-        ["ls"]
-    );
+    let running = Lines::new(&allowed, &env).at(0).head(&key, 40);
+    assert_eq!(words(running.clone()), ["ls"]);
+    assert!(shines(&running[0]));
 }
 
 /// A closed list counts a call that did not run apart from one that failed,
@@ -1499,6 +1498,18 @@ fn open_multiline_agent_send_keeps_attach_and_store_on_the_header_line() {
     assert_eq!(body[2], "second line");
 }
 
+/// The words of each row, marked where the shine is on it: the mark of work
+/// still going is a style of the row, not a glyph added to it.
+fn marked(lines: Vec<Line>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| match shines(&line) {
+            true => format!("{} ✦", line.text()),
+            false => line.text(),
+        })
+        .collect()
+}
+
 /// The display columns `line` draws in `style`.
 fn styled_at(line: &Line, style: Style) -> Vec<usize> {
     let mut at = 0;
@@ -1559,7 +1570,11 @@ fn a_running_headers_words_shine_and_the_window_moves() {
         0,
     );
     let env = Env::default();
-    let at = |now_ms: u64| Lines::new(&mirror, &env).at(now_ms).head(&Key::Thinking, 40);
+    let at = |now_ms: u64| {
+        Lines::new(&mirror, &env)
+            .at(now_ms)
+            .head(&Key::Thinking, 40)
+    };
 
     let (start, half, whole) = (at(0), at(1_200), at(2_400));
     let row = &start[0];
