@@ -1024,6 +1024,38 @@ fn a_page_for_a_session_no_longer_shown_changes_nothing() {
     assert_eq!(sent(&answer, "read").len(), 0);
 }
 
+/// A session that has said nothing is one whose log begins where it would.
+/// A head whose records are still to come draws no block and has said
+/// something all the same: the page keeps its pane and its mark for the
+/// second, because what it draws no block from is not what it has said.
+#[test]
+fn a_head_whose_records_are_still_to_come_is_not_a_session_that_said_nothing() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+
+    let answer = page.down(&head_of(SESSION, 12));
+
+    assert_eq!(answer["state"]["ready"], json!(true));
+    assert_eq!(blocks(&answer).len(), 0, "not one record of it is read");
+    assert_eq!(
+        answer["state"]["blank"],
+        json!(false),
+        "and it is no session that said nothing"
+    );
+
+    let mut fresh = online();
+    fresh.act(json!({"type": "select", "session": SESSION}));
+
+    let answer = fresh.down(&head_of(SESSION, 0));
+
+    assert_eq!(answer["state"]["ready"], json!(true));
+    assert_eq!(
+        answer["state"]["blank"],
+        json!(true),
+        "a log that begins where it would holds nothing"
+    );
+}
+
 #[test]
 fn a_row_that_is_not_in_the_list_is_no_session_to_follow() {
     let mut page = online();

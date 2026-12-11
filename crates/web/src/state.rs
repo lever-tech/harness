@@ -78,6 +78,10 @@ pub struct State {
     /// The session shown has said where its records begin and could take a
     /// draft now. Not a transport flag: it says nothing about the socket.
     pub ready: bool,
+    /// The session shown has said nothing: its log begins where it would be.
+    /// Not the same as no block being drawn — a head whose records have not
+    /// arrived yet draws none of them — so it is the log that says it.
+    pub blank: bool,
     /// One line for the person about what just happened, or why not.
     pub notice: Option<String>,
     /// A prompt this page sent that nothing has settled yet, with its text

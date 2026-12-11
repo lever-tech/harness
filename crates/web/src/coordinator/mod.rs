@@ -480,6 +480,15 @@ impl Coordinator {
         self.connection == Connection::Online && self.shown()
     }
 
+    /// The session shown has said nothing: the log it follows begins where
+    /// that log would. A head whose records are still to come draws no block
+    /// and has said nothing all the same, so it is the head that answers this
+    /// and not what is drawn.
+    fn blank(&self) -> bool {
+        self.current()
+            .is_some_and(|hot| hot.mirror.head() == Some(0))
+    }
+
     /// The session shown has sent its own glance. Until it does, the empty
     /// mirror stands in and says of a session with shells that it has none.
     fn shown(&self) -> bool {

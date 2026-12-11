@@ -747,8 +747,10 @@ export class TranscriptView {
     }
 
     // Nothing drawn before the session says where its records begin is not
-    // nothing said: the mark waits for that.
-    const isEmpty = blocks.length === 0 && Boolean(state.ready);
+    // nothing said: the mark waits for that, and the state says which it is.
+    // A window empty while its records are still to come draws nothing and
+    // hides nothing: a pane hidden under the caret is a pane that takes it.
+    const isEmpty = Boolean(state.blank);
 
     this.dom.app.dataset.empty = String(isEmpty);
     this.dom.viewportWrap.hidden = isEmpty;
