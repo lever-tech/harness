@@ -131,6 +131,19 @@ there to print; one whose log cannot be read is named with the error, up to a
 bounded number of them, the rest counted, and the command then fails. `--state-dir DIR` selects the daemon; `--config FILE` applies
 only if this command starts it.
 
+A turn that ended wants the person until it is seen: `lh sessions seen`
+marks what `--unseen`, `--failed`, `--headless` or `--all` picks, or the ids
+it names. `--headless` is a root that no attended client began or prompted,
+as `lh run` begins one; one attended prompt makes it attended for good, and
+it is headless no more. A session nobody is at ended with nobody to tell: it
+ranks idle rather than unseen, though a failure still asks.
+`lh archive` and `lh delete` take those filters too, `--idle` with them, and
+leave out any session something runs in; `lh delete` with a filter needs
+`--yes`. The list holds no session put away, so `lh sessions seen` and
+`lh archive` read only what is not; `lh delete` with a filter reaches the
+shelf as well, bringing each session back for the moment it takes to delete
+it.
+
 A session put away is out of the list and no beginning of its id names it:
 `lh restore ID` names it whole. Until then the commands that would change it
 say `SessionArchived`, and it is not copied: bring it back first.
