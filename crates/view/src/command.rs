@@ -433,7 +433,7 @@ pub static COMMANDS: &[Command] = &[
     named("help", "every key", Action::Help, Argument::None, &[]),
     named(
         "stats",
-        "usage, cost, cache, TTFT, speeds",
+        "usage, cost, cache, TTFT, speeds; then a range and a grouping: 7d provider",
         Action::Stats,
         Argument::Text,
         &[],

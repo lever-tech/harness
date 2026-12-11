@@ -858,8 +858,8 @@ impl Served {
 
     /// `GET {public}/api/stats`: aggregated token/cost/cache/latency analytics.
     fn stats(&self, request: &http::Request) -> Answered<'_> {
+        let now = super::stats::now_ms();
         let parsed = (|| -> std::result::Result<(lh_session::stats::StatsFilter, bool), String> {
-            let now = super::stats::now_ms();
             let mut filter = lh_session::stats::StatsFilter::default();
             let mut include_archived = true;
             if let Some(query) = &request.query {
@@ -868,7 +868,8 @@ impl Served {
                     let v = http::percent(raw_v).unwrap_or_else(|| raw_v.to_owned());
                     match k {
                         "since" => {
-                            filter.since_ms = lh_session::stats::parse_time_bound(&v, now, false)?
+                            filter.since_ms = lh_session::stats::parse_time_bound(&v, now, false)?;
+                            filter.range = filter.since_ms.and(Some(v))
                         }
                         "until" => {
                             filter.until_ms = lh_session::stats::parse_time_bound(&v, now, true)?
@@ -891,7 +892,7 @@ impl Served {
             Ok(parts) => parts,
             Err(reason) => return Answered::Told("400 Bad Request", reason),
         };
-        match super::stats::collect(&self.state, filter, include_archived, &mut |_| {}) {
+        match super::stats::collect(&self.state, filter, include_archived, now, &mut |_| {}) {
             Ok(report) => match serde_json::to_string(&report) {
                 Ok(body) => Answered::Json(body),
                 Err(error) => Answered::Told("500 Internal Server Error", error.to_string()),

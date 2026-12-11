@@ -1019,34 +1019,135 @@ fn the_border_says_a_deferred_change_it_shows_and_no_notice_repeats_it() {
     );
 }
 
-#[test]
-fn stats_says_a_bucket_only_where_there_is_more_than_one() {
-    use lh_session::stats::{GroupBy, StatsBucket, StatsReport};
-
-    let bucket = |key: &str| StatsBucket {
+/// One bucket of what the stats rows are of, with what a test names.
+fn spent(key: &str, attempts: u64) -> lh_session::stats::StatsBucket {
+    lh_session::stats::StatsBucket {
         key: key.into(),
-        ..StatsBucket::default()
+        attempts,
+        ok_attempts: attempts,
+        requests: attempts,
+        prompt_tokens: 1_000_000,
+        total_tokens: 1_010_000,
+        cost: Some("$0.25".into()),
+        ..lh_session::stats::StatsBucket::default()
+    }
+}
+
+fn spend_report(buckets: &[&str]) -> lh_session::stats::StatsReport {
+    let summary = spent("total", 3);
+
+    lh_session::stats::StatsReport {
+        group_by: lh_session::stats::GroupBy::Model,
+        range: Some("30d".into()),
+        purpose: None,
+        logs_scanned: 4,
+        skipped_lines: 0,
+        all_time_attempts: summary.attempts,
+        summary,
+        buckets: buckets.iter().map(|key| spent(key, 3)).collect(),
+    }
+}
+
+#[test]
+fn stats_says_what_it_is_of_and_never_how_to_ask() {
+    let mut app = following();
+    app.handle(Occurrence::Stats(Ok(spend_report(&["qwen4"]))), 0);
+
+    // The title is the scope and the grouping; how to ask for them is what
+    // help is for, and does not sit over every reading of the numbers.
+    let screen = text(&mut app);
+    assert!(screen.contains("stats · 30d · model"), "{screen}");
+    assert!(!screen.contains("e.g."), "{screen}");
+}
+
+#[test]
+fn stats_rows_are_short_enough_to_keep_their_aside() {
+    let summary = lh_session::stats::StatsBucket {
+        attempts: 108_844,
+        ok_attempts: 106_000,
+        failed_attempts: 2_844,
+        requests: 106_041,
+        total_tokens: 10_670_000_000,
+        prompt_tokens: 10_560_000_000,
+        completion_tokens: 109_750_000,
+        cache_hit_pct: 98.4,
+        cost: Some("≥ $160.72".into()),
+        priced: 0,
+        estimated: 104_255,
+        unpriced: 7_432,
+        ttft_p50_ms: Some(1_664),
+        avg_decode_tok_s: Some(109.3),
+        tool_calls: 144_610,
+        tool_failures: 285,
+        ..lh_session::stats::StatsBucket::default()
     };
-    let report = |keys: &[&str]| StatsReport {
-        group_by: GroupBy::Model,
-        sessions_scanned: 1,
-        summary: bucket("all"),
-        buckets: keys.iter().map(|key| bucket(key)).collect(),
+    let report = lh_session::stats::StatsReport {
+        group_by: lh_session::stats::GroupBy::Model,
+        range: None,
+        purpose: None,
+        logs_scanned: 1_711,
+        skipped_lines: 0,
+        all_time_attempts: summary.attempts,
+        summary,
+        buckets: Vec::new(),
     };
     let mut app = following();
+    app.handle(Occurrence::Stats(Ok(report)), 0);
 
-    // One bucket repeats the summary: only the four rows above it stand.
-    app.handle(Occurrence::Stats(Ok(report(&["qwen4"]))), 0);
+    let rows = listed(&mut app);
+    let row = |name: &str| {
+        rows.iter()
+            .find(|row| row.starts_with(name))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // A count is short, and the aside it leaves room for is still there.
+    let attempts = row("attempts");
+    assert!(attempts.contains("108.8K"), "{attempts}");
+    assert!(attempts.contains("106,041 requests"), "{attempts}");
+    assert!(!attempts.contains("108844"), "{attempts}");
+    // A price is the one form the report counted it in, `≥` and all.
+    assert!(row("cost").contains("≥ $160.72"), "{:?}", row("cost"));
+    assert!(row("cost").contains("104.3K est"), "{:?}", row("cost"));
+    // A latency is seconds, not milliseconds.
+    assert!(row("latency").contains("1.66s"), "{:?}", row("latency"));
+    // The cache writes say how long the provider keeps them, and the split
+    // has a row of its own so the aside beside it survives.
+    let write = row("write");
+    assert!(write.contains("1h 0"), "{write}");
+    assert!(write.contains("5m 0"), "{write}");
+}
+
+#[test]
+fn nothing_matched_is_one_row_of_what_there_was_to_match() {
+    let mut report = spend_report(&[]);
+    report.summary = spent("total", 0);
+    report.all_time_attempts = 111_036;
+
+    let mut app = following();
+    app.handle(Occurrence::Stats(Ok(report)), 0);
+
+    // The one row: no summary of zeros, and no tools nobody used.
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("no attempts match"), "{rows:?}");
+    assert!(rows[0].contains("111,036 in all time"), "{rows:?}");
+}
+
+#[test]
+fn stats_says_a_bucket_only_where_there_is_more_than_one() {
+    let mut app = following();
+
+    // One bucket repeats the summary: only the rows above it stand.
+    app.handle(Occurrence::Stats(Ok(spend_report(&["qwen4"]))), 0);
     let rows = listed(&mut app);
     assert!(!rows.iter().any(|row| row.starts_with("qwen4")), "{rows:?}");
-    assert!(
-        rows.iter().any(|row| row.starts_with("total spend")),
-        "{rows:?}"
-    );
+    assert!(rows.iter().any(|row| row.starts_with("cost")), "{rows:?}");
     press(&mut app, Key::new(Code::Esc));
 
     // Two buckets say what the summary cannot.
-    app.handle(Occurrence::Stats(Ok(report(&["qwen4", "opus"]))), 0);
+    app.handle(Occurrence::Stats(Ok(spend_report(&["qwen4", "opus"]))), 0);
     let rows = listed(&mut app);
     assert!(rows.iter().any(|row| row.starts_with("qwen4")), "{rows:?}");
     assert!(rows.iter().any(|row| row.starts_with("opus")), "{rows:?}");

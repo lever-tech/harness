@@ -6,6 +6,16 @@
 const RANGES = ['24h', '7d', '30d', '90d', 'all'];
 const GROUPS = ['model', 'provider', 'profile', 'day', 'week', 'month'];
 
+/** A count with its thousands set apart, as the reports write them. */
+function fmtNumber(n) {
+  return String(n ?? 0).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/** One of a thing, or however many: `1 request`, `3 requests`. */
+function plural(n, one, many) {
+  return `${fmtNumber(n)} ${n === 1 ? one : many}`;
+}
+
 function fmtCount(n) {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
@@ -158,8 +168,25 @@ export class StatsView {
   render(report) {
     const s = report.summary;
 
+    // Nothing matched is one line, said once, with what there was to match:
+    // a table of zeros would read as a session that spent none.
+    if (!s.attempts) {
+      this.status.textContent = '';
+
+      const line = `no attempts match (${fmtNumber(report.all_time_attempts)} in all time)`;
+
+      this.body.replaceChildren(el('p', { class: 'stats-empty' }, line));
+      return;
+    }
+
+    const skipped = report.skipped_lines
+      ? ` · ${fmtNumber(report.skipped_lines)} lines could not be read`
+      : '';
+
     this.status.textContent =
-      `${report.sessions_scanned} sessions scanned (${s.sessions} matched) · ${s.requests} requests (${s.failed_requests} failed, ${s.retried_requests} retried) · ${s.tool_calls} tool calls (${s.tool_failures} failed)`;
+      `${plural(report.logs_scanned, 'log', 'logs')} scanned (${fmtNumber(s.logs)} matched) · ` +
+      `${plural(s.attempts, 'attempt', 'attempts')} (${fmtNumber(s.failed_attempts)} failed, ${fmtNumber(s.retried_attempts)} retried) · ` +
+      `${plural(s.requests, 'request', 'requests')}${skipped}`;
 
     const card = (label, value, sub = '') => el(
       'div',
@@ -169,27 +196,32 @@ export class StatsView {
       sub ? el('div', { class: 'stats-card-sub' }, sub) : null,
     );
 
+    // A price, and a spend saved, are written where they were counted: the
+    // page shows the one form every surface shows and rounds nothing itself.
     const cards = el(
       'div',
       { class: 'stats-cards' },
-      card('total spend', `$${s.cost_usd.toFixed(4)}`, `cache saved ~$${s.cache_saved_usd.toFixed(4)}`),
+      card(
+        'cost',
+        s.cost ?? '-',
+        `${fmtNumber(s.priced)} priced · ${fmtNumber(s.estimated)} estimated · ${fmtNumber(s.unpriced)} unpriced`,
+      ),
       card('tokens', fmtCount(s.total_tokens), `${fmtCount(s.prompt_tokens)} in · ${fmtCount(s.completion_tokens)} out`),
-      card('cache hit rate', `${s.cache_hit_pct.toFixed(1)}%`, `${fmtCount(s.cached_tokens)} cached · ${fmtCount(s.cache_write_tokens)} write`),
+      card('cache hit rate', `${s.cache_hit_pct.toFixed(0)}%`, `${fmtCount(s.cached_tokens)} read · ${fmtCount(s.cache_write_1h_tokens)} 1h · ${fmtCount(s.cache_write_5m_tokens)} 5m write`),
+      card('cache saved', s.cache_saved ?? '-', `${plural(s.cache_misses, 'miss', 'misses')} · ${fmtCount(s.recached_tokens)} re-cached`),
       card('ttft p50 / p95', `${fmtMs(s.ttft_p50_ms)} / ${fmtMs(s.ttft_p95_ms)}`, `answer p50 ${fmtMs(s.answer_ttft_p50_ms)}`),
       card('speed enc / dec', `${fmtRate(s.avg_encode_tok_s)} / ${fmtRate(s.avg_decode_tok_s)}`, 'tok/s'),
     );
 
-    if (!report.buckets?.length) {
-      this.body.replaceChildren(cards, el('p', { class: 'stats-empty' }, 'nothing in this range'));
-      return;
-    }
-
     const th = (text, numeric = true) => el('th', { class: 'stats-head-cell', 'data-num': String(numeric) }, text);
     const td = (text, numeric = true) => el('td', { class: 'stats-cell', 'data-num': String(numeric) }, text);
 
+    // A purpose is a request's and a tool call is none: a view of one purpose
+    // holds no tool calls to count.
+    const tools = report.purpose == null;
     const head = el('tr', {},
       th(report.group_by, false),
-      th('reqs'),
+      th('attempts'),
       th('tokens'),
       th('tok%'),
       th('cache%'),
@@ -197,19 +229,19 @@ export class StatsView {
       th('cost%'),
       th('ttft p50'),
       th('dec t/s'),
-      th('tools'),
+      ...(tools ? [th('tools')] : []),
     );
     const rows = report.buckets.map((b) => el('tr', {},
       td(b.key, false),
-      td(String(b.requests)),
+      td(fmtNumber(b.attempts)),
       td(fmtCount(b.total_tokens)),
       td(`${b.token_share_pct.toFixed(1)}%`),
       td(`${b.cache_hit_pct.toFixed(1)}%`),
-      td(`$${b.cost_usd.toFixed(4)}`),
+      td(b.cost ?? '-'),
       td(`${b.cost_share_pct.toFixed(1)}%`),
       td(fmtMs(b.ttft_p50_ms)),
       td(fmtRate(b.avg_decode_tok_s)),
-      td(`${b.tool_calls}${b.tool_failures ? ` (${b.tool_failures}!)` : ''}`),
+      ...(tools ? [td(`${fmtNumber(b.tool_calls)}${b.tool_failures ? ` (${fmtNumber(b.tool_failures)}!)` : ''}`)] : []),
     ));
 
     const table = el(
