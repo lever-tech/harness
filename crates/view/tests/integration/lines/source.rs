@@ -104,7 +104,7 @@ fn footers_use_two_hundred_columns_and_structural_nodes_have_no_source() {
     });
     let expected = words(
         lines
-            .head(&footer, 200)
+            .head(&footer, 200, true)
             .into_iter()
             .chain(lines.body(&footer, 200))
             .collect(),

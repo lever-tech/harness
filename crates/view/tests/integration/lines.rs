@@ -11,9 +11,9 @@ use lh_session::{
     protocol::{Event, Question},
 };
 use lh_view::{
-    outline::Content,
+    outline::{Content, Outline, Part as Place},
     page::{
-        self, Key,
+        self, Key, Zoom,
         lines::{Env, Held, Lines},
     },
 };
@@ -28,7 +28,7 @@ fn words(lines: Vec<Line>) -> Vec<String> {
 fn head(records: Vec<serde_json::Value>, key: Key) -> Vec<String> {
     let mirror = mirror(records);
     let env = Env::default();
-    words(Lines::new(&mirror, &env).head(&key, 40))
+    words(Lines::new(&mirror, &env).head(&key, 40, true))
 }
 
 /// Prompts keep their words, with no decoration, and answers use markdown spans.
@@ -41,7 +41,7 @@ fn user_and_answer() {
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
-    let prompt = lines.head(&node(1, Part::User), 40);
+    let prompt = lines.head(&node(1, Part::User), 40, true);
 
     assert_eq!(words(prompt.clone()), ["hello", "世界"]);
     assert!(
@@ -53,7 +53,7 @@ fn user_and_answer() {
     // What a person wrote stands on the ground of their messages.
     assert!(prompt.iter().all(|line| line.paper == Some(Style::Paper)));
 
-    let answer = lines.head(&node(2, Part::Text), 40);
+    let answer = lines.head(&node(2, Part::Text), 40, true);
     assert!(answer.iter().all(|line| line.paper.is_none()));
     assert_eq!(words(answer.clone()), ["bold and code", "", "- item"]);
     assert!(
@@ -105,7 +105,7 @@ fn thought() {
     let lines = Lines::new(&mirror, &env);
     let key = node(1, Part::Thought);
 
-    assert_eq!(words(lines.head(&key, 40)), ["thought · consider"]);
+    assert_eq!(words(lines.head(&key, 40, true)), ["thought · consider"]);
     let body = lines.body(&key, 40);
     assert_eq!(words(body.clone()), ["consider", "carefully"]);
     assert!(
@@ -127,7 +127,10 @@ fn shell() {
     let lines = Lines::new(&plain, &env);
     let key = node(1, Part::Call(0));
 
-    assert_eq!(words(lines.head(&key, 24)), ["printf hello        0.2s"]);
+    assert_eq!(
+        words(lines.head(&key, 24, true)),
+        ["printf hello        0.2s"]
+    );
     assert_eq!(
         words(lines.body(&key, 40)),
         ["request · printf hello", "pwd", "model saw this"]
@@ -148,7 +151,7 @@ fn shell() {
             tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
         ]);
         let lines = Lines::new(&named, &env);
-        let head = lines.head(&key, 24);
+        let head = lines.head(&key, 24, true);
 
         assert_eq!(head[0].spans[0], Span::of(Style::Muted, "db "));
         assert_eq!(words(head), [said]);
@@ -202,7 +205,10 @@ fn policy() {
         let lines = Lines::new(&mirror, &env);
         let key = node(1, Part::Call(0));
 
-        assert_eq!(words(lines.head(&key, 40)), [format!("ls{:>38}", expected)]);
+        assert_eq!(
+            words(lines.head(&key, 40, true)),
+            [format!("ls{:>38}", expected)]
+        );
         assert_eq!(words(lines.body(&key, 40)), ["outside workspace"]);
     }
 }
@@ -269,14 +275,17 @@ fn failure() {
     let lines = Lines::new(&mirror, &env);
 
     assert_eq!(
-        words(lines.head(&node(1, Part::Failure), 40)),
+        words(lines.head(&node(1, Part::Failure), 40, true)),
         ["Overloaded · 503 · retried"]
     );
     assert_eq!(
         words(lines.body(&node(1, Part::Failure), 40)),
         ["try later"]
     );
-    assert_eq!(words(lines.head(&node(3, Part::Failure), 40)), ["Network"]);
+    assert_eq!(
+        words(lines.head(&node(3, Part::Failure), 40, true)),
+        ["Network"]
+    );
 }
 
 /// Compaction measurements use only known sides; its checkpoint is markdown.
@@ -298,7 +307,7 @@ fn edit() {
     let lines = Lines::new(&mirror, &env);
 
     assert_eq!(
-        words(lines.head(&node(2, Part::Edit), 40)),
+        words(lines.head(&node(2, Part::Edit), 40, true)),
         ["compacted · 247k → 31k"]
     );
     assert_eq!(words(lines.body(&node(2, Part::Edit), 40)), ["summary"]);
@@ -343,15 +352,15 @@ fn groups() {
     let lines = Lines::new(&mirror, &env);
 
     assert_eq!(
-        words(lines.head(&node(1, Part::Work(1)), 40)),
+        words(lines.head(&node(1, Part::Work(1)), 40, true)),
         ["2 calls · 1 failed"]
     );
     assert_eq!(
-        words(lines.head(&node(6, Part::Work(0)), 40)),
+        words(lines.head(&node(6, Part::Work(0)), 40, true)),
         ["1 thought"]
     );
     assert_eq!(
-        words(lines.head(&node(11, Part::Rewind), 40)),
+        words(lines.head(&node(11, Part::Rewind), 40, true)),
         ["rewound · 1 turn left behind"]
     );
 }
@@ -378,7 +387,10 @@ fn footer() {
         part: Part::Turn,
     });
 
-    assert_eq!(words(lines.head(&key, 40)), ["2m 10s · 14:32 · $0.12"]);
+    assert_eq!(
+        words(lines.head(&key, 40, true)),
+        ["2m 10s · 14:32 · $0.12"]
+    );
     assert_eq!(
         words(lines.body(&key, 40)),
         [
@@ -417,7 +429,7 @@ fn footer_outcomes_and_unpriced_usage() {
         let lines = Lines::new(&mirror, &env);
 
         assert_eq!(
-            words(lines.head(&key, 80)),
+            words(lines.head(&key, 80, true)),
             [format!("{prefix} · 0s · 23:00 · 1.5k tok")]
         );
         assert_eq!(
@@ -451,13 +463,19 @@ fn live_and_queued() {
     let lines = Lines::new(&mirror, &env);
 
     assert_eq!(
-        words(lines.head(&Key::Thinking, 40)),
+        words(lines.head(&Key::Thinking, 40, true)),
         ["thought · consider"]
     );
     assert_eq!(words(lines.body(&Key::Thinking, 40)), ["consider"]);
-    assert_eq!(words(lines.head(&Key::Saying, 40)), ["answer"]);
-    assert_eq!(words(lines.head(&Key::Queued(8), 40)), ["queued · wait"]);
-    assert_eq!(words(lines.head(&Key::Queued(9), 40)), Vec::<String>::new());
+    assert_eq!(words(lines.head(&Key::Saying, 40, true)), ["answer"]);
+    assert_eq!(
+        words(lines.head(&Key::Queued(8), 40, true)),
+        ["queued · wait"]
+    );
+    assert_eq!(
+        words(lines.head(&Key::Queued(9), 40, true)),
+        Vec::<String>::new()
+    );
 }
 
 /// Wide characters and markdown structures fit at normal and narrow terminal widths.
@@ -482,7 +500,7 @@ fn width_bound() {
     for width in [40, 12, 1, 0] {
         for block in page::blocks(&mirror, page::Zoom::Steps) {
             for line in lines
-                .head(&block.key, width)
+                .head(&block.key, width, true)
                 .into_iter()
                 .chain(lines.body(&block.key, width))
             {
@@ -503,7 +521,7 @@ fn a_table_is_drawn_with_no_frame_around_it() {
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
-    let table = words(lines.head(&node(1, Part::Text), 40));
+    let table = words(lines.head(&node(1, Part::Text), 40, true));
 
     assert_eq!(
         table,
@@ -547,7 +565,7 @@ fn mixed_prices() {
     });
 
     assert_eq!(
-        words(lines.head(&key, 80)),
+        words(lines.head(&key, 80, true)),
         ["0s · 00:00 · $0.12 + unpriced tokens"]
     );
 }
@@ -568,7 +586,7 @@ fn resolved_approval() {
     let lines = Lines::new(&mirror, &env);
     let key = node(1, Part::Call(0));
 
-    assert_eq!(words(lines.head(&key, 12)), ["abcdefg 0.2s"]);
+    assert_eq!(words(lines.head(&key, 12, true)), ["abcdefg 0.2s"]);
     assert_eq!(
         words(lines.body(&key, 40)),
         [
@@ -590,7 +608,7 @@ fn narrow_call_facts() {
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
-    let rows = words(lines.head(&node(1, Part::Call(0)), 12));
+    let rows = words(lines.head(&node(1, Part::Call(0)), 12, true));
 
     assert_eq!(rows, ["ls interrupt"]);
 }
@@ -676,7 +694,7 @@ mod calls {
         let lines = Lines::new(&mirror, &env);
         let key = node(1, Part::Call(0));
 
-        (words(lines.head(&key, width)), lines.source(&key))
+        (words(lines.head(&key, width, true)), lines.source(&key))
     }
 
     /// A shell that runs no command names the value it reads, not only that it reads one.
@@ -847,7 +865,7 @@ mod calls {
         let lines = Lines::new(&mirror, &env);
         let key = node(1, Part::Call(0));
 
-        assert_eq!(words(lines.head(&key, 40)), ["read \"out\""]);
+        assert_eq!(words(lines.head(&key, 40, true)), ["read \"out\""]);
         assert_eq!(words(lines.body(&key, 40)), ["request · read \"out\""]);
         assert_eq!(lines.source(&key), "read \"out\"");
     }
@@ -867,7 +885,7 @@ mod calls {
         let key = node(1, Part::Call(0));
 
         assert_eq!(
-            words(lines.head(&key, 40)),
+            words(lines.head(&key, 40, true)),
             ["shell                            not run"]
         );
         assert_eq!(
@@ -941,7 +959,7 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
 
     // No phase is reported: thinking is not active, so label settles to thought.
     assert_eq!(
-        words(Lines::new(&mirror, &env).head(&Key::Thinking, 40)),
+        words(Lines::new(&mirror, &env).head(&Key::Thinking, 40, true)),
         ["thought · hm"]
     );
 
@@ -959,12 +977,18 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
     );
 
     assert_eq!(
-        words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
+        words(
+            Lines::new(&mirror, &env)
+                .at(0)
+                .head(&Key::Thinking, 40, true)
+        ),
         ["thinking · hm"]
     );
     // A frame moves the shine across the words and never the words.
     assert!(shines(
-        &Lines::new(&mirror, &env).at(75).head(&Key::Thinking, 40)[0]
+        &Lines::new(&mirror, &env)
+            .at(75)
+            .head(&Key::Thinking, 40, true)[0]
     ));
 
     mirror.apply(
@@ -985,21 +1009,23 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         0,
         0,
     );
-    let settled = Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40);
+    let settled = Lines::new(&mirror, &env)
+        .at(0)
+        .head(&Key::Thinking, 40, true);
     assert_eq!(words(settled.clone()), ["thought · hm"]);
     assert!(!shines(&settled[0]));
 
     // A message is a message: its own text carries no mark, and a prompt of
     // the person's never does.
     assert_eq!(
-        words(Lines::new(&mirror, &env).at(0).head(&Key::Saying, 40)),
+        words(Lines::new(&mirror, &env).at(0).head(&Key::Saying, 40, true)),
         ["so"]
     );
     assert_eq!(
         words(
             Lines::new(&mirror, &env)
                 .at(0)
-                .head(&node(1, Part::User), 40)
+                .head(&node(1, Part::User), 40, true)
         ),
         ["go"]
     );
@@ -1015,7 +1041,11 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         0,
     );
     assert_eq!(
-        words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
+        words(
+            Lines::new(&mirror, &env)
+                .at(0)
+                .head(&Key::Thinking, 40, true)
+        ),
         ["thought · hm"]
     );
 }
@@ -1052,7 +1082,7 @@ fn only_the_call_a_decision_let_run_shows_work_still_going() {
         ];
 
         keys.into_iter()
-            .flat_map(|key| marked(lines.head(&key, 40)))
+            .flat_map(|key| marked(lines.head(&key, 40, true)))
             .collect::<Vec<_>>()
     };
 
@@ -1110,7 +1140,7 @@ fn an_ask_turns_only_once_the_person_allows_it() {
         why: "outside workspace".into(),
     });
 
-    let held = Lines::new(&waiting, &env).at(0).head(&key, 40);
+    let held = Lines::new(&waiting, &env).at(0).head(&key, 40, true);
     assert_eq!(words(held.clone()), [format!("ls{:>38}", "needs approval")]);
     assert!(!shines(&held[0]));
 
@@ -1118,7 +1148,7 @@ fn an_ask_turns_only_once_the_person_allows_it() {
     let mut allowed = mirror(asked(Some(ruled("a", "ask", Some("allow_once")))));
     allowed.status = Some(working());
 
-    let running = Lines::new(&allowed, &env).at(0).head(&key, 40);
+    let running = Lines::new(&allowed, &env).at(0).head(&key, 40, true);
     assert_eq!(words(running.clone()), ["ls"]);
     assert!(shines(&running[0]));
 }
@@ -1145,7 +1175,7 @@ fn a_closed_list_says_what_did_not_run_and_what_was_compacted() {
     let work = node(1, Part::Work(1));
 
     assert_eq!(
-        words(lines.head(&work, 80)),
+        words(lines.head(&work, 80, true)),
         ["3 calls · 1 failed · 1 denied · 1 not run"]
     );
     // The stretch between two things the turn told holds the work and the
@@ -1156,7 +1186,8 @@ fn a_closed_list_says_what_did_not_run_and_what_was_compacted() {
                 seq: 1,
                 part: Part::Work(1)
             }),
-            80
+            80,
+            true
         )),
         ["3 calls · 1 failed · 1 denied · 1 not run · 1 compaction"]
     );
@@ -1179,7 +1210,7 @@ fn an_agent_call_says_it_failed_in_words_of_its_own() {
 
     // The child's own row says what became of it, and never an exit code.
     assert_eq!(
-        words(lines.head(&key, 40)),
+        words(lines.head(&key, 40, true)),
         ["review: check this         failed · 0.2s"]
     );
     assert_eq!(lines.statement(&key), "review: check this · failed · 0.2s");
@@ -1261,7 +1292,7 @@ fn attached_media_files_render_labels_on_user_and_tool_blocks() {
     // User message renders Media::label() in both TUI head and Web detail.
     let user = node(1, Part::User);
     let head_text: Vec<_> = lines
-        .head(&user, 80)
+        .head(&user, 80, true)
         .into_iter()
         .map(|l| l.text())
         .collect();
@@ -1400,16 +1431,16 @@ fn blank_shell_command_falls_back_to_tool_name_without_leading_separator() {
 
     let default_shell = node(1, Part::Call(0));
     assert_eq!(lines.statement(&default_shell), "shell · exit 1");
-    assert_eq!(lines.head(&default_shell, 40).len(), 1);
+    assert_eq!(lines.head(&default_shell, 40, true).len(), 1);
     assert!(
-        lines.head(&default_shell, 40)[0]
+        lines.head(&default_shell, 40, true)[0]
             .text()
             .starts_with("shell")
     );
 
     let named_shell = node(1, Part::Call(1));
     assert_eq!(lines.statement(&named_shell), "box");
-    assert_eq!(lines.head(&named_shell, 40)[0].text(), "box");
+    assert_eq!(lines.head(&named_shell, 40, true)[0].text(), "box");
 }
 
 #[test]
@@ -1451,7 +1482,7 @@ fn call_header_clipping_is_monotonic_and_preserves_wide_leading_graphemes() {
     // Facts are "interrupted, may have run · 1.2s" (32 cols).
     // At width = 34 (fact_width + 2), the ASCII command must not collapse to 1 col,
     // and the wide-character command must still render its leading grapheme.
-    let ascii = lines.head(&node(1, Part::Call(0)), 34);
+    let ascii = lines.head(&node(1, Part::Call(0)), 34, true);
     assert_eq!(ascii.len(), 1);
     assert!(
         ascii[0].text().starts_with("cargo test"),
@@ -1459,7 +1490,7 @@ fn call_header_clipping_is_monotonic_and_preserves_wide_leading_graphemes() {
         ascii[0].text()
     );
 
-    let wide = lines.head(&node(1, Part::Call(1)), 34);
+    let wide = lines.head(&node(1, Part::Call(1)), 34, true);
     assert_eq!(wide.len(), 1);
     assert!(
         wide[0].text().starts_with("日本語"),
@@ -1573,7 +1604,7 @@ fn a_header_whose_work_goes_shines_and_the_window_moves() {
     let at = |now_ms: u64| {
         Lines::new(&mirror, &env)
             .at(now_ms)
-            .head(&Key::Thinking, 40)
+            .head(&Key::Thinking, 40, true)
     };
 
     let (start, half, whole) = (at(0), at(1_200), at(2_400));
@@ -1622,18 +1653,109 @@ fn a_block_whose_work_is_done_wears_no_shine() {
     let mut running = mirror(records());
     running.status = Some(working());
     assert!(Lines::new(&running, &env).active(&key));
-    assert!(shines(&Lines::new(&running, &env).at(0).head(&key, 40)[0]));
+    assert!(shines(
+        &Lines::new(&running, &env).at(0).head(&key, 40, true)[0]
+    ));
 
     // Its result is here: the row says what it did, and says it the same on
     // any frame, with no shine left on it.
     let mut done = mirror([records(), vec![result("a")]].concat());
     done.status = Some(working());
-    let settled = |now_ms: u64| words(Lines::new(&done, &env).at(now_ms).head(&key, 40));
-    let row = &Lines::new(&done, &env).at(0).head(&key, 40)[0];
+    let settled = |now_ms: u64| words(Lines::new(&done, &env).at(now_ms).head(&key, 40, true));
+    let row = &Lines::new(&done, &env).at(0).head(&key, 40, true)[0];
 
     assert!(!Lines::new(&done, &env).active(&key));
     assert_eq!(settled(0), settled(1_200));
     assert!(settled(0)[0].ends_with("exited"));
     assert!(!shines(row));
     assert!(row.spans.iter().any(|span| span.style == Style::Muted));
+}
+
+/// The keys the layout draws moving, in reading order: the row's words carry
+/// the mark of work that is not done, and only the blocks the person can see
+/// are laid out at all.
+fn moving(outline: &Outline<Key, Line>) -> Vec<Key> {
+    let mut keys: Vec<Key> = outline
+        .rows()
+        .iter()
+        .filter(|row| row.part == Place::Head(0))
+        .filter(|row| row.line().is_some_and(shines))
+        .filter_map(|row| row.key)
+        .collect();
+    keys.dedup();
+    keys
+}
+
+/// A layout of `mirror` at `zoom`, one screen wide enough for the whole turn.
+fn laid(mirror: &lh_session::client::Mirror, zoom: Zoom) -> Outline<Key, Line> {
+    let env = Env::default();
+    let shown = page::Shown::whole(mirror);
+    let blocks = page::blocks_at(mirror, zoom, 0, &shown);
+    let content = Lines::new(mirror, &env).at(0).showing(shown);
+    let mut outline = Outline::default();
+    outline.lay(&blocks, &content, 80, 24);
+    outline
+}
+
+/// One mover per chain: a collapsed list shines on behalf of the call it
+/// holds, and the moment it opens that call shines and the list goes still.
+#[test]
+fn one_block_of_a_chain_moves_and_the_list_leaves_it_to_the_call() {
+    // Two calls, the first answered and the second still owed a result: the
+    // stretch is one list, and it is going because the second call is.
+    let mut mirror = mirror(vec![
+        started(1),
+        user("go"),
+        calls(&["a", "b"]),
+        ruled("a", "allow", None),
+        ruled("b", "allow", None),
+        result("a"),
+    ]);
+    mirror.status = Some(working());
+    let list = node(2, Part::Work(1));
+    let second = node(2, Part::Call(1));
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env).at(0);
+
+    // The list and the call it holds are both going; which of them moves is
+    // the layout's to say, not theirs.
+    assert!(lines.active(&list) && lines.active(&second));
+
+    // Closed, the list stands for what it hides, and the call is not drawn.
+    assert_eq!(moving(&laid(&mirror, Zoom::Story)), [list]);
+
+    // Open, the call that has the work shines and the list over it is still.
+    assert_eq!(moving(&laid(&mirror, Zoom::Steps)), [second]);
+}
+
+/// The person's own fold moves the mark with what it hides: the list they
+/// close takes the motion over from the call, without either block changing
+/// a word.
+#[test]
+fn a_fold_the_person_makes_moves_the_mark_to_the_block_that_shows_it() {
+    let mut mirror = mirror(vec![
+        started(1),
+        user("go"),
+        calls(&["a", "b"]),
+        ruled("a", "allow", None),
+        ruled("b", "allow", None),
+        result("a"),
+    ]);
+    mirror.status = Some(working());
+    let list = node(2, Part::Work(1));
+    let second = node(2, Part::Call(1));
+    let env = Env::default();
+    let shown = page::Shown::whole(&mirror);
+    let blocks = page::blocks_at(&mirror, Zoom::Steps, 0, &shown);
+    let content = Lines::new(&mirror, &env).at(0).showing(shown);
+    let mut outline = Outline::default();
+
+    outline.lay(&blocks, &content, 80, 24);
+    assert_eq!(moving(&outline), [second]);
+
+    // Folded by hand, the same blocks lay out again: the words of both are
+    // the ones they already had, and the mark is on the list alone.
+    outline.toggle(list);
+    outline.lay(&blocks, &content, 80, 24);
+    assert_eq!(moving(&outline), [list]);
 }
