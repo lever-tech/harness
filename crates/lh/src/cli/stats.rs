@@ -5,6 +5,7 @@ use super::{Invocation, state_dir};
 use lh_core::{
     error::{Error, Fact, Result},
     record::Purpose,
+    usage::Billings,
 };
 use lh_host::output;
 use lh_session::stats::{
@@ -39,11 +40,12 @@ pub(crate) fn parse_purpose(text: &str) -> std::result::Result<Purpose, String> 
 pub(crate) fn collect(
     state_dir: &Path,
     filter: StatsFilter,
+    billings: &Billings,
     include_archived: bool,
     now_ms: u64,
     emit_row: &mut dyn FnMut(&AttemptRow),
 ) -> Result<StatsReport> {
-    let mut agg = Aggregator::new(filter);
+    let mut agg = Aggregator::new(filter, billings.clone());
     let mut roots = vec![state_dir.join("sessions")];
     if include_archived {
         roots.push(state_dir.join("archive"));
@@ -118,6 +120,7 @@ fn scan_session(
 
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let state = state_dir(invocation)?;
+    let billings = super::setup::billings(invocation)?;
     let now = now_ms();
 
     let since_ms = match invocation.get("since") {
@@ -168,21 +171,29 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
 
     if jsonl_out {
         let mut write_err: Option<Error> = None;
-        let _ = collect(&state, filter, include_archived, now, &mut |row| {
-            if write_err.is_some() {
-                return;
-            }
-            match serde_json::to_string(row) {
-                Ok(line) => {
-                    if let Err(err) = writeln!(out, "{line}") {
-                        write_err = Some(Error::from(err));
+        let _ = collect(
+            &state,
+            filter,
+            &billings,
+            include_archived,
+            now,
+            &mut |row| {
+                if write_err.is_some() {
+                    return;
+                }
+                match serde_json::to_string(row) {
+                    Ok(line) => {
+                        if let Err(err) = writeln!(out, "{line}") {
+                            write_err = Some(Error::from(err));
+                        }
+                    }
+                    Err(err) => {
+                        write_err =
+                            Some(Error::new("InvalidJson").with(Fact::Reason(err.to_string())));
                     }
                 }
-                Err(err) => {
-                    write_err = Some(Error::new("InvalidJson").with(Fact::Reason(err.to_string())));
-                }
-            }
-        })?;
+            },
+        )?;
         if let Some(err) = write_err {
             return Err(err);
         }
@@ -190,7 +201,14 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         return Ok(0);
     }
 
-    let report = collect(&state, filter, include_archived, now, &mut |_| {})?;
+    let report = collect(
+        &state,
+        filter,
+        &billings,
+        include_archived,
+        now,
+        &mut |_| {},
+    )?;
     if json_out {
         let value = serde_json::to_value(&report)
             .map_err(|err| Error::new("InvalidJson").with(Fact::Reason(err.to_string())))?;

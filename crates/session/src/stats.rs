@@ -5,10 +5,10 @@
 use crate::record::Record;
 use lh_core::{
     conversation::{Role, Status},
-    model::Wire,
-    record::{Attempt, Purpose},
+    model::{CacheTtl, Wire},
+    record::Purpose,
     url::Url,
-    usage::{Usage, money},
+    usage::{Billing, Billings, Price, dollars, price},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,9 +17,10 @@ const MS_PER_HOUR: u64 = 3_600_000;
 const MS_PER_DAY: u64 = 86_400_000;
 /// The shortest prefix a provider caches: below it a miss costs nothing.
 const CACHE_MISS_MIN_TOKENS: u64 = 1_024;
-/// How long a prefix may have gone unwatched and still be expected warm: the
-/// longest TTL lh can buy, an hour.
-const CACHE_WARM_MS: u64 = MS_PER_HOUR;
+/// The widest a bucket key may be in the table.
+const KEY_MAX: usize = 36;
+/// Where a wrapped summary line begins: under its own body, past the label.
+const HANGING: usize = 12;
 
 /// How grouped breakdown rows are bucketed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -77,39 +78,6 @@ pub struct StatsFilter {
     pub group_by: GroupBy,
 }
 
-/// Where an attempt's price came from, and whether it has one at all: an
-/// attempt is exactly one of these, so the three counts add up to the
-/// attempts they are reported beside.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Price {
-    /// The provider accounted for the request itself.
-    Reported,
-    /// The provider reported no price, and the local estimate took its place.
-    Estimated,
-}
-
-impl Price {
-    /// The one price of an attempt: the provider's, else the estimate
-    /// recorded with it. A zero the provider reported against real tokens is
-    /// a hole in its accounting, as `Usage::reports_cost` says, so it is no
-    /// price and the estimate stands in.
-    fn of(attempt: &Attempt) -> Option<(f64, Self)> {
-        let sane = |cost: &f64| cost.is_finite() && (0.0..=1_000_000.0).contains(cost);
-        let reported = attempt
-            .usage
-            .filter(Usage::reports_cost)
-            .and_then(|usage| usage.cost_usd)
-            .filter(sane);
-        let estimated = attempt.cost_usd_estimate.filter(sane);
-
-        match reported {
-            Some(cost) => Some((cost, Self::Reported)),
-            None => estimated.map(|cost| (cost, Self::Estimated)),
-        }
-    }
-}
-
 /// One normalized request attempt, suitable for `--jsonl` export or aggregation.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AttemptRow {
@@ -140,13 +108,20 @@ pub struct AttemptRow {
     pub cache_write_1h_tokens: u64,
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
-    /// What the attempt cost: the provider's price or the local estimate,
-    /// and zero where neither priced it.
+    /// Which request of its session this attempt belongs to: a retry is the
+    /// same request, and so shares its number.
+    pub request: u64,
+    /// How the provider bills, where the configuration still names it: a plan
+    /// is not billed per token, and its dollars are none at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing: Option<Billing>,
+    /// What the attempt cost in the class below, and zero where that class
+    /// has no amount.
     pub cost_usd: f64,
     pub cold_usd: f64,
-    /// How it was priced, or nothing where it was not.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub price: Option<Price>,
+    /// Which class its price fell in: the provider's own, an exact zero, a
+    /// local rate's, or nobody's.
+    pub price: Price,
     /// A prefix an earlier attempt had already sent was written again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_miss: bool,
@@ -163,7 +138,9 @@ pub struct StatsBucket {
     pub ok_attempts: u64,
     pub failed_attempts: u64,
     pub retried_attempts: u64,
-    /// The requests those attempts answer: a retry is the same request.
+    /// The requests those attempts answer: a retry is the same request, and
+    /// a request counted here is one whose retry the view admits, even when
+    /// its first attempt was filtered out.
     pub requests: u64,
     pub reply_attempts: u64,
     pub summary_attempts: u64,
@@ -186,22 +163,40 @@ pub struct StatsBucket {
     pub last_miss_age_ms: Option<u64>,
     /// The tokens those attempts wrote a second time.
     pub recached_tokens: u64,
-    /// The spend of every attempt that had a price. A lower bound when
-    /// `unpriced` is not zero.
+    /// The spend of every attempt the provider priced, its exact zeroes
+    /// included: never an estimate.
     pub cost_usd: f64,
-    /// `cost_usd` as `money` writes it, `≥` and all, or nothing where no
-    /// attempt was priced: the one form every surface shows.
+    /// The spend the local rates gave where nobody priced the attempt, which
+    /// is never folded into `cost_usd`.
+    pub estimated_usd: f64,
+    /// `cost_usd` as `dollars` writes it, or nothing where nobody priced an
+    /// attempt: the one form every surface shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<String>,
+    /// `estimated_usd` as `dollars` writes it, or nothing where no attempt
+    /// needed an estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_cost: Option<String>,
     /// What the provider's cache saved against sending the prefix cold, at
     /// local rates.
     pub cache_saved_usd: f64,
     /// That saving as `money` writes it, absent where nothing was saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_saved: Option<String>,
-    pub priced: u64,
+    /// How many attempts fell in each class, so the four add up to the
+    /// attempts priced here: the provider's own price, its exact zero, a
+    /// local rate's, or nobody's.
+    pub reported: u64,
+    pub included: u64,
     pub estimated: u64,
-    pub unpriced: u64,
+    pub unknown: u64,
+    /// Attempts on a plan: not billed per token, so they are counted apart
+    /// and left out of every dollar figure, and of every saving.
+    pub plan_attempts: u64,
+    pub plan_tokens: u64,
+    /// Attempts whose provider the configuration no longer names: whether
+    /// they bill per token is unknown, so their dollars may be a plan's.
+    pub unmapped: u64,
     pub cost_share_pct: f64,
     pub token_share_pct: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -257,6 +252,7 @@ struct Accumulator {
     ok_attempts: u64,
     failed_attempts: u64,
     retried_attempts: u64,
+    requests: u64,
     reply_attempts: u64,
     summary_attempts: u64,
     warm_attempts: u64,
@@ -269,11 +265,18 @@ struct Accumulator {
     cache_misses: u64,
     last_miss_end_ms: u64,
     recached_tokens: u64,
-    priced: u64,
+    reported: u64,
+    included: u64,
     estimated: u64,
-    unpriced: u64,
+    unknown: u64,
+    plan_attempts: u64,
+    plan_tokens: u64,
+    unmapped: u64,
     cost_usd: f64,
+    estimated_usd: f64,
     cache_saved_usd: f64,
+    /// The last request group counted, so a group is counted once.
+    last_request: Option<(String, u64)>,
     ttft_ms: Vec<u64>,
     answer_ttft_ms: Vec<u64>,
     encode_tokens: u64,
@@ -301,6 +304,16 @@ impl Accumulator {
         if row.attempt > 1 {
             self.retried_attempts += 1;
         }
+        // A request group is counted where it is first seen in this bucket:
+        // attempts arrive in log order, one session after another, so the
+        // group a row names differs from the one before it exactly when a new
+        // request begins.
+        let group = (row.session_id.clone(), row.request);
+
+        if self.last_request.as_ref() != Some(&group) {
+            self.requests += 1;
+            self.last_request = Some(group);
+        }
         match row.purpose {
             Purpose::Reply => self.reply_attempts += 1,
             Purpose::Summary => self.summary_attempts += 1,
@@ -316,21 +329,25 @@ impl Accumulator {
             .saturating_add(row.cache_write_1h_tokens);
         self.completion_tokens = self.completion_tokens.saturating_add(row.completion_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(row.reasoning_tokens);
-        // Savings are the difference between the prompt sent cold and what it
-        // cost; an attempt nobody priced has neither side, so it books none.
-        match row.price {
-            Some(price) => {
-                self.cost_usd += row.cost_usd;
-                if price == Price::Reported {
-                    self.priced += 1;
-                } else {
-                    self.estimated += 1;
-                }
-                if row.cold_usd > row.cost_usd {
-                    self.cache_saved_usd += row.cold_usd - row.cost_usd;
-                }
+        match row.billing {
+            Some(Billing::Plan) => {
+                // Not billed per token: no dollars here at all, and no saving
+                // either, since neither side of one is a price. Its price is
+                // the exact nothing the plan charges, so the four classes
+                // still add up to the attempts counted beside them.
+                self.included += 1;
+                self.plan_attempts += 1;
+                self.plan_tokens = self
+                    .plan_tokens
+                    .saturating_add(row.prompt_tokens.saturating_add(row.completion_tokens));
             }
-            None => self.unpriced += 1,
+            Some(Billing::Metered) => self.add_price(row),
+            // Nobody said how this provider bills, so its dollars may be a
+            // plan's: they are counted, and the report says how many.
+            None => {
+                self.unmapped += 1;
+                self.add_price(row);
+            }
         }
         if row.cache_miss {
             self.cache_misses += 1;
@@ -356,6 +373,32 @@ impl Accumulator {
         {
             self.decode_tokens = self.decode_tokens.saturating_add(tokens);
             self.decode_ms = self.decode_ms.saturating_add(ms);
+        }
+    }
+
+    /// One attempt's price, in its class. Savings are the difference between
+    /// the prompt sent cold and what it cost: an attempt nobody priced has
+    /// neither side, so it books none.
+    fn add_price(&mut self, row: &AttemptRow) {
+        match row.price {
+            Price::Reported => {
+                self.reported += 1;
+                self.cost_usd += row.cost_usd;
+            }
+            Price::Included => {
+                self.included += 1;
+                self.cost_usd += row.cost_usd;
+            }
+            Price::Estimated => {
+                self.estimated += 1;
+                self.estimated_usd += row.cost_usd;
+            }
+            Price::Unknown => self.unknown += 1,
+        }
+        let priced = !matches!(row.price, Price::Unknown);
+
+        if priced && row.cold_usd > row.cost_usd {
+            self.cache_saved_usd += row.cold_usd - row.cost_usd;
         }
     }
 
@@ -407,12 +450,12 @@ impl Accumulator {
         let avg_decode_tok_s = (self.decode_tokens > 0 && self.decode_ms > 0)
             .then(|| (self.decode_tokens as f64 * 1000.0) / self.decode_ms as f64);
 
-        let any_price = self.priced + self.estimated > 0;
-        let cost = money(self.cost_usd, any_price, self.unpriced > 0);
-        let cache_saved = match self.cache_saved_usd > 0.0 {
-            true => money(self.cache_saved_usd, true, false),
-            false => None,
-        };
+        // A plan is not priced at all, so its exact zero is no dollar: the
+        // column says `plan` where nothing else in the row has a price.
+        let priced = self.reported + self.included - self.plan_attempts;
+        let cost = (priced > 0).then(|| dollars(self.cost_usd));
+        let estimated_cost = (self.estimated > 0).then(|| dollars(self.estimated_usd));
+        let cache_saved = (self.cache_saved_usd > 0.0).then(|| dollars(self.cache_saved_usd));
 
         StatsBucket {
             key,
@@ -421,7 +464,7 @@ impl Accumulator {
             ok_attempts: self.ok_attempts,
             failed_attempts: self.failed_attempts,
             retried_attempts: self.retried_attempts,
-            requests: self.attempts.saturating_sub(self.retried_attempts),
+            requests: self.requests,
             reply_attempts: self.reply_attempts,
             summary_attempts: self.summary_attempts,
             warm_attempts: self.warm_attempts,
@@ -441,12 +484,18 @@ impl Accumulator {
                 .then(|| now_ms.saturating_sub(self.last_miss_end_ms)),
             recached_tokens: self.recached_tokens,
             cost_usd: self.cost_usd,
+            estimated_usd: self.estimated_usd,
             cost,
+            estimated_cost,
             cache_saved_usd: self.cache_saved_usd,
             cache_saved,
-            priced: self.priced,
+            reported: self.reported,
+            included: self.included,
             estimated: self.estimated,
-            unpriced: self.unpriced,
+            unknown: self.unknown,
+            plan_attempts: self.plan_attempts,
+            plan_tokens: self.plan_tokens,
+            unmapped: self.unmapped,
             cost_share_pct,
             token_share_pct,
             ttft_p50_ms,
@@ -461,12 +510,25 @@ impl Accumulator {
     }
 }
 
-/// The largest prefix this session has sent, and when it last did: what a
-/// later attempt expects the provider to still hold.
+/// The prefix this session last sent, when it did, and how long the provider
+/// was asked to keep it: what a later attempt expects to still be warm.
 #[derive(Clone, Copy, Debug)]
 struct Warm {
     tokens: u64,
     ended_ms: u64,
+    ttl: Option<CacheTtl>,
+}
+
+impl Warm {
+    /// How long this prefix may have gone unwatched and still be there. A
+    /// provider keeps a prompt for five minutes unless it was asked to keep
+    /// it an hour, and one that said nothing is taken at the shorter word.
+    fn kept_ms(&self) -> u64 {
+        match self.ttl {
+            Some(CacheTtl::OneHour) => MS_PER_HOUR,
+            Some(CacheTtl::FiveMinutes) | None => MS_PER_HOUR / 12,
+        }
+    }
 }
 
 /// A record as stats reads it when the log's version is one this build cannot
@@ -518,7 +580,16 @@ pub struct SessionCursor<'a> {
     model: String,
     provider: String,
     wire: String,
+    endpoint: String,
+    /// How this frame's provider bills, where the configuration names it.
+    billing: Option<Billing>,
+    /// The TTL the frame asks the provider to keep a prompt for.
+    ttl: Option<CacheTtl>,
     warm: Option<Warm>,
+    /// The number of the last request this session began, and of the attempt
+    /// that last joined one.
+    request: u64,
+    last_call: Option<(Purpose, u32)>,
 }
 
 impl<'a> SessionCursor<'a> {
@@ -548,9 +619,18 @@ impl<'a> SessionCursor<'a> {
 
     /// The frame's facts, however it was read.
     fn frame(&mut self, model: &str, endpoint: &str, wire: Wire) {
+        // Another model or another provider is another cache: the prefix this
+        // session warmed is not the one this frame sends.
+        let moved = self.model != model || self.endpoint != endpoint;
+
+        if moved {
+            self.warm = None;
+        }
         self.model = model.to_owned();
+        self.endpoint = endpoint.to_owned();
         self.provider = provider_name(endpoint);
         self.wire = wire.as_str().to_owned();
+        self.billing = self.agg.billings.of(endpoint, model);
     }
 
     /// Whether this attempt wrote a prefix an earlier one had already sent,
@@ -563,21 +643,43 @@ impl<'a> SessionCursor<'a> {
     /// tenth of it read back; and most of the prompt written again. A context
     /// a compaction or an edit rewrote is shorter than the prefix it replaced,
     /// and is no miss.
-    fn missed(&mut self, prompt: u64, read: u64, write: u64, ended_ms: u64) -> bool {
+    /// Whether this attempt wrote a prefix the last one had already sent, and
+    /// what it leaves for the next attempt to expect warm.
+    ///
+    /// A miss needs all of: a prefix of at least `CACHE_MISS_MIN_TOKENS`
+    /// already sent by this session; an end for both exchanges; the second
+    /// inside the window the first one bought (an hour where the provider was
+    /// asked to keep it that long, five minutes otherwise); a prompt no
+    /// shorter than that prefix, so it still begins with it; under a tenth of
+    /// it read back; and most of the prompt written again. A context a
+    /// compaction or a rewind rewrote is shorter than the prefix it replaced,
+    /// and is no miss: it becomes the prefix the next attempt is measured
+    /// against.
+    fn missed(
+        &mut self,
+        prompt: u64,
+        read: u64,
+        write: u64,
+        ended_ms: u64,
+        ttl: Option<CacheTtl>,
+    ) -> bool {
         let miss = self.warm.is_some_and(|warm| {
             warm.tokens >= CACHE_MISS_MIN_TOKENS
                 && ended_ms > 0
-                && ended_ms.saturating_sub(warm.ended_ms) <= CACHE_WARM_MS
+                && ended_ms.saturating_sub(warm.ended_ms) <= warm.kept_ms()
                 && prompt >= warm.tokens
                 && read.saturating_mul(10) < warm.tokens
                 && write.saturating_mul(2) >= prompt
         });
-        let grown = prompt > self.warm.map_or(0, |warm| warm.tokens);
 
-        if grown && ended_ms > 0 {
+        // Whatever it sent is the prefix that stands now, longer or shorter:
+        // a rewritten context replaced what was warm, and is what the next
+        // attempt begins with.
+        if ended_ms > 0 {
             self.warm = Some(Warm {
                 tokens: prompt,
                 ended_ms,
+                ttl,
             });
         }
         miss
@@ -589,7 +691,10 @@ impl<'a> SessionCursor<'a> {
                 self.created_ms = header.created_ms;
                 self.last_ms = header.created_ms;
             }
-            Record::Frame(frame) => self.frame(&frame.model, &frame.endpoint, frame.wire),
+            Record::Frame(frame) => {
+                self.ttl = frame.cache_ttl;
+                self.frame(&frame.model, &frame.endpoint, frame.wire);
+            }
             Record::Settings(settings) => {
                 if !settings.profile.is_empty() {
                     self.profile.clone_from(&settings.profile);
@@ -641,9 +746,25 @@ impl<'a> SessionCursor<'a> {
                     usage.and_then(|u| u.cache_write_1h_tokens).unwrap_or(0);
                 let completion_tokens = usage.map_or(0, |u| u.completion_tokens);
                 let reasoning_tokens = usage.and_then(|u| u.reasoning_tokens).unwrap_or(0);
-                let (cost_usd, price) = match Price::of(attempt) {
-                    Some((cost, price)) => (cost, Some(price)),
-                    None => (0.0, None),
+                // The window is what the provider was asked to keep this
+                // prompt for: its own report of an hour's writes, else the
+                // frame's word.
+                let ttl = match cache_write_1h_tokens > 0 {
+                    true => Some(CacheTtl::OneHour),
+                    false => match cache_write_tokens > cache_write_1h_tokens {
+                        true => Some(CacheTtl::FiveMinutes),
+                        false => self.ttl,
+                    },
+                };
+                let (price, cost_usd) = match self.billing {
+                    // A plan is billed nothing by the token, whatever its
+                    // provider says a request cost.
+                    Some(Billing::Plan) => (Price::Included, 0.0),
+                    _ => price(
+                        usage,
+                        attempt.cost_usd_estimate,
+                        self.billing.unwrap_or_default(),
+                    ),
                 };
                 let cold_usd = attempt
                     .cold_usd_estimate
@@ -658,7 +779,17 @@ impl<'a> SessionCursor<'a> {
                     cached_tokens,
                     cache_write_tokens,
                     attempt.ended_unix_ms,
+                    ttl,
                 );
+                // A request group is the run of attempts one request was
+                // asked by: a retry continues the run, a first attempt or a
+                // number that does not follow begins another.
+                let continues = matches!(self.last_call, Some((purpose, number))
+                    if purpose == attempt.purpose && attempt.attempt == number + 1);
+                if !continues {
+                    self.request += 1;
+                }
+                self.last_call = Some((attempt.purpose, attempt.attempt));
                 if !self.agg.matches_attempt(
                     ts,
                     &self.model,
@@ -717,6 +848,8 @@ impl<'a> SessionCursor<'a> {
                     cache_write_1h_tokens,
                     completion_tokens,
                     reasoning_tokens,
+                    request: self.request,
+                    billing: self.billing,
                     cost_usd,
                     cold_usd,
                     price,
@@ -745,6 +878,9 @@ impl<'a> SessionCursor<'a> {
 /// Pure analytics aggregator across any number of sessions.
 pub struct Aggregator {
     filter: StatsFilter,
+    /// What the configuration says of how each provider bills, read by the
+    /// endpoint and model id a frame names.
+    billings: Billings,
     logs_scanned: u64,
     skipped_lines: u64,
     all_time_attempts: u64,
@@ -753,9 +889,10 @@ pub struct Aggregator {
 }
 
 impl Aggregator {
-    pub fn new(filter: StatsFilter) -> Self {
+    pub fn new(filter: StatsFilter, billings: Billings) -> Self {
         Self {
             filter,
+            billings,
             logs_scanned: 0,
             skipped_lines: 0,
             all_time_attempts: 0,
@@ -775,7 +912,12 @@ impl Aggregator {
             model: "unknown".into(),
             provider: "unknown".into(),
             wire: "unknown".into(),
+            endpoint: String::new(),
+            billing: None,
+            ttl: None,
             warm: None,
+            request: 0,
+            last_call: None,
         }
     }
 
@@ -1024,7 +1166,7 @@ fn columns(speed: bool, cache: bool) -> Vec<Column> {
     columns.push(Column {
         head: "cost",
         width: 0,
-        cell: |b| b.cost.clone().unwrap_or_else(|| "-".into()),
+        cell: cost_cell,
     });
     columns.push(Column {
         head: "ttft50",
@@ -1059,7 +1201,7 @@ impl Table {
                 .unwrap_or(0);
         }
 
-        let head = row(
+        let head = cell_row(
             report.group_by.label(),
             key_w,
             columns.iter().map(|c| (c.head.to_owned(), c.width)),
@@ -1070,7 +1212,7 @@ impl Table {
             .map(|b| {
                 let key = clipped(&b.key, key_w);
                 let cells = columns.iter().map(|c| ((c.cell)(b), c.width));
-                row(&key, key_w, cells)
+                cell_row(&key, key_w, cells)
             })
             .collect();
 
@@ -1085,8 +1227,24 @@ impl Table {
     }
 }
 
-/// A row: its key padded to the key column, then each cell inside its own.
-fn row(key: &str, key_w: usize, cells: impl Iterator<Item = (String, usize)>) -> String {
+/// What a bucket's money is, in its own cell: the price the provider gave,
+/// the estimate beside it named as one, or `plan` where nothing bills by the
+/// token.
+fn cost_cell(bucket: &StatsBucket) -> String {
+    match (&bucket.cost, &bucket.estimated_cost) {
+        (Some(cost), Some(estimated)) => format!("{cost} · est. {estimated}"),
+        (Some(cost), None) => cost.clone(),
+        (None, Some(estimated)) => format!("est. {estimated}"),
+        (None, None) => match bucket.plan_attempts > 0 {
+            true => "plan".into(),
+            false => "-".into(),
+        },
+    }
+}
+
+/// A table row: its key padded to the key column, then each cell inside its
+/// own.
+fn cell_row(key: &str, key_w: usize, cells: impl Iterator<Item = (String, usize)>) -> String {
     let mut out = format!("{key:<key_w$}");
 
     for (cell, width) in cells {
@@ -1105,8 +1263,9 @@ fn clipped(key: &str, key_w: usize) -> String {
 }
 
 /// Formats a `StatsReport` for a page `width` columns wide: the summary first,
-/// one line per fact, then a row per bucket. A column that does not fit is
-/// dropped rather than wrapped, so no line ever breaks in two.
+/// one row per fact, then a row per bucket. A summary row wraps under its own
+/// label, and a table column that does not fit is dropped rather than wrapped:
+/// no line ever breaks in two.
 pub fn render_text(report: &StatsReport, width: usize) -> String {
     use std::fmt::Write;
     let s = &report.summary;
@@ -1126,95 +1285,134 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
     };
     let _ = writeln!(out, "usage · {}{estimated}", report.scope());
     if report.skipped_lines > 0 {
-        let _ = writeln!(
-            out,
-            "  {:<8}  {} log lines could not be read; what they held is missing from these counts",
+        row(
+            &mut out,
             "skipped",
-            fmt_number(report.skipped_lines),
+            &[format!(
+                "{} log lines could not be read",
+                fmt_number(report.skipped_lines)
+            )],
+            width,
         );
     }
-    let _ = writeln!(
-        out,
-        "  {:<8}  {attempts}  {ok} ok · {failed} failed · {retried} retried ({requests})",
+    if s.unmapped > 0 {
+        // The log names an endpoint and a model, and the money it spent is
+        // read against what today's file says that endpoint charges. One the
+        // file no longer names is read as metered, which is only a guess: the
+        // row says so, and how much of the spend rests on it.
+        row(
+            &mut out,
+            "billing",
+            &[format!(
+                "{} whose provider the configuration no longer names: \
+                 whether it bills by the token is unknown, and a plan's dollars \
+                 would be fiction",
+                plural(s.unmapped, "attempt", "attempts"),
+            )],
+            width,
+        );
+    }
+    row(
+        &mut out,
         "attempts",
-        attempts = fmt_number(s.attempts),
-        ok = fmt_number(s.ok_attempts),
-        failed = fmt_number(s.failed_attempts),
-        retried = fmt_number(s.retried_attempts),
-        requests = plural(s.requests, "request", "requests"),
+        &[format!(
+            "{} {} ok · {} failed · {} retried ({})",
+            fmt_number(s.attempts),
+            fmt_number(s.ok_attempts),
+            fmt_number(s.failed_attempts),
+            fmt_number(s.retried_attempts),
+            plural(s.requests, "request", "requests"),
+        )],
+        width,
     );
     // A purpose and a tool call are counted of every attempt or of no view at
     // all: a view that picks one purpose holds neither, and a row of zeros
     // would read as a session that spent none.
     if report.purpose.is_none() {
-        let _ = writeln!(
-            out,
-            "  {:<8}  reply {} · summary {} · warm {}",
+        row(
+            &mut out,
             "purpose",
-            fmt_number(s.reply_attempts),
-            fmt_number(s.summary_attempts),
-            fmt_number(s.warm_attempts),
+            &[format!(
+                "reply {} · summary {} · warm {}",
+                fmt_number(s.reply_attempts),
+                fmt_number(s.summary_attempts),
+                fmt_number(s.warm_attempts),
+            )],
+            width,
         );
     }
-    let mut written = format!("write {}", fmt_count(s.cache_write_tokens));
+    let mut written = vec![format!("write {}", fmt_count(s.cache_write_tokens))];
     if s.cache_write_1h_tokens > 0 {
-        written.push_str(&format!(" · 1h {}", fmt_count(s.cache_write_1h_tokens)));
+        written.push(format!("1h {}", fmt_count(s.cache_write_1h_tokens)));
     }
     if s.cache_write_5m_tokens > 0 {
-        written.push_str(&format!(" · 5m {}", fmt_count(s.cache_write_5m_tokens)));
+        written.push(format!("5m {}", fmt_count(s.cache_write_5m_tokens)));
     }
-    let _ = writeln!(
-        out,
-        "  {:<8}  {total}   in {prompt} (read {read} · {written}) · out {completion}",
+    row(
+        &mut out,
         "tokens",
-        total = fmt_count(s.total_tokens),
-        prompt = fmt_count(s.prompt_tokens),
-        read = fmt_count(s.cached_tokens),
-        completion = fmt_count(s.completion_tokens),
+        &[format!(
+            "{} in (read {} · {}) · out {}",
+            fmt_count(s.total_tokens),
+            fmt_count(s.prompt_tokens),
+            written.join(" · "),
+            fmt_count(s.completion_tokens),
+        )],
+        width,
     );
-    let _ = writeln!(
-        out,
-        "  {:<8}  {cost}  {} priced · {} estimated · {} unpriced",
-        "cost",
-        fmt_number(s.priced),
-        fmt_number(s.estimated),
-        fmt_number(s.unpriced),
-        cost = s.cost.as_deref().unwrap_or("-"),
-    );
+    row(&mut out, "cost", &money_parts(s), width);
+    if s.plan_attempts > 0 {
+        row(
+            &mut out,
+            "plan",
+            &[format!(
+                "{} · {} tokens (not billed per token)",
+                plural(s.plan_attempts, "attempt", "attempts"),
+                fmt_count(s.plan_tokens),
+            )],
+            width,
+        );
+    }
+    let mut cache = Vec::new();
     let read = match s.prompt_tokens {
         0 => "-".to_owned(),
         _ => format!("{:.0}%", s.cache_hit_pct),
     };
-    let mut kept = format!("{read} read");
+    cache.push(format!("{read} read"));
     if let Some(saved) = &s.cache_saved {
-        kept.push_str(&format!(" · ~{saved} saved"));
+        cache.push(format!("~{saved} saved"));
     }
     let misses = plural(s.cache_misses, "miss", "misses");
-    let recached = fmt_count(s.recached_tokens);
-    match (s.cache_misses, s.last_miss_age_ms) {
-        (0, _) => kept.push_str(&format!(" · {misses}")),
-        (_, Some(age)) => kept.push_str(&format!(
-            " · {misses} (last {} ago, {recached} re-cached)",
-            fmt_age(age)
-        )),
-        (_, None) => kept.push_str(&format!(" · {misses} ({recached} re-cached)")),
-    }
-    let _ = writeln!(out, "  {:<8}  {kept}", "cache");
-    let _ = writeln!(
-        out,
-        "  {:<8}  ttft p50 {} / p95 {} · decode {} t/s",
+    cache.push(match s.last_miss_age_ms {
+        Some(age) => format!(
+            "{misses} (last {} ago, {} re-cached)",
+            fmt_age(age),
+            fmt_count(s.recached_tokens)
+        ),
+        None => misses,
+    });
+    row(&mut out, "cache", &cache, width);
+    row(
+        &mut out,
         "latency",
-        fmt_ms(s.ttft_p50_ms),
-        fmt_ms(s.ttft_p95_ms),
-        fmt_rate(s.avg_decode_tok_s),
+        &[format!(
+            "ttft p50 {} / p95 {} · decode {} t/s",
+            fmt_ms(s.ttft_p50_ms),
+            fmt_ms(s.ttft_p95_ms),
+            fmt_rate(s.avg_decode_tok_s),
+        )],
+        width,
     );
     if report.purpose.is_none() {
-        let _ = writeln!(
-            out,
-            "  {:<8}  {} · {} failed",
+        row(
+            &mut out,
             "tools",
-            plural(s.tool_calls, "call", "calls"),
-            fmt_number(s.tool_failures),
+            &[format!(
+                "{} · {} failed",
+                plural(s.tool_calls, "call", "calls"),
+                fmt_number(s.tool_failures),
+            )],
+            width,
         );
     }
 
@@ -1229,7 +1427,7 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
         .max()
         .unwrap_or(5)
         .max(report.group_by.label().len())
-        .min(36);
+        .min(KEY_MAX);
 
     // The whole table, and then one column fewer at a time: the speed, then
     // the cache share, until what is left fits the page.
@@ -1253,6 +1451,126 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
         let _ = writeln!(out, "{line}");
     }
     out
+}
+
+/// One summary row: its label in the column, and its parts joined by `·`,
+/// wrapped under the label where the page is too narrow for them. A piece too
+/// long for a line of its own is cut inside a word and ends in `…`: no line
+/// runs past `width`.
+fn row(out: &mut String, label: &str, parts: &[String], width: usize) {
+    use std::fmt::Write;
+    let indent = " ".repeat(HANGING);
+    let mut line = format!("  {label:<8}  ");
+    let mut at = HANGING;
+    let mut started = false;
+
+    for (piece, begins) in wrap(parts, width, HANGING) {
+        // A part begins with `·` where it follows another on the same line; a
+        // part that was broken in two continues without one.
+        let separator = usize::from(started && begins) * 3;
+        let used = at + separator + piece.chars().count();
+
+        if !started {
+            line.push_str(&piece);
+            at = used;
+            started = true;
+        } else if used <= width {
+            if begins {
+                line.push_str(" · ");
+            }
+            line.push_str(&piece);
+            at = used;
+        } else {
+            let _ = writeln!(out, "{}", no_past(&line, width));
+            line = format!("{indent}{piece}");
+            at = HANGING + piece.chars().count();
+        }
+    }
+    let _ = writeln!(out, "{}", no_past(&line, width));
+}
+
+/// The parts of a row, each one piece that may sit on a line of its own: a
+/// part that would not fit beside what it follows begins the next line, and
+/// one longer than a whole line is broken at a word boundary and goes on
+/// under itself. The flag says whether a piece begins a part.
+fn wrap(parts: &[String], width: usize, hanging: usize) -> Vec<(String, bool)> {
+    let room = width.saturating_sub(hanging);
+    parts
+        .iter()
+        .flat_map(|part| {
+            wrapped_to(part, room)
+                .into_iter()
+                .enumerate()
+                .map(|(index, piece)| (piece, index == 0))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `text` broken into lines of at most `width` columns at word boundaries,
+/// and inside a word where none fits on a line of its own. Text that had to
+/// be cut is marked with `…`, so a half is never read as the whole.
+fn wrapped_to(text: &str, width: usize) -> Vec<String> {
+    if text.chars().count() <= width {
+        return vec![text.to_owned()];
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let joined = line.chars().count() + usize::from(!line.is_empty()) + word.chars().count();
+        if joined <= width {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if word.chars().count() <= width {
+            line.push_str(word);
+        } else {
+            lines.push(format!(
+                "{}…",
+                lh_core::text::prefix(word, width.saturating_sub(1))
+            ));
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// `text` on one line of no more than `width` columns, cut and marked with
+/// `…` where the page leaves no room for the whole of it.
+fn no_past(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    format!("{}…", lh_core::text::prefix(text, width.saturating_sub(1)))
+}
+
+/// The money of a bucket in parts: what the provider priced, the estimate
+/// beside it named as one, and how many attempts nobody priced.
+fn money_parts(bucket: &StatsBucket) -> Vec<String> {
+    let mut parts = Vec::new();
+    match &bucket.cost {
+        Some(cost) => parts.push(format!("{cost} reported")),
+        None => match bucket.plan_attempts > 0 {
+            true => parts.push("plan".into()),
+            false => parts.push("-".into()),
+        },
+    }
+    if let Some(estimated) = &bucket.estimated_cost {
+        parts.push(format!("est. {estimated}"));
+    }
+    if bucket.unknown > 0 {
+        parts.push(format!("{} unknown", fmt_number(bucket.unknown)));
+    }
+    parts
 }
 
 /// A count with its thousands set apart, as every count but a token total is
@@ -1328,10 +1646,12 @@ mod tests {
 
     /// A clock the tests hold still: no test reads the wall.
     const NOW: u64 = 1_800_000_000_000;
+    /// The endpoint the test frames name, and the provider it is of.
+    const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 
-    fn frame(model: &str) -> Record {
+    fn frame_at(model: &str, endpoint: &str) -> Record {
         Record::Frame(Frame {
-            endpoint: "https://api.anthropic.com/v1/messages".into(),
+            endpoint: endpoint.into(),
             wire: Wire::AnthropicMessages,
             dialect: Dialect::Standard,
             model: model.into(),
@@ -1341,6 +1661,18 @@ mod tests {
             extra_body: None,
             cache_ttl: None,
         })
+    }
+
+    fn frame(model: &str) -> Record {
+        frame_at(model, ENDPOINT)
+    }
+
+    /// A file that says how the provider at `endpoint` bills.
+    fn billings(endpoint: &str, billing: Billing) -> Billings {
+        let mut billings = Billings::default();
+
+        billings.endpoint(endpoint, billing);
+        billings
     }
 
     fn settings(profile: &str) -> Record {
@@ -1380,27 +1712,45 @@ mod tests {
         })
     }
 
+    /// The same record with a field a test cares about.
+    fn with(record: Record, change: impl FnOnce(&mut Attempt)) -> Record {
+        match record {
+            Record::Attempt(mut attempt) => {
+                change(&mut attempt);
+                Record::Attempt(attempt)
+            }
+            other => other,
+        }
+    }
+
     /// Reads `records` as the log of one session, line by line, as `lh stats`
     /// reads a log.
     fn read(agg: &mut Aggregator, id: &str, records: &[Record], rows: &mut Vec<AttemptRow>) {
         let mut cursor = agg.session(id.into());
+        let mut emit = |row: &AttemptRow| rows.push(row.clone());
 
         for record in records {
             let line = serde_json::to_string(record).unwrap();
-            cursor.line(&line, &mut |row| rows.push(row.clone()));
+
+            cursor.line(&line, &mut emit);
         }
     }
 
-    fn report_of(records: &[Record]) -> StatsReport {
-        report_of_at(records, NOW)
+    fn report_with(records: &[Record], billings: Billings) -> StatsReport {
+        report_at(records, billings, NOW)
     }
 
     /// A report whose ages are counted back from `now`: the aggregator holds
     /// no clock, so a test holds it still.
-    fn report_of_at(records: &[Record], now: u64) -> StatsReport {
-        let mut agg = Aggregator::new(StatsFilter::default());
+    fn report_at(records: &[Record], billings: Billings, now: u64) -> StatsReport {
+        let mut agg = Aggregator::new(StatsFilter::default(), billings);
+
         read(&mut agg, "s1", records, &mut Vec::new());
         agg.finish(now)
+    }
+
+    fn report_of(records: &[Record]) -> StatsReport {
+        report_with(records, billings(ENDPOINT, Billing::Metered))
     }
 
     #[test]
@@ -1410,13 +1760,16 @@ mod tests {
         assert_eq!(format_day(day1), "2026-04-01");
         assert_eq!(format_month(day2), "2026-04");
 
-        let mut agg = Aggregator::new(StatsFilter {
-            since_ms: Some(day1),
-            until_ms: parse_time_bound("2026-04-02", 0, true).unwrap(),
-            group_by: GroupBy::Model,
-            range: Some("2026-04-01".into()),
-            ..StatsFilter::default()
-        });
+        let mut agg = Aggregator::new(
+            StatsFilter {
+                since_ms: Some(day1),
+                until_ms: parse_time_bound("2026-04-02", 0, true).unwrap(),
+                group_by: GroupBy::Model,
+                range: Some("2026-04-01".into()),
+                ..StatsFilter::default()
+            },
+            billings(ENDPOINT, Billing::Metered),
+        );
         let records = [
             Record::Session(Header {
                 version: crate::record::VERSION,
@@ -1427,6 +1780,7 @@ mod tests {
             settings("dev"),
             frame("claude-opus"),
             Record::Attempt(Attempt {
+                http_status: 200,
                 ms: 3000,
                 output_ms: Some([500, 2500]),
                 answer_ms: Some([800, 2500]),
@@ -1459,7 +1813,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(report.summary.attempts, 1);
         assert_eq!(report.summary.requests, 1);
-        assert_eq!(report.summary.priced, 1);
+        assert_eq!(report.summary.reported, 1);
         assert_eq!(report.summary.cache_hit_pct, 80.0);
         assert!((report.summary.cost_usd - 0.05).abs() < 1e-9);
         assert!((report.summary.cache_saved_usd - 0.10).abs() < 1e-9);
@@ -1474,80 +1828,126 @@ mod tests {
         let page = render_text(&report, 80);
         assert!(page.contains("claude-opus"), "{page}");
         assert!(page.contains("usage · 2026-04-01"), "{page}");
+        assert!(page.contains("$0.05 reported"), "{page}");
     }
 
     #[test]
-    fn a_zero_the_provider_reported_takes_the_local_estimate() {
-        // OpenRouter accounts for a request with a `0.00` against real tokens:
-        // a hole in its arithmetic, no free request. The estimate recorded
-        // beside it is the price, and the report says which it was.
-        let cost = attempt(Some(usage(1000, 0, 0, Some(0.0))), NOW);
-        let priced = |estimate: Option<f64>| {
-            let mut agg = Aggregator::new(StatsFilter::default());
-            let some = match cost.clone() {
-                Record::Attempt(attempt) => Record::Attempt(Attempt {
-                    cost_usd_estimate: estimate,
-                    ..attempt
-                }),
-                other => other,
-            };
-            read(&mut agg, "s1", &[some], &mut Vec::new());
-            agg.finish(NOW).summary
+    fn a_zero_is_a_hole_on_a_metered_provider_and_the_truth_on_a_plan() {
+        // The provider accounts for the request with a zero. Under a metered
+        // billing that is a hole, and the estimate recorded beside it is the
+        // price; under a plan the zero is exact and no dollar is made of it.
+        let priced = |billings: Billings| {
+            let record = with(
+                attempt(Some(usage(1_000, 0, 0, Some(0.0))), NOW),
+                |attempt| attempt.cost_usd_estimate = Some(0.003),
+            );
+
+            report_with(&[frame("claude-opus"), record], billings).summary
         };
 
-        let estimated = priced(Some(0.003));
-        assert_eq!(estimated.estimated, 1);
-        assert_eq!((estimated.priced, estimated.unpriced), (0, 0));
-        assert_eq!(estimated.cost.as_deref(), Some("$0.003"));
+        let metered = priced(billings(ENDPOINT, Billing::Metered));
+        assert_eq!(metered.estimated, 1);
+        assert_eq!((metered.reported, metered.included), (0, 0));
+        assert_eq!(metered.estimated_cost.as_deref(), Some("$0.003"));
+        assert_eq!(metered.plan_attempts, 0);
 
-        // With no rates to fall back on a zero is no price at all, and the
-        // total says nothing rather than `$0.00`.
-        let unpriced = priced(None);
-        assert_eq!(unpriced.unpriced, 1);
-        assert_eq!(unpriced.cost, None);
-        assert_eq!(unpriced.cost_usd, 0.0);
+        let planned = priced(billings(ENDPOINT, Billing::Plan));
+        assert_eq!(planned.plan_attempts, 1);
+        assert_eq!(planned.plan_tokens, 1_010);
+        // The class of a plan's price is the exact nothing it charges, and
+        // that zero is no dollar: the column says `plan`, and no `$0.00`
+        // stands where nothing was billed.
+        assert_eq!((planned.reported, planned.included), (0, 1));
+        assert_eq!((planned.estimated, planned.unknown), (0, 0));
+        assert_eq!(planned.estimated_usd, 0.0);
+        assert_eq!((planned.cost, planned.estimated_cost), (None, None));
+        // No saving is booked for a plan: neither side of one is a price.
+        assert_eq!(planned.cache_saved_usd, 0.0);
     }
 
     #[test]
-    fn a_price_nobody_reported_leaves_the_total_a_floor() {
+    fn a_plan_is_counted_and_never_priced() {
+        let record = with(
+            attempt(Some(usage(1_000, 0, 0, Some(0.5))), NOW),
+            |attempt| {
+                attempt.cost_usd_estimate = Some(0.25);
+                attempt.cold_usd_estimate = Some(9.0);
+            },
+        );
+        let records = [frame("claude-opus"), record];
+        let report = report_with(&records, billings(ENDPOINT, Billing::Plan));
+        let page = render_text(&report, 80);
+
+        // The price the provider gave is not shown anywhere, and the row says
+        // what the plan used instead.
+        assert!(page.contains("plan"), "{page}");
+        assert!(!page.contains("$0.50"), "{page}");
+        assert!(page.contains("not billed per token"), "{page}");
+        assert!(page.contains("1 attempt · 1.0K tokens"), "{page}");
+        assert!(!page.contains("saved"), "{page}");
+        assert_eq!(cost_cell(&report.summary), "plan");
+    }
+
+    #[test]
+    fn a_provider_the_file_no_longer_names_is_counted_and_said() {
+        // Without a billing an attempt is priced as metered, so its dollars
+        // still show; the report says how many were not mapped, since one of
+        // them may be a plan's.
+        let report = report_with(
+            &[
+                frame("claude-opus"),
+                attempt(Some(usage(1_000, 0, 0, Some(0.5))), NOW),
+            ],
+            Billings::default(),
+        );
+        let page = render_text(&report, 80);
+
+        assert_eq!(report.summary.unmapped, 1);
+        assert_eq!(report.summary.reported, 1);
+        assert!(page.contains("billing"), "{page}");
+        assert!(page.contains("no longer names"), "{page}");
+    }
+
+    #[test]
+    fn the_four_classes_are_the_attempts_they_are_counted_with() {
         let report = report_of(&[
-            attempt(Some(usage(1000, 0, 0, Some(0.5))), NOW),
-            // A connection that never became a response: spent, never counted.
-            attempt(None, NOW + 1),
-            // Nothing spent and nothing charged is the provider's own `$0.00`.
+            frame("claude-opus"),
+            // The provider priced it.
+            attempt(Some(usage(1_000, 0, 0, Some(0.5))), NOW),
+            // Nothing spent, nothing charged: exact, and not a hole.
             attempt(
                 Some(Usage {
                     completion_tokens: 0,
                     ..usage(0, 0, 0, Some(0.0))
                 }),
-                NOW + 2,
+                NOW,
             ),
+            // Nobody priced it and a rate did.
+            with(attempt(Some(usage(1_000, 0, 0, None)), NOW), |attempt| {
+                attempt.cost_usd_estimate = Some(0.125);
+            }),
+            // Nobody priced it at all: a connection that never answered.
+            attempt(None, NOW),
         ]);
         let s = &report.summary;
 
-        assert_eq!((s.priced, s.estimated, s.unpriced), (2, 0, 1));
-        assert_eq!(s.priced + s.estimated + s.unpriced, s.attempts);
-        assert_eq!(s.cost.as_deref(), Some("≥ $0.50"));
-        assert!(render_text(&report, 80).contains("≥ $0.50"));
-    }
+        assert_eq!(
+            (s.reported, s.included, s.estimated, s.unknown),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(
+            s.reported + s.included + s.estimated + s.unknown,
+            s.attempts
+        );
+        assert_eq!(s.cost.as_deref(), Some("$0.50"));
+        assert_eq!(s.estimated_cost.as_deref(), Some("$0.13"));
 
-    #[test]
-    fn savings_are_not_booked_where_nothing_was_priced() {
-        // The prompt was never priced, so what its cache saved is unknown
-        // too: the estimate of a cold prompt on its own is no saving.
-        let mut agg = Aggregator::new(StatsFilter::default());
-        let unpriced = match attempt(None, NOW) {
-            Record::Attempt(attempt) => Record::Attempt(Attempt {
-                cold_usd_estimate: Some(5.0),
-                ..attempt
-            }),
-            other => other,
-        };
-        read(&mut agg, "s1", &[unpriced], &mut Vec::new());
-        let report = agg.finish(NOW);
-        assert_eq!(report.summary.unpriced, 1);
-        assert_eq!(report.summary.cache_saved_usd, 0.0);
-        assert_eq!(report.summary.cache_saved, None);
+        let page = render_text(&report, 100);
+        // The estimate is named, and the sum nobody pinned down is counted.
+        assert!(page.contains("$0.50 reported"), "{page}");
+        assert!(page.contains("est. $0.13"), "{page}");
+        assert!(page.contains("1 unknown"), "{page}");
+        assert!(!page.contains('≥'), "{page}");
     }
 
     #[test]
@@ -1560,13 +1960,13 @@ mod tests {
             r#""wire":"chat_completions","model":"deepseek-v4.1-flash","effort":"max","#,
             r#""max_tokens":null,"instructions":"","tools":[]}"#
         );
-        let mut agg = Aggregator::new(StatsFilter::default());
+        let mut agg = Aggregator::new(StatsFilter::default(), Billings::default());
         let mut rows = Vec::new();
         {
             let mut cursor = agg.session("s1".into());
             let mut emit = |row: &AttemptRow| rows.push(row.clone());
             let attempt =
-                serde_json::to_string(&attempt(Some(usage(1000, 0, 0, Some(0.25))), NOW)).unwrap();
+                serde_json::to_string(&attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW)).unwrap();
 
             cursor.line(old, &mut emit);
             cursor.line(&attempt, &mut emit);
@@ -1582,7 +1982,7 @@ mod tests {
 
     #[test]
     fn a_line_no_reader_takes_is_counted() {
-        let mut agg = Aggregator::new(StatsFilter::default());
+        let mut agg = Aggregator::new(StatsFilter::default(), Billings::default());
         let mut rows = Vec::new();
         {
             let mut cursor = agg.session("s1".into());
@@ -1617,22 +2017,26 @@ mod tests {
             r#""content":"out","result":{"status":"exited"}}}"#
         );
         let counts = |purpose: Option<Purpose>| {
-            let mut agg = Aggregator::new(StatsFilter {
-                purpose,
-                ..StatsFilter::default()
-            });
+            let mut agg = Aggregator::new(
+                StatsFilter {
+                    purpose,
+                    ..StatsFilter::default()
+                },
+                Billings::default(),
+            );
             let mut emit = |_: &AttemptRow| {};
             let mut cursor = agg.session("s1".into());
 
             cursor.line(tool, &mut emit);
             let attempt =
-                serde_json::to_string(&attempt(Some(usage(1000, 0, 0, Some(0.25))), NOW)).unwrap();
+                serde_json::to_string(&attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW)).unwrap();
+
             cursor.line(&attempt, &mut emit);
             drop(cursor);
             let report = agg.finish(NOW);
             let page = render_text(&report, 80);
 
-            (report.summary.tool_calls, page.clone())
+            (report.summary.tool_calls, page)
         };
 
         let (all, page) = counts(None);
@@ -1642,53 +2046,91 @@ mod tests {
         let (reply, page) = counts(Some(Purpose::Reply));
         assert_eq!(reply, 0);
         assert!(!page.contains("tools"), "{page}");
+        assert!(!page.contains("purpose"), "{page}");
     }
 
     #[test]
-    fn attempts_and_requests_are_counted_apart() {
-        let retried = |times: u32| match attempt(Some(usage(1000, 0, 0, Some(0.25))), NOW) {
-            Record::Attempt(attempt) => Record::Attempt(Attempt {
-                attempt: times,
-                ..attempt
-            }),
-            other => other,
+    fn a_request_is_counted_of_the_attempts_that_answer_it() {
+        let retried = |times: u32, ended_ms: u64| {
+            with(
+                attempt(Some(usage(1_000, 0, 0, Some(0.25))), ended_ms),
+                |attempt| {
+                    attempt.attempt = times;
+                },
+            )
         };
-        let report = report_of(&[retried(1), retried(2), retried(1)]);
+        // Three attempts, of which the second retried the first: two requests.
+        let report = report_of(&[retried(1, NOW), retried(2, NOW), retried(1, NOW)]);
         let s = &report.summary;
 
-        // Three exchanges with the model, two requests: the retry is the
-        // same request asked twice.
         assert_eq!((s.attempts, s.retried_attempts, s.requests), (3, 1, 2));
-        let page = render_text(&report, 80);
-        assert!(page.contains("attempts  3  3 ok"), "{page}");
-        assert!(page.contains("(2 requests)"), "{page}");
+
+        // A filter that admits the retry alone still counts its request: the
+        // group began with an attempt the view cannot see.
+        let mut agg = Aggregator::new(
+            StatsFilter {
+                since_ms: Some(NOW - 1),
+                ..StatsFilter::default()
+            },
+            Billings::default(),
+        );
+        read(
+            &mut agg,
+            "s1",
+            &[retried(1, NOW - 10), retried(2, NOW)],
+            &mut Vec::new(),
+        );
+        let report = agg.finish(NOW);
+        assert_eq!(report.summary.attempts, 1);
+        assert_eq!(report.summary.requests, 1);
+    }
+
+    #[test]
+    fn a_retry_admitted_alone_still_counts_one_request() {
+        // Attempt one ended before the window, its retry inside it.
+        let first = with(
+            attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW - 10),
+            |a| {
+                a.attempt = 1;
+            },
+        );
+        let retry = with(
+            attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW - 1),
+            |a| {
+                a.attempt = 2;
+            },
+        );
+        let mut agg = Aggregator::new(
+            StatsFilter {
+                since_ms: Some(NOW - 5),
+                ..StatsFilter::default()
+            },
+            Billings::default(),
+        );
+        read(&mut agg, "s1", &[first, retry], &mut Vec::new());
+
+        let report = agg.finish(NOW);
+        assert_eq!(report.summary.attempts, 1);
+        assert_eq!(report.summary.requests, 1);
     }
 
     #[test]
     fn each_purpose_is_counted_and_cache_writes_split_by_ttl() {
-        let summary = match attempt(Some(usage(1000, 0, 0, Some(0.25))), NOW) {
-            Record::Attempt(attempt) => Record::Attempt(Attempt {
-                purpose: Purpose::Summary,
-                ..attempt
-            }),
-            other => other,
-        };
-        let warm = match attempt(Some(usage(1000, 0, 0, Some(0.25))), NOW) {
-            Record::Attempt(attempt) => Record::Attempt(Attempt {
-                purpose: Purpose::Warm,
-                ..attempt
-            }),
-            other => other,
-        };
+        let summary = with(attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW), |a| {
+            a.purpose = Purpose::Summary;
+        });
+        let warm = with(attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW), |a| {
+            a.purpose = Purpose::Warm;
+        });
         let written = attempt(
             Some(Usage {
                 cache_write_1h_tokens: Some(400),
-                ..usage(1000, 0, 500, Some(0.25))
+                ..usage(1_000, 0, 500, Some(0.25))
             }),
             NOW,
         );
         let report = report_of(&[
-            attempt(Some(usage(1000, 0, 0, Some(0.25))), NOW),
+            attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW),
             summary,
             warm,
             written,
@@ -1701,11 +2143,10 @@ mod tests {
         );
         // Writes kept for an hour are the dearer ones, and the rest are five
         // minutes': the total is their sum, never their double count.
-        let writes = (s.cache_write_tokens, s.cache_write_1h_tokens);
-        assert_eq!(writes, (500, 400));
+        assert_eq!((s.cache_write_tokens, s.cache_write_1h_tokens), (500, 400));
         assert_eq!(s.cache_write_5m_tokens, 100);
 
-        let page = render_text(&report, 80);
+        let page = render_text(&report, 100);
         assert!(page.contains("1h 400"), "{page}");
         assert!(page.contains("5m 100"), "{page}");
         assert!(page.contains("reply 2 · summary 1 · warm 1"), "{page}");
@@ -1713,51 +2154,119 @@ mod tests {
 
     #[test]
     fn only_a_prefix_that_should_have_been_warm_is_a_miss() {
-        // (first prompt, its write, second prompt, its read, its write, gap)
+        // (first prompt, its write, its 1h part, second prompt, its read, its
+        // write, gap)
         let cases = [
             // The provider held 40K and read nothing of it back: lost.
-            (40_000, 40_000, 41_000, 0, 41_000, 60_000, 1),
+            (40_000, 40_000, 40_000, 41_000, 0, 41_000, 60_000, 1),
             // Below the shortest prefix a provider caches at all.
-            (1_000, 1_000, 1_200, 0, 1_200, 60_000, 0),
+            (1_000, 1_000, 0, 1_200, 0, 1_200, 60_000, 0),
             // Most of the prefix came back from the cache.
-            (40_000, 40_000, 41_000, 39_000, 2_000, 60_000, 0),
-            // Longer ago than the longest TTL lh can buy: expired, not lost.
-            (40_000, 40_000, 41_000, 0, 41_000, 2 * MS_PER_HOUR, 0),
+            (40_000, 40_000, 0, 41_000, 39_000, 2_000, 60_000, 0),
+            // Longer ago than the five minutes this one bought: expired.
+            (40_000, 40_000, 0, 41_000, 0, 41_000, 600_000, 0),
+            // The same gap, an hour bought instead: still warm, and lost.
+            (40_000, 40_000, 40_000, 41_000, 0, 41_000, 600_000, 1),
             // A compaction rewrote the context: the prefix changed by design.
-            (40_000, 40_000, 10_000, 0, 10_000, 60_000, 0),
+            (40_000, 40_000, 40_000, 10_000, 0, 10_000, 60_000, 0),
             // Most of the prompt was neither read nor written: a partial
             // write of the tail, not the prefix again.
-            (40_000, 40_000, 41_000, 0, 20_000, 60_000, 0),
+            (40_000, 40_000, 40_000, 41_000, 0, 20_000, 60_000, 0),
         ];
 
-        for (first, first_write, second, read, write, gap, expected) in cases {
+        for (first, write, hour, second, read, wrote, gap, expected) in cases {
             let records = [
-                attempt(Some(usage(first, 0, first_write, Some(0.5))), NOW),
-                attempt(Some(usage(second, read, write, Some(0.5))), NOW + gap),
+                attempt(
+                    Some(Usage {
+                        cache_write_1h_tokens: (hour > 0).then_some(hour),
+                        ..usage(first, 0, write, Some(0.5))
+                    }),
+                    NOW,
+                ),
+                attempt(Some(usage(second, read, wrote, Some(0.5))), NOW + gap),
             ];
             // A minute and a half after the last of them, so the age it
             // reports is the one this test made.
             let age = 90_000;
-            let report = report_of_at(&records, NOW + gap + age);
+            let report = report_at(
+                &records,
+                billings(ENDPOINT, Billing::Metered),
+                NOW + gap + age,
+            );
             let s = &report.summary;
-            let case = (first, second, read, write, gap);
+            let case = (first, second, read, wrote, gap);
 
             assert_eq!(s.cache_misses, expected, "{case:?}");
-            assert_eq!(s.recached_tokens, expected * write, "{case:?}");
+            assert_eq!(s.recached_tokens, expected * wrote, "{case:?}");
             // No miss has no age: nothing is older than nothing.
-            let oldest = (expected > 0).then_some(age);
-            assert_eq!(s.last_miss_age_ms, oldest, "{case:?}");
+            assert_eq!(
+                s.last_miss_age_ms,
+                (expected > 0).then_some(age),
+                "{case:?}"
+            );
         }
     }
 
     #[test]
+    fn another_frame_forgets_the_prefix_and_a_shorter_one_replaces_it() {
+        let sent = |prompt: u64, ended: u64| {
+            attempt(
+                Some(Usage {
+                    cache_write_tokens: Some(prompt),
+                    cache_write_1h_tokens: Some(prompt),
+                    ..usage(prompt, 0, prompt, Some(0.5))
+                }),
+                ended,
+            )
+        };
+        let lost = |records: &[Record]| report_of(records).summary.cache_misses;
+
+        // The same model and provider, moments later: the prefix was warm.
+        assert_eq!(lost(&[sent(40_000, NOW), sent(41_000, NOW + 1_000)]), 1);
+        // Another model is another cache, whatever the hour.
+        assert_eq!(
+            lost(&[
+                frame("a"),
+                sent(40_000, NOW),
+                frame("b"),
+                sent(41_000, NOW + 1_000)
+            ]),
+            0
+        );
+        // Another provider too.
+        assert_eq!(
+            lost(&[
+                frame_at("a", ENDPOINT),
+                sent(40_000, NOW),
+                frame_at("a", "https://other.example/v1/messages"),
+                sent(41_000, NOW + 1_000)
+            ]),
+            0
+        );
+        // A rewind or a compaction left a shorter context: it became the
+        // prefix, and what follows it is measured against that, not the old
+        // one.
+        assert_eq!(
+            lost(&[
+                sent(40_000, NOW),
+                sent(10_000, NOW + 1_000),
+                sent(11_000, NOW + 2_000)
+            ]),
+            1
+        );
+    }
+
+    #[test]
     fn a_miss_is_the_sessions_and_not_the_filters() {
-        // The view picks the second attempt alone; the prefix it wrote was
-        // the first one's, and the miss is still the session's fact.
-        let mut agg = Aggregator::new(StatsFilter {
-            since_ms: Some(NOW + 1),
-            ..StatsFilter::default()
-        });
+        // The view picks the second attempt alone; the prefix it wrote was the
+        // first one's, and the miss is still the session's fact.
+        let mut agg = Aggregator::new(
+            StatsFilter {
+                since_ms: Some(NOW + 1),
+                ..StatsFilter::default()
+            },
+            Billings::default(),
+        );
         read(
             &mut agg,
             "s1",
@@ -1777,8 +2286,8 @@ mod tests {
     #[test]
     fn money_is_written_as_dollars_writes_it() {
         // Four decimals wrote a fraction of a cent as one, and a four-figure
-        // spend with two digits it never had. `dollars` writes both.
-        let mut agg = Aggregator::new(StatsFilter::default());
+        // spend with digits it never had. `dollars` writes both.
+        let mut agg = Aggregator::new(StatsFilter::default(), Billings::default());
         read(
             &mut agg,
             "s1",
@@ -1816,7 +2325,16 @@ mod tests {
             frame("qwen4"),
             attempt(Some(usage(2000, 0, 0, Some(0.25))), NOW),
         ];
-        report_of(&records)
+        let mut agg = Aggregator::new(
+            StatsFilter {
+                group_by: GroupBy::Model,
+                ..StatsFilter::default()
+            },
+            Billings::default(),
+        );
+
+        read(&mut agg, "s1", &records, &mut Vec::new());
+        agg.finish(NOW)
     }
 
     /// The table alone: its heading, its rule, and its rows.
@@ -1844,7 +2362,7 @@ mod tests {
         assert_eq!(rule.len(), lines[at].chars().count());
         assert!(lines[at].contains("dec t/s"), "{page}");
         assert!(lines[at].contains("cache"), "{page}");
-        // A cost of four figures keeps its column, and its `≥`.
+        // A cost of four figures keeps its column.
         assert!(page.contains("$1234.50"), "{page}");
         assert!(
             lines[at..]
@@ -1879,15 +2397,55 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_row_wraps_under_its_label_and_never_past_the_page() {
+        let long = |usage: Usage| {
+            with(attempt(Some(usage), NOW), |attempt| {
+                attempt.usage.as_mut().unwrap().cache_write_1h_tokens = Some(8_300_000);
+            })
+        };
+        // A session busy enough that its token row cannot fit on one line of a
+        // 60 column page.
+        let records = [
+            frame("claude-opus"),
+            long(usage(429_000_000, 1_200_000, 12_500_000, Some(0.25))),
+            long(usage(429_000_000, 1_200_000, 12_500_000, Some(0.25))),
+        ];
+        let page = render_text(&report_of(&records), 60);
+
+        assert!(
+            page.lines().all(|line| line.chars().count() <= 60),
+            "{page}"
+        );
+        // A row that did not fit goes on under its own body, not past the
+        // page: what follows begins in the hanging column.
+        let wrapped = page
+            .lines()
+            .filter(|line| line.starts_with(&" ".repeat(HANGING)))
+            .count();
+        assert!(wrapped > 0, "{page}");
+        // Every row's label is still its first word.
+        for label in ["attempts", "purpose", "tokens", "cost", "cache", "latency"] {
+            assert!(
+                page.lines()
+                    .any(|line| line.trim_start().starts_with(label)),
+                "{label} in {page}"
+            );
+        }
+    }
+
+    #[test]
     fn an_empty_report_is_one_line() {
-        let mut agg = Aggregator::new(StatsFilter {
-            purpose: Some(Purpose::Summary),
-            ..StatsFilter::default()
-        });
+        let mut agg = Aggregator::new(
+            StatsFilter {
+                purpose: Some(Purpose::Summary),
+                ..StatsFilter::default()
+            },
+            Billings::default(),
+        );
         read(
             &mut agg,
             "s1",
-            &[attempt(Some(usage(1000, 0, 0, Some(0.25))), NOW)],
+            &[attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW)],
             &mut Vec::new(),
         );
 
@@ -1902,15 +2460,18 @@ mod tests {
 
     #[test]
     fn every_surface_reads_the_scope_the_report_was_asked_for() {
-        let mut agg = Aggregator::new(StatsFilter {
-            range: Some("30d".into()),
-            group_by: GroupBy::Provider,
-            ..StatsFilter::default()
-        });
+        let mut agg = Aggregator::new(
+            StatsFilter {
+                range: Some("30d".into()),
+                group_by: GroupBy::Provider,
+                ..StatsFilter::default()
+            },
+            Billings::default(),
+        );
         read(
             &mut agg,
             "s1",
-            &[attempt(Some(usage(1000, 0, 0, Some(0.25))), NOW)],
+            &[attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW)],
             &mut Vec::new(),
         );
         let report = agg.finish(NOW);

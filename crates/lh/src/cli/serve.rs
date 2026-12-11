@@ -22,7 +22,10 @@ mod prefs;
 mod qr;
 
 use super::{Invocation, grammar, launch, state_dir};
-use lh_core::error::{Error, Fact, Result};
+use lh_core::{
+    error::{Error, Fact, Result},
+    usage::Billings,
+};
 use lh_daemon::client::Launch;
 use lh_host::{clock::Clock, file};
 use lh_session::protocol::Up;
@@ -99,6 +102,9 @@ struct Served {
     /// outlives the terminal it was drawn on by nothing.
     codes: Mutex<pair::Codes>,
     state: PathBuf,
+    /// How the configuration says each provider bills, read once at start:
+    /// a report over logs can only ask the file what those names mean now.
+    billings: Billings,
     launch: Launch,
     /// The way up of each open stream, by the name its client gave it.
     streams: Streams,
@@ -255,6 +261,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         grants: pair::Grants::in_state(&state),
         codes: Mutex::default(),
         state,
+        billings: super::setup::billings(invocation).unwrap_or_default(),
         launch,
         streams: Mutex::default(),
         peers: AtomicUsize::new(0),
@@ -892,7 +899,16 @@ impl Served {
             Ok(parts) => parts,
             Err(reason) => return Answered::Told("400 Bad Request", reason),
         };
-        match super::stats::collect(&self.state, filter, include_archived, now, &mut |_| {}) {
+        let collected = super::stats::collect(
+            &self.state,
+            filter,
+            &self.billings,
+            include_archived,
+            now,
+            &mut |_| {},
+        );
+
+        match collected {
             Ok(report) => match serde_json::to_string(&report) {
                 Ok(body) => Answered::Json(body),
                 Err(error) => Answered::Told("500 Internal Server Error", error.to_string()),
@@ -1334,6 +1350,7 @@ mod tests {
             grants: pair::Grants::in_state(state),
             codes: Mutex::default(),
             state: state.to_path_buf(),
+            billings: Billings::default(),
             launch: Launch {
                 program: PathBuf::new(),
                 config: None,

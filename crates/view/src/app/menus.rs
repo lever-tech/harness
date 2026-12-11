@@ -12,6 +12,7 @@ use crate::{
 };
 use lh_core::{argv::Shell, model::Effort, policy::Approval, record::Switch};
 use lh_front::keys::{Code, Key};
+use lh_session::stats::{fmt_age, fmt_count, fmt_ms, fmt_number, fmt_rate};
 use lh_session::{
     history::{Id, Node, Point},
     protocol::Up,
@@ -202,7 +203,10 @@ impl App {
     }
 
     pub(super) fn stats_menu(&self, report: &lh_session::stats::StatsReport) -> Stage {
-        use lh_session::stats::{fmt_age, fmt_count, fmt_ms, fmt_number, fmt_rate};
+        let (about, aside) = (
+            self.money_about(&report.summary),
+            self.money_aside(&report.summary),
+        );
 
         let s = &report.summary;
         // What the rows are of: the range and the grouping, never how to ask
@@ -258,17 +262,7 @@ impl App {
                 ),
                 Choice::None,
             ),
-            item(
-                "cost",
-                s.cost.as_deref().unwrap_or("-"),
-                format!(
-                    "{} priced · {} est · {} unpriced",
-                    fmt_count(s.priced),
-                    fmt_count(s.estimated),
-                    fmt_count(s.unpriced)
-                ),
-                Choice::None,
-            ),
+            item("cost", &about, aside, Choice::None),
             item(
                 "cache",
                 &format!("{:.0}% hit · {saved} saved", s.cache_hit_pct),
@@ -293,6 +287,21 @@ impl App {
                 Choice::None,
             ),
         ];
+
+        // A plan is not billed per token: what it used is said, and nothing
+        // of it is a dollar.
+        if s.plan_attempts > 0 {
+            items.push(item(
+                "plan",
+                &format!(
+                    "{} · {} tokens",
+                    lh_session::stats::plural(s.plan_attempts, "attempt", "attempts"),
+                    fmt_count(s.plan_tokens)
+                ),
+                "not billed per token".into(),
+                Choice::None,
+            ));
+        }
         // A purpose and a tool call are counted of every attempt or of no
         // view at all: a view that picks one purpose holds neither.
         if report.purpose.is_none() {
@@ -330,13 +339,43 @@ impl App {
                 fmt_ms(b.ttft_p50_ms),
                 fmt_rate(b.avg_decode_tok_s),
             );
-            let cost = match &b.cost {
-                Some(cost) => format!("{cost} ({:.1}%)", b.cost_share_pct),
-                None => format!("- ({:.1}%)", b.cost_share_pct),
-            };
+            let cost = format!("{} ({:.1}%)", self.money_about(b), b.cost_share_pct);
             items.push(item(&b.key, &detail, cost, Choice::None));
         }
         listed(&title, items)
+    }
+
+    /// What the money of a report is, in its row's own words: the exact sum
+    /// the provider gave, an estimate named as one beside it, or `plan` where
+    /// nothing bills by the token.
+    fn money_about(&self, s: &lh_session::stats::StatsBucket) -> String {
+        match (&s.cost, &s.estimated_cost) {
+            (Some(cost), Some(estimated)) => format!("{cost} · est. {estimated}"),
+            (Some(cost), None) => cost.clone(),
+            (None, Some(estimated)) => format!("est. {estimated}"),
+            (None, None) => match s.plan_attempts > 0 {
+                true => "plan".into(),
+                false => "-".into(),
+            },
+        }
+    }
+
+    /// How much of the row the money is: what the provider priced, what a
+    /// local rate had to stand in for, and what nobody priced at all.
+    fn money_aside(&self, s: &lh_session::stats::StatsBucket) -> String {
+        let mut parts = Vec::new();
+        let priced = s.reported + s.included;
+
+        if priced > 0 {
+            parts.push(format!("{} priced", fmt_count(priced)));
+        }
+        if s.estimated > 0 {
+            parts.push(format!("{} est", fmt_count(s.estimated)));
+        }
+        if s.unknown > 0 {
+            parts.push(format!("{} unknown", fmt_count(s.unknown)));
+        }
+        parts.join(" · ")
     }
 
     /// The stage that asks for what `command` needs, if it needs anything.

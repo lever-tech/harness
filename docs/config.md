@@ -118,6 +118,15 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
 12. **Nothing runs early.** Loading, checking and showing a configuration run no command. A
     provider's key command runs at the first request to it; a server starts at the first list or
     call by a session that holds it.
+13. **Billing.** A provider says how it charges with `billing: metered | plan`, and a model of
+    that provider may say it for itself: the model's own field wins, and `metered` is the
+    default. `metered` is charged by the token, so a price the provider reports is a price and its
+    zero against tokens spent is no price at all. `plan` is not billed per token: no dollar is
+    shown for it anywhere, no estimate stands in for one, and what it spent is counted in tokens.
+    `lh stats` reads this from the file as it is now, by the endpoint a session log names, since
+    the log holds no billing: an attempt whose endpoint the file no longer names is read as
+    metered and counted apart, and `lh stats` says how many there are, because a plan's dollars
+    would be fiction.
 
 ## Not built yet
 

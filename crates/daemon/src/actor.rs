@@ -706,6 +706,9 @@ impl<W: Workers> Actor<W> {
     fn glance(&self) -> Glance {
         let mut glance = self.machine.state().glance().clone();
         glance.home.clone_from(&self.home);
+        // A plan is not billed per token: its usage has no dollars, and the
+        // border says so by showing none.
+        glance.usage.billing = self.machine.billing();
 
         glance
     }
@@ -1260,7 +1263,7 @@ impl<W: Workers> Actor<W> {
                             input_tokens: glance.usage.prompt,
                             cached_tokens: glance.usage.cached,
                             output_tokens: glance.usage.completion,
-                            cost_usd: glance.usage.cost_usd,
+                            cost_usd: glance.usage.money().unwrap_or_default(),
                         });
                     self.workers.run(*request, self.inbox.clone());
                 }

@@ -214,6 +214,7 @@ fn open(
     let notify = looks.notify;
     let zoom = looks.zoom;
     let stats_state = super::state_dir(invocation).ok();
+    let stats_billings = super::setup::billings(invocation).unwrap_or_default();
 
     let mut terminal = Terminal::enter()?;
     terminal.dress(&looks.theme);
@@ -390,13 +391,15 @@ fn open(
                     Intent::Stats(query) => {
                         let tx = worker_tx.clone();
                         let state = stats_state.clone();
+                        let billings = stats_billings.clone();
                         let guard = WorkerGuard::enter(&active_workers);
                         let spawned =
                             thread::Builder::new()
                                 .name("attach-stats".into())
                                 .spawn(move || {
                                     let _guard = guard;
-                                    let outcome = run_tui_stats(state.as_deref(), &query);
+                                    let outcome =
+                                        run_tui_stats(state.as_deref(), &billings, &query);
                                     let _ = tx.send(Occurrence::Stats(outcome));
                                 });
                         if let Err(err) = spawned {
@@ -748,6 +751,7 @@ fn probe_local_media(
 
 fn run_tui_stats(
     state: Option<&Path>,
+    billings: &lh_core::usage::Billings,
     query: &str,
 ) -> std::result::Result<lh_session::stats::StatsReport, String> {
     let state = state.ok_or_else(|| "stats unavailable: no local state directory".to_owned())?;
@@ -770,7 +774,8 @@ fn run_tui_stats(
             filter.model = Some(token.to_owned());
         }
     }
-    super::stats::collect(state, filter, true, now, &mut |_| {}).map_err(|err| err.report(false))
+    super::stats::collect(state, filter, billings, true, now, &mut |_| {})
+        .map_err(|err| err.report(false))
 }
 
 #[cfg(test)]

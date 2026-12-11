@@ -92,6 +92,34 @@ His words are in `decisions.md`; these are the patterns that matter.
 - Seeing the terminal: `docs/kit/shot/run.sh` drives the debug binary in a
   pty against a fake provider and renders PNGs through headless Chrome.
 
+## What `lh stats` writes
+
+- `lh stats` reads the session logs under the state directory and answers in three forms: the
+  text page (wrapped to the terminal's width, or 80 columns in a pipe), `--json` (the whole
+  `StatsReport`), and `--jsonl` (one line an attempt, as it is read).
+- A price is in one of four classes and never in two: `reported` (the provider gave a non-zero
+  price), `included` (the provider gave an exact zero), `estimated` (nobody priced it and local
+  rates did), `unknown` (nobody did, and no rate could). The money is written in its classes,
+  `$X · est. $Y · N unknown`: an estimate is never added to a reported figure, and no total is
+  ever a bound, so `≥` is gone from every surface.
+- A provider or a model may say `billing: metered | plan` (`config.md`, rule 13). A plan is not
+  billed per token: its rows show `plan` where the money would be, it is left out of every
+  dollar total and every saving, and the summary says what it spent in tokens. `lh stats` reads
+  billing from the current file by the endpoint a log names; an endpoint the file no longer
+  names is read as metered and counted apart, and the report says how many attempts that was.
+- `--jsonl` renamed a field, and changed what one holds: `priced: bool` is now `price` with one
+  of `"reported" | "included" | "estimated" | "unknown"`, and `wire` is the wire's own name
+  (`"chat_completions"`, `"openai_responses"`, `"anthropic_messages"`,
+  `"gemini_interactions"`), not its label. A row also carries `request` (the request group a
+  retry shares with the attempt that began it) and `billing` (`"metered" | "plan"`, absent when
+  the configuration does not name the endpoint).
+- The report renamed fields too: `sessions_scanned` is `logs_scanned` and a bucket's `sessions`
+  is `logs`; `priced`/`estimated`/`unpriced` are the four class counts plus `plan_attempts`,
+  `plan_tokens` and `unmapped`; and the money is `cost` (exact, absent where nothing was priced)
+  beside `estimated_cost`, never folded into it.
+- The daemon reads the same classes for a live session: a plan's border shows no dollar at all,
+  and the meter's `{cost_usd}` is the money as every surface writes it, empty on a plan.
+
 ## The state at the merge
 
 - Done: the terminal daily driver (one daemon that owns the sessions, every
