@@ -94,12 +94,16 @@ impl Coordinator {
                 revision,
             } => {
                 self.drafting.remove(&session);
-                self.conflict = Some(ConflictOut {
-                    session,
-                    text: text.clone(),
-                    caret: page_at(&text, caret),
-                    revision,
-                });
+                let at = page_at(&text, caret);
+                self.conflicts.insert(
+                    session.clone(),
+                    ConflictOut {
+                        session,
+                        text,
+                        caret: at,
+                        revision,
+                    },
+                );
             }
             Down::Event { session, event } => {
                 recorded = self.on_event(session, event, wire_bytes);
@@ -228,19 +232,27 @@ impl Coordinator {
             revision,
             by,
         } = &event
-            && is_selected
         {
             let own = Some(by.as_str()) == client;
             if own {
                 self.drafting.remove(&session);
             }
-            self.draft = Some(DraftOut {
-                session: session.clone(),
-                text: text.clone(),
-                caret: page_at(text, *caret),
-                revision: *revision,
-                own,
-            });
+
+            // This page's own save is answered wherever the page looks: what
+            // the owner holds of it is the page's bookkeeping, not its
+            // screen. Another connection's is no news of a session not shown.
+            if own || is_selected {
+                self.drafts.insert(
+                    session.clone(),
+                    DraftOut {
+                        session: session.clone(),
+                        text: text.clone(),
+                        caret: page_at(text, *caret),
+                        revision: *revision,
+                        own,
+                    },
+                );
+            }
         }
 
         // The page keeps no status clock: `now_ms` is 0.

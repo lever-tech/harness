@@ -44,7 +44,12 @@ use std::{
 /// What became of a save of the draft: the owner took it, or it was written
 /// from another draft than the one held, which is answered instead.
 pub enum Save {
-    Kept,
+    /// The owner took the save, under the next revision. What it replaced, if
+    /// it replaced anything: a draft the new text says nothing of, which is
+    /// the person's still and goes to recall rather than be dropped.
+    Kept { replaced: Option<String> },
+    /// The save was written from another draft than the one held, which is
+    /// answered instead.
     Behind(Draft),
 }
 
@@ -873,6 +878,13 @@ impl<W: Workers> Actor<W> {
                     return true;
                 }
 
+                // A save that says nothing of the draft the owner holds does
+                // not drop it: what another connection typed is answered with
+                // the save, to be kept with the prompts written before.
+                let replaced = (!self.draft.text.trim().is_empty()
+                    && !text.contains(&self.draft.text))
+                .then(|| self.draft.text.clone());
+
                 let caret = crate::draft::caret(&text, caret);
                 let draft = Draft {
                     text,
@@ -889,7 +901,7 @@ impl<W: Workers> Actor<W> {
                     let event = self.draft_event();
                     self.publish(event);
                 }
-                reply.send(kept.map(|()| Save::Kept));
+                reply.send(kept.map(|()| Save::Kept { replaced }));
             }
 
             Mail::Subscribe { after, mut view } => {

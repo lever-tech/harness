@@ -197,6 +197,12 @@ let draftSaveFailed = false;
  * typed inside this window: the page holds it and the owner does not have it
  * yet, and a page that is gone cannot hand it over. */
 const DRAFT_SAVE_MS = 300;
+/** How long a save the owner refused waits before it is tried again, and how
+ * many times it is tried: twice as long each time, so a page is not asking a
+ * thousand times a second for what the owner will not take. The view holds
+ * the same bound, in its own hand. */
+const DRAFT_BACKOFF_MS = 1000;
+const DRAFT_TRIES = 5;
 let frame = 0;
 let wantedSession = hashSession();
 // A roster entry being taken back by the head's own control: the popstate that
@@ -230,7 +236,15 @@ function noteDraftSave(result) {
  * joined with this page's rather than written over it.
  */
 function saveDraft(session, entry) {
-  if (!session || !entry || entry.draft === entry.saved || entry.draft === entry.sent) return;
+  if (!session || !entry) return;
+  // What is typed is new words: a draft the owner refused as often as a page
+  // tries is asked again for what has not changed, and for this only.
+  if (entry.tried !== entry.draft) {
+    entry.tried = entry.draft;
+    entry.tries = 0;
+  }
+  if (entry.draft === entry.saved || entry.draft === entry.sent) return;
+  if (entry.tries >= DRAFT_TRIES) return;
   if (state?.connection !== 'online') return;
 
   entry.sent = entry.draft;
@@ -287,8 +301,8 @@ function scheduleDraftSave() {
  * The draft the owner holds, as another connection saved it: the page takes
  * it only where what is written here is still what it last knew the owner
  * held — a draft it went on from is followed, and nothing of this page's is
- * replaced under the person. It says so where it cannot take it.
- * One this page saved is its own echo, and the coordinator never sends it.
+ * replaced under the person. It says so where it cannot take it, and says
+ * where the text it held went where the owner took it to recall.
  */
 function adoptDraft(draft) {
   const entry = visits.touch(draft.session);
@@ -298,15 +312,21 @@ function adoptDraft(draft) {
     return;
   }
 
+  // The owner does not drop what a person typed to make room for another:
+  // a draft that says nothing of what was held was kept in recall first.
+  const replaced = entry.saved.trim() !== '' && !draft.text.includes(entry.saved);
+
   entry.draft = draft.text;
   entry.saved = draft.text;
   entry.sent = null;
+  entry.tries = 0;
   entry.revision = draft.revision;
   entry.start = draft.caret;
   entry.end = draft.caret;
   if (state?.selected === draft.session) {
     composerView.setDraftText(draft.text, draft.caret, draft.caret);
   }
+  if (replaced) flashStatus('draft changed elsewhere; the previous one is in recall');
   schedule();
 }
 
@@ -319,6 +339,8 @@ function ownDraft(draft) {
 
   entry.saved = draft.text;
   entry.sent = null;
+  entry.tries = 0;
+  entry.tried = draft.text;
   entry.revision = draft.revision;
   if (entry.draft !== entry.saved && draft.session === state?.selected) {
     scheduleDraftSave();
@@ -333,18 +355,49 @@ function ownDraft(draft) {
  */
 function joinDraft(conflict) {
   const entry = visits.touch(conflict.session);
+  const held = conflict.text;
   const mine = entry.draft;
-  const next = mine.trim() === '' ? conflict.text : `${conflict.text}\n\n${mine}`;
-
-  entry.draft = next;
-  entry.saved = conflict.text;
   entry.sent = null;
   entry.revision = conflict.revision;
-  entry.start = next.length;
-  entry.end = next.length;
+
+  // The owner's draft says nothing, or is part of what is written here: what
+  // is written stands, and is saved from the revision named. The same text on
+  // both sides is nothing to save at all.
+  if (held.trim() === '' || mine.startsWith(held)) {
+    entry.saved = held;
+    if (mine === held) {
+      entry.saved = mine;
+    } else {
+      scheduleDraftSave();
+    }
+    return;
+  }
+
+  // What is written here is already in the owner's draft: there is nothing
+  // of this page's to add, and the owner's is taken whole, caret and all.
+  if (held.includes(mine)) {
+    entry.draft = held;
+    entry.saved = held;
+    entry.start = conflict.caret;
+    entry.end = conflict.caret;
+    if (state?.selected === conflict.session) {
+      composerView.setDraftText(held, conflict.caret, conflict.caret);
+    }
+    return;
+  }
+
+  // Neither says the other: both are kept, the owner's first, with the caret
+  // where it was in what the person wrote.
+  const next = `${held}\n\n${mine}`;
+  const caret = held.length + 2 + entry.start;
+
+  entry.draft = next;
+  entry.saved = held;
+  entry.start = caret;
+  entry.end = caret;
   if (state?.selected === conflict.session) {
-    composerView.setDraftText(next, next.length, next.length);
-    if (mine.trim() !== '') flashStatus('draft changed elsewhere: added after it');
+    composerView.setDraftText(next, caret, caret);
+    flashStatus('draft changed elsewhere: both are kept');
   }
   scheduleDraftSave();
 }
@@ -359,7 +412,26 @@ function retryDraft(failed) {
   if (!entry) return;
 
   entry.sent = null;
-  if (failed === state?.selected) scheduleDraftSave();
+  if (entry.tried !== entry.draft) {
+    entry.tried = entry.draft;
+    entry.tries = 0;
+  }
+  entry.tries += 1;
+
+  // Further apart each time, and given up on: what the owner keeps refusing
+  // is said to be here alone rather than asked again for ever. The next key
+  // typed is a new save, and a connection come back is a new try.
+  if (entry.tries >= DRAFT_TRIES) {
+    flashStatus('draft not saved: the draft is kept only here');
+    return;
+  }
+  if (failed !== state?.selected) return;
+
+  clearTimeout(saveDraftTimer);
+  saveDraftTimer = setTimeout(() => {
+    saveDraftTimer = 0;
+    if (state?.selected) saveDraft(state.selected, visits.get(state.selected));
+  }, DRAFT_BACKOFF_MS << (entry.tries - 1));
 }
 
 let newDraftTimer = 0;
@@ -1241,6 +1313,14 @@ function apply(answer, sent) {
 
   if (prevConnection !== 'online' && next.connection === 'online') {
     transport?.noteOnline();
+    // What could not be saved while there was no owner goes again, as if it
+    // had never been refused.
+    for (const entry of visits.all()) {
+      entry.tries = 0;
+      entry.tried = undefined;
+      entry.sent = null;
+    }
+    if (state?.selected) scheduleDraftSave();
   }
 
   // Settled ids and provisional lines belong to the session on screen: a drop
@@ -1263,17 +1343,17 @@ function apply(answer, sent) {
     }
   }
 
-  if (answer.draft) {
-    if (answer.draft.own) ownDraft(answer.draft);
-    else adoptDraft(answer.draft);
+  for (const draft of answer.drafts ?? []) {
+    if (draft.own) ownDraft(draft);
+    else adoptDraft(draft);
   }
 
   // The owner holds another draft than the one saved from: the two are
   // joined here, and saved again from the revision it named.
-  if (answer.conflict) joinDraft(answer.conflict);
+  for (const conflict of answer.conflicts ?? []) joinDraft(conflict);
 
   // A save it did not keep goes again, and the notice says why it did not.
-  if (answer.draftFailed) retryDraft(answer.draftFailed);
+  for (const failed of answer.draftFailed ?? []) retryDraft(failed);
 
   // A prompt the owner did not take is the person's again: in an empty draft
   // it is the draft, and where something is written it follows a blank line

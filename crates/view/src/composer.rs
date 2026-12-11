@@ -145,22 +145,19 @@ impl Composer {
         Ok(given)
     }
 
-    /// Puts `text` before what is written, a blank line between, as one step
-    /// of undo: where nothing is written, it is the whole of the draft. What
-    /// comes from elsewhere leads, and what the person wrote follows it.
-    pub fn prefix(&mut self, text: &str) -> Result<Given, Refused> {
-        let had = !self.text.trim().is_empty();
-        let joined = match had {
-            true => format!("{text}\n\n{}", self.text),
-            false => text.to_owned(),
-        };
+    /// Puts `head` above what is written, a blank line between, as one step
+    /// of undo, with the caret left where it was in what the person wrote:
+    /// the two texts are joined, and the person goes on from their own place
+    /// in the lower of them.
+    pub fn join(&mut self, head: &str) -> Result<(), Refused> {
+        let at = self.cursor;
+        let joined = format!("{head}\n\n{}", self.text);
+        let caret = head.len() + 2 + at;
 
         self.replace(joined)?;
+        self.cursor = motion::ceil(&self.text, caret.min(self.text.len()));
 
-        Ok(match had {
-            true => Given::After,
-            false => Given::Alone,
-        })
+        Ok(())
     }
 
     /// Replace the whole prompt as one undo step, placing its caret at the end

@@ -228,16 +228,16 @@ pub struct Coordinator {
     ask: Option<Ask>,
     /// Text for the draft at its caret, for the next answer.
     insert: Option<String>,
-    /// The draft the owner holds for the session shown: told to the page
-    /// once, which takes another connection's only where nothing of its own
-    /// is unsaved.
-    draft: Option<DraftOut>,
-    /// The draft the owner holds, where a save was written from another one:
-    /// the page joins the two and saves the join from this revision.
-    conflict: Option<ConflictOut>,
-    /// The session whose save the owner did not keep: what is typed is the
-    /// page's still, and goes again.
-    draft_failed: Option<String>,
+    /// The drafts the owner holds, by session, as the page is to be told
+    /// them: another connection's only for the session shown, and this
+    /// page's own wherever it is.
+    drafts: BTreeMap<String, DraftOut>,
+    /// The drafts the owner holds where this page's save was written from
+    /// another one, by session: the page joins the two and saves the join.
+    conflicts: BTreeMap<String, ConflictOut>,
+    /// The sessions whose saves the owner did not keep, by session: what is
+    /// typed there is the page's still, and goes again.
+    draft_failed: BTreeSet<String>,
     /// The tag of each session's draft save the owner has not answered yet.
     drafting: BTreeMap<String, u64>,
 }
@@ -296,9 +296,9 @@ impl Default for Coordinator {
             upload_tag: None,
             ask: None,
             insert: None,
-            draft: None,
-            conflict: None,
-            draft_failed: None,
+            drafts: BTreeMap::new(),
+            conflicts: BTreeMap::new(),
+            draft_failed: BTreeSet::new(),
             drafting: BTreeMap::new(),
         }
     }

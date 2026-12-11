@@ -34,17 +34,14 @@ pub struct Answer<'a> {
     /// Text for the draft, at its caret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insert: Option<&'a str>,
-    /// The draft the owner holds for the session shown, where another
-    /// connection wrote it: the page takes it only where nothing of its own
-    /// is unsaved, and says so where it does not.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub draft: Option<DraftOut>,
-    /// The owner's draft where the page's save was written from another one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conflict: Option<ConflictOut>,
-    /// The session whose save the owner did not keep.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub draft_failed: Option<String>,
+    /// The drafts the owner holds, as they changed: one per session, this
+    /// page's own save answered as much as another connection's.
+    pub drafts: Vec<DraftOut>,
+    /// The owner's drafts where this page's save was written from another
+    /// one.
+    pub conflicts: Vec<ConflictOut>,
+    /// The sessions whose saves the owner did not keep.
+    pub draft_failed: Vec<String>,
     /// This page's own number for the file it is to upload for
     /// [`Action::StartUpload`](crate::action::Action::StartUpload): the page
     /// sends the bytes under it, and the owner answers them by it.

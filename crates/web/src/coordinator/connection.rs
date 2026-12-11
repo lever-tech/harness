@@ -367,7 +367,7 @@ impl Coordinator {
             .map(|(session, written)| (session.clone(), *written))
         {
             self.drafting.remove(&session);
-            self.draft_failed = Some(session);
+            self.draft_failed.insert(session);
             self.notice = Some(match error {
                 Some(error) => format!("draft not saved: {error}"),
                 None => "draft not saved".into(),

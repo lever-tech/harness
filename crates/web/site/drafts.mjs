@@ -68,6 +68,7 @@ export class Visits {
       draft: '',
       saved: '',
       sent: null,
+      tries: 0,
       revision: 0,
       start: 0,
       end: 0,
@@ -83,6 +84,11 @@ export class Visits {
 
   get(id) {
     return this.visits.get(id) ?? null;
+  }
+
+  /** Every session this document holds something of. */
+  all() {
+    return [...this.visits.values()];
   }
 
   /** Forgets the session `id`: it is gone for good, and so is what was here. */

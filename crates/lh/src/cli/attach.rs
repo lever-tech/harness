@@ -668,6 +668,10 @@ enum Kept {
 /// busy enough to fill the channel is no reason to wait on past the bound.
 const HEARD_MOST: usize = 64;
 
+/// How many times a client leaving sends what the view holds: what is typed,
+/// and what a save the owner did not take turns it into.
+const ROUNDS: usize = 3;
+
 /// The sessions whose drafts the owner has not said it kept, named as the
 /// person knows them.
 fn names(app: &App, sent: &Sent) -> String {
@@ -681,7 +685,9 @@ fn names(app: &App, sent: &Sent) -> String {
 }
 
 /// Sends the drafts typed and not saved, then waits at most [`KEEP_MS`] for
-/// the owner to say it kept every draft sent and not answered. The clock is
+/// the owner to say it kept every draft sent and not answered. A save the
+/// owner does not take is answered, not kept: what the view holds joins what
+/// the owner named, and that is sent too, within the same while. The clock is
 /// the caller's: a client of a test is given one that stands, and the wait is
 /// the same bound of real time either way.
 fn keep(
@@ -691,47 +697,54 @@ fn keep(
     client: &str,
     sent: &mut Sent,
 ) -> Kept {
-    for up in app.flush().into_iter().filter_map(|intent| match intent {
-        Intent::Send(up) => Some(up),
-        _ => None,
-    }) {
-        if let Up::Draft { session, from, .. } = &up {
-            sent.saved(session, *from);
-        }
-
-        let took = connection
-            .as_mut()
-            .is_some_and(|connection| connection.send(&up).is_ok());
-
-        if !took {
-            return Kept::Unsent;
-        }
-    }
-
-    if sent.is_empty() {
-        return Kept::All;
-    }
-    let Some(connection) = connection else {
-        return Kept::Unsent;
-    };
     let until = clock.now() + Duration::from_millis(KEEP_MS);
 
-    for _ in 0..HEARD_MOST {
+    // Three sendings at most: what is typed, and what a refusal turns it
+    // into, and no more than one answer to each — all within the same bound.
+    for _ in 0..ROUNDS {
+        for up in app.flush().into_iter().filter_map(|intent| match intent {
+            Intent::Send(up) => Some(up),
+            _ => None,
+        }) {
+            if let Up::Draft { session, from, .. } = &up {
+                sent.saved(session, *from);
+            }
+
+            let took = connection
+                .as_mut()
+                .is_some_and(|connection| connection.send(&up).is_ok());
+
+            if !took {
+                return Kept::Unsent;
+            }
+        }
+
         if sent.is_empty() {
             return Kept::All;
         }
-
-        let left = until.saturating_duration_since(clock.now());
-        if left.is_zero() {
-            return Kept::Unconfirmed;
-        }
-
-        let Ok(down) = connection.events.recv_timeout(left) else {
-            return Kept::Unconfirmed;
+        let Some(open) = connection.as_ref() else {
+            return Kept::Unsent;
         };
-        // The owner's own word that it kept the draft this client saved.
-        sent.heard(&down, client);
+
+        for _ in 0..HEARD_MOST {
+            if sent.is_empty() {
+                return Kept::All;
+            }
+
+            let left = until.saturating_duration_since(clock.now());
+            if left.is_zero() {
+                return Kept::Unconfirmed;
+            }
+
+            let Ok(down) = open.events.recv_timeout(left) else {
+                return Kept::Unconfirmed;
+            };
+            // The owner's own word that it kept the draft this client saved,
+            // or that it holds another and what was sent is joined with it.
+            sent.heard(&down, client);
+        }
     }
+
     match sent.is_empty() {
         true => Kept::All,
         false => Kept::Unconfirmed,
@@ -789,20 +802,22 @@ impl Sent {
         self.0.insert(session.to_owned(), from.saturating_add(1));
     }
 
-    /// The owner's word that it kept a save of this client's, if this is it.
+    /// The owner's word about a save of this client's, if this is it: it kept
+    /// it, or it holds another draft and says what this one was written from.
     fn heard(&mut self, down: &Down, client: &str) -> bool {
-        let Down::Event {
-            session,
-            event: Event::Draft { by, revision, .. },
-        } = down
-        else {
-            return false;
-        };
-        if by != client || self.0.get(session) != Some(revision) {
-            return false;
+        match down {
+            Down::Event {
+                session,
+                event: Event::Draft { by, revision, .. },
+            } if by == client && self.0.get(session) == Some(revision) => {
+                self.0.remove(session).is_some()
+            }
+            // The save was not taken: the view joins what it holds with what
+            // the owner named, and saves that. What was sent is no longer
+            // waited for.
+            Down::DraftConflict { session, .. } => self.0.remove(session).is_some(),
+            _ => false,
         }
-
-        self.0.remove(session).is_some()
     }
 
     fn is_empty(&self) -> bool {
@@ -987,6 +1002,27 @@ mod tests {
                 by: by.into(),
             },
         }
+    }
+
+    #[test]
+    fn a_save_the_owner_did_not_take_is_no_longer_waited_for() {
+        const CLIENT: &str = "00000000000000aa";
+        let mut sent = Sent::default();
+
+        // A save written from the draft at 2 was answered with another draft:
+        // nothing of it waits, because the view saves what it holds joined
+        // with what the owner named.
+        sent.saved("root", 2);
+        let conflict = Down::DraftConflict {
+            session: "root".into(),
+            text: "mine".into(),
+            caret: 4,
+            revision: 9,
+        };
+
+        assert!(sent.heard(&conflict, CLIENT));
+        assert!(sent.is_empty());
+        assert!(!sent.heard(&conflict, CLIENT), "said once");
     }
 
     #[test]
