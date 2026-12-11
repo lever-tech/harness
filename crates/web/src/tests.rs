@@ -2593,9 +2593,9 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     page.act(json!({"type": "select", "session": SESSION}));
     let head = Event::Head {
         next: 0,
-        glance: Box::new(glance),
+        glance: Box::new(glance.clone()),
         status: None,
-        runtime,
+        runtime: runtime.clone(),
         catchup: Vec::new(),
     };
     let meta = |answer: Value| answer["state"]["meta"].as_str().unwrap().to_owned();
@@ -2611,9 +2611,11 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         at(1_060_000),
         format!("{line} · warm 4m · settings pending")
     );
+    // lh's countdown is out: the page says which clock ran out, as the
+    // terminal's border does.
     assert_eq!(
         at(1_500_000),
-        format!("{line} · cold $0.12 · settings pending")
+        format!("{line} · lapsed $0.12 · settings pending")
     );
 
     for zoom in [" · steps", " · everything", ""] {
@@ -2621,8 +2623,37 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         assert!(zoomed["state"].get("blocks").is_some());
         assert_eq!(
             meta(zoomed),
-            format!("{line} · cold $0.12{zoom} · settings pending")
+            format!("{line} · lapsed $0.12{zoom} · settings pending")
         );
+    }
+
+    // A request that read nothing of the cache says why, and the countdown
+    // says nothing against it: one line, one wording, both surfaces.
+    for (why, said) in [
+        (lh_session::protocol::CacheOutcome::Rebuilt, "rebuilt"),
+        (lh_session::protocol::CacheOutcome::Lapsed, "lapsed"),
+        (lh_session::protocol::CacheOutcome::Dropped, "dropped"),
+    ] {
+        let mut missed = glance.clone();
+        missed.cache_outcome = Some(why);
+        let sight = page.down(&event(
+            SESSION,
+            Event::Head {
+                next: 0,
+                glance: Box::new(missed),
+                status: None,
+                runtime: runtime.clone(),
+                catchup: Vec::new(),
+            },
+        ));
+        assert_eq!(
+            meta(sight),
+            format!("{line} · cold · {said} · settings pending")
+        );
+        // A minute of lh's countdown later says the same: nothing it counts
+        // changes what the provider answered.
+        let later = meta(page.act(json!({"type": "sight", "now_ms": 1.0, "wall_ms": 1_060_000})));
+        assert_eq!(later, format!("{line} · cold · {said} · settings pending"));
     }
 
     // Staged mid-turn compaction surfaces in meta alongside pending settings.

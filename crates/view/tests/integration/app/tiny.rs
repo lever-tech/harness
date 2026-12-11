@@ -5,6 +5,7 @@ use super::*;
 use crate::common::{call, started, user};
 use lh_core::{model::CacheTtl, usage::UsageTotal};
 use lh_front::{border::Part, keys::MouseKind, width::columns};
+use lh_session::protocol::CacheOutcome;
 use serde_json::json;
 
 /// The screen at `width` by `height`, a row an entry, without what trails.
@@ -524,9 +525,11 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     assert_eq!(app.due(minute + 1), Some(2 * minute));
 
     assert!(border(&mut app, 43 * minute - 1).contains("warm 1m"));
+    // lh's countdown is out. Whether the provider still holds it, only a
+    // request that finds none says: the row says which clock ran out.
     assert_eq!(
         border(&mut app, 43 * minute),
-        format!("{spent}{} fake m cold $0.34 ─", rule(13))
+        format!("{spent}{} fake m lapsed $0.34 ─", rule(11))
     );
     assert_eq!(app.due(43 * minute), None);
 
@@ -537,7 +540,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
         ..glance.clone()
     };
     app.handle(head(&unpriced), 43 * minute);
-    assert!(border(&mut app, 43 * minute).contains("fake m cold"));
+    assert!(border(&mut app, 43 * minute).contains("fake m lapsed"));
 
     let unstated = Glance {
         cache_ttl: None,
@@ -858,4 +861,110 @@ fn the_caret_stays_at_the_bottom_under_the_mark() {
     );
 
     assert_eq!(app.screen(0).caret, Some((17, 0)));
+}
+
+#[test]
+fn the_border_says_why_the_cache_is_cold() {
+    let mut app = app();
+    let counted = json!({"prompt_tokens": 41_000, "completion_tokens": 1_400});
+    let usage = UsageTotal {
+        cost_usd: 1.5,
+        reported: 1,
+        ..UsageTotal::default()
+    };
+    let glance = |outcome| Glance {
+        profile: "fake".into(),
+        model: "m".into(),
+        measured: Some(serde_json::from_value(counted.clone()).unwrap()),
+        // Counted 17 minutes before this client began.
+        measured_ms: 10 * DAY_MS - 17 * 60_000,
+        cold_usd: Some(0.34),
+        cache_ttl: Some(CacheTtl::OneHour),
+        cache_outcome: outcome,
+        usage: usage.clone(),
+        ..Glance::default()
+    };
+    let head = |glance: &Glance| {
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        })
+    };
+    let at = |app: &mut App, glance: &Glance, width, now_ms| {
+        app.handle(head(glance), now_ms);
+        app.handle(Occurrence::Resize { width, height: 6 }, now_ms);
+        app.screen(now_ms).lines[4].text().trim_end().to_owned()
+    };
+    let spent = "─ root $1.50 42k ";
+    let rule = |columns: usize| "─".repeat(columns);
+
+    app.open();
+
+    // A request that found the cache says what the border always said, from
+    // the minute the provider was given the prompt. So does one that wrote the
+    // prefix again: the next request finds a cache either way.
+    for found in [
+        CacheOutcome::Hit {
+            read: 39_000,
+            prompt: 41_000,
+        },
+        CacheOutcome::Wrote { wrote: 41_000 },
+        // A wire that counts no cache leaves lh's countdown alone.
+        CacheOutcome::Unknown,
+    ] {
+        let row = at(&mut app, &glance(Some(found)), 50, 0);
+        assert_eq!(row, format!("{spent}{} fake m warm 43m ─", rule(15)));
+        assert_eq!(app.due(0), Some(60_000));
+    }
+
+    // One that found none says so, and why, whatever lh's countdown says: the
+    // provider's own count is the fact, and a minute of the countdown changes
+    // nothing of it.
+    for (miss, said) in [
+        (CacheOutcome::Rebuilt, "cold · rebuilt"),
+        (CacheOutcome::Lapsed, "cold · lapsed"),
+        (CacheOutcome::Dropped, "cold · dropped"),
+    ] {
+        let row = at(&mut app, &glance(Some(miss)), 50, 0);
+        assert_eq!(
+            row,
+            format!("{spent}{} fake m {said} ─", rule(23 - columns(said)))
+        );
+        assert_eq!(app.due(0), None);
+    }
+
+    // The reason is a part of the right like any other: whole or not at all,
+    // and never cut into a word that says something else.
+    let dropped = glance(Some(CacheOutcome::Dropped));
+    assert_eq!(
+        at(&mut app, &dropped, 44, 0),
+        format!("{spent}{} fake m cold · dropped ─", rule(3))
+    );
+    assert_eq!(
+        at(&mut app, &dropped, 40, 0),
+        "root $1.50 42k ─── fake m cold · dropped"
+    );
+    assert_eq!(
+        at(&mut app, &dropped, 30, 0),
+        "root ─── fake m cold · dropped"
+    );
+    // Narrow enough for the count alone: what is left whole says that, and
+    // the reason goes rather than a part of it standing for the whole.
+    assert_eq!(at(&mut app, &dropped, 26, 0), "root $1.50 42k ──── fake m");
+    assert_eq!(at(&mut app, &dropped, 18, 0), "─ root ── fake m ─");
+
+    // With nothing measured of the cache, the row is the one it always was.
+    let unstated = glance(None);
+    assert_eq!(
+        at(&mut app, &unstated, 50, 0),
+        format!("{spent}{} fake m warm 43m ─", rule(15))
+    );
+    let lapsed = 43 * 60_000;
+    assert_eq!(
+        at(&mut app, &unstated, 50, lapsed),
+        format!("{spent}{} fake m lapsed $0.34 ─", rule(11))
+    );
 }

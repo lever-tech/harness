@@ -11,8 +11,9 @@ pub enum Part {
     Model,
     /// The effort, when the person or the profile chose one.
     Effort,
-    /// For how long the provider still has the context, or that it has
-    /// let go and what the next request costs for it.
+    /// For how long the provider still has the context, why the last request
+    /// found none of it, or that lh's countdown has run out and what the next
+    /// request costs for it.
     Cache,
 }
 
