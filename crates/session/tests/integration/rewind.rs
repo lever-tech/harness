@@ -150,13 +150,13 @@ fn going_to_where_a_branch_ended_restores_its_context() {
 
     let history = folded(&session);
     let points = history.timeline().points();
-    let ended = points.last().filter(|point| point.prompt.is_none());
+    let ended = points.last().filter(|point| point.prompt().is_none());
     let ended = ended.expect("the branch the rewind left has an end");
     let (to, parent) = (ended.to, ended.parent);
 
     // It hangs under the prompt whose branch it ends.
     let under = parent.map(|parent| &points[parent]);
-    assert_eq!(under.and_then(|point| point.prompt.as_deref()), Some("two"));
+    assert_eq!(under.and_then(|point| point.prompt()), Some("two"));
 
     // Going there restores exactly what that branch's last request sent.
     rewind(&mut session, to);
@@ -175,7 +175,7 @@ fn going_to_where_a_branch_ended_restores_its_context() {
     }
     let history = folded(&session);
     let current = history.timeline().current().expect("a point is current");
-    assert_eq!(history.timeline().points()[current].prompt, None);
+    assert_eq!(history.timeline().points()[current].prompt(), None);
 }
 
 #[test]

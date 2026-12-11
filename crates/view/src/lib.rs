@@ -35,7 +35,11 @@ use lh_core::{
     usage::dollars,
 };
 use lh_front::line::{token_window, tokens};
-use lh_session::{client::Mirror, protocol::WireError};
+use lh_session::{
+    client::Mirror,
+    history::{Point, What},
+    protocol::WireError,
+};
 use std::{collections::BTreeSet, path::Path};
 
 /// A refusal a person meets in the course of work, in words; any other by
@@ -51,6 +55,44 @@ pub fn error_words(error: &WireError) -> String {
             "that shell runs where its record says: a where changes nothing".into()
         }
         _ => error.summary.clone(),
+    }
+}
+
+/// What a point of the timeline says in a list: what stands there, what it
+/// is, and what the right of its row holds — `now` where the conversation is
+/// on it, and how a call went otherwise.
+pub fn point_words(point: &Point, now: bool) -> (String, String, String) {
+    let aside = |went: String| match now {
+        true => "now".into(),
+        false => went,
+    };
+
+    match &point.what {
+        What::Prompt(text) => (text.clone(), String::new(), aside(String::new())),
+        // The end of a branch the conversation is on needs no words: nothing
+        // else of it is now.
+        What::End if now => ("end".into(), String::new(), "now".into()),
+        What::End => (
+            "end".into(),
+            "where that branch ended".into(),
+            aside(String::new()),
+        ),
+        What::Call(called) => (
+            "call".into(),
+            crate::page::lines::calls::one_row(&called.call),
+            aside(crate::page::lines::calls::went(called.result.as_ref())),
+        ),
+    }
+}
+
+/// What going to a point stands before: the person's own words where a
+/// prompt stands there, and what a call asks for where one stands before it.
+/// None where the point is the end of a branch.
+pub fn point_before(point: &Point) -> Option<String> {
+    match &point.what {
+        What::Prompt(text) => Some(text.clone()),
+        What::Call(called) => Some(crate::page::lines::calls::one_row(&called.call)),
+        What::End => None,
     }
 }
 

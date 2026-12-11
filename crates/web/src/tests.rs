@@ -2500,6 +2500,58 @@ fn a_command_that_needs_something_asks_for_it() {
 }
 
 #[test]
+fn the_timeline_offers_the_point_before_each_call_of_a_turn() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+    page.down(&record(0, started(1)));
+    page.down(&record(
+        1,
+        record_of(
+            json!({"type": "message", "input": 1, "message": {"role": "user", "content": "go"}}),
+        ),
+    ));
+    page.down(&record(
+        2,
+        record_of(json!({"type": "message", "message": {"role": "assistant", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"ls\"}"}},
+            {"id": "b", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"cargo test\"}"}},
+        ]}})),
+    ));
+    for (seq, id, code) in [(3, "a", 0), (4, "b", 1)] {
+        page.down(&record(
+            seq,
+            record_of(json!({"type": "message", "message": {
+                "role": "tool",
+                "tool_call_id": id,
+                "content": "said",
+                "result": {"status": "exited", "exit_code": code},
+            }})),
+        ));
+    }
+    page.down(&record(5, done(1)));
+
+    // The prompt, then the point before each call with what running it left.
+    // The state the conversation stands at is no choice of its own.
+    let choices = run(&mut page, "timeline", None)["ask"]["choices"].clone();
+    assert_eq!(
+        choices,
+        json!([
+            ["go", format!("{SESSION}:0")],
+            ["call · shell: ls · ok", format!("{SESSION}:2")],
+            ["call · shell: cargo test · exit 1", format!("{SESSION}:3")],
+        ])
+    );
+
+    // Choosing one goes back to the state before that call.
+    let point = format!("{SESSION}:3");
+    let sure = json!([["back to before: shell: cargo test", format!("{point}!")]]);
+    assert_eq!(
+        run(&mut page, "timeline", Some(&point))["ask"]["choices"],
+        sure
+    );
+}
+
+#[test]
 fn a_shell_runs_where_the_page_typed() {
     let glance = Glance {
         shells: vec![shell("shell", "/home")],

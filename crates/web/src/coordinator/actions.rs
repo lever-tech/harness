@@ -408,7 +408,7 @@ impl Coordinator {
             .points()
             .iter()
             .find(|point| point.to == to)
-            .and_then(|point| point.prompt.clone());
+            .and_then(lh_view::point_before);
         let Some(text) = text else {
             self.notice = Some("not rewound: that is no point of the session shown".into());
             return;

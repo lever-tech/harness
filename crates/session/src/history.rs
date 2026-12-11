@@ -13,7 +13,7 @@
 //! turn shown is whole, and a node is the same node whatever the window.
 use crate::record::{Done, Edit, EditKind, Entry, Outcome, Record, Seq};
 use lh_core::{
-    conversation::{Call, Message, Prompt, Role},
+    conversation::{Call, Message, Prompt, Role, ToolResult},
     error::Error,
     record::{Attempt, Failure, PolicyRecord, Purpose},
     usage::UsageTotal,
@@ -203,15 +203,14 @@ impl Origin {
 }
 
 /// One state of the conversation a person can stand at again: before a
-/// prompt, or where a branch a rewind left ended.
+/// prompt, before a call a reply made, or where a branch a rewind left ended.
 pub struct Point {
     /// The record whose context going there restores.
     pub to: Seq,
-    /// What the person wrote, where a prompt stands here: what comes back to
-    /// the draft.
-    pub prompt: Option<String>,
-    /// The point it hangs under: the state a prompt was sent from, or the
-    /// prompt whose branch ends here.
+    /// What stands there.
+    pub what: What,
+    /// The point it hangs under: the state a prompt was sent from, the
+    /// prompt a call answers, or the prompt whose branch ends here.
     pub parent: Option<usize>,
     /// How far beneath its root it stands, in a tree of them.
     pub depth: usize,
@@ -220,9 +219,50 @@ pub struct Point {
     origin: Origin,
 }
 
+impl Point {
+    /// What the person wrote, where a prompt stands here.
+    pub fn prompt(&self) -> Option<&str> {
+        match &self.what {
+            What::Prompt(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The call this point stands before and what it left, where it stands
+    /// before one.
+    pub fn call(&self) -> Option<&Callpoint> {
+        match &self.what {
+            What::Call(called) => Some(called),
+            _ => None,
+        }
+    }
+}
+
+/// What a point is: what going there does.
+pub enum What {
+    /// What the person wrote. Going there puts it back in the draft.
+    Prompt(String),
+    /// The end of a branch a rewind left.
+    End,
+    /// Before a call a reply made: going there runs it, and the ones after it,
+    /// again. A state that ends with calls whose results are still to come is
+    /// what a request cannot send, and the turn goes on with them.
+    Call(Box<Callpoint>),
+}
+
+/// The call a point stands before, and what running it left.
+pub struct Callpoint {
+    /// The call as the model made it.
+    pub call: Call,
+    /// What its result says, where the log has one: a point the log ends at
+    /// may have none.
+    pub result: Option<ToolResult>,
+}
+
 /// The points the conversation can be taken back to, as the tree they make: a
-/// prompt hangs under the state it was sent from, and the end of a branch a
-/// rewind left under the last prompt of it.
+/// prompt hangs under the state it was sent from, the calls of a reply under
+/// the prompt that made it, and the end of a branch a rewind left under the
+/// last of them.
 ///
 /// Every branch opens from a state on the path the conversation is on: the
 /// points of it are the ones that path reaches. A window of the log that
@@ -240,6 +280,21 @@ pub struct Timeline {
     origins: Vec<(Seq, Origin)>,
     /// The window begins the log: nothing changed the context before it.
     begins: bool,
+    /// The reply the conversation is going through, where it is in one.
+    batch: Option<Batch>,
+}
+
+/// A reply the conversation is going through: its calls, and the point that
+/// stands before the next of them.
+struct Batch {
+    calls: Vec<Call>,
+    /// How many of them left a result.
+    answered: usize,
+    /// The point standing before the call after those: the end of the branch,
+    /// until a result makes it a point of its own.
+    point: usize,
+    /// The prompt the calls answer: each of them hangs under it.
+    parent: Option<usize>,
 }
 
 impl Timeline {
@@ -256,6 +311,7 @@ impl Timeline {
             },
             origins: Vec::new(),
             begins,
+            batch: None,
         }
     }
 
@@ -322,18 +378,20 @@ impl Timeline {
         let continues = (self.path.last().copied()).filter(|&end| {
             let end = &self.points[end];
 
-            end.prompt.is_none()
+            matches!(end.what, What::End)
                 && end.origin.known()
                 && origin.known()
                 && !origin.before(end.origin)
         });
+
+        self.batch = None;
 
         match continues {
             Some(end) => {
                 let point = &mut self.points[end];
 
                 point.to = to;
-                point.prompt = Some(written);
+                point.what = What::Prompt(written);
                 point.origin = origin;
             }
             None => {
@@ -341,7 +399,7 @@ impl Timeline {
 
                 self.points.push(Point {
                     to,
-                    prompt: Some(written),
+                    what: What::Prompt(written),
                     parent,
                     depth: self.depth(parent),
                     origin,
@@ -351,6 +409,96 @@ impl Timeline {
         }
 
         self.changed(seq);
+    }
+
+    /// A message that is not a prompt: what a reply said, or what one of its
+    /// calls left. The states before the calls a reply made are points of
+    /// their own, hung under the prompt the reply answers.
+    fn said(&mut self, seq: Seq, message: &Message) {
+        if let Some(id) = message.tool_call_id.clone() {
+            return self.answered(seq, &id, message.result.as_ref());
+        }
+
+        self.changed(seq);
+        self.batch = None;
+
+        let (Some(first), Some(tip)) = (message.tool_calls.first(), self.path.last().copied())
+        else {
+            return;
+        };
+
+        self.batch = Some(Batch {
+            calls: message.tool_calls.clone(),
+            answered: 0,
+            point: tip,
+            parent: self.prompt_of(tip),
+        });
+        self.before_call(tip, first);
+    }
+
+    /// The point at `index` stands before `call`: it says what the call asks
+    /// for, and hangs where every call of the reply does.
+    fn before_call(&mut self, index: usize, call: &Call) {
+        let parent = (self.batch.as_ref()).and_then(|batch| batch.parent);
+        let depth = self.depth(parent);
+        let point = &mut self.points[index];
+
+        point.what = What::Call(Box::new(Callpoint {
+            call: call.clone(),
+            result: None,
+        }));
+        point.parent = parent;
+        point.depth = depth;
+
+        if let Some(batch) = &mut self.batch {
+            batch.point = index;
+        }
+    }
+
+    /// The prompt a state answers: the deepest one on the way to `index`,
+    /// which the calls of a reply hang under.
+    fn prompt_of(&self, index: usize) -> Option<usize> {
+        (self.chain(index).into_iter().rev())
+            .find(|at| matches!(self.points[*at].what, What::Prompt(_)))
+    }
+
+    /// The call `id` left `result`: the point before it says how it went, and
+    /// the state it left is the point before the call after it, where one is
+    /// still to come.
+    fn answered(&mut self, seq: Seq, id: &str, result: Option<&ToolResult>) {
+        let answered = self.batch.as_mut().filter(|batch| {
+            batch
+                .calls
+                .get(batch.answered)
+                .is_some_and(|call| call.id == id)
+        });
+
+        let Some(batch) = answered else {
+            // A window that began inside the batch holds no reply to say what
+            // the call was: the state is the end of the branch.
+            return self.changed(seq);
+        };
+
+        let (at, next) = {
+            batch.answered += 1;
+
+            (batch.point, batch.calls.get(batch.answered).cloned())
+        };
+
+        if let What::Call(called) = &mut self.points[at].what {
+            called.result = result.cloned();
+        }
+
+        self.changed(seq);
+
+        match next {
+            Some(call) => {
+                let tip = self.path.last().copied().expect("the end moved on");
+
+                self.before_call(tip, &call);
+            }
+            None => self.batch = None,
+        }
     }
 
     /// The context grew by a message that is no prompt, or by an edit: no
@@ -366,9 +514,9 @@ impl Timeline {
         };
 
         // The row that stands at the end of the branch moves on with the
-        // conversation; where a prompt was the last thing on the path, the
-        // end it left is a row of its own.
-        if self.points[end].prompt.is_none() {
+        // conversation; where a prompt or a call was the last thing on the
+        // path, the end it left is a row of its own.
+        if matches!(self.points[end].what, What::End) {
             let tip = &mut self.points[end];
 
             tip.to = seq;
@@ -380,7 +528,7 @@ impl Timeline {
 
         self.points.push(Point {
             to: seq,
-            prompt: None,
+            what: What::End,
             parent,
             depth,
             origin: self.origin,
@@ -395,6 +543,8 @@ impl Timeline {
         let origin = self.origin_at(to);
         let left = self.origin;
 
+        self.batch = None;
+
         // A state that is some point's already needs no point of its own:
         // going back to it is going back to that one. One the window cannot
         // place is no row either: where it hangs would be a guess.
@@ -403,7 +553,7 @@ impl Timeline {
 
             self.points.push(Point {
                 to: seq.saturating_sub(1),
-                prompt: None,
+                what: What::End,
                 parent,
                 depth: self.depth(parent),
                 origin: left,
@@ -604,8 +754,9 @@ impl History {
         self.dones.last().copied()
     }
 
-    /// Where the conversation can be taken back to: every prompt, and where
-    /// each branch a rewind left ended.
+    /// Where the conversation can be taken back to: every prompt, the point
+    /// before every call a reply made, and where each branch a rewind left
+    /// ended.
     pub fn timeline(&self) -> &Timeline {
         &self.timeline
     }
@@ -651,7 +802,7 @@ impl History {
             Record::Message { message, .. } => {
                 match message.typed() {
                     true => self.timeline.asked(seq, message),
-                    false => self.timeline.changed(seq),
+                    false => self.timeline.said(seq, message),
                 }
 
                 self.message(seq, record, message);

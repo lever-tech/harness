@@ -371,8 +371,9 @@ impl App {
     }
 
     /// The points of the conversation a person can stand at again, as the
-    /// tree they make: a prompt under the state it was sent from, and where
-    /// a branch ended under the last prompt of it. It reads as the chat does,
+    /// tree they make: a prompt under the state it was sent from, the calls of
+    /// a reply under the prompt that made it, and where a branch ended under
+    /// the last of them. It reads as the chat does,
     /// oldest first, with the way to the point the conversation is in open;
     /// the cursor is on that point, and a state before what the window holds
     /// is a row of its own. A state that is no point's opens on the point
@@ -388,20 +389,9 @@ impl App {
 
         let mut items: Vec<Item<Choice>> = (points.iter().enumerate())
             .map(|(index, point)| {
-                let now = current == Some(index);
-                let (name, about) = match &point.prompt {
-                    Some(text) => (text.as_str(), ""),
-                    // The end of a branch: the one the conversation is in
-                    // needs no words, as nothing else there is now.
-                    None if now => ("end", ""),
-                    None => ("end", "where that branch ended"),
-                };
-                let aside = match now {
-                    true => "now".to_owned(),
-                    false => String::new(),
-                };
+                let (name, about, aside) = crate::point_words(point, current == Some(index));
 
-                item(name, about, aside, Choice::Point { at: index }).at(point.depth)
+                item(&name, &about, aside, Choice::Point { at: index }).at(point.depth)
             })
             .collect();
 
@@ -442,7 +432,8 @@ impl App {
         let Some(point) = timeline.points().get(at) else {
             return;
         };
-        let (to, draft) = (point.to, point.prompt.clone());
+        let to = point.to;
+        let draft = point.prompt().map(str::to_owned);
         // The row the conversation is on is the row it opens on, and going
         // there is going nowhere: where the state is no point's, the point
         // before it is that row.
