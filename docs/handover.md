@@ -92,7 +92,10 @@ His words are in `decisions.md`; these are the patterns that matter.
   owner answers a save from another draft with the draft it holds, and the
   client joins the two rather than replace one. The only draft in storage is
   the one with no session yet, under `lh.new-draft.v1:<path>`; it was
-  `lh.drafts.v1`, which held every session's.
+  `lh.drafts.v1`, which held every session's. A prompt a rewind gives back
+  fills an empty draft only and is in recall otherwise (recall reads the
+  journal every sent prompt is written to); text that was never sent, withdrawn
+  or refused, follows what is written below a blank line.
 - A text a model reads changes only after a measured trial on real models:
   `research/model-facing.md`. Such texts are pinned in
   `crates/core/src/conversation/tests_0.rs`, `crates/lh/tests/binary/agent.rs`
