@@ -123,6 +123,10 @@ impl Log {
     /// mail can start again, and what it wrote is on disk already, since every
     /// input that writes is synced as it ends.
     pub fn close(&mut self) {
+        // Every input that writes is synced as it ends, so a record still
+        // waiting here is one nobody would write: the file goes back with
+        // the session's last word on disk, not in this process.
+        debug_assert!(!self.dirty, "a log lets its file go synced");
         self.file = None;
         // Nothing is left to promote: the rename a draft waits for is the
         // file it still holds, and a closed log holds none.
