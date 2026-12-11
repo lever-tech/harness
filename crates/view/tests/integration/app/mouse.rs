@@ -175,16 +175,19 @@ fn a_press_on_the_page_ends_a_pending_sequence_and_the_esc_gesture() {
         app.handle(recorded(seq as u64, record), 0);
     }
 
-    let overrides = BTreeMap::from([("ctrl+b s".to_owned(), "stop".to_owned())]);
+    let overrides = BTreeMap::from([("alt+x s".to_owned(), "help".to_owned())]);
     app.set_keymap(Keymap::with_overrides(&overrides).unwrap());
 
-    // Half a sequence, then a press on a history row: the rest is text.
-    press(&mut app, control('b'));
+    // Half a sequence, then a press on a history row: the rest is text, and
+    // no menu opens.
+    press(&mut app, alt('x'));
     let reply = row(&mut app, "reply block 10");
     point(&mut app, MouseKind::Press, 4, reply);
-    assert!(
-        press(&mut app, char('s')).is_empty(),
-        "the sequence was dropped by the press"
+    press(&mut app, char('s'));
+    assert_eq!(
+        app.focus(),
+        Focus::Composer,
+        "the sequence outlived the press"
     );
 
     // Half the `esc` gesture, then a press: the second `esc` is the first of
@@ -194,6 +197,39 @@ fn a_press_on_the_page_ends_a_pending_sequence_and_the_esc_gesture() {
     let intents = press(&mut app, Key::new(Code::Esc));
     assert!(did(&intents).is_empty(), "a press ended the gesture");
     assert!(!text(&mut app).contains("no prompt to go back to"));
+}
+
+/// A wheel step and a drag end a sequence begun by the keys, as a press does.
+#[test]
+fn a_wheel_step_or_a_drag_ends_a_pending_sequence() {
+    for kind in [MouseKind::WheelUp, MouseKind::WheelDown, MouseKind::Drag] {
+        let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 10).unwrap();
+        app.open();
+        app.handle(head(0), 0);
+        let mut records = vec![started(1), user("first prompt")];
+        for i in 1..=10 {
+            records.push(answer(&format!("reply block {i}")));
+        }
+        records.push(done(1));
+        for (seq, record) in records.into_iter().enumerate() {
+            app.handle(recorded(seq as u64, record), 0);
+        }
+
+        let overrides = BTreeMap::from([("alt+x s".to_owned(), "help".to_owned())]);
+        app.set_keymap(Keymap::with_overrides(&overrides).unwrap());
+
+        // Half a sequence, then the pointer: the rest is a key of its own,
+        // and no menu opens.
+        press(&mut app, alt('x'));
+        let reply = row(&mut app, "reply block 10");
+        point(&mut app, kind, 4, reply);
+        press(&mut app, char('s'));
+        assert_eq!(
+            app.focus(),
+            Focus::Composer,
+            "{kind:?} left the sequence waiting"
+        );
+    }
 }
 
 /// A press below the draft border restores editing and places the caret at `(row, column)`.

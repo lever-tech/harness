@@ -157,6 +157,30 @@ impl Running {
         list
     }
 
+    /// What the owner says of every session now.
+    fn listed(&self) -> Vec<Brief> {
+        match self.follow().recv_timeout(lh_testkit::HANG).unwrap() {
+            Down::Briefs { briefs } => briefs,
+            other => panic!("briefs, not {other:?}"),
+        }
+    }
+
+    /// Follows the session `id` as a client does, without making it.
+    fn events(&self, id: &str) -> Receiver<Event> {
+        let (view, events) = mpsc::sync_channel(256);
+        self.inbox
+            .send(Post::Mail {
+                id: id.into(),
+                mail: Mail::Subscribe {
+                    after: None,
+                    view: view.into(),
+                },
+            })
+            .unwrap();
+
+        events
+    }
+
     /// Starts the parent as `Up::Create` asks, without prompting it.
     fn begin(
         &self,
@@ -290,6 +314,60 @@ fn finished(events: &Receiver<Event>, mut seen: impl FnMut(&Record)) -> Outcome 
 
 fn wait_completed(events: &Receiver<Event>) {
     assert_eq!(finished(events, |_| {}), Outcome::Completed);
+}
+
+/// Puts the session `id` away, or brings it back, as a person does, and says
+/// what came of it.
+fn shelf(running: &Running, id: &str, back: bool) -> lh_core::error::Result<()> {
+    let (reply, done) = mpsc::channel();
+    running
+        .inbox
+        .send(Post::Archive {
+            id: id.into(),
+            back,
+            reply: reply.into(),
+        })
+        .unwrap();
+
+    done.recv_timeout(lh_testkit::HANG).unwrap()
+}
+
+/// A turn is over before a client can see that it is: a person who puts the
+/// session away the moment its `Done` record arrives is never refused for a
+/// session that still runs there. Each turn is its own, and the loop is
+/// bounded.
+#[test]
+fn an_archive_asked_on_the_done_record_finds_the_session_at_rest() {
+    const TURNS: u64 = 12;
+
+    let root = tempdir();
+    let answers: Vec<Vec<u8>> = (0..TURNS).map(|_| says("heard")).collect();
+    let parent = Peer::start(answers);
+    let running = configured(
+        root.path(),
+        json!({"parent": lead("m", &parent.url, json!([]))}),
+    );
+    let mut events = running.begin(Vec::new(), None);
+
+    for turn in 1..=TURNS {
+        running.say("parent", turn, "again");
+        assert_eq!(finished(&events, |_| {}), Outcome::Completed, "turn {turn}");
+
+        // The record is the client's news. The registry's is older: the list
+        // says the session is at rest, and the put-away is taken.
+        let brief = running
+            .listed()
+            .into_iter()
+            .find(|brief| brief.id == "parent");
+        assert!(
+            brief.is_some_and(|brief| brief.phase.is_none()),
+            "turn {turn}: the registry still says the session runs"
+        );
+        assert_eq!(shelf(&running, "parent", false), Ok(()), "turn {turn}");
+        assert_eq!(shelf(&running, "parent", true), Ok(()), "turn {turn}");
+
+        events = running.events("parent");
+    }
 }
 
 /// A parent under `root` that sends `review`, which answers `answer`,

@@ -1,4 +1,5 @@
 //! No credential effects for an unoffered configured remote server.
+use super::common::now;
 use lh_core::conversation::McpArguments;
 use lh_daemon::{
     actor::{Actor, Mail, Workers},
@@ -46,6 +47,7 @@ fn profile_grant_precedes_the_first_credential_or_remote_effect() {
             &opening,
             machine,
             host,
+            now(0),
         )
         .unwrap();
         let grant = actor.machine().state().grant().unwrap().clone();

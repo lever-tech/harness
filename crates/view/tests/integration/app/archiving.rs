@@ -151,14 +151,16 @@ fn what_keeps_a_session_is_said_over_the_border() {
     );
 
     // Cancelling returns to `/sessions`; confirming sends `Up::Archive` and
-    // keeps `/sessions` open.
+    // keeps `/sessions` open. The draft it gave up is kept with the prompts
+    // written before, as one nobody sent.
     press(&mut app, Key::new(Code::Esc));
     assert!(press(&mut app, control('x')).is_empty());
     let confirmed = enter(&mut app);
     assert!(
         matches!(
             confirmed.as_slice(),
-            [Intent::Send(Up::Archive { session, .. })] if session == "root"
+            [Intent::Send(Up::Unsent { session, text }), Intent::Send(Up::Archive { session: archived, .. })]
+                if session == "root" && text == "half a thought" && archived == "root"
         ),
         "{confirmed:?}"
     );

@@ -1229,6 +1229,7 @@ fn leave_prunes_actor_view_promptly_without_spurious_events_to_other_clients() {
         &opening(),
         config(),
         Echo,
+        now(0),
     )
     .unwrap();
     actor.watch(
