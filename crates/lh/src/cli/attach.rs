@@ -706,10 +706,14 @@ fn keep(
     let Some(connection) = connection else {
         return Kept::Unsent;
     };
-    let until = Instant::now() + Duration::from_millis(KEEP_MS);
+    // The wait is real whatever clock the view reads: a client on its way
+    // out hears the owner for a while that no test's clock decides, and the
+    // view a client left on a clock that stands does not change that.
+    let real = Clock::default();
+    let until = real.now() + Duration::from_millis(KEEP_MS);
 
     while !saved.is_empty() {
-        let left = until.saturating_duration_since(Instant::now());
+        let left = until.saturating_duration_since(real.now());
         if left.is_zero() {
             return Kept::Unconfirmed;
         }
