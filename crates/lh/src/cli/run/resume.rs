@@ -51,6 +51,28 @@ pub(super) const STOP_LIMIT: Duration = Duration::from_secs(10);
 /// The class `--timeout` ends a run with.
 const TIMEOUT: &str = "Timeout";
 
+/// What a run over its time says it did: which of the two clocks it was, and
+/// that the session was told -- a stop that did not go in is not said to have
+/// gone in.
+pub(super) fn over_said(session: &str, seconds: u64, timed_out: bool, told: bool) -> String {
+    match (timed_out, told) {
+        (true, true) => {
+            format!("lh: {session} is over its {seconds} s: the turn was asked to stop")
+        }
+        (true, false) => format!(
+            "lh: {session} is over its {seconds} s: the session has not said which prompt is this run's, and nothing was asked to stop"
+        ),
+        (false, true) => format!(
+            "lh: {session} was asked to stop {} s ago and its turn has not ended",
+            STOP_LIMIT.as_secs()
+        ),
+        (false, false) => format!(
+            "lh: {session} has not been told to stop within {} s: the session has not said which prompt is this run's",
+            STOP_LIMIT.as_secs()
+        ),
+    }
+}
+
 /// What became of this client's prompt so far, and where in the log it is.
 #[derive(Default)]
 pub(super) struct Mine {
@@ -111,6 +133,21 @@ pub(super) struct Mine {
     pub(super) deadline: Option<Instant>,
 }
 
+/// What ending this run's own work takes: a prompt no turn has taken is
+/// taken back by its id, and only the turn that took it is stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Halt {
+    /// Nothing of this run's is there to end.
+    Nothing,
+    /// A prompt sent and not named by the session yet: still this run's, and
+    /// no request end it by until the session says which prompt it is.
+    Waiting,
+    /// A prompt waiting for a turn, by the id the session names it with.
+    Withdraw(u64),
+    /// A turn that has the prompt: the session's stop ends it.
+    Stop,
+}
+
 /// What a message from the owner calls for next.
 #[derive(Debug)]
 pub(super) enum Step {
@@ -138,6 +175,13 @@ impl Mine {
     /// How long to wait for the next message: a look, or less when
     /// `--timeout` runs out first, and never nothing at all.
     pub(super) fn wait(&self, clock: &Clock) -> Duration {
+        // A run with something still to tell before it goes waits for a
+        // message: a deadline it is already over would have it look every
+        // millisecond and find nothing the message does not bring.
+        if self.stopping && !self.released(clock) {
+            return LOOK;
+        }
+
         match self.deadline {
             Some(deadline) => deadline
                 .saturating_duration_since(clock.now())
@@ -157,6 +201,33 @@ impl Mine {
     pub(super) fn stop_requested(&mut self, clock: &Clock) {
         self.stopping = true;
         self.stopped_at.get_or_insert_with(|| clock.now());
+    }
+
+    /// What ending this run's own work takes now. A prompt the session has
+    /// not named is not sent a stop for: the stop would be for whatever runs
+    /// instead, and the turn this run began would go on without it.
+    pub(super) fn halt(&self) -> Halt {
+        let Some(id) = self.id else {
+            return match self.text.is_some() {
+                true => Halt::Waiting,
+                false => Halt::Nothing,
+            };
+        };
+
+        match self.taken() {
+            true => Halt::Stop,
+            false => Halt::Withdraw(id),
+        }
+    }
+
+    /// Whether there is nothing of this run's left to tell before it may go:
+    /// nothing was sent to end, or the stop went in on the connection that
+    /// carries this run now, or the bound a stop no turn answers has passed.
+    pub(super) fn released(&self, clock: &Clock) -> bool {
+        match self.halt() {
+            Halt::Nothing => true,
+            _ => !self.untold() || self.kept_waiting(clock),
+        }
     }
 
     /// Whether the session has yet to be told, on the connection that carries
@@ -627,32 +698,34 @@ impl Mine {
 
     /// Ends the run when its time is up: the session is told to stop, as a
     /// signal tells it, and this run says which of the two clocks it was.
+    ///
+    /// `None`: the session has not said which prompt is this run's yet, and
+    /// this run waits for it, within the bound a stop no turn answers has,
+    /// rather than leave a turn it began running with no one left to end it.
     pub(super) fn over(
         &mut self,
         invocation: &Invocation<'_>,
         link: &mut Link,
         session: &str,
-    ) -> Result<u8> {
+    ) -> Result<Option<u8>> {
         let seconds = self.seconds.unwrap_or_default();
         let timed_out = self.timed_out(&link.clock);
         self.stop_requested(&link.clock);
-        // The request goes where there is still a way to send it: the run is
-        // over either way, and says so.
+        // The request goes where there is still a way to send it: a
+        // connection that went is no reason to say a stop went in, and what
+        // is said below says what did.
         let _ = link.halt(invocation, self, session);
 
-        if timed_out {
-            writeln!(
-                std::io::stderr(),
-                "lh: {session} is over its {seconds} s: the turn was asked to stop"
-            )?;
-        } else {
-            writeln!(
-                std::io::stderr(),
-                "lh: {session} was asked to stop {} s ago and its turn has not ended",
-                STOP_LIMIT.as_secs()
-            )?;
+        if !self.released(&link.clock) {
+            return Ok(None);
         }
 
-        Ok(exit_code(TIMEOUT))
+        writeln!(
+            std::io::stderr(),
+            "{}",
+            over_said(session, seconds, timed_out, !self.untold())
+        )?;
+
+        Ok(Some(exit_code(TIMEOUT)))
     }
 }
