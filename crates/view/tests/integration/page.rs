@@ -438,7 +438,7 @@ fn stamp_at(mirror: &Mirror, key: Key, now_ms: u64) -> Option<u64> {
 }
 
 #[test]
-fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
+fn a_work_a_tool_still_owes_shines_until_the_result_is_here() {
     let mut mirror = mirror(vec![
         started(1),
         user("go"),
@@ -479,7 +479,7 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
     let group = stamp_at(&mirror, node(2, Part::Work(1)), 0).unwrap();
     assert_ne!(Some(group), stamp_at(&mirror, node(2, Part::Work(1)), 75));
 
-    // The result is here: nothing turns, whatever the clock says.
+    // The result is here: nothing shines, whatever the clock says.
     let said: Record = serde_json::from_value(result("b")).unwrap();
     mirror.apply(
         Event::Record {
@@ -722,7 +722,7 @@ fn streaming_tool_names_render_repaint_and_obey_zoom() {
 }
 
 #[test]
-fn non_active_phases_stop_history_spinners() {
+fn non_active_phases_stop_history_shine() {
     let mut mirror = mirror(vec![
         started(1),
         user("go"),
@@ -748,7 +748,7 @@ fn non_active_phases_stop_history_spinners() {
         mirror.apply(phase_status(phase), None, 0, 0);
         assert!(
             !Lines::new(&mirror, &env).active(&call_key),
-            "phase {phase:?} should not animate history spinners"
+            "phase {phase:?} should not shine history"
         );
         assert_eq!(
             stamp_at(&mirror, call_key, 0),
@@ -758,10 +758,10 @@ fn non_active_phases_stop_history_spinners() {
 }
 
 #[test]
-fn arriving_steps_fold_counts_and_spinners_after_work_and_edit() {
+fn arriving_steps_fold_counts_and_shine_after_work_and_edit() {
     let env = Env::default();
 
-    // After a recorded Work call, arriving calls fold into Work's count and spinner.
+    // After a recorded Work call, arriving calls fold into Work's count and shine.
     let mut after_work = mirror(vec![
         started(1),
         user("go"),
@@ -787,7 +787,7 @@ fn arriving_steps_fold_counts_and_spinners_after_work_and_edit() {
     assert_eq!(words(lines.head(&work, 40)), ["3 calls"]);
 
     // After an Edit (compaction), Zoom::Story groups [Edit, Calling] into Key::Between(edit)
-    // with the arriving count and spinner, while Edit itself stays still in Zoom::Steps.
+    // with the arriving count and shine, while Edit itself stays still in Zoom::Steps.
     let compaction = json!({
         "type": "edit",
         "kind": "compaction",
@@ -843,12 +843,12 @@ fn live_thinking_switches_label_to_thought_when_thinking_stops() {
     );
     let env = Env::default();
 
-    // Without active Thinking phase, label is "thought" with no spinner.
+    // Without active Thinking phase, label is "thought" and nothing shines.
     let lines = Lines::new(&mirror, &env);
     assert_eq!(lines.statement(&Key::Thinking), "thought · hm");
     assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thought · hm"]);
 
-    // During Phase::Thinking, label is "thinking" with spinner.
+    // During Phase::Thinking, label is "thinking" and its row shines.
     mirror.apply(phase_status(Phase::Thinking), None, 0, 0);
     let active_stamp = stamp_at(&mirror, Key::Thinking, 0).unwrap();
     let lines = Lines::new(&mirror, &env);
