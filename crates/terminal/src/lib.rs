@@ -25,8 +25,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Kitty's disambiguated keys, and the event types that tell a press from the
+/// one key held down. A terminal that knows neither ignores the flags and sends
+/// keys as it always did.
 const ENTER: &[u8] =
-    b"\x1b[22;0t\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[>1u";
+    b"\x1b[22;0t\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[>3u";
 const LEAVE: &[u8] =
     b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?1004l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[<1u\x1b[23;0t\x1b[?1049l";
 const ESC_WAIT: Duration = Duration::from_millis(30);
@@ -72,8 +75,9 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// Takes raw mode, alternate screen, bracketed paste, focus reports and kitty keys.
-    /// The restore guard exists before the first mode change.
+    /// Takes raw mode, alternate screen, bracketed paste, focus reports and kitty
+    /// keys with their event types. The restore guard exists before the first
+    /// mode change.
     pub fn enter() -> Result<Self> {
         // SAFETY: isatty only inspects these standard descriptors.
         if unsafe { libc::isatty(0) != 1 || libc::isatty(1) != 1 }
