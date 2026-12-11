@@ -24,13 +24,14 @@ export function utf8Length(text) {
  *
  * Text given back unsent — withdrawn, or a send the owner refused — is
  * nowhere else, and follows what is written below a blank line. A prompt the
- * session was given before and has gone back before was journalled when it
- * was sent, and recall reads it from there: it is put nowhere while the draft
- * has something of the person's in it.
+ * session was given before and has gone back before is held by the recall the
+ * owner last sent, and is in the person's hands there: it is put nowhere
+ * while the draft has something of the person's in it. One past that window
+ * is nowhere else, and follows what is written too.
  */
-export function giveBack(current, text, why) {
+export function giveBack(current, text, why, recalled = false) {
   if (current.trim() === '') return { draft: text, added: false };
-  if (why === 'rewound') return null;
+  if (why === 'rewound' && recalled) return null;
 
   return { draft: `${current}\n\n${text}`, added: true };
 }

@@ -3802,7 +3802,15 @@ fn the_prompt_this_page_went_back_before_is_the_persons_again() {
     let back = page.down(&record(8, record_of(json!({"type": "rewind", "to": 5}))));
     assert_eq!(
         back["returned"],
-        json!({"session": SESSION, "text": "second prompt", "why": "rewound"})
+        json!({
+            "session": SESSION,
+            "text": "second prompt",
+            "why": "rewound",
+            // The owner's recall window was never asked here, so it holds
+            // nothing: the page adds the prompt to the draft rather than
+            // saying it is somewhere it is not.
+            "recalled": false,
+        })
     );
     let again = page.act(json!({"type": "sight", "now_ms": 2.0}));
     assert_eq!(again["returned"], Value::Null, "said once");
@@ -5345,4 +5353,48 @@ fn a_draft_is_not_saved_with_no_connection_and_one_too_long_is_refused() {
             .is_some_and(|line| line.starts_with("not saved")),
         "{answer}"
     );
+}
+
+#[test]
+fn a_prompt_the_owner_recalls_is_said_to_be_there_and_one_past_it_is_not() {
+    let records = || {
+        [
+            started(1),
+            told("first prompt"),
+            said("an answer"),
+            done(1),
+            started(2),
+            told("second prompt"),
+        ]
+    };
+    // What the owner's recall is asked and answers, and the rewind that
+    // follows: what the prompt given back is said to be in.
+    let recalling = |prompts: &[&str]| {
+        let mut page = page(records());
+        let recall = sent(&run(&mut page, "recall", None), "recall")[0]["tag"]
+            .as_u64()
+            .expect("a tag for recall");
+        let prompts = prompts
+            .iter()
+            .map(|prompt| lh_session::protocol::Recalled::sent(*prompt))
+            .collect();
+        page.down(&Down::Recall {
+            tag: recall,
+            prompts,
+        });
+
+        let rewound = run(&mut page, "timeline", Some(&format!("{SESSION}:5!")));
+        assert_eq!(sent(&rewound, "rewind")[0]["to"], 5);
+        let back = page.down(&record(7, record_of(json!({"type": "rewind", "to": 5}))));
+
+        back["returned"]["recalled"].clone()
+    };
+
+    // The prompt the rewind gives back is one the owner recalls: it is in the
+    // person's hands there, and the page says so rather than taking the draft
+    // again.
+    assert_eq!(recalling(&["second prompt"]), json!(true));
+
+    // One past the window the owner sent is nowhere else, and says so.
+    assert_eq!(recalling(&["something else"]), json!(false));
 }

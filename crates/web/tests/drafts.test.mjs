@@ -21,7 +21,13 @@ test('text given back unsent follows what is written, below a blank line', () =>
   }
 });
 
-test('a prompt the session went back before is in recall where a draft is begun', () => {
-  // Said before, and journalled: the draft the person has begun is not touched.
-  assert.equal(giveBack('kept', 'one', 'rewound'), null);
+test('a prompt the owner recalls is in recall where a draft is begun', () => {
+  // Held by the recall the owner last sent: the draft begun is not touched.
+  assert.equal(giveBack('kept', 'one', 'rewound', true), null);
+
+  // Past that window it is nowhere else, so it follows what is written.
+  assert.deepEqual(giveBack('kept', 'one', 'rewound', false), {
+    draft: 'kept\n\none',
+    added: true,
+  });
 });

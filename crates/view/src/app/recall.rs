@@ -126,6 +126,12 @@ impl App {
     }
 }
 
+/// Whether the prompts written before hold `text`: what a client says is in
+/// recall is what the owner recalled, and nothing else is said to be.
+pub(super) fn recalls(written: &VecDeque<Written>, text: &str) -> bool {
+    written.iter().any(|written| &*written.text == text)
+}
+
 fn trim_recall(written: &mut VecDeque<Written>) {
     let mut bytes = written
         .iter()

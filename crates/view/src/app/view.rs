@@ -150,9 +150,25 @@ impl View {
         }
     }
 
-    /// Takes what the owner says of the session, at `now_ms`. What comes
-    /// back is for the person to read, plus any withdrawn media attachments.
+    /// Takes what the owner says of the session, at `now_ms`, as a client
+    /// that recalls nothing takes it. What comes back is for the person to
+    /// read, plus any withdrawn media attachments.
+    #[cfg(test)]
     pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> EventEffect {
+        self.event_recalling(event, client, now_ms, &|_| false)
+    }
+
+    /// Takes what the owner says of the session, at `now_ms`. What comes back
+    /// is for the person to read, plus any withdrawn media attachments.
+    /// `recalled` says whether a prompt is one the owner recalls, which a
+    /// rewind reads before it decides where the prompt goes.
+    pub(super) fn event_recalling(
+        &mut self,
+        event: Event,
+        client: &str,
+        now_ms: u64,
+        recalled: &dyn Fn(&str) -> bool,
+    ) -> EventEffect {
         // A prompt the person is owed comes back to the draft only if they
         // have not begun another: what they wrote is not taken from them,
         // and recall holds the prompt.
@@ -162,7 +178,7 @@ impl View {
             for record in catchup {
                 if matches!(**record, Record::Rewind { .. })
                     && let Some((_, draft)) = self.rewinding.take()
-                    && self.restore_alone(draft) == Restored::Unfit
+                    && self.restore_rewound(draft, recalled) == Restored::Unfit
                 {
                     owed = Some("the prompt is in recall".to_owned());
                 }
@@ -183,7 +199,7 @@ impl View {
                 if matches!(**record, Record::Rewind { .. }));
         let mut rewind = None;
         if rewound && let Some((_, draft)) = self.rewinding.take() {
-            rewind = Some(self.restore_alone(draft));
+            rewind = Some(self.restore_rewound(draft, recalled));
         }
 
         // Prompts that waited were given back: this client's, or any this
@@ -192,8 +208,9 @@ impl View {
         let told = match &event {
             Event::Record { record, .. } if in_order_record => match &**record {
                 Record::Rewind { .. } => match rewind {
+                    Some(Restored::After) => Some("rewound: added after the draft".into()),
                     Some(Restored::Unfit) => Some("the prompt is in recall".into()),
-                    Some(Restored::Alone | Restored::After) | None => None,
+                    Some(Restored::Alone) | None => None,
                 },
                 Record::Withdrawn { inputs } => {
                     let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
@@ -355,12 +372,15 @@ impl View {
         None
     }
 
-    /// Gives a prompt the session went back before back to the draft: it
-    /// becomes an empty one, and where something is already typed the prompt
-    /// is in recall and the draft is left as it is. It was sent, so it is
-    /// journalled: nothing of the person's is taken, and nothing is lost.
-    fn restore_alone(&mut self, text: String) -> Restored {
-        match self.composer.is_empty() {
+    /// Gives a prompt the session went back before back to the draft. One
+    /// the owner's recall holds is in the person's hands there: it fills an
+    /// empty draft, and where something is already typed the draft is left as
+    /// it is and the prompt is said to be in recall. One past the recall
+    /// window is nowhere else, so it follows what is typed, as text that was
+    /// never sent does: nothing a person typed is dropped, and nothing is
+    /// said to be somewhere it is not.
+    fn restore_rewound(&mut self, text: String, recalled: &dyn Fn(&str) -> bool) -> Restored {
+        match self.composer.is_empty() || !recalled(&text) {
             true => self.restore(text),
             false => Restored::Unfit,
         }

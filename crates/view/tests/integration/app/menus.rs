@@ -379,6 +379,10 @@ fn the_timeline_hangs_each_branch_under_the_point_it_was_sent_from() {
 #[test]
 fn a_prompt_that_does_not_fit_a_draft_already_begun_is_in_recall() {
     let mut app = talked();
+
+    // The owner recalls the prompt the rewind gives back, so recall holds it.
+    let prompts = vec![lh_session::protocol::Recalled::sent("one")];
+    app.handle(Occurrence::Down(Down::Recall { tag: 9, prompts }), 0);
     kind(&mut app, "kept");
 
     timeline(&mut app);

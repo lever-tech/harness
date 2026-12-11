@@ -549,11 +549,15 @@ fn draft_rows(app: &mut App) -> Vec<String> {
         .collect()
 }
 
-/// A rewind gives the prompt back where the person is now: it becomes an
-/// empty draft, and follows what is typed there rather than replacing it.
+/// A prompt the owner's recall holds is the person's there, and a rewind
+/// leaves what they have typed alone rather than replacing it.
 #[test]
-fn a_rewound_prompt_leaves_what_is_typed_where_it_is() {
+fn a_rewound_prompt_the_recall_holds_leaves_what_is_typed_where_it_is() {
     let mut app = talked();
+
+    // The owner recalls the prompt the rewind gives back.
+    let prompts = vec![lh_session::protocol::Recalled::sent("two\nlines")];
+    app.handle(Occurrence::Down(Down::Recall { tag: 9, prompts }), 0);
 
     // What waits in the draft is the person's, and a rewind is no reason to
     // take it away.
@@ -579,10 +583,55 @@ fn a_rewound_prompt_leaves_what_is_typed_where_it_is() {
     );
 
     // What was typed is still there, word for word, and the prompt the rewind
-    // gave back is in recall, said over the border: it was sent, so recall
-    // reads it from the journal.
+    // gave back is in recall, said over the border: the owner recalled it, so
+    // recall holds it.
     let shown = text(&mut app);
     assert!(shown.contains("half a thought"), "SCREEN {shown:?}");
     assert!(!shown.contains("two"), "{shown:?}");
     assert!(shown.contains("the prompt is in recall"), "{shown:?}");
+}
+
+/// A prompt past the owner's recall window is nowhere else: it follows what
+/// is typed, as text that was never sent does, and no notice says recall
+/// holds it.
+#[test]
+fn a_rewound_prompt_the_recall_does_not_hold_follows_what_is_typed() {
+    let mut app = talked();
+
+    // The owner recalls one prompt, and it is not this one.
+    let prompts = vec![lh_session::protocol::Recalled::sent("something else")];
+    app.handle(Occurrence::Down(Down::Recall { tag: 9, prompts }), 0);
+
+    kind(&mut app, "half a thought");
+    press(&mut app, control('p'));
+    kind(&mut app, "timeline");
+    enter(&mut app);
+    press(&mut app, Key::new(Code::Up));
+    let asked = enter(&mut app);
+    let to = asked
+        .iter()
+        .find_map(|intent| match intent {
+            Intent::Send(Up::Rewind { to, .. }) => Some(*to),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("a rewind is asked for: {asked:?}"));
+    assert_eq!(to, 4, "the point before the second prompt: {asked:?}");
+
+    app.handle(
+        recorded(8, serde_json::json!({"type": "rewind", "to": to})),
+        0,
+    );
+
+    // Both are the person's: what was typed, and the prompt the rewind gave
+    // back a blank line below it.
+    let shown = text(&mut app);
+    assert!(
+        shown.contains("half a thought\n\ntwo\nlines"),
+        "SCREEN {shown:?}"
+    );
+    assert!(
+        shown.contains("rewound: added after the draft"),
+        "{shown:?}"
+    );
+    assert!(!shown.contains("the prompt is in recall"), "{shown:?}");
 }
