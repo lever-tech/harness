@@ -6,7 +6,7 @@
 use super::{App, Intent, along};
 use crate::{
     command::{Action, Argument, COMMANDS, Command, Focus},
-    menu::{Item, Menu},
+    menu::{Item, Menu, Reading},
     page,
     settings::Change,
 };
@@ -372,42 +372,69 @@ impl App {
 
     /// The points of the conversation a person can stand at again, as the
     /// tree they make: a prompt under the state it was sent from, and where
-    /// a branch ended under the last prompt of it. The way to the point the
-    /// conversation stands at is open, and the cursor is on it.
+    /// a branch ended under the last prompt of it. It reads as the chat does,
+    /// oldest first, with the way to the point the conversation is in open;
+    /// the cursor is on that point, and a state before what the window holds
+    /// is a row of its own. A state that is no point's opens on the point
+    /// before it, and on nothing where it stands before the window's own.
     pub(super) fn timeline(&self) -> Option<Stage> {
         let timeline = self.view.mirror.history().timeline();
         let points = timeline.points();
         let current = timeline.current();
 
-        if points.is_empty() {
+        if points.is_empty() && !timeline.earlier() {
             return None;
         }
 
-        let items = (points.iter().enumerate()).map(|(index, point)| {
-            let (name, about) = match &point.prompt {
-                Some(text) => (text.as_str(), ""),
-                None => ("end", "where that branch ended"),
-            };
-            let aside = match current == Some(index) {
-                true => "now".to_owned(),
-                false => String::new(),
-            };
+        let mut items: Vec<Item<Choice>> = (points.iter().enumerate())
+            .map(|(index, point)| {
+                let now = current == Some(index);
+                let (name, about) = match &point.prompt {
+                    Some(text) => (text.as_str(), ""),
+                    // The end of a branch: the one the conversation is in
+                    // needs no words, as nothing else there is now.
+                    None if now => ("end", ""),
+                    None => ("end", "where that branch ended"),
+                };
+                let aside = match now {
+                    true => "now".to_owned(),
+                    false => String::new(),
+                };
 
-            item(name, about, aside, Choice::Point { at: index }).at(point.depth)
-        });
+                item(name, about, aside, Choice::Point { at: index }).at(point.depth)
+            })
+            .collect();
 
-        let mut stage = listed("timeline", items.collect());
+        // The conversation is before the first record the window holds: no
+        // point of it says where it is, and the row that does stands where
+        // the history begins.
+        let earlier = timeline.earlier();
+        if earlier {
+            let before = "before the history this window holds";
+            items.insert(0, item("earlier…", before, "now".to_owned(), Choice::None));
+        }
 
-        if let Some(current) = current {
-            stage.menu.opening(&way_to(points, current));
-            stage.menu.opens_on(current);
+        let mut stage = Stage {
+            menu: Menu::new("timeline", items).reads(Reading::Down),
+            kind: StageKind::List,
+        };
+
+        // Where the conversation is no point's state, the row it opens on is
+        // the end of the way to it: the point before it.
+        if let Some(at) = current.or(timeline.tip()) {
+            stage.menu.opening(&way_to(points, at));
+            stage.menu.opens_on(at);
+        }
+        if earlier {
+            stage.menu.opens_on(0);
         }
         Some(stage)
     }
 
     /// Stands the conversation where a point of the timeline is. Nothing is
-    /// lost by it, so nothing is asked: a turn at work refuses it, and where
-    /// the conversation already is changes nothing.
+    /// lost by it, so nothing is asked: a turn at work refuses it, and the
+    /// point the conversation is on changes nothing, whether it is in that
+    /// state or on the way past it.
     fn back_to(&mut self, at: usize, intents: &mut Vec<Intent>) {
         self.menus.clear();
 
@@ -416,9 +443,12 @@ impl App {
             return;
         };
         let (to, draft) = (point.to, point.prompt.clone());
-        let here = timeline.here(at);
+        // The row the conversation is on is the row it opens on, and going
+        // there is going nowhere: where the state is no point's, the point
+        // before it is that row.
+        let on = timeline.here(at) || timeline.tip() == Some(at);
 
-        if here {
+        if on {
             return self.tell("already here".into());
         }
         if self.view.mirror.status.is_some() {

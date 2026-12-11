@@ -342,7 +342,14 @@ impl App {
 
             // These say what they need in the menu, and run from there.
             Action::Timeline => match self.timeline() {
-                Some(stage) => self.menus.push(stage),
+                Some(stage) => {
+                    // The conversation stands before what the window holds:
+                    // read the rest of the log, so that the next look has it.
+                    if self.view.mirror.history().timeline().earlier() {
+                        self.view.fetch = Fetch::First;
+                    }
+                    self.menus.push(stage);
+                }
                 None => self.tell("there is no prompt to go back to yet".into()),
             },
             Action::Switch("mcp") => self.tell("this session has no MCP server".into()),

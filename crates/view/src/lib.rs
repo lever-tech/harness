@@ -45,6 +45,7 @@ pub fn error_words(error: &WireError) -> String {
         "SessionBusy" => "the session is at work".into(),
         "NothingToContinue" => "nothing to go on with: the last answer was finished".into(),
         "NothingToRewind" => "that is where the session is".into(),
+        "NotAPoint" => "that is no place the conversation can stand".into(),
         "NothingToWarm" => "nothing to warm: the conversation has not begun".into(),
         "ShellUnchangeable" => {
             "that shell runs where its record says: a where changes nothing".into()
