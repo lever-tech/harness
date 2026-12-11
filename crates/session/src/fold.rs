@@ -88,9 +88,6 @@ pub struct State {
     keys: BTreeMap<String, u64>,
 
     turn: Option<Turn>,
-    /// The queued prompt the turn that runs now took, if it took one: what a
-    /// sender takes back when it is no longer waiting.
-    took: Option<u64>,
     /// The decision whose call has no result yet. Calls are decided one at
     /// a time, so there is at most one: the only call that may be running.
     decided: Option<PolicyRecord>,
@@ -133,7 +130,6 @@ impl Default for State {
             inputs: 0,
             keys: BTreeMap::new(),
             turn: None,
-            took: None,
             decided: None,
             children: BTreeMap::new(),
             measured_len: 0,
@@ -290,12 +286,6 @@ impl State {
 
     pub fn turn(&self) -> Option<Turn> {
         self.turn
-    }
-
-    /// The queued prompt the turn that runs now took, if it took one: a
-    /// sender takes it back by ending that turn.
-    pub fn took(&self) -> Option<u64> {
-        self.took
     }
 
     pub fn turns(&self) -> u64 {
@@ -473,7 +463,6 @@ impl State {
                     number: *turn,
                     started_ms: *at_ms,
                 });
-                self.took = None;
             }
 
             Record::Message { message, input } => {
@@ -502,10 +491,6 @@ impl State {
                 if let Some(expected_files) = expected_files {
                     require(message.files == expected_files)?;
                 }
-
-                // The turn that runs now took the prompt this record names: a
-                // sender takes it back by ending that turn.
-                self.took = input.or(self.took);
 
                 if message.prompt == Some(Prompt::Note) {
                     self.noted(Source::record(seq));
@@ -719,7 +704,6 @@ impl State {
         });
         self.last_answer = answer;
         self.turn = None;
-        self.took = None;
         self.decided = None;
         Ok(())
     }
