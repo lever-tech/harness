@@ -303,6 +303,17 @@ fn mid_stream_silence_obeys_idle_timeout_and_preserves_reasoning() {
     }
 }
 
+/// Whether a write found the client gone, rather than failed for a reason of
+/// the test's own.
+fn hung_up(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+
+    matches!(
+        error.kind(),
+        BrokenPipe | ConnectionAborted | ConnectionReset
+    )
+}
+
 /// A reply held open by keepalives alone fails `STALL_S` after the provider's
 /// last progress, or `IDLE_TIMEOUT_S` from the start before any; progress
 /// keeps it alive past both. A step the worker does not answer is followed by
@@ -360,8 +371,18 @@ fn a_reply_held_open_without_progress_stalls() {
         let peer = Peer::serve(1, move |_, stream| {
             connect.send(()).unwrap();
             while let Some(bytes) = sent.recv_timeout(lh_testkit::HANG).unwrap() {
-                stream.write_all(bytes.as_bytes()).unwrap();
-                stream.flush().unwrap();
+                // The step that reaches a bound is one the worker may hang up
+                // without reading: the deadline is past before its bytes
+                // arrive, so the worker reads them or closes the socket, and
+                // the peer that finds it closed has nothing left to say.
+                let sent = stream
+                    .write_all(bytes.as_bytes())
+                    .and_then(|()| stream.flush());
+                if let Err(error) = sent {
+                    assert!(hung_up(&error), "{error}");
+
+                    return;
+                }
             }
         });
         let mut session = Session::new(&peer.url);

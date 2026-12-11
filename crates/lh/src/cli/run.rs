@@ -26,7 +26,7 @@ use lh_session::{
     protocol::{Down, Loadable, Up, WireError},
     record::{Done, Outcome},
 };
-use resume::{Mine, Step};
+use resume::{Halt, Mine, Step};
 use std::{
     io::Write,
     sync::{atomic::Ordering, mpsc::RecvTimeoutError},
@@ -285,7 +285,12 @@ fn follow(
                 session,
             } = running;
 
-            return mine.over(invocation, link, session);
+            // A time that ran out with the session yet to say which prompt
+            // is this run's goes on for the same bound: the turn this run
+            // began is ended by the stop that name makes possible.
+            if let Some(code) = mine.over(invocation, link, session)? {
+                return Ok(code);
+            }
         }
     }
 }
@@ -301,7 +306,11 @@ fn idle(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
     if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
         return Ok(Keep::End(130));
     }
-    if !mine.stopping && cancel::requested() && !ask_stop(invocation, mine, link, session)? {
+    if mine.untold()
+        && (cancel::requested() || mine.stopping)
+        && !ask_stop(invocation, mine, link, session)?
+        && cancel::requested()
+    {
         return Ok(Keep::End(130));
     }
 
@@ -326,9 +335,13 @@ fn away(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
         Err(error) if error.name() == Error::CANCELLED => return Ok(Keep::End(130)),
         Err(error) => return Err(error),
     }
-    // A stop asked for before the loss goes again: the turn that took the
-    // prompt is still the session's.
-    if mine.stopping && !link.halt(invocation, mine, session)? {
+    // A stop asked for goes in again on the connection that came back: what
+    // the one before it was told is that connection's, not this one's.
+    if mine.untold()
+        && (cancel::requested() || mine.stopping)
+        && !link.halt(invocation, mine, session)?
+        && cancel::requested()
+    {
         return Ok(Keep::End(130));
     }
 
@@ -356,9 +369,11 @@ fn message(
     if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
         return Ok(Keep::End(130));
     }
-    if !mine.stopping && cancel::requested() {
-        *printing = false;
-        if !ask_stop(invocation, mine, link, session)? {
+    if mine.untold() && (cancel::requested() || mine.stopping) {
+        if cancel::requested() {
+            *printing = false;
+        }
+        if !ask_stop(invocation, mine, link, session)? && cancel::requested() {
             return Ok(Keep::End(130));
         }
     }
@@ -506,25 +521,34 @@ impl Link {
 }
 
 /// Ends this run's own work, never another's: a prompt no turn has taken is
-/// taken back, and only the turn that took it is stopped. Whether anything
-/// is left to wait for.
-fn stop(connection: &mut Connection, session: &str, mine: &Mine) -> Result<bool> {
-    let session = session.to_owned();
+/// taken back, and only the turn that took it is stopped, with the agents it
+/// began. Whether anything is left to wait for.
+fn stop(connection: &mut Connection, session: &str, mine: &mut Mine) -> Result<bool> {
+    let halt = mine.halt();
+    let Some(class) = halt.class() else {
+        // A prompt the session has not named yet is still this run's: the
+        // stop goes in when the name does, and a run that sent no prompt has
+        // nothing of its own to end.
+        return Ok(matches!(halt, Halt::Waiting));
+    };
 
-    match (mine.taken(), mine.id) {
-        (true, _) => connection.send(&Up::Stop {
-            session,
-            children: true,
-        })?,
-
-        (false, Some(id)) => connection.send(&Up::Withdraw {
-            session,
-            inputs: vec![id],
-        })?,
-
-        // The session has not said it has the prompt, so there is nothing
-        // of this run's to name.
-        (false, None) => return Ok(false),
+    // What this connection was told goes in once: a withdraw waits for the
+    // session's word that the prompt went back, and a stop for the turn's
+    // end, and neither is asked for again while it is the same request.
+    if mine.untold() {
+        let session = session.to_owned();
+        let up = match halt {
+            Halt::Withdraw(id) => Up::Withdraw {
+                session,
+                inputs: vec![id],
+            },
+            _ => Up::Stop {
+                session,
+                children: true,
+            },
+        };
+        connection.send(&up)?;
+        mine.told = Some((mine.generation, class));
     }
 
     Ok(true)

@@ -433,6 +433,57 @@ fn a_stopped_turn_gives_queued_prompts_back_and_a_prompt_is_taken_once() {
     assert!(session.machine.fault().is_none());
 }
 
+/// A prompt taken back after the turn took it takes nothing away: a withdraw
+/// names what still waits, and a view that shows an old queue must end no
+/// turn by it. The turn ends by the stop, whoever sends it.
+#[test]
+fn a_prompt_taken_back_after_its_turn_took_it_takes_nothing_away() {
+    let mut session = Session::new(auto());
+
+    session.prompt("task");
+    let request = session.request();
+    session.effects.clear();
+
+    // The turn took the prompt: no queue holds it, and the view that still
+    // names it ends nothing.
+    session.feed(Input::Withdraw { inputs: vec![1] });
+    assert!(
+        !session.has(|effect| matches!(effect, Effect::Abort { .. })),
+        "a stale view's withdraw ends no turn"
+    );
+    assert!(
+        !session.has(|effect| matches!(effect, Effect::Append(record) if matches!(**record, Record::Withdrawn { .. }))),
+        "nothing of it waits, so nothing is withdrawn"
+    );
+    assert!(
+        session.machine.status(session.now().at).is_some(),
+        "the turn is still the session's to end"
+    );
+
+    // The stop is what ends it, and the request it began is aborted.
+    session.feed(Input::Stop);
+    assert!(
+        session.has(|effect| matches!(effect, Effect::Abort { id } if *id == request)),
+        "the request the turn began is aborted"
+    );
+
+    session.feed(Input::Replied {
+        request,
+        exchange: Box::new(cancelled("")),
+    });
+    assert_eq!(
+        session.kinds().last().map(String::as_str),
+        Some("done:cancelled")
+    );
+
+    // A prompt no turn took is nothing to take back, and takes nothing away.
+    let mut session = Session::new(auto());
+    session.prompt("task");
+    session.feed(Input::Withdraw { inputs: vec![7] });
+    assert!(!session.has(|effect| matches!(effect, Effect::Abort { .. })));
+    assert!(session.machine.status(session.now().at).is_some());
+}
+
 #[test]
 fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
     let mut whole = Session::new(auto());
