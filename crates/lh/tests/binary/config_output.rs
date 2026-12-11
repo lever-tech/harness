@@ -111,6 +111,68 @@ agents: ["crew/worker"]  # crew/config.yaml:3
     );
 }
 
+/// Every line of `show` that writes `field` at `indent` columns deep.
+fn field_lines<'a>(shown: &'a str, indent: usize, field: &str) -> Vec<&'a str> {
+    let prefix = format!("{}{field}:", " ".repeat(indent));
+
+    (shown.lines())
+        .filter(|line| line.starts_with(&prefix))
+        .collect()
+}
+
+#[test]
+fn show_names_how_a_provider_and_a_model_bill_wherever_the_file_says() {
+    let root = config(concat!(
+        "providers:\n",
+        "  plan: {endpoint: https://plan.invalid/v1, billing: plan}\n",
+        "  tokens: {endpoint: https://tokens.invalid/v1}\n",
+        "models:\n",
+        "  inherited: {id: i, provider: providers/plan}\n",
+        "  own: {id: o, provider: providers/tokens, billing: metered}\n",
+        "profiles:\n",
+        "  inherited: {model: models/inherited}\n",
+        "  own: {model: models/own}\n",
+    ));
+    let show = |profile: &str| {
+        let shown = run(
+            root.path(),
+            &[
+                "config",
+                "show",
+                "--config",
+                "config.yaml",
+                "--profile",
+                profile,
+            ],
+        );
+        assert_eq!(shown.status.code(), Some(0), "{shown:?}");
+        assert_eq!(error(&shown), "");
+        text(&shown)
+    };
+
+    // A provider that bills by plan says so under the model it serves, and
+    // the model that leaves billing to it says nothing of its own.
+    let inherited = show("inherited");
+    assert!(
+        field_lines(&inherited, 2, "billing").is_empty(),
+        "{inherited}"
+    );
+    assert_eq!(
+        field_lines(&inherited, 4, "billing"),
+        ["    billing: \"plan\"  # config.yaml:2"],
+        "{inherited}"
+    );
+
+    // A model that bills differently from its provider says so itself.
+    let own = show("own");
+    assert_eq!(
+        field_lines(&own, 2, "billing"),
+        ["  billing: \"metered\"  # config.yaml:6"],
+        "{own}"
+    );
+    assert!(field_lines(&own, 4, "billing").is_empty(), "{own}");
+}
+
 #[test]
 fn show_redacts_the_values_of_a_shells_environment() {
     let root = config(
