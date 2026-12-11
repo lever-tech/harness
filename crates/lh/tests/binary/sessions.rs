@@ -528,8 +528,8 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     let (release, waiting) = mpsc::channel();
     // The last turn is held open, so one session is at work while the
     // commands that take many look at the list.
-    let provider = Peer::serve(3, move |request, stream| {
-        if request == 2 {
+    let provider = Peer::serve(4, move |request, stream| {
+        if request == 3 {
             started.send(()).unwrap();
             waiting.recv_timeout(HANG).unwrap();
         }
@@ -539,29 +539,17 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     let (mut owner, mut tool) = Owner::start(root.path());
     let mut person = client::open(&owner.state.join("daemon.sock"), true).unwrap();
 
-    // Two roots: one a tool's client began, one a person's, each finishing a
+    // Two roots: one a person's client began, one a tool's, each finishing a
     // turn nobody watched.
+    let away = daemon::create(&mut person, false);
     let tool_root = daemon::create(&mut tool, false);
-    let person_root = daemon::create(&mut person, false);
+    lh_testkit::succeeded(&run(root.path(), &away));
     lh_testkit::succeeded(&run(root.path(), &tool_root));
-    lh_testkit::succeeded(&run(root.path(), &person_root));
 
-    // What nobody was at ended without asking for the person.
+    // Only the one a person's client began ended unseen.
     let list = briefs(root.path());
+    assert_eq!(standing(&list, &away), Attention::Unseen);
     assert_eq!(standing(&list, &tool_root), Attention::Idle);
-    assert_eq!(standing(&list, &person_root), Attention::Unseen);
-
-    // Marking what is unseen says what it marked, and leaves nothing.
-    let marked = lh_at(root.path(), &["sessions", "seen", "--unseen"]);
-    lh_testkit::succeeded(&marked);
-    assert_eq!(
-        String::from_utf8(marked.stdout).unwrap(),
-        format!("seen 1: {person_root}\n")
-    );
-
-    let again = lh_at(root.path(), &["sessions", "seen", "--unseen"]);
-    lh_testkit::succeeded(&again);
-    assert_eq!(String::from_utf8(again.stdout).unwrap(), "seen 0\n");
 
     // A filter that deletes every session it picks says so outright.
     let refused = lh_at(root.path(), &["delete", "--failed"]);
@@ -569,21 +557,53 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     assert_eq!(refused.status.code(), Some(2));
     assert!(said.contains("--yes"), "{said}");
 
+    // Putting away what is unseen says what it did, and leaves the rest.
+    let archived = lh_at(root.path(), &["archive", "--unseen"]);
+    lh_testkit::succeeded(&archived);
+    assert_eq!(
+        String::from_utf8(archived.stdout).unwrap(),
+        format!("archived 1: {away}\n")
+    );
+    assert_eq!(
+        listed(root.path()),
+        [tool_root.as_str()].as_slice(),
+        "the one nobody watched stays"
+    );
+
+    // A turn that ended is marked seen once, and says so.
+    let kept = daemon::create(&mut person, false);
+    lh_testkit::succeeded(&run(root.path(), &kept));
+
+    let marked = lh_at(root.path(), &["sessions", "seen", "--unseen"]);
+    lh_testkit::succeeded(&marked);
+    assert_eq!(
+        String::from_utf8(marked.stdout).unwrap(),
+        format!("seen 1: {kept}\n")
+    );
+
+    let again = lh_at(root.path(), &["sessions", "seen", "--unseen"]);
+    lh_testkit::succeeded(&again);
+    assert_eq!(String::from_utf8(again.stdout).unwrap(), "seen 0\n");
+
     // A turn held open: the list says so, and nothing is put away in it.
     let busy = daemon::create(&mut tool, false);
-    daemon::prompt(&mut tool, &busy, 2);
+    daemon::prompt(&mut tool, &busy, 4);
     observed.recv_timeout(HANG).unwrap();
     daemon::brief(&mut tool, |brief| brief.id == busy && brief.phase.is_some());
 
-    let archived = lh_at(root.path(), &["archive", "--all"]);
-    lh_testkit::succeeded(&archived);
-    let mut expected = [tool_root.clone(), person_root.clone()];
-    expected.sort();
+    // Two roots are headless, and only the one nothing runs in goes.
+    let headless = lh_at(root.path(), &["archive", "--headless"]);
+    lh_testkit::succeeded(&headless);
     assert_eq!(
-        String::from_utf8(archived.stdout).unwrap(),
-        format!("archived 2: {} {}\n", expected[0], expected[1])
+        String::from_utf8(headless.stdout).unwrap(),
+        format!("archived 1: {tool_root}\n")
     );
-    assert_eq!(listed(root.path()), [busy.as_str()]);
+
+    let mut stays = [kept.clone(), busy.clone()];
+    stays.sort();
+    let mut left = listed(root.path());
+    left.sort();
+    assert_eq!(left, stays);
 
     // Once the turn ends, nothing is left to keep it where it is.
     release.send(()).unwrap();
@@ -591,16 +611,18 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
 
     let deleted = lh_at(root.path(), &["delete", "--all", "--yes"]);
     lh_testkit::succeeded(&deleted);
+    let mut both = [kept.clone(), busy.clone()];
+    both.sort();
     assert_eq!(
         String::from_utf8(deleted.stdout).unwrap(),
-        format!("deleted 1: {busy}\n")
+        format!("deleted 2: {} {}\n", both[0], both[1])
     );
     assert!(listed(root.path()).is_empty());
 
     drop(tool);
     drop(person);
     owner.stop(libc::SIGTERM);
-    assert_eq!(provider.finish().len(), 3);
+    assert_eq!(provider.finish().len(), 4);
 }
 
 #[test]
