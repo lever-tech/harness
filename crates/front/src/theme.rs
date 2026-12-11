@@ -292,6 +292,24 @@ mod tests {
         // A row on no paper is drawn as before: over the colors of text.
         let plain = theme.ink(Style::Prompt, None);
         assert_eq!((plain.fg, plain.bg), (None, None));
+
+        // A terminal without colors draws a ground's background as reverse
+        // rather than a color (`lh-terminal` maps the theme so): the paper is
+        // then this look, and a role on that row reverses with it.
+        let mut no_color = Theme::default();
+        no_color.set(
+            Style::Paper,
+            Look {
+                reverse: true,
+                ..Look::default()
+            },
+        );
+        let on_paper = no_color.ink(Style::Prompt, Some(Style::Paper));
+        let off_paper = no_color.ink(Style::Prompt, None);
+
+        assert!(on_paper.reverse);
+        assert!(!off_paper.reverse);
+        assert_eq!((on_paper.fg, on_paper.bg), (None, None));
     }
 
     /// The default theme names a background only for a person's message
