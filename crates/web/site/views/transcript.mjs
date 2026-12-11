@@ -77,6 +77,30 @@ const SAID_MS = 1100;
 /** The kinds a tap on a phone shows the actions of. */
 const ACTING = new Set(['you', 'queued', 'answer', 'footer']);
 
+/** The kinds whose head is a request a person reads: what the page's one row
+ *  cuts from one is read whole where the fold opens. */
+const REQUESTING = new Set(['call', 'agent']);
+
+/** The word the owner puts before what a call was asked for, which is how a
+ *  detail says it already holds the request its head was drawn from. */
+const REQUEST = 'request · ';
+
+/**
+ * What a fold says under the head it draws: the owner's detail, and above it
+ * the head whole where the row the page gave it cut that head and the detail
+ * does not already carry the request it names. A head a row holds says nothing
+ * here: what the person can already read is read once.
+ */
+export function foldText(head, text, cut) {
+  if (!cut) return text;
+
+  const carried = text.split('\n').some((line) => line.startsWith(REQUEST));
+
+  if (carried) return text;
+
+  return text === '' ? head : `${head}\n${text}`;
+}
+
 /**
  * Whether a block shows as a `<details>`: every group the log folds, and the
  * leaf kinds that hold detail of their own. `saying` is a plain block and
@@ -319,6 +343,9 @@ export class TranscriptView {
       if (this.followTail && this.pendingScrollTop === null && this.dom.transcript.clientHeight > 0) {
         this.scrollToTail();
       }
+      // A narrower page cuts heads that stood whole, and a wider one holds
+      // ones it cut: every fold reads its head again at its new width.
+      this.repaintFolds();
     }).observe(this.dom.transcript);
     this.dom.transcript.addEventListener('scroll', () => {
       // A position being restored is not the person leaving the tail.
@@ -848,6 +875,10 @@ export class TranscriptView {
       if (entry.children) entry.children.hidden = entry.children.childElementCount === 0;
     }
 
+    // Only now do the rows have a width to be measured at: a fold whose head
+    // they cut says that head whole, where it had nothing to measure before.
+    this.repaintFolds();
+
     this.zoom = zoom;
     this.renderedFirst = blocks[0]?.id ?? null;
   }
@@ -896,6 +927,7 @@ export class TranscriptView {
       expanded: false,
       lastHead: null,
       lastText: null,
+      shown: null,
       renderedMarkdown: false,
       // The files drawn under it, and which they are.
       files: null,
@@ -995,6 +1027,9 @@ export class TranscriptView {
     details.addEventListener('toggle', () => {
       // What moves follows what shows, whoever opened it.
       this.paintMotion();
+      // A fold opened where its head had no row to be measured in reads that
+      // head again now that it has one.
+      this.paintFold(entry, entry.lastHead ?? '', entry.lastText ?? '');
       // A fold opened or closed at the tail grows or shrinks the page there.
       this.keepTail();
       // A fold this page set is not the person's: only a change away from
@@ -1295,19 +1330,8 @@ export class TranscriptView {
       const full = block.text || '';
       const grown = entry.lastText !== full;
 
-      entry.body.hidden = full === '';
-
-      if (grown) {
-        entry.lastText = full;
-        const truncated = !entry.expanded && full.length > BLOCK_PREVIEW;
-        const shown = truncated ? full.slice(0, BLOCK_PREVIEW) : full;
-
-        setText(entry.body, shown);
-        entry.more.hidden = !truncated;
-        if (truncated) {
-          setText(entry.more, `show all (${full.length.toLocaleString()} chars)`);
-        }
-      }
+      entry.lastText = full;
+      this.paintFold(entry, head, full);
 
       // A thought has no record yet either, and a person watching one arrive
       // watches the session think: it shows out at the same pace the answer
@@ -1332,6 +1356,49 @@ export class TranscriptView {
     if (entry.lastText !== line) {
       entry.lastText = line;
       setText(entry.body, line);
+    }
+  }
+
+  /**
+   * What a fold holds under the head it draws, written only where it changed:
+   * the owner's detail, and above it the head whole when the row the page gave
+   * that head cut it. A block just drawn is not in the page yet, so its row
+   * measures nothing; `repaintFolds` reads it again once it stands there.
+   */
+  paintFold(entry, head, text) {
+    const cut = REQUESTING.has(entry.kind) && this.headCut(entry);
+    const held = foldText(head, text, cut);
+    const truncated = !entry.expanded && held.length > BLOCK_PREVIEW;
+    const shown = truncated ? held.slice(0, BLOCK_PREVIEW) : held;
+
+    entry.body.hidden = shown === '';
+    entry.more.hidden = !truncated;
+
+    if (entry.shown === shown) return;
+
+    entry.shown = shown;
+    setText(entry.body, shown);
+    if (truncated) {
+      setText(entry.more, `show all (${held.length.toLocaleString()} chars)`);
+    }
+  }
+
+  /** Whether the page cut the head its row draws: the row is one line however
+   *  wide the page is, and what runs past it ends in an ellipsis. */
+  headCut(entry) {
+    const row = entry.summaryText;
+
+    return row !== null && row.scrollWidth > row.clientWidth;
+  }
+
+  /** Every fold says its head again where the row that draws it changed
+   *  width: one that holds the head now needs nothing under it, and one that
+   *  cuts it does. */
+  repaintFolds() {
+    for (const entry of this.entries.values()) {
+      if (!entry.folding || entry.summaryText === null) continue;
+
+      this.paintFold(entry, entry.lastHead ?? '', entry.lastText ?? '');
     }
   }
 
