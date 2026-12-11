@@ -1073,20 +1073,33 @@ impl App {
             })
     }
 
-    /// When the screen next changes with nothing happening, if it does.
+    /// When the screen next changes with nothing happening, if it does: what
+    /// the screen it was last asked for needs, laid out at that time.
     pub fn due(&self, now_ms: u64) -> Option<u64> {
-        // What is arriving is what the transcript shows: neither the mark of
-        // work still going nor the front of the answer being shown out is a
-        // reason to wake while a menu covers the transcript. The front is
-        // where the clock says it is when the menu goes away, so nothing is
-        // lost by then — only the frames no person was offered are spared.
-        let moving = self.menus.is_empty().then(|| {
-            let live = Live::new(&self.view.mirror, self.view.mirror.status_ms()).due(now_ms);
+        // What a menu covers is the transcript: neither the mark of work still
+        // going, nor the front of the answer being shown out, nor a retry's
+        // countdown on the border under it says anything while one is up.
+        // Each is where the clock says it is when the menu goes away, so
+        // nothing is lost by then — only the frames no person was offered are
+        // spared.
+        let shown = self.menus.is_empty().then(|| {
+            let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
+            // A lay from a past time names a turn that has already come: the
+            // screen is owed a draw now, rather than a mark that never moves.
+            let turning = match self.view.outline.turning() {
+                Some(turn) if turn > now_ms => Some(turn),
+                Some(_) => Some(now_ms),
+                None => None,
+            };
 
-            [live, self.view.reveal.due(now_ms)]
+            [
+                live.retry_due(now_ms),
+                turning,
+                self.view.reveal.due(now_ms),
+            ]
         });
 
-        moving
+        shown
             .into_iter()
             .flatten()
             .flatten()
