@@ -44,12 +44,12 @@ impl Wall {
 }
 
 /// A length of time in the two largest units it fills, as one line reads it:
-/// `11m 09s`, `3h 07m`, `2d 05h`. The smaller unit keeps two digits, so a
-/// value growing through a unit never widens the text beside it, and no unit
-/// is spent where its parent would be a hundred of it. Under a minute it is
-/// the seconds there are, with no second unit: a caller that says less than
-/// one says it before it comes here. `spaced` is the cell between the units,
-/// which a compact caller spends on nothing.
+/// `11m 09s`, `3h 07m`, `2d 05h`. The smaller unit always takes two digits, so
+/// a value growing inside its larger unit keeps the columns it had — `2d 03h`
+/// to `2d 23h` — and no unit is spent where its parent would be a hundred of
+/// it. Under a minute it is the seconds there are, with no second unit: a
+/// caller that says less than one says it before it comes here. `spaced` is
+/// the cell between the units, which a compact caller spends on nothing.
 pub fn span(seconds: u64, spaced: bool) -> String {
     let (big, big_unit, small, small_unit) = match seconds {
         s if s < 60 => return format!("{s}s"),

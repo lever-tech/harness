@@ -1745,6 +1745,7 @@ mod tests {
             assert_eq!(fmt_ms(ms), text, "{ms:?}");
         }
     }
+
     /// The endpoint the test frames name, and the provider it is of.
     const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 

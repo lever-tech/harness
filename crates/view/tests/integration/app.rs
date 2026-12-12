@@ -581,9 +581,15 @@ fn a_prompt_given_back_returns_to_the_draft_after_what_is_typed_now() {
     let shown = text(&mut app);
     assert!(shown.contains("mine") && !shown.contains("theirs"));
     // On the draft's border, as much of it as the row holds: the notice keeps
-    // a space from the rule that fills it, which is one column of its own.
+    // a space from the rule that fills it, which is one column of its own, and
+    // the mark at the end says the rest of it was cut.
+    let said = shown
+        .lines()
+        .find(|row| row.contains("not sent"))
+        .expect("the word stands on the border");
     assert!(
-        shown.contains("not sent, the turn did not end well: back in the dra"),
+        said.trim_end()
+            .ends_with("not sent, the turn did not end well: back in the dra…"),
         "{shown}"
     );
 
