@@ -72,5 +72,19 @@ test('a notice given no time of its own stands until another takes its place', (
 
   assert.deepEqual(slot.said(notice, 0), notice);
   assert.deepEqual(slot.said(notice, 60_000), notice, 'nothing stated when it ends');
-  assert.equal(Number.isFinite(slot.until), false, 'and the page arms no timer for it');
+  assert.equal(slot.due(60_000), null, 'and the page arms no timer for it');
+});
+
+test('the instant a word is up is the state\'s to name, once', () => {
+  const slot = new Slot();
+  const notice = said('not sent: nothing was written', 'problem', 2, 3_000);
+
+  assert.equal(slot.due(0), null, 'nothing stands before anything is said');
+
+  slot.said(notice, 100);
+
+  assert.equal(slot.due(100), 3_100, 'the word said at 100 is up at 3 100');
+  assert.equal(slot.due(3_099), 3_100, 'and the instant does not move under a reading');
+  assert.equal(slot.due(3_100), null, 'and there is none once it is up');
+  assert.equal(slot.due(4_000), null);
 });

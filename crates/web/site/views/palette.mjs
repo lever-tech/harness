@@ -474,13 +474,14 @@ export class PaletteView {
     }
 
     // The words the status slot said, the latest first, as the terminal's help
-    // lists them under one branch: a row of them is read, and nothing is chosen
-    // — what a notice was is said by its own words and how they read.
+    // lists them under one branch: a row of them is read, and nothing is
+    // chosen — what a row was is said by its words, when it was said, and how
+    // they read.
     if (this.mode === 'notices') {
       const kept = Array.isArray(state?.notices) ? state.notices : [];
 
       return [...kept].reverse().map((notice) =>
-        item(notice.text, null, { now: notice.severity ?? '', severity: notice.severity ?? '' }),
+        item(notice.text, null, { now: notice.at ?? '', severity: notice.severity ?? '' }),
       );
     }
 

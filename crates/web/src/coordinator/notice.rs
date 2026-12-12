@@ -5,7 +5,9 @@
 //! theme's fault and what did as the muted line it always was. It stands for
 //! [`NOTICE_MS`] and no longer: the page is told how long that is, in the only
 //! clock there is between the two, and paints the slot's next word — the
-//! connection, or nothing — once it is up.
+//! connection, or nothing — once it is up. The log keeps when each was said, in
+//! the terminal's own clock word, so a row of it reads as a row of the
+//! terminal's help does.
 use super::Coordinator;
 use crate::state::NoticeOut;
 use std::collections::VecDeque;
@@ -15,6 +17,12 @@ pub(super) const NOTICE_MS: u64 = 3_000;
 
 /// How many notices are kept to be read again.
 pub(super) const LOG: usize = 20;
+
+/// The characters a notice keeps: the terminal's own bound on a row it places
+/// no width of its own, which is what a notice is on both surfaces. The names
+/// in these words are a page's, so a name it chooses is not what leaves an
+/// answer no page can be told whole.
+const TEXT_MOST: usize = 200;
 
 /// Whether a notice says what happened, or that it did not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,28 +52,47 @@ pub(super) struct Notice {
     /// are another saying: a page times the one it is showing, and starts
     /// again when this changes.
     id: u64,
+    /// When it was said, milliseconds since 1970 as far as this client has
+    /// been told, where it has been told at all.
+    at_unix_ms: Option<u64>,
 }
 
 impl Notice {
     /// This notice as the page reads it: it is the one standing, and the time
-    /// it stands for ends it.
-    pub(super) fn said(&self) -> NoticeOut {
+    /// it stands for ends it. `utc_offset_seconds` is the page's own, given by
+    /// it, and the clock word is read through it.
+    pub(super) fn said(&self, utc_offset_seconds: i32) -> NoticeOut {
         NoticeOut {
             text: self.text.clone(),
             severity: self.severity.name(),
             id: self.id,
+            at: self.at(utc_offset_seconds),
             in_ms: Some(NOTICE_MS),
         }
     }
 
-    /// This notice as the log keeps it, with no time of its own.
-    pub(super) fn kept(&self) -> NoticeOut {
+    /// This notice as the log keeps it, with no time of its own to stand.
+    pub(super) fn kept(&self, utc_offset_seconds: i32) -> NoticeOut {
         NoticeOut {
             text: self.text.clone(),
             severity: self.severity.name(),
             id: self.id,
+            at: self.at(utc_offset_seconds),
             in_ms: None,
         }
+    }
+
+    /// When it was said, on the wall: `hh:mm:ss`, as the terminal's help reads
+    /// the second of a notice, and nothing where no clock has said.
+    fn at(&self, utc_offset_seconds: i32) -> String {
+        let Some(at) = self.at_unix_ms else {
+            return String::new();
+        };
+        let day = i128::from(at / 1000) + i128::from(utc_offset_seconds);
+        let day = day.rem_euclid(86_400);
+        let (hour, minute, second) = (day / 3600, day % 3600 / 60, day % 60);
+
+        format!("{hour:02}:{minute:02}:{second:02}")
     }
 }
 
@@ -78,14 +105,17 @@ pub(super) struct Log {
 }
 
 impl Log {
-    /// Numbers `text` as the next saying, keeps it, and answers it.
-    fn say(&mut self, severity: Severity, text: String) -> Notice {
+    /// Numbers `text` as the next saying, keeps it, and answers it: the words
+    /// are what the person would read, cut where they are longer than
+    /// [`TEXT_MOST`] and marked so, and `at_unix_ms` is when they were said.
+    fn say(&mut self, severity: Severity, text: String, at_unix_ms: Option<u64>) -> Notice {
         self.number = self.number.saturating_add(1);
 
         let notice = Notice {
-            text,
+            text: trimmed(text),
             severity,
             id: self.number,
+            at_unix_ms,
         };
 
         if self.said.len() == LOG {
@@ -102,10 +132,22 @@ impl Log {
     }
 }
 
+/// `text` as the log keeps it: [`TEXT_MOST`] characters of it, ending in a mark
+/// where that cuts it.
+pub(super) fn trimmed(text: String) -> String {
+    if text.chars().count() <= TEXT_MOST {
+        return text;
+    }
+
+    let kept: String = text.chars().take(TEXT_MOST - 1).collect();
+
+    format!("{kept}…")
+}
+
 impl Coordinator {
     /// Says one thing in the status slot, and keeps it in the log.
     pub(super) fn tell_as(&mut self, severity: Severity, text: String) {
-        self.notice = Some(self.notices.say(severity, text));
+        self.notice = Some(self.notices.say(severity, text, self.wall_ms));
         self.notices_dirty = true;
     }
 
@@ -121,11 +163,16 @@ impl Coordinator {
 
     /// The notice standing, as a page reads it: nothing where none is.
     pub(super) fn notice_out(&self) -> Option<NoticeOut> {
-        self.notice.as_ref().map(Notice::said)
+        self.notice
+            .as_ref()
+            .map(|notice| notice.said(self.utc_offset_seconds))
     }
 
     /// The notices kept, the oldest first, as a page reads them.
     pub(super) fn log_out(&self) -> Vec<NoticeOut> {
-        self.notices.all().map(Notice::kept).collect()
+        self.notices
+            .all()
+            .map(|notice| notice.kept(self.utc_offset_seconds))
+            .collect()
     }
 }

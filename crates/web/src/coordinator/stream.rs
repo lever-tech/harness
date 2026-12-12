@@ -6,9 +6,7 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{
-    Connection, Coordinator, Hello, actions::page_at, commands::GOING_BACK, notice::Severity,
-};
+use super::{Connection, Coordinator, Hello, actions::page_at, commands::GOING_BACK};
 use crate::{
     blocks::name,
     state::{ConflictOut, DraftOut, Returned},
@@ -172,11 +170,8 @@ impl Coordinator {
                             });
                         }
                         withdrawn_notice = Some(match given.manual {
-                            true => (Severity::Info, "withdrawn: back in the draft"),
-                            false => (
-                                Severity::Problem,
-                                "not sent, the turn did not end well: back in the draft",
-                            ),
+                            true => "withdrawn: back in the draft",
+                            false => "not sent, the turn did not end well: back in the draft",
                         });
                     }
                 }
@@ -302,14 +297,17 @@ impl Coordinator {
         if let Some(returned) = returned {
             self.returned = Some(returned);
         }
-        if let Some((severity, notice)) = withdrawn_notice {
+        if let Some(notice) = withdrawn_notice {
+            // What became of the prompt is what happened to it, whichever way
+            // it went back: the terminal says both of these as it says what
+            // did happen.
             let said = if is_selected {
                 notice.to_owned()
             } else {
                 format!("{}: {notice}", label(&self.briefs, &session))
             };
 
-            self.tell_as(severity, said);
+            self.tell(said);
         }
 
         self.enforce_pool_budget();

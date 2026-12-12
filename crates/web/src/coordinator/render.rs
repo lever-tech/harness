@@ -7,7 +7,7 @@
 //! when an answer is too large, oldest first, so that what is happening now
 //! is what a page is told.
 
-use super::{Asking, Connection, Coordinator, commands::point_at};
+use super::{Asking, Connection, Coordinator, commands::point_at, notice::trimmed};
 use crate::{
     abi::ANSWER_MOST,
     blocks::{BLOCKS_MOST, name, project},
@@ -797,11 +797,18 @@ impl Coordinator {
     /// a section one exchange may pass off as nothing.
     fn shed(&mut self, answer: &mut Answer) {
         let asked = answer.ask.take().map(|ask| ask.name);
-
-        self.tell_problem(match asked {
+        // The words as the log would keep them, so that a name long enough to
+        // be cut is still the same saying next time.
+        let said = trimmed(match asked {
             Some(name) => format!("{name}: the choices exceed this page's size limit"),
             None => "session details exceed this page's size limit".into(),
         });
+
+        // An answer goes on being too large while the same thing is asked for:
+        // the same words are one saying, and the log is not filled with them.
+        if self.notice.as_ref().map(|notice| notice.text.as_str()) != Some(said.as_str()) {
+            self.tell_problem(said);
+        }
 
         answer.state.question = None;
         if let Some(sessions) = answer.state.sessions.as_mut() {

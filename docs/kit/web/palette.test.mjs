@@ -257,8 +257,8 @@ test('the log is offered where something was said, and not where nothing was', (
 
 test('the notices are listed as they were said, the latest first, and as they read', () => {
   const notices = [
-    { text: 'going back…', severity: 'info', id: 1 },
-    { text: 'not sent: the session is gone', severity: 'problem', id: 2 },
+    { text: 'going back…', severity: 'info', id: 1, at: '09:15:02' },
+    { text: 'not sent: the session is gone', severity: 'problem', id: 2, at: '09:15:07' },
   ];
   const palette = view({ ...SESSION, notices });
 
@@ -268,12 +268,32 @@ test('the notices are listed as they were said, the latest first, and as they re
 
   assert.deepEqual(names(rows), ['not sent: the session is gone', 'going back…']);
   assert.deepEqual(rows.map((row) => row.severity), ['problem', 'info']);
-  assert.deepEqual(rows.map((row) => row.now), ['problem', 'info']);
+  assert.deepEqual(rows.map((row) => row.now), ['09:15:07', '09:15:02'],
+    'the column says when, as the terminal\'s help says it');
   assert.equal(rows[0].act, null, 'a word that was said is no control');
 });
 
+test('a row of the log is read where the caret is on it, and nothing runs', () => {
+  const palette = view({
+    ...SESSION,
+    notices: [{ text: 'cache warmed', severity: 'info', id: 1, at: '09:15:02' }],
+  });
+
+  palette.mode = 'notices';
+  palette.items = palette.rows();
+  palette.selected = 0;
+
+  const chosen = () => palette.choose(palette.items[palette.selected]);
+
+  assert.doesNotThrow(chosen, 'return on a row that is no control runs nothing');
+  assert.equal(palette.mode, 'notices', 'and the list it was reading stays open');
+});
+
 test('the twenty the log keeps are all listed', () => {
-  const notices = Array.from({ length: 20 }, (_, at) => ({ text: `said ${at}`, severity: 'info', id: at + 1 }));
+  const notices = Array.from(
+    { length: 20 },
+    (_, at) => ({ text: `said ${at}`, severity: 'info', id: at + 1, at: '09:15:02' }),
+  );
   const palette = view({ ...SESSION, notices });
 
   palette.mode = 'notices';
