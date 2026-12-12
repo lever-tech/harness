@@ -306,6 +306,9 @@ fn idle(invocation: &Invocation<'_>, running: &mut Started) -> Result<Keep> {
     if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
         return Ok(Keep::End(130));
     }
+    // Every signal this run acts on is the one it already acted on: a second
+    // INT or TERM asks for nothing the first did not, and a stop no turn
+    // answers is left to the bound it has.
     if mine.untold()
         && (cancel::requested() || mine.stopping)
         && !ask_stop(invocation, mine, link, session)?
