@@ -1,8 +1,10 @@
 //! The real HTTP bridge, with a page only in builds that bundle one.
 use super::daemon::{self, Owner};
 use lh_session::protocol::VERSION;
-use lh_testkit::{Peer, tempdir};
+use lh_testkit::{Peer, tempdir, write};
+use serde_json::{Value, json};
 use std::{
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     process::Stdio,
@@ -307,6 +309,62 @@ fn serve_pairs_a_device_by_a_code_and_keeps_its_grant_in_a_file() {
         "GET / HTTP/1.1\r\nhost: lh.example.test\r\ncookie: lh_device={cookie}\r\n\r\n"
     ));
     assert!(forgotten.starts_with("HTTP/1.1 401 "), "{forgotten}");
+
+    serve.kill().unwrap();
+    serve.wait().unwrap();
+}
+
+#[test]
+fn serve_serves_a_configuration_it_cannot_read_and_its_stats_say_why() {
+    let provider = Peer::start(Vec::new());
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    // A file the session path accepts: a spare profile naming a model that is
+    // not there is never read by the profile the owner runs. Reading it for
+    // billing reads every record, and refuses this one.
+    let path = root.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["profiles"]["spare"] = json!({"model": "models/missing"});
+    write(&path, &config);
+    let (_owner, connection) = Owner::start(root.path());
+    drop(connection);
+
+    // It serves the page, as it did before the file was read for billing.
+    let mut command = crate::lh(root.path());
+    command
+        .args([
+            "serve",
+            "--config",
+            "config.json",
+            "--state-dir",
+            "daemon",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::piped());
+    let mut serve = crate::forked(&mut command);
+    let mut said = String::new();
+    let mut out = BufReader::new(serve.stdout.take().unwrap());
+    out.read_line(&mut said).unwrap();
+    let rest = said.trim().strip_prefix("http://").unwrap();
+    let (address, key) = rest.trim_end_matches('/').split_once('/').unwrap();
+
+    // The stats are where the file is read as a whole: they say it could not
+    // be read, and no figure is made of a guess.
+    let answer = asked(
+        address,
+        &format!("GET /{key}/api/stats HTTP/1.1\r\nhost: x\r\n\r\n"),
+    );
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    assert!(
+        answer.contains("the configuration could not be read"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("spare") || answer.contains("models/missing"),
+        "{answer}"
+    );
+    assert!(!answer.contains('$'), "{answer}");
 
     serve.kill().unwrap();
     serve.wait().unwrap();

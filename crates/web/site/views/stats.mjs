@@ -74,6 +74,17 @@ function choice(text, active, pick) {
   return button;
 }
 
+/**
+ * A stats answer: the report it carries, or the words it was refused with. A
+ * refusal is this server's own — a configuration it could not read, say — and
+ * the dialog shows those rather than the status they came under.
+ */
+export async function statsAnswer(response) {
+  if (!response.ok) throw new Error((await response.text()).trim() || `HTTP ${response.status}`);
+
+  return response.json();
+}
+
 export class StatsView {
   constructor(fetchStats) {
     this.fetchStats = fetchStats;

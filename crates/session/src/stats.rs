@@ -1301,11 +1301,7 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
     }
 
     let mut out = String::new();
-    let estimated = match s.estimated > 0 {
-        true => " · est. from local rates",
-        false => "",
-    };
-    let _ = writeln!(out, "usage · {}{estimated}", report.scope());
+    let _ = writeln!(out, "{}", title(report, width));
     if report.skipped_lines > 0 {
         row(
             &mut out,
@@ -1484,6 +1480,26 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
         let _ = writeln!(out, "{}", no_past(line, width));
     }
     out
+}
+
+/// The page's title, in the order its parts are given up as the page narrows:
+/// the note that an estimate is a local rate's will not fit first, then the
+/// scope is cut, and last the word `usage` is cut with it. No title runs past
+/// the page.
+fn title(report: &StatsReport, width: usize) -> String {
+    let scope = report.scope();
+    let whole = match report.summary.estimated > 0 {
+        true => format!("usage · {scope} · est. from local rates"),
+        false => format!("usage · {scope}"),
+    };
+    if whole.chars().count() <= width {
+        return whole;
+    }
+    let plain = format!("usage · {scope}");
+    if plain.chars().count() <= width {
+        return plain;
+    }
+    no_past(&plain, width)
 }
 
 /// One summary row: its label in the column, and its parts joined by `·`,
@@ -2452,6 +2468,65 @@ mod tests {
             page.lines().all(|line| line.chars().count() <= 24),
             "{page}"
         );
+    }
+
+    #[test]
+    fn the_title_gives_its_parts_up_in_the_order_it_states() {
+        // A window whose spend rests on local rates, so the title carries the
+        // note that says so beside the range.
+        let mut agg = Aggregator::new(
+            StatsFilter {
+                range: Some("until 2026-04-01".into()),
+                ..StatsFilter::default()
+            },
+            billings(ENDPOINT, Billing::Metered),
+        );
+        let estimated = with(
+            attempt(Some(usage(1_000, 0, 0, Some(0.0))), NOW),
+            |attempt| {
+                attempt.cost_usd_estimate = Some(0.003);
+            },
+        );
+        read(
+            &mut agg,
+            "s1",
+            &[frame("claude-opus"), estimated],
+            &mut Vec::new(),
+        );
+        let report = agg.finish(NOW);
+
+        assert_eq!(report.summary.estimated, 1);
+        let whole = "usage · until 2026-04-01 · est. from local rates";
+        assert_eq!(title(&report, whole.chars().count()), whole);
+
+        // One column short, and the note goes: the range stands whole.
+        assert_eq!(
+            title(&report, whole.chars().count() - 1),
+            "usage · until 2026-04-01"
+        );
+
+        // Narrower still, and the range is cut with `…` down to the page.
+        let cut = title(&report, 20);
+        assert!(cut.starts_with("usage · until 2026"), "{cut:?}");
+        for width in [20, 12, 8] {
+            let cut = title(&report, width);
+            assert!(cut.starts_with("usage"), "{width}: {cut:?}");
+            assert!(cut.ends_with('…'), "{width}: {cut:?}");
+            assert!(cut.chars().count() <= width, "{width}: {cut:?}");
+        }
+        // Past every part, the word itself is cut rather than let past.
+        assert_eq!(title(&report, 5), "usag…");
+        assert_eq!(title(&report, 4), "usa…");
+        assert_eq!(title(&report, 1), "…");
+
+        // Nothing on the page is let past it at any width, the title included.
+        for width in [whole.chars().count(), 47, 24, 20, 12, 8, 5, 4, 2, 1] {
+            let page = render_text(&report, width);
+            assert_eq!(page.lines().next(), Some(title(&report, width).as_str()));
+            for line in page.lines() {
+                assert!(line.chars().count() <= width, "{width}: {line:?}\n{page}");
+            }
+        }
     }
 
     #[test]
