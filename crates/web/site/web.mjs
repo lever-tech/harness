@@ -180,7 +180,7 @@ const clientId = makeClientId();
 const link = Link.boot();
 const objects = new Objects({ request: link.request.bind(link), url: (path) => link.url(path) });
 const visits = new Visits(link.newDraftKey(location.pathname));
-const slot = new Slot();
+const noticeSlot = new Slot();
 
 let bridge = null;
 let transport = null;
@@ -1539,14 +1539,14 @@ function scheduleNoticeTick() {
   noticeTimer = 0;
 
   const now = performance.now();
-  const standing = slot.said(state?.notice ?? null, now);
+  const standing = noticeSlot.said(state?.notice ?? null, now);
 
-  if (standing === null || !Number.isFinite(slot.until)) return;
+  if (standing === null || !Number.isFinite(noticeSlot.until)) return;
 
   noticeTimer = setTimeout(() => {
     noticeTimer = 0;
     schedule();
-  }, Math.max(0, slot.until - now));
+  }, Math.max(0, noticeSlot.until - now));
 }
 
 function syncSight(force) {
@@ -1624,7 +1624,7 @@ function draw() {
   setText(dom.navConnection, word);
   // The slot's word while it stands, and nothing once it is up: the
   // connection's own word and the stream's are what a person reads again.
-  const notice = slot.said(state?.notice ?? null, performance.now());
+  const notice = noticeSlot.said(state?.notice ?? null, performance.now());
   const severity = notice?.severity ?? '';
 
   setText(dom.notice, notice?.text ?? '');
