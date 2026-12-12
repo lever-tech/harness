@@ -26,21 +26,28 @@ fn rows_at(app: &mut App, width: u16, height: u16, now_ms: u64) -> Vec<String> {
 }
 
 #[test]
-fn a_question_is_whole_before_the_history_and_what_else_stands() {
+fn a_question_is_whole_over_the_draft_and_what_else_stands() {
     let mut app = following();
     ask_to_run(&mut app, "rm -rf /tmp/lh-nothing-here");
 
-    // With rows to spare, show the rule that asks too.
-    let wide = rows(&mut app, 60, 18).join("\n");
-    assert!(wide.starts_with("allow? rm -rf /tmp/lh-nothing-here\nshell asks\n"));
+    // With rows to spare, show the rule that asks too: the question is the
+    // last rows over the draft's border, here two of them.
+    let wide = rows(&mut app, 60, 18);
+    assert_eq!(
+        &wide[14..16],
+        ["allow? rm -rf /tmp/lh-nothing-here", "shell asks"],
+        "{wide:?}"
+    );
 
+    // Six rows: the question takes the last two over the border, the rule
+    // that asks gives way, and the history keeps what is left above them.
     assert_eq!(
         rows(&mut app, 20, 6),
         [
+            "",
+            "",
             "allow? rm -rf",
             "/tmp/lh-nothing-here",
-            "",
-            "",
             "roo…─ y allow n deny",
             "",
         ]
@@ -56,7 +63,7 @@ fn what_does_not_fit_ends_in_a_mark() {
     );
 
     assert_eq!(
-        rows(&mut app, 20, 6)[..3],
+        rows(&mut app, 20, 6)[1..4],
         ["allow? rm -rf", "/tmp/lh-nothing-here", "/tmp/and-more… +1"]
     );
 }

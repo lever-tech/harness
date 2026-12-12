@@ -128,7 +128,7 @@ fn copy_of(intents: Vec<Intent>) -> Option<String> {
 }
 
 /// The screen as a person sees it: what each row says, and the ground it
-/// stands on, which is how a row pinned above the history reads.
+/// stands on.
 fn shown(app: &mut App, now: u64) -> Vec<(String, Option<Style>)> {
     let screen = app.screen(now);
 
@@ -869,8 +869,11 @@ fn a_click_in_the_draft_still_places_the_caret() {
     assert!(text(&mut app).contains("aXbc"), "{:?}", text(&mut app));
 }
 
+/// The fault the session says is the draft's border, and a drag over its
+/// words copies them: the slot is named for the fault, so a copy of it holds
+/// that fault and never the border that says it.
 #[test]
-fn a_drag_over_the_fault_above_the_history_copies_it() {
+fn a_drag_over_the_fault_in_the_borders_slot_copies_it() {
     let mut app = following();
     app.handle(
         event(Event::Fault(lh_session::protocol::WireError {
@@ -887,12 +890,62 @@ fn a_drag_over_the_fault_above_the_history_copies_it() {
 
     assert_eq!(
         copied, "fault · the provider answered with nothing",
-        "the row as it stands, and nothing it does not say"
+        "the words as they stand, and nothing beside them"
     );
 }
 
+/// A notice standing over the fault is the border's row and no fault: the row
+/// is named for what it says, so a drag that was holding the fault lets go of
+/// it rather than taking the notice's words as the fault's own.
 #[test]
-fn a_drag_from_the_fault_into_the_history_copies_both_in_order() {
+fn a_notice_over_the_fault_is_the_borders_row_and_holds_no_fault() {
+    use lh_session::protocol::WireError;
+
+    let mut app = following();
+    let fault = |summary: &str| WireError {
+        code: "Error".into(),
+        summary: summary.into(),
+        detail: None,
+    };
+    app.handle(
+        event(Event::Fault(fault("the provider answered with nothing"))),
+        0,
+    );
+
+    let start = only(&mut app, "fault");
+    let end = after(&mut app, "nothing");
+    assert!(down(&mut app, start, 0).is_empty());
+    assert!(moved(&mut app, end, 5).is_empty());
+
+    // What the client lost stands in the slot over the fault, the button
+    // still down: the row is the border's now, and the drag that held the
+    // fault holds nothing.
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 99,
+            error: fault("not done: something went wrong"),
+        }),
+        10,
+    );
+    let _ = app.screen(15);
+    let up = up(&mut app, end, 20);
+    assert!(
+        !up.iter().any(|intent| matches!(intent, Intent::Copy(_))),
+        "{up:?}"
+    );
+
+    // Read as the row it is now, the notice copies what it says.
+    let start = only(&mut app, "not done");
+    let end = after(&mut app, "wrong");
+    let copied = copy_of(drag(&mut app, start, end, 30)).expect("a copy");
+
+    assert_eq!(copied, "not done: something went wrong");
+}
+
+/// A drag from the fault up into the history reads the history first, the
+/// border after it: what stands under the history is read last.
+#[test]
+fn a_drag_from_the_fault_up_into_the_history_copies_both_in_order() {
     let mut app = said("alpha beta gamma", 60, 18);
     app.handle(
         event(Event::Fault(lh_session::protocol::WireError {
@@ -903,12 +956,15 @@ fn a_drag_from_the_fault_into_the_history_copies_both_in_order() {
         0,
     );
 
-    let start = only(&mut app, "fault");
-    let end = after(&mut app, "gamma");
+    let start = at(&mut app, "alpha");
+    let end = after(&mut app, "nothing");
     let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
 
-    assert!(copied.starts_with("fault · the provider"), "{copied:?}");
-    assert!(copied.ends_with("alpha beta gamma"), "{copied:?}");
+    assert!(copied.starts_with("alpha beta gamma"), "{copied:?}");
+    assert!(
+        copied.ends_with("fault · the provider answered with nothing"),
+        "the border crossed to the fault is drawn as it is: {copied:?}"
+    );
 }
 
 #[test]
@@ -1058,70 +1114,72 @@ fn a_drag_over_a_line_of_the_draft_takes_no_prompt_marker_or_padding() {
     assert_eq!(copied, "indented twice");
 }
 
-/// An app whose first prompt is scrolled past, and so pinned above the
-/// history: `(0, 0)` is the pinned row, `(0, 1)` the first row of the history.
-fn pinned() -> App {
-    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
-    app.open();
-    app.handle(head(0), 0);
-    let prompt = "inspect attached file\nsecond line of the prompt";
-    let reply = (1..=16)
-        .map(|at| format!("analysis row {at}"))
+/// An app whose history is longer than its pane, so a question's rows take
+/// two of the history's own off its bottom.
+fn tall() -> App {
+    let reply = (1..=30)
+        .map(|row| format!("reply {row}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let records = [started(1), user(prompt), answer(&reply), done(1)];
-    for (seq, record) in records.into_iter().enumerate() {
-        app.handle(recorded(seq as u64, record), 0);
-    }
-    assert_eq!(
-        app.screen(0).lines[0].text(),
-        "inspect attached file",
-        "the prompt is pinned at the top"
-    );
 
-    app
+    said(&reply, 60, 20)
+}
+
+/// The session asks whether `call` may run.
+fn asks(app: &mut App, call: &str, why: &str, now: u64) {
+    app.handle(
+        event(Event::Live(Live::Asked {
+            call: call.into(),
+            why: why.into(),
+            loads: Vec::new(),
+        })),
+        now,
+    );
 }
 
 #[test]
 fn a_fact_that_arrives_mid_drag_leaves_the_anchor_the_text_it_took() {
-    let mut app = pinned();
-    let from = (0, 0);
-    let to = (4, 3);
+    // The text this drag takes with nothing arriving.
+    let mut quiet = tall();
+    let from = at(&mut quiet, "reply 20");
+    let to = after(&mut quiet, "reply 24");
+    let plain = copy_of(drag(&mut quiet, from, to, 0)).expect("a copy");
+    assert_eq!(plain, "reply 20\nreply 21\nreply 22\nreply 23\nreply 24");
 
+    let mut app = tall();
+    let from = at(&mut app, "reply 20");
+    let to = after(&mut app, "reply 24");
     down(&mut app, from, 0);
     moved(&mut app, to, 0);
 
-    // A fault arrives under the button, and the pinned prompt makes room for
-    // it: the row a drag began on is one row further down, and is no longer
-    // the row that was there.
-    app.handle(
-        event(Event::Fault(lh_session::protocol::WireError {
-            code: "Error".into(),
-            summary: "the provider answered with nothing".into(),
-            detail: None,
-        })),
-        10,
-    );
-    let screen = app.screen(10);
+    // A question arrives and takes the two rows of its panel off the bottom
+    // of the history: the rows the drag holds are two rows higher, and the
+    // row under the button is not the row it went down on.
+    asks(&mut app, "call-9", "needs a word", 10);
     assert!(
-        screen.lines[0].text().contains("fault"),
-        "{:?}",
-        screen.lines.iter().map(Line::text).collect::<Vec<_>>()
+        app.screen(10)
+            .lines
+            .iter()
+            .any(|line| line.text().starts_with("allow?")),
+        "the question stands over the draft"
     );
-    assert_eq!(screen.lines[1].text(), "inspect attached file");
+    assert_eq!(
+        at(&mut app, "reply 20").1,
+        from.1 - 2,
+        "the history's rows moved up under the button"
+    );
 
     let copied = copy_of(up(&mut app, to, 10)).expect("a copy");
 
-    assert!(
-        copied.starts_with("inspect attached file\n"),
-        "the text the drag began on: {copied:?}"
+    assert_eq!(
+        copied, plain,
+        "the text the drag took, whatever moved under it"
     );
-    assert!(!copied.contains("fault"), "{copied:?}");
 }
 
 #[test]
 fn an_approval_that_arrives_mid_drag_leaves_the_anchor_the_text_it_took() {
-    let mut app = said("alpha beta gamma", 60, 18);
+    let mut app = tall();
     app.handle(
         event(Event::Fault(lh_session::protocol::WireError {
             code: "Error".into(),
@@ -1131,37 +1189,74 @@ fn an_approval_that_arrives_mid_drag_leaves_the_anchor_the_text_it_took() {
         0,
     );
 
-    let start = only(&mut app, "fault");
-    let end = at(&mut app, "alpha");
+    // A drag from the history down to the fault the border says.
+    let start = at(&mut app, "reply 24");
+    let end = after(&mut app, "nothing");
     down(&mut app, start, 0);
     moved(&mut app, end, 0);
 
-    // A question arrives, and its rows stand above the fault's: the fault is
-    // no longer the first row above the history, and is still the row the
-    // drag began on.
-    app.handle(
-        event(Event::Live(Live::Asked {
-            call: "call-9".into(),
-            why: "needs a word".into(),
-            loads: Vec::new(),
-        })),
-        10,
-    );
-    let screen = app.screen(10);
+    // A question arrives, and its rows come off the history's bottom: the
+    // drag still holds the text it began on and the fault it ended on.
+    asks(&mut app, "call-9", "needs a word", 10);
     assert!(
-        screen
+        app.screen(10)
             .lines
             .iter()
             .any(|line| line.text().starts_with("allow?")),
-        "{:?}",
-        screen.lines.iter().map(Line::text).collect::<Vec<_>>()
+        "the question stands over the draft"
     );
 
     let copied = copy_of(up(&mut app, end, 10)).expect("a copy");
 
     assert!(
-        copied.starts_with("fault · the provider"),
+        copied.starts_with("reply 24\n"),
         "the text the drag began on: {copied:?}"
+    );
+    assert!(
+        copied.ends_with("fault · the provider answered with nothing"),
+        "and the fault it ended on: {copied:?}"
+    );
+}
+
+/// The question's two rows are named for what they say, and a drag over them
+/// copies them: the question's keys are its own, but its rows are text.
+#[test]
+fn a_drag_over_the_question_copies_what_is_asked_and_why() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    asks(&mut app, "call-9", "needs a word", 0);
+
+    let start = at(&mut app, "allow?");
+    let end = after(&mut app, "word");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert_eq!(copied, "allow? call-9\nneeds a word");
+
+    // A click on the question's row answers nothing and copies nothing: only
+    // the drag is the selection's, and what a click does there is unchanged.
+    let clicked = click(&mut app, end, 10);
+    assert!(
+        !clicked
+            .iter()
+            .any(|intent| matches!(intent, Intent::Copy(_) | Intent::Send(Up::Answer { .. }))),
+        "{clicked:?}"
+    );
+}
+
+/// Read whole, the question's rows are one fact: a drag over them copies the
+/// rows they show, and the marks of what stands beyond them are no text.
+#[test]
+fn a_drag_over_the_open_review_copies_its_rows() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    asks(&mut app, "call-9", "needs a word", 0);
+    press(&mut app, super::reviewing::reading());
+
+    let start = at(&mut app, "approval ·");
+    let end = after(&mut app, "yet");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert_eq!(
+        copied,
+        "approval · call-9\nneeds a word\nthe request is not in the session's records yet"
     );
 }
 

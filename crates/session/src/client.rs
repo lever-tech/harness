@@ -444,6 +444,11 @@ impl Mirror {
                 self.settle_inputs(std::slice::from_ref(&record), client);
                 self.glance.apply(&record);
                 self.stream.record(&record);
+                // A turn beginning is the session running: whatever it
+                // faulted with is over, and its end is the history's to say.
+                if matches!(record.as_ref(), Record::Started { .. }) {
+                    self.fault = None;
+                }
                 self.history.push(&record);
                 self.records.push_back(record);
                 None
@@ -461,6 +466,11 @@ impl Mirror {
             Event::Status { status, runtime } => {
                 self.status_ms = now_ms;
                 self.runtime = runtime;
+                // A status is a turn's, and a turn is the session running:
+                // a fault stands only until one does again.
+                if status.is_some() {
+                    self.fault = None;
+                }
                 self.set(status);
                 None
             }
@@ -1021,5 +1031,72 @@ mod tests {
         let mut mirror = lost(3);
         mirror.apply(head_with(3, vec![accepted(3)]), CLIENT, 20, 0);
         assert!(mirror.pending().is_none());
+    }
+
+    /// A fault stands only while the session does not run: a turn beginning
+    /// again, or a status of one, is the evidence that it does.
+    #[test]
+    fn a_fault_goes_when_the_session_runs_again() {
+        fn faulted() -> Mirror {
+            let mut mirror = Mirror::new("s1");
+            mirror.apply(head(0), CLIENT, 0, 0);
+            mirror.apply(Event::Fault(WireError::code("IoError")), CLIENT, 0, 0);
+            assert!(mirror.fault.is_some());
+
+            mirror
+        }
+
+        // Nothing of a session at rest says it runs: an idle status leaves
+        // the fault where it is, and so does a record of the turn that ended.
+        let mut mirror = faulted();
+        mirror.apply(
+            Event::Status {
+                status: None,
+                runtime: Runtime::default(),
+            },
+            CLIENT,
+            1,
+            0,
+        );
+        assert!(mirror.fault.is_some());
+        mirror.apply(record(0, message("up to")), CLIENT, 2, 0);
+        assert!(mirror.fault.is_some());
+
+        // A turn beginning is, and its end says what became of it.
+        let mut mirror = faulted();
+        mirror.apply(
+            record(0, Arc::new(Record::Started { turn: 1, at_ms: 10 })),
+            CLIENT,
+            3,
+            0,
+        );
+        assert!(mirror.fault.is_none());
+
+        // So is a status of a turn: only a run has one.
+        let mut mirror = faulted();
+        mirror.apply(
+            Event::Status {
+                status: Some(lh_core::status::Status {
+                    run: 1,
+                    phase: lh_core::status::Phase::Requested,
+                    phase_elapsed_ms: 0,
+                    turn_started_unix_ms: 0,
+                    turn_elapsed_ms: 0,
+                    attempt: 1,
+                    retry: None,
+                    call: None,
+                }),
+                runtime: Runtime::default(),
+            },
+            CLIENT,
+            4,
+            0,
+        );
+        assert!(mirror.fault.is_none());
+
+        // A head is the session the client joined, whatever it was before.
+        let mut mirror = faulted();
+        mirror.apply(head(0), CLIENT, 5, 0);
+        assert!(mirror.fault.is_none());
     }
 }
