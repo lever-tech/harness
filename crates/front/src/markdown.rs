@@ -63,7 +63,7 @@ pub enum Block {
 /// The block parser, carried from one row to the next: what waits for the row
 /// that ends it, and the row a setext underline would turn into a heading.
 /// A fence that never closes ends with the text block, not the session.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blocks {
     block: Block,
     /// Only the first raw row waits for its possible delimiter. Every later
@@ -77,6 +77,21 @@ pub struct Blocks {
     /// This is set when the row before was blank, which makes an indented row
     /// code.
     blank: bool,
+}
+
+/// A parser that has read nothing stands at the top of a document, and the top
+/// of a document is where a block begins: the row above it is a blank one, so
+/// an indented first row is code as an indented row after a blank row is.
+impl Default for Blocks {
+    fn default() -> Self {
+        Self {
+            block: Block::Text,
+            table: None,
+            table_row: 0,
+            pending: None,
+            blank: true,
+        }
+    }
 }
 
 impl Blocks {

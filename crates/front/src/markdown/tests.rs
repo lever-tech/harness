@@ -583,6 +583,12 @@ fn an_indented_row_is_code_only_after_a_blank_row() {
             Line::raw(Style::Muted, "    **raw**".into()),
         ]
     );
+    // The top of a document is where a block begins, so the row above it is a
+    // blank one: an indented first row is code, and its marks are no marks.
+    assert_eq!(
+        all("    **raw**"),
+        [Line::raw(Style::Muted, "    **raw**".into())]
+    );
     // After a list item the indented row still belongs to the item, so it
     // is parsed as text.
     assert_eq!(texts(&all("- item\n\n    **raw**")), ["- item", "    raw"]);

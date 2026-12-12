@@ -110,26 +110,65 @@ fn a_message_shows_its_words_with_no_whitespace_at_either_end() {
     assert_eq!(lines.detail(&summary), "hello");
 }
 
-/// What a tool said back is a message the model read: its edges go, while
-/// the command that ran keeps the bytes it was given.
+/// What a tool said back is a message the model read: the blank lines and the
+/// spaces around it go, while its first line keeps the indentation it was
+/// written with — a body drawn as written reads none of it away — and the
+/// command that ran keeps the bytes it was given.
 #[test]
-fn a_tool_s_answer_shows_its_words_with_no_whitespace_at_either_end() {
+fn a_tool_s_answer_keeps_the_indentation_of_its_first_line() {
+    let env = Env::default();
+
+    // Both a width markdown would call prose and one it would call a code
+    // block: this body is drawn as written, so neither width is special.
+    for indented in ["  hi", "    hi"] {
+        let content = format!("\n\n{indented}  \n\n");
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({"command": "echo hi"})),
+            message(json!({
+                "role": "tool", "tool_call_id": "a", "content": content,
+                "result": {"status": "exited", "exit_code": 0},
+            })),
+        ]);
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(words(lines.head(&key, 40, true)), ["echo hi"]);
+        assert_eq!(words(lines.body(&key, 40)), [indented], "{indented:?}");
+        assert_eq!(lines.source(&key), format!("echo hi\n{indented}"));
+        assert_eq!(lines.detail(&key), indented);
+    }
+}
+
+/// A reply that opens with four columns opens the code block markdown says
+/// they are: the row is drawn as written, in the code's own voice, and a copy
+/// of the reply keeps the indentation. Three columns before a paragraph are
+/// prose, and go with the whitespace at the edge.
+#[test]
+fn a_reply_that_opens_indented_opens_the_block_markdown_says_it_is() {
     let mirror = mirror(vec![
         started(1),
-        call("shell", json!({"command": "echo hi"})),
-        message(json!({
-            "role": "tool", "tool_call_id": "a", "content": "\n\n  hi  \n\n",
-            "result": {"status": "exited", "exit_code": 0},
-        })),
+        answer("\n\n    let x = 1;\n\nafter"),
+        answer("\n\n  hello  \n\n"),
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
-    let key = node(1, Part::Call(0));
+    let code = lines.head(&node(1, Part::Text), 40, true);
 
-    assert_eq!(words(lines.head(&key, 40, true)), ["echo hi"]);
-    assert_eq!(words(lines.body(&key, 40)), ["hi"]);
-    assert_eq!(lines.source(&key), "echo hi\nhi");
-    assert_eq!(lines.detail(&key), "hi");
+    assert_eq!(words(code.clone()), ["    let x = 1;", "", "after"]);
+    assert!(
+        code[0].spans.iter().all(|span| span.style == Style::Muted),
+        "four columns open a code row: {code:?}"
+    );
+    assert_eq!(
+        lines.source(&node(1, Part::Text)),
+        "    let x = 1;\n\nafter",
+        "a copy is drawn as it was written"
+    );
+
+    // Prose opens at the left edge however it was written.
+    assert_eq!(words(lines.head(&node(2, Part::Text), 40, true)), ["hello"]);
+    assert_eq!(lines.source(&node(2, Part::Text)), "hello");
 }
 
 /// A message of nothing but whitespace shows as an empty one does: no row.

@@ -145,7 +145,9 @@ impl<'a> Lines<'a> {
                 return trimmed(self.shown.of_reasoning(&self.mirror.stream.reasoning)).to_owned();
             }
             Key::Calling => return String::new(),
-            Key::Saying => return trimmed(self.shown.of_text(&self.mirror.stream.text)).to_owned(),
+            Key::Saying => {
+                return trimmed_markdown(self.shown.of_text(&self.mirror.stream.text)).to_owned();
+            }
             Key::Queued(id) => {
                 return trimmed(self.queued.get(id).copied().unwrap_or_default()).into();
             }
@@ -167,8 +169,9 @@ impl<'a> Lines<'a> {
         };
 
         match &entry.node.kind {
-            Kind::User(said) | Kind::Text(said) => {
-                trimmed(said.content.as_deref().unwrap_or_default()).to_owned()
+            Kind::User(said) => trimmed(said.content.as_deref().unwrap_or_default()).to_owned(),
+            Kind::Text(said) => {
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()).to_owned()
             }
             Kind::Thought(said) => {
                 trimmed(said.reasoning.as_deref().unwrap_or_default()).to_owned()
@@ -226,7 +229,7 @@ impl<'a> Lines<'a> {
     pub fn detail(&self, key: &Key) -> String {
         let id = match key {
             Key::Thinking => return trimmed(&self.mirror.stream.reasoning).to_owned(),
-            Key::Saying => return trimmed(&self.mirror.stream.text).to_owned(),
+            Key::Saying => return trimmed_markdown(&self.mirror.stream.text).to_owned(),
             // A prompt waiting is its statement, and a list what it holds.
             Key::Queued(_) | Key::Calling | Key::Between(_) => return String::new(),
             Key::Footer(id) => return self.footer_detail(id),
@@ -253,7 +256,9 @@ impl<'a> Lines<'a> {
                 }
                 text
             }
-            Kind::Text(said) => trimmed(said.content.as_deref().unwrap_or_default()).to_owned(),
+            Kind::Text(said) => {
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()).to_owned()
+            }
             Kind::Work | Kind::Turn(_) => String::new(),
         }
     }
@@ -334,7 +339,7 @@ impl<'a> Lines<'a> {
                 vec![line.own(format::take(&mut next))]
             }
             Key::Saying => format::markdown(
-                trimmed(self.shown.of_text(&self.mirror.stream.text)),
+                trimmed_markdown(self.shown.of_text(&self.mirror.stream.text)),
                 width,
                 &mut next,
             ),
@@ -467,7 +472,7 @@ impl<'a> Lines<'a> {
                 lines
             }
             Kind::Text(said) => format::markdown(
-                trimmed(said.content.as_deref().unwrap_or_default()),
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()),
                 width,
                 next,
             ),
@@ -497,6 +502,48 @@ impl<'a> Lines<'a> {
 /// touched: storage and what the provider is sent keep the exact bytes.
 fn trimmed(text: &str) -> &str {
     text.trim()
+}
+
+/// The same for a body that says what it is by its first line: the blank
+/// lines above it and the whitespace after its last word still go, while the
+/// indentation of the first line it does say stays, because a body drawn as it
+/// was written — what a tool read back, what a child answered — reads no
+/// indentation away. A body of nothing but whitespace is nothing, as an empty
+/// one is.
+///
+/// The lines above are whole lines of whitespace, which is why this cannot be
+/// a trim: the spaces of the first line it keeps stand below the fold it drops.
+fn trimmed_block(text: &str) -> &str {
+    let text = text.trim_end();
+
+    let mut at = 0;
+    for line in text.split('\n') {
+        if !line.trim().is_empty() {
+            return &text[at..];
+        }
+        at += line.len() + 1;
+    }
+
+    ""
+}
+
+/// The columns of a first line that markdown reads as no indentation at all:
+/// from four it opens an indented code block instead.
+const CODE_COLUMNS: usize = 4;
+
+/// The same for a body drawn as markdown: the indentation of its first line
+/// stays only where markdown opens a code block with it. Up to three columns
+/// stand before a paragraph and go with the rest of the edge, which loses
+/// nothing on a page — its markdown reads them away — and keeps the terminal
+/// showing what the page shows.
+fn trimmed_markdown(text: &str) -> &str {
+    let text = trimmed_block(text);
+    let indent = text.chars().take_while(|c| c.is_whitespace()).count();
+
+    match indent < CODE_COLUMNS {
+        true => text.trim_start(),
+        false => text,
+    }
 }
 
 /// A request that failed, as it stands: what it was, and whether another
