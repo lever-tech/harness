@@ -1,8 +1,8 @@
 //! What a drag over the screen selects, and the text it copies out of it.
 //!
 //! A selection anchors to the text, never to the screen: the run of the screen
-//! it began in (a block of the history, the draft's border, a line of the
-//! draft, a row above it), the name of one logical row in that run, and a byte
+//! it began in (a block of the history, the panel over the draft, its border,
+//! a line of the draft), the name of one logical row in that run, and a byte
 //! of the row's drawn text. Columns, screen rows and the copy itself are read
 //! afresh from the last layout, so a rewrap, a streamed delta or a page that
 //! scrolled under the pointer never moves what the person selected: the text
@@ -20,7 +20,7 @@
 //! person typed, the border says what the session is — and copies exactly as
 //! it is drawn. A run that names no row of its own (a rule, the fill of a
 //! border, a frame) copies nothing: it is never a column of the copy.
-use crate::{outline::Outline, page, page::lines::live::Above};
+use crate::{outline::Outline, page, page::lines::live::Panel};
 use lh_front::{
     Line,
     source::{self, Place, RowSource},
@@ -50,8 +50,9 @@ pub(crate) enum Half {
 pub(crate) enum Band {
     /// A logical row of the history, in one block's half.
     History { key: page::Key, half: Half },
-    /// A row of the text above the history, by the fact it belongs to.
-    Above(Above),
+    /// A row of what waits on the person, by the fact it belongs to: the
+    /// panel over the draft, or the fault the border's slot says.
+    Panel(Panel),
     /// The attachment strip above the draft's border.
     Strip,
     /// The draft's border.
@@ -90,12 +91,8 @@ pub(crate) struct Row<'a> {
     pub at: Option<usize>,
 }
 
-/// The screen as a selection reads it: the rows above the history, the
-/// history, and what lies below it.
+/// The screen as a selection reads it: the history, and what lies under it.
 pub(crate) struct Frame<'a> {
-    /// Facts, faults and the prompt pinned above the history, each with what
-    /// says it is the row it was.
-    pub above: &'a [(Band, Line)],
     pub outline: &'a Outline<page::Key, Line>,
     /// The screen rows the history takes: its own, and the blank ones under them.
     pub history: usize,
@@ -107,69 +104,85 @@ pub(crate) struct Frame<'a> {
 /// Two ends in the history are read out of the history whole, whatever the
 /// screen shows of it: a row a scroll hid is still the row the person took,
 /// and a click that takes a row takes all of it. A selection that reaches a
-/// row above or below the history reads the screen instead, in the order the
-/// screen reads: those rows are the screen's own, and no scroll reaches them.
+/// row under the history reads the screen instead, in the order the screen
+/// reads: those rows are the screen's own, and no scroll reaches them.
 #[derive(Clone, Copy)]
 enum Scope {
     Layout,
     Screen,
 }
 
-/// The rows below the history: the attachment strip, the draft's border, and
-/// the draft's own rows.
+/// The rows under the history, in the order they are read: what waits on the
+/// person, the attachment strip, the draft's border, and the draft's own rows.
 #[derive(Default)]
 pub(crate) struct Below {
+    pub panel: Vec<(Band, Line)>,
     pub strip: Option<Line>,
-    pub border: Option<Line>,
+    /// The draft's border, with the name of the row it is: the fault the
+    /// session says while its slot says one, and the border otherwise.
+    pub border: Option<(Band, Line)>,
     pub draft: Vec<Line>,
 }
 
 impl Below {
-    /// The rows below the history, from what the composer painted: the draft's
-    /// border comes first, and the draft's own rows under it. A screen one row
-    /// tall keeps the draft and gives up the border.
-    pub(crate) fn of(strip: Option<Line>, mut painted: Vec<Line>) -> Self {
-        let mut border = None;
+    /// The rows under the history, from what the composer painted: the draft's
+    /// border comes first of them, and the draft's own rows under it. A screen
+    /// one row tall keeps the draft and gives up the border.
+    pub(crate) fn of(
+        panel: Vec<(Band, Line)>,
+        strip: Option<Line>,
+        mut painted: Vec<Line>,
+        border: Band,
+    ) -> Self {
+        let mut said = None;
         if painted.len() > 1 {
-            border = Some(painted.remove(0));
+            said = Some((border, painted.remove(0)));
         }
 
         Self {
+            panel,
             strip,
-            border,
+            border: said,
             draft: painted,
         }
     }
 
-    /// The rows below the history, top to bottom.
+    /// The rows under the history, top to bottom.
     pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
+        let panel = self.panel.iter().map(|(band, line)| held(*band, line));
         let strip = self.strip.iter().map(|line| held(Band::Strip, line));
-        let border = self.border.iter().map(|line| held(Band::Border, line));
+        let border = self.border.iter().map(|(band, line)| held(*band, line));
         let draft = self.draft.iter().map(|line| held(Band::Draft, line));
 
-        strip.chain(border).chain(draft)
+        panel.chain(strip).chain(border).chain(draft)
     }
 
-    /// The rows below the history, top to bottom.
+    /// The rows under the history, top to bottom.
     pub(crate) fn lines(&self) -> impl Iterator<Item = &Line> {
-        self.strip
-            .iter()
-            .chain(self.border.iter())
+        let panel = self.panel.iter().map(|(_, line)| line);
+
+        panel
+            .chain(self.strip.iter())
+            .chain(self.border.iter().map(|(_, line)| line))
             .chain(self.draft.iter())
     }
 
-    /// The row `at` below the history, and the band it belongs to.
+    /// The row `at` under the history, and the band it belongs to.
     pub(crate) fn get(&self, at: usize) -> Option<(Band, &Line)> {
-        let mut at = at;
+        if let Some((band, line)) = self.panel.get(at) {
+            return Some((*band, line));
+        }
+        let mut at = at.checked_sub(self.panel.len())?;
+
         if let Some(strip) = &self.strip {
             if at == 0 {
                 return Some((Band::Strip, strip));
             }
             at -= 1;
         }
-        if let Some(border) = &self.border {
+        if let Some((band, line)) = &self.border {
             if at == 0 {
-                return Some((Band::Border, border));
+                return Some((*band, line));
             }
             at -= 1;
         }
@@ -192,19 +205,10 @@ impl Frame<'_> {
     /// each with the screen row it stands on.
     fn rows(&self, scope: Scope) -> Vec<Row<'_>> {
         let mut rows = Vec::new();
-        for (at, (band, line)) in self.above.iter().enumerate() {
-            rows.push(Row {
-                band: Some(*band),
-                line: Some(line),
-                at: Some(at),
-            });
-        }
 
         match scope {
             Scope::Screen => {
                 for (at, row) in self.outline.screen().iter().enumerate() {
-                    let at = self.above.len() + at;
-
                     rows.push(Row {
                         band: band(row.key, row.part),
                         line: row.line(),
@@ -212,7 +216,7 @@ impl Frame<'_> {
                     });
                 }
                 // A history shorter than its room leaves blank rows under it.
-                for at in rows.len()..self.above.len() + self.history {
+                for at in rows.len()..self.history {
                     rows.push(Row {
                         band: None,
                         line: None,
@@ -223,10 +227,7 @@ impl Frame<'_> {
             Scope::Layout => {
                 let top = self.outline.top();
                 for (index, row) in self.outline.rows().iter().enumerate() {
-                    let at = index
-                        .checked_sub(top)
-                        .filter(|at| *at < self.history)
-                        .map(|at| self.above.len() + at);
+                    let at = index.checked_sub(top).filter(|at| *at < self.history);
 
                     rows.push(Row {
                         band: band(row.key, row.part),
@@ -237,7 +238,7 @@ impl Frame<'_> {
             }
         }
 
-        let below = self.above.len() + self.history;
+        let below = self.history;
         for (at, row) in self.below.rows().enumerate() {
             rows.push(Row {
                 at: Some(below + at),
@@ -250,7 +251,7 @@ impl Frame<'_> {
 
     /// The screen rows the frame covers: the ones a drag may mark.
     fn height(&self) -> usize {
-        self.above.len() + self.history + self.below.rows().count()
+        self.history + self.below.rows().count()
     }
 }
 
