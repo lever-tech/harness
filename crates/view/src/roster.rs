@@ -210,14 +210,15 @@ pub fn state(brief: &Brief) -> &'static str {
     }
 }
 
-/// A length of time as the list says it: to the minute, the hour, the day.
+/// A length of time as the list says it: `now` under a minute, the minutes
+/// under an hour, and then the two largest units there are, `3h 12m` and
+/// `2d 03h`.
 fn since(ms: u64) -> String {
-    let minutes = ms / 60_000;
+    let seconds = ms / 1000;
 
-    match minutes {
-        0 => "now".into(),
-        1..60 => format!("{minutes}m"),
-        60..2_880 => format!("{}h", minutes / 60),
-        _ => format!("{}d", minutes / 1_440),
+    match seconds {
+        0..60 => "now".into(),
+        s if s < 3_600 => format!("{}m", s / 60),
+        s => lh_core::time::span(s, true),
     }
 }
