@@ -264,9 +264,10 @@ fn pressing_a_multiline_draft_row_places_the_caret_on_that_row() {
 }
 
 /// The parent's name on the left badge goes to the parent, and every
-/// other part of the badge lists the sessions.
+/// other part of the badge lists the sessions. The press only arms it: a
+/// drag across the border copies what it says instead.
 #[test]
-fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
+fn a_click_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
     let leaf = || {
         let session = "top/middle/leaf".to_owned();
 
@@ -277,7 +278,7 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
     let mut app = leaf();
     let border = row(&mut app, "… › middle › leaf");
 
-    let asked = point(&mut app, MouseKind::Press, 6, border);
+    let asked = point_at(&mut app, 6, border, 0);
     let parent = Intent::Send(Up::Subscribe {
         session: "top/middle".into(),
         after: None,
@@ -292,7 +293,7 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
         let mut app = leaf();
         let border = row(&mut app, "… › middle › leaf");
 
-        point(&mut app, MouseKind::Press, column, border);
+        point_at(&mut app, column, border, 0);
         assert_eq!(app.focus(), Focus::Menu, "column {column}");
     }
 }

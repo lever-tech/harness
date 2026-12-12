@@ -1,6 +1,12 @@
 //! A composer viewport with one border row and caller-owned badge spans.
 use crate::composer::{Composer, Laid};
-use lh_front::{Line, line::Style, width::columns};
+use lh_front::{
+    Line,
+    line::{Span, Style},
+    source::RowSource,
+    width::columns,
+};
+use std::sync::Arc;
 
 /// Painted composer rows and a caret relative to the whole frame, including its border.
 #[derive(Debug, PartialEq, Eq)]
@@ -54,7 +60,12 @@ pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> P
             .iter()
             .take(usize::from(rows))
             .cloned()
-            .map(|line| line.clip(usize::from(width))),
+            // A line that draws nothing has no columns to cut, and keeps the
+            // name a copy of an empty line reaches it by.
+            .map(|line| match line.text().is_empty() {
+                true => line,
+                false => line.clip(usize::from(width)),
+            }),
     );
     lines.resize_with(usize::from(rows) + 1, Line::default);
     let cursor = laid
@@ -135,5 +146,56 @@ fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Li
     }
     left = left.and(Style::Chrome, "─".repeat(after));
     left.spans.extend(right.spans);
-    (left, badge)
+
+    (named(left), badge)
+}
+
+/// Name the border's text for a copy: every span that is not a rule, a frame
+/// or the fill is one item of what the border says, and the border is one row
+/// of the screen.
+///
+/// What is named is the words of an item and no cell of the space that holds
+/// it off its neighbour: those spaces are the border's own padding, drawn but
+/// never copied. The row's text keeps one space between two items, so a drag
+/// across the border reads as the line it is.
+fn named(line: Line) -> Line {
+    let words: Vec<&str> = line
+        .spans
+        .iter()
+        .filter(|span| span.style != Style::Chrome)
+        .map(|span| span.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect();
+    let text = words.join(" ");
+    if text.is_empty() {
+        return line;
+    }
+
+    let row = Arc::new(RowSource::own(text));
+    let mut at = 0;
+    let mut spans = Vec::with_capacity(line.spans.len() + words.len());
+    for span in line.spans {
+        let words = match span.style {
+            Style::Chrome => "",
+            _ => span.text.trim(),
+        };
+        if words.is_empty() {
+            spans.push(Span::of(span.style, span.text));
+
+            continue;
+        }
+
+        let from = span.text.len() - span.text.trim_start().len();
+        let to = from + words.len();
+        if from > 0 {
+            spans.push(Span::of(span.style, span.text[..from].to_owned()));
+        }
+        spans.push(Span::at(span.style, words.to_owned(), &row, at));
+        if to < span.text.len() {
+            spans.push(Span::of(span.style, span.text[to..].to_owned()));
+        }
+        at += words.len() as u32 + 1;
+    }
+
+    Line { spans, ..line }
 }
