@@ -608,11 +608,31 @@ impl Machine {
         }
 
         if let Err(error) = self.dispatch(input, now) {
-            self.fault = Some(error.clone());
-            self.effects.push(Effect::Fault(error));
+            self.faulted(error, now);
         }
 
         std::mem::take(&mut self.effects)
+    }
+
+    /// What the machine cannot go on from. The turn it ran ends as failed
+    /// first, so the history says what became of it as it does for any turn
+    /// that did: the record is asked for before the fault, and the daemon
+    /// writes it before it publishes either. A fault with no turn open, or
+    /// one whose record the log would not take, is left to the client to say:
+    /// there is no reader of that log left to tell.
+    fn faulted(&mut self, error: Error, now: Now) {
+        let fault = match self.state.turn().is_some() {
+            false => error,
+            true => match self.finish(Outcome::Failed, Some(error.clone()), now) {
+                Ok(()) => error,
+                // The log would not take the turn's end either: that is what
+                // stands in the way now, and it says what it failed to write.
+                Err(unwritten) => unwritten.during(error.name()),
+            },
+        };
+
+        self.fault = Some(fault.clone());
+        self.effects.push(Effect::Fault(fault));
     }
 
     /// Brings a log read back from disk to a point the session can go on
