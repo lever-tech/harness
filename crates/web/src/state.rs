@@ -102,8 +102,13 @@ pub struct State {
     /// log gone back before its first turn draws none — so it is the log that
     /// says it, and the page takes it with what it has drawn.
     pub blank: bool,
-    /// One line for the person about what just happened, or why not.
-    pub notice: Option<String>,
+    /// One line for the person about what just happened, or why not, and how
+    /// it reads.
+    pub notice: Option<NoticeOut>,
+    /// The notices said, the oldest first, bounded: what is read again on
+    /// demand. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notices: Option<Vec<NoticeOut>>,
     /// A prompt this page sent that nothing has settled yet, with its text
     /// while it can still be sent again.
     pub pending: Option<PendingOut>,
@@ -190,6 +195,22 @@ pub struct State {
     /// When the end in sight will have been there long enough to count, on
     /// the page's own clock, if it is in sight at all.
     pub seen_due: Option<u64>,
+}
+
+/// One thing the status slot said, as a page reads it.
+#[derive(Serialize)]
+pub struct NoticeOut {
+    /// What it says, in one line.
+    pub text: String,
+    /// `info` or `problem`: a problem reads in the theme's fault.
+    pub severity: &'static str,
+    /// The number of the saying, counting up: the page times the notice it is
+    /// showing, and starts again where this is another.
+    pub id: u64,
+    /// How long it stands from the moment the page reads it, said of the
+    /// notice standing and of no row of the log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_ms: Option<u64>,
 }
 
 /// What a command needs before it runs: text, or one of its choices.

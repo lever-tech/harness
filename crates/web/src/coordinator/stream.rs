@@ -6,7 +6,9 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello, actions::page_at, commands::GOING_BACK};
+use super::{
+    Connection, Coordinator, Hello, actions::page_at, commands::GOING_BACK, notice::Severity,
+};
 use crate::{
     blocks::name,
     state::{ConflictOut, DraftOut, Returned},
@@ -169,10 +171,12 @@ impl Coordinator {
                                 recalled: None,
                             });
                         }
-                        withdrawn_notice = Some(if given.manual {
-                            "withdrawn: back in the draft"
-                        } else {
-                            "not sent, the turn did not end well: back in the draft"
+                        withdrawn_notice = Some(match given.manual {
+                            true => (Severity::Info, "withdrawn: back in the draft"),
+                            false => (
+                                Severity::Problem,
+                                "not sent, the turn did not end well: back in the draft",
+                            ),
                         });
                     }
                 }
@@ -207,7 +211,7 @@ impl Coordinator {
             && let Some((_, _, _, text)) = self.rewinding.take()
         {
             // What the page said of the jump is the log's to say now.
-            if self.notice.as_deref() == Some(GOING_BACK) {
+            if self.notice.as_ref().map(|notice| notice.text.as_str()) == Some(GOING_BACK) {
                 self.notice = None;
             }
             // A jump before a call leaves the draft alone: what it puts in the
@@ -298,12 +302,14 @@ impl Coordinator {
         if let Some(returned) = returned {
             self.returned = Some(returned);
         }
-        if let Some(notice) = withdrawn_notice {
-            self.notice = Some(if is_selected {
-                notice.into()
+        if let Some((severity, notice)) = withdrawn_notice {
+            let said = if is_selected {
+                notice.to_owned()
             } else {
                 format!("{}: {notice}", label(&self.briefs, &session))
-            });
+            };
+
+            self.tell_as(severity, said);
         }
 
         self.enforce_pool_budget();
@@ -339,13 +345,13 @@ impl Coordinator {
             }
             PageOutcome::Disjoint => {
                 if is_selected {
-                    self.notice = Some("an earlier page did not join the history".into());
+                    self.tell_problem("an earlier page did not join the history");
                 }
                 return;
             }
             PageOutcome::Oversize => {
                 if is_selected {
-                    self.notice = Some("earlier history is larger than this window".into());
+                    self.tell_problem("earlier history is larger than this window");
                 }
                 return;
             }
@@ -421,7 +427,7 @@ impl Coordinator {
             self.send(up);
         }
         if capped_notice {
-            self.notice = Some("earlier records are more than this window holds".into());
+            self.tell_problem("earlier records are more than this window holds");
         }
     }
 }
