@@ -555,6 +555,48 @@ fn only_an_accepted_record_names_the_successors_of_live_blocks() {
 }
 
 #[test]
+fn a_thought_says_its_head_is_being_written_until_its_first_line_ends() {
+    use lh_session::machine::Delta;
+
+    let mut page = page([started(1)]);
+    page.down(&status(Phase::Thinking));
+    let live = |delta| Down::Event {
+        session: SESSION.into(),
+        event: Event::Live(Live::Delta(delta)),
+    };
+    let thought = |answer: &Value| {
+        blocks(answer)
+            .into_iter()
+            .find(|block| block["kind"] == json!("thought"))
+            .expect("a thought")
+    };
+
+    // The page can't see where a line ends in the words it is given, so the
+    // hold the light is under is told plainly: while the words are still
+    // coming and their first line is open.
+    let answer = page.down(&live(Delta::Reasoning("think".into())));
+    assert_eq!(thought(&answer)["writing"], json!(true));
+
+    let answer = page.down(&live(Delta::Reasoning("ing".into())));
+    assert_eq!(thought(&answer)["writing"], json!(true));
+
+    // A newline ends the first line of them, and with it the hold. The flag
+    // is only sent when it holds, which is the page's default anyway.
+    let answer = page.down(&live(Delta::Reasoning("\nmore".into())));
+    let ended = thought(&answer);
+    assert_eq!(ended["text"], json!("thinking\nmore"));
+    assert_eq!(ended.get("writing"), None, "the words are no longer open");
+
+    // A block that says nothing of its own is never held.
+    let answer = page.down(&live(Delta::Text("Answer".into())));
+    let answer_block = blocks(&answer)
+        .into_iter()
+        .find(|block| block["kind"] == json!("answer"))
+        .expect("an answer");
+    assert_eq!(answer_block.get("writing"), None);
+}
+
+#[test]
 fn a_page_is_online_only_once_the_owner_greeted_it_and_sent_the_list() {
     let mut page = Page::new();
     let answer = page.act(json!({"type": "connect", "client": CLIENT}));

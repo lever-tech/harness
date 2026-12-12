@@ -9,7 +9,10 @@ mod table;
 pub(super) use calls::going as call_going;
 
 use super::{Arriving, Key, Shown, actions_active, arriving, thought_active};
-use crate::{motion, outline::Content};
+use crate::{
+    motion::{self, Crown},
+    outline::Content,
+};
 use lh_core::conversation::Message;
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
@@ -50,6 +53,9 @@ pub struct Lines<'a> {
     /// When the words of what is arriving next paint something else, while
     /// they are still arriving: the same front `shown` draws them up to.
     arriving: Option<u64>,
+    /// Where this client has seen each block's light stand, so that a light
+    /// that has let go of a front goes on from the cell it was held on.
+    phases: Option<&'a crate::page::Shine>,
     nodes: BTreeMap<Id, index::Entry<'a>>,
     between: BTreeMap<Id, index::Counts>,
     queued: BTreeMap<u64, &'a str>,
@@ -87,6 +93,7 @@ impl<'a> Lines<'a> {
             now_ms: 0,
             shown: Shown::whole(mirror),
             arriving: None,
+            phases: None,
             nodes: index.nodes,
             between: index.between,
             queued: mirror
@@ -116,6 +123,13 @@ impl<'a> Lines<'a> {
     /// crown at the front `shown` draws them up to until that moment.
     pub fn arriving(mut self, next: Option<u64>) -> Self {
         self.arriving = next;
+        self
+    }
+
+    /// The same lines on the phases the client has seen their lights keep: a
+    /// block whose words are whole carries on from the cell it was held on.
+    pub fn phases(mut self, phases: &'a crate::page::Shine) -> Self {
+        self.phases = Some(phases);
         self
     }
 
@@ -298,6 +312,18 @@ impl<'a> Lines<'a> {
         )
     }
 
+    /// Whether the words a block's head is drawn from are still being written,
+    /// so that its row is drawn up to the front of them a character at a time.
+    /// The thought's head is the only one that arrives that way; every other
+    /// row says what a call is, whole, from the moment the log knows it.
+    pub fn writing(&self, key: &Key) -> bool {
+        let Key::Thinking = key else {
+            return false;
+        };
+
+        thought_active(self.mirror) && !line_ended(&self.mirror.stream.reasoning)
+    }
+
     /// Whether streamed reasoning is still actively arriving or already settled.
     fn thinking_label(&self) -> &'static str {
         if thought_active(self.mirror) {
@@ -376,18 +402,39 @@ impl<'a> Lines<'a> {
         }
     }
 
-    /// Where the words of a row that are still arriving have reached, in the
-    /// cells of that row, and when they reach further: the front `words`
-    /// already draws the row up to, counted here rather than in bytes.
-    fn front(&self, key: &Key) -> Option<motion::Front> {
-        let Key::Thinking = key else {
+    /// The cells of `key`'s own row the reveal has shown, while the words it
+    /// is drawn from are still being written inside the `room` the row has:
+    /// where a crown is held, and `None` where the light is the row's own.
+    pub(crate) fn front(&self, key: &Key, room: usize) -> Option<usize> {
+        if !self.writing(key) {
             return None;
-        };
+        }
 
-        Some(motion::Front {
-            cells: columns(&self.thinking()),
-            next: self.arriving?,
-        })
+        let cells = columns(&self.thinking());
+
+        (cells < room).then_some(cells)
+    }
+
+    /// Where the mark of work still going stands on `key`'s row: held at the
+    /// front of words still being written inside the row, or let go of it once
+    /// they are whole or have filled the row.
+    pub(crate) fn crown(&self, key: &Key, room: usize) -> Option<Crown> {
+        if !self.active(key) {
+            return None;
+        }
+
+        match self.front(key, room) {
+            Some(cells) => Some(Crown::Held {
+                cells,
+                next: self.arriving,
+            }),
+            None => Some(Crown::LetGo),
+        }
+    }
+
+    /// How far the light of `key` stands off the frame's own phase.
+    fn phase(&self, key: &Key) -> u64 {
+        self.phases.map_or(0, |phases| phases.phase(key))
     }
 
     /// What a surface marks of a block besides its words: `fault` where a
@@ -548,6 +595,19 @@ fn calling(calls: &[String]) -> String {
     }
 }
 
+/// Whether the first line of `text` has ended: the line a thought's head is
+/// drawn from is the first one that says anything, and once a line ends under
+/// it nothing the stream says can change it again.
+fn line_ended(text: &str) -> bool {
+    for line in text.split_inclusive('\n') {
+        if !line.trim().is_empty() && line.ends_with('\n') {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// `label · the first thing it says`, or the label alone.
 fn title(label: &str, text: &str) -> String {
     let preview = text.lines().map(str::trim).find(|line| !line.is_empty());
@@ -588,10 +648,10 @@ impl Content<Key> for Lines<'_> {
         // row: it costs no cell, and the chevron before it stays a chevron.
         // Only the one block of a chain the person sees moving wears it.
         if mover
-            && self.active(key)
             && let Some(first) = lines.first_mut()
+            && let Some(crown) = self.crown(key, width)
         {
-            *first = motion::across(first, width, self.front(key), self.now_ms);
+            *first = motion::across(first, crown, self.now_ms, self.phase(key));
         }
         lines
     }
@@ -599,12 +659,10 @@ impl Content<Key> for Lines<'_> {
     /// When the row its mark is on next paints something else: the words of
     /// that row are what the light crosses and what it is held at.
     fn turning(&self, key: &Key, width: usize) -> Option<u64> {
-        if !self.active(key) {
-            return None;
-        }
+        let crown = self.crown(key, width)?;
         let row = self.words(key, width).into_iter().next()?;
 
-        motion::turning(&row, width, self.front(key), self.now_ms)
+        motion::turning(&row, crown, self.now_ms, self.phase(key))
     }
 
     /// An unfolded block's detail, retaining the same source and width bound.

@@ -262,10 +262,15 @@ pub struct BlockOut {
     /// 0 at the left edge.
     pub depth: usize,
     /// Its work is not done: a light crosses its words, and holds at their
-    /// front while they are still arriving. Left out when nothing of it is
-    /// coming.
+    /// front while they are still being written. Left out when nothing of it
+    /// is coming.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub active: bool,
+    /// Its head's words are still being written, so a page draws the row up to
+    /// the front of them a character at a time and holds the light there. Only
+    /// a thought's head arrives that way. Left out when the head is whole.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub writing: bool,
     /// What it holds shows now: a leaf's text, or a group's children.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,
