@@ -34,8 +34,6 @@ pub(super) enum Target {
     /// A block row that draws no text of its own: a click acts on the block
     /// and a drag from it selects nothing.
     Block { key: page::Key, head: bool },
-    /// The prompt pinned above the history: a click shows it.
-    Sticky(page::Key),
 }
 
 /// The press the button is down from, and what its click was.
@@ -112,16 +110,11 @@ impl App {
         if self.view.rows == 0 {
             return (0, None);
         }
-        if row < self.top_rows {
-            return (0, Some(Way::Back));
-        }
-
-        let at = row - self.top_rows;
-        if at >= last {
+        if row >= last {
             return (last, Some(Way::On));
         }
 
-        (at, None)
+        (row, None)
     }
 
     /// The point of the history's text at a surface cell, and the row it
@@ -162,27 +155,10 @@ impl App {
         self.pointer.drag = None;
         self.pointer.due = None;
 
-        // The prompt pinned above the history is one row of it, and a click
-        // on it goes there.
-        if let Some((sticky_row, key)) = self.sticky_prompt
-            && row == sticky_row
-        {
-            self.pointer.press = Some(Press {
-                target: Target::Sticky(key),
-                cell: (column, row),
-                at: now_ms,
-                count,
-            });
-
-            return;
-        }
-
-        let Some(at) = row
-            .checked_sub(self.top_rows)
-            .filter(|at| *at < self.view.rows)
-        else {
-            // Below the history are the draft and the badges above it: those
-            // act at once, as they always have.
+        let at = row;
+        if at >= self.view.rows {
+            // Below the history are the question's rows, the draft and the
+            // badges above it: those act at once, as they always have.
             self.pointer.press = None;
             if row >= self.editor_top {
                 self.view.composer.click(row - self.editor_top, column);
@@ -195,7 +171,7 @@ impl App {
             }
 
             return;
-        };
+        }
 
         // A press arms a selection. Whether it was a click, a double click or
         // a drag is not known until the button comes up.
@@ -295,7 +271,6 @@ impl App {
 
         self.pointer.drag = None;
         match press.target {
-            Target::Sticky(key) => self.view.outline.show(key),
             Target::Text(point) if point.half == Half::Head => self.click_head(point.key),
             Target::Block { key, head: true } => self.click_head(key),
             Target::Text(_) | Target::Block { head: false, .. } => {}

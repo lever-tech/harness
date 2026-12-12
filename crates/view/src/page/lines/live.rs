@@ -1,4 +1,5 @@
-//! Pending consent and faults for the header, and phase for the border.
+//! The question that waits, for the panel over the draft, and the phase for
+//! the border.
 use super::{calls, format};
 use lh_core::{
     conversation::Call,
@@ -14,13 +15,11 @@ use lh_session::{client::Mirror, history::Called};
 pub enum Weight {
     /// What waits on the person's answer.
     Asked,
-    /// What went wrong.
-    Wrong,
     /// What is good to know and can be done without.
     Aside,
 }
 
-/// One detail that should remain in sight even when history scrolls.
+/// One row's worth of what waits, which the history's scroll does not move.
 pub struct Fact {
     pub weight: Weight,
     pub lines: Vec<Line>,
