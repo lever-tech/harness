@@ -1650,9 +1650,13 @@ pub fn fmt_count(n: u64) -> String {
     }
 }
 
+/// A measured length of time: milliseconds under a second, tenths and
+/// hundredths of one above it, and past a minute the two largest units,
+/// where a tenth is noise: `1m 02s`, never `62.5s`.
 pub fn fmt_ms(ms: Option<u64>) -> String {
     match ms {
         None => "-".into(),
+        Some(ms) if ms >= 60_000 => lh_core::time::span(ms / 1000, true),
         Some(ms) if ms >= 10_000 => format!("{:.1}s", ms as f64 / 1000.0),
         Some(ms) if ms >= 1_000 => format!("{:.2}s", ms as f64 / 1000.0),
         Some(ms) => format!("{ms}ms"),
@@ -1695,6 +1699,27 @@ mod tests {
 
     /// A clock the tests hold still: no test reads the wall.
     const NOW: u64 = 1_800_000_000_000;
+
+    /// A latency past a minute is minutes and seconds: whether a reply came
+    /// is never a figure in the hundreds of seconds.
+    #[test]
+    fn a_measured_time_past_a_minute_is_minutes_and_seconds() {
+        for (ms, text) in [
+            (None, "-"),
+            (Some(0), "0ms"),
+            (Some(999), "999ms"),
+            (Some(1_000), "1.00s"),
+            (Some(1_500), "1.50s"),
+            (Some(9_999), "10.00s"),
+            (Some(10_000), "10.0s"),
+            (Some(59_999), "60.0s"),
+            (Some(60_000), "1m 00s"),
+            (Some(3_600_000), "1h 00m"),
+            (Some(86_400_000), "1d 00h"),
+        ] {
+            assert_eq!(fmt_ms(ms), text, "{ms:?}");
+        }
+    }
     /// The endpoint the test frames name, and the provider it is of.
     const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 
