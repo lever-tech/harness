@@ -59,7 +59,9 @@ impl Above {
 }
 
 /// A call's id as one number, by FNV-1a: the same id names the same fact in
-/// every frame, and two ids are not counted alike.
+/// every frame of it. Two ids of one hash would name one fact twice or two
+/// once, which is a chance of one in `2^64` a pair — the price of a name
+/// small enough to copy with every row a selection holds.
 fn named(call: &str) -> u64 {
     let mut name: u64 = 0xcbf2_9ce4_8422_2325;
 
