@@ -676,6 +676,75 @@ mod tests {
         Ok((out, places))
     }
 
+    /// The canonical codes a tree gives its symbols, as the numbers that
+    /// write them: what a test writes in a tree it names itself.
+    fn codes(lengths: &[u8]) -> Vec<(u32, u8)> {
+        let mut counts = [0u32; 16];
+        for &length in lengths {
+            counts[usize::from(length)] += 1;
+        }
+        counts[0] = 0;
+
+        let mut next = [0u32; 16];
+        let mut code = 0;
+        for bits in 1..16 {
+            code = (code + counts[bits - 1]) << 1;
+            next[bits] = code;
+        }
+
+        (lengths.iter())
+            .map(|&length| match length {
+                0 => (0, 0),
+                _ => {
+                    let at = &mut next[usize::from(length)];
+                    let code = *at;
+
+                    *at += 1;
+                    (code, length)
+                }
+            })
+            .collect()
+    }
+
+    /// A dynamic block of `literals` and `distances` codes whose code-length
+    /// tree gives the 19 code-length symbols `lengths`: whatever `body`
+    /// writes, it writes in that tree.
+    fn dynamic(
+        (literals, distances): (usize, usize),
+        lengths: &[u8; 19],
+        body: impl FnOnce(&mut Writer),
+    ) -> Writer {
+        let mut w = Writer::new();
+
+        w.bits(1, 1);
+        w.bits(2, 2);
+        w.bits((literals - 257) as u32, 5);
+        w.bits((distances - 1) as u32, 5);
+        w.bits(15, 4);
+        for &at in &inflate::ORDER {
+            w.bits(u32::from(lengths[at]), 3);
+        }
+        body(&mut w);
+
+        w
+    }
+
+    /// Writes `values` in the code-length tree `lengths` names.
+    fn write(w: &mut Writer, lengths: &[u8; 19], values: &[u8]) {
+        let codes = codes(lengths);
+
+        for &value in values {
+            let (code, bits) = codes[usize::from(value)];
+            assert!(bits > 0, "the tree cannot write {value}");
+            w.code(code, bits);
+        }
+    }
+
+    /// The zlib stream of the block `w` writes, whose bytes `data` are.
+    fn stream(w: &Writer, data: &[u8]) -> Vec<u8> {
+        [&[0x78, 0x01][..], &w.bytes, &adler(data).to_be_bytes()].concat()
+    }
+
     /// A PNG of `width` by `height` whose IHDR holds `fields` and whose image
     /// data is `image` deflated: whole but for what a test breaks.
     fn shaped(width: u32, height: u32, fields: [u8; 5], image: &[u8]) -> Vec<u8> {
@@ -944,6 +1013,61 @@ mod tests {
             read(&wrong, 192).unwrap_err(),
             "its image data is not one zlib stream"
         );
+    }
+
+    #[test]
+    fn a_code_set_zlib_would_not_read_is_refused() {
+        // Two literal codes of one bit and one distance code of one bit: the
+        // last is not whole, and zlib reads it anyway, since nothing else can
+        // be written in such a tree.
+        let mut one = [0u8; 19];
+        one[0] = 1;
+        one[1] = 1;
+        let w = dynamic((257, 1), &one, |w| {
+            let mut lengths = [0u8; 258];
+            lengths[65] = 1; // 'A'
+            lengths[256] = 1; // the end of the block
+            lengths[257] = 1; // the one distance
+            write(w, &one, &lengths);
+            w.code(0, 1); // 'A'
+            w.code(1, 1); // the end
+        });
+        assert_eq!(read(&stream(&w, b"A"), 1).unwrap().0, b"A");
+
+        // One literal code of one bit is read the same way: a block that says
+        // nothing but that it ended.
+        let w = dynamic((257, 1), &one, |w| {
+            let mut lengths = [0u8; 258];
+            lengths[256] = 1;
+            lengths[257] = 1;
+            write(w, &one, &lengths);
+            w.code(0, 1); // the end
+        });
+        assert_eq!(read(&stream(&w, b""), 0).unwrap().0, b"");
+
+        // A distance code two bits long is a set neither whole nor one code
+        // of one bit: no stream could have written it, and zlib refuses it.
+        let mut two = [0u8; 19];
+        two[0] = 1;
+        two[1] = 2;
+        two[2] = 2;
+        let w = dynamic((257, 1), &two, |w| {
+            let mut lengths = [0u8; 258];
+            lengths[65] = 1;
+            lengths[256] = 1;
+            lengths[257] = 2;
+            write(w, &two, &lengths);
+            w.code(0, 1);
+            w.code(1, 1);
+        });
+        assert_eq!(read(&stream(&w, b"A"), 1).unwrap_err(), inflate::CODES);
+
+        // A code-length tree of one code writes nothing: the block is refused
+        // before a length is read in it.
+        let mut alone = [0u8; 19];
+        alone[0] = 1;
+        let w = dynamic((257, 1), &alone, |_| {});
+        assert_eq!(read(&stream(&w, b""), 0).unwrap_err(), inflate::CODES);
     }
 
     #[test]
