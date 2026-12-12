@@ -17,8 +17,16 @@
 //! list that reads the other way, as the chat does: its first row at the
 //! top, and the row the conversation is in against the query.
 use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
-use lh_front::{Line, keys::Key, line::Style, width::columns};
-use std::collections::BTreeSet;
+use lh_front::{
+    Line,
+    keys::Key,
+    line::{Style, safe},
+    width::columns,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 /// Which way a list reads from its query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,16 +69,124 @@ impl<T> Item<T> {
         self
     }
 
-    /// Its three texts as one, whatever their case.
-    fn text(&self) -> String {
-        format!("{} {} {}", self.name, self.about, self.aside).to_lowercase()
-    }
-
-    /// It holds every one of `words`, which are in lower case.
-    pub fn holds(&self, words: &[&str]) -> bool {
-        let text = self.text();
+    /// Whether it holds every one of `words`, which are in lower case: its
+    /// three texts read as the one string they have always been read as, and
+    /// nothing of that kept. A query is typed on every keystroke over a list
+    /// as long as a session's lines, and only the rows a screen paints ask
+    /// `matches` what of them to paint.
+    fn holds(&self, words: &[&str]) -> bool {
+        let text = format!("{} {} {}", self.name, self.about, self.aside).to_lowercase();
 
         words.iter().all(|word| text.contains(word))
+    }
+
+    /// What of its three texts answers `words`, which are in lower case: the
+    /// ranges of each that hold a word, in the order typed and merged where
+    /// they meet. Kept for nothing: it is asked for a row the screen paints.
+    fn matches(&self, words: &[&str]) -> Matches {
+        Matches::of(
+            [
+                Folded::of(&self.name),
+                Folded::of(&self.about),
+                Folded::of(&self.aside),
+            ],
+            words,
+        )
+    }
+}
+
+/// What a row answers of the query: for each text it draws, the byte ranges of
+/// it that hold a word, in the order typed and merged where they meet. A text
+/// the query does not touch has none.
+#[derive(Debug, Default)]
+struct Matches {
+    name: Vec<Range<usize>>,
+    about: Vec<Range<usize>>,
+    aside: Vec<Range<usize>>,
+}
+
+impl Matches {
+    /// The ranges of `folded`, one text of a row each, that hold a word of
+    /// `words`.
+    fn of(folded: [Folded; 3], words: &[&str]) -> Self {
+        let [name, about, aside] = folded;
+
+        Self {
+            name: held(&name, words),
+            about: held(&about, words),
+            aside: held(&aside, words),
+        }
+    }
+}
+
+/// The ranges of `folded` that hold a word of `words`, merged where one meets
+/// the next.
+fn held(folded: &Folded, words: &[&str]) -> Vec<Range<usize>> {
+    let ranges = (words.iter().copied())
+        .flat_map(|word| folded.find(word))
+        .collect();
+
+    merged(ranges)
+}
+
+/// `ranges` in the order they were found, joined where one meets the next: a
+/// word typed over another is one stretch of paint, never two.
+fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| (range.start, range.end));
+
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+
+    merged
+}
+
+/// A text in lower case, and where each of its characters stood in the text
+/// it was read from: what a match of the folded text needs to paint the
+/// original, whatever its case, and whatever characters case folding made of
+/// it.
+struct Folded {
+    text: String,
+    /// For each byte of `text`, the bytes of the text read that its character
+    /// covers.
+    at: Vec<Range<usize>>,
+}
+
+impl Folded {
+    fn of(text: &str) -> Self {
+        let mut at = Vec::with_capacity(text.len());
+
+        // A character's own lower case says how much of the folded text it
+        // takes. The whole text is folded whole all the same, since a
+        // character's lower case may turn on the one beside it — a Greek sigma
+        // is a final one at the end of a word — and the two agree in length.
+        for (start, ch) in text.char_indices() {
+            let held = start..start + ch.len_utf8();
+            let to = at.len() + (ch.to_lowercase()).map(char::len_utf8).sum::<usize>();
+
+            at.resize(to, held);
+        }
+
+        let lower = text.to_lowercase();
+        debug_assert_eq!(at.len(), lower.len());
+
+        Self { text: lower, at }
+    }
+
+    /// Where `word`, which is in lower case, stands in this text: the whole of
+    /// each character it is found in, so that a word holding half of one
+    /// paints all of it.
+    fn find<'a>(&'a self, word: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        (self.text.match_indices(word)).map(|(at, found)| {
+            let first = self.at[at].start;
+            let last = (self.at[at + found.len() - 1]).end;
+
+            first..last
+        })
     }
 }
 
@@ -92,6 +208,11 @@ pub struct Menu<T> {
     /// The items the query leaves, in the order shown, with what stands
     /// beneath a closed one left out while the list shows the tree.
     left: Vec<usize>,
+    /// What the rows on the last screen answer of the query, by their place in
+    /// `items`: worked out for the rows painted and no others, and forgotten
+    /// with the query that asked. A search lists every line of a session, and
+    /// a line no screen paints is never folded.
+    answers: BTreeMap<usize, Matches>,
     /// The chosen one's place in `left`.
     at: usize,
     /// The first of `left` on screen.
@@ -125,6 +246,7 @@ impl<T> Menu<T> {
             query: Composer::single_line(),
             items,
             left: Vec::new(),
+            answers: BTreeMap::new(),
             at: 0,
             top: 0,
             shown: 0,
@@ -495,6 +617,33 @@ impl<T> Menu<T> {
         self.top = top.min(self.at);
     }
 
+    /// Works out what the rows `drawn` of `left` answer of the query, for the
+    /// ones that have not answered it yet, and forgets the answers of the rows
+    /// no longer painted: one screenful is held, however long the list. A word
+    /// a row was kept by is always one its texts hold, so what is asked for
+    /// here is a paint, never a decision.
+    fn gather(&mut self, drawn: Range<usize>) {
+        let query = self.query.text().to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+
+        if words.is_empty() {
+            self.answers.clear();
+            return;
+        }
+
+        let painted: Vec<usize> = self.left[drawn].to_vec();
+
+        self.answers.retain(|place, _| painted.contains(place));
+        for place in painted {
+            if self.answers.contains_key(&place) {
+                continue;
+            }
+            let matches = self.items[place].matches(&words);
+
+            self.answers.insert(place, matches);
+        }
+    }
+
     /// Whether the item at `index` has children: the item right after it
     /// stands deeper than it does.
     fn has_children(&self, index: usize) -> bool {
@@ -536,6 +685,10 @@ impl<T> Menu<T> {
         let first = words.first().copied().unwrap_or_default();
 
         let (mut begins, mut holds) = (Vec::new(), Vec::new());
+        // Nothing typed paints no match, and a row a screen does not paint is
+        // never folded: what each one answers is worked out for the rows the
+        // screen that shows it paints.
+        self.answers.clear();
 
         for (index, item) in self.items.iter().enumerate() {
             if !item.holds(&words) {
@@ -710,20 +863,26 @@ impl<T> Menu<T> {
         // The list stands against the query under it: the blanks are above.
         self.item_top = room - self.shown;
 
+        // What the rows this screen paints answer of the query: the ones it
+        // paints again keep what they answered, and no row it leaves out is
+        // folded at all.
+        let last = (self.top + self.shown).min(self.left.len());
+        self.gather(self.top.min(last)..last);
+
         let mut lines = Vec::with_capacity(height);
         lines.resize_with(self.item_top, Line::default);
         let shown = self.left.iter().enumerate().skip(self.top).take(room);
+        // What nothing answers, for the rows of a list with nothing to answer:
+        // every row while nothing is typed.
+        let none = Matches::default();
+
         lines.extend(shown.map(|(at, index)| {
             let item = &self.items[*index];
             let gutter = self.gutter(*index, width, tree);
+            let mark = self.mark(*index, gutter);
+            let matches = self.answers.get(index).unwrap_or(&none);
 
-            row(
-                item,
-                &self.mark(*index, gutter),
-                at == self.at,
-                names,
-                width,
-            )
+            row(item, matches, &mark, at == self.at, names, width)
         }));
         lines.extend(indicator);
         lines.extend(notice);
@@ -736,31 +895,42 @@ impl<T> Menu<T> {
     }
 }
 
-/// The name, what it is, and at the right edge its aside. The aside
-/// gives way if too little of the description would remain. The chosen
-/// item's selection spans the whole width.
-fn row<T>(item: &Item<T>, mark: &str, chosen: bool, names: usize, width: usize) -> Line {
+/// The name, what it is, and at the right edge its aside, each painted with
+/// what of it answers the query. The aside gives way if too little of the
+/// description would remain. The chosen item's selection spans the whole
+/// width, and the match keeps showing on it.
+fn row<T>(
+    item: &Item<T>,
+    matches: &Matches,
+    mark: &str,
+    chosen: bool,
+    names: usize,
+    width: usize,
+) -> Line {
     let style = |style| if chosen { Style::Selection } else { style };
 
     // A name is one line, whatever it was taken from.
     let name = item.name.lines().next().unwrap_or_default();
-    let mut line = Line::new(style(Style::Muted), mark).on(chosen.then_some(Style::Selection));
-    line.spans.extend(Line::new(style(Style::Text), name).spans);
+    let mut line = painted(
+        Line::new(style(Style::Muted), mark).on(chosen.then_some(Style::Selection)),
+        name,
+        &matches.name,
+        style(Style::Text),
+    );
 
     // The column the about begins in.
     let mut begins = columns(&line.text());
 
     if !item.about.is_empty() {
         let gap = names.saturating_sub(begins) + 2;
-        let about = format!("{}{}", " ".repeat(gap), item.about);
 
         begins += gap;
-        line.spans
-            .extend(Line::new(style(Style::Muted), &about).spans);
+        line = line.and(style(Style::Muted), " ".repeat(gap));
+        line = painted(line, &item.about, &matches.about, style(Style::Muted));
     }
 
-    let aside = Line::new(style(Style::Muted), &item.aside);
-    let (taken, wanted) = (columns(&line.text()), columns(&aside.text()));
+    // What the aside takes at the right edge, escaped as it is drawn.
+    let (taken, wanted) = (columns(&line.text()), columns(&safe(&item.aside)));
 
     // What the line has for the name and the about, beside the aside.
     let beside = width.saturating_sub(wanted + 2);
@@ -774,7 +944,36 @@ fn row<T>(item: &Item<T>, mark: &str, chosen: bool, names: usize, width: usize) 
 
     let gap = " ".repeat(width - columns(&line.text()) - wanted);
     line = line.and(style(Style::Muted), gap);
-    line.spans.extend(aside.spans);
+    painted(line, &item.aside, &matches.aside, style(Style::Muted))
+}
+
+/// `line` with `text` after it at `style`, the ranges of `text` that answer
+/// the query in the match style: each of them, and what stands between them.
+/// A range past the text drawn paints nothing: a name is its first line,
+/// while the query searches all of it.
+fn painted(mut line: Line, text: &str, matched: &[Range<usize>], style: Style) -> Line {
+    let mut at = 0;
+
+    for range in matched {
+        let (start, end) = (
+            range.start.max(at).min(text.len()),
+            range.end.min(text.len()),
+        );
+
+        if at < start {
+            line = line.and(style, safe(&text[at..start]));
+        }
+        if start < end {
+            line = line.and(Style::Match, safe(&text[start..end]));
+        }
+
+        at = at.max(end);
+    }
+
+    if at < text.len() {
+        line = line.and(style, safe(&text[at..]));
+    }
+
     line
 }
 
@@ -794,6 +993,103 @@ fn cut(line: Line, width: usize, style: Style) -> Line {
 mod tests {
     use super::*;
     use lh_front::keys::Code;
+
+    /// A text folded is the lower case of it, character for character: what
+    /// the matcher reads is what the one string it used to read was.
+    #[test]
+    fn a_text_folded_is_the_lower_case_of_it() {
+        for text in [
+            "model settings",
+            "İstanbul",
+            "ΑΣ ΣΟΦΟΣ",
+            "ǅungla",
+            "ẞ",
+            "Ō模型",
+        ] {
+            assert_eq!(Folded::of(text).text, text.to_lowercase(), "{text}");
+        }
+    }
+
+    /// An item is kept exactly as the three of its texts read as one string
+    /// kept it: the ranges say what of it answered, never whether it did.
+    #[test]
+    fn an_item_is_kept_exactly_as_its_three_texts_as_one_were() {
+        let items = [
+            ("model settings", "the effort", "ctrl+m"),
+            ("İstanbul", "", ""),
+            ("模型", "a b", ""),
+            ("ΑΣ", "", ""),
+            ("", "", "ctrl+c"),
+        ];
+        let queries = [
+            "mo se", "MO", "i", "İ", "型", "effort", "m", "zz", "", "ctrl", "b a", "ς", "σ",
+        ];
+
+        for (name, about, aside) in items {
+            let item = Item {
+                name: name.into(),
+                about: about.into(),
+                aside: aside.into(),
+                depth: 0,
+                value: (),
+            };
+            let text = format!("{name} {about} {aside}").to_lowercase();
+
+            for query in queries {
+                let lower = query.to_lowercase();
+                let words: Vec<&str> = lower.split_whitespace().collect();
+                let held = words.iter().all(|word| text.contains(word));
+
+                assert_eq!(item.holds(&words), held, "{name} / {query}");
+            }
+        }
+    }
+
+    /// Nothing typed folds nothing, and a row no screen paints is never
+    /// folded: a search lists every line of a session, and only the rows of
+    /// the screen are asked what of them to paint.
+    #[test]
+    fn only_the_rows_a_screen_paints_are_folded() {
+        let items = || {
+            let item = |name: String| Item {
+                name,
+                about: String::new(),
+                aside: String::new(),
+                depth: 0,
+                value: (),
+            };
+
+            (0..40).map(|at| item(format!("line {at}"))).collect()
+        };
+        let shows = |menu: &mut Menu<()>| {
+            let (lines, _) = menu.screen(40, 10, None);
+
+            (lines.iter()).any(|line| (line.spans.iter()).any(|span| span.style == Style::Match))
+        };
+
+        // Nothing typed: the list is all forty rows, none of them is folded,
+        // and none of them answers anything.
+        let mut plain = Menu::new("search", items());
+        assert!(plain.answers.is_empty(), "nothing typed folds nothing");
+        assert!(!shows(&mut plain));
+        assert!(plain.answers.is_empty());
+
+        // Typed: the filter folds nothing, and every row holds the word. The
+        // screen asks, and the rows it paints are the only ones folded.
+        let mut menu = Menu::new("search", items()).typed("line");
+        assert!(menu.answers.is_empty(), "a filter keeps, a screen paints");
+        assert!(shows(&mut menu));
+        assert!(menu.shown > 0 && menu.shown < 40);
+        assert_eq!(menu.answers.len(), menu.shown, "one screenful, no more");
+
+        // Scrolled, the rows it paints now are folded, and the ones it left
+        // behind are forgotten: one screenful, however long the list.
+        for _ in 0..10 {
+            menu.step(Way::Back);
+        }
+        assert!(shows(&mut menu));
+        assert_eq!(menu.answers.len(), menu.shown);
+    }
 
     #[test]
     fn clicking_single_line_and_multiline_menu_queries_moves_the_caret() {

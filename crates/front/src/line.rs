@@ -43,6 +43,9 @@ pub enum Style {
     /// Where the person is: the block or the menu row under the cursor, and
     /// a floating piece such as the way back from a scroll.
     Selection,
+    /// The parts of a text that answer what was typed: why a row of a menu
+    /// is one of the rows.
+    Match,
     /// The words of a header work is still going in leaves behind while the
     /// shine sweeps over them: its base, an edge either side of its crown,
     /// and the crown.
@@ -53,7 +56,7 @@ pub enum Style {
 
 impl Style {
     /// The roles a theme names, each with its name there.
-    pub const ROLES: [(Self, &'static str); 18] = [
+    pub const ROLES: [(Self, &'static str); 19] = [
         (Self::Text, "text"),
         (Self::Prompt, "prompt"),
         (Self::Paper, "paper"),
@@ -69,6 +72,7 @@ impl Style {
         (Self::Notice, "notice"),
         (Self::Fault, "fault"),
         (Self::Selection, "selection"),
+        (Self::Match, "match"),
         (Self::ShineBase, "shine_base"),
         (Self::ShineEdge, "shine_edge"),
         (Self::ShineCore, "shine_core"),

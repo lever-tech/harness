@@ -2,6 +2,7 @@
 // filter that narrows them, the best match nearest the filter. The draft is
 // hidden while it is open and is there again, as it was, when it closes.
 
+import { answers, holds, painted, words } from './marks.mjs';
 import { NARROW, STATE_WORDS, setText } from './sidebar.mjs';
 
 /**
@@ -70,6 +71,15 @@ function choiceWords(label) {
  *  the page draws while the row is under the pointer or the caret. */
 function item(name, act, { now = '', about = '', key = '', state = '', preview = null } = {}) {
   return { name, now, about, key, state, preview, act };
+}
+
+/** The texts of a row the filter reads, in the order it reads them: the four
+ *  columns, as the terminal's menus read a row's name, about and aside. */
+const FIELDS = ['name', 'now', 'about', 'key'];
+
+/** The texts of `row` the filter reads. */
+function texts(row) {
+  return FIELDS.map((field) => row[field] ?? '');
 }
 
 export class PaletteView {
@@ -661,15 +671,14 @@ export class PaletteView {
     this.handlers.onRunCommand(name, arg);
   }
 
-  /** The rows the filter leaves, in their own order. */
+  /** The rows the filter leaves, in their own order: every word typed stands
+   *  somewhere in the row, as the terminal's menus keep one. */
   filtered() {
-    const query = this.dom.paletteQuery.value.trim().toLowerCase();
+    const asked = words(this.dom.paletteQuery.value);
 
-    if (query === '') return this.rows();
+    if (asked.length === 0) return this.rows();
 
-    return this.rows().filter((row) =>
-      [row.name, row.now, row.about].join(' ').toLowerCase().includes(query),
-    );
+    return this.rows().filter((row) => holds(texts(row), asked));
   }
 
   /**
@@ -681,7 +690,13 @@ export class PaletteView {
 
     this.items = this.filtered();
 
-    const key = this.items.map((row) => `${row.name}\u0000${row.now}\u0000${row.about}\u0000${row.state}`).join('\u0001');
+    // What the rows say now includes what of them answers the query: a query
+    // that moves is a repaint, even where it leaves the same rows.
+    const asked = words(this.dom.paletteQuery.value);
+    const said = this.items.map(
+      (row) => `${row.name}\u0000${row.now}\u0000${row.about}\u0000${row.key}\u0000${row.state}`,
+    );
+    const key = [asked.join(' '), ...said].join('\u0001');
 
     // Streaming redraws the page many times a second: rows that say the same
     // keep their nodes, and the pointer over one stays over it.
@@ -712,7 +727,7 @@ export class PaletteView {
     }
 
     for (let index = this.items.length - 1; index >= 0; index -= 1) {
-      frag.append(this.row(this.items[index], index));
+      frag.append(this.row(this.items[index], index, asked));
     }
 
     this.dom.paletteList.replaceChildren(frag);
@@ -724,7 +739,7 @@ export class PaletteView {
     this.paintSelection();
   }
 
-  row(entry, index) {
+  row(entry, index, asked) {
     const li = document.createElement('li');
 
     li.className = 'palette-item';
@@ -736,11 +751,15 @@ export class PaletteView {
     // the row's own title, so a launcher line is read by resting on it.
     if (entry.about) li.title = entry.about;
 
-    for (const [cls, text] of [['name', entry.name], ['now', entry.now], ['about', entry.about], ['key', entry.key]]) {
+    // What each of the four columns answers of the query: read here, for the
+    // row this draws, and for no row the list does not draw.
+    const hits = answers(texts(entry), asked);
+
+    for (const [at, cls] of FIELDS.entries()) {
       const span = document.createElement('span');
 
       span.className = cls;
-      span.textContent = text ?? '';
+      span.append(...painted(String(entry[cls] ?? ''), hits[at]));
       li.append(span);
     }
 
