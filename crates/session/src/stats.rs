@@ -1672,15 +1672,16 @@ pub fn fmt_rate(rate: Option<f64>) -> String {
     }
 }
 
-/// How long ago, short: `6m`, `3h`, `2d`.
+/// How long ago: `45s` and `6m` under an hour, and then the two largest units
+/// there are, `3h 12m` and `2d 03h` — no figure where its parent would name
+/// it, as a turn's own time is said.
 pub fn fmt_age(ms: u64) -> String {
     let seconds = ms / 1000;
 
     match seconds {
         s if s < 60 => format!("{s}s"),
         s if s < 3_600 => format!("{}m", s / 60),
-        s if s < 86_400 => format!("{}h", s / 3_600),
-        s => format!("{}d", s / 86_400),
+        s => lh_core::time::span(s, true),
     }
 }
 
@@ -1701,6 +1702,26 @@ mod tests {
 
     /// A clock the tests hold still: no test reads the wall.
     const NOW: u64 = 1_800_000_000_000;
+
+    /// How long ago, in the two largest units past an hour, and one unit
+    /// under it: a cache read three hours ago is `3h 12m`, never `192m`.
+    #[test]
+    fn an_age_past_an_hour_is_hours_and_minutes() {
+        for (ms, text) in [
+            (0, "0s"),
+            (45_000, "45s"),
+            (59_999, "59s"),
+            (60_000, "1m"),
+            (3_599_000, "59m"),
+            (3_600_000, "1h 00m"),
+            (3 * 3_600_000 + 12 * 60_000 + 30_000, "3h 12m"),
+            (86_399_000, "23h 59m"),
+            (86_400_000, "1d 00h"),
+            (2 * 86_400_000 + 3 * 3_600_000 + 59 * 60_000, "2d 03h"),
+        ] {
+            assert_eq!(fmt_age(ms), text, "{ms} ms");
+        }
+    }
 
     /// A latency past a minute is minutes and seconds: whether a reply came
     /// is never a figure in the hundreds of seconds.
