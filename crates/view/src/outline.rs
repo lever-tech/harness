@@ -214,10 +214,6 @@ enum Scroll<K> {
     Top(usize),
 }
 
-/// Snapshot of an outline's scroll position for temporary viewport probes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScrollState<K>(Scroll<K>);
-
 struct Lines<L> {
     stamp: u64,
     width: usize,
@@ -255,21 +251,6 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// Discard content caches; the next lay refreshes lines, retaining folds and scroll.
     pub fn invalidate_lines(&mut self) {
         self.lines.clear();
-    }
-
-    /// Update the viewport height without re-laying the cached rows.
-    pub fn set_height(&mut self, height: usize) {
-        self.height = height;
-    }
-
-    /// Capture the current scroll anchor so a tentative viewport change can roll back.
-    pub fn scroll_state(&self) -> ScrollState<K> {
-        ScrollState(self.scroll)
-    }
-
-    /// Restore a scroll anchor captured by [`Self::scroll_state`].
-    pub fn restore_scroll(&mut self, state: ScrollState<K>) {
-        self.scroll = state.0;
     }
 
     /// Retire a provisional block. Its successor, if any, takes its place
