@@ -101,6 +101,13 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/views/composer.mjs"),
     ),
     (
+        // What a query marks in the words of a row: the palette's and the
+        // mentions' one matcher.
+        "/views/marks.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/views/marks.mjs"),
+    ),
+    (
         "/views/palette.mjs",
         "text/javascript; charset=utf-8",
         include_bytes!("../../../../web/site/views/palette.mjs"),

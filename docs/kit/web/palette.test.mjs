@@ -9,6 +9,7 @@ import { test } from 'node:test';
 globalThis.matchMedia = () => ({ matches: false });
 
 const { PaletteView } = await import('../../../crates/web/site/views/palette.mjs');
+const { answers, hits } = await import('../../../crates/web/site/views/marks.mjs');
 
 const COMMANDS = [
   ['zoom', 'how much of the log shows'],
@@ -49,6 +50,16 @@ function view(state, handlers = {}, commands = COMMANDS) {
 }
 
 const names = (rows) => rows.map((row) => row.name);
+
+/** The palette listing its commands under `query`, drawn nowhere. */
+function filtering(state, query, handlers = {}) {
+  const palette = view(state, handlers);
+
+  palette.mode = 'commands';
+  palette.dom = { paletteQuery: { value: query } };
+
+  return palette;
+}
 
 const SESSION = {
   connection: 'online',
@@ -157,4 +168,46 @@ test('the chip opens the one setting it holds, and the list where it holds more'
   };
   many.openSettings();
   assert.deepEqual(opened, { ask: null, mode: 'settings' }, 'two settings are a list');
+});
+
+test('a row answers the query whatever the case of either, in any script', () => {
+  assert.deepEqual(hits('model settings', 'se'), [[6, 8]]);
+  assert.deepEqual(hits('Model Settings', 'SE'), [[6, 8]], 'the range is the text\'s own, not the folded one');
+  assert.deepEqual(hits('模型 Settings', '型'), [[1, 2]], 'a character of another script answers where it stands');
+  assert.deepEqual(hits('模型 Settings', 'ttings'), [[5, 11]]);
+  assert.deepEqual(hits('İstanbul', 'i'), [[0, 1]], 'a character whose lower case is two units is painted whole');
+  assert.deepEqual(hits('👨‍👩 settings', 'settings'), [[6, 14]], 'a character of two units moves no range past it');
+  assert.deepEqual(hits('ΑΣ', 'ς'), [[1, 2]], 'a lower case that turns on the character beside it still answers');
+  assert.deepEqual(hits('aaaa', 'aa'), [[0, 4]], 'two finds that meet are one stretch of paint');
+  assert.deepEqual(hits('model', 'zz'), [], 'a query the text does not hold answers nothing');
+  assert.deepEqual(hits('model', ''), [], 'nothing typed answers nothing');
+});
+
+test('the texts a row is matched by are read as the one line the filter reads', () => {
+  const row = ['model', 'settings', 'the effort'];
+
+  assert.deepEqual(answers(row, 'settings'), [[], [[0, 8]], []], 'a word of one text answers in that text alone');
+  assert.deepEqual(answers(row, 'model settings'), [[[0, 5]], [[0, 8]], []],
+    'a query that runs from one text into the next is cut where the two meet');
+  assert.deepEqual(answers(row, 'l se'), [[[4, 5]], [[0, 2]], []],
+    'the space between them answers nothing of its own');
+});
+
+test('a row the filter keeps says what of it answers the query', () => {
+  const rows = filtering({ ...SESSION }, 'eff').filtered();
+
+  assert.deepEqual(names(rows), ['effort'], 'one row answers it, in its name and in its about');
+  assert.deepEqual(rows[0].hit, { name: [[0, 3]], now: [], about: [[11, 14]] });
+
+  const zoom = filtering({ ...SESSION }, 'log').filtered().find((row) => row.name === 'zoom');
+
+  assert.deepEqual(zoom.hit, { name: [], now: [], about: [[16, 19]] }, 'a row kept by its about answers there');
+  assert.deepEqual(filtering({ ...SESSION }, 'zz').filtered(), [], 'a row that answers nothing is no row');
+});
+
+test('nothing typed paints nothing', () => {
+  const rows = filtering({ ...SESSION }, '').filtered();
+
+  assert.ok(rows.length > 0);
+  assert.ok(rows.every((row) => row.hit === undefined), 'a row is painted as it stands while nothing is typed');
 });
