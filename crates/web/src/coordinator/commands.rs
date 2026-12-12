@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{CHOICES_MOST, Connection, Coordinator};
+use super::{CHOICES_MOST, Connection, Coordinator, notice::Severity};
 use crate::state::Ask;
 use lh_core::{conversation::PROMPT_LIMIT, model::Effort, record::Switch, text::prefix};
 use lh_session::{
@@ -131,7 +131,7 @@ impl Coordinator {
             .iter()
             .find(|command| offered(command) && command.name == name)
         else {
-            self.notice = Some(format!("there is no command {name}"));
+            self.tell_problem(format!("there is no command {name}"));
             return;
         };
         // With no session shown, a profile, an effort and where its shells
@@ -147,7 +147,7 @@ impl Coordinator {
         }
         let global = matches!(command.action, Action::Before | Action::Zoom);
         let Some(session) = self.selected.clone().or_else(|| global.then(String::new)) else {
-            self.notice = Some(format!("{name}: no session is open"));
+            self.tell_problem(format!("{name}: no session is open"));
             return;
         };
         let glance = &self.current_mirror().glance;
@@ -155,11 +155,11 @@ impl Coordinator {
         match (command.action, arg) {
             (Action::Stop, _) => match self.stop_token() {
                 Some(token) => self.stop(&session, &token),
-                None => self.notice = Some("nothing runs to stop".into()),
+                None => self.tell_problem("nothing runs to stop"),
             },
             (Action::Warm, _) => {
                 if self.warming_tag.is_some() {
-                    self.notice = Some("already warming".into());
+                    self.tell("already warming");
                     return;
                 }
                 self.warming_tag = self.tagged("warmed", |tag| Up::Warm { tag, session });
@@ -233,7 +233,7 @@ impl Coordinator {
                     };
                     self.set(session, change);
                 }
-                None => self.notice = Some(format!("there is no effort {label}")),
+                None => self.tell_problem(format!("there is no effort {label}")),
             },
 
             // Every point of the session's timeline is a point to go back
@@ -263,7 +263,7 @@ impl Coordinator {
                     rows.insert(0, (format!("earlier… · {before}"), EARLIER.to_owned()));
                 }
                 if rows.is_empty() {
-                    self.notice = Some("there is no prompt to go back to yet".into());
+                    self.tell("there is no prompt to go back to yet");
                     return;
                 }
 
@@ -280,7 +280,7 @@ impl Coordinator {
                 let to = point.strip_suffix('!').unwrap_or(&point);
                 let to = to.rsplit_once(':').filter(|(of, _)| *of == session);
                 let Some(to) = to.and_then(|(_, to)| to.parse::<Seq>().ok()) else {
-                    self.notice = Some("not rewound: that is no point of the session shown".into());
+                    self.tell_problem("not rewound: that is no point of the session shown");
                     return;
                 };
 
@@ -294,13 +294,15 @@ impl Coordinator {
                     match point_at(timeline, to) {
                         Ok(at) => timeline.points()[at].prompt().map(str::to_owned),
                         Err(why) => {
-                            self.notice = Some(why.into());
+                            let (severity, words) = why.said();
+
+                            self.tell_as(severity, words.into());
                             return;
                         }
                     }
                 };
                 if self.current_mirror().status.is_some() {
-                    self.notice = Some("a turn runs: go back when it ends".into());
+                    self.tell("a turn runs: go back when it ends");
                     return;
                 }
 
@@ -319,7 +321,7 @@ impl Coordinator {
                 // person's again once the session went back, and no earlier:
                 // nothing of it goes into the draft before the record says so.
                 self.rewinding = Some((tag, session, to, draft));
-                self.notice = Some(GOING_BACK.into());
+                self.tell(GOING_BACK);
             }
 
             (Action::Switch(tool), None) => {
@@ -364,7 +366,7 @@ impl Coordinator {
 
             (Action::Fork, _) => {
                 if self.creating.is_some() {
-                    self.notice = Some("a session is already being made".into());
+                    self.tell_problem("a session is already being made");
                     return;
                 }
                 self.creating = self.tagged("forked", |tag| Up::Fork { tag, session });
@@ -383,7 +385,7 @@ impl Coordinator {
             (Action::Zoom, _) => {
                 self.zoom = self.zoom.next();
                 self.blocks_dirty = true;
-                self.notice = Some(format!(
+                self.tell(format!(
                     "zoom: {} ({})",
                     self.zoom.name(),
                     self.zoom.about()
@@ -452,7 +454,7 @@ impl Coordinator {
             }
             (Action::Profile, Some(profile)) => {
                 let Some(offer) = self.profiles.iter().find(|offer| offer.name == profile) else {
-                    self.notice = Some(format!("there is no profile {profile}"));
+                    self.tell_problem(format!("there is no profile {profile}"));
                     return;
                 };
                 let allowed = efforts(offer);
@@ -492,7 +494,7 @@ impl Coordinator {
                 };
                 let effort = Effort::parse(&label).filter(|effort| efforts(offer).contains(effort));
                 let Some(effort) = effort else {
-                    self.notice = Some(format!("{} takes no effort {label}", offer.name));
+                    self.tell_problem(format!("{} takes no effort {label}", offer.name));
                     return;
                 };
                 let default = offer.effort.unwrap_or(Effort::Default);
@@ -521,7 +523,7 @@ impl Coordinator {
                 };
 
                 self.fresh.shells.insert(launch.name, target.clone());
-                self.notice = Some("the next session starts there".into());
+                self.tell("the next session starts there");
             }
             _ => {}
         }
@@ -535,12 +537,12 @@ impl Coordinator {
             .fresh_profile()
             .map(|offer| (offer.name.clone(), offer.shells.clone()));
         let Some((profile, shells)) = read else {
-            self.notice = Some("not held: the profiles are not read yet".into());
+            self.tell_problem("not held: the profiles are not read yet");
 
             return Vec::new();
         };
         if shells.is_empty() {
-            self.notice = Some(format!("{profile} has no shell"));
+            self.tell_problem(format!("{profile} has no shell"));
         }
 
         shells
@@ -564,7 +566,7 @@ impl Coordinator {
     ) {
         choices.truncate(CHOICES_MOST);
         if text.is_none() && choices.is_empty() {
-            self.notice = Some(format!("{}: there is nothing to choose", command.name));
+            self.tell_problem(format!("{}: there is nothing to choose", command.name));
             return;
         }
         self.ask = Some(Ask {
@@ -584,7 +586,7 @@ impl Coordinator {
             .iter()
             .find(|command| command.action == Action::Timeline)
         else {
-            self.notice = Some("not rewound: there is no timeline command".into());
+            self.tell_problem("not rewound: there is no timeline command");
             return;
         };
         let what = match text {
@@ -616,7 +618,7 @@ impl Coordinator {
             && deferred
             && defers
         {
-            self.notice = Some("taken on the next request".into());
+            self.tell("taken on the next request");
         }
     }
 
@@ -631,7 +633,7 @@ impl Coordinator {
             return self.not_answered(command);
         }
         if lh_view::effective_shells(self.current_mirror()).is_empty() {
-            self.notice = Some(lh_view::settings::NO_SHELL.into());
+            self.tell(lh_view::settings::NO_SHELL);
             return;
         }
 
@@ -642,7 +644,7 @@ impl Coordinator {
     /// it runs or where: waiting is the person's, and the ask would open on
     /// a shell that only looks absent.
     fn not_answered(&mut self, command: &Command) {
-        self.notice = Some(format!(
+        self.tell_problem(format!(
             "{}: the session has not answered yet",
             command.name
         ));
@@ -671,7 +673,7 @@ impl Coordinator {
         let shells = lh_view::effective_shells(self.current_mirror());
         let names = (shells.iter()).map(|shell| shell.name.as_str());
         let Some(launch) = lh_view::settings::launch(names, text) else {
-            self.notice = Some(lh_view::settings::NO_SHELL.into());
+            self.tell(lh_view::settings::NO_SHELL);
             return;
         };
         if launch.words.is_empty() {
@@ -690,7 +692,7 @@ impl Coordinator {
     fn compact(&mut self, session: String, focus: String) {
         let focus = Some(focus.trim().to_owned()).filter(|text| !text.is_empty());
         if focus.as_ref().is_some_and(|text| text.len() > PROMPT_LIMIT) {
-            self.notice = Some("not compacted: the focus is longer than a prompt may be".into());
+            self.tell_problem("not compacted: the focus is longer than a prompt may be");
             return;
         }
         let runtime = &self.current_mirror().runtime;
@@ -704,21 +706,21 @@ impl Coordinator {
             .is_some()
             && defers
         {
-            self.notice = Some("compacts on the next request".into());
+            self.tell("compacts on the next request");
         }
     }
 
     /// Takes the latest queued prompt back into the draft.
     fn withdraw(&mut self, session: String) {
         if self.connection != Connection::Online {
-            self.notice = Some("not withdrawn: there is no connection".into());
+            self.tell_problem("not withdrawn: there is no connection");
             return;
         }
         let Some(hot) = self.mirrors.get_mut(&session) else {
             return;
         };
         let Some(last) = hot.mirror.glance.queue.last() else {
-            self.notice = Some("there is no queued prompt to withdraw".into());
+            self.tell("there is no queued prompt to withdraw");
             return;
         };
         let id = last.id;
@@ -756,8 +758,30 @@ fn cut(text: &str, most: usize) -> String {
 /// prompt sent where a branch ended takes that end's row rather than standing
 /// beside it — and the walk is what keeps a jump open where one was written
 /// that did.
-pub(super) fn point_at(timeline: &Timeline, to: Seq) -> Result<usize, &'static str> {
-    let mut why = "not rewound: that is no point of the session shown";
+/// Why a point of the timeline is not one to go back to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unplaced {
+    /// The conversation stands there already: going back changes nothing.
+    Here,
+    /// The session holds no such point, or the window cannot place it.
+    Unknown,
+}
+
+impl Unplaced {
+    /// How this refusal reads, and what it says of itself.
+    pub(super) fn said(&self) -> (Severity, &'static str) {
+        match self {
+            Self::Here => (Severity::Info, "already here"),
+            Self::Unknown => (
+                Severity::Problem,
+                "not rewound: that is no point of the session shown",
+            ),
+        }
+    }
+}
+
+pub(super) fn point_at(timeline: &Timeline, to: Seq) -> Result<usize, Unplaced> {
+    let mut why = Unplaced::Unknown;
 
     for (at, point) in timeline.points().iter().enumerate() {
         if point.to != to {
@@ -771,7 +795,7 @@ pub(super) fn point_at(timeline: &Timeline, to: Seq) -> Result<usize, &'static s
         // The point the conversation is on changes nothing, and neither does
         // the one on the way to it.
         if timeline.here(at) || timeline.tip() == Some(at) {
-            why = "already here";
+            why = Unplaced::Here;
             continue;
         }
 

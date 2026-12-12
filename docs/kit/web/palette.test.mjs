@@ -243,3 +243,64 @@ test('nothing typed keeps every row as it stands', () => {
   assert.deepEqual(names(rows.filter((row) => row.key === 'ctrl+b')), ['fold sidebar']);
   assert.deepEqual(names(rows), names(view({ ...SESSION }).rows()), 'the list is the one the palette opens on');
 });
+
+test('the log is offered where something was said, and not where nothing was', () => {
+  const notice = { text: 'cache warmed', severity: 'info', id: 1 };
+  const said = names(view({ ...SESSION, notices: [notice] }).commandRows());
+  const quiet = names(view({ ...SESSION, notices: [] }).commandRows());
+
+  assert.ok(said.includes('notices'), 'a branch of no rows is no branch');
+  assert.ok(!quiet.includes('notices'));
+  assert.ok(!names(view({ ...SESSION }).commandRows()).includes('notices'),
+    'a state that says nothing of a log offers none');
+});
+
+test('the notices are listed as they were said, the latest first, and as they read', () => {
+  const notices = [
+    { text: 'going back…', severity: 'info', id: 1, at: '09:15:02' },
+    { text: 'not sent: the session is gone', severity: 'problem', id: 2, at: '09:15:07' },
+  ];
+  const palette = view({ ...SESSION, notices });
+
+  palette.mode = 'notices';
+
+  const rows = palette.rows();
+
+  assert.deepEqual(names(rows), ['not sent: the session is gone', 'going back…']);
+  assert.deepEqual(rows.map((row) => row.severity), ['problem', 'info']);
+  assert.deepEqual(rows.map((row) => row.now), ['09:15:07', '09:15:02'],
+    'the column says when, as the terminal\'s help says it');
+  assert.equal(rows[0].act, null, 'a word that was said is no control');
+});
+
+test('a row of the log is read where the caret is on it, and nothing runs', () => {
+  const palette = view({
+    ...SESSION,
+    notices: [{ text: 'cache warmed', severity: 'info', id: 1, at: '09:15:02' }],
+  });
+
+  palette.mode = 'notices';
+  palette.items = palette.rows();
+  palette.selected = 0;
+
+  const chosen = () => palette.choose(palette.items[palette.selected]);
+
+  assert.doesNotThrow(chosen, 'return on a row that is no control runs nothing');
+  assert.equal(palette.mode, 'notices', 'and the list it was reading stays open');
+});
+
+test('the twenty the log keeps are all listed', () => {
+  const notices = Array.from(
+    { length: 20 },
+    (_, at) => ({ text: `said ${at}`, severity: 'info', id: at + 1, at: '09:15:02' }),
+  );
+  const palette = view({ ...SESSION, notices });
+
+  palette.mode = 'notices';
+
+  const rows = palette.rows();
+
+  assert.equal(rows.length, 20, 'every one the coordinator bounds is read');
+  assert.equal(rows[0].name, 'said 19', 'the newest is nearest the filter');
+  assert.equal(rows[19].name, 'said 0');
+});

@@ -23,7 +23,7 @@ impl Coordinator {
     /// ask for the list.
     pub(super) fn connect(&mut self, client: &str, utc_offset_seconds: i32, wall_ms: Option<u64>) {
         if !valid_client(client) {
-            self.notice = Some("a page's name is sixteen hex digits, not all zero".into());
+            self.tell_problem("a page's name is sixteen hex digits, not all zero");
             return;
         }
         let fresh = self.client.as_deref() != Some(client);
@@ -122,20 +122,17 @@ impl Coordinator {
         }
 
         if had_answered {
-            self.notice =
-                Some("the connection went while the answer was sent: it may have arrived".into());
+            self.tell_problem("the connection went while the answer was sent: it may have arrived");
         }
         self.settle();
 
         if self.stopping {
             self.stopping = false;
-            self.notice =
-                Some("the connection went while the stop was sent: it may be taken".into());
+            self.tell_problem("the connection went while the stop was sent: it may be taken");
         }
         if self.creating.take().is_some() {
-            self.notice = Some(
-                "the connection went while a session was being made: the draft may not have opened"
-                    .into(),
+            self.tell_problem(
+                "the connection went while a session was being made: the draft may not have opened",
             );
         }
     }
@@ -152,7 +149,7 @@ impl Coordinator {
         };
 
         if let Hello::Else(version) = self.hello {
-            self.notice = Some(format!(
+            self.tell_problem(format!(
                 "this page speaks version {VERSION} and the owner speaks {version}"
             ));
         }
@@ -242,7 +239,7 @@ impl Coordinator {
             self.selected = None;
             self.stopping = false;
             self.blocks_dirty = true;
-            self.notice = Some(format!("the session on screen {how}"));
+            self.tell(format!("the session on screen {how}"));
         }
 
         if let Some(pending) = removed.and_then(|mut hot| hot.mirror.take_pending()) {
@@ -252,7 +249,7 @@ impl Coordinator {
         // A file of this session's, arriving or held, has no prompt to be
         // sent with now: it was not sent, and it is no longer this page's.
         if self.tray.clear_session(id) {
-            self.notice = Some("not sent: the session is gone".into());
+            self.tell_problem("not sent: the session is gone");
         }
     }
 
@@ -265,14 +262,14 @@ impl Coordinator {
             // One kept prompt is what the state carries: until the person
             // clears it, the second one stays in the air, uncertain.
             pending.uncertain = true;
-            self.notice = Some(format!(
+            self.tell_problem(format!(
                 "the prompt to {session} cannot be confirmed: clear the held prompt to send another"
             ));
             self.stranded = Some((session, pending));
             return;
         }
 
-        self.notice = Some(format!(
+        self.tell_problem(format!(
             "the prompt to {session} may have arrived: the session {how}"
         ));
         self.recovered = Some(Recovered {
@@ -324,7 +321,7 @@ impl Coordinator {
     pub(super) fn on_uploaded(&mut self, tag: u64, session: String, file: Uploaded) {
         if !self.briefs.contains_key(&session) {
             if self.tray.cancel_upload(tag).is_some() {
-                self.notice = Some("not sent: the session is gone".into());
+                self.tell_problem("not sent: the session is gone");
             }
             return;
         }
@@ -339,7 +336,7 @@ impl Coordinator {
         // prompt of the person's is returned to the draft by it.
         if let Some(upload) = self.tray.fail_upload(tag) {
             if let Some(error) = error {
-                self.notice = Some(format!("{}: {}", upload.name, error.summary));
+                self.tell_problem(format!("{}: {}", upload.name, error.summary));
             }
 
             return;
@@ -371,7 +368,7 @@ impl Coordinator {
         {
             self.drafting.remove(&session);
             self.draft_failed.insert(session);
-            self.notice = Some(match error {
+            self.tell_problem(match error {
                 Some(error) => format!("draft not saved: {error}"),
                 None => "draft not saved".into(),
             });
@@ -387,7 +384,7 @@ impl Coordinator {
             }
             self.stranded.take_if(|(_, pending)| pending.tag == tag);
             if warming {
-                self.notice = Some("cache warmed".into());
+                self.tell("cache warmed");
             }
             return;
         };
@@ -401,7 +398,7 @@ impl Coordinator {
         self.rewinding.take_if(|(asked, _, _, _)| *asked == tag);
 
         let why = error_words(&error);
-        self.notice = Some(match making {
+        self.tell_problem(match making {
             true => format!("the session was not made: {why}"),
             false => format!("not done: {why}"),
         });

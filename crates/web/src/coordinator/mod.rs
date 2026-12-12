@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod actions;
 pub(crate) mod commands;
 mod connection;
+mod notice;
 mod render;
 mod stream;
 
@@ -199,7 +200,12 @@ pub struct Coordinator {
     roster_dirty: bool,
     blocks_dirty: bool,
     profiles_dirty: bool,
-    notice: Option<String>,
+    /// The notices said since the last answer went out.
+    notices_dirty: bool,
+    /// What the status slot says, and how it reads.
+    notice: Option<notice::Notice>,
+    /// The notices said, oldest first: what is read again on demand.
+    notices: notice::Log,
     /// One-shot attention transition notification for the next answer.
     notify: Option<String>,
     /// A prompt whose session departed while [`Self::recovered`] was already
@@ -286,6 +292,8 @@ impl Default for Coordinator {
             blocks_dirty: true,
             profiles_dirty: true,
             notice: None,
+            notices: notice::Log::default(),
+            notices_dirty: false,
             notify: None,
             stranded: None,
             recovered: None,
@@ -338,7 +346,7 @@ impl Coordinator {
                 Ok(down) => self.receive(down, rest.len()),
                 Err(_) => {
                     if self.connected && !matches!(self.hello, Hello::Else(_)) {
-                        self.notice = Some("the page could not read a line from the owner".into());
+                        self.tell_problem("the page could not read a line from the owner");
                     }
                     self.encode(Vec::new())
                 }
@@ -406,7 +414,7 @@ impl Coordinator {
                         self.now_ms = Some(now_ms);
                         self.sight(session, seq, now_ms);
                     }
-                    None => self.notice = Some("the page sent a time that is not one".into()),
+                    None => self.tell_problem("the page sent a time that is not one"),
                 }
             }
             Action::Run { name, arg } => self.run(&name, arg),

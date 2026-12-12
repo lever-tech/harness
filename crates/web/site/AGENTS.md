@@ -31,6 +31,11 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      `node --test crates/web/tests/reveal.test.mjs`.
    - `bridge.mjs`: the Wasm C-ABI (`lh_room`, `lh_take`, `lh_commands`,
      `lh_markdown` and the limits), bounded both ways.
+   - `notice.mjs`: the status slot's word for a moment, and nothing once it is
+     up. How long a word stands is the state's to say (`in_ms`) and the saying
+     is numbered, so the same words said again start their time again; the
+     page is the clock. No DOM and no clock of its own. Tested by
+     `node --test crates/web/tests/notice.test.mjs`.
    - `drafts.mjs`: what one document holds of each session while it lives —
      its draft, its caret, where it was left reading. A session's draft is the
      owner's, kept beside that session's log, so nothing here is the only copy
@@ -69,7 +74,9 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      `@`-mention picker.
    - `views/palette.mjs`: the commands and their asks in columns, in the
      composer's place — and a setting's choices drawn on the page as they are
-     walked, before any of them is taken.
+     walked, before any of them is taken. Also the log of what the status
+     slot said, the latest first, each with the second it was said in, under
+     the one row that opens it: a row of it is read, never chosen.
    - `link.mjs`: which server the page talks to and with what credential — its
      own, by cookie; another one an app named, by the bearer it paired for, kept
      per address so one app holds many servers; or one on this machine, by the

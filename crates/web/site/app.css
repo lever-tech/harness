@@ -621,6 +621,14 @@ summary > .head { user-select: text; }
 #connection, #nav-connection { color: var(--lv-fault); }
 #app[data-connection="connecting"] :is(#connection, #nav-connection) { color: var(--lv-muted); }
 #transport { color: var(--lv-muted); }
+/* The stream's own line reads as the slot's does: what did not happen there in
+   the fault, and the reconnecting it is doing in the muted line. */
+#transport[data-severity="problem"] { color: var(--lv-fault); }
+/* The slot's word for a moment: muted while it says what happened, in the
+   fault while it says what did not — and nothing at all once its time is up,
+   so what stands under it is what a person reads there. */
+#notice { color: var(--lv-muted); }
+#notice[data-severity="problem"] { color: var(--lv-fault); }
 .link { color: var(--lv-ink); text-decoration: underline; text-underline-offset: 3px; }
 .queue { font-variant-numeric: tabular-nums; }
 .queue .sq { width: var(--lv-target-sm); }
@@ -687,6 +695,10 @@ summary > .head { user-select: text; }
 
 .pick .name { color: var(--lv-body); font-size: 14px; letter-spacing: -0.006em; }
 .pick .now { color: var(--lv-body); }
+/* A word the status slot said reads as it read there: a problem in the fault,
+   anything else muted. A row the caret is on stays ink, below. */
+.pick li[data-severity="problem"] .name { color: var(--lv-fault); }
+.pick li[data-severity="info"] .name { color: var(--lv-muted); }
 .pick .key { font: 400 12px var(--lv-font-mono); letter-spacing: 0; }
 .pick li:hover { background: var(--lv-plane-hover); }
 .pick li[aria-selected="true"] { background: var(--lv-plane); }
