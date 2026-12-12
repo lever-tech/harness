@@ -6,14 +6,17 @@ use lh_core::{
     conversation::Message,
     grant::Grant,
     media::Media,
-    record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings},
+    record::{
+        Attempt, DETAIL_LIMIT, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings,
+    },
     status::Timing,
+    text,
 };
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf};
+use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 
 /// A record's ordinal in its log. The `session` record is 0.
 pub type Seq = u64;
@@ -91,6 +94,9 @@ pub enum Record {
     /// One exchange with the model, as facts: never content or a credential.
     /// A warm request writes one in no turn: it changed nothing.
     Attempt(Attempt),
+    /// Files a provider refused, and what it said: no request carries them
+    /// again, and one that would says that instead.
+    Withheld(Withheld),
     /// The decision for one call, written before the call has any effect.
     Policy(PolicyRecord),
     /// A new context made of kept and authored messages. The history keeps
@@ -153,6 +159,27 @@ pub struct Accepted {
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "InputOrigin::is_view")]
     pub origin: InputOrigin,
+}
+
+/// Files one refusal took out of every request after it.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Withheld {
+    /// The files, as the messages that carried them name them, each once.
+    pub files: Vec<Media>,
+    /// The provider's own words for the refusal, bounded as a failure's.
+    pub detail: String,
+}
+
+impl Withheld {
+    pub fn valid(&self) -> bool {
+        let digests: BTreeSet<&str> = self.files.iter().map(|file| file.sha256.as_str()).collect();
+
+        !self.files.is_empty()
+            && self.files.iter().all(Media::valid)
+            && digests.len() == self.files.len()
+            && text::valid(&self.detail, DETAIL_LIMIT)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

@@ -1,6 +1,6 @@
 //! Width-bounded leaf rendering and recorded turn facts.
 use super::{Env, calendar, table};
-use lh_core::usage::Rate;
+use lh_core::{media::Media, usage::Rate};
 use lh_front::{
     Line,
     line::{Cell, Row, RowKind, Span, Style, tokens},
@@ -9,7 +9,7 @@ use lh_front::{
     width::columns,
 };
 use lh_session::{
-    history::{Edited, End, Turn},
+    history::{Edited, End, Refused, Turn},
     record::{Done, EditKind, Outcome},
 };
 use std::sync::Arc;
@@ -373,6 +373,26 @@ pub(super) fn edit(edited: &Edited) -> String {
     };
 
     format!("{label} · {measurement}")
+}
+
+/// A withholding in one row: the files no request carries again.
+pub(super) fn withheld(refused: &Refused) -> String {
+    let labels: Vec<String> = refused.files.iter().map(Media::label).collect();
+
+    format!("withheld · {}", labels.join(", "))
+}
+
+/// Why they are withheld: what the provider said of the request they were in.
+pub(super) fn refused(refused: &Refused) -> String {
+    let carried = match refused.files.len() {
+        1 => "it",
+        _ => "them",
+    };
+
+    format!(
+        "the provider refused the request that carried {carried}: {}",
+        refused.detail
+    )
 }
 
 /// The turn's end in one line: its outcome, its recorded total, the local

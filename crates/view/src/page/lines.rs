@@ -127,6 +127,7 @@ impl<'a> Lines<'a> {
             Some(Kind::Call(_)) => "call",
             Some(Kind::Failure(_)) => "failed",
             Some(Kind::Edit(_)) => "note",
+            Some(Kind::Withheld(_)) => "withheld",
             Some(Kind::Work) => "work",
             Some(Kind::Turn(_)) | None => "",
         }
@@ -177,6 +178,14 @@ impl<'a> Lines<'a> {
                     text.push('\n');
                     text.push_str(detail);
                 }
+                text
+            }
+            Kind::Withheld(refused) => {
+                let mut text = format::withheld(refused);
+                let detail = format::refused(refused);
+
+                text.push('\n');
+                text.push_str(&detail);
                 text
             }
             Kind::Call(called) => calls::source(called),
@@ -245,6 +254,7 @@ impl<'a> Lines<'a> {
                 text
             }
             Kind::Text(said) => said.content.clone().unwrap_or_default(),
+            Kind::Withheld(refused) => format::refused(refused),
             Kind::Work | Kind::Turn(_) => String::new(),
         }
     }
@@ -271,6 +281,7 @@ impl<'a> Lines<'a> {
             Kind::Call(called) => calls::statement(called),
             Kind::Failure(tried) => failure(tried, entry.retried),
             Kind::Edit(edited) => format::edit(edited),
+            Kind::Withheld(refused) => format::withheld(refused),
             Kind::Work => entry.counts.summary(),
             _ => String::new(),
         }
@@ -469,7 +480,7 @@ impl<'a> Lines<'a> {
             Kind::Turn(_) => Vec::new(),
             // What stands for work, and a request that failed, say what
             // they were in one row of their own.
-            Kind::Failure(_) | Kind::Edit(_) | Kind::Work => {
+            Kind::Failure(_) | Kind::Edit(_) | Kind::Withheld(_) | Kind::Work => {
                 format::text(&self.statement_of(entry), Style::Muted, width, next)
             }
         }
@@ -615,6 +626,9 @@ impl Content<Key> for Lines<'_> {
             ),
             Kind::Edit(edited) => {
                 format::markdown(edited.summary().unwrap_or_default(), width, &mut next)
+            }
+            Kind::Withheld(refused) => {
+                format::text(&format::refused(refused), Style::Muted, width, &mut next)
             }
             Kind::Turn(turn) if matches!(key, Key::Footer(_)) => {
                 let End::Done(done) = &turn.end else {

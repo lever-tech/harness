@@ -6,26 +6,39 @@ use super::{
     warm::{self, cut},
 };
 use crate::{
-    record::{Outcome, Record},
+    record::{Outcome, Record, Withheld},
     retry::{self, Retries},
 };
 use lh_core::{
     compaction,
     conversation::{Message, ReasoningField, Replay, Role},
     error::{Error, Fact, Result},
+    media::Media,
     model::ModelResult,
     record::{Attempt, Failure, Purpose},
     status::{Phase, Retry},
     time::Moment,
     usage::Speed,
 };
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// What the model is told when the reply before its next request stopped
 /// before it was complete: it goes on from what it already said instead of
 /// starting over.
 const CONTINUED: &str = "Your previous reply stopped before it was complete. \
                          Continue from where it stopped, without repeating what it already contains.";
+
+/// The files a request carries, each once: two messages that carry one file
+/// carry one file.
+fn carried(messages: &[Arc<Message>]) -> Vec<Media> {
+    let mut seen = BTreeSet::new();
+    let files = messages.iter().flat_map(|message| &message.files);
+
+    files
+        .filter(|file| seen.insert(file.sha256.clone()))
+        .cloned()
+        .collect()
+}
 
 pub(super) enum RequestMode {
     Reply,
@@ -65,6 +78,8 @@ pub(super) struct Requesting {
     pub(super) call: Call,
     started: Moment,
     streamed: bool,
+    /// The files the request carried, each once: all a refusal may blame.
+    carried: Vec<Media>,
 }
 
 pub(super) struct Backoff {
@@ -136,6 +151,14 @@ impl Machine {
             }
         };
 
+        // What the request carries of a file the provider refused: nothing,
+        // and the words of what happened to it where it was.
+        let messages: Vec<Arc<Message>> = messages
+            .into_iter()
+            .map(|message| self.without(message))
+            .collect();
+        let carried = carried(&messages);
+
         self.requests += 1;
         let id = self.requests;
 
@@ -154,6 +177,7 @@ impl Machine {
             call,
             started: now.at,
             streamed: false,
+            carried,
         });
 
         let effort = match self.state.settings() {
@@ -173,6 +197,64 @@ impl Machine {
         });
 
         Ok(())
+    }
+
+    /// Writes that the provider refused `files`, and sends the request once
+    /// more without them. What goes again carries no file it refused, so a
+    /// second refusal has nothing left to blame and ends the turn as one
+    /// does.
+    fn withhold(
+        &mut self,
+        attempted: Requesting,
+        files: Vec<Media>,
+        detail: String,
+        now: Now,
+    ) -> Result<()> {
+        self.append(Record::Withheld(Withheld { files, detail }))?;
+
+        let call = Call {
+            mode: attempted.call.mode,
+            attempt: attempted.call.attempt + 1,
+            retries: attempted.call.retries,
+        };
+
+        self.request(call, now)
+    }
+
+    /// A message as a request sends it: one whose file a provider refused
+    /// sends what happened to it instead, and the rest of its files as they
+    /// were.
+    fn without(&self, message: Arc<Message>) -> Arc<Message> {
+        let said = |file: &Media| self.state.withheld(&file.sha256).cloned();
+        let refused: Vec<(Media, Arc<str>)> = message
+            .files
+            .iter()
+            .filter_map(|file| said(file).map(|said| (file.clone(), said)))
+            .collect();
+
+        if refused.is_empty() {
+            return message;
+        }
+
+        let mut content = message.content.clone().unwrap_or_default();
+        for (file, said) in &refused {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&file.withheld(said));
+        }
+        let files = message
+            .files
+            .iter()
+            .filter(|file| said(file).is_none())
+            .cloned()
+            .collect();
+
+        Arc::new(Message {
+            content: Some(content),
+            files,
+            ..(*message).clone()
+        })
     }
 
     /// Says in the conversation that the reply before it stopped short, so
@@ -468,6 +550,26 @@ impl Machine {
                 }
             }
             Purpose::Summary | Purpose::Warm => {}
+        }
+
+        // A provider that refused a request for what it carried refuses every
+        // request that carries it: the files no accepted request carried are
+        // the ones to blame, and the request goes once more without them.
+        let refused = error.name() == Error::PROVIDER_REJECTED && status == 400;
+        let suspects = match wait.is_none() && !cancelled && refused && purpose == Purpose::Reply {
+            true => self.state.unproven(&requesting.carried),
+            false => Vec::new(),
+        };
+        if !suspects.is_empty() {
+            // What a person reads of it, and what a request says where the
+            // file was: the words the failure has.
+            let failure = Failure::of::<()>(&Err(error));
+            let detail = match failure.detail {
+                Some(detail) => detail,
+                None => failure.error.unwrap_or_default(),
+            };
+
+            return self.withhold(requesting, suspects, detail, now);
         }
 
         match wait {
