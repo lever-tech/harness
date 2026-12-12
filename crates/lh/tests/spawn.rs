@@ -28,7 +28,7 @@ use std::{
     io::Read as _,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -613,15 +613,6 @@ fn fd_worker(dir: &Path) -> Command {
     command
 }
 
-/// A panic or timeout still kills and reaps the bootstrap/exec'd binary.
-struct FdChild(Child);
-impl Drop for FdChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// Files avoid pipe-reader threads or unbounded EOF waits on a leaked socket.
 /// Output and waits are bounded; RAII cleans up even on an assertion failure.
 fn fd_output(dir: &Path, command: &mut Command) -> Output {
@@ -630,10 +621,11 @@ fn fd_output(dir: &Path, command: &mut Command) -> Output {
         .stdin(Stdio::from(File::open(dir.join("stdin")).unwrap()))
         .stdout(Stdio::from(File::create(dir.join("stdout")).unwrap()))
         .stderr(Stdio::from(File::create(dir.join("stderr")).unwrap()));
-    let mut child = FdChild(command.spawn().unwrap());
-    let exited = lh_testkit::until(|| child.0.try_wait().unwrap().is_some());
+    // A panic or timeout still kills and reaps the bootstrap/exec'd binary.
+    let mut child = lh_testkit::spawn(command).unwrap();
+    let exited = lh_testkit::until(|| child.try_wait().unwrap().is_some());
     assert!(exited, "FD fixture child timed out");
-    let status = child.0.wait().unwrap();
+    let status = child.wait().unwrap();
     let read = |name| {
         let mut bytes = Vec::new();
         File::open(dir.join(name))

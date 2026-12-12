@@ -1,3 +1,92 @@
+/// The one way a test starts a program: `command` spawned so that the process
+/// ends with the test however the test ends, handed back as the [`Child`] the
+/// test owns.
+///
+/// The cleanup a test writes runs for a test that returns and for one that
+/// panics, and for nothing else: a run given `SIGKILL`, an abort, an
+/// interrupt reaches no line of test code at all. So the kernel is told
+/// before the program runs — `PR_SET_PDEATHSIG` with `SIGKILL` — and a run
+/// that ends without reaching one line of test code still takes every process
+/// it started with it. The signal follows the thread that forked, which for a
+/// test is the thread libtest runs it on; a test that starts a program from a
+/// thread of its own keeps that thread for as long as the program is its.
+///
+/// `--test-threads=1` runs a test on the thread that started the run, so a
+/// panic there ends the test and not the thread: [`Child`]'s own end covers
+/// that, as it covers every path where a test lets the handle go before the
+/// program is done. macOS has no such signal, and there the guard alone ends
+/// a child a test dropped: a helper that must end itself when it is told its
+/// parent is gone uses [`die_with_parent`].
+pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = process::id() as libc::pid_t;
+        let hook = move || {
+            // SAFETY: between the fork and the exec this calls two things that
+            // take numbers, read no memory of their own and take no lock.
+            unsafe {
+                if prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The process that forked may have gone before the kernel was
+                // told, which leaves this child in a stranger's keeping.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: the hook does only what may run between fork and exec.
+        unsafe { command.pre_exec(hook) };
+    }
+    command.spawn().map(|child| Child(Some(child)))
+}
+/// The parent-death signal, as `linux/prctl.h` numbers it.
+#[cfg(target_os = "linux")]
+const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// The C library's own `prctl`, which the `libc` crate leaves out here:
+    /// the operation this crate asks for takes plain numbers.
+    fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+}
+
+/// The process a test started: [`spawn`]'s handle, ended with the test. The
+/// kernel ends it when the thread that forked it goes; this one ends it when
+/// the test lets the handle go, which is the path a test takes where libtest
+/// runs it on the thread that started the run. A child the test already ended
+/// is reaped here, so a test leaves no process in the table.
+pub struct Child(Option<process::Child>);
+impl Child {
+    /// The process waited for, as the program's whole output.
+    pub fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.0.take().unwrap().wait_with_output()
+    }
+}
+impl std::ops::Deref for Child {
+    type Target = process::Child;
+    fn deref(&self) -> &process::Child {
+        self.0.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for Child {
+    fn deref_mut(&mut self) -> &mut process::Child {
+        self.0.as_mut().unwrap()
+    }
+}
+impl Drop for Child {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        // A child that already left answers both with an error, and the wait
+        // reaps the one that did not.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 /// The command of a fake MCP server: this test binary again, running only
 /// the test `test`, which calls [`mcp_server`]. It logs each line it reads
 /// to `log`, moves the test clock in `clock`, answers `initialize` with

@@ -312,12 +312,12 @@ fn config_help_is_quiet_when_its_reader_closes_after_the_first_line() {
         unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) },
         4096
     );
-    let mut child = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root.path())
+    let mut command = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root.path());
+    command
         .args(["config", "help"])
         .stdout(Stdio::from(OwnedFd::from(writer)))
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let mut child = lh_testkit::spawn(&mut command).unwrap();
     let first = lh_testkit::joined(std::thread::spawn(move || {
         let mut line = [0; b"# Configuring lh\n".len()];
         stdout.read_exact(&mut line).unwrap();
