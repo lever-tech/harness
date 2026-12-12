@@ -531,6 +531,29 @@ fn trimmed_block(text: &str) -> &str {
 /// from four it opens an indented code block instead.
 const CODE_COLUMNS: usize = 4;
 
+/// The column a tab advances to, counted from the one before it.
+const TAB_COLUMNS: usize = 4;
+
+/// How many columns `text` is indented by: the whitespace its first line starts
+/// with, a character a column, but a tab advancing to the next tab stop, which
+/// is how markdown reads one. A tab is no single character, so three spaces and
+/// a tab are four columns and open a code block as four spaces there do.
+fn indent_columns(text: &str) -> usize {
+    let mut column = 0;
+
+    for ch in text.chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        column = match ch {
+            '\t' => (column / TAB_COLUMNS + 1) * TAB_COLUMNS,
+            _ => column + 1,
+        };
+    }
+
+    column
+}
+
 /// The same for a body drawn as markdown: the indentation of its first line
 /// stays only where markdown opens a code block with it. Up to three columns
 /// stand before a paragraph and go with the rest of the edge, which loses
@@ -538,9 +561,8 @@ const CODE_COLUMNS: usize = 4;
 /// showing what the page shows.
 fn trimmed_markdown(text: &str) -> &str {
     let text = trimmed_block(text);
-    let indent = text.chars().take_while(|c| c.is_whitespace()).count();
 
-    match indent < CODE_COLUMNS {
+    match indent_columns(text) < CODE_COLUMNS {
         true => text.trim_start(),
         false => text,
     }

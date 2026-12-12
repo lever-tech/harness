@@ -141,34 +141,70 @@ fn a_tool_s_answer_keeps_the_indentation_of_its_first_line() {
 }
 
 /// A reply that opens with four columns opens the code block markdown says
-/// they are: the row is drawn as written, in the code's own voice, and a copy
-/// of the reply keeps the indentation. Three columns before a paragraph are
-/// prose, and go with the whitespace at the edge.
+/// they are: the rows of it are drawn as written, in the code's own voice, and
+/// a copy of the reply keeps the indentation. Three columns before a paragraph
+/// are prose, and go with the whitespace at the edge.
 #[test]
 fn a_reply_that_opens_indented_opens_the_block_markdown_says_it_is() {
     let mirror = mirror(vec![
         started(1),
-        answer("\n\n    let x = 1;\n\nafter"),
+        answer("\n\n    let x = 1;\n    let y = 2;\n\nafter"),
         answer("\n\n  hello  \n\n"),
+        answer("\n\n\tindented by a tab\n\n"),
+        answer("\n\n  \tindented by a tab past two columns\n\n"),
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
     let code = lines.head(&node(1, Part::Text), 40, true);
 
-    assert_eq!(words(code.clone()), ["    let x = 1;", "", "after"]);
+    assert_eq!(
+        words(code.clone()),
+        ["    let x = 1;", "    let y = 2;", "", "after"]
+    );
     assert!(
-        code[0].spans.iter().all(|span| span.style == Style::Muted),
-        "four columns open a code row: {code:?}"
+        code[..2]
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|span| span.style == Style::Muted),
+        "four columns open a code row, and the row indented as it was is one too: {code:?}"
     );
     assert_eq!(
         lines.source(&node(1, Part::Text)),
-        "    let x = 1;\n\nafter",
+        "    let x = 1;\n    let y = 2;\n\nafter",
         "a copy is drawn as it was written"
     );
 
     // Prose opens at the left edge however it was written.
     assert_eq!(words(lines.head(&node(2, Part::Text), 40, true)), ["hello"]);
     assert_eq!(lines.source(&node(2, Part::Text)), "hello");
+
+    // Indentation is a column fact: a tab advances to the next tab stop, so it
+    // opens a code block where four spaces do, at the left edge and after two
+    // columns alike. A row is drawn with a tab stood in for four spaces
+    // wherever it is, so the second of these stands six columns in.
+    for (key, row) in [
+        (node(3, Part::Text), "    indented by a tab"),
+        (
+            node(4, Part::Text),
+            "      indented by a tab past two columns",
+        ),
+    ] {
+        let tabbed = lines.head(&key, 40, true);
+
+        assert_eq!(words(tabbed.clone()), [row], "{key:?}");
+        assert!(
+            tabbed[0]
+                .spans
+                .iter()
+                .all(|span| span.style == Style::Muted),
+            "a tab four columns in opens a code row: {tabbed:?}"
+        );
+    }
+    assert_eq!(lines.source(&node(3, Part::Text)), "\tindented by a tab");
+    assert_eq!(
+        lines.source(&node(4, Part::Text)),
+        "  \tindented by a tab past two columns"
+    );
 }
 
 /// A message of nothing but whitespace shows as an empty one does: no row.
