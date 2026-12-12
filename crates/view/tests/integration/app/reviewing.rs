@@ -5,7 +5,7 @@ use lh_core::value::{Id, Kind as ValueKind, Load, Ref};
 use lh_front::keys::MouseKind;
 
 /// An app following its session on a screen wide enough for a full line.
-fn wide() -> App {
+pub(super) fn wide() -> App {
     let origin = origin();
     let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 100, 18).unwrap();
 
@@ -22,7 +22,7 @@ fn shown(app: &mut App, now_ms: u64) -> String {
 }
 
 /// The key that reads a request whole, as a person presses it.
-fn reading() -> Key {
+pub(super) fn reading() -> Key {
     Key::parse("alt+a").expect("a binding")
 }
 
@@ -44,7 +44,7 @@ fn given(slot: &str, name: &str, bytes: u64) -> Load {
 
 /// The session is asked about the call `id`, which its record holds as the
 /// model wrote it, with `arguments` as they were written.
-fn ask_call(app: &mut App, id: &str, arguments: &str, why: &str, loads: Vec<Load>) {
+pub(super) fn ask_call(app: &mut App, id: &str, arguments: &str, why: &str, loads: Vec<Load>) {
     let call = serde_json::json!({
         "role": "assistant",
         "tool_calls": [{
@@ -288,7 +288,7 @@ fn a_request_being_read_outlasts_a_menu_over_it() {
     press(&mut app, Key::new(Code::PageDown));
 
     let paged = text(&mut app);
-    assert!(paged.starts_with('↑'), "a page in, and it says so: {paged}");
+    assert!(paged.contains("↑ "), "a page in, and it says so: {paged}");
     assert!(paged.contains(r#""note9":"#), "{paged}");
 
     // A menu takes the screen and nothing else: the question is not shown,
@@ -344,10 +344,7 @@ fn reading_it_again_toggles_the_review_off() {
     let screen = text(&mut app);
     assert!(screen.contains(r#""note1":"#), "{screen}");
     assert!(
-        screen
-            .lines()
-            .next()
-            .is_some_and(|row| row.starts_with("tool · shell")),
+        screen.contains("tool · shell\nit runs a long one\n{\n"),
         "back at its first rows: {screen}"
     );
 }
@@ -750,6 +747,8 @@ fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
 
     let mut app = reviewed(30);
     assert!(text(&mut app).contains("echo line-1\n"));
+    // The pane stands over the draft now: its first row is where the marks
+    // and the request's own head stand, not the screen's.
     for (input, begins) in [
         (K(char('j')), "↑ 1\n"),
         (K(Key::new(Code::Down)), "↑ 2\n"),
@@ -759,12 +758,13 @@ fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
         // A page back is the rows that fit, and a mark is a row of them.
         (K(Key::new(Code::PageUp)), "↑ "),
         (K(Key::new(Code::PageUp)), TOP),
-        (Wheel(WheelDown, 1), "↑ 3\n"),
-        (Wheel(WheelUp, 1), TOP),
+        // The pane stands over the draft, so the wheel over it is too.
+        (Wheel(WheelDown, 12), "↑ 3\n"),
+        (Wheel(WheelUp, 12), TOP),
     ] {
         give(&mut app, input);
         let shown = text(&mut app);
-        assert!(shown.starts_with(begins), "{begins:?}: {shown}");
+        assert!(shown.contains(begins), "{begins:?}: {shown}");
     }
 
     // `ctrl+g` sends the formatted review text to `$EDITOR`.
@@ -852,14 +852,25 @@ fn question_scroll_keys_and_mouse_wheel_respect_review_state() {
         give(&mut app, back);
     }
 
-    // Open, the wheel below the review scrolls the history, not the review.
+    // Open, the wheel over the pane reads the request — the pane stands over
+    // the draft now — and the wheel over the history above it scrolls that:
+    // each is wherever the pointer is.
     press(&mut app, reading());
     let open = text(&mut app);
-    give(&mut app, Wheel(WheelUp, 12));
-    let wheeled = text(&mut app);
+    give(&mut app, Wheel(WheelDown, 14));
+    let read = text(&mut app);
+    assert!(read.contains("↑ 3\n") && read != open, "{read}");
+
+    give(&mut app, Wheel(WheelUp, 14));
+    let back = text(&mut app);
+    assert!(back.contains("tool · shell\n"), "back at its top: {back}");
+
+    give(&mut app, Wheel(WheelUp, 1));
+    let history = text(&mut app);
+    assert_ne!(history, back, "the wheel over the history scrolls it");
     assert!(
-        wheeled.starts_with("tool · shell\n") && wheeled != open,
-        "{wheeled}"
+        history.contains("tool · shell\n"),
+        "and the pane is where it was left: {history}"
     );
 }
 
