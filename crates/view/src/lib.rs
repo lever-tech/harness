@@ -214,7 +214,7 @@ pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
 /// minute a countdown turns over, or the moment a miss is older than the
 /// lifetime lh counted for it and the part says so. Nothing once that is past:
 /// no minute changes it.
-pub(crate) fn cache_due_in(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
+pub fn cache_due_in(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
     match warmth(mirror, wall_ms)? {
         Warmth::Warm(held) => Some((held - 1) % 60_000 + 1),
         Warmth::Cold { held, .. } => Some(held),

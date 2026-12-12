@@ -6119,7 +6119,7 @@ fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
     assert_eq!(headed["state"]["limits"]["text"], "5h 37%");
     // The instant the page is to look again, on its own clock: thirty
     // seconds after the one it sent.
-    assert_eq!(headed["state"]["limits"]["due"], 31_000);
+    assert_eq!(headed["state"]["due"], 31_000);
 
     // Nothing of the owner's arrives: the page only looks again, and the
     // window it was told about has reset.
@@ -6132,6 +6132,85 @@ fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
     let quiet = sight(&mut page, 32_000.0, 1_031_000);
 
     assert!(quiet["state"].get("limits").is_none(), "{quiet}");
+}
+
+#[test]
+fn an_idle_page_looks_again_when_the_cache_word_changes() {
+    use lh_core::{model::CacheTtl, usage::Usage};
+    use lh_session::protocol::{CacheOutcome, Runtime};
+
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    // The page's own clock, and a wall the cache is counted from.
+    page.act(json!({"type": "sight", "now_ms": 1_000.0, "wall_ms": 100_000_000}));
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(Glance {
+            profile: "dev".into(),
+            model: "m".into(),
+            measured: Usage::from_anthropic(1, 0, None, None, None),
+            // Counted seventeen minutes before the wall the page sent, of an
+            // hour: forty-three are left of the countdown lh keeps.
+            measured_ms: 100_000_000 - 17 * 60_000,
+            cold_usd: Some(0.34),
+            cache_ttl: Some(CacheTtl::OneHour),
+            cache_outcome: Some(CacheOutcome::Unexplained),
+            ..Glance::default()
+        }),
+        status: None,
+        runtime: Runtime {
+            context_used: Some(12_000),
+            context_tokens: Some(200_000),
+            ..Runtime::default()
+        },
+        catchup: Vec::new(),
+    };
+    let headed = page.down(&event(SESSION, head));
+
+    // No plan is read here, and the page is still told when to look again: a
+    // miss says why, and lh's countdown for it runs out at an instant nothing
+    // of the owner's will announce.
+    assert_eq!(headed["state"]["meta"], "dev · m · 12k/200k · miss");
+    assert_eq!(headed["state"]["due"], 1_000 + 43 * 60_000);
+
+    // Nothing arrives: the page only looks again, and the word has turned.
+    let later = page.act(
+        json!({"type": "sight", "now_ms": (1_000 + 43 * 60_000) as f64,
+        "wall_ms": 100_000_000 + 43 * 60_000}),
+    );
+
+    assert_eq!(later["state"]["meta"], "dev · m · 12k/200k · stale $0.34");
+    assert!(later["state"].get("due").is_none(), "{later}");
+
+    // A countdown names its next minute, so the words keep step with the
+    // clock it is counted on.
+    page.act(json!({"type": "sight", "now_ms": 1_000.0, "wall_ms": 100_000_000}));
+    let counted = page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                profile: "dev".into(),
+                model: "m".into(),
+                measured: Usage::from_anthropic(1, 0, None, None, None),
+                measured_ms: 100_000_000 - 17 * 60_000,
+                cold_usd: Some(0.34),
+                cache_ttl: Some(CacheTtl::OneHour),
+                cache_outcome: Some(CacheOutcome::Hit),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Runtime {
+                context_used: Some(12_000),
+                context_tokens: Some(200_000),
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+
+    assert_eq!(counted["state"]["meta"], "dev · m · 12k/200k · warm 43m");
+    assert_eq!(counted["state"]["due"], 1_000 + 60_000);
 }
 
 #[test]
