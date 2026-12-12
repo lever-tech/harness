@@ -404,3 +404,38 @@ fn fetch_edge_cases_stop_cleanly_without_looping() {
     assert_eq!(from, 8);
     assert_eq!(read_intent(&page(&mut app, tag, 4, Vec::new())), None);
 }
+
+/// A key that scrolls up moves the screen at every step, even where the last
+/// block is a single row and the screen is at the end of the history.
+#[test]
+fn ctrl_y_scrolls_up_past_the_bottom_block() {
+    for bottom_text in ["single-line tail", "two-line tail 1\ntwo-line tail 2"] {
+        let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
+        app.open();
+        app.handle(head(0), 0);
+        let mut records = vec![started(1), user("top prompt")];
+        for i in 1..=12 {
+            records.push(answer(&format!("reply block {i}")));
+        }
+        records.push(answer(bottom_text));
+        records.push(done(1));
+        for (seq, record) in records.into_iter().enumerate() {
+            app.handle(recorded(seq as u64, record), 0);
+        }
+
+        let _ = app.screen(0);
+        let before = app.screen(0);
+        assert!(before.lines.iter().any(|line| line.text().contains("tail")));
+
+        let mut previous: Vec<_> = before.lines.iter().map(Line::text).collect();
+        for step in 0..3 {
+            press(&mut app, key("ctrl+up"));
+            let after: Vec<_> = app.screen(0).lines.iter().map(Line::text).collect();
+            assert_ne!(
+                after, previous,
+                "Ctrl+Y stalled at step {step} for `{bottom_text}`: {after:?}"
+            );
+            previous = after;
+        }
+    }
+}
