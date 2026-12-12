@@ -11,7 +11,9 @@ mod notes;
 use crate::input::{PENDING_LIMIT, valid_client};
 use crate::{
     protocol::Glance,
-    record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION},
+    record::{
+        Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, Standing, VERSION,
+    },
     roster::{Ended, SAID},
 };
 use lh_core::{
@@ -23,8 +25,9 @@ use lh_core::{
     },
     error::{Error, Result},
     grant::Grant,
+    media::Media,
     policy,
-    record::{Frame, PolicyRecord, Purpose, Settings, WHY_LIMIT},
+    record::{Attempt, Frame, PolicyRecord, Purpose, Settings, WHY_LIMIT},
     text,
     usage::{Usage, UsageTotal},
     value::{Ref, valid_loads},
@@ -99,6 +102,16 @@ pub struct State {
     /// What each note told the model, by the tool it is of.
     notes: BTreeMap<Source, Vec<(String, String)>>,
 
+    /// Files a provider refused, by their digest, with what it said of each
+    /// and what the attempt that answered proved: no request to it carries
+    /// one again until that says it was not the cause.
+    withheld: BTreeMap<Provider, BTreeMap<String, Held>>,
+    /// Files a request the provider took carried, and the record that says
+    /// so: a later refusal cannot be blamed on them.
+    proven: BTreeMap<Provider, BTreeMap<String, Seq>>,
+    /// The withholding the request now out answers: what its retry left out.
+    /// A withholding no attempt answers is no weaker for it.
+    pending: Option<(Provider, Vec<String>)>,
     /// The last request for a reply failed, and nothing was said since.
     after_failure: bool,
     /// What a reply that broke off had shown: text the model did not end.
@@ -110,6 +123,39 @@ pub struct State {
     /// The latest non-empty non-checkpoint assistant answer produced in the
     /// running turn, kept even if a deferred compaction trims it from context.
     turn_answer: Option<Arc<str>>,
+}
+
+/// Where requests go and to which model: what a file it refused is withheld
+/// from, and what its having taken one proves.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Provider {
+    endpoint: String,
+    model: String,
+}
+
+impl Provider {
+    fn of(frame: &Frame) -> Self {
+        Self {
+            endpoint: frame.endpoint.clone(),
+            model: frame.model.clone(),
+        }
+    }
+}
+
+/// What is known of a file a provider refused.
+#[derive(Clone, Debug)]
+pub struct Withholding {
+    /// The provider's own words for the request that carried it.
+    pub detail: Arc<str>,
+    /// What the attempt that answered the withholding proved.
+    pub standing: Standing,
+}
+
+/// A file a provider refused, and where the log says so.
+struct Held {
+    at: Seq,
+    detail: Arc<str>,
+    standing: Standing,
 }
 
 impl Default for State {
@@ -135,6 +181,9 @@ impl Default for State {
             measured_len: 0,
             names: names::Names::default(),
             notes: BTreeMap::new(),
+            withheld: BTreeMap::new(),
+            proven: BTreeMap::new(),
+            pending: None,
             after_failure: false,
             broken: BTreeSet::new(),
             ended: None,
@@ -152,6 +201,13 @@ fn invalid() -> Error {
 #[track_caller]
 fn require(holds: bool) -> Result<()> {
     if holds { Ok(()) } else { Err(invalid()) }
+}
+
+/// Whether the provider took the request, as [`Standing::took`] reads an
+/// answer, of a purpose whose files the log names.
+fn accepted(attempt: &Attempt) -> bool {
+    attempt.purpose != Purpose::Summary
+        && Standing::took(attempt.error.as_deref(), attempt.http_status)
 }
 
 fn message_tokens(message: &Message) -> u64 {
@@ -231,6 +287,53 @@ impl State {
     /// The messages the next request sends, after the frame's instructions.
     pub fn context(&self) -> &[Slot] {
         &self.current().slots
+    }
+
+    /// Where the requests go now, and to which model.
+    fn provider(&self) -> Option<Provider> {
+        self.frame.as_ref().map(|(frame, _)| Provider::of(frame))
+    }
+
+    /// What this provider says of a file it refused, if it refused it now.
+    pub fn withheld(&self, sha256: &str) -> Option<Withholding> {
+        let held = self.withheld_for()?.get(sha256)?;
+
+        Some(Withholding {
+            detail: held.detail.clone(),
+            standing: held.standing,
+        })
+    }
+
+    /// The files of `carried` the provider has not taken: what a request it
+    /// refused may be blamed on.
+    pub fn unproven(&self, carried: &[Media]) -> Vec<Media> {
+        let proven = self.proven_for();
+        let known = |file: &Media| proven.is_some_and(|taken| taken.contains_key(&file.sha256));
+
+        carried
+            .iter()
+            .filter(|file| !known(file))
+            .cloned()
+            .collect()
+    }
+
+    fn withheld_for(&self) -> Option<&BTreeMap<String, Held>> {
+        self.withheld.get(&self.provider()?)
+    }
+
+    fn proven_for(&self) -> Option<&BTreeMap<String, Seq>> {
+        self.proven.get(&self.provider()?)
+    }
+
+    /// The digests of the files the context carries, without those no
+    /// request sends: what a request of it would carry.
+    fn carried(&self) -> Vec<String> {
+        let withheld = self.withheld_for();
+        let files = self.context().iter().flat_map(|slot| &slot.message.files);
+        let sent =
+            files.filter(|file| !withheld.is_some_and(|held| held.contains_key(&file.sha256)));
+
+        sent.map(|file| file.sha256.clone()).collect()
     }
 
     /// What a name a call gives means now.
@@ -523,6 +626,10 @@ impl State {
             Record::Attempt(attempt) => {
                 require(attempt.valid())?;
 
+                // The attempt that answers a withholding is what says whether
+                // the media was the cause of the refusal before it.
+                self.judge(attempt);
+
                 // A summary request measures its own input, not the context.
                 let measures = attempt.error.is_none()
                     && attempt.purpose != Purpose::Summary
@@ -531,10 +638,55 @@ impl State {
                     self.measured_len = self.context().len();
                 }
 
+                // What the provider took, it takes: the files such a request
+                // carried are ones no later refusal can be blamed on. A
+                // summary carries messages the log does not name, so nothing
+                // it took is known from here.
+                if accepted(attempt)
+                    && let Some(provider) = self.provider()
+                {
+                    let carried = self.carried();
+                    let proven = self.proven.entry(provider).or_default();
+
+                    for digest in carried {
+                        proven.entry(digest).or_insert(seq);
+                    }
+                }
+
                 // Only a reply inside a turn can leave a broken reply after it.
                 if self.turn.is_some() && attempt.purpose == Purpose::Reply {
                     self.after_failure = attempt.error.is_some();
                 }
+            }
+
+            Record::Withheld(withheld) => {
+                require(withheld.valid() && self.turn.is_some())?;
+
+                let provider = self.provider().ok_or_else(invalid)?;
+                let held = self.withheld.entry(provider.clone()).or_default();
+                let fresh = |file: &Media| !held.contains_key(&file.sha256);
+                require(withheld.files.iter().all(fresh))?;
+
+                let detail: Arc<str> = Arc::from(withheld.detail.as_str());
+                let digests: Vec<String> = (withheld.files.iter())
+                    .map(|file| {
+                        let digest = file.sha256.clone();
+
+                        held.insert(
+                            digest.clone(),
+                            Held {
+                                at: seq,
+                                detail: detail.clone(),
+                                standing: Standing::Out,
+                            },
+                        );
+                        digest
+                    })
+                    .collect();
+
+                // What the request now out left behind: the attempt that
+                // answers it is what says whether it was the cause.
+                self.pending = Some((provider, digests));
             }
 
             Record::Policy(policy) => {
@@ -564,6 +716,7 @@ impl State {
 
                 self.names.rewound(seq, *to, &slots);
                 self.begin(seq, slots);
+                self.rewound(*to);
                 self.ended = None;
                 self.last_answer = None;
                 self.turn_answer = None;
@@ -579,6 +732,11 @@ impl State {
 
             Record::Done(done) => {
                 self.done(seq, done)?;
+
+                // A turn that ended with a withholding waiting for the retry
+                // that answers it: nothing said the media was the cause, so
+                // the files go again, as they do when the retry is refused.
+                self.unanswered();
             }
         }
 
@@ -595,6 +753,84 @@ impl State {
         let system = message_tokens(&frame.system());
         let overhead = system.saturating_add(compaction::overhead(frame));
         self.frame = Some((frame.clone(), overhead));
+    }
+
+    /// Reads the attempt that answers a withholding. One that got past the
+    /// refusal confirms the files were the cause; one refused the same way
+    /// says they were not, and they go again.
+    fn judge(&mut self, attempt: &Attempt) {
+        let Some((provider, digests)) = self.pending.take() else {
+            return;
+        };
+        // A summary or a warm answers no reply, and says nothing of a file:
+        // the withholding stands as the record left it.
+        if attempt.purpose != Purpose::Reply {
+            return;
+        }
+
+        let standing = Standing::of(attempt.error.as_deref(), attempt.http_status);
+        let Some(held) = self.withheld.get_mut(&provider) else {
+            return;
+        };
+
+        if standing != Standing::Refused {
+            for digest in &digests {
+                if let Some(one) = held.get_mut(digest) {
+                    one.standing = standing;
+                }
+            }
+
+            return;
+        }
+
+        for digest in &digests {
+            held.remove(digest);
+        }
+        if held.is_empty() {
+            self.withheld.remove(&provider);
+        }
+    }
+
+    /// Releases a withholding no attempt answered: the turn it was written in
+    /// ended first, so nothing says the media was the cause, and the files are
+    /// as unknown to the provider as they were before it.
+    fn unanswered(&mut self) {
+        let Some((provider, digests)) = self.pending.take() else {
+            return;
+        };
+        let Some(held) = self.withheld.get_mut(&provider) else {
+            return;
+        };
+
+        for digest in &digests {
+            let unconfirmed = held
+                .get(digest)
+                .is_some_and(|one| one.standing == Standing::Out);
+
+            if unconfirmed {
+                held.remove(digest);
+            }
+        }
+        if held.is_empty() {
+            self.withheld.remove(&provider);
+        }
+    }
+
+    /// Forgets what the records after `to` said of refusals: a file withheld
+    /// after that point is one the provider knows nothing of again.
+    fn rewound(&mut self, to: Seq) {
+        self.pending = None;
+
+        for taken in self.proven.values_mut() {
+            taken.retain(|_, at| *at <= to);
+        }
+        self.proven.retain(|_, taken| !taken.is_empty());
+
+        let held = |one: &Held| one.at <= to;
+        for files in self.withheld.values_mut() {
+            files.retain(|_, one| held(one));
+        }
+        self.withheld.retain(|_, files| !files.is_empty());
     }
 
     fn place(&mut self, source: Source, placed: Seq, message: Arc<Message>) {

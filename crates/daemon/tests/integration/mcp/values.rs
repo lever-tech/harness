@@ -243,23 +243,7 @@ fn stored_structured_text_and_image_shows_only_the_summary_and_image() {
 
 #[test]
 fn mcp_image_and_resource_blocks_attach_directly_when_store_is_unset() {
-    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
-        let len = (data.len() as u32).to_be_bytes();
-        [&len[..], kind, data, &[0; 4]].concat()
-    };
-    let ihdr = [
-        &1u32.to_be_bytes()[..],
-        &1u32.to_be_bytes(),
-        &[8, 2, 0, 0, 0],
-    ]
-    .concat();
-    let png = [
-        &b"\x89PNG\r\n\x1a\n"[..],
-        &chunk(b"IHDR", &ihdr),
-        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
-        &chunk(b"IEND", b""),
-    ]
-    .concat();
+    let png: Vec<u8> = lh_testkit::png();
     let pdf = b"%PDF-1.7\nbody\n%%EOF";
     let raw = json!({
         "content": [
@@ -306,23 +290,7 @@ fn mcp_image_and_resource_blocks_attach_directly_when_store_is_unset() {
 
 #[test]
 fn mcp_attachment_respects_media_allowlist_files_limit_and_fills_missing_mime() {
-    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
-        let len = (data.len() as u32).to_be_bytes();
-        [&len[..], kind, data, &[0; 4]].concat()
-    };
-    let ihdr = [
-        &1u32.to_be_bytes()[..],
-        &1u32.to_be_bytes(),
-        &[8, 2, 0, 0, 0],
-    ]
-    .concat();
-    let png = [
-        &b"\x89PNG\r\n\x1a\n"[..],
-        &chunk(b"IHDR", &ihdr),
-        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
-        &chunk(b"IEND", b""),
-    ]
-    .concat();
+    let png: Vec<u8> = lh_testkit::png();
     let png_b64 = lh_core::base64::standard(&png);
 
     // 1. Disallowed kind (PDF-only profile) and empty profile.media do not attach PNG.

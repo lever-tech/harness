@@ -1764,23 +1764,7 @@ fn resuming_saved_session_reconciles_obsolete_effort_when_profile_efforts_narrow
 
 #[test]
 fn agent_send_forwards_attached_media_to_vision_child_and_refuses_text_only_child() {
-    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
-        let len = (data.len() as u32).to_be_bytes();
-        [&len[..], kind, data, &[0; 4]].concat()
-    };
-    let ihdr = [
-        &1u32.to_be_bytes()[..],
-        &1u32.to_be_bytes(),
-        &[8, 2, 0, 0, 0],
-    ]
-    .concat();
-    let png: Vec<u8> = [
-        &b"\x89PNG\r\n\x1a\n"[..],
-        &chunk(b"IHDR", &ihdr),
-        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
-        &chunk(b"IEND", b""),
-    ]
-    .concat();
+    let png: Vec<u8> = lh_testkit::png();
     let root = tempdir();
     let calls = json!([
         tool_call(

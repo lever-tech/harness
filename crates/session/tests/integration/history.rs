@@ -135,6 +135,9 @@ fn outline(nodes: &[Node]) -> Vec<String> {
                     format!("call {}{decided} {state}", called.call().id)
                 }
                 Kind::Failure(tried) => format!("failure {}", tried.error.as_deref().unwrap()),
+                Kind::Withheld(refused) => {
+                    format!("withheld {}: {}", refused.files.len(), refused.detail)
+                }
                 Kind::Edit(edited) => {
                     let tokens = |tokens: Option<u64>| match tokens {
                         Some(tokens) => tokens.to_string(),
