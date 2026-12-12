@@ -1,5 +1,5 @@
 use super::*;
-use lh_testkit::{TempDir, joined, mcp_command, tempdir, until};
+use lh_testkit::{TempDir, die_with_parent, joined, mcp_command, tempdir, until};
 use std::{fs, os::unix::net::UnixListener};
 
 pub(crate) struct Fixture {
@@ -75,6 +75,9 @@ fn leader() {
     let Some(ready) = std::env::var_os("LH_TEST_MCP") else {
         return;
     };
+    // A killed test run reaches no cleanup of its own: this leader ends with
+    // the test that started it, whose socket it would otherwise hold open.
+    die_with_parent();
     let ready = std::path::PathBuf::from(ready);
     // SAFETY: this process is the synthetic owned child. It changes only
     // its own group, within the session inherited from its direct parent.
