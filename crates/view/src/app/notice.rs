@@ -29,15 +29,25 @@ impl Severity {
 
     /// `text` as the status slot holds it, `room` columns wide, ending in a
     /// mark where that cuts it: the whole of it is in the log.
+    ///
+    /// One of the slot's columns is the space that keeps the rule filling the
+    /// border off its first word, as every other piece of the row keeps one,
+    /// and nothing is said where that leaves no room for a word.
     pub(super) fn line(self, text: &str, room: usize) -> Line {
+        let Some(room) = room.checked_sub(1) else {
+            return Line::default();
+        };
         let style = self.style();
         let line = Line::new(style, text);
-
-        match (columns(text) <= room, room) {
+        let said = match (columns(text) <= room, room) {
             (true, _) => line,
-            (false, 0) => Line::default(),
+            (false, 0) => return Line::default(),
             (false, room) => line.clip(room - 1).and(style, "…".into()),
-        }
+        };
+        let mut space = Line::new(style, " ");
+        space.spans.extend(said.spans);
+
+        space
     }
 }
 

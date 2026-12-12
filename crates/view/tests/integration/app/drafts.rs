@@ -435,8 +435,10 @@ fn a_replaced_draft_is_taken_with_a_word_and_a_continuation_without_one() {
     // the owner took the old text to recall before it took this.
     app.handle(save_of("theirs, wholly", 0, 2, other), 0);
     assert_eq!(draft_rows(&mut app), ["theirs, wholly"]);
+    // As much of the word as the row holds: the notice keeps a space from the
+    // rule, and the whole of it is in the log.
     assert!(
-        text(&mut app).contains("draft changed elsewhere; the previous one is in recall"),
+        text(&mut app).contains("draft changed elsewhere; the previous one is in reca"),
         "SCREEN {:?}",
         text(&mut app)
     );
