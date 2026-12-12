@@ -920,7 +920,9 @@ impl App {
         let panel: Vec<(selection::Band, Line)> = (panel.into_iter())
             .map(|(band, line)| (selection::Band::Panel(band), line))
             .collect();
-        let border = match self.view.mirror.fault.is_some() {
+        // The border's row is the fault's only where it says it: a notice or
+        // what the client lost stands there instead while it is shown.
+        let border = match self.says_fault() {
             true => selection::Band::Panel(Panel::Fault),
             false => selection::Band::Border,
         };
@@ -1107,6 +1109,12 @@ impl App {
                 self.notice_until = Some(now_ms.saturating_add(notice::NOTICE_MS));
             }
         }
+    }
+
+    /// Whether the fault is what the status slot says: a notice of the
+    /// person's own stands over it while it lives.
+    fn says_fault(&self) -> bool {
+        self.notice.is_none() && self.view.mirror.fault.is_some()
     }
 
     /// What the status slot says, and how it reads: a notice while it is

@@ -131,6 +131,40 @@ fn reading_the_whole_request_grows_the_pane_to_its_bound() {
 /// Nothing under the history moves it: a fault arriving, a question arriving
 /// or leaving, and a request read whole all leave the history's first row on
 /// the row it was on, saying what it said.
+/// A history read at its bottom follows the newest row when a question takes
+/// two rows over the draft: the window moves up by what the pane needs and
+/// the last row it showed is still over it, and the row that comes after it
+/// takes that same place, which a pinned history does not give up.
+#[test]
+fn a_question_over_a_followed_history_keeps_the_newest_row_above_it() {
+    let mut app = reading_from_the_top();
+    press(&mut app, key("ctrl+end"));
+    let bottom = rows_of(&mut app, 0);
+    assert_eq!(bottom[12], "reply row 30", "{bottom:?}");
+
+    ask_with(&mut app, 4, r#"{"command":"ls"}"#, "it lists", Vec::new());
+    let asked = rows_of(&mut app, 0);
+
+    // The newest row the block wrote is still read over the pane, which
+    // stands on the two rows over the border.
+    let newest =
+        |rows: &[String]| (rows.iter().rev().find(|row| row.starts_with("reply row"))).cloned();
+
+    assert_eq!(&asked[14..16], ["allow? ls", "it lists"], "{asked:?}");
+    assert_eq!(newest(&asked).as_deref(), Some("reply row 30"), "{asked:?}");
+    assert_ne!(asked[0], bottom[0], "the window moved up, not on");
+
+    // Still following: the row that comes next is the one over the pane.
+    app.handle(recorded(6, user("one more")), 1);
+    let more = rows_of(&mut app, 1);
+    assert_eq!(&more[14..16], ["allow? ls", "it lists"], "{more:?}");
+    assert_eq!(more[12], "one more", "{more:?}");
+    assert_eq!(newest(&more).as_deref(), Some("reply row 30"), "{more:?}");
+}
+
+/// Nothing under the history moves it: a fault arriving, a question arriving
+/// or leaving, and a request read whole all leave the history's first row on
+/// the row it was on, saying what it said.
 #[test]
 fn nothing_under_the_history_moves_its_first_row() {
     let mut app = reading_from_the_top();

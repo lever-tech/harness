@@ -617,17 +617,20 @@ impl Machine {
     /// What the machine cannot go on from. The turn it ran ends as failed
     /// first, so the history says what became of it as it does for any turn
     /// that did: the record is asked for before the fault, and the daemon
-    /// writes it before it publishes either. A fault with no turn open, or
-    /// one whose record the log would not take, is left to the client to say:
-    /// there is no reader of that log left to tell.
+    /// writes it before it publishes either. What is written after that
+    /// record — the settings the turn fenced off, the withdrawal of what
+    /// waited — can still fail, and then the log holds the turn's end and no
+    /// more of it; a fault says the error it was caught on either way, with
+    /// the step that was not written beside it. A fault with no turn open is
+    /// the client's to say: there is no reader of that log left to tell.
     fn faulted(&mut self, error: Error, now: Now) {
         let fault = match self.state.turn().is_some() {
             false => error,
             true => match self.finish(Outcome::Failed, Some(error.clone()), now) {
                 Ok(()) => error,
-                // The log would not take the turn's end either: that is what
-                // stands in the way now, and it says what it failed to write.
-                Err(unwritten) => unwritten.during(error.name()),
+                // What stood in the way of the record is a step, not the
+                // reason the machine stopped: the fault keeps its own name.
+                Err(unwritten) => error.during(unwritten.name()),
             },
         };
 
@@ -950,6 +953,8 @@ impl Machine {
         self.stage = Stage::Idle;
         self.interrupt = Interrupt::None;
         self.pending_compact = None;
+        // The turn ends under the settings it ran with: what waited for it is
+        // written after its record, which is the fence a reader knows it by.
         self.settle_settings()?;
 
         // A turn that did not complete takes no follow-up: what waited goes

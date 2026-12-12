@@ -7,7 +7,7 @@ use lh_core::{
     value::{Kind as Shape, Load},
 };
 use lh_front::{Line, line::Style, width::columns};
-use lh_session::{client::Mirror, history::Called};
+use lh_session::client::Mirror;
 
 /// How much a fact matters where the rows are few: the first keeps its
 /// rows the longest.
@@ -91,17 +91,22 @@ impl Fact {
 
 /// One waiting approval to display: either the shown session's own or a
 /// descendant agent's surfaced in its ancestor's queue.
-pub(crate) struct Waiting<'a> {
-    pub(crate) call_id: &'a str,
-    pub(crate) call: Option<&'a Call>,
-    pub(crate) why: &'a str,
-    pub(crate) loads: &'a [Load],
+pub struct Waiting<'a> {
+    /// The call the approval is about, as the session names it.
+    pub call_id: &'a str,
+    /// The call's record, where the history holds one: what it asks in the
+    /// tool's own words.
+    pub call: Option<&'a Call>,
+    /// Why it is asked.
+    pub why: &'a str,
+    /// The inputs it would be given.
+    pub loads: &'a [Load],
     /// Relative path beneath the shown session, or `None` for the shown
     /// session itself.
-    pub(crate) from: Option<&'a str>,
+    pub from: Option<&'a str>,
     /// Number of active (un-deferred) approvals in this queue; shown as
     /// `(1/N)` when greater than 1.
-    pub(crate) total: usize,
+    pub total: usize,
 }
 
 /// The facts in the rows they may have, in the order given. What must be
@@ -166,26 +171,8 @@ impl<'a> Live<'a> {
         Self { mirror, at_ms }
     }
 
-    /// The question that waits, in the rows it needs.
-    pub fn facts(&self, width: usize) -> Vec<Fact> {
-        let waiting = self.mirror.question.as_ref().map(|question| Waiting {
-            call_id: &question.call,
-            call: self
-                .mirror
-                .history()
-                .waiting(&question.call)
-                .map(Called::call),
-            why: &question.why,
-            loads: &question.loads,
-            from: None,
-            total: 1,
-        });
-
-        self.facts_with(width, waiting.as_ref())
-    }
-
     /// The supplied waiting approval, if any: what is asked and why.
-    pub(crate) fn facts_with(&self, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Fact> {
+    pub fn facts_with(&self, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Fact> {
         let mut facts: Vec<Fact> = Vec::new();
         // One fact counts its own rows from zero: what another fact does
         // cannot move the name of this one.

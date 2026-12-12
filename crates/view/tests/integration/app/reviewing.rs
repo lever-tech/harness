@@ -21,6 +21,24 @@ fn shown(app: &mut App, now_ms: u64) -> String {
     lines.join("\n")
 }
 
+/// The row the pane's own first row stands on: an eighteen-row screen gives
+/// the draft its border and its line, so sixteen rows stand over it, and the
+/// pane takes half of the screen's height at the bound.
+const PANE: usize = 7;
+
+/// How many rows the pane reads in, over the draft's border.
+const PANE_ROWS: usize = 9;
+
+/// What the pane shows, a row an entry: what the request reads in, from the
+/// row it begins on over the draft.
+fn pane(app: &mut App) -> Vec<String> {
+    let lines = app.screen(0).lines;
+
+    (lines.iter().skip(PANE).take(PANE_ROWS))
+        .map(Line::text)
+        .collect()
+}
+
 /// The key that reads a request whole, as a person presses it.
 pub(super) fn reading() -> Key {
     Key::parse("alt+a").expect("a binding")
@@ -288,7 +306,11 @@ fn a_request_being_read_outlasts_a_menu_over_it() {
     press(&mut app, Key::new(Code::PageDown));
 
     let paged = text(&mut app);
-    assert!(paged.contains("↑ "), "a page in, and it says so: {paged}");
+    let read = pane(&mut app).join("\n");
+    assert!(
+        read.starts_with("↑ "),
+        "a page in, and it says so: {read:?}"
+    );
     assert!(paged.contains(r#""note9":"#), "{paged}");
 
     // A menu takes the screen and nothing else: the question is not shown,
@@ -343,9 +365,10 @@ fn reading_it_again_toggles_the_review_off() {
     assert!(press(&mut app, reading()).is_empty());
     let screen = text(&mut app);
     assert!(screen.contains(r#""note1":"#), "{screen}");
+    let read = pane(&mut app).join("\n");
     assert!(
-        screen.contains("tool · shell\nit runs a long one\n{\n"),
-        "back at its first rows: {screen}"
+        read.starts_with("tool · shell\nit runs a long one\n{\n"),
+        "back at its first rows: {read:?}"
     );
 }
 
@@ -763,8 +786,8 @@ fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
         (Wheel(WheelUp, 12), TOP),
     ] {
         give(&mut app, input);
-        let shown = text(&mut app);
-        assert!(shown.contains(begins), "{begins:?}: {shown}");
+        let read = pane(&mut app).join("\n");
+        assert!(read.starts_with(begins), "{begins:?}: {read:?}");
     }
 
     // `ctrl+g` sends the formatted review text to `$EDITOR`.
@@ -858,19 +881,27 @@ fn question_scroll_keys_and_mouse_wheel_respect_review_state() {
     press(&mut app, reading());
     let open = text(&mut app);
     give(&mut app, Wheel(WheelDown, 14));
-    let read = text(&mut app);
-    assert!(read.contains("↑ 3\n") && read != open, "{read}");
+    let read = pane(&mut app).join("\n");
+    assert!(
+        read.starts_with("↑ 3\n") && text(&mut app) != open,
+        "{read:?}"
+    );
 
     give(&mut app, Wheel(WheelUp, 14));
     let back = text(&mut app);
-    assert!(back.contains("tool · shell\n"), "back at its top: {back}");
+    let top = pane(&mut app).join("\n");
+    assert!(
+        top.starts_with("tool · shell\n"),
+        "back at its top: {top:?}"
+    );
 
     give(&mut app, Wheel(WheelUp, 1));
     let history = text(&mut app);
     assert_ne!(history, back, "the wheel over the history scrolls it");
-    assert!(
-        history.contains("tool · shell\n"),
-        "and the pane is where it was left: {history}"
+    assert_eq!(
+        pane(&mut app).join("\n"),
+        top,
+        "and the pane is where it was left"
     );
 }
 
