@@ -404,47 +404,91 @@ pub fn has_unshown_pending_settings(
     profile_unshown || effort_unshown || switches_staged || shells_staged || opaque_pending
 }
 
-// The mark of work still going, the shape it takes, and the clock it moves
-// by. A paint-only clock; it never changes the owner's phase or history.
+// The mark of work still going, and the clock it moves by. A paint-only clock;
+// it never changes the owner's phase or history.
 mod motion {
-    use crate::page::Motion;
     use lh_front::{Line, line::Style, width::columns};
 
-    /// How long one sweep takes, whatever the row is long.
-    const PERIOD_MS: u64 = 2_400;
-    /// The cells of travel one sweep is cut into: a frame every 75 ms, which
-    /// reads as motion. A client is woken for the frames that paint something
-    /// other than the one before, which on a short row is fewer than these.
-    const FRAMES: u64 = 32;
-    pub(crate) const FRAME_MS: u64 = PERIOD_MS / FRAMES;
-    /// The cells the window takes, its crown in the middle of them.
-    const WINDOW: usize = 5;
+    /// The cells a light travels in a second: it moves one cell a frame, which
+    /// is the same speed on a row of twenty cells and a row of two hundred.
+    const FRAME_MS: u64 = 50;
+    /// The cells between two lights. A light passes a given cell once every
+    /// `SPACING * FRAME_MS`, which is one period of the mark, and a row short
+    /// enough to hold one light waits for the one behind it.
+    const SPACING: usize = 48;
+    /// The cells either side of a crown that take the edge.
+    const EDGE: usize = 2;
 
     /// Which frame `now_ms` is in: every motion is cut into them.
     pub(crate) fn frame(now_ms: u64) -> u64 {
         now_ms / FRAME_MS
     }
 
-    /// When `motion` on `row` next paints something other than what it paints
-    /// at `now_ms`, and `None` where it paints one thing for ever: a row with
-    /// no words in it wears no window and swells nothing.
+    /// The front of words that are still arriving, in the cells of the row
+    /// they are being drawn in, and when it moves: [`crate::reveal`]'s front,
+    /// counted in the row's own cells rather than in bytes.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Front {
+        /// The cells of the row the reveal has shown.
+        pub cells: usize,
+        /// When it shows more of them, or stops arriving.
+        pub next: u64,
+    }
+
+    /// The front a row's crown is held at, while the words are still arriving
+    /// inside the width the row has. Past either — the words fill the row, or
+    /// they stop arriving — the light is the row's own to be crossed by.
+    fn landing(room: usize, front: Option<Front>) -> Option<Front> {
+        front.filter(|front| front.cells < room)
+    }
+
+    /// `row` with the mark of work still going on it, at the frame `now_ms` is
+    /// in. `room` is the cells the row has, which is how the mark knows
+    /// whether its words have filled it.
+    pub(crate) fn across(row: &Line, room: usize, front: Option<Front>, now_ms: u64) -> Line {
+        let cells = columns(&row.text());
+
+        match landing(room, front) {
+            // The words are still arriving: the crown stands on the last of
+            // them, where the reveal's front is, and moves when they do.
+            Some(front) => held(row, cells.min(front.cells)),
+            // The words have filled the row, or have stopped arriving: one
+            // light every SPACING cells, all of them a cell a frame.
+            None => swept(row, cells, now_ms),
+        }
+    }
+
+    /// When `row` next paints something other than what it paints at `now_ms`,
+    /// and `None` where it paints one thing for ever: a row with no words in
+    /// it wears no light at all.
     ///
-    /// A window moves by whole cells, so the frames it spends on the same one
-    /// are frames a client has no reason to wake for; the breathe turns over
-    /// once a period, and not on every frame of one. What a frame paints is
-    /// the answer, rather than the arithmetic that got it there.
-    pub(crate) fn turning(row: &Line, motion: Motion, now_ms: u64) -> Option<u64> {
-        let painted = across(row, motion, now_ms);
+    /// What a frame paints is the answer, rather than the arithmetic that got
+    /// it there: a row too short to hold a whole light is lit for the frames
+    /// the light crosses it in, and rests for the rest of the spacing — frames
+    /// a client has no reason to be woken for.
+    pub(crate) fn turning(
+        row: &Line,
+        room: usize,
+        front: Option<Front>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        // A crown held at the front moves when the words do, and the reveal
+        // says when that is: no frame between two of its steps paints
+        // anything.
+        if let Some(front) = landing(room, front) {
+            return Some(front.next.max(now_ms.saturating_add(1)));
+        }
+
+        let painted = across(row, room, front, now_ms);
         let at = frame(now_ms);
 
-        // A turn comes within one period of the motion, and the period after
-        // that is the one it began in: a row that paints the same through it
-        // all paints that for ever. A clock at its end has no frame past it,
-        // and saturates rather than wrapping round to one it has been in.
-        for ahead in 1..=FRAMES + 1 {
+        // A light moves a cell a frame, so a row wide enough to hold one wears
+        // a new face on every frame. The frames of a spacing are all the faces
+        // there are, and one past them is the frame it began in.
+        for ahead in 1..=SPACING as u64 + 1 {
             let then = at.saturating_add(ahead).saturating_mul(FRAME_MS);
 
-            if across(row, motion, then) != painted {
+            if then > now_ms && across(row, room, front, then) != painted {
                 return Some(then);
             }
         }
@@ -452,40 +496,37 @@ mod motion {
         None
     }
 
-    /// `row` with `motion` on it, at the frame `now_ms` is in.
-    pub(crate) fn across(row: &Line, motion: Motion, now_ms: u64) -> Line {
-        match motion {
-            Motion::Shine => swept(row, now_ms),
-            Motion::Breathe => swelling(row, now_ms),
-        }
-    }
-
-    /// The shine: the base a header's words are left in while its work goes,
-    /// an edge either side of a crown at full brightness. The window sweeps
-    /// left to right once a period, and travels the row's own width and its
-    /// own, so that it comes in and leaves rather than beginning on the words.
-    fn swept(row: &Line, now_ms: u64) -> Line {
-        let cells = columns(&row.text());
-        let travel = cells + WINDOW;
-        let at = (frame(now_ms) % FRAMES) as usize * travel / FRAMES as usize;
-        let crown = at + WINDOW / 2;
+    /// The crown held on the last cell shown, its edge behind it: the light
+    /// does not move, the words do.
+    fn held(row: &Line, cells: usize) -> Line {
+        let crown = cells.saturating_sub(1);
 
         row.restyle(0, cells, Style::ShineBase)
-            .restyle(at, at + WINDOW, Style::ShineEdge)
+            .restyle(crown.saturating_sub(EDGE), crown, Style::ShineEdge)
             .restyle(crown, crown + 1, Style::ShineCore)
     }
 
-    /// The breathe: the words of work paused while it waits on a child, the
-    /// whole row swelling from the base to the edge and back. It turns over at
-    /// a shine's period and takes two of them, on the same clock, so the two
-    /// motions cannot drift apart.
-    fn swelling(row: &Line, now_ms: u64) -> Line {
-        let style = match (frame(now_ms) / FRAMES) % 2 {
-            0 => Style::ShineBase,
-            _ => Style::ShineEdge,
-        };
+    /// One light every SPACING cells, the whole train a cell a frame: a
+    /// column is lit at the same moment on every row, whatever the row is
+    /// long and whatever the words already on it, so a row that fills as it
+    /// arrives does not speed its own light up. What the light leaves is the
+    /// base a header's words are left in while its work goes.
+    fn swept(row: &Line, cells: usize, now_ms: u64) -> Line {
+        let mut line = row.restyle(0, cells, Style::ShineBase);
+        let mut crown = (frame(now_ms) % SPACING as u64) as usize;
 
-        row.restyle(0, columns(&row.text()), style)
+        while crown < cells {
+            line = line
+                .restyle(
+                    crown.saturating_sub(EDGE),
+                    crown.saturating_add(EDGE + 1),
+                    Style::ShineEdge,
+                )
+                .restyle(crown, crown + 1, Style::ShineCore);
+            crown += SPACING;
+        }
+
+        line
     }
 }
 
@@ -647,51 +688,169 @@ mod tests {
         assert_eq!(cache_warmth(&mirror, 310_000), Some("stale".into()));
     }
 
-    /// When a motion turns: the breathe over a whole period, the window by the
-    /// cell it reaches, and a row with no words in it never.
-    #[test]
-    fn a_motion_turns_when_what_it_paints_would_change() {
-        use crate::page::Motion;
-        use lh_front::{Line, line::Style};
+    /// The cells of `row` whose crown is on them: the light at its brightest.
+    fn crowned(row: &lh_front::Line) -> Vec<usize> {
+        use lh_front::{line::Style, width::columns};
 
-        let row = |text: &str| Line::new(Style::Text, text);
-        let short = row("ls");
-        let long = row(&"x".repeat(40));
+        let mut at = 0;
+        let mut covered = Vec::new();
 
-        // The breathe swells a period and returns on the next: it turns once
-        // in each, and no frame between two turns says anything new.
-        for now in [0, 75, 2_399] {
-            assert_eq!(motion::turning(&short, Motion::Breathe, now), Some(2_400));
+        for span in &row.spans {
+            let cells = columns(&span.text);
+
+            if span.style == Style::ShineCore {
+                covered.extend(at..at + cells);
+            }
+            at += cells;
         }
-        assert_eq!(motion::turning(&short, Motion::Breathe, 2_400), Some(4_800));
 
-        // The turns from the first frame, while they fall inside two periods.
-        let faces = |row: &Line, motion: Motion| {
-            let mut turns: Vec<u64> = Vec::new();
-            let mut now = 0;
+        covered
+    }
 
-            while let Some(next) = motion::turning(row, motion, now) {
-                if next > 4_800 || turns.len() == 6 {
-                    break;
-                }
-                turns.push(next);
-                now = next;
+    fn row(cells: usize) -> lh_front::Line {
+        lh_front::Line::new(lh_front::line::Style::Text, &"x".repeat(cells))
+    }
+
+    /// A light moves a cell a frame whatever the row is long: nothing is
+    /// stretched over a row of two hundred cells, and nothing crawls on one of
+    /// twenty.
+    #[test]
+    fn a_frame_moves_the_crown_one_cell_whatever_the_row_is_long() {
+        for cells in [20, 200] {
+            let row = row(cells);
+            let mut seen: Vec<usize> = Vec::new();
+
+            for frame in 0..=10 {
+                let crowned = crowned(&motion::across(&row, cells, None, frame * 50));
+
+                assert_eq!(
+                    crowned.first().copied(),
+                    Some(frame as usize),
+                    "{cells} cells at frame {frame}"
+                );
+                seen.push(crowned[0]);
             }
 
-            turns
+            // Consecutive frames are one cell apart: the crown never jumps a
+            // cell, and never stands still on one.
+            assert!(
+                seen.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                "{cells} cells: {seen:?}"
+            );
+        }
+    }
+
+    /// The pace is the row's own nowhere: a row of twenty cells and a row of
+    /// two hundred are crossed at the same cells a second, which is what makes
+    /// a long row read as one light moving rather than a stretch.
+    #[test]
+    fn the_light_keeps_one_pace_on_every_row() {
+        let crossed = |cells: usize, held_ms: u64| {
+            let row = row(cells);
+            let crown = |now: u64| crowned(&motion::across(&row, cells, None, now))[0];
+
+            crown(held_ms) - crown(0)
         };
 
-        // A window crosses two words in three faces: both of them, the second,
-        // and one that has left the row until the period brings it back.
-        assert_eq!(
-            faces(&short, Motion::Shine),
-            [375, 750, 2_400, 2_775, 3_150, 4_800]
-        );
-        // A row long enough to fill the travel wears a new face every frame.
-        assert_eq!(faces(&long, Motion::Shine), [75, 150, 225, 300, 375, 450]);
+        assert_eq!(crossed(20, 500), 10, "ten cells in half a second");
+        assert_eq!(crossed(200, 500), 10);
+        assert_eq!(crossed(20, 500), crossed(200, 500));
+    }
 
-        // A row with no words in it wears no window and swells nothing.
-        assert_eq!(motion::turning(&row(""), Motion::Breathe, 0), None);
-        assert_eq!(motion::turning(&row(""), Motion::Shine, 0), None);
+    /// What a frame paints is the answer: the turn named is the frame that
+    /// paints something else, and a row with no words in it turns never.
+    #[test]
+    fn the_turn_named_is_the_frame_that_paints_something_else() {
+        let wide = row(40);
+
+        for now in [0, 51, 1_037, 2_399] {
+            let turn = motion::turning(&wide, 40, None, now).expect("a frame ahead");
+
+            assert!(turn > now, "{now} turns at {turn}");
+            assert_ne!(
+                motion::across(&wide, 40, None, turn),
+                motion::across(&wide, 40, None, now),
+                "the frame named paints what the one before it did, at {now}"
+            );
+        }
+
+        // A row too short to hold a whole light is dark for most of a spacing:
+        // its one cell is lit for three frames in forty-eight and no other.
+        let tiny = row(1);
+
+        assert_eq!(motion::turning(&tiny, 1, None, 0), Some(50));
+        assert_eq!(motion::turning(&tiny, 1, None, 150), Some(2_400));
+
+        // A row with no words in it wears no light at all.
+        assert_eq!(motion::turning(&row(0), 0, None, 0), None);
+    }
+
+    /// The crown of words that are still arriving stands on the last cell
+    /// they have reached, and does not move until they do: the words are what
+    /// moves, and the light waits at their front for them.
+    #[test]
+    fn a_crown_holds_the_front_of_words_still_arriving() {
+        use lh_front::{line::Style, width::columns};
+
+        let row = row(8);
+        let held = motion::Front {
+            cells: 5,
+            next: 1_000,
+        };
+        let across = motion::across(&row, 80, Some(held), 0);
+
+        assert_eq!(crowned(&across), [4], "the last cell shown");
+        assert_eq!(
+            columns(&across.text()),
+            8,
+            "and no cell of the row is added"
+        );
+        assert_eq!(
+            across,
+            motion::across(&row, 80, Some(held), 950),
+            "a frame between two steps paints nothing new"
+        );
+        assert_eq!(motion::turning(&row, 80, Some(held), 0), Some(1_000));
+
+        // The words up to the front are the light's: the base it leaves, its
+        // edge, and the crown on the last cell shown. What is past the front
+        // is no words yet, and is left as the row had it.
+        let styles: Vec<Style> = across
+            .spans
+            .iter()
+            .flat_map(|span| std::iter::repeat_n(span.style, columns(&span.text)))
+            .collect();
+
+        assert_eq!(
+            styles,
+            [
+                Style::ShineBase,
+                Style::ShineBase,
+                Style::ShineEdge,
+                Style::ShineEdge,
+                Style::ShineCore,
+                Style::Text,
+                Style::Text,
+                Style::Text,
+            ]
+        );
+    }
+
+    /// Past the width the row has, and once the words stop arriving, the light
+    /// is the row's own again and crosses it at the one speed.
+    #[test]
+    fn a_crown_lets_the_row_go_once_its_words_fill_it() {
+        let row = row(8);
+
+        // The words reach the row's last cell: nothing is held, and the light
+        // moves, one cell a frame.
+        let full = motion::Front {
+            cells: 8,
+            next: 1_000,
+        };
+
+        assert_eq!(crowned(&motion::across(&row, 8, Some(full), 0)), [0]);
+        assert_eq!(crowned(&motion::across(&row, 8, Some(full), 50)), [1]);
+        assert_eq!(motion::turning(&row, 8, Some(full), 0), Some(50));
     }
 }

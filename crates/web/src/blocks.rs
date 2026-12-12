@@ -17,7 +17,7 @@ use lh_session::{
 use lh_view::{
     outline::Shape,
     page::{
-        self, Key, Motion, Zoom,
+        self, Key, Zoom,
         lines::{Env, Held, Lines},
     },
 };
@@ -58,7 +58,7 @@ pub fn project(
             text: lines.detail(&block.key),
             carried: lines.carried(&block.key),
             depth: block.depth,
-            motion: lines.motion(&block.key).map(Motion::name),
+            active: lines.active(&block.key),
             open,
             group,
             tone: lines.tone(&block.key).into(),
@@ -106,8 +106,8 @@ fn file(held: Held<'_>) -> HeldOut {
 pub(crate) fn json_block_size(block: &BlockOut) -> usize {
     // {"id":,"kind":,"head":,"text":,"depth":} = 40 bytes, plus 1 for comma.
     const FIXED: usize = 40 + 1;
-    // ,"motion": before the word when one is said: 12 bytes around it.
-    const MOTION: usize = 12;
+    // ,"active":true = 14 bytes where the block's work is not done.
+    const ACTIVE: usize = 14;
     // ,"carried":true = 15 bytes when the detail carries the request.
     const CARRIED: usize = 15;
     // ,"open":true = 12 bytes when open is true.
@@ -130,7 +130,7 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
         + json_string_size(&block.head)
         + json_string_size(&block.text)
         + decimal_digits(block.depth)
-        + block.motion.map_or(0, |motion| MOTION + motion.len())
+        + usize::from(block.active) * ACTIVE
         + usize::from(block.carried) * CARRIED
         + usize::from(block.open) * OPEN
         + usize::from(block.group) * GROUP
@@ -329,7 +329,7 @@ mod tests {
                 text: "hello world".into(),
                 carried: false,
                 depth: 0,
-                motion: None,
+                active: false,
                 open: false,
                 group: false,
                 tone: String::new(),
@@ -342,7 +342,7 @@ mod tests {
                 text: "line1\nline2\r\t\x08\x0c\x00\x1f emoji 🚀 日本語".into(),
                 carried: true,
                 depth: 123,
-                motion: Some("shine"),
+                active: true,
                 open: true,
                 group: false,
                 tone: "fault".into(),
@@ -355,7 +355,7 @@ mod tests {
                 text: String::new(),
                 carried: false,
                 depth: 9,
-                motion: None,
+                active: false,
                 open: false,
                 group: true,
                 tone: String::new(),
@@ -368,7 +368,7 @@ mod tests {
                 text: "\u{0001}\u{001e}\"".repeat(10),
                 carried: true,
                 depth: 10,
-                motion: Some("breathe"),
+                active: true,
                 open: true,
                 group: true,
                 tone: String::new(),
@@ -385,7 +385,7 @@ mod tests {
                 text: String::new(),
                 carried: false,
                 depth: 0,
-                motion: None,
+                active: false,
                 open: true,
                 group: false,
                 tone: String::new(),
@@ -398,7 +398,7 @@ mod tests {
                 text: String::new(),
                 carried: true,
                 depth: 1,
-                motion: None,
+                active: false,
                 open: false,
                 group: true,
                 tone: "ask".into(),
@@ -411,7 +411,7 @@ mod tests {
                 text: String::new(),
                 carried: false,
                 depth: 2,
-                motion: None,
+                active: false,
                 open: true,
                 group: true,
                 tone: String::new(),
@@ -424,7 +424,7 @@ mod tests {
                 text: String::new(),
                 carried: false,
                 depth: 2,
-                motion: None,
+                active: false,
                 open: false,
                 group: false,
                 tone: String::new(),

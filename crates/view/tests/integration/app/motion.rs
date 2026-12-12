@@ -60,8 +60,8 @@ fn going(command: &str) -> App {
     app
 }
 
-/// The same turn with its call waiting on a child instead: its header
-/// breathes.
+/// The same turn with its call waiting on a child instead: its work is still
+/// going, and its header moves like any other.
 fn waiting() -> App {
     let mut app = following();
 
@@ -140,7 +140,7 @@ fn the_time_the_screen_names_is_the_frame_that_changes_it() {
 
     for (shape, mut app, moving) in shapes {
         assert_eq!(moving_rows(&mut app, 0), moving, "{shape}");
-        let mut times: Vec<u64> = (0..32).map(|frame| frame * 75).collect();
+        let mut times: Vec<u64> = (0..32).map(|frame| frame * 50).collect();
         // A time between two frames asks for the frame after it.
         times.push(1_037);
 
@@ -161,9 +161,9 @@ fn the_time_the_screen_names_is_the_frame_that_changes_it() {
 fn a_screen_laid_in_the_past_is_drawn_again() {
     let mut app = going("ls");
 
-    // Laid at nothing, the window's next face comes at 375.
+    // Laid at nothing, the light's next cell comes a frame later.
     rows(&mut app, 0);
-    assert_eq!(app.due(0), Some(375));
+    assert_eq!(app.due(0), Some(50));
 
     // Asked at a time past that, the screen says to draw it now.
     assert_eq!(app.due(500), Some(500));
@@ -179,45 +179,49 @@ fn the_end_of_the_clock_names_no_time() {
     assert_eq!(app.due(u64::MAX), None);
 }
 
-/// A header that breathes turns over once a period: it is woken for those two
-/// turns in two periods, and for nothing of the sixty-four frames between.
+/// Work paused on a child is work still going: the header carries the same
+/// light as any other, and is woken for on the frames it paints.
 #[test]
-fn a_header_that_breathes_wakes_once_for_each_time_it_turns() {
+fn a_header_that_waits_on_a_child_shines_like_any_other() {
     let mut app = waiting();
 
-    // The mark it wears is a breathe, and the screen says when it turns next.
     assert!(
         rows(&mut app, 0)
             .iter()
             .any(|row| row.text().contains("review"))
     );
-    assert_eq!(app.due(0), Some(2_400), "one period of the swell");
+    assert_eq!(app.due(0), Some(50), "the next frame of the light");
 
-    let (wakes, painted) = waking(&mut app, 0, 4_800);
-
-    assert_eq!(wakes, 2, "two turns in two periods, not one a frame");
-    assert_eq!(painted, 2, "and each wake paints one of them");
-}
-
-/// A window crosses the row it is on: woken for each face it wears there, and
-/// for a row too short to fill its travel that is fewer than a frame each time.
-#[test]
-fn a_window_wakes_only_for_the_faces_it_wears() {
-    // Two words: three faces a period, since the window leaves the row before
-    // the period ends.
-    let mut short = going("ls");
-    let (wakes, painted) = waking(&mut short, 0, 4_800);
+    let (wakes, painted) = waking(&mut app, 0, 1_000);
 
     assert_eq!(wakes, painted, "every wake paints something else");
-    assert_eq!(wakes, 6, "three faces in each of two periods");
+    assert_eq!(
+        wakes, 15,
+        "one a frame while the light is on its fifteen cells"
+    );
+}
 
-    // A row long enough that the window spends the period over it wears a new
-    // face on every frame but the last two, where it has left the words.
+/// A light moves a cell a frame: a row long enough to hold one is woken for on
+/// every frame, and a row too short for that only for the frames it is lit.
+#[test]
+fn a_light_wakes_only_the_frames_it_is_on_the_row_for() {
+    // Two words: lit for seven frames of each spacing of forty-eight, and no
+    // wake for the forty-one it rests.
+    let mut short = going("ls");
+    let (wakes, painted) = waking(&mut short, 0, 2_400);
+
+    assert_eq!(wakes, painted, "every wake paints something else");
+    assert_eq!(
+        wakes, 3,
+        "the crown on either word, the frame it leaves them, and the one it comes back on"
+    );
+
+    // A row long enough to hold a whole light is crossed on every frame.
     let mut long = going(&"x".repeat(48));
     let (wakes, painted) = waking(&mut long, 0, 2_400);
 
     assert_eq!(wakes, painted);
-    assert_eq!(wakes, 30, "one a frame while the window crosses the words");
+    assert_eq!(wakes, 48, "one a frame for one period");
 }
 
 /// Nothing a person cannot see asks for a frame: a row scrolled off the
@@ -246,7 +250,7 @@ fn nothing_that_cannot_be_seen_wakes_the_client() {
     // The same screen, with a menu over it.
     let mut menu = going("ls");
     rows(&mut menu, 0);
-    assert_eq!(menu.due(0), Some(375));
+    assert_eq!(menu.due(0), Some(50));
 
     press(&mut menu, control('p'));
     rows(&mut menu, 0);

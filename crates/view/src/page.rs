@@ -43,27 +43,6 @@ use std::{
     mem::discriminant,
 };
 
-/// What a block shows while its work is not done: the shape of the mark, not
-/// a phase of its own. The log and the owner's status say a block owes
-/// something; this says how the wait for it reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Motion {
-    /// Work going: a bright window sweeping across the header's words.
-    Shine,
-    /// Work paused while it waits on a child: the words themselves swelling.
-    Breathe,
-}
-
-impl Motion {
-    /// The name a page knows it by, in a block's own words.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Shine => "shine",
-            Self::Breathe => "breathe",
-        }
-    }
-}
-
 /// What a block of the page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Key {

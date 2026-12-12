@@ -133,6 +133,30 @@ impl Pace {
         // faster than the clock has nothing new to show twice in a row.
         Some(run.at.saturating_add(over).max(now_ms.saturating_add(1)))
     }
+
+    /// When the front of this run paints something else at `now_ms`, while its
+    /// words are still arriving: more of them, or none at all, where the
+    /// stream stops keeping the rhythm it has kept.
+    ///
+    /// A front is held only against a rhythm: a run the client never measured
+    /// a gap in — the first thing it saw, or a view that joined mid-reply —
+    /// has no pace of its own to hold a light against, and none is made up.
+    /// Where the front has nothing left to show, the stream is still the one
+    /// thing that can give it any, and it is arriving until one of its own
+    /// gaps has gone by with nothing new.
+    pub(crate) fn arriving(&self, now_ms: u64) -> Option<u64> {
+        let span = self.gaps.span()?;
+
+        match self.due(now_ms) {
+            Some(due) => Some(due),
+            // The beat has been and gone: the stream has stopped, and what is
+            // shown of it stands.
+            None if now_ms <= self.at.saturating_add(span) => {
+                Some(self.at.saturating_add(span).saturating_add(1))
+            }
+            None => None,
+        }
+    }
 }
 
 /// The recent gaps a span is measured over, oldest replaced by newest.
@@ -188,6 +212,13 @@ impl Reveal {
             text: self.text.shown(now_ms),
             reasoning: self.reasoning.shown(now_ms),
         }
+    }
+
+    /// When the reasoning that is arriving paints something else at `now_ms`,
+    /// while it is still arriving: the row of a thought is drawn up to this
+    /// front, and a light is held at it until the moment it names.
+    pub(crate) fn arriving(&self, now_ms: u64) -> Option<u64> {
+        self.reasoning.arriving(now_ms)
     }
 
     /// When the shown text next grows, if it is going to.
@@ -254,6 +285,38 @@ mod tests {
         assert_eq!(pace.due(100), Some(110), "one byte per 10ms");
         assert_eq!(pace.due(199), Some(200));
         assert_eq!(pace.due(200), None, "nothing left to show");
+    }
+
+    #[test]
+    fn a_front_is_held_only_against_the_rhythm_of_its_own_stream() {
+        let mut pace = Pace::default();
+
+        // No gap measured is no pace of its own: what arrived is shown whole,
+        // and no light is held against a rhythm the stream never showed.
+        pace.observe(0, 10);
+        assert_eq!(pace.arriving(0), None);
+
+        pace.observe(100, 20);
+
+        // A hundred for ten bytes: the front catches up over the hundred, and
+        // it is arriving until one of the stream's own gaps has gone by with
+        // nothing new.
+        assert_eq!(pace.arriving(100), Some(110));
+        assert_eq!(
+            pace.arriving(150),
+            Some(160),
+            "the front still has to catch"
+        );
+        assert_eq!(
+            pace.arriving(200),
+            Some(201),
+            "caught up, the stream is one gap silent"
+        );
+        assert_eq!(
+            pace.arriving(201),
+            None,
+            "and a stream a gap behind has stopped"
+        );
     }
 
     #[test]
