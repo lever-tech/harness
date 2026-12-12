@@ -31,6 +31,36 @@ fn head(records: Vec<serde_json::Value>, key: Key) -> Vec<String> {
     words(Lines::new(&mirror, &env).head(&key, 40, true))
 }
 
+/// A file a provider refused says so in one row, and what it said below it.
+#[test]
+fn withheld() {
+    let file = json!({
+        "type": "image/png", "bytes": 1024, "width": 480, "height": 300,
+        "sha256": "a".repeat(64), "name": "render.png",
+    });
+    let mirror = mirror(vec![
+        started(1),
+        json!({
+            "type": "withheld",
+            "files": [file],
+            "detail": "ProviderRejected · status 400 · invalid PNG image",
+        }),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let id = node(1, Part::Withheld);
+    let row = "withheld · render.png, image/png 480x300, 1 KiB";
+    let why = "the provider refused the request that carried it: \
+               ProviderRejected · status 400 · invalid PNG image";
+
+    assert_eq!(lines.kind(&id), "withheld");
+    assert_eq!(lines.statement(&id), row);
+    assert_eq!(lines.detail(&id), why);
+    assert_eq!(words(lines.head(&id, 40, true)).join(" "), row);
+    assert_eq!(lines.source(&id), format!("{row}\n{why}"));
+}
+
 /// Prompts keep their words, with no decoration, and answers use markdown spans.
 #[test]
 fn user_and_answer() {

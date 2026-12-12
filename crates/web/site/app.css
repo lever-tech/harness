@@ -310,7 +310,7 @@ summary .head,
 
 .block[data-kind="work"], .block[data-kind="group"], .block[data-kind="thought"],
 .block[data-kind="call"], .block[data-kind="agent"], .block[data-kind="failed"],
-.block[data-kind="note"], .block[data-kind=""] {
+.block[data-kind="note"], .block[data-kind="withheld"], .block[data-kind=""] {
   font-size: 14px;
   letter-spacing: -0.006em;
 }

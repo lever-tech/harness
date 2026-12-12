@@ -23,8 +23,9 @@ use lh_core::{
     },
     error::{Error, Result},
     grant::Grant,
+    media::Media,
     policy,
-    record::{Frame, PolicyRecord, Purpose, Settings, WHY_LIMIT},
+    record::{Attempt, Frame, PolicyRecord, Purpose, Settings, WHY_LIMIT},
     text,
     usage::{Usage, UsageTotal},
     value::{Ref, valid_loads},
@@ -99,6 +100,12 @@ pub struct State {
     /// What each note told the model, by the tool it is of.
     notes: BTreeMap<Source, Vec<(String, String)>>,
 
+    /// Files a provider refused, by their digest, with what it said of each:
+    /// no request carries one again.
+    withheld: BTreeMap<String, Arc<str>>,
+    /// Files a request the provider took carried, since the frame last named
+    /// another endpoint or model: a later refusal cannot be blamed on them.
+    proven: BTreeSet<String>,
     /// The last request for a reply failed, and nothing was said since.
     after_failure: bool,
     /// What a reply that broke off had shown: text the model did not end.
@@ -135,6 +142,8 @@ impl Default for State {
             measured_len: 0,
             names: names::Names::default(),
             notes: BTreeMap::new(),
+            withheld: BTreeMap::new(),
+            proven: BTreeSet::new(),
             after_failure: false,
             broken: BTreeSet::new(),
             ended: None,
@@ -152,6 +161,12 @@ fn invalid() -> Error {
 #[track_caller]
 fn require(holds: bool) -> Result<()> {
     if holds { Ok(()) } else { Err(invalid()) }
+}
+
+/// Whether the provider took the request: whatever its answer then did, the
+/// body was one it read.
+fn accepted(attempt: &Attempt) -> bool {
+    (200..300).contains(&attempt.http_status) && attempt.purpose != Purpose::Summary
 }
 
 fn message_tokens(message: &Message) -> u64 {
@@ -231,6 +246,30 @@ impl State {
     /// The messages the next request sends, after the frame's instructions.
     pub fn context(&self) -> &[Slot] {
         &self.current().slots
+    }
+
+    /// What the provider said of a file it refused, if it refused it.
+    pub fn withheld(&self, sha256: &str) -> Option<&Arc<str>> {
+        self.withheld.get(sha256)
+    }
+
+    /// The files of `carried` the provider has not taken: what a request it
+    /// refused may be blamed on.
+    pub fn unproven(&self, carried: &[Media]) -> Vec<Media> {
+        let unknown = carried
+            .iter()
+            .filter(|file| !self.proven.contains(&file.sha256));
+
+        unknown.cloned().collect()
+    }
+
+    /// The digests of the files the context carries, without those no
+    /// request sends: what a request of it would carry.
+    fn carried(&self) -> Vec<String> {
+        let files = self.context().iter().flat_map(|slot| &slot.message.files);
+        let sent = files.filter(|file| !self.withheld.contains_key(&file.sha256));
+
+        sent.map(|file| file.sha256.clone()).collect()
     }
 
     /// What a name a call gives means now.
@@ -531,9 +570,30 @@ impl State {
                     self.measured_len = self.context().len();
                 }
 
+                // What the provider took, it takes: the files such a request
+                // carried are ones no later refusal can be blamed on. A
+                // summary carries messages the log does not name, so nothing
+                // it took is known from here.
+                if accepted(attempt) {
+                    let carried = self.carried();
+
+                    self.proven.extend(carried);
+                }
+
                 // Only a reply inside a turn can leave a broken reply after it.
                 if self.turn.is_some() && attempt.purpose == Purpose::Reply {
                     self.after_failure = attempt.error.is_some();
+                }
+            }
+
+            Record::Withheld(withheld) => {
+                require(withheld.valid())?;
+                let fresh = |file: &Media| !self.withheld.contains_key(&file.sha256);
+                require(withheld.files.iter().all(fresh))?;
+
+                let said: Arc<str> = Arc::from(withheld.detail.as_str());
+                for file in &withheld.files {
+                    self.withheld.insert(file.sha256.clone(), said.clone());
                 }
             }
 
@@ -592,6 +652,15 @@ impl State {
     }
 
     fn set_frame(&mut self, frame: &Frame) {
+        // Another endpoint or another model has read nothing of what this
+        // one took, so every file is unproven to it.
+        let moved = self.frame.as_ref().is_some_and(|(current, _)| {
+            current.endpoint != frame.endpoint || current.model != frame.model
+        });
+        if moved {
+            self.proven.clear();
+        }
+
         let system = message_tokens(&frame.system());
         let overhead = system.saturating_add(compaction::overhead(frame));
         self.frame = Some((frame.clone(), overhead));

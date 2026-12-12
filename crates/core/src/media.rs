@@ -118,6 +118,16 @@ impl Media {
             lines: None,
         })
     }
+    /// What a request says where this file would be once a provider has
+    /// refused it: what it is, and the provider's own words.
+    pub fn withheld(&self, detail: &str) -> String {
+        let noun = match self.kind.pixels() {
+            true => "image",
+            false => "document",
+        };
+
+        format!("{noun} withheld: the provider refused the request that carried it: {detail}")
+    }
     /// The name a provider gets with a document: the user's, else its digest and extension.
     pub fn filename(&self) -> String {
         self.name

@@ -11,7 +11,7 @@
 //! backwards. The tree begins at the window's first `started` record: what
 //! lies before it is the rest of a turn the view has not read yet. So every
 //! turn shown is whole, and a node is the same node whatever the window.
-use crate::record::{Done, Edit, EditKind, Entry, Outcome, Record, Seq};
+use crate::record::{Done, Edit, EditKind, Entry, Outcome, Record, Seq, Withheld};
 use lh_core::{
     conversation::{Call, Message, Prompt, Role, ToolResult},
     error::Error,
@@ -42,6 +42,7 @@ pub enum Part {
     Call(u32),
     Failure,
     Edit,
+    Withheld,
 }
 
 pub struct Node {
@@ -69,6 +70,8 @@ pub enum Kind {
     Failure(Tried),
     /// The context was made anew. What it left out stays above.
     Edit(Edited),
+    /// A provider refused files, so no request carries them again.
+    Withheld(Refused),
 }
 
 /// A record held where it lies, read as the one thing it is known to carry.
@@ -140,6 +143,10 @@ held!(
 held!(
     /// An `edit` record.
     Changed, Edit, Record::Edit(edit) => edit
+);
+held!(
+    /// A `withheld` record: files, and what the provider said of them.
+    Refused, Withheld, Record::Withheld(withheld) => withheld
 );
 
 #[derive(Clone)]
@@ -819,6 +826,23 @@ impl History {
                 self.flush_unreplied();
                 self.timeline.changed(seq);
                 self.edit(seq, record);
+            }
+            Record::Withheld(_) => {
+                let id = Id {
+                    seq,
+                    part: Part::Withheld,
+                };
+                let Some(refused) = Refused::of(record) else {
+                    return;
+                };
+
+                if let Some(work) = self.work(id) {
+                    work.push(Node {
+                        id,
+                        kind: Kind::Withheld(refused),
+                        children: Vec::new(),
+                    });
+                }
             }
             Record::Rewind { to } => {
                 self.flush_unreplied();
