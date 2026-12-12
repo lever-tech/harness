@@ -9,11 +9,14 @@ use super::{
     resolve::{self, Wanted},
     setup,
 };
-use lh_core::error::{Error, Fact, Result};
+use lh_core::{
+    error::{Error, Fact, Result},
+    text::shell_word,
+};
 use lh_daemon::client::Connection;
 use lh_host::{
     clock::Clock,
-    config::{Config, Looks},
+    config::{Config, Looks, Paths},
 };
 use lh_session::protocol::{Down, Event, UPLOAD_LIMIT, Up};
 use lh_terminal::{Input, Terminal};
@@ -219,12 +222,6 @@ fn open(
     require_tty()?;
     let notify = looks.notify;
     let zoom = looks.zoom;
-    let stats_state = super::state_dir(invocation).ok();
-    // A file that cannot be read is carried to the panel rather than kept from
-    // the screen: a session reads only the profile it runs, so a spare record
-    // it never reads must not shut a person out of a session that opened. The
-    // panel says the file could not be read, and draws no figure from a guess.
-    let stats_billings = super::setup::billings(invocation);
 
     let mut terminal = Terminal::enter()?;
     terminal.dress(&looks.theme);
@@ -234,7 +231,6 @@ fn open(
     };
     // The view's clock: only differences of it are ever shown.
     let clock = Clock::from_env();
-    let mut lived = Lived::begin(&clock);
 
     // A session the person makes from here starts as this one did.
     let origin = Origin {
@@ -246,8 +242,8 @@ fn open(
         started_unix_ms: clock.wall_ms(),
         remote: invocation.has("host"),
     };
-    let client: String = connection.identity().into();
-    let mut app = App::new(session, client.clone(), origin, env, width, height)
+    let name: String = connection.identity().into();
+    let mut app = App::new(session, name.clone(), origin, env, width, height)
         .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
     app.set_notify(notify);
     app.set_zoom(zoom);
@@ -256,171 +252,225 @@ fn open(
         app.set_keymap(keymap);
     }
 
-    let mut now = || lived.millis(&clock);
+    let mut client = Client {
+        name,
+        terminal,
+        app,
+        clock,
+        connection: Some(connection),
+        // The drafts sent and not heard kept yet: what a client going waits
+        // for, a bounded while.
+        sent: Sent::default(),
+    };
 
-    let mut connection = Some(connection);
-    // The drafts sent and not heard kept yet: what a client going waits for,
-    // a bounded while.
-    let mut sent = Sent::default();
-    let mut intents = VecDeque::from(app.open());
-    // What the person wrote on the way in goes as if written here first.
-    intents.extend(prompt.into_iter().flat_map(|prompt| app.begin(prompt)));
-    let mut happened = VecDeque::new();
-    // The answer of a reconnect that is away, heard on a tick.
-    let mut pending: Option<Receiver<Result<Connection>>> = None;
-    // Results from local clipboard/file reader workers.
-    let (worker_tx, worker_rx) = mpsc::channel::<Occurrence>();
-    let active_workers = Arc::new(AtomicUsize::new(0));
-    // Results owed: one for each worker started, one given back for each one
-    // read. While one is owed the loop never waits longer than a worker's
-    // tick, so a result already in the channel is read before the next sleep,
-    // and one whose worker finished between the drain and the wait is no
-    // longer waited past.
-    let mut owed = Owed::default();
+    // However the loop ends — the key that quits, a hangup, a fault of the
+    // terminal or of the owner — the client leaves by this one way, so that
+    // the screen is given back and the line said whatever happened.
+    let ended = client.carry(invocation, prompt);
 
-    loop {
-        while let Ok(occurrence) = worker_rx.try_recv() {
-            owed.drained();
-            happened.push_back(occurrence);
-        }
-        // A reconnect away is done when it says so: what it found is the
-        // connection from here on, and the view hears it as it always did.
-        let heard = pending.as_ref().map(Receiver::try_recv);
+    client.leave(invocation, ended)
+}
 
-        match heard {
-            Some(Ok(Ok(found))) => {
-                connection = Some(found);
-                happened.push_back(Occurrence::Found);
-                pending = None;
+/// A client at a terminal, for as long as it lasts: what it paints on, what it
+/// drives, what it speaks to, and what it has sent and not heard kept yet.
+struct Client {
+    /// The name this client is known to the owner by.
+    name: String,
+    terminal: Terminal,
+    app: App,
+    /// The view's clock: only differences of it are ever shown.
+    clock: Clock,
+    connection: Option<Connection>,
+    sent: Sent,
+}
+
+impl Client {
+    /// The loop a client is while it lasts: what happens is carried to the
+    /// view, and what the view asks for is done before the next screen is
+    /// shown. It ends with a value — `Ok` for the key that quits and for a
+    /// hangup, the fault for anything the terminal or the owner did — so that
+    /// `open` says the same thing however it ended.
+    fn carry(&mut self, invocation: &Invocation<'_>, prompt: Option<String>) -> Result<u8> {
+        let Client {
+            terminal,
+            app,
+            clock,
+            connection,
+            name,
+            sent,
+            ..
+        } = self;
+        let client: &str = name;
+        let stats_state = super::state_dir(invocation).ok();
+        // A file that cannot be read is carried to the panel rather than kept
+        // from the screen: a session reads only the profile it runs, so a spare
+        // record it never reads must not shut a person out of a session that
+        // opened. The panel says the file could not be read, and draws no
+        // figure from a guess.
+        let stats_billings = super::setup::billings(invocation);
+        let mut lived = Lived::begin(clock);
+        let mut now = || lived.millis(clock);
+
+        let mut intents = VecDeque::from(app.open());
+        // What the person wrote on the way in goes as if written here first.
+        intents.extend(prompt.into_iter().flat_map(|prompt| app.begin(prompt)));
+        let mut happened = VecDeque::new();
+        // The answer of a reconnect that is away, heard on a tick.
+        let mut pending: Option<Receiver<Result<Connection>>> = None;
+        // Results from local clipboard/file reader workers.
+        let (worker_tx, worker_rx) = mpsc::channel::<Occurrence>();
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        // Results owed: one for each worker started, one given back for each one
+        // read. While one is owed the loop never waits longer than a worker's
+        // tick, so a result already in the channel is read before the next sleep,
+        // and one whose worker finished between the drain and the wait is no
+        // longer waited past.
+        let mut owed = Owed::default();
+
+        loop {
+            while let Ok(occurrence) = worker_rx.try_recv() {
+                owed.drained();
+                happened.push_back(occurrence);
+            }
+            // A reconnect away is done when it says so: what it found is the
+            // connection from here on, and the view hears it as it always did.
+            let heard = pending.as_ref().map(Receiver::try_recv);
+
+            match heard {
+                Some(Ok(Ok(found))) => {
+                    *connection = Some(found);
+                    happened.push_back(Occurrence::Found);
+                    pending = None;
+                }
+
+                Some(Ok(Err(error))) => {
+                    let why = error.name().to_owned();
+
+                    happened.push_back(Occurrence::Lost(Some(why)));
+                    pending = None;
+                }
+
+                // The attempt ended without an answer: nothing was gained, and
+                // the view asks again as it does for any lost one.
+                Some(Err(TryRecvError::Disconnected)) => {
+                    happened.push_back(Occurrence::Lost(None));
+                    pending = None;
+                }
+
+                // Still away, or none away at all: nothing to hear yet.
+                Some(Err(TryRecvError::Empty)) | None => {}
             }
 
-            Some(Ok(Err(error))) => {
-                let why = error.name().to_owned();
+            // Everything asked for is done before the next screen is shown.
+            while !intents.is_empty() || !happened.is_empty() {
+                while let Some(intent) = intents.pop_front() {
+                    match intent {
+                        // What cannot be sent is lost, and said so even when no
+                        // connection was left to send it on: a prompt is never
+                        // dropped in silence.
+                        Intent::Send(up) => {
+                            if let Up::Draft { session, from, .. } = &up {
+                                sent.saved(session, *from);
+                            }
 
-                happened.push_back(Occurrence::Lost(Some(why)));
-                pending = None;
-            }
+                            let took = connection
+                                .as_mut()
+                                .is_some_and(|connection| connection.send(&up).is_ok());
 
-            // The attempt ended without an answer: nothing was gained, and
-            // the view asks again as it does for any lost one.
-            Some(Err(TryRecvError::Disconnected)) => {
-                happened.push_back(Occurrence::Lost(None));
-                pending = None;
-            }
-
-            // Still away, or none away at all: nothing to hear yet.
-            Some(Err(TryRecvError::Empty)) | None => {}
-        }
-
-        // Everything asked for is done before the next screen is shown.
-        while !intents.is_empty() || !happened.is_empty() {
-            while let Some(intent) = intents.pop_front() {
-                match intent {
-                    // What cannot be sent is lost, and said so even when no
-                    // connection was left to send it on: a prompt is never
-                    // dropped in silence.
-                    Intent::Send(up) => {
-                        if let Up::Draft { session, from, .. } = &up {
-                            sent.saved(session, *from);
+                            if !took {
+                                *connection = None;
+                                happened.push_back(Occurrence::Lost(None));
+                            }
                         }
 
-                        let took = connection
-                            .as_mut()
-                            .is_some_and(|connection| connection.send(&up).is_ok());
+                        // An owner that takes its time to answer is no reason to
+                        // freeze the screen: the attempt is made away from here,
+                        // and the loop hears of it on a tick.
+                        Intent::Connect if pending.is_none() => {
+                            match setup::Target::read(invocation) {
+                                Ok(how) => {
+                                    let (says, back) = mpsc::channel();
+                                    let client = client.to_owned();
 
-                        if !took {
-                            connection = None;
-                            happened.push_back(Occurrence::Lost(None));
+                                    thread::Builder::new()
+                                        .name("attach-reconnect".into())
+                                        .spawn(move || {
+                                            // A client that left wants no answer.
+                                            let _ = says.send(how.connect(true, Some(client)));
+                                        })?;
+                                    pending = Some(back);
+                                }
+
+                                Err(error) => {
+                                    let why = error.name().to_owned();
+
+                                    happened.push_back(Occurrence::Lost(Some(why)));
+                                }
+                            }
                         }
-                    }
 
-                    // An owner that takes its time to answer is no reason to
-                    // freeze the screen: the attempt is made away from here,
-                    // and the loop hears of it on a tick.
-                    Intent::Connect if pending.is_none() => match setup::Target::read(invocation) {
-                        Ok(how) => {
-                            let (says, back) = mpsc::channel();
-                            let client = client.clone();
+                        // One attempt at a time: an ask made while one is away
+                        // is answered by that one.
+                        Intent::Connect => {}
 
-                            thread::Builder::new()
-                                .name("attach-reconnect".into())
-                                .spawn(move || {
-                                    // A client that left wants no answer.
-                                    let _ = says.send(how.connect(true, Some(client)));
-                                })?;
-                            pending = Some(back);
+                        Intent::DiscardInput => terminal.discard_input()?,
+
+                        Intent::Notify(text) => terminal.notify(&text)?,
+
+                        Intent::Copy(text) => {
+                            terminal.copy(&text)?;
+                            let _ = super::clipboard::copy(&text);
                         }
 
-                        Err(error) => {
-                            let why = error.name().to_owned();
+                        Intent::Edit(draft) => {
+                            let edited = super::editor::edit(terminal, &draft);
+                            let edited = edited.map_err(|error| error.report(false));
 
-                            happened.push_back(Occurrence::Lost(Some(why)));
+                            happened.push_back(Occurrence::Edited(edited));
+                            happened.push_back(resized(terminal));
                         }
-                    },
 
-                    // One attempt at a time: an ask made while one is away
-                    // is answered by that one.
-                    Intent::Connect => {}
-
-                    Intent::DiscardInput => terminal.discard_input()?,
-
-                    Intent::Notify(text) => terminal.notify(&text)?,
-
-                    Intent::Copy(text) => {
-                        terminal.copy(&text)?;
-                        let _ = super::clipboard::copy(&text);
-                    }
-
-                    Intent::Edit(draft) => {
-                        let edited = super::editor::edit(&mut terminal, &draft);
-                        let edited = edited.map_err(|error| error.report(false));
-
-                        happened.push_back(Occurrence::Edited(edited));
-                        happened.push_back(resized(&terminal));
-                    }
-
-                    Intent::EditContext {
-                        session,
-                        base_seq,
-                        slots,
-                    } => {
-                        let outcome = match super::editor::edit_context(&mut terminal, &slots) {
-                            Ok(super::editor::ContextEditOutcome::Apply { entries, summary }) => {
-                                ContextEdit::Apply {
+                        Intent::EditContext {
+                            session,
+                            base_seq,
+                            slots,
+                        } => {
+                            let outcome = match super::editor::edit_context(terminal, &slots) {
+                                Ok(super::editor::ContextEditOutcome::Apply {
+                                    entries,
+                                    summary,
+                                }) => ContextEdit::Apply {
                                     session,
                                     base_seq,
                                     entries,
                                     summary,
+                                },
+                                Ok(super::editor::ContextEditOutcome::Cancelled) => {
+                                    ContextEdit::Cancelled
                                 }
-                            }
-                            Ok(super::editor::ContextEditOutcome::Cancelled) => {
-                                ContextEdit::Cancelled
-                            }
-                            Err(error) => ContextEdit::Failed(error.report(false)),
-                        };
+                                Err(error) => ContextEdit::Failed(error.report(false)),
+                            };
 
-                        happened.push_back(Occurrence::ContextEdited(outcome));
-                        happened.push_back(resized(&terminal));
-                    }
-
-                    Intent::Read(text) => {
-                        let read = super::editor::edit(&mut terminal, &text);
-
-                        if let Err(error) = read {
-                            happened.push_back(Occurrence::Edited(Err(error.report(false))));
+                            happened.push_back(Occurrence::ContextEdited(outcome));
+                            happened.push_back(resized(terminal));
                         }
-                        happened.push_back(resized(&terminal));
-                    }
 
-                    Intent::Stats(query) => {
-                        let tx = worker_tx.clone();
-                        let state = stats_state.clone();
-                        let billings = stats_billings.clone();
-                        let guard = WorkerGuard::enter(&active_workers);
-                        let spawned =
-                            thread::Builder::new()
-                                .name("attach-stats".into())
-                                .spawn(move || {
+                        Intent::Read(text) => {
+                            let read = super::editor::edit(terminal, &text);
+
+                            if let Err(error) = read {
+                                happened.push_back(Occurrence::Edited(Err(error.report(false))));
+                            }
+                            happened.push_back(resized(terminal));
+                        }
+
+                        Intent::Stats(query) => {
+                            let tx = worker_tx.clone();
+                            let state = stats_state.clone();
+                            let billings = stats_billings.clone();
+                            let guard = WorkerGuard::enter(&active_workers);
+                            let spawned = thread::Builder::new().name("attach-stats".into()).spawn(
+                                move || {
                                     let _guard = guard;
                                     let outcome = match &billings {
                                         Ok(billings) => {
@@ -431,23 +481,22 @@ fn open(
                                         )),
                                     };
                                     let _ = tx.send(Occurrence::Stats(outcome));
-                                });
-                        match spawned {
-                            Ok(_) => owed.started(),
-                            Err(err) => happened.push_back(Occurrence::Stats(Err(format!(
-                                "could not start stats worker: {err}"
-                            )))),
+                                },
+                            );
+                            match spawned {
+                                Ok(_) => owed.started(),
+                                Err(err) => happened.push_back(Occurrence::Stats(Err(format!(
+                                    "could not start stats worker: {err}"
+                                )))),
+                            }
                         }
-                    }
 
-                    Intent::ReadClipboard { id, session } => {
-                        let tx = worker_tx.clone();
-                        let worker_session = session.clone();
-                        let guard = WorkerGuard::enter(&active_workers);
-                        let spawned =
-                            thread::Builder::new()
-                                .name("attach-clip".into())
-                                .spawn(move || {
+                        Intent::ReadClipboard { id, session } => {
+                            let tx = worker_tx.clone();
+                            let worker_session = session.clone();
+                            let guard = WorkerGuard::enter(&active_workers);
+                            let spawned = thread::Builder::new().name("attach-clip".into()).spawn(
+                                move || {
                                     let _guard = guard;
                                     let outcome = read_clipboard_outcome();
                                     let _ = tx.send(Occurrence::Clipboard {
@@ -455,28 +504,27 @@ fn open(
                                         session: worker_session,
                                         outcome,
                                     });
-                                });
-                        match spawned {
-                            Ok(_) => owed.started(),
-                            Err(err) => happened.push_back(Occurrence::Clipboard {
-                                id,
-                                session,
-                                outcome: ClipboardOutcome::Error(format!(
-                                    "could not start clipboard reader: {err}"
-                                )),
-                            }),
+                                },
+                            );
+                            match spawned {
+                                Ok(_) => owed.started(),
+                                Err(err) => happened.push_back(Occurrence::Clipboard {
+                                    id,
+                                    session,
+                                    outcome: ClipboardOutcome::Error(format!(
+                                        "could not start clipboard reader: {err}"
+                                    )),
+                                }),
+                            }
                         }
-                    }
 
-                    Intent::ReadFile { id, session, path } => {
-                        let tx = worker_tx.clone();
-                        let worker_session = session.clone();
-                        let worker_path = path.clone();
-                        let guard = WorkerGuard::enter(&active_workers);
-                        let spawned =
-                            thread::Builder::new()
-                                .name("attach-file".into())
-                                .spawn(move || {
+                        Intent::ReadFile { id, session, path } => {
+                            let tx = worker_tx.clone();
+                            let worker_session = session.clone();
+                            let worker_path = path.clone();
+                            let guard = WorkerGuard::enter(&active_workers);
+                            let spawned = thread::Builder::new().name("attach-file".into()).spawn(
+                                move || {
                                     let _guard = guard;
                                     let expanded = expand_tilde(&worker_path);
                                     let result = read_local_file(&expanded);
@@ -486,31 +534,30 @@ fn open(
                                         result,
                                         note: None,
                                     });
-                                });
-                        match spawned {
-                            Ok(_) => owed.started(),
-                            Err(err) => happened.push_back(Occurrence::LocalFile {
-                                id,
-                                session,
-                                result: Err(format!("could not read {path}: {err}")),
-                                note: None,
-                            }),
+                                },
+                            );
+                            match spawned {
+                                Ok(_) => owed.started(),
+                                Err(err) => happened.push_back(Occurrence::LocalFile {
+                                    id,
+                                    session,
+                                    result: Err(format!("could not read {path}: {err}")),
+                                    note: None,
+                                }),
+                            }
                         }
-                    }
 
-                    Intent::ProbeMediaPaste {
-                        id,
-                        session,
-                        path,
-                        raw,
-                    } => {
-                        let tx = worker_tx.clone();
-                        let worker_raw = raw.clone();
-                        let guard = WorkerGuard::enter(&active_workers);
-                        let spawned =
-                            thread::Builder::new()
-                                .name("attach-probe".into())
-                                .spawn(move || {
+                        Intent::ProbeMediaPaste {
+                            id,
+                            session,
+                            path,
+                            raw,
+                        } => {
+                            let tx = worker_tx.clone();
+                            let worker_raw = raw.clone();
+                            let guard = WorkerGuard::enter(&active_workers);
+                            let spawned = thread::Builder::new().name("attach-probe".into()).spawn(
+                                move || {
                                     let _guard = guard;
                                     let occ = match probe_local_media(&path) {
                                         Some((result, note)) => Occurrence::LocalFile {
@@ -525,163 +572,232 @@ fn open(
                                         },
                                     };
                                     let _ = tx.send(occ);
-                                });
-                        match spawned {
-                            Ok(_) => owed.started(),
-                            Err(_) => {
-                                happened.push_back(Occurrence::PasteFallback { id, text: raw })
+                                },
+                            );
+                            match spawned {
+                                Ok(_) => owed.started(),
+                                Err(_) => {
+                                    happened.push_back(Occurrence::PasteFallback { id, text: raw })
+                                }
                             }
+                        }
+
+                        // What is typed goes before the client does, and the
+                        // owner says whether it kept it.
+                        Intent::Quit => return Ok(0),
+                    }
+                }
+
+                if let Some(occurrence) = happened.pop_front() {
+                    intents.extend(app.handle(occurrence, now()));
+                }
+            }
+
+            let at = now();
+            let began = clock.now();
+            let screen = app.screen(at);
+            terminal.title(&screen.title)?;
+            terminal.paint(&screen.lines, screen.caret)?;
+
+            // A draw is the shortest wait worth having. A reply being shown out
+            // asks to be drawn as often as its front moves, which on a long answer
+            // is more often than this terminal can draw: waiting no less than the
+            // last draw took keeps the drawing from eating the answers to the
+            // keyboard, and a front that is looked at late has more of it to show
+            // rather than one lost. The bound is what the machine says, so a draw
+            // that costs nothing is bound by nothing and no pace is chosen here.
+            let drew = clock.now().saturating_duration_since(began).as_millis() as u64;
+
+            // On a clock that stands, a time due never comes: waiting for it
+            // would return at once, for ever. A time the view names is how long
+            // from now it falls, on the view's clock, and the wait is real: the
+            // terminal is given the distance, never an instant of that clock.
+            let named: Option<Duration> = app
+                .due(at)
+                .filter(|_| clock.runs())
+                .map(|due| Duration::from_millis(due.max(at + drew).saturating_sub(at)));
+            // A reconnect away is heard on a tick that runs even where the view's
+            // clock stands: a key, a redraw and a quit are never held up by an
+            // owner slow to answer. So is a result a worker owes: one started this
+            // round may already be done, its answer in the channel, and one still
+            // running will answer soon — the wait is short either way, so the loop
+            // never sleeps past an answer that has already come.
+            let owed_awake = owed.keep_awake(active_workers.load(Ordering::Relaxed));
+            let tick: Option<Duration> = if owed_awake {
+                Some(Duration::from_millis(WORKER_MS))
+            } else if pending.is_some() {
+                Some(Duration::from_millis(RECONNECT_MS))
+            } else {
+                None
+            };
+            let wait = named.into_iter().chain(tick).min();
+            let wake = connection.as_ref().map(Connection::wake_fd);
+
+            let inputs = match terminal.wait(wake, wait) {
+                Ok(inputs) => inputs,
+                // A hangup is not a reason to lose what is typed: what the
+                // person has is kept first, a bounded while, and the signal goes
+                // on once it is.
+                Err(error) if error.name() == "TerminalInterrupted" => return Ok(0),
+                Err(error) => return Err(error),
+            };
+
+            // Nothing came: the time the view named did, unless the loop came
+            // back sooner only to hear a reconnect.
+            if inputs.is_empty() && wait == named {
+                happened.push_back(Occurrence::Due);
+            }
+
+            for input in inputs {
+                match input {
+                    Input::Key(key) => happened.push_back(Occurrence::Key(key)),
+
+                    Input::Paste(text) => happened.push_back(Occurrence::Paste(text)),
+
+                    Input::Mouse(mouse) => happened.push_back(Occurrence::Mouse {
+                        kind: mouse.kind,
+                        column: mouse.column,
+                        row: mouse.row,
+                    }),
+
+                    Input::Focused(focused) => happened.push_back(Occurrence::Focused(focused)),
+
+                    Input::Resize { width, height } => {
+                        happened.push_back(Occurrence::Resize { width, height });
+                    }
+
+                    Input::Woken => {
+                        if let Some(heard) = connection.as_ref()
+                            && !hear(heard, sent, client, &mut happened)
+                        {
+                            // A closed connection stays readable: stop waiting
+                            // on it.
+                            *connection = None;
+                            happened.push_back(Occurrence::Lost(None));
                         }
                     }
 
-                    // What is typed goes before the client does, and the
-                    // owner says whether it kept it.
-                    Intent::Quit => {
-                        return leave(
-                            &mut terminal,
-                            &mut app,
-                            &Clock::default(),
-                            &mut connection,
-                            &client,
-                            &mut sent,
-                        );
-                    }
+                    // The terminal paints anew after a stop; nothing was missed
+                    // that the connection does not still hold. Its size may be
+                    // another by now.
+                    Input::Resumed => happened.push_back(resized(terminal)),
                 }
             }
+        }
+    }
 
-            if let Some(occurrence) = happened.pop_front() {
-                intents.extend(app.handle(occurrence, now()));
+    /// The one way out: every draft typed and not saved is sent, and the owner
+    /// is given a bounded while to say it kept each of them. The screen is the
+    /// person's again before anything is said of it — a notice printed while
+    /// the full screen holds the terminal is a notice nobody sees — and a
+    /// signal that ended the loop goes on after all of it. What ended the loop
+    /// is what the caller gets: the fault says itself, on stderr, once the
+    /// screen is the person's.
+    fn leave(&mut self, invocation: &Invocation<'_>, ended: Result<u8>) -> Result<u8> {
+        let Client {
+            terminal,
+            app,
+            connection,
+            name,
+            sent,
+            ..
+        } = self;
+        let client: &str = name;
+
+        terminal.give_back();
+        // The wait for the owner's word is the real clock's, whatever clock
+        // the view keeps: a test that moves its own must not move this bound.
+        let kept = keep(app, &Clock::default(), connection, client, sent);
+
+        let draft = format!("the draft of {}", names(app, sent));
+        match kept {
+            Kept::All => {}
+            Kept::Unconfirmed => {
+                eprintln!("lh: {draft} was sent, and the owner did not say it kept it")
+            }
+            Kept::Unsent => {
+                eprintln!("lh: {draft} could not be sent: there is no owner to keep it")
             }
         }
 
-        let at = now();
-        let began = clock.now();
-        let screen = app.screen(at);
-        terminal.title(&screen.title)?;
-        terminal.paint(&screen.lines, screen.caret)?;
+        // The screen is the person's again: one line says how to come back to
+        // the session it showed, said after what became of the drafts and
+        // before a signal that ended the loop goes on.
+        if let Some(line) = reopen(invocation, app.session()) {
+            let mut out = std::io::stdout();
 
-        // A draw is the shortest wait worth having. A reply being shown out
-        // asks to be drawn as often as its front moves, which on a long answer
-        // is more often than this terminal can draw: waiting no less than the
-        // last draw took keeps the drawing from eating the answers to the
-        // keyboard, and a front that is looked at late has more of it to show
-        // rather than one lost. The bound is what the machine says, so a draw
-        // that costs nothing is bound by nothing and no pace is chosen here.
-        let drew = clock.now().saturating_duration_since(began).as_millis() as u64;
-
-        // On a clock that stands, a time due never comes: waiting for it
-        // would return at once, for ever. A time the view names is how long
-        // from now it falls, on the view's clock, and the wait is real: the
-        // terminal is given the distance, never an instant of that clock.
-        let named: Option<Duration> = app
-            .due(at)
-            .filter(|_| clock.runs())
-            .map(|due| Duration::from_millis(due.max(at + drew).saturating_sub(at)));
-        // A reconnect away is heard on a tick that runs even where the view's
-        // clock stands: a key, a redraw and a quit are never held up by an
-        // owner slow to answer. So is a result a worker owes: one started this
-        // round may already be done, its answer in the channel, and one still
-        // running will answer soon — the wait is short either way, so the loop
-        // never sleeps past an answer that has already come.
-        let owed_awake = owed.keep_awake(active_workers.load(Ordering::Relaxed));
-        let tick: Option<Duration> = if owed_awake {
-            Some(Duration::from_millis(WORKER_MS))
-        } else if pending.is_some() {
-            Some(Duration::from_millis(RECONNECT_MS))
-        } else {
-            None
-        };
-        let wait = named.into_iter().chain(tick).min();
-        let wake = connection.as_ref().map(Connection::wake_fd);
-
-        let inputs = match terminal.wait(wake, wait) {
-            Ok(inputs) => inputs,
-            // A hangup is not a reason to lose what is typed: what the
-            // person has is kept first, a bounded while, and the signal goes
-            // on once it is.
-            Err(error) if error.name() == "TerminalInterrupted" => {
-                return leave(
-                    &mut terminal,
-                    &mut app,
-                    &Clock::default(),
-                    &mut connection,
-                    &client,
-                    &mut sent,
-                );
-            }
-            Err(error) => return Err(error),
-        };
-
-        // Nothing came: the time the view named did, unless the loop came
-        // back sooner only to hear a reconnect.
-        if inputs.is_empty() && wait == named {
-            happened.push_back(Occurrence::Due);
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
         }
 
-        for input in inputs {
-            match input {
-                Input::Key(key) => happened.push_back(Occurrence::Key(key)),
-
-                Input::Paste(text) => happened.push_back(Occurrence::Paste(text)),
-
-                Input::Mouse(mouse) => happened.push_back(Occurrence::Mouse {
-                    kind: mouse.kind,
-                    column: mouse.column,
-                    row: mouse.row,
-                }),
-
-                Input::Focused(focused) => happened.push_back(Occurrence::Focused(focused)),
-
-                Input::Resize { width, height } => {
-                    happened.push_back(Occurrence::Resize { width, height });
-                }
-
-                Input::Woken => {
-                    if let Some(heard) = connection.as_ref()
-                        && !hear(heard, &mut sent, &client, &mut happened)
-                    {
-                        // A closed connection stays readable: stop waiting on it.
-                        connection = None;
-                        happened.push_back(Occurrence::Lost(None));
-                    }
-                }
-
-                // The terminal paints anew after a stop; nothing was missed
-                // that the connection does not still hold. Its size may be
-                // another by now.
-                Input::Resumed => happened.push_back(resized(&terminal)),
-            }
-        }
+        terminal.end();
+        ended
     }
 }
 
-/// The client is going: every draft typed and not saved is sent, and the
-/// owner is given a bounded while to say it kept each of them. The screen is
-/// the person's again before anything is said of it — a notice printed while
-/// the full screen holds the terminal is a notice nobody sees — and a signal
-/// that ended the loop goes on after all of it.
-fn leave(
-    terminal: &mut Terminal,
-    app: &mut App,
-    clock: &Clock,
-    connection: &mut Option<Connection>,
-    client: &str,
-    sent: &mut Sent,
-) -> Result<u8> {
-    terminal.give_back();
-    let kept = keep(app, clock, connection, client, sent);
-
-    let draft = format!("the draft of {}", names(app, sent));
-    match kept {
-        Kept::All => {}
-        Kept::Unconfirmed => {
-            eprintln!("lh: {draft} was sent, and the owner did not say it kept it")
-        }
-        Kept::Unsent => eprintln!("lh: {draft} could not be sent: there is no owner to keep it"),
+/// The command that opens the session this client showed again, with the
+/// flags that reach that same session where they are not the ones lh finds by
+/// itself. Every value is the shell's word, so a directory or a command with
+/// spaces in it is one each. Nothing where the screen held no session: a
+/// client that never made one has none to name, and a command that opens
+/// nothing is one a person retries.
+pub(super) fn reopen(invocation: &Invocation<'_>, session: &str) -> Option<String> {
+    if session.is_empty() {
+        return None;
     }
 
-    terminal.end();
-    Ok(0)
+    let mut words = vec!["lh".to_owned()];
+    words.extend(config_flag(invocation));
+    words.extend(state_flag(invocation));
+    words.extend(host_flag(invocation));
+    words.push("--session".to_owned());
+    words.push(shell_word(session));
+
+    Some(words.join(" "))
+}
+
+/// `--config FILE` for the file this client read, where that is not the one lh
+/// finds by itself: a file that is the default says nothing a command needs.
+/// The path is named whole, so the line works from whatever directory the
+/// person runs it in; one whose place cannot be named is said as it was given
+/// rather than dropped.
+fn config_flag(invocation: &Invocation<'_>) -> Option<String> {
+    let given = invocation.get("config")?;
+    let path = super::config_path(invocation).unwrap_or_else(|_| PathBuf::from(given));
+
+    match Paths::discover().ok().map(|paths| paths.config) {
+        Some(found) if found == path => None,
+        _ => Some(format!("--config {}", shell_word(&path.to_string_lossy()))),
+    }
+}
+
+/// `--state-dir DIR` for the directory this client's owner keeps its state in,
+/// where that is not the one lh finds by itself: a directory that is the
+/// default, or one named another way that comes to the same place, says
+/// nothing a command needs. The path is named whole, so the line works from
+/// whatever directory the person runs it in.
+fn state_flag(invocation: &Invocation<'_>) -> Option<String> {
+    let given = invocation.get("state-dir")?;
+    let dir = super::state_dir(invocation)
+        .ok()
+        .and_then(|dir| lh_host::file::absolute(&dir).ok())
+        .unwrap_or_else(|| PathBuf::from(given));
+
+    match lh_host::config::state_root().ok() {
+        Some(found) if found == dir => None,
+        _ => Some(format!(
+            "--state-dir {}",
+            shell_word(&dir.to_string_lossy())
+        )),
+    }
+}
+
+/// `--host COMMAND` for the owner a far client reached, quoted whole: it is
+/// one word of this line, however many of a shell's it is.
+fn host_flag(invocation: &Invocation<'_>) -> Option<String> {
+    let command = invocation.get("host")?;
+
+    Some(format!("--host {}", shell_word(command)))
 }
 
 /// What became of the drafts a client sent on its way out.

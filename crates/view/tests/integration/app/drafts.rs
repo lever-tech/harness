@@ -435,10 +435,18 @@ fn a_replaced_draft_is_taken_with_a_word_and_a_continuation_without_one() {
     // the owner took the old text to recall before it took this.
     app.handle(save_of("theirs, wholly", 0, 2, other), 0);
     assert_eq!(draft_rows(&mut app), ["theirs, wholly"]);
+    // As much of the word as the row holds, and the mark where it was cut:
+    // the notice keeps a space from the rule, which is a column of its own,
+    // and the whole of it is in the log.
+    let shown = text(&mut app);
+    let said = shown
+        .lines()
+        .find(|row| row.contains("draft changed elsewhere"))
+        .expect("the word stands on the border");
     assert!(
-        text(&mut app).contains("draft changed elsewhere; the previous one is in recall"),
-        "SCREEN {:?}",
-        text(&mut app)
+        said.trim_end()
+            .ends_with("draft changed elsewhere; the previous one is in reca…"),
+        "SCREEN {shown:?}"
     );
 
     // One that goes on from what is held says nothing: nothing was replaced.

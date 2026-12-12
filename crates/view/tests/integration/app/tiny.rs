@@ -405,9 +405,10 @@ fn feedback_is_cut_on_the_border_and_the_phase_takes_its_side_back() {
     app.handle(Occurrence::Down(Down::Failed { tag: 99, error }), 0);
 
     // A notice takes the right of the border for its three seconds, and one
-    // too long for the room ends in a mark. It costs the history no row.
+    // too long for the room ends in a mark. It costs the history no row, and
+    // the space that keeps the rule off its first word costs it a column.
     let lines = rows(&mut app, 20, 9);
-    assert_eq!(lines[7], "root ─cannot do tha…", "{lines:?}");
+    assert_eq!(lines[7], "root ─ cannot do th…", "{lines:?}");
 
     // The phase is the word alone: the frames are the transcript's. A space
     // keeps the rule that fills the row off it.

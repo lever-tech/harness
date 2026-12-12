@@ -333,6 +333,7 @@ fn a_row_says_how_long_its_session_has_run_or_rested() {
             ago("fresh", 59_000),
             ago("minute", 60_000),
             ago("hour", 3_600_000),
+            ago("later", 3 * 3_600_000 + 12 * 60_000),
             ago("day", DAY_MS),
             named,
         ],
@@ -347,11 +348,13 @@ fn a_row_says_how_long_its_session_has_run_or_rested() {
 
     assert!(ends("fresh", " now"), "{screen}");
     assert!(ends("minute", " 1m"), "{screen}");
-    assert!(ends("hour", " 1h"), "{screen}");
-    assert!(ends("day", " 24h"), "{screen}");
+    assert!(ends("hour", " 1h 00m"), "{screen}");
+    assert!(ends("later", " 3h 12m"), "{screen}");
+    // A day is a day, however many hours it also is.
+    assert!(ends("day", " 1d 00h"), "{screen}");
 
     // A session with a name is still told apart by its id.
-    assert!(ends("the long one", " abcdef · 3d"), "{screen}");
+    assert!(ends("the long one", " abcdef · 3d 00h"), "{screen}");
 }
 
 #[test]

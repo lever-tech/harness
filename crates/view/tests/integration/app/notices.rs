@@ -198,6 +198,46 @@ fn the_log_keeps_the_last_twenty_notices() {
     );
 }
 
+/// Every word on the border stands one space off the rule that fills the
+/// row, notices and the problem that does not expire and the keys that wait
+/// for their next one alike: a rule that touches a word reads as part of it.
+#[test]
+fn what_the_border_says_keeps_a_space_from_the_rule() {
+    /// The space between the rule and `text`, on the row it stands on.
+    fn gap(app: &mut App, at: u64, text: &str) -> String {
+        let row = said(app, at);
+        let start = row
+            .find(text)
+            .unwrap_or_else(|| panic!("{text} is on the border: {row:?}"));
+        let before = &row[..start];
+
+        assert_eq!(
+            before.chars().next_back(),
+            Some(' '),
+            "a space stands between the rule and {text}: {row:?}"
+        );
+        assert!(
+            before.trim_end_matches(' ').ends_with('─'),
+            "and the rule stands before that space: {row:?}"
+        );
+        before.to_owned()
+    }
+
+    let mut app = following();
+    refused(&mut app, "cannot do that", 1_000);
+    assert!(gap(&mut app, 1_000, "cannot do that").ends_with("─ "));
+
+    app.handle(Occurrence::Lost(None), 1_100);
+    assert!(
+        gap(&mut app, 5_000, "the connection to lh is gone").ends_with("─ "),
+        "a problem that is not resolved keeps the space too"
+    );
+
+    let mut app = following();
+    press_at(&mut app, key("alt+g"), 1_000);
+    assert!(gap(&mut app, 1_100, "alt+g …").ends_with("─ "));
+}
+
 /// A notice too long for its room ends in a mark, and the log holds the
 /// whole of it for a screen wide enough to say it.
 #[test]

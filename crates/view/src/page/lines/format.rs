@@ -344,7 +344,9 @@ fn named_only(mut line: Line, row: &Arc<RowSource>) -> Line {
     line
 }
 
-/// Format execution time compactly, or a turn's total with spaced units.
+/// Format execution time compactly, or a turn's total with spaced units: a
+/// tenth of a second under one, and past a minute the two largest units
+/// there are, so that eleven hours reads `11h 00m`.
 pub(super) fn duration(ms: u64, spaced: bool) -> String {
     let seconds = ms / 1000;
     if seconds < 60 {
@@ -355,13 +357,7 @@ pub(super) fn duration(ms: u64, spaced: bool) -> String {
         };
     }
 
-    let minutes = seconds / 60;
-    let seconds = seconds % 60;
-    if spaced {
-        format!("{minutes}m {seconds:02}s")
-    } else {
-        format!("{minutes}m{seconds:02}s")
-    }
+    lh_core::time::span(seconds, spaced)
 }
 
 /// Show known compaction measurements without an orphaned arrow.
@@ -415,8 +411,8 @@ pub(super) fn footer_line(turn: &Turn, env: &Env) -> Option<(String, Style)> {
         ));
     }
 
-    parts.extend(speed("encode", usage.encode));
-    if let Some(decode) = speed("decode", usage.decode) {
+    parts.extend(speed("enc", usage.encode));
+    if let Some(decode) = speed("dec", usage.decode) {
         parts.push(decode);
     } else if let Some(first) = turn.first_output_ms {
         let elapsed = if first < 1000 {
@@ -508,4 +504,35 @@ fn ledger_facts(turn: &Turn, done: &Done, env: &Env) -> Vec<String> {
         tokens(usage.cached),
     ));
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A turn's time on the border, and how long a call or a phase took, in
+    /// the two largest units there are past a minute: eleven hours is hours,
+    /// never the six hundred and sixty minutes it also is.
+    #[test]
+    fn a_long_time_reads_in_its_two_largest_units() {
+        for (ms, spaced, compact) in [
+            (0, "0s", "0s"),
+            (500, "0s", "0.5s"),
+            (1_000, "1s", "1s"),
+            (1_500, "1s", "1.5s"),
+            (59_000, "59s", "59s"),
+            (59_999, "59s", "59.9s"),
+            (60_000, "1m 00s", "1m00s"),
+            (3_599_000, "59m 59s", "59m59s"),
+            (3_600_000, "1h 00m", "1h00m"),
+            // Eleven hours, 0 minutes, 32 seconds.
+            (39_632_000, "11h 00m", "11h00m"),
+            (86_399_000, "23h 59m", "23h59m"),
+            (86_400_000, "1d 00h", "1d00h"),
+            (3 * 86_400_000 + 5 * 3_600_000 + 61_000, "3d 05h", "3d05h"),
+        ] {
+            assert_eq!(duration(ms, true), spaced, "{ms} ms, spaced");
+            assert_eq!(duration(ms, false), compact, "{ms} ms, compact");
+        }
+    }
 }

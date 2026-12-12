@@ -23,10 +23,28 @@ function fmtCount(n) {
   return String(n ?? 0);
 }
 
+/**
+ * A length of time in the two largest units it fills: `11m 09s`, `3h 07m`,
+ * `2d 05h`, and `59s` under a minute. The smaller unit keeps two digits, so a
+ * value growing through a unit never widens the column beside it.
+ */
+function span(seconds) {
+  if (seconds < 60) return `${Math.floor(seconds)}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${String(Math.floor(seconds % 60)).padStart(2, '0')}s`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ${String(Math.floor((seconds % 3600) / 60)).padStart(2, '0')}m`;
+  return `${Math.floor(seconds / 86400)}d ${String(Math.floor((seconds % 86400) / 3600)).padStart(2, '0')}h`;
+}
+
+/**
+ * A measured length of time: milliseconds, seconds, then the two largest
+ * units. What is left over is cut rather than rounded, as a turn's own time
+ * is: no figure reads as the second it has not reached.
+ */
 function fmtMs(ms) {
   if (ms == null) return '-';
-  if (ms >= 10000) return `${(ms / 1000).toFixed(1)}s`;
-  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  if (ms >= 60000) return span(ms / 1000);
+  if (ms >= 10000) return `${Math.floor(ms / 1000)}.${Math.floor((ms % 1000) / 100)}s`;
+  if (ms >= 1000) return `${Math.floor(ms / 1000)}.${String(Math.floor((ms % 1000) / 10)).padStart(2, '0')}s`;
   return `${ms}ms`;
 }
 
