@@ -24,7 +24,7 @@ use crate::{
     command::{Action, COMMANDS, Focus, Way},
     composer_paint,
     keys::{Fault, Keymap, Pending},
-    outline::{Part as OutlinePart, Shape},
+    outline::Shape,
     page::{
         self, Zoom,
         lines::{
@@ -44,7 +44,7 @@ use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
     approvals::{Approvals, relative_child},
-    history::{Called, Kind},
+    history::Called,
     protocol::{Down, Event, Offer, Up},
     record::{Entry, Seq, Source},
     roster::{Attention, Brief},
@@ -346,12 +346,8 @@ pub struct App {
     notify: bool,
     /// The first draft row on the last screen, below the border if any.
     editor_top: usize,
-    /// The rows above history on the last screen.
-    top_rows: usize,
     /// The rows of an open review on the last screen.
     review_rows: usize,
-    /// The screen row and key of the pinned scrolled-over user prompt, if shown.
-    sticky_prompt: Option<(usize, page::Key)>,
     /// The left badge's visible display columns on the last screen.
     badge: usize,
     /// The last thing said, while the status slot says it.
@@ -436,9 +432,7 @@ impl App {
             focused: true,
             notify: true,
             editor_top: 0,
-            top_rows: 0,
             review_rows: 0,
-            sticky_prompt: None,
             badge: 0,
             notice: None,
             notice_until: None,
@@ -823,7 +817,6 @@ impl App {
     pub fn screen(&mut self, now_ms: u64) -> Screen {
         self.expire(now_ms);
         self.now_ms = now_ms;
-        self.sticky_prompt = None;
 
         let session = &self.view.session;
         let waiting = self.waiting_count();
@@ -907,13 +900,10 @@ impl App {
         };
         self.review_rows = read;
 
-        let mut lines = Vec::new();
-        let mut history = above.saturating_sub(panel.len());
+        let history = above.saturating_sub(panel.len());
 
         self.view.rows = history;
         self.lay();
-        self.top_rows = lines.len();
-        self.pin_scrolled_user(&mut lines, &mut history, width);
 
         let draft_top = above + strip_rows;
         self.editor_top = draft_top + usize::from(draft.lines.len() > 1);
@@ -931,7 +921,7 @@ impl App {
             }
             None => Vec::new(),
         };
-        lines.extend(paint::paint(&self.view.outline, history, &marks));
+        let mut lines = paint::paint(&self.view.outline, history, &marks);
         lines.extend(panel);
         if let Some(strip) = strip {
             lines.push(strip);
@@ -972,96 +962,6 @@ impl App {
         self.view
             .outline
             .lay_with(banner, &blocks, &content, width, self.view.rows);
-    }
-
-    /// Pins the first line of the last scrolled-over user prompt at the top of
-    /// the transcript when there is room, rolling back if shrinking reveals no
-    /// scrolled prompt.
-    fn pin_scrolled_user(&mut self, lines: &mut Vec<Line>, history: &mut usize, width: usize) {
-        if *history < 2 || width == 0 {
-            return;
-        }
-        let old_top = self.view.outline.top();
-        let Some(initial) = (old_top > 0).then(|| self.scrolled_user_row()).flatten() else {
-            return;
-        };
-
-        let saved_scroll = self.view.outline.scroll_state();
-        self.view.rows = *history - 1;
-        self.view.outline.set_height(self.view.rows);
-
-        let resolved = if self.view.outline.top() == old_top {
-            Some(initial)
-        } else {
-            self.scrolled_user_row()
-        };
-
-        if let Some((row_index, key)) = resolved
-            && let Some(line) = self.view.outline.rows()[row_index].line()
-        {
-            let sticky_row = lines.len();
-            let sticky_line = line.clone().clip(width).on(Some(Style::Paper));
-
-            lines.push(sticky_line);
-            self.sticky_prompt = Some((sticky_row, key));
-            self.top_rows = lines.len();
-            *history -= 1;
-        } else {
-            self.view.rows = *history;
-            self.view.outline.set_height(self.view.rows);
-            self.view.outline.restore_scroll(saved_scroll);
-        }
-    }
-
-    /// The row index and key of the first non-blank line of the last live user
-    /// prompt scrolled above the viewport, unless a live user prompt is already
-    /// showing at row 0.
-    fn scrolled_user_row(&self) -> Option<(usize, page::Key)> {
-        let top = self.view.outline.top();
-        if top == 0 {
-            return None;
-        }
-
-        let nodes = self.view.mirror.history().nodes();
-        let rows = self.view.outline.rows();
-        let live_user = |row: &crate::outline::Row<page::Key, Line>| {
-            if row.parent().is_some() {
-                return None;
-            }
-            let key @ page::Key::Node(id) = row.key? else {
-                return None;
-            };
-
-            is_live_user(nodes, id).then_some(key)
-        };
-
-        if rows
-            .get(top)
-            .filter(|row| matches!(row.part, OutlinePart::Head(_) | OutlinePart::Gap))
-            .and_then(live_user)
-            .is_some()
-        {
-            return None;
-        }
-
-        let (head_index, key) = rows[..top]
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, row)| {
-                (row.part == OutlinePart::Head(0))
-                    .then(|| live_user(row).map(|key| (index, key)))
-                    .flatten()
-            })?;
-
-        rows[head_index..top]
-            .iter()
-            .enumerate()
-            .take_while(|(_, row)| row.key == Some(key) && matches!(row.part, OutlinePart::Head(_)))
-            .find_map(|(offset, row)| {
-                let text = row.line()?.text();
-                (!text.trim().is_empty()).then_some((head_index + offset, key))
-            })
     }
 
     /// When the screen next changes with nothing happening, if it does: what
@@ -1783,23 +1683,6 @@ impl App {
 
         self.keymap.keys(command, focus).into_iter().next()
     }
-}
-
-/// Whether `id` is a live (non-rewound) user prompt node.
-fn is_live_user(nodes: &[lh_session::history::Node], id: lh_session::history::Id) -> bool {
-    if id.part != lh_session::history::Part::User {
-        return false;
-    }
-
-    nodes.iter().rev().any(|node| match &node.kind {
-        Kind::User(_) => node.id == id,
-        Kind::Turn(_) => node
-            .children
-            .iter()
-            .rev()
-            .any(|child| child.id == id && matches!(child.kind, Kind::User(_))),
-        _ => false,
-    })
 }
 
 /// One unanswered approval in the currently shown session's subtree.

@@ -101,7 +101,13 @@ fn reading_the_whole_request_grows_the_pane_to_its_bound() {
     let loads: Vec<Load> = (1..=30).map(|n| given(&format!("slot{n}"))).collect();
     let quiet = rows_of(&mut app, 0);
 
-    ask_with(&mut app, 4, r#"{"command":"ls"}"#, "it runs a long one", loads);
+    ask_with(
+        &mut app,
+        4,
+        r#"{"command":"ls"}"#,
+        "it runs a long one",
+        loads,
+    );
     let asked = rows_of(&mut app, 0);
     assert_eq!(asked[15], "it runs a long one", "{asked:?}");
 
@@ -131,6 +137,12 @@ fn nothing_above_the_history_moves_its_first_row() {
     let first = |app: &mut App| app.screen(0).lines[0].text();
     assert_eq!(first(&mut app), "the prompt");
 
+    // Scrolled away from its first row, the history holds the row it was
+    // scrolled to in place, through the same three.
+    press(&mut app, key("ctrl+down"));
+    press(&mut app, key("ctrl+down"));
+    assert_eq!(first(&mut app), "reply row 1");
+
     // A fault, and the session running again after it.
     app.handle(
         event(Event::Fault(WireError {
@@ -140,22 +152,22 @@ fn nothing_above_the_history_moves_its_first_row() {
         })),
         1,
     );
-    assert_eq!(first(&mut app), "the prompt");
+    assert_eq!(first(&mut app), "reply row 1");
 
     app.handle(recorded(4, started(2)), 2);
-    assert_eq!(first(&mut app), "the prompt");
+    assert_eq!(first(&mut app), "reply row 1");
 
     // A question arriving, read whole, closed, and answered.
     ask_with(&mut app, 5, r#"{"command":"ls"}"#, "it lists", Vec::new());
-    assert_eq!(first(&mut app), "the prompt");
+    assert_eq!(first(&mut app), "reply row 1");
 
     press(&mut app, reading());
-    assert_eq!(first(&mut app), "the prompt");
+    assert_eq!(first(&mut app), "reply row 1");
 
     press(&mut app, reading());
-    assert_eq!(first(&mut app), "the prompt");
+    assert_eq!(first(&mut app), "reply row 1");
 
     press(&mut app, char('n'));
-    assert_eq!(first(&mut app), "the prompt");
+    assert_eq!(first(&mut app), "reply row 1");
     assert!(!text(&mut app).contains("allow?"), "the question went");
 }

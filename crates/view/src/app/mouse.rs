@@ -89,8 +89,7 @@ impl App {
     /// which stands over the draft, then over a draft that shows only a part
     /// of itself in the draft, anywhere else in the history.
     fn wheel(&mut self, row: usize, way: Way) {
-        let review =
-            (self.top_rows + self.view.rows)..(self.top_rows + self.view.rows) + self.review_rows;
+        let review = self.view.rows..self.view.rows + self.review_rows;
         if self.review.is_some() && review.contains(&row) {
             let delta = match way {
                 Way::On => 3,
