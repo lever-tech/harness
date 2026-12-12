@@ -8,10 +8,10 @@ mod table;
 
 pub(super) use calls::going as call_going;
 
-use super::{Arriving, Key, Motion, Shown, actions_active, arriving, thought_active};
+use super::{Arriving, Key, Shown, actions_active, arriving, thought_active};
 use crate::{motion, outline::Content};
 use lh_core::conversation::Message;
-use lh_front::{Line, line::Style};
+use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     client::Mirror,
     history::{Called, End, Id, Kind, Tried, Turn},
@@ -47,6 +47,9 @@ pub struct Lines<'a> {
     /// How much of what is arriving these lines show: whole, until a client
     /// that shows text as it comes says otherwise.
     shown: Shown,
+    /// When the words of what is arriving next paint something else, while
+    /// they are still arriving: the same front `shown` draws them up to.
+    arriving: Option<u64>,
     nodes: BTreeMap<Id, index::Entry<'a>>,
     between: BTreeMap<Id, index::Counts>,
     queued: BTreeMap<u64, &'a str>,
@@ -83,6 +86,7 @@ impl<'a> Lines<'a> {
             env,
             now_ms: 0,
             shown: Shown::whole(mirror),
+            arriving: None,
             nodes: index.nodes,
             between: index.between,
             queued: mirror
@@ -104,6 +108,14 @@ impl<'a> Lines<'a> {
     /// The same lines showing only what `shown` shows of what is arriving.
     pub fn showing(mut self, shown: Shown) -> Self {
         self.shown = shown;
+        self
+    }
+
+    /// The same lines while their words are still arriving, painting
+    /// something else next at `next`: a mark of work still going holds its
+    /// crown at the front `shown` draws them up to until that moment.
+    pub fn arriving(mut self, next: Option<u64>) -> Self {
+        self.arriving = next;
         self
     }
 
@@ -276,6 +288,16 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// The words of a thought's one row, whole: what it is and the first thing
+    /// it says, as far as the reveal has shown it. `words` clips them to the
+    /// width of the surface, and a mark of work still going crosses them.
+    fn thinking(&self) -> String {
+        title(
+            self.thinking_label(),
+            self.shown.of_reasoning(&self.mirror.stream.reasoning),
+        )
+    }
+
     /// Whether streamed reasoning is still actively arriving or already settled.
     fn thinking_label(&self) -> &'static str {
         if thought_active(self.mirror) {
@@ -314,12 +336,7 @@ impl<'a> Lines<'a> {
                 Some(turn) => format::footer(turn, self.env, width, &mut next),
                 None => Vec::new(),
             },
-            Key::Thinking => thought(
-                self.thinking_label(),
-                self.shown.of_reasoning(&self.mirror.stream.reasoning),
-                width,
-                &mut next,
-            ),
+            Key::Thinking => row_of(&self.thinking(), width, &mut next),
             Key::Calling => {
                 let line = Line::new(Style::Muted, &calling(&self.mirror.stream.calls)).clip(width);
                 vec![line.own(format::take(&mut next))]
@@ -338,32 +355,39 @@ impl<'a> Lines<'a> {
         }
     }
 
-    /// What a block shows of work still going: a call the log let run and a
-    /// tool owes its result, the reply still arriving, and whatever list
-    /// holds either — shining where the work goes, and swelling where it is
-    /// paused waiting on a child. Nothing moves once the owner reports no
-    /// phase, so a call that waits on a person is still.
-    pub fn motion(&self, key: &Key) -> Option<Motion> {
+    /// Whether the block shows work still going: a call the log let run and a
+    /// tool owes its result, the reply still arriving, and whatever list holds
+    /// either. Nothing moves once the owner reports no phase, so a call that
+    /// waits on a person is still.
+    pub fn active(&self, key: &Key) -> bool {
         if !actions_active(self.mirror) {
-            return None;
+            return false;
         }
 
         match key {
-            Key::Thinking => thought_active(self.mirror).then_some(Motion::Shine),
-            Key::Calling => (self.mirror.stream.calling || !self.mirror.stream.calls.is_empty())
-                .then_some(Motion::Shine),
-            Key::Saying | Key::Queued(_) | Key::Footer(_) => None,
-            Key::Between(id) => self.between.get(id).and_then(index::Counts::motion),
-            Key::Node(id) => match self.nodes.get(id) {
-                Some(entry) => entry.counts.motion(),
-                None => None,
-            },
+            Key::Thinking => thought_active(self.mirror),
+            Key::Calling => self.mirror.stream.calling || !self.mirror.stream.calls.is_empty(),
+            Key::Saying | Key::Queued(_) | Key::Footer(_) => false,
+            Key::Between(id) => self.between.get(id).is_some_and(index::Counts::shines),
+            Key::Node(id) => self
+                .nodes
+                .get(id)
+                .is_some_and(|entry| entry.counts.shines()),
         }
     }
 
-    /// Whether the block shows work that is not done.
-    pub fn active(&self, key: &Key) -> bool {
-        self.motion(key).is_some()
+    /// Where the words of a row that are still arriving have reached, in the
+    /// cells of that row, and when they reach further: the front `words`
+    /// already draws the row up to, counted here rather than in bytes.
+    fn front(&self, key: &Key) -> Option<motion::Front> {
+        let Key::Thinking = key else {
+            return None;
+        };
+
+        Some(motion::Front {
+            cells: columns(&self.thinking()),
+            next: self.arriving?,
+        })
     }
 
     /// What a surface marks of a block besides its words: `fault` where a
@@ -499,7 +523,12 @@ fn bounded(text: &str) -> String {
 
 /// A disclosure says what it is and shows one line of the work itself.
 fn thought(label: &str, text: &str, width: usize, next: &mut u32) -> Vec<Line> {
-    let line = Line::new(Style::Muted, &title(label, text)).clip(width);
+    row_of(&title(label, text), width, next)
+}
+
+/// One row of a block's own words, clipped to the width the surface gives it.
+fn row_of(text: &str, width: usize, next: &mut u32) -> Vec<Line> {
+    let line = Line::new(Style::Muted, text).clip(width);
 
     vec![line.own(format::take(next))]
 }
@@ -557,21 +586,25 @@ impl Content<Key> for Lines<'_> {
 
         // The mark of work still going is a motion across the block's first
         // row: it costs no cell, and the chevron before it stays a chevron.
-        // Only the one block of a chain the person sees moving wears it, and
-        // the motion is the one its own work has.
-        if mover && let (Some(first), Some(motion)) = (lines.first_mut(), self.motion(key)) {
-            *first = motion::across(first, motion, self.now_ms);
+        // Only the one block of a chain the person sees moving wears it.
+        if mover
+            && self.active(key)
+            && let Some(first) = lines.first_mut()
+        {
+            *first = motion::across(first, width, self.front(key), self.now_ms);
         }
         lines
     }
 
     /// When the row its mark is on next paints something else: the words of
-    /// that row are what the window crosses and what swells.
+    /// that row are what the light crosses and what it is held at.
     fn turning(&self, key: &Key, width: usize) -> Option<u64> {
-        let mark = self.motion(key)?;
+        if !self.active(key) {
+            return None;
+        }
         let row = self.words(key, width).into_iter().next()?;
 
-        motion::turning(&row, mark, self.now_ms)
+        motion::turning(&row, width, self.front(key), self.now_ms)
     }
 
     /// An unfolded block's detail, retaining the same source and width bound.

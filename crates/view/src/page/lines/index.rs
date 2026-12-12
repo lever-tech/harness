@@ -20,8 +20,6 @@ pub(super) struct Counts {
     /// Calls a tool still owes the result of, with a decision that lets them
     /// run.
     pub going: usize,
-    /// Of those, the ones whose own work is paused while it waits on a child.
-    pub waiting: usize,
     pub thoughts: usize,
     /// Requests that failed.
     pub faults: usize,
@@ -38,22 +36,17 @@ impl Counts {
         self.denied += other.denied;
         self.unrun += other.unrun;
         self.going += other.going;
-        self.waiting += other.waiting;
         self.thoughts += other.thoughts;
         self.faults += other.faults;
         self.turns += other.turns;
         self.compacted += other.compacted;
     }
 
-    /// What the block shows while it owes a result: work going, or work
-    /// paused while it waits on a child. A list that holds only waits swells
-    /// as a whole, and one that holds any work at all shines.
-    pub(super) fn motion(&self) -> Option<page::Motion> {
-        match (self.going, self.waiting) {
-            (0, _) => None,
-            (going, waiting) if waiting == going => Some(page::Motion::Breathe),
-            _ => Some(page::Motion::Shine),
-        }
+    /// Whether the block shows work still going while it owes a result: a
+    /// call that runs, and whatever list holds one, mark their words until it
+    /// is done. Work that waits on a child is work still going.
+    pub(super) fn shines(&self) -> bool {
+        self.going > 0
     }
 
     /// What was done, in one line: the head of a closed list. A call that
@@ -174,7 +167,6 @@ fn collect<'a>(
                 }
                 if node_live && calls::going(called) {
                     counts.going += 1;
-                    counts.waiting += usize::from(calls::waiting(called));
                 }
             }
             Kind::Edit(edited) => {

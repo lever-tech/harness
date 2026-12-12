@@ -969,12 +969,14 @@ impl App {
         // What is arriving shows as far as this client has shown it, and a
         // block that has grown since the last frame is stamped anew for it.
         let shown = self.view.reveal.shown(self.now_ms);
+        let arriving = self.view.reveal.arriving(self.now_ms);
         let blocks = page::blocks_at(&self.view.mirror, self.zoom, self.now_ms, &shown);
         // The block kinds and what they say are borrowed from the mirror
         // and the environment, so that the outline beneath is alone.
         let content = Lines::new(&self.view.mirror, &self.env)
             .at(self.now_ms)
-            .showing(shown);
+            .showing(shown)
+            .arriving(arriving);
         let width = usize::from(self.width);
         let banner = self.banner(width);
 

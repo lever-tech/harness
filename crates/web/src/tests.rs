@@ -2085,13 +2085,13 @@ fn a_call_waiting_on_its_tool_claims_no_spawn_and_says_what_the_gate_allowed() {
     let call = block(&answer, "2:call0");
     assert_eq!(call["head"], "ls -la");
     assert_eq!(call["text"], "");
-    assert_eq!(call["motion"], "shine");
+    assert_eq!(call["active"], true);
 }
 
-/// A call whose work is paused until a child agent is idle is given as the
-/// other motion, so a page draws the wait it is in rather than work going.
+/// A call whose work is paused until a child agent is idle is work still
+/// going: a page draws the same light across it as across any other.
 #[test]
-fn a_call_that_waits_on_a_child_is_given_the_breathe() {
+fn a_call_that_waits_on_a_child_moves_like_any_other() {
     let mut waiting = page([]);
     waiting.down(&status(Phase::Tool));
     waiting.down(&record(1, started(1)));
@@ -2106,19 +2106,20 @@ fn a_call_that_waits_on_a_child_is_given_the_breathe() {
 
     let call = block(&answer, "2:call0");
     assert_eq!(call["head"], "wait for all");
-    assert_eq!(call["motion"], "breathe");
+    assert_eq!(call["active"], true);
 
-    // A call whose work goes is given the other one, in the same log.
-    let mut going = page([]);
-    going.down(&status(Phase::Tool));
-    going.down(&record(1, started(1)));
-    going.down(&record(2, called("a")));
-    let answer = going.down(&record(
-        3,
-        record_of(json!({"type": "policy", "tool_call_id": "a", "decision": "allow"})),
+    // Its result is here: nothing of it is still coming, and the page is told
+    // nothing of a mark rather than a mark of no motion.
+    let answer = waiting.down(&record(
+        4,
+        record_of(json!({"type": "message", "message": {
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "model saw this",
+            "result": {"status": "exited", "exit_code": 0, "elapsed_ms": 10},
+        }})),
     ));
-
-    assert_eq!(block(&answer, "2:call0")["motion"], "shine");
+    assert_eq!(block(&answer, "2:call0")["active"], serde_json::Value::Null);
 }
 
 #[test]
