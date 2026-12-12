@@ -1,9 +1,5 @@
 //! Composer border badges are spans, not parsed strings, and never displace the caret.
-use lh_front::{
-    Line,
-    line::{Span, Style},
-    width::columns,
-};
+use lh_front::{Line, line::Style, width::columns};
 use lh_view::{
     composer::Composer,
     composer_paint::{Painted, bottom, paint},
@@ -35,11 +31,10 @@ fn snapshots_at_two_widths() {
     let narrow = paint(&editor.lay(12, 3), 12, 3, &left, &right);
     assert_eq!(words(&narrow), ["sessi…─14:32", "hello 世界", "next", ""]);
     assert_eq!(narrow.cursor, Some((2, 4)));
-    assert_eq!(narrow.lines[0].spans[0], Span::of(Style::Ask, "sessi"));
-    assert_eq!(
-        narrow.lines[0].spans.last().unwrap(),
-        &Span::of(Style::Notice, "14:32")
-    );
+    assert_eq!(narrow.lines[0].spans[0].style, Style::Ask);
+    assert_eq!(narrow.lines[0].spans[0].text, "sessi");
+    assert_eq!(narrow.lines[0].spans.last().unwrap().style, Style::Notice);
+    assert_eq!(narrow.lines[0].spans.last().unwrap().text, "14:32");
 }
 
 /// The border clips left first, retains whole wide/combining clusters and favors the right badge.
