@@ -392,6 +392,67 @@ pub fn tool_call(index: usize, id: &str, tool: &str, arguments: Value) -> Value 
     let arguments = arguments.to_string();
     json!({"index":index,"id":id,"type":"function","function":{"name":tool,"arguments":arguments}})
 }
+/// A whole one-pixel PNG, eight-bit RGB: its chunk checksums right, its
+/// image data one zlib stream of that one row, and a chunk a reader skips
+/// besides, as a file a camera wrote may hold.
+pub fn png() -> Vec<u8> {
+    let chunk = |kind: &[u8], data: &[u8]| {
+        let length = (data.len() as u32).to_be_bytes();
+        let mut bytes = [&length[..], kind, data].concat();
+
+        bytes.extend(crc32(&bytes[4..]).to_be_bytes());
+        bytes
+    };
+    let header = [
+        &1u32.to_be_bytes()[..],
+        &1u32.to_be_bytes(),
+        &[8, 2, 0, 0, 0],
+    ]
+    .concat();
+    // One scanline: its filter byte, and the three bytes of the one pixel.
+    let row: [u8; 4] = [0, 0, 0, 0];
+    let image = [
+        &[0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff][..],
+        &row,
+        &adler(&row).to_be_bytes(),
+    ]
+    .concat();
+
+    [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &header),
+        &chunk(b"tEXt", b"a\0b"),
+        &chunk(b"IDAT", &image),
+        &chunk(b"IEND", b""),
+    ]
+    .concat()
+}
+
+/// CRC-32, as a PNG chunk carries it over its type and data.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = match crc & 1 {
+                1 => 0xedb8_8320 ^ (crc >> 1),
+                _ => crc >> 1,
+            };
+        }
+    }
+    !crc
+}
+
+/// zlib's check of the bytes a stream holds.
+fn adler(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    b << 16 | a
+}
+
 /// The items of a captured request, whatever its wire.
 pub fn items(captured: &Captured) -> Vec<Value> {
     let body = body(captured);

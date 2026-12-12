@@ -68,7 +68,6 @@ impl App {
 
         self.view.rest(false);
         self.pending.clear();
-        self.sticky_prompt = None;
         self.view.mirror.forget_dwell();
     }
 

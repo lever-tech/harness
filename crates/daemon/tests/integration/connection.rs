@@ -984,28 +984,6 @@ fn a_prompt_goes_with_its_files_and_the_files_of_a_profile_are_listed() {
     assert_eq!(files[0].about, "What review reads.");
 }
 
-/// A PNG, whole enough for `media::detect` to read it.
-fn tiny_png() -> Vec<u8> {
-    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
-        let len = (data.len() as u32).to_be_bytes();
-        [&len[..], kind, data, &[0; 4]].concat()
-    };
-    let ihdr = [
-        &1u32.to_be_bytes()[..],
-        &1u32.to_be_bytes(),
-        &[8, 2, 0, 0, 0],
-    ]
-    .concat();
-
-    [
-        &b"\x89PNG\r\n\x1a\n"[..],
-        &chunk(b"IHDR", &ihdr),
-        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
-        &chunk(b"IEND", b""),
-    ]
-    .concat()
-}
-
 #[test]
 fn an_upload_goes_to_its_session_whole_and_comes_back_as_the_file_it_became() {
     use lh_session::protocol::{Uploaded, UploadedKind};
@@ -1013,7 +991,7 @@ fn an_upload_goes_to_its_session_whole_and_comes_back_as_the_file_it_became() {
     let mut stage = Stage::new();
     stage.hello();
     let session = stage.create();
-    let png = tiny_png();
+    let png = lh_testkit::png();
 
     stage.take(Up::Upload {
         tag: 7,

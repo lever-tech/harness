@@ -24,12 +24,12 @@ use crate::{
     command::{Action, COMMANDS, Focus, Way},
     composer_paint,
     keys::{Fault, Keymap, Pending},
-    outline::{Part as OutlinePart, Shape},
+    outline::Shape,
     page::{
         self, Zoom,
         lines::{
             Env, Lines,
-            live::{self, Above, Live, Waiting},
+            live::{self, Live, Panel, Waiting},
         },
     },
     paint, roster, selection,
@@ -44,7 +44,7 @@ use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
     approvals::{Approvals, relative_child},
-    history::{Called, Kind},
+    history::Called,
     protocol::{Down, Event, Offer, Up},
     record::{Entry, Seq, Source},
     roster::{Attention, Brief},
@@ -346,19 +346,13 @@ pub struct App {
     notify: bool,
     /// The first draft row on the last screen, below the border if any.
     editor_top: usize,
-    /// The rows above history on the last screen, each with the fact it is.
-    above: Vec<(selection::Band, Line)>,
-    /// The rows below the history on the last screen: the strip, the draft's
-    /// border and the draft's own rows.
+    /// The rows under the history on the last screen: what waits on the
+    /// person, the strip, the draft's border and the draft's own rows.
     below: selection::Below,
-    /// The screen row the rows below the history begin at.
+    /// The screen row the rows under the history begin at.
     below_top: usize,
-    /// The rows above history on the last screen.
-    top_rows: usize,
     /// The rows of an open review on the last screen.
     review_rows: usize,
-    /// The screen row and key of the pinned scrolled-over user prompt, if shown.
-    sticky_prompt: Option<(usize, page::Key)>,
     /// The left badge's visible display columns on the last screen.
     badge: usize,
     /// The last thing said, while the status slot says it.
@@ -443,12 +437,9 @@ impl App {
             focused: true,
             notify: true,
             editor_top: 0,
-            above: Vec::new(),
             below: selection::Below::default(),
             below_top: 0,
-            top_rows: 0,
             review_rows: 0,
-            sticky_prompt: None,
             badge: 0,
             notice: None,
             notice_until: None,
@@ -833,7 +824,6 @@ impl App {
     pub fn screen(&mut self, now_ms: u64) -> Screen {
         self.expire(now_ms);
         self.now_ms = now_ms;
-        self.sticky_prompt = None;
 
         let session = &self.view.session;
         let waiting = self.waiting_count();
@@ -887,71 +877,72 @@ impl App {
             .flatten();
         let strip_rows = usize::from(strip.is_some());
 
-        // Consent is a transient header row. Feedback is not: it says its
-        // piece on the draft's border, and takes no row of the history.
-        // There is nothing between the transcript and the draft border
-        // except an active strip.
+        // What waits on the person stands over the draft, as the web's dock
+        // does: what is asked and why in two rows, or the whole of the request
+        // while it is read, up to the bound a header had. The history gives
+        // its rows from the bottom, so nothing above it moves.
         let above = height.saturating_sub(draft.lines.len() + strip_rows);
         let most = above.min(height / 2);
         let waiting_view = self.waiting_view();
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
-        let facts = if self.review.is_some() {
-            live.fault(width).into_iter().collect()
-        } else {
-            live.facts_with(width, waiting_view.as_ref())
+        // The whole of the request while it is read, and what is asked and
+        // why otherwise, each row named by the fact it is.
+        let reviewing = (waiting_view.as_ref())
+            .filter(|_| self.review.is_some())
+            .map(|waiting| {
+                let band = Panel::review(waiting.call_id);
+
+                (band, Live::review(waiting, width))
+            });
+        let asked = match (&reviewing, waiting_view.as_ref()) {
+            (None, Some(waiting)) => Some(live::fit(
+                live.facts_with(width, Some(waiting)),
+                width,
+                most,
+                height / 3,
+            )),
+            _ => None,
         };
-
-        // Fit faults before a full-height approval review so long reviews
-        // never starve errors to zero rows.
-        let review = self.review.is_some().then(|| {
-            waiting_view.as_ref().map(|waiting| {
-                let band = Above::review(waiting.call_id);
-                let lines = Live::review(waiting, width);
-
-                (band, lines)
-            })
-        });
-        let (lines, read) = match (self.review.as_mut(), review.flatten()) {
-            (Some(review), Some((band, review_lines))) => {
-                let review_min = review_lines.len().min(most.div_ceil(2));
-                let facts_cap = most.saturating_sub(review_min);
-                let mut fitted = live::fit(facts, width, facts_cap, height / 3);
-                let review_room = most.saturating_sub(fitted.len());
-                let reading = review.region(review_lines, review_room);
+        let (panel, read) = match (self.review.as_mut(), reviewing) {
+            (Some(review), Some((band, lines))) => {
+                let reading = review.region(lines, most);
                 let read = reading.len();
+                let rows = reading.into_iter().map(|line| (band, line)).collect();
 
-                fitted.splice(0..0, reading.into_iter().map(|line| (band, line)));
-                (fitted, read)
+                (rows, read)
             }
-            _ => (live::fit(facts, width, most, height / 3), 0),
+            (_, _) => (asked.unwrap_or_default(), 0),
         };
         self.review_rows = read;
-        // Every row above the history says which fact it is, so a copy of it
-        // holds that fact and never another that arrived beside it.
-        let mut lines: Vec<(selection::Band, Line)> = lines
-            .into_iter()
-            .map(|(band, line)| (selection::Band::Above(band), line))
+        // Every row under the history says which fact it is — a question, the
+        // fault the border's slot says — so a copy of it holds that fact and
+        // never another that arrived beside it.
+        let panel: Vec<(selection::Band, Line)> = (panel.into_iter())
+            .map(|(band, line)| (selection::Band::Panel(band), line))
             .collect();
+        // The border's row is the fault's only where it says it: a notice or
+        // what the client lost stands there instead while it is shown.
+        let border = match self.says_fault() {
+            true => selection::Band::Panel(Panel::Fault),
+            false => selection::Band::Border,
+        };
 
-        self.top_rows = lines.len();
-        let mut history = above.saturating_sub(self.top_rows);
+        let history = above.saturating_sub(panel.len());
 
         self.view.rows = history;
         self.lay();
-        self.pin_scrolled_user(&mut lines, &mut history, width);
 
         let draft_top = above + strip_rows;
         self.editor_top = draft_top + usize::from(draft.lines.len() > 1);
         self.badge = draft.badge;
 
-        // What the rows above and below the history say is kept as this screen
-        // says it, so a drag that reaches them copies the text it crossed: a
-        // fact, the border and a line of the draft are named rows like a
-        // block's, and the rules and the fill between them are not.
-        self.above = lines.clone();
+        // What the rows under the history say is kept as this screen says it,
+        // so a drag that reaches them copies the text it crossed: a fact, the
+        // border and a line of the draft are named rows like a block's, and
+        // the rules and the fill between them are not.
         let cursor = draft.cursor;
-        self.below = selection::Below::of(strip, draft.lines);
-        self.below_top = above;
+        self.below = selection::Below::of(panel, strip, draft.lines, border);
+        self.below_top = history;
 
         let draft_top_u16 = u16::try_from(draft_top).unwrap_or(u16::MAX);
         let caret = cursor
@@ -962,19 +953,12 @@ impl App {
             Some(drag) => crate::selection::marks(&self.frame(), drag.anchor, drag.head),
             None => Vec::new(),
         };
-        let history_marks = marks
-            .get(self.top_rows..self.top_rows + history)
-            .unwrap_or_default();
+        let history_marks = marks.get(..history).unwrap_or_default();
         let marked = |at: usize, line: &Line| match marks.get(at).and_then(Option::as_ref) {
             Some(mark) => line.clone().selected(mark.start, mark.end),
             None => line.clone(),
         };
-        let mut screen: Vec<Line> = lines
-            .iter()
-            .enumerate()
-            .map(|(at, (_, line))| marked(at, line))
-            .collect();
-        screen.extend(paint::paint(&self.view.outline, history, history_marks));
+        let mut screen: Vec<Line> = paint::paint(&self.view.outline, history, history_marks);
         for (at, line) in self.below.lines().enumerate() {
             screen.push(marked(self.below_top + at, line));
         }
@@ -987,12 +971,11 @@ impl App {
         }
     }
 
-    /// The screen as a selection reads it: the rows it last drew above the
-    /// history, the history, and the rows below it. A drag's ends and its copy
-    /// both come from here, so the rows the person saw are the rows they took.
+    /// The screen as a selection reads it: the history, and the rows it last
+    /// drew under it. A drag's ends and its copy both come from here, so the
+    /// rows the person saw are the rows they took.
     fn frame(&self) -> selection::Frame<'_> {
         selection::Frame {
-            above: &self.above,
             outline: &self.view.outline,
             history: self.view.rows,
             below: &self.below,
@@ -1034,104 +1017,6 @@ impl App {
         self.view
             .outline
             .lay_with(banner, &blocks, &content, width, self.view.rows);
-    }
-
-    /// Pins the first line of the last scrolled-over user prompt at the top of
-    /// the transcript when there is room, rolling back if shrinking reveals no
-    /// scrolled prompt.
-    fn pin_scrolled_user(
-        &mut self,
-        lines: &mut Vec<(selection::Band, Line)>,
-        history: &mut usize,
-        width: usize,
-    ) {
-        if *history < 2 || width == 0 {
-            return;
-        }
-        let old_top = self.view.outline.top();
-        let Some(initial) = (old_top > 0).then(|| self.scrolled_user_row()).flatten() else {
-            return;
-        };
-
-        let saved_scroll = self.view.outline.scroll_state();
-        self.view.rows = *history - 1;
-        self.view.outline.set_height(self.view.rows);
-
-        let resolved = if self.view.outline.top() == old_top {
-            Some(initial)
-        } else {
-            self.scrolled_user_row()
-        };
-
-        if let Some((row_index, key)) = resolved
-            && let Some(line) = self.view.outline.rows()[row_index].line()
-        {
-            let sticky_row = lines.len();
-            let sticky_line = line.clone().clip(width).on(Some(Style::Paper));
-            // The pinned prompt is a row of the history, and keeps its name:
-            // no fact that arrives above it moves what a drag took.
-            let band = selection::Band::Above(Above::Pinned(key));
-
-            lines.push((band, sticky_line));
-            self.sticky_prompt = Some((sticky_row, key));
-            self.top_rows = lines.len();
-            *history -= 1;
-        } else {
-            self.view.rows = *history;
-            self.view.outline.set_height(self.view.rows);
-            self.view.outline.restore_scroll(saved_scroll);
-        }
-    }
-
-    /// The row index and key of the first non-blank line of the last live user
-    /// prompt scrolled above the viewport, unless a live user prompt is already
-    /// showing at row 0.
-    fn scrolled_user_row(&self) -> Option<(usize, page::Key)> {
-        let top = self.view.outline.top();
-        if top == 0 {
-            return None;
-        }
-
-        let nodes = self.view.mirror.history().nodes();
-        let rows = self.view.outline.rows();
-        let live_user = |row: &crate::outline::Row<page::Key, Line>| {
-            if row.parent().is_some() {
-                return None;
-            }
-            let key @ page::Key::Node(id) = row.key? else {
-                return None;
-            };
-
-            is_live_user(nodes, id).then_some(key)
-        };
-
-        if rows
-            .get(top)
-            .filter(|row| matches!(row.part, OutlinePart::Head(_) | OutlinePart::Gap))
-            .and_then(live_user)
-            .is_some()
-        {
-            return None;
-        }
-
-        let (head_index, key) = rows[..top]
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, row)| {
-                (row.part == OutlinePart::Head(0))
-                    .then(|| live_user(row).map(|key| (index, key)))
-                    .flatten()
-            })?;
-
-        rows[head_index..top]
-            .iter()
-            .enumerate()
-            .take_while(|(_, row)| row.key == Some(key) && matches!(row.part, OutlinePart::Head(_)))
-            .find_map(|(offset, row)| {
-                let text = row.line()?.text();
-                (!text.trim().is_empty()).then_some((head_index + offset, key))
-            })
     }
 
     /// When the screen next changes with nothing happening, if it does: what
@@ -1226,19 +1111,35 @@ impl App {
         }
     }
 
+    /// Whether the fault is what the status slot says: a notice of the
+    /// person's own stands over it while it lives.
+    fn says_fault(&self) -> bool {
+        self.notice.is_none() && self.view.mirror.fault.is_some()
+    }
+
     /// What the status slot says, and how it reads: a notice while it is
-    /// live, a problem that is not resolved yet, and otherwise the keys of a
-    /// sequence that waits for its next one. Nothing where none is.
+    /// live, then a problem that is not resolved yet — a fault the session
+    /// has not run past, a connection that is gone — and otherwise the keys
+    /// of a sequence that waits for its next one. Nothing where none is.
     fn saying(&self) -> Option<(notice::Severity, Cow<'_, str>)> {
-        match (&self.notice, &self.lost) {
-            (Some(notice), _) => Some((notice.severity, Cow::Borrowed(notice.text.as_str()))),
-            (None, Some(lost)) => Some((notice::Severity::Problem, Cow::Borrowed(lost.as_str()))),
-            (None, None) if !self.pending.is_empty() => {
+        match (&self.notice, &self.view.mirror.fault, &self.lost) {
+            (Some(notice), ..) => Some((notice.severity, Cow::Borrowed(notice.text.as_str()))),
+            (None, Some(fault), _) => Some((
+                notice::Severity::Problem,
+                Cow::Owned(format!(
+                    "fault · {}",
+                    lh_front::line::safe_borrowed(&fault.summary)
+                )),
+            )),
+            (None, None, Some(lost)) => {
+                Some((notice::Severity::Problem, Cow::Borrowed(lost.as_str())))
+            }
+            (None, None, None) if !self.pending.is_empty() => {
                 let keys = self.pending.said();
 
                 Some((notice::Severity::Info, Cow::Owned(format!("{keys} …"))))
             }
-            (None, None) => None,
+            (None, None, None) => None,
         }
     }
 
@@ -1843,23 +1744,6 @@ impl App {
 
         self.keymap.keys(command, focus).into_iter().next()
     }
-}
-
-/// Whether `id` is a live (non-rewound) user prompt node.
-fn is_live_user(nodes: &[lh_session::history::Node], id: lh_session::history::Id) -> bool {
-    if id.part != lh_session::history::Part::User {
-        return false;
-    }
-
-    nodes.iter().rev().any(|node| match &node.kind {
-        Kind::User(_) => node.id == id,
-        Kind::Turn(_) => node
-            .children
-            .iter()
-            .rev()
-            .any(|child| child.id == id && matches!(child.kind, Kind::User(_))),
-        _ => false,
-    })
 }
 
 /// One unanswered approval in the currently shown session's subtree.
