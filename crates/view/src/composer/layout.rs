@@ -2,14 +2,18 @@
 use lh_front::{
     Line,
     line::{Span, Style},
+    source::{RowSource, Slot},
     width::{clusters, columns},
 };
+use std::sync::Arc;
 
 pub(super) struct Row {
     pub line: Line,
     start: usize,
     end: usize,
     marks: Vec<(usize, usize, usize)>,
+    /// Where each of the row's spans starts in the logical line's own text.
+    offsets: Vec<u32>,
 }
 
 impl Row {
@@ -20,6 +24,7 @@ impl Row {
             start,
             end: start,
             marks: Vec::new(),
+            offsets: Vec::new(),
         }
     }
 
@@ -34,6 +39,7 @@ impl Row {
             self.end = mark.0;
         }
         self.line.spans.truncate(spans);
+        self.offsets.truncate(spans);
         self.marks.truncate(marks);
     }
 
@@ -50,6 +56,32 @@ impl Row {
     }
 }
 
+/// Name the rows of one logical line by the line they draw, each at the byte
+/// of the line it starts: a soft wrap is a row of the line, not a line of its
+/// own, so joining the rows of one line back never makes a break of a wrap.
+fn name(drawn: Vec<Row>, text: &str, index: &mut u32) -> Vec<Row> {
+    let source = Arc::new(RowSource::own(text).at(*index));
+    *index += 1;
+    let mut named = Vec::with_capacity(drawn.len());
+
+    for mut row in drawn {
+        for (span, at) in row.line.spans.iter_mut().zip(&row.offsets) {
+            span.slot = Some(Slot {
+                row: source.clone(),
+                at: *at,
+            });
+        }
+        // A line with nothing in it draws no text at all, and draws nothing a
+        // copy could find: the row it is keeps its name in a span of no columns.
+        if row.line.spans.is_empty() {
+            row.line.spans.push(Span::at(Style::Chrome, "", &source, 0));
+        }
+        named.push(row);
+    }
+
+    named
+}
+
 /// Escape source controls and bidi; an unrepresentable wide cluster uses one replacement cell.
 fn shown(cluster: &str, width: usize) -> String {
     let text = Line::new(Style::Prompt, cluster).text();
@@ -63,17 +95,25 @@ fn shown(cluster: &str, width: usize) -> String {
 /// Materialize at most PROMPT_LIMIT + 1 rows and cluster marks from the bounded source.
 pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
     let mut rows = Vec::new();
+    // The rows of the line being drawn: the line is what names them, so it
+    // is known whole before the first of them takes its name.
+    let mut drawn = Vec::new();
     let mut row = Row::new(0);
     let mut used = 0;
     let mut gap = None;
     let mut index = 0;
+    // The line the row draws, escaped as it is drawn, and the row's number.
+    let mut line = String::new();
+    let mut number = 0;
 
     for cluster in clusters(text) {
         let at = index;
         index += cluster.len();
         if cluster.ends_with('\n') {
-            rows.push(row);
+            drawn.push(row);
+            rows.extend(name(std::mem::take(&mut drawn), &line, &mut number));
             row = Row::new(index);
+            line.clear();
             used = 0;
             gap = None;
             continue;
@@ -93,7 +133,7 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
                 });
             if overflow {
                 row.cut(before_word);
-                rows.push(row);
+                drawn.push(row);
                 row = Row::new(at);
                 used = 0;
                 gap = None;
@@ -101,6 +141,10 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
         }
         let cell = shown(cluster, width);
         let cells = columns(&cell);
+        // The line keeps every cluster the source has, drawn here or moved to
+        // the row below: what a copy joins back is the line as it was typed.
+        let start = line.len() as u32;
+        line.push_str(&cell);
         if space {
             if used + cells > width {
                 continue;
@@ -112,7 +156,7 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
             if let Some(gap) = gap.take() {
                 row.cut(gap);
             }
-            rows.push(row);
+            drawn.push(row);
             row = Row::new(at);
             used = 0;
         }
@@ -121,10 +165,14 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
         }
         row.marks.push((at, used, cells));
         row.end = index;
+        row.offsets.push(start);
         row.line.spans.push(Span::of(Style::Prompt, cell));
         used += cells;
     }
-    rows.push(row);
+    drawn.push(row);
+    rows.extend(name(drawn, &line, &mut number));
+    // A row of no columns past an exactly full line holds the caret, and
+    // nothing of the text: it takes no name.
     if used == width {
         rows.push(Row::new(text.len()));
     }

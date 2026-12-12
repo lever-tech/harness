@@ -1046,19 +1046,19 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
         return css.animationName === 'none' && css.transitionDuration === '0s';
       }),
     };
-  })()`), {one: 1, at: true, motion: 'shine', animated: true, still: true},
+  })()`), {one: 1, at: true, motion: 'sweep', animated: true, still: true},
   'the call in flight shines on its head, and nothing in the sidebar moves');
 
   // A person who asked for no motion gets the same row standing still: the
-  // window that would cross it is gone, and its words keep the colour they
-  // rest in rather than the transparent one a frozen shine leaves.
+  // light that would cross it is gone, and its words keep the colour they
+  // rest in rather than the transparent one a frozen light leaves.
   await mobile.media([{name:'prefers-reduced-motion', value:'reduce'}]);
   assert.deepEqual(await mobile.js(`(() => {
     const mark = document.querySelector('[data-motion]');
     const head = mark.querySelector(':scope > details > summary .head');
     const css = getComputedStyle(head);
     return {motion: mark.dataset.motion, animation: css.animationName, ink: css.color !== 'rgba(0, 0, 0, 0)'};
-  })()`), {motion: 'shine', animation: 'none', ink: true},
+  })()`), {motion: 'sweep', animation: 'none', ink: true},
   'with motion off the work in flight stands still, in the colour it rests in');
   await mobile.media([]);
   await mobile.js(`(() => {

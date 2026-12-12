@@ -881,6 +881,25 @@ fn what_ending_this_run_takes_follows_what_the_session_says() {
     let mut mine = begun(Some("go"));
     assert_eq!(mine.halt(), Halt::Waiting);
 
+    // The session took the prompt, and that is no turn's word: a prompt it
+    // took may wait in the queue, and the record is what names it.
+    assert!(matches!(
+        mine.take(
+            Down::Done {
+                tag: mine.submit_tag
+            },
+            SESSION,
+            CLIENT
+        ),
+        Ok(Step::Wait)
+    ));
+    assert_eq!(mine.halt(), Halt::Waiting);
+    assert_eq!(
+        mine.halt().class(),
+        None,
+        "nothing is sent for a queued prompt"
+    );
+
     // The session names the prompt: it waits for a turn, and is taken back by
     // that name.
     assert!(matches!(
@@ -989,25 +1008,62 @@ fn a_continue_run_stops_the_turn_it_went_on_with() {
     let clock = Clock::default();
     let mut mine = begun(None);
 
-    // A run that only goes on with a session has no prompt of its own, and
-    // nothing of the session's to end until the turn it asked for begins.
-    assert_eq!(mine.halt(), Halt::Nothing);
+    // A run that only goes on with a session has no prompt of its own: the
+    // session has not said it took the request yet, so no turn is named and
+    // nothing is sent for one.
+    assert_eq!(mine.halt(), Halt::Waiting);
+    mine.stop_requested(&clock);
+    assert!(
+        !mine.released(&clock),
+        "a stop waits for the session's word"
+    );
 
-    // The turn began: it is the session's to stop, and the stop needs no id
-    // of its own -- the prompt this run went on with is the session's.
+    // The session took it: the turn it began is this run's to stop, and the
+    // stop needs no id of its own -- the prompt this run went on with is the
+    // session's.
     assert!(matches!(
         mine.take(
-            at(4, Record::Started { turn: 1, at_ms: 0 }),
+            Down::Done {
+                tag: mine.submit_tag
+            },
             SESSION,
             CLIENT
         ),
         Ok(Step::Wait)
     ));
     assert_eq!(mine.halt(), Halt::Stop);
-    mine.stop_requested(&clock);
+    assert!(mine.untold(), "the stop is owed and unsent");
     assert!(!mine.released(&clock), "a stop waits to be sent");
 }
 
+/// A continue the session refused ends the run, and sends no stop: the turn
+/// another client runs is nobody's but that client's.
+#[test]
+fn a_refused_continue_sends_no_stop() {
+    let clock = Clock::default();
+    let mut mine = begun(None);
+    mine.stop_requested(&clock);
+
+    // The session would not take it: the run ends there, with the reason.
+    assert!(matches!(
+        mine.take(
+            Down::Failed {
+                tag: mine.submit_tag,
+                error: WireError::code("SessionBusy"),
+            },
+            SESSION,
+            CLIENT
+        ),
+        Ok(Step::Done(1))
+    ));
+
+    // And no turn of this run's is named for a stop: what it would stop is
+    // whatever the session runs instead.
+    assert_eq!(mine.halt().class(), None);
+    assert!(!mine.stopped());
+}
+
+/// A run that never sent a request has nothing to end and nothing to wait for.
 #[test]
 fn a_run_that_sent_nothing_has_nothing_to_end() {
     let clock = Clock::default();

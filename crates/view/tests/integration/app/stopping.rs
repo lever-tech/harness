@@ -538,6 +538,14 @@ fn ctrl_c_closes_menu_even_after_a_partial_chord_and_a_mouse_click() {
         },
         0,
     );
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Release,
+            column: 2,
+            row: border_y,
+        },
+        0,
+    );
     assert_eq!(app.focus(), Focus::Menu);
 
     // Ctrl+C must close the menu immediately instead of missing on stale pending chord.

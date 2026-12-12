@@ -208,18 +208,39 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   showing a little more of itself as the stream takes its time (`reveal.mjs`),
   driven by `requestAnimationFrame` and stopped once nothing is left to catch;
   a settled reply, one opened in full, and a page with no motion all stand
-  whole. What a fold's words say of work that is not done comes stated from
-  `lh-web`, never worked out here: a call the state says is running *shines*
-  (a light crossing its words, once every 2.4 s), and one whose work is paused
-  while it waits on a child *breathes* (the words swelling from their own
-  colour and back, over 4.8 s) — the periods the terminal client moves at.
-  What the front has not reached is out of the page entirely — the box
+  whole. What the front has not reached is out of the page entirely — the box
   it would stand in, an empty code frame or a rule, goes with it — so nothing
-  unseen can be selected, read out, or mistaken for the reply. Nothing in the
-  sidebar travels: a fold's chevron is the one thing that changes there, turning
-  to face what it opens in the frame it is opened, and no session row, state
-  word or edge line moves at all — a session's state is a word (asks, failed,
-  working, new, draft).
+  unseen can be selected, read out, or mistaken for the reply.
+- **One light, and it crosses every row at the same speed.** What a fold's
+  words say of work that is not done comes stated from `lh-web`, never worked
+  out here, and it says two things: the work is going, and whether the head's
+  own words are still being written (`writing`). The light is a tile of 48
+  `ch`, drawn through the words it crosses and moved a whole tile every 2.4 s —
+  20 `ch` a second, one cell a frame, the rate the terminal client moves at. A
+  `ch` is the width of a zero in the head's own face: at the sizes these sheets
+  set, one is 7.80 px on a call's monospace head and 8.75 px on a thought's
+  sans one — an eighth of a cell, which is nothing a band five cells wide can
+  show. What the two surfaces agree on is the rate, never the pixel.
+- **A light is held at the front of words still being written, and lets go
+  once.** The head of a thought is the first line of what it is thinking, and
+  the page draws it a character at a time on the pace of the reply itself
+  (`reveal.mjs`), so the crown of `data-motion="front"` stands on the last cell
+  a person can read, and the words are what moves. The label before the
+  words — `thinking · ` — is drawn whole, as the terminal draws it: only the
+  words are written, and only ever read back whole (`headParts` in
+  `transcript.mjs`). A pause is not the end of anything: the words are whole
+  when a newline has ended the first line or the stream has, or when the row
+  cuts them — and then the light lets go for good and sweeps. It goes on from
+  the cell it was held on (`--shine-from`: the width the head was drawn in,
+  less one cell and the tile's own half), so the hand-over is continuous
+  rather than a jump to a place the tile happens to have. Held or sweeping,
+  the light is never a share of the element's width: a width the words stretch
+  would be a speed they stretch with it. Only a thought's head is held: every
+  other row says what a call is, whole, the moment the log knows it.
+- Nothing in the sidebar travels: a fold's chevron is the one thing that
+  changes there, turning to face what it opens in the frame it is opened, and
+  no session row, state word or edge line moves at all — a session's state is a
+  word (asks, failed, working, new, draft).
 - **A session's neighbours are one step, and the step is the list's own
   order.** `alt+↑` and `alt+↓` step through the sessions from wherever the
   person is, the composer included; `ctrl+shift+←` and `ctrl+shift+→` do the

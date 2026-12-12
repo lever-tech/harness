@@ -357,7 +357,8 @@ impl App {
         if width == 0 {
             return None;
         }
-        Some(render_strip(staged, uploading, width))
+        // Named as one row of its own, so a drag over it copies what it says.
+        Some(render_strip(staged, uploading, width).own(0))
     }
 }
 
