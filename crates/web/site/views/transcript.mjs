@@ -314,8 +314,9 @@ export class TranscriptView {
     this.entries = new Map();
     // The entry each drawn `<li>` is, for what is found by walking the page.
     this.byLi = new WeakMap();
-    // The one block that moves, or null.
+    // The one block that moves, or null, and where its light stands on it.
     this.moving = null;
+    this.light = null;
     // The block a tap on a phone showed the actions of, or null.
     this.touched = null;
     this.followTail = true;
@@ -658,6 +659,7 @@ export class TranscriptView {
     this.revealing.clear();
     this.entries.clear();
     this.moving = null;
+    this.light = null;
     this.touched = null;
     this.dom.blocks.replaceChildren();
     this.dom.turnSpine.replaceChildren();
@@ -997,9 +999,6 @@ export class TranscriptView {
       seen: false,
       applied: false,
       fold: { open: false, manual: false },
-      // How the state says its work reads while it is not done: `shine`
-      // where it goes, `breathe` where it waits on a child.
-      motion: 'shine',
     };
 
     this.byLi.set(li, entry);
@@ -1186,8 +1185,13 @@ export class TranscriptView {
    * the last running block of the page, or, where it is open, the last
    * running block inside it, down to the one whose work is out of sight.
    * Whatever the block is — a call, an agent, a folded list — its words
-   * carry the motion, and the motion is the one the state gives it: going
-   * work shines, work paused on a child breathes.
+   * carry the light, and the light is somewhere of two:
+   *
+   * - `front`, while the words are still arriving and the row holds all of
+   *   them: the crown stands at their end, where the reveal's front is, and
+   *   the words are what moves;
+   * - `sweep`, once they fill the row or stop arriving: one light every
+   *   tile's width, moving a fixed distance in a fixed time.
    */
   paintMotion() {
     let li = null;
@@ -1210,11 +1214,30 @@ export class TranscriptView {
     }
 
     const next = entry !== null && entry.details !== null ? entry : null;
+    const light = next === null ? null : this.lightOf(next);
 
-    if (this.moving !== null && this.moving !== next) delete this.moving.li.dataset.motion;
-    if (next !== null) next.li.dataset.motion = next.motion;
+    if (this.moving !== null && (this.moving !== next || this.light !== light)) {
+      delete this.moving.li.dataset.motion;
+    }
+
+    if (next !== null) next.li.dataset.motion = light;
 
     this.moving = next;
+    this.light = light;
+  }
+
+  /**
+   * Where the light of the block `entry` stands: at the front of words that
+   * are still arriving inside the row they are drawn in, and sweeping the row
+   * otherwise.
+   *
+   * The words are still arriving while the reveal of this block has anything
+   * left to catch, which is the same front the terminal holds: the pace the
+   * stream set, and nothing of the page's own. The row holds them while it
+   * does not cut them, which is what `measureFolds` reads of the head.
+   */
+  lightOf(entry) {
+    return this.revealing.has(entry) && !entry.cut ? 'front' : 'sweep';
   }
 
   /**
@@ -1259,16 +1282,28 @@ export class TranscriptView {
    */
   stepReveals(now) {
     let going = false;
+    let caught = false;
 
     for (const entry of [...this.revealing]) {
-      if (entry.reveal.step(now)) {
+      const more = entry.reveal.step(now);
+
+      // Caught up is not stopped: the stream the front is paced by may still
+      // be arriving, and a light is held at the front of the words until it
+      // is not. These frames write nothing; the one that finds the stream
+      // gone is the one that lets the light go.
+      if (more || entry.reveal.arriving(now)) {
         going = true;
         continue;
       }
 
       // Caught up: the answer stands whole until the stream brings more.
       this.revealing.delete(entry);
+      caught = true;
     }
+
+    // The words of a block the light is held at have stopped arriving: the
+    // light is the row's own again, and sweeps it.
+    if (caught) this.paintMotion();
 
     if (!going) return;
 
@@ -1342,8 +1377,7 @@ export class TranscriptView {
   }
 
   paintBlock(entry, block, readMarkdown, zoomChanged) {
-    entry.li.dataset.active = String(block.motion !== undefined);
-    entry.motion = block.motion ?? 'shine';
+    entry.li.dataset.active = String(block.active === true);
     this.paintFiles(entry, block);
 
     // How the block stands, where the log says it: a fault of a call or a
@@ -1494,10 +1528,11 @@ export class TranscriptView {
         continue;
       }
 
-      due.push({ entry, width: row.width, cut: REQUESTING.has(entry.kind) && row.cut });
+      due.push({ entry, width: row.width, cut: row.cut });
     }
 
     let changed = false;
+    let recut = false;
 
     for (const { entry, width, cut } of due) {
       entry.foldDue = false;
@@ -1506,8 +1541,14 @@ export class TranscriptView {
       if (entry.cut === cut) continue;
 
       entry.cut = cut;
+      recut = true;
       changed = this.paintFold(entry) || changed;
     }
+
+    // A row that was holding all of its words now cuts them, or one that cut
+    // them holds them again: the light of work still going is at the front of
+    // the one and sweeps the other.
+    if (recut) this.paintMotion();
 
     // The bodies grew or shrank under where the person was reading.
     if (changed) this.keepTail();
