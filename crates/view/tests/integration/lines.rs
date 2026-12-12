@@ -70,6 +70,123 @@ fn user_and_answer() {
     );
 }
 
+/// A message is shown as its words: the whitespace a model or a person left
+/// at the head or the tail of one takes no row, and what a copy of it reads
+/// is what stands on the screen. A reply, a thought and a prompt alike, and
+/// the summary a compaction wrote.
+#[test]
+fn a_message_shows_its_words_with_no_whitespace_at_either_end() {
+    let mirror = mirror(vec![
+        started(1),
+        user("\n\n  hello\n\n\t"),
+        answer("\n\n  hello  \n\n"),
+        message(json!({"role": "assistant", "reasoning": "\n  hello  \n\n"})),
+        json!({"type": "edit", "kind": "compaction", "entries": [
+            {"role": "assistant", "prompt": "checkpoint", "content": "\n\n  hello  \n\n"}
+        ]}),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    // A prompt and a reply are one row of their own words, above and below
+    // nothing, and a copy of either is that row.
+    for key in [node(1, Part::User), node(2, Part::Text)] {
+        assert_eq!(words(lines.head(&key, 40, true)), ["hello"]);
+        assert_eq!(lines.source(&key), "hello");
+        assert_eq!(lines.detail(&key), "hello");
+    }
+
+    // A thought shows one row whether closed or open, of its own words.
+    let thought = node(3, Part::Thought);
+    assert_eq!(words(lines.head(&thought, 40, true)), ["thought · hello"]);
+    assert_eq!(words(lines.body(&thought, 40)), ["hello"]);
+    assert_eq!(lines.source(&thought), "hello");
+    assert_eq!(lines.detail(&thought), "hello");
+
+    // A summary is a message written by no person: the same rule holds it.
+    let summary = node(4, Part::Edit);
+    assert_eq!(words(lines.body(&summary, 40)), ["hello"]);
+    assert_eq!(lines.source(&summary), "hello");
+    assert_eq!(lines.detail(&summary), "hello");
+}
+
+/// What a tool said back is a message the model read: its edges go, while
+/// the command that ran keeps the bytes it was given.
+#[test]
+fn a_tool_s_answer_shows_its_words_with_no_whitespace_at_either_end() {
+    let mirror = mirror(vec![
+        started(1),
+        call("shell", json!({"command": "echo hi"})),
+        message(json!({
+            "role": "tool", "tool_call_id": "a", "content": "\n\n  hi  \n\n",
+            "result": {"status": "exited", "exit_code": 0},
+        })),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let key = node(1, Part::Call(0));
+
+    assert_eq!(words(lines.head(&key, 40, true)), ["echo hi"]);
+    assert_eq!(words(lines.body(&key, 40)), ["hi"]);
+    assert_eq!(lines.source(&key), "echo hi\nhi");
+    assert_eq!(lines.detail(&key), "hi");
+}
+
+/// A message of nothing but whitespace shows as an empty one does: no row.
+#[test]
+fn a_message_of_only_whitespace_shows_no_row() {
+    let mirror = mirror(vec![started(1), user(" \n\t\n "), answer("   ")]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    let blocks = page::blocks(&mirror, page::Zoom::Story);
+
+    for key in [node(1, Part::User), node(2, Part::Text)] {
+        // The block stands where its record put it, with nothing to show.
+        assert!(blocks.iter().any(|block| block.key == key), "{key:?}");
+        assert_eq!(words(lines.head(&key, 40, true)), Vec::<String>::new());
+        assert_eq!(lines.source(&key), "");
+        assert_eq!(lines.detail(&key), "");
+    }
+}
+
+/// What lies between the edges of a message is the message's own: a blank
+/// line between two paragraphs, and the indentation inside a fence.
+#[test]
+fn what_lies_between_a_message_s_edges_is_kept() {
+    let mirror = mirror(vec![
+        started(1),
+        user("\n  one\n\n  two\n"),
+        answer("\n\nfirst\n\n```\n  indented\n    more\n```\n\nlast\n\n"),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    // The two spaces before `one` went with the blank line above them: they
+    // were the message's leading whitespace, not its second row's.
+    assert_eq!(
+        words(lines.head(&node(1, Part::User), 40, true)),
+        ["one", "", "  two"]
+    );
+    assert_eq!(
+        words(lines.head(&node(2, Part::Text), 40, true)),
+        [
+            "first",
+            "",
+            "```",
+            "  indented",
+            "    more",
+            "```",
+            "",
+            "last"
+        ]
+    );
+    assert_eq!(
+        lines.source(&node(2, Part::Text)),
+        "first\n\n```\n  indented\n    more\n```\n\nlast"
+    );
+}
+
 /// What lh tells the model of what the session works with is the model's:
 /// at every zoom no block stands for it, and the prompt after it is the
 /// person's.
