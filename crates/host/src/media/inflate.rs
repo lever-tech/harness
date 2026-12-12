@@ -10,7 +10,7 @@ const WINDOW: usize = 32 * 1024;
 /// The longest code a Huffman tree may give a symbol.
 const BITS: usize = 15;
 /// The code lengths of a dynamic block, in the order they are written.
-const ORDER: [usize; 19] = [
+pub(super) const ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 pub(super) const LENGTH_BASE: [u16; 29] = [
@@ -30,7 +30,7 @@ const DIST_EXTRA: [u8; 30] = [
 ];
 
 pub(super) const CUT: &str = "its image data ends inside its stream";
-const CODES: &str = "its image data has codes that cannot be read";
+pub(super) const CODES: &str = "its image data has codes that cannot be read";
 pub(super) const MORE: &str = "its image data holds more than IHDR describes";
 pub(super) const LESS: &str = "its image data holds less than IHDR describes";
 const COPY: &str = "its image data copies from before its start";
@@ -222,6 +222,10 @@ where
 struct Tree {
     counts: [u16; BITS + 1],
     symbols: Vec<u16>,
+    /// The codes' bits no code claims: zero for a set that is whole.
+    left: i32,
+    /// The longest code the tree gives a symbol, zero for none.
+    longest: usize,
 }
 
 impl Tree {
@@ -231,14 +235,17 @@ impl Tree {
             counts[usize::from(length)] += 1;
         }
 
-        // No length may name more codes than its bits hold. A length that
-        // names fewer is a tree one symbol per read still finds.
+        // No length may name more codes than its bits hold.
         let mut left = 1i32;
-        for count in &counts[1..] {
+        let mut longest = 0;
+        for (bits, count) in (1..=BITS).zip(&counts[1..]) {
             left <<= 1;
             left -= i32::from(*count);
             if left < 0 {
                 return Err(CODES);
+            }
+            if *count > 0 {
+                longest = bits;
             }
         }
 
@@ -260,7 +267,29 @@ impl Tree {
             offsets[usize::from(length)] += 1;
         }
 
-        Ok(Self { counts, symbols })
+        Ok(Self {
+            counts,
+            symbols,
+            left,
+            longest,
+        })
+    }
+
+    /// Whether the codes fill their bits: every read finds one.
+    fn whole(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Whether the tree is one code of one bit. Such a set is not whole, and
+    /// it is the only one zlib reads anyway: nothing else can be written in
+    /// it, so a block that names a distance reads no code it lacks.
+    fn alone(&self) -> bool {
+        self.longest == 1
+    }
+
+    /// Whether zlib would read this tree of a literal or a distance code.
+    fn reads(&self) -> bool {
+        self.whole() || self.alone()
     }
 
     fn decode(&self, bits: &mut Bits) -> Result<u16, &'static str> {
@@ -349,6 +378,11 @@ fn dynamic(bits: &mut Bits) -> Result<(Tree, Tree), &'static str> {
         lengths[index] = bits.bits(3)? as u8;
     }
     let code_tree = Tree::new(&lengths)?;
+    // The lengths are written in this tree, so every code read must find
+    // one: zlib reads no code-length tree that is not whole.
+    if !code_tree.whole() {
+        return Err(CODES);
+    }
 
     let mut lengths = vec![0u8; literals + distances];
     let mut at = 0;
@@ -379,10 +413,15 @@ fn dynamic(bits: &mut Bits) -> Result<(Tree, Tree), &'static str> {
         return Err(CODES);
     }
 
-    Ok((
-        Tree::new(&lengths[..literals])?,
-        Tree::new(&lengths[literals..])?,
-    ))
+    // zlib reads a code set that is not whole only where it is one code of
+    // one bit; anything else is a tree a stream could never have written.
+    let literal = Tree::new(&lengths[..literals])?;
+    let distance = Tree::new(&lengths[literals..])?;
+    if !literal.reads() || !distance.reads() {
+        return Err(CODES);
+    }
+
+    Ok((literal, distance))
 }
 
 /// The trees every deflate reader has, for a block that names none.
