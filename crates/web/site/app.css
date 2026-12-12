@@ -580,7 +580,10 @@ summary > .head { user-select: text; }
 .toolbar .left { overflow: hidden; }
 .toolbar .grow { min-width: 8px; }
 
-.chip { display: flex; align-items: center; gap: 6px; max-width: 40vw; height: var(--lv-target-plane); padding: 0 8px; overflow: hidden; white-space: nowrap; border-radius: var(--lv-r-control); }
+/* What the session runs on and at is the chip's text: a control's words are
+   selectable, as the terminal's border is, and nothing drawn around them
+   comes with them. */
+.chip { display: flex; align-items: center; gap: 6px; max-width: 40vw; height: var(--lv-target-plane); padding: 0 8px; overflow: hidden; white-space: nowrap; border-radius: var(--lv-r-control); user-select: text; }
 /* A long profile is cut with an ellipsis; what it is set to stays whole. */
 .chip #chip-profile { min-width: 0; }
 #chip-effort { flex: none; }
