@@ -13,7 +13,7 @@ use lh_session::{
 use lh_view::{
     outline::{Content, Outline, Part as Place},
     page::{
-        self, Key, Motion, Zoom,
+        self, Key, Zoom,
         lines::{Env, Held, Lines},
     },
 };
@@ -1945,24 +1945,13 @@ fn shines(line: &Line) -> bool {
     })
 }
 
-/// The columns a window whose crown stands at `crown` covers with its edge:
-/// two either side of it that the row `cells` wide has.
-fn edges(crown: usize, cells: usize) -> Vec<usize> {
-    [crown - 2, crown - 1, crown + 1, crown + 2]
-        .into_iter()
-        .filter(|at| *at < cells)
-        .collect()
-}
-
-/// Work still going shines across a header's own words rather than beside
-/// them: no glyph is added to them, no cell either, and the window is
-/// somewhere else half a sweep on. Its crown is one cell, an edge two either
-/// side of it, and the words it leaves are the base it comes back to.
-#[test]
-fn a_header_whose_work_goes_shines_and_the_window_moves() {
+/// A session thinking `reasoning` out: what the owner has said of it so far,
+/// and the phase that says it is still being written.
+fn thinking(reasoning: &str) -> lh_session::client::Mirror {
     let mut mirror = mirror(vec![started(1), user("go")]);
+
     mirror.apply(
-        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        Event::Live(Live::Delta(Delta::Reasoning(reasoning.into()))),
         None,
         0,
         0,
@@ -1979,6 +1968,27 @@ fn a_header_whose_work_goes_shines_and_the_window_moves() {
         0,
         0,
     );
+
+    mirror
+}
+
+/// The columns a crown standing at `crown` covers with its edge: the two
+/// either side of it that the row `cells` wide has.
+fn edges(crown: usize, cells: usize) -> Vec<usize> {
+    (crown.saturating_sub(2)..crown.saturating_add(3))
+        .filter(|at| *at != crown && *at < cells)
+        .collect()
+}
+
+/// Work still going shines across a header's own words rather than beside
+/// them: no glyph is added to them, no cell either, and the light is somewhere
+/// else half a second on. Its crown is one cell, an edge two either side of
+/// it, and the words it leaves are the base it comes back to.
+#[test]
+fn a_header_whose_work_goes_shines_and_the_light_moves() {
+    // A thought whose first line has ended: the words of its head are whole,
+    // so the light is the row's own to be crossed.
+    let mirror = thinking("hm\nafter the first line");
     let env = Env::default();
     let at = |now_ms: u64| {
         Lines::new(&mirror, &env)
@@ -1986,7 +1996,7 @@ fn a_header_whose_work_goes_shines_and_the_window_moves() {
             .head(&Key::Thinking, 40, true)
     };
 
-    let (start, half, whole) = (at(0), at(1_200), at(2_400));
+    let (start, half, whole) = (at(0), at(500), at(2_400));
     let row = &start[0];
 
     // The words of a shining header are the words of a settled one: the mark
@@ -1995,22 +2005,87 @@ fn a_header_whose_work_goes_shines_and_the_window_moves() {
     assert_eq!(words(half.clone()), ["thinking · hm"]);
     assert_eq!(columns(&row.text()), 13);
 
-    // The window begins on the left, is half a sweep along at 1.2 s, and a
-    // whole period puts it back where it started.
-    assert_eq!(styled_at(row, Style::ShineCore), [2]);
-    assert_eq!(styled_at(&half[0], Style::ShineCore), [11]);
-    assert_eq!(styled_at(&whole[0], Style::ShineCore), [2]);
+    // The light moves a cell a frame: ten cells in half a second, whatever
+    // the row is long, and a whole period brings it round to where it began.
+    assert_eq!(styled_at(row, Style::ShineCore), [0]);
+    assert_eq!(styled_at(&half[0], Style::ShineCore), [10]);
+    assert_eq!(styled_at(&whole[0], Style::ShineCore), [0]);
 
     // Its edge is the two columns either side of the crown, and everything
-    // the window leaves is the base the words keep while the work goes.
-    assert_eq!(styled_at(row, Style::ShineEdge), edges(2, 13));
-    assert_eq!(styled_at(&half[0], Style::ShineEdge), edges(11, 13));
+    // the light leaves is the base the words keep while the work goes.
+    assert_eq!(styled_at(row, Style::ShineEdge), edges(0, 13));
+    assert_eq!(styled_at(&half[0], Style::ShineEdge), edges(10, 13));
     assert!(shines(row) && shines(&half[0]));
 
     // What a block says under its header is its own: the shine is no mark of
     // a body.
     let body = Lines::new(&mirror, &env).at(0).body(&Key::Thinking, 40);
     assert!(!body.iter().any(shines));
+}
+
+/// A header whose words are still being written holds the light on the last
+/// cell they have reached — the front the reveal draws them up to — and gives
+/// the row back to it once they fill the row or the first line ends.
+#[test]
+fn a_header_still_being_written_holds_the_light_at_the_front_of_its_words() {
+    let mut mirror = thinking("hm");
+    let env = Env::default();
+    let row =
+        |mirror: &lh_session::client::Mirror, at: u64, arriving: Option<u64>, width: usize| {
+            let mut head = Lines::new(mirror, &env).at(at).arriving(arriving).head(
+                &Key::Thinking,
+                width,
+                true,
+            );
+
+            head.remove(0)
+        };
+
+    // "thinking · hm" is thirteen cells, and the row holds forty of them: the
+    // crown stands on the last cell the reveal has shown, from the first frame
+    // of the arrival to the last, and a pause of any length says nothing.
+    let held = row(&mirror, 0, Some(600), 40);
+    assert_eq!(styled_at(&held, Style::ShineCore), [12]);
+    assert_eq!(styled_at(&held, Style::ShineEdge), [10, 11]);
+
+    for at in [150, 300, 599] {
+        assert_eq!(
+            row(&mirror, at, Some(600), 40),
+            held,
+            "the words move, the light waits for them"
+        );
+    }
+
+    // A reveal with nothing left to show paints the same frame: the words are
+    // what the light waits for, and there is nothing to wake a client for.
+    assert_eq!(row(&mirror, 5_000, None, 40), held);
+
+    // Words that have filled the row are crossed again, one cell a frame.
+    let full = row(&mirror, 0, Some(600), 13);
+    assert_eq!(styled_at(&full, Style::ShineCore), [0]);
+    assert_eq!(
+        styled_at(&row(&mirror, 350, Some(600), 13), Style::ShineCore),
+        [7]
+    );
+
+    // And a first line that has ended is words whole: the light crosses the
+    // row it was held on, from the cell it was let go on.
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("\nand a second".into()))),
+        None,
+        0,
+        0,
+    );
+    assert_eq!(
+        words(vec![row(&mirror, 350, Some(600), 40)]),
+        ["thinking · hm"],
+        "the head says the first line and no more"
+    );
+    assert_eq!(
+        styled_at(&row(&mirror, 350, Some(600), 40), Style::ShineCore),
+        [7],
+        "not the front it was held at"
+    );
 }
 
 /// A block whose work is done wears no shine: its header is the words it was
@@ -2139,11 +2214,10 @@ fn a_fold_the_person_makes_moves_the_mark_to_the_block_that_shows_it() {
     assert_eq!(moving(&outline), [list]);
 }
 
-/// Work paused while it waits on a child swells rather than shines: the whole
-/// row goes from the base it rests in to the edge and back, once every two
-/// periods of the shine, on the same clock.
+/// Work paused while it waits on a child is work still going: it shines like
+/// any other, and a list that holds one shines for it.
 #[test]
-fn work_paused_on_a_child_breathes_instead_of_shining() {
+fn work_paused_on_a_child_shines_like_any_other() {
     let mut patient = mirror(vec![
         started(1),
         user("go"),
@@ -2157,7 +2231,7 @@ fn work_paused_on_a_child_breathes_instead_of_shining() {
 
     // The log states the pause in the call itself: an agent call that waits
     // until a child is idle, which the gate let run.
-    assert_eq!(lines.motion(&key), Some(Motion::Breathe));
+    assert!(lines.active(&key));
 
     let at = |now_ms: u64| {
         Lines::new(&patient, &env)
@@ -2165,37 +2239,21 @@ fn work_paused_on_a_child_breathes_instead_of_shining() {
             .head(&key, 40, true)
             .remove(0)
     };
-    let (start, half, whole) = (at(0), at(2_400), at(4_800));
+    let (start, later) = (at(0), at(500));
     let cells = columns(&start.text());
 
-    // The words are the block's own on every frame, and the whole row is the
-    // one style at a time: no window, no crown.
+    // The words are the block's own on every frame, and the row wears the
+    // light the one speed every row is crossed at.
     assert_eq!(words(vec![start.clone()]), ["wait for review"]);
-    assert_eq!(columns(&half.text()), cells);
-    for row in [&start, &half] {
-        assert!(styled_at(row, Style::ShineCore).is_empty());
-    }
+    assert_eq!(columns(&later.text()), cells);
+    assert_eq!(styled_at(&start, Style::ShineCore), [0]);
+    assert_eq!(styled_at(&later, Style::ShineCore), [10]);
     assert_eq!(
         styled_at(&start, Style::ShineBase),
-        (0..cells).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        styled_at(&half, Style::ShineEdge),
-        (0..cells).collect::<Vec<_>>()
+        (3..cells).collect::<Vec<_>>()
     );
 
-    // It turns over at a shine's period, and takes two of them: the frame
-    // before 2.4 s still rests, and 4.8 s is back where it began.
-    assert_eq!(
-        styled_at(&at(2_399), Style::ShineBase),
-        (0..cells).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        styled_at(&whole, Style::ShineBase),
-        (0..cells).collect::<Vec<_>>()
-    );
-
-    // The same call, going rather than waiting, shines instead.
+    // A call whose work goes wears the same mark in the same place.
     let mut going = mirror(vec![
         started(1),
         user("go"),
@@ -2204,13 +2262,26 @@ fn work_paused_on_a_child_breathes_instead_of_shining() {
     ]);
     going.status = Some(working());
 
-    assert_eq!(Lines::new(&going, &env).motion(&key), Some(Motion::Shine));
+    let going = Lines::new(&going, &env)
+        .at(500)
+        .head(&key, 40, true)
+        .remove(0);
+    let patient = Lines::new(&patient, &env)
+        .at(500)
+        .head(&key, 40, true)
+        .remove(0);
+
+    assert_eq!(
+        styled_at(&going, Style::ShineCore),
+        styled_at(&patient, Style::ShineCore),
+        "the same light, at the same cell, on the same frame"
+    );
 }
 
-/// A list stands for what it holds: closed over one call that waits, it
-/// swells; with work of its own going in it, it shines.
+/// A list stands for what it holds: it shines while any call in it is going,
+/// and a call that waits is a call that goes.
 #[test]
-fn a_list_wears_the_motion_of_the_work_it_holds() {
+fn a_list_shines_for_the_work_it_holds() {
     let mut patiently = mirror(vec![
         started(1),
         user("go"),
@@ -2227,10 +2298,7 @@ fn a_list_wears_the_motion_of_the_work_it_holds() {
     patiently.status = Some(working());
 
     let list = node(2, Part::Work(1));
-    assert_eq!(
-        Lines::new(&patiently, &Env::default()).motion(&list),
-        Some(Motion::Breathe)
-    );
+    assert!(Lines::new(&patiently, &Env::default()).active(&list));
 
     // One of the two still works: the list shines until that call is done.
     let mut busy = mirror(vec![
@@ -2248,10 +2316,7 @@ fn a_list_wears_the_motion_of_the_work_it_holds() {
     ]);
     busy.status = Some(working());
 
-    assert_eq!(
-        Lines::new(&busy, &Env::default()).motion(&list),
-        Some(Motion::Shine)
-    );
+    assert!(Lines::new(&busy, &Env::default()).active(&list));
 }
 
 /// A call that waits on the person, and one that failed, stand still: no
@@ -2278,7 +2343,7 @@ fn a_call_that_waits_on_the_person_does_not_move() {
     });
 
     let lines = Lines::new(&asked, &env).at(0);
-    assert_eq!(lines.motion(&key), None);
+    assert!(!lines.active(&key));
 
     let held = lines.head(&key, 40, true);
     assert!(!held.iter().any(shines));
@@ -2297,7 +2362,7 @@ fn a_call_that_waits_on_the_person_does_not_move() {
     asking.status = Some(working());
 
     let lines = Lines::new(&asking, &env).at(0);
-    assert_eq!(lines.motion(&key), None);
+    assert!(!lines.active(&key));
     assert!(!lines.head(&key, 40, true).iter().any(shines));
 
     // A call that failed ended; nothing of it is still coming.
@@ -2311,6 +2376,6 @@ fn a_call_that_waits_on_the_person_does_not_move() {
     failed.status = Some(working());
 
     let lines = Lines::new(&failed, &env).at(0);
-    assert_eq!(lines.motion(&key), None);
+    assert!(!lines.active(&key));
     assert!(!lines.head(&key, 40, true).iter().any(shines));
 }

@@ -82,6 +82,51 @@ const ACTING = new Set(['you', 'queued', 'answer', 'footer']);
 const REQUESTING = new Set(['call', 'agent']);
 
 /**
+ * Where the light of a block stands: at the front of words still being written
+ * inside a row that holds them, and sweeping the row once they are whole or
+ * fill it.
+ *
+ * Only a thought's head is drawn up to a front a character at a time — the
+ * first line of what the session is thinking — and only it is held there. The
+ * light never goes back to a front it has let go of: `at` is where it stood
+ * last, and `sweep` is for good.
+ */
+export function lightAt({ kind, writing, cut, at }) {
+  if (at === 'sweep') return 'sweep';
+  if (kind === 'thought' && writing === true && cut !== true) return 'front';
+
+  return 'sweep';
+}
+
+/**
+ * Where a light that has let go of a front starts: the width the head was drawn
+ * in, less the cell the crown stood on and the tile's own half, so that the
+ * crown of the sweep is on the last of the words rather than past them, and the
+ * hand-over goes on from the front instead of from a place of the tile's own.
+ * The plain tile is the start of a light that never held a front.
+ */
+export function shineFrom(width) {
+  return typeof width === 'number' && width > 0
+    ? `calc(${Math.round(width)}px - 25ch)`
+    : '-48ch';
+}
+
+/**
+ * The head of a fold in its two parts: what the row calls the thing, join and
+ * all, and the words it shows of it. The terminal draws the same head the same
+ * way — the label whole, the words written up to the front of them — so only
+ * the words are ever held back here. A head with no join in it says the label
+ * alone and has no words to write.
+ */
+export function headParts(head) {
+  const join = head.indexOf(' · ');
+
+  return join < 0
+    ? { label: head, words: '' }
+    : { label: head.slice(0, join + 3), words: head.slice(join + 3) };
+}
+
+/**
  * What a fold says under the head it draws: the owner's detail, and above it
  * the head whole where the row the page gave it cut that head and the detail
  * does not carry the request already — `carried`, which the owner says of the
@@ -314,8 +359,9 @@ export class TranscriptView {
     this.entries = new Map();
     // The entry each drawn `<li>` is, for what is found by walking the page.
     this.byLi = new WeakMap();
-    // The one block that moves, or null.
+    // The one block that moves, or null, and where its light stands on it.
     this.moving = null;
+    this.light = null;
     // The block a tap on a phone showed the actions of, or null.
     this.touched = null;
     this.followTail = true;
@@ -658,6 +704,7 @@ export class TranscriptView {
     this.revealing.clear();
     this.entries.clear();
     this.moving = null;
+    this.light = null;
     this.touched = null;
     this.dom.blocks.replaceChildren();
     this.dom.turnSpine.replaceChildren();
@@ -989,17 +1036,25 @@ export class TranscriptView {
       filesShown: '',
       // How far of an arriving answer this shows, or null while it is whole.
       reveal: null,
+      // The same for the head of a fold whose words are still being written.
+      headReveal: null,
+      // Whether the state says this block's head words are still being
+      // written, and where its light stood last: `front`, `sweep`, or nowhere.
+      writing: false,
+      light: null,
       // Fold state: what the state last applied, and whether the person has
       // since moved it (`{ open, manual }` per block id).
       details: null,
       children: null,
       summaryText: null,
+      // A fold's head as it is drawn: the label, which is never written, and
+      // the words, which are — the two nodes `headParts` splits it into.
+      headLabel: null,
+      headWords: null,
+      headText: null,
       seen: false,
       applied: false,
       fold: { open: false, manual: false },
-      // How the state says its work reads while it is not done: `shine`
-      // where it goes, `breathe` where it waits on a child.
-      motion: 'shine',
     };
 
     this.byLi.set(li, entry);
@@ -1074,10 +1129,15 @@ export class TranscriptView {
     const details = document.createElement('details');
     const summary = document.createElement('summary');
     const head = document.createElement('span');
+    const label = document.createElement('span');
+    const words = document.createElement('span');
     const pre = document.createElement('pre');
 
     details.className = 'block-details';
     head.className = 'head';
+    // The head is two nodes: what the row calls the thing, which is never
+    // written, and the words, which the reveal writes as far as it has read.
+    head.append(label, words);
     pre.className = 'block-body-pre';
 
     // The chevron has no text: `summary.textContent` is the block's own head.
@@ -1101,6 +1161,8 @@ export class TranscriptView {
     entry.li.append(details);
     entry.details = details;
     entry.summaryText = head;
+    entry.headLabel = label;
+    entry.headWords = words;
     entry.body = pre;
   }
 
@@ -1186,8 +1248,13 @@ export class TranscriptView {
    * the last running block of the page, or, where it is open, the last
    * running block inside it, down to the one whose work is out of sight.
    * Whatever the block is — a call, an agent, a folded list — its words
-   * carry the motion, and the motion is the one the state gives it: going
-   * work shines, work paused on a child breathes.
+   * carry the light, and the light is somewhere of two:
+   *
+   * - `front`, while the words are still arriving and the row holds all of
+   *   them: the crown stands at their end, where the reveal's front is, and
+   *   the words are what moves;
+   * - `sweep`, once they fill the row or stop arriving: one light every
+   *   tile's width, moving a fixed distance in a fixed time.
    */
   paintMotion() {
     let li = null;
@@ -1210,11 +1277,45 @@ export class TranscriptView {
     }
 
     const next = entry !== null && entry.details !== null ? entry : null;
+    const light = next === null ? null : this.lightOf(next);
 
-    if (this.moving !== null && this.moving !== next) delete this.moving.li.dataset.motion;
-    if (next !== null) next.li.dataset.motion = next.motion;
+    if (this.moving !== null && (this.moving !== next || this.light !== light)) {
+      delete this.moving.li.dataset.motion;
+    }
+
+    if (next !== null) next.li.dataset.motion = light;
 
     this.moving = next;
+    this.light = light;
+  }
+
+  /**
+   * Where the light of the block `entry` stands: at the front of words that
+   * are still arriving inside the row they are drawn in, and sweeping the row
+   * otherwise.
+   *
+   * The words are still being written while the state says so — the head of a
+   * thought is the first line of what it is thinking, and that line is whole
+   * when the stream ends it — and the row holds them while it does not cut
+   * them, which is what `measureFolds` reads of the head.
+   */
+  lightOf(entry) {
+    const light = lightAt({
+      kind: entry.kind,
+      writing: entry.writing,
+      cut: entry.cut,
+      at: entry.light,
+    });
+
+    // The light lets go of the front it was held at: the sweep goes on from
+    // the cell the crown stood on, which is the width the head was drawn in.
+    if (entry.light === 'front' && light === 'sweep') {
+      entry.li.style.setProperty('--shine-from', shineFrom(entry.cutWidth));
+    }
+
+    entry.light = light;
+
+    return light;
   }
 
   /**
@@ -1251,6 +1352,54 @@ export class TranscriptView {
   }
 
   /**
+   * Shows the head of a fold a character at a time while its words are still
+   * being written, on the same pace as the answer it belongs to: one place
+   * reads the stream's own speed, and the light of work still going is held at
+   * the front of exactly what a person reads. What is read is the words alone:
+   * the label before them is drawn whole, as the terminal draws it.
+   *
+   * The words are put in the node whole before they are read, on every pass.
+   * A frame that wrote a prefix of them left that prefix there, and a pass
+   * that read it would take the prefix for all there is of the words and put
+   * it back whole for good — so nothing is read that was not just written.
+   *
+   * A head whose words are whole stands as the owner wrote it, and the row it
+   * is drawn in reads its width again: the ellipsis a fold's head ends in is
+   * the row's, and the light lets go of a front when the row cuts it.
+   */
+  revealHead(entry, writing) {
+    if (!writing) {
+      this.finishHead(entry);
+      return;
+    }
+
+    const front = entry.headReveal ?? new Front();
+
+    entry.headReveal = front;
+    setText(entry.headWords, entry.headText?.words ?? '');
+
+    if (entry.headWords.firstChild !== null) {
+      front.collect([{ el: null, nodes: [entry.headWords.firstChild] }], performance.now());
+    }
+
+    this.revealing.add(entry);
+    this.stepReveals(performance.now());
+  }
+
+  /** Puts a head back whole and stops its frames: its words are whole, its
+   *  fold is open, or the page wants no motion. */
+  finishHead(entry) {
+    const front = entry?.headReveal ?? null;
+
+    if (front === null) return;
+
+    front.restore();
+    entry.headReveal = null;
+    // The row holds more words now, or fewer: it reads its width again.
+    this.scheduleFolds();
+  }
+
+  /**
    * One frame of every answer being shown: each takes what is due on the
    * clock, and the frames stop when none of them has anything left to catch.
    * `requestAnimationFrame` is the page's only cadence and the display's own,
@@ -1261,12 +1410,18 @@ export class TranscriptView {
     let going = false;
 
     for (const entry of [...this.revealing]) {
-      if (entry.reveal.step(now)) {
+      // An answer and the head of the fold it is under are two runs of words
+      // with one pace: each is stepped on the same frame.
+      const body = entry.reveal === null ? false : entry.reveal.step(now);
+      const head = entry.headReveal === null ? false : entry.headReveal.step(now);
+
+      if (body || head) {
         going = true;
         continue;
       }
 
-      // Caught up: the answer stands whole until the stream brings more.
+      // Caught up: what a person reads stands whole until the stream brings
+      // more, and nothing of the page is left to step.
       this.revealing.delete(entry);
     }
 
@@ -1285,13 +1440,20 @@ export class TranscriptView {
   /** Puts an answer back whole and stops its frames: settled, opened in full,
    *  left with the block it was drawn in, or no motion on this page. */
   finishReveal(entry) {
-    const front = entry?.reveal ?? null;
+    if (entry === null || entry === undefined) return;
 
-    if (entry) this.revealing.delete(entry);
-    if (front === null) return;
+    const front = entry.reveal;
 
-    front.restore();
-    entry.reveal = null;
+    if (front !== null) {
+      front.restore();
+      entry.reveal = null;
+    }
+
+    this.finishHead(entry);
+
+    if (entry.reveal === null && entry.headReveal === null) {
+      this.revealing.delete(entry);
+    }
   }
 
   /**
@@ -1342,8 +1504,8 @@ export class TranscriptView {
   }
 
   paintBlock(entry, block, readMarkdown, zoomChanged) {
-    entry.li.dataset.active = String(block.motion !== undefined);
-    entry.motion = block.motion ?? 'shine';
+    entry.li.dataset.active = String(block.active === true);
+    entry.writing = block.writing === true;
     this.paintFiles(entry, block);
 
     // How the block stands, where the log says it: a fault of a call or a
@@ -1383,9 +1545,11 @@ export class TranscriptView {
       const head = block.head || block.kind;
 
       if (entry.lastHead !== head) {
+        entry.headText = headParts(head);
         entry.lastHead = head;
         entry.foldDue = true;
-        setText(entry.summaryText, head);
+        setText(entry.headLabel, entry.headText.label);
+        setText(entry.headWords, entry.headText.words);
       }
 
       this.applyFold(entry, block, zoomChanged);
@@ -1407,11 +1571,13 @@ export class TranscriptView {
 
       // A thought has no record yet either, and a person watching one arrive
       // watches the session think: it shows out at the same pace the answer
-      // does. Every other folding block says what a call is, which is whole
-      // the moment the log knows it.
+      // does, and its head — the first line of it — with the same words. Every
+      // other folding block says what a call is, which is whole the moment the
+      // log knows it.
       const arriving = block.id === 'thinking' && !entry.expanded && !reducedMotion();
 
       this.revealAnswer(entry, grown, arriving);
+      this.revealHead(entry, arriving && entry.writing);
       return;
     }
 
@@ -1494,10 +1660,11 @@ export class TranscriptView {
         continue;
       }
 
-      due.push({ entry, width: row.width, cut: REQUESTING.has(entry.kind) && row.cut });
+      due.push({ entry, width: row.width, cut: row.cut });
     }
 
     let changed = false;
+    let recut = false;
 
     for (const { entry, width, cut } of due) {
       entry.foldDue = false;
@@ -1506,8 +1673,14 @@ export class TranscriptView {
       if (entry.cut === cut) continue;
 
       entry.cut = cut;
+      recut = true;
       changed = this.paintFold(entry) || changed;
     }
+
+    // A row that was holding all of its words now cuts them, or one that cut
+    // them holds them again: the light of work still going is at the front of
+    // the one and sweeps the other.
+    if (recut) this.paintMotion();
 
     // The bodies grew or shrank under where the person was reading.
     if (changed) this.keepTail();
