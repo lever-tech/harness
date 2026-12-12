@@ -1,22 +1,26 @@
-//! What a press on the history begins: a click, or a drag that selects.
+//! What a press on the screen begins: a click, or a drag that selects.
 //!
 //! A press arms; nothing happens until the button comes up. A release where
 //! it went down is a click, and a click on the head of a block that folds
-//! folds it — once, because the press folded nothing of its own. A release
-//! anywhere else copies what the drag crossed, which is why the fold waits:
-//! a drag that begins on a head row selects from it instead.
+//! folds it — once, because the press folded nothing of its own — while a
+//! click on the draft's border goes where its badge says. A release anywhere
+//! else copies what the drag crossed, which is why the fold waits: a drag
+//! that begins on a head row selects from it instead.
 //!
 //! A selection is anchored to text, never to the screen (see [`selection`]),
 //! so a streamed delta, a rewrap or an auto-scrolled page under the pointer
-//! never moves what the person is holding.
+//! never moves what the person is holding. The history, the text above it,
+//! the draft's border and the draft are one screen and one selection: a drag
+//! that begins in the history and ends in the draft takes both, in the order
+//! they are read.
 use super::{App, Intent};
 use crate::{
     command::{Action, Way},
     outline::Part,
     page, selection,
-    selection::Half,
+    selection::{Band, Half},
 };
-use lh_front::source;
+use lh_front::{Line, source};
 use std::sync::Arc;
 
 /// How long after a press a second one on the same cell makes a double click,
@@ -36,6 +40,12 @@ pub(super) enum Target {
     Block { key: page::Key, head: bool },
     /// The prompt pinned above the history: a click shows it.
     Sticky(page::Key),
+    /// The draft's left badge: a click goes to the parent named there, or
+    /// lists the sessions where it names none.
+    Badge,
+    /// A row a click does nothing on: a fact above the history, the draft's
+    /// own rows, the border past its badge.
+    Nothing,
 }
 
 /// The press the button is down from, and what its click was.
@@ -124,40 +134,51 @@ impl App {
         (at, None)
     }
 
-    /// The point of the history's text at a surface cell, and the row it
-    /// belongs to.
+    /// The point of text at a surface cell, and the source it names.
+    ///
+    /// A row above the history names its own text, the draft's border the one
+    /// row it says, a line of the draft the line it is, and a history row the
+    /// block and the half of it that row belongs to.
     fn place_at(
         &self,
         column: usize,
-        at: usize,
+        row: usize,
     ) -> Option<(selection::Point, Arc<source::RowSource>)> {
+        if row >= usize::from(self.height) {
+            return None;
+        }
+        if let Some(line) = self.above.get(row) {
+            return named(line, Band::Above, column);
+        }
+        if row >= self.below_top {
+            let (band, line) = self.below.get(row - self.below_top)?;
+
+            return named(line, band, column);
+        }
+
+        let at = row
+            .checked_sub(self.top_rows)
+            .filter(|at| *at < self.view.rows)?;
         let outline = &self.view.outline;
         let hit = outline.hit(column, at)?;
         let half = half(hit.part)?;
-        let (row, byte) = outline.screen().get(at)?.line()?.source_at(hit.column)?;
+        let (source, byte) = outline.screen().get(at)?.line()?.source_at(hit.column)?;
         let point = selection::Point {
-            key: hit.key,
-            half,
-            index: row.index,
+            band: Band::History { key: hit.key, half },
+            index: source.index,
             at: byte,
         };
 
-        Some((point, row.clone()))
+        Some((point, source.clone()))
     }
 
     /// The point the pointer is over, if it is over text.
-    fn point_at(&self, column: usize, at: usize) -> Option<selection::Point> {
-        self.place_at(column, at).map(|(point, _)| point)
+    fn point_at(&self, column: usize, row: usize) -> Option<selection::Point> {
+        self.place_at(column, row).map(|(point, _)| point)
     }
 
     /// The button went down at a surface cell.
-    pub(super) fn press(
-        &mut self,
-        column: usize,
-        row: usize,
-        now_ms: u64,
-        intents: &mut Vec<Intent>,
-    ) {
+    pub(super) fn press(&mut self, column: usize, row: usize, now_ms: u64) {
         let count = self.pointer.count((column, row), now_ms);
         self.pointer.drag = None;
         self.pointer.due = None;
@@ -173,56 +194,81 @@ impl App {
                 at: now_ms,
                 count,
             });
+            self.arm(column, row, count);
 
             return;
         }
 
-        let Some(at) = row
+        // A press on a history row arms a selection. Whether it was a click,
+        // a double click or a drag is not known until the button comes up.
+        if let Some(at) = row
             .checked_sub(self.top_rows)
             .filter(|at| *at < self.view.rows)
-        else {
-            // Below the history are the draft and the badges above it: those
-            // act at once, as they always have.
-            self.pointer.press = None;
-            if row >= self.editor_top {
-                self.view.composer.click(row - self.editor_top, column);
-            } else if row + 1 == self.editor_top && column < self.badge {
-                // The parent's name goes to the parent; the rest lists them all.
-                match self.parent_at(column) {
-                    Some(parent) => self.show(&parent),
-                    None => self.act(Action::Sessions, intents),
-                }
-            }
+        {
+            let placed = self.place_at(column, row);
+            let target = match &placed {
+                Some((point, _)) => Target::Text(*point),
+                None => match self.view.outline.hit(column, at) {
+                    Some(hit) => Target::Block {
+                        key: hit.key,
+                        head: matches!(hit.part, Part::Head(_)),
+                    },
+                    // A banner row belongs to no block: there is nothing to arm.
+                    None => {
+                        self.pointer.press = None;
+
+                        return;
+                    }
+                },
+            };
+            self.pointer.press = Some(Press {
+                target,
+                cell: (column, row),
+                at: now_ms,
+                count,
+            });
+            self.arm(column, row, count);
 
             return;
-        };
+        }
 
-        // A press arms a selection. Whether it was a click, a double click or
-        // a drag is not known until the button comes up.
-        let placed = self.place_at(column, at);
-        let target = match &placed {
-            Some((point, _)) => Target::Text(*point),
-            None => match self.view.outline.hit(column, at) {
-                Some(hit) => Target::Block {
-                    key: hit.key,
-                    head: matches!(hit.part, Part::Head(_)),
-                },
-                // A banner row belongs to no block: there is nothing to arm.
-                None => {
-                    self.pointer.press = None;
+        // Below the history are the draft's border and the draft itself: the
+        // caret goes where the press is, and the press still arms the text a
+        // drag would take, so a drag from the draft selects instead of
+        // leaving it.
+        if row >= self.below_top {
+            let target = match row + 1 == self.editor_top && column < self.badge {
+                true => Target::Badge,
+                false => Target::Nothing,
+            };
+            self.pointer.press = Some(Press {
+                target,
+                cell: (column, row),
+                at: now_ms,
+                count,
+            });
+            if row >= self.editor_top {
+                self.view.composer.click(row - self.editor_top, column);
+            }
+            self.arm(column, row, count);
 
-                    return;
-                }
-            },
-        };
+            return;
+        }
+
+        // Above the history: a fact, a fault, or the prompt pinned there.
+        // Nothing acts at once; a drag takes the text it crosses.
         self.pointer.press = Some(Press {
-            target,
+            target: Target::Nothing,
             cell: (column, row),
             at: now_ms,
             count,
         });
+        self.arm(column, row, count);
+    }
 
-        let Some((point, source)) = placed else {
+    /// Arms the drag a press begins, from the text under it.
+    fn arm(&mut self, column: usize, row: usize, count: u8) {
+        let Some((point, source)) = self.place_at(column, row) else {
             return;
         };
         // A second click takes the word under it and a third the row: both
@@ -254,10 +300,31 @@ impl App {
         let Some(press) = self.pointer.press else {
             return;
         };
-        let (at, edge) = self.edge(row);
-        let moved = press.cell != (column, row);
-        let point = self.point_at(column, at);
+        if self.pointer.drag.is_none() {
+            return;
+        }
 
+        // The head is the text under the pointer. A row that draws nothing of
+        // its own — a blank line of the draft — leaves the head where it is,
+        // unless the pointer is at the screen's last row: held past the end of
+        // the screen it takes one more row of the history, as it always has.
+        let (at, edge) = self.edge(row);
+        let last = row + 1 == usize::from(self.height);
+        let (point, edge) = match self.point_at(column, row) {
+            Some(point) if row >= self.top_rows && row < self.below_top => (Some(point), edge),
+            Some(point) => (Some(point), None),
+            None if last || row < self.top_rows => {
+                let point = match at < self.view.rows {
+                    true => self.point_at(column, self.top_rows + at),
+                    false => None,
+                };
+
+                (point, edge)
+            }
+            None => (None, None),
+        };
+
+        let moved = press.cell != (column, row);
         let Some(drag) = &mut self.pointer.drag else {
             return;
         };
@@ -296,9 +363,23 @@ impl App {
         self.pointer.drag = None;
         match press.target {
             Target::Sticky(key) => self.view.outline.show(key),
-            Target::Text(point) if point.half == Half::Head => self.click_head(point.key),
+            // The parent's name is read again where the click lands: a press
+            // names no session of its own, and the border is the same border.
+            Target::Badge => match self.parent_at(press.cell.0) {
+                Some(parent) => self.show(&parent),
+                None => self.act(Action::Sessions, intents),
+            },
+            Target::Text(point) => {
+                if let Band::History {
+                    key,
+                    half: Half::Head,
+                } = point.band
+                {
+                    self.click_head(key);
+                }
+            }
             Target::Block { key, head: true } => self.click_head(key),
-            Target::Text(_) | Target::Block { head: false, .. } => {}
+            Target::Block { head: false, .. } | Target::Nothing => {}
         }
     }
 
@@ -315,8 +396,9 @@ impl App {
         let Some(drag) = self.pointer.drag else {
             return;
         };
+        let copied = selection::text(&self.frame(), drag.anchor, drag.head);
 
-        match selection::text(&self.view.outline, drag.anchor, drag.head) {
+        match copied {
             Some(selection::Copied::Text(text)) => {
                 self.tell(format!(
                     "copied {}",
@@ -364,7 +446,7 @@ impl App {
             Way::On => self.view.rows.saturating_sub(1),
             Way::Back => 0,
         };
-        if let Some(point) = self.point_at(drag.column, at)
+        if let Some(point) = self.point_at(drag.column, self.top_rows + at)
             && let Some(drag) = &mut self.pointer.drag
         {
             drag.head = point;
@@ -376,6 +458,29 @@ impl App {
     pub(super) fn clear_pointer(&mut self) {
         self.pointer.clear();
     }
+}
+
+/// The point at `column` of one screen row of `band`, and the source it names.
+///
+/// A row that draws no text has none to take from it, and names none: a draft
+/// line with nothing in it is a place the caret goes, not a place a copy
+/// begins or ends.
+fn named(
+    line: &Line,
+    band: Band,
+    column: usize,
+) -> Option<(selection::Point, Arc<source::RowSource>)> {
+    if !line.spans.iter().any(|span| !span.text.is_empty()) {
+        return None;
+    }
+    let (source, at) = line.source_at(column)?;
+    let point = selection::Point {
+        band,
+        index: source.index,
+        at,
+    };
+
+    Some((point, source.clone()))
 }
 
 /// Which half of a block a row of the layout belongs to.

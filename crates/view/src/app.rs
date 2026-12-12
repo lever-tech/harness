@@ -32,7 +32,7 @@ use crate::{
             live::{self, Live, Waiting},
         },
     },
-    paint, roster,
+    paint, roster, selection,
 };
 use lh_core::{
     conversation::{Call, Message},
@@ -346,6 +346,13 @@ pub struct App {
     notify: bool,
     /// The first draft row on the last screen, below the border if any.
     editor_top: usize,
+    /// The rows above history on the last screen, named for a copy.
+    above: Vec<Line>,
+    /// The rows below the history on the last screen: the strip, the draft's
+    /// border and the draft's own rows.
+    below: selection::Below,
+    /// The screen row the rows below the history begin at.
+    below_top: usize,
     /// The rows above history on the last screen.
     top_rows: usize,
     /// The rows of an open review on the last screen.
@@ -436,6 +443,9 @@ impl App {
             focused: true,
             notify: true,
             editor_top: 0,
+            above: Vec::new(),
+            below: selection::Below::default(),
+            below_top: 0,
             top_rows: 0,
             review_rows: 0,
             sticky_prompt: None,
@@ -929,29 +939,60 @@ impl App {
         self.editor_top = draft_top + usize::from(draft.lines.len() > 1);
         self.badge = draft.badge;
 
+        // What the rows above and below the history say is kept as this screen
+        // says it, so a drag that reaches them copies the text it crossed: a
+        // fact, the border and a line of the draft are named rows like a
+        // block's, and the rules and the fill between them are not.
+        selection::name_above(&mut lines);
+        self.above = lines.clone();
+        let cursor = draft.cursor;
+        self.below = selection::Below::of(strip, draft.lines);
+        self.below_top = above;
+
         let draft_top_u16 = u16::try_from(draft_top).unwrap_or(u16::MAX);
-        let caret = draft
-            .cursor
+        let caret = cursor
             .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(draft_top_u16), column));
 
         let marks = match self.pointer.drag {
-            Some(drag) => {
-                crate::selection::marks(&self.view.outline, drag.anchor, drag.head, history)
-            }
+            Some(drag) => crate::selection::marks(&self.frame(), drag.anchor, drag.head),
             None => Vec::new(),
         };
-        lines.extend(paint::paint(&self.view.outline, history, &marks));
-        if let Some(strip) = strip {
-            lines.push(strip);
+        let history_marks = marks
+            .get(self.top_rows..self.top_rows + history)
+            .unwrap_or_default();
+        for (at, line) in lines.iter_mut().enumerate() {
+            if let Some(mark) = marks.get(at).and_then(Option::as_ref) {
+                *line = line.clone().selected(mark.start, mark.end);
+            }
         }
-        lines.extend(draft.lines);
+        lines.extend(paint::paint(&self.view.outline, history, history_marks));
+        for (at, line) in self.below.lines().enumerate() {
+            lines.push(
+                match marks.get(self.below_top + at).and_then(Option::as_ref) {
+                    Some(mark) => line.clone().selected(mark.start, mark.end),
+                    None => line.clone(),
+                },
+            );
+        }
         lines.truncate(height);
 
         Screen {
             title,
             lines,
             caret,
+        }
+    }
+
+    /// The screen as a selection reads it: the rows it last drew above the
+    /// history, the history, and the rows below it. A drag's ends and its copy
+    /// both come from here, so the rows the person saw are the rows they took.
+    fn frame(&self) -> selection::Frame<'_> {
+        selection::Frame {
+            above: &self.above,
+            outline: &self.view.outline,
+            history: self.view.rows,
+            below: &self.below,
         }
     }
 

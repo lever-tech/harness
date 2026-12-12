@@ -673,3 +673,230 @@ fn a_window_that_loses_focus_ends_the_drag() {
     assert_eq!(app.due(0), None, "no edge tick outlives the gesture");
     assert!(copy_of(up(&mut app, end, 0)).is_none(), "nothing is copied");
 }
+
+/// The screen row and display column of the one row that holds `needle`, and
+/// nothing else on the screen does: what a draft row or the border says.
+fn only(app: &mut App, needle: &str) -> (u16, u16) {
+    let screen = app.screen(0);
+    let found: Vec<(usize, usize)> = screen
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(row, line)| {
+            let text = line.text();
+            let at = text.find(needle)?;
+
+            Some((columns(&text[..at]), row))
+        })
+        .collect();
+
+    assert_eq!(found.len(), 1, "{needle:?} stands on one row");
+
+    (
+        u16::try_from(found[0].0).unwrap(),
+        u16::try_from(found[0].1).unwrap(),
+    )
+}
+
+#[test]
+fn a_drag_over_the_border_copies_the_id_it_crossed() {
+    let mut app = following();
+    let start = only(&mut app, "root");
+    let end = (start.0 + 4, start.1);
+
+    assert_eq!(
+        copy_of(drag(&mut app, start, end, 0)).as_deref(),
+        Some("root"),
+        "the id, and no rule or space of the border around it"
+    );
+}
+
+#[test]
+fn a_drag_across_the_border_copies_no_rule_it_crossed() {
+    let mut app = following();
+    let row = only(&mut app, "root").1;
+
+    // From the frame at the left of the border to the fill at its right: the
+    // drag crosses both, and neither is text of the border.
+    let copied = copy_of(drag(&mut app, (0, row), (40, row), 0)).expect("a copy");
+
+    assert_eq!(copied.trim_end(), "root", "the id, whole");
+    assert!(!copied.contains('─'), "{copied:?}");
+}
+
+#[test]
+fn a_drag_from_the_history_into_the_border_copies_both_in_order() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    let start = at(&mut app, "alpha");
+    let id = only(&mut app, "root");
+    let copied = copy_of(drag(&mut app, start, (id.0 + 4, id.1), 0)).expect("a copy");
+
+    assert!(copied.starts_with("alpha beta gamma\n"), "{copied:?}");
+    assert!(copied.ends_with("root"), "{copied:?}");
+    assert!(!copied.contains('─'), "{copied:?}");
+}
+
+#[test]
+fn a_drag_over_a_wrapped_draft_copies_the_lines_as_they_were_typed() {
+    // Narrow enough that the first line of the draft wraps, and two lines
+    // under it.
+    let mut app = said("alpha beta gamma", 22, 18);
+    let typed = "one two three four five six\nsecond line";
+    app.handle(Occurrence::Paste(typed.into()), 0);
+
+    let start = only(&mut app, "one two");
+    let end = after(&mut app, "line");
+    assert_ne!(start.1, end.1, "the draft takes more than one screen row");
+
+    assert_eq!(
+        copy_of(drag(&mut app, start, end, 0)).as_deref(),
+        Some(typed),
+        "no break where the draft wrapped, and one where it was typed"
+    );
+}
+
+#[test]
+fn a_drag_over_the_draft_copies_its_blank_line() {
+    let mut app = following();
+    let typed = "first\n\nsecond";
+    app.handle(Occurrence::Paste(typed.into()), 0);
+
+    let start = only(&mut app, "first");
+    let end = after(&mut app, "second");
+
+    assert_eq!(
+        copy_of(drag(&mut app, start, end, 0)).as_deref(),
+        Some(typed)
+    );
+}
+
+#[test]
+fn a_click_in_the_draft_still_places_the_caret() {
+    let mut app = following();
+    kind(&mut app, "abc");
+    let row = only(&mut app, "abc").1;
+
+    click(&mut app, (1, row), 0);
+    kind(&mut app, "X");
+
+    assert!(text(&mut app).contains("aXbc"), "{:?}", text(&mut app));
+}
+
+#[test]
+fn a_drag_over_a_line_of_the_draft_takes_no_prompt_marker_or_padding() {
+    let mut app = following();
+    app.handle(Occurrence::Paste("  indented twice".into()), 0);
+
+    let start = only(&mut app, "indented twice");
+    let end = after(&mut app, "twice");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert_eq!(copied, "indented twice", "the line, without its two spaces");
+}
+
+#[test]
+fn a_drag_over_the_fault_above_the_history_copies_it() {
+    let mut app = following();
+    app.handle(
+        event(Event::Fault(lh_session::protocol::WireError {
+            code: "Error".into(),
+            summary: "the provider answered with nothing".into(),
+            detail: None,
+        })),
+        0,
+    );
+
+    let start = only(&mut app, "fault");
+    let end = after(&mut app, "nothing");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert_eq!(
+        copied, "fault · the provider answered with nothing",
+        "the row as it stands, and nothing it does not say"
+    );
+}
+
+#[test]
+fn a_drag_from_the_fault_into_the_history_copies_both_in_order() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    app.handle(
+        event(Event::Fault(lh_session::protocol::WireError {
+            code: "Error".into(),
+            summary: "the provider answered with nothing".into(),
+            detail: None,
+        })),
+        0,
+    );
+
+    let start = only(&mut app, "fault");
+    let end = after(&mut app, "gamma");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert!(copied.starts_with("fault · the provider"), "{copied:?}");
+    assert!(copied.ends_with("alpha beta gamma"), "{copied:?}");
+}
+
+#[test]
+fn a_drag_from_the_draft_up_into_the_history_copies_both_in_order() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    app.handle(Occurrence::Paste("draft words".into()), 0);
+
+    let start = after(&mut app, "draft words");
+    let end = at(&mut app, "alpha");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert!(copied.starts_with("alpha beta gamma"), "{copied:?}");
+    assert!(copied.ends_with("draft words"), "{copied:?}");
+    assert!(!copied.contains('─'), "{copied:?}");
+}
+
+#[test]
+fn a_drag_over_the_draft_marks_it_while_the_button_is_down() {
+    let mut app = following();
+    kind(&mut app, "alpha beta");
+    let start = only(&mut app, "alpha beta");
+    let end = after(&mut app, "beta");
+
+    down(&mut app, start, 0);
+    moved(&mut app, end, 0);
+    let screen = app.screen(0);
+    let line = screen
+        .lines
+        .iter()
+        .find(|line| line.text().contains("alpha beta"))
+        .expect("the draft row");
+    let marked: String = line
+        .spans
+        .iter()
+        .filter(|span| span.style == Style::Selection)
+        .map(|span| span.text.as_str())
+        .collect();
+
+    assert_eq!(marked, "alpha beta", "the draft's own text, on the ground");
+    assert_eq!(copy_of(up(&mut app, end, 0)).as_deref(), Some("alpha beta"));
+}
+
+#[test]
+fn a_drag_over_a_blank_line_of_the_draft_keeps_the_selection_in_the_draft() {
+    let mut app = following();
+    app.handle(Occurrence::Paste("first\n\nthird".into()), 0);
+
+    let start = only(&mut app, "first");
+    let blank = only(&mut app, "third").1 - 1;
+    let end = after(&mut app, "third");
+
+    down(&mut app, start, 0);
+    moved(&mut app, (0, blank), 0);
+    assert_ne!(
+        app.due(0),
+        Some(60),
+        "the pointer is in the draft: no edge of the history asks for a row"
+    );
+
+    moved(&mut app, end, 0);
+    assert_eq!(
+        copy_of(up(&mut app, end, 0)).as_deref(),
+        Some("first\n\nthird"),
+        "the blank line the draft has is kept"
+    );
+}
