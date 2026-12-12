@@ -4,6 +4,7 @@ import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Link } from './link.mjs';
 import { Objects, objectPath } from './objects.mjs';
 import { Bridge } from './bridge.mjs';
+import { Slot } from './notice.mjs';
 import { Visits, NEW_SESSION, giveBack, makeOpening } from './drafts.mjs';
 import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
@@ -179,6 +180,7 @@ const clientId = makeClientId();
 const link = Link.boot();
 const objects = new Objects({ request: link.request.bind(link), url: (path) => link.url(path) });
 const visits = new Visits(link.newDraftKey(location.pathname));
+const noticeSlot = new Slot();
 
 let bridge = null;
 let transport = null;
@@ -186,6 +188,7 @@ let state = null;
 let fatal = '';
 let flash = '';
 let flashDetail = '';
+let flashTone = '';
 let flashTimer = 0;
 let connectedGeneration = -1;
 let sightKey = NO_SIGHT;
@@ -193,6 +196,7 @@ let seenTimer = 0;
 let retryAnchor = null;
 let retryTimer = 0;
 let dueTimer = 0;
+let noticeTimer = 0;
 let saveDraftTimer = 0;
 let draftSaveFailed = false;
 /** How long after the last edit what is typed is the owner's: the most a page
@@ -228,7 +232,7 @@ function noteDraftSave(result) {
   if (result.ok || draftSaveFailed) return;
 
   draftSaveFailed = true;
-  flashStatus('Drafts not saved: storage full.');
+  flashProblem('Drafts not saved: storage full.');
 }
 
 /**
@@ -430,7 +434,7 @@ function retryDraft(failed) {
   // is said to be here alone rather than asked again for ever. The next key
   // typed is a new save, and a connection come back is a new try.
   if (entry.tries >= DRAFT_TRIES) {
-    flashStatus('draft not saved: the draft is kept only here');
+    flashProblem('draft not saved: the draft is kept only here');
     return;
   }
   if (failed !== state?.selected) return;
@@ -477,14 +481,14 @@ async function copyText(text, fallbackNode) {
         range.selectNodeContents(fallbackNode);
         selection?.removeAllRanges();
         selection?.addRange(range);
-        flashStatus('The text is selected: copy it with your device.');
+        flashProblem('The text is selected: copy it with your device.');
         return 'selected';
       } catch {
         // A restricted context may refuse the selection too.
       }
     }
 
-    flashStatus('clipboard unavailable');
+    flashProblem('clipboard unavailable');
     return false;
   }
 }
@@ -516,7 +520,7 @@ async function saveFile(file) {
   }
 
   if (address === null) {
-    flashStatus(`could not fetch ${file.name}`);
+    flashProblem(`could not fetch ${file.name}`);
     return;
   }
 
@@ -692,7 +696,7 @@ async function changePreference(key, value) {
 
   if (saved === null) {
     revertPreferences();
-    flashStatus('the setting was not saved', 'the server did not take it');
+    flashProblem('the setting was not saved', 'the server did not take it');
     return;
   }
 
@@ -730,7 +734,7 @@ function setRailWidth(px) {
   try {
     localStorage.setItem(RAIL_KEY, String(px));
   } catch {
-    flashStatus('The rail width holds for this page only: storage is restricted.');
+    flashProblem('The rail width holds for this page only: storage is restricted.');
   }
 }
 
@@ -854,7 +858,7 @@ const composerView = new ComposerView(dom, {
     dispatch({ type: 'detach', session: state.selected, id, ...(slot !== undefined ? { slot } : {}) });
   },
   onRecall: () => dispatch({ type: 'run', name: 'recall', arg: null }),
-  onFlash: (text) => flashStatus(text),
+  onFlash: (text) => flashProblem(text),
 });
 
 const statsView = new StatsView(async (query) => {
@@ -881,7 +885,8 @@ const paletteView = new PaletteView(dom, {
   onFoldSidebar: () => sidebarView.toggleSidebar(),
   onNotifications: () => {
     void Notification.requestPermission().then((answer) => {
-      flashStatus(answer === 'granted' ? 'notifications on' : 'notifications not allowed');
+      if (answer === 'granted') flashStatus('notifications on');
+      else flashProblem('notifications not allowed');
     });
   },
   hasQueued: () => transcriptView.hasQueued(),
@@ -908,15 +913,30 @@ const paletteView = new PaletteView(dom, {
   },
 });
 
+/** Says what happened in the stream's own line: it reads muted. */
 function flashStatus(text, detail = '') {
+  says(text, detail, 'info');
+}
+
+/** Says what did not happen there: it reads in the fault, as a notice of the
+ *  coordinator's does. */
+function flashProblem(text, detail = '') {
+  says(text, detail, 'problem');
+}
+
+/** One word in the stream's line, put away after [`FLASH_MS`] or when another
+ *  takes its place. */
+function says(text, detail, severity) {
   clearTimeout(flashTimer);
   flashTimer = 0;
   flash = text || '';
   flashDetail = flash ? detail : '';
+  flashTone = flash ? severity : '';
   if (flash) {
     flashTimer = setTimeout(() => {
       flash = '';
       flashDetail = '';
+      flashTone = '';
       flashTimer = 0;
       schedule();
     }, FLASH_MS);
@@ -942,7 +962,7 @@ function dispatch(action, sent = null) {
     const answer = bridge.action(action);
 
     if (answer === null) {
-      flashStatus('action unavailable');
+      flashProblem('action unavailable');
       return;
     }
     apply(answer, sent);
@@ -1218,7 +1238,7 @@ async function onUploadFiles(files) {
   for (const file of files) {
     if (!(file instanceof Blob) || file.size === 0) continue;
     if (file.size > UPLOAD_MAX) {
-      flashStatus(`${file.name}: larger than 8 MiB`);
+      flashProblem(`${file.name}: larger than 8 MiB`);
       continue;
     }
 
@@ -1233,7 +1253,7 @@ async function onUploadFiles(files) {
 
     // With none selected, a file waits for the session the first send makes.
     if (heldFiles.length >= FILES_MOST) {
-      flashStatus(`at most ${FILES_MOST} files can be attached`);
+      flashProblem(`at most ${FILES_MOST} files can be attached`);
       break;
     }
 
@@ -1258,7 +1278,7 @@ async function uploadOne(session, file) {
   }
 
   if (answer === null) {
-    flashStatus('action unavailable');
+    flashProblem('action unavailable');
     return false;
   }
 
@@ -1278,13 +1298,13 @@ async function uploadOne(session, file) {
     });
   } catch (error) {
     dispatch({ type: 'cancel_upload', tag: answer.upload_tag });
-    flashStatus(`${file.name}: ${error?.message || 'connection lost'}`);
+    flashProblem(`${file.name}: ${error?.message || 'connection lost'}`);
     return false;
   }
 
   if (!result.ok) {
     dispatch({ type: 'cancel_upload', tag: answer.upload_tag });
-    flashStatus(`${file.name}: ${result.text || `upload answered ${result.status}`}`);
+    flashProblem(`${file.name}: ${result.text || `upload answered ${result.status}`}`);
     return false;
   }
 
@@ -1299,6 +1319,7 @@ function apply(answer, sent) {
   const prevProfiles = state?.profiles ?? null;
   const prevBlocks = state?.blocks ?? null;
   const prevLoadable = state?.loadable ?? null;
+  const prevNotices = state?.notices ?? null;
 
   const next = answer.state;
 
@@ -1308,6 +1329,7 @@ function apply(answer, sent) {
   if (next.profiles === undefined) next.profiles = prevProfiles;
   if (next.blocks === undefined && next.selected === prevSelected) next.blocks = prevBlocks;
   if (next.loadable === undefined && next.selected === prevSelected) next.loadable = prevLoadable;
+  if (next.notices === undefined) next.notices = prevNotices;
 
   state = next;
 
@@ -1437,6 +1459,7 @@ function apply(answer, sent) {
 
   syncRetry(next.retry);
   scheduleDueTick();
+  scheduleNoticeTick();
   schedule();
   syncSight(false);
 
@@ -1506,6 +1529,28 @@ function scheduleDueTick() {
     dueTimer = 0;
     if (state?.connection === 'online') syncSight(true);
   }, wait);
+}
+
+/* A notice stands for as long as the coordinator said it does, counted on this
+   page's own clock: the slot is emptied here, on a timer of the page's, and
+   nothing of the owner's is asked for that look. */
+function scheduleNoticeTick() {
+  clearTimeout(noticeTimer);
+  noticeTimer = 0;
+
+  const now = performance.now();
+  // The page reads the state's notice as it arms, and asks when that word is
+  // up: a row said without a time of its own is no timer's.
+  if (noticeSlot.said(state?.notice ?? null, now) === null) return;
+
+  const due = noticeSlot.due(now);
+
+  if (due === null) return;
+
+  noticeTimer = setTimeout(() => {
+    noticeTimer = 0;
+    schedule();
+  }, Math.max(0, due - now));
 }
 
 function syncSight(force) {
@@ -1581,8 +1626,15 @@ function draw() {
 
   setText(dom.connection, word);
   setText(dom.navConnection, word);
-  setText(dom.notice, state?.notice ?? '');
+  // The slot's word while it stands, and nothing once it is up: the
+  // connection's own word and the stream's are what a person reads again.
+  const notice = noticeSlot.said(state?.notice ?? null, performance.now());
+  const severity = notice?.severity ?? '';
+
+  setText(dom.notice, notice?.text ?? '');
+  if ((dom.notice.dataset.severity ?? '') !== severity) dom.notice.dataset.severity = severity;
   setText(dom.transport, flash);
+  if ((dom.transport.dataset.severity ?? '') !== flashTone) dom.transport.dataset.severity = flashTone;
   // The engine's own words, for whoever asks what went wrong.
   if (dom.transport.title !== flashDetail) dom.transport.title = flashDetail;
   for (const button of [dom.reconnect, dom.navReconnect]) {
@@ -1625,10 +1677,14 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) transport?.resume();
   else flushDraftSave();
   syncSight(false);
+  // A word whose time ran out while the page was away is still painted: the
+  // frame that reads the slot again is what puts it away.
+  schedule();
 });
 window.addEventListener('online', () => transport?.resume());
 window.addEventListener('pageshow', (event) => {
   if (event.persisted) transport?.resume();
+  schedule();
 });
 window.addEventListener('pagehide', () => {
   snapshotCurrentSession();
@@ -1642,7 +1698,7 @@ window.addEventListener('hashchange', () => {
   const next = hashSession();
 
   if (!next) {
-    if (location.hash) flashStatus('ignored malformed session link');
+    if (location.hash) flashProblem('ignored malformed session link');
     return;
   }
   if (next !== state?.selected) selectSession(next);
@@ -1925,7 +1981,7 @@ async function boot() {
       onWaiting: ({ retry, delay }) => {
         flashStatus(`reconnecting in ${Math.round(delay / 1000)}s (${retry}/${RETRY_LIMIT})`);
       },
-      onExhausted: () => flashStatus('daemon unreachable'),
+      onExhausted: () => flashProblem('daemon unreachable'),
       onHeaders: ({ generation }) => {
         if (generation === connectedGeneration) return;
         connectedGeneration = generation;
@@ -1941,10 +1997,10 @@ async function boot() {
       onLost: ({ kind, detail }) => {
         connectedGeneration = -1;
         dispatch({ type: 'lost' });
-        flashStatus(lossSentence(kind), detail);
+        flashProblem(lossSentence(kind), detail);
       },
       onUndeliverable: ({ lines }) => {
-        flashStatus(`${lines} line${lines === 1 ? '' : 's'} unsent: stream closed`);
+        flashProblem(`${lines} line${lines === 1 ? '' : 's'} unsent: stream closed`);
       },
     },
   });
@@ -1959,7 +2015,7 @@ async function boot() {
 
   if (malformedLink) {
     malformedLink = false;
-    flashStatus('ignored malformed session link');
+    flashProblem('ignored malformed session link');
   }
 }
 

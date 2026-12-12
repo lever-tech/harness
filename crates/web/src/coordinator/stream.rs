@@ -169,10 +169,9 @@ impl Coordinator {
                                 recalled: None,
                             });
                         }
-                        withdrawn_notice = Some(if given.manual {
-                            "withdrawn: back in the draft"
-                        } else {
-                            "not sent, the turn did not end well: back in the draft"
+                        withdrawn_notice = Some(match given.manual {
+                            true => "withdrawn: back in the draft",
+                            false => "not sent, the turn did not end well: back in the draft",
                         });
                     }
                 }
@@ -207,7 +206,7 @@ impl Coordinator {
             && let Some((_, _, _, text)) = self.rewinding.take()
         {
             // What the page said of the jump is the log's to say now.
-            if self.notice.as_deref() == Some(GOING_BACK) {
+            if self.notice.as_ref().map(|notice| notice.text.as_str()) == Some(GOING_BACK) {
                 self.notice = None;
             }
             // A jump before a call leaves the draft alone: what it puts in the
@@ -299,11 +298,16 @@ impl Coordinator {
             self.returned = Some(returned);
         }
         if let Some(notice) = withdrawn_notice {
-            self.notice = Some(if is_selected {
-                notice.into()
+            // What became of the prompt is what happened to it, whichever way
+            // it went back: the terminal says both of these as it says what
+            // did happen.
+            let said = if is_selected {
+                notice.to_owned()
             } else {
                 format!("{}: {notice}", label(&self.briefs, &session))
-            });
+            };
+
+            self.tell(said);
         }
 
         self.enforce_pool_budget();
@@ -339,13 +343,13 @@ impl Coordinator {
             }
             PageOutcome::Disjoint => {
                 if is_selected {
-                    self.notice = Some("an earlier page did not join the history".into());
+                    self.tell_problem("an earlier page did not join the history");
                 }
                 return;
             }
             PageOutcome::Oversize => {
                 if is_selected {
-                    self.notice = Some("earlier history is larger than this window".into());
+                    self.tell_problem("earlier history is larger than this window");
                 }
                 return;
             }
@@ -421,7 +425,7 @@ impl Coordinator {
             self.send(up);
         }
         if capped_notice {
-            self.notice = Some("earlier records are more than this window holds".into());
+            self.tell_problem("earlier records are more than this window holds");
         }
     }
 }

@@ -67,10 +67,11 @@ function choiceWords(label) {
   return [label, ''];
 }
 
-/** One row: what it is called, what it is now, what it does, its key, and what
- *  the page draws while the row is under the pointer or the caret. */
-function item(name, act, { now = '', about = '', key = '', state = '', preview = null } = {}) {
-  return { name, now, about, key, state, preview, act };
+/** One row: what it is called, what it is now, what it does, its key, what the
+ *  page draws while the row is under the pointer or the caret, and — for a word
+ *  the status slot once said — how it read then. */
+function item(name, act, { now = '', about = '', key = '', state = '', severity = '', preview = null } = {}) {
+  return { name, now, about, key, state, severity, preview, act };
 }
 
 /** The texts of a row the filter reads, in the order it reads them: the four
@@ -472,6 +473,18 @@ export class PaletteView {
       );
     }
 
+    // The words the status slot said, the latest first, as the terminal's help
+    // lists them under one branch: a row of them is read, and nothing is
+    // chosen — what a row was is said by its words, when it was said, and how
+    // they read.
+    if (this.mode === 'notices') {
+      const kept = Array.isArray(state?.notices) ? state.notices : [];
+
+      return [...kept].reverse().map((notice) =>
+        item(notice.text, null, { now: notice.at ?? '', severity: notice.severity ?? '' }),
+      );
+    }
+
     if (this.mode === 'settings') return this.settingRows();
 
     if (this.mode === 'appearance') {
@@ -652,6 +665,18 @@ export class PaletteView {
       );
     }
 
+    const kept = Array.isArray(state?.notices) ? state.notices : [];
+
+    // Nothing is offered where nothing was said: a branch of no rows is no
+    // branch.
+    if (kept.length > 0) {
+      own.push(
+        item('notices', () => this.open(null, 'notices'), {
+          about: 'the last words the status slot said, the latest first',
+        }),
+      );
+    }
+
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
       own.push(item('notifications', () => this.handlers.onNotifications(), { now: 'off', about: 'tell me when a session asks' }));
     }
@@ -747,6 +772,7 @@ export class PaletteView {
     li.dataset.index = String(index);
     li.setAttribute('role', 'option');
     if (entry.state) li.dataset.state = entry.state;
+    if (entry.severity) li.dataset.severity = entry.severity;
     // A row's about is cut at its column's edge: the whole of what it says is
     // the row's own title, so a launcher line is read by resting on it.
     if (entry.about) li.title = entry.about;
@@ -811,13 +837,16 @@ export class PaletteView {
       return;
     }
 
-    if (entry === null) return;
+    // A row of the log is a word that was said, and no control: choosing it
+    // runs nothing, and leaves the list as it was.
+    if (entry === null || typeof entry.act !== 'function') return;
 
     const from = this.mode;
     const fromCommands = from === 'commands';
     const opensSetting = from === 'appearance' && this.setting === null && this.handlers.preferences() != null;
     const opensList =
-      (fromCommands && (entry.name === 'appearance' || entry.name === 'go to session')) ||
+      (fromCommands &&
+        (entry.name === 'appearance' || entry.name === 'go to session' || entry.name === 'notices')) ||
       opensSetting;
     const kept = entry.preview ?? null;
 

@@ -99,6 +99,21 @@ fn sent(answer: &Value, kind: &str) -> Vec<Value> {
         .collect()
 }
 
+/// What the status slot says of one answer's exchange, or nothing where it
+/// says nothing.
+fn notice_of(answer: &Value) -> &str {
+    answer["state"]["notice"]["text"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+/// How that notice reads: `info` or `problem`, or nothing where none stands.
+fn severity_of(answer: &Value) -> &str {
+    answer["state"]["notice"]["severity"]
+        .as_str()
+        .unwrap_or_default()
+}
+
 /// The blocks of one answer.
 fn blocks(answer: &Value) -> Vec<Value> {
     answer["state"]["blocks"]
@@ -724,7 +739,7 @@ fn a_page_that_speaks_another_version_is_not_sent_anything_more() {
         json!(false),
         "a page does not try again"
     );
-    assert!(answer["state"]["notice"].as_str().is_some());
+    assert!(!notice_of(&answer).is_empty());
 }
 
 #[test]
@@ -839,7 +854,7 @@ fn a_prompt_is_one_line_under_one_key_and_the_record_that_takes_it_settles_it() 
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": "again"}));
     assert_eq!(sent(&answer, "prompt").len(), 0);
     assert_eq!(answer["submitted"], json!(false));
-    assert!(answer["state"]["notice"].as_str().is_some());
+    assert!(!notice_of(&answer).is_empty());
 
     // The session's own record takes it.
     let answer = page.down(&record(1, input(CLIENT, 1, "hello")));
@@ -936,7 +951,7 @@ fn a_refused_summary_is_said_in_the_words_the_terminal_uses() {
     });
 
     assert_eq!(
-        answer["state"]["notice"],
+        notice_of(&answer),
         json!("not done: a call is still to come: send to go on")
     );
 }
@@ -964,11 +979,7 @@ fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
     assert_eq!(answer["refused"]["session"], SESSION);
     assert_eq!(answer["refused"]["text"], "all of it");
     assert_eq!(answer["state"]["pending"], Value::Null);
-    assert!(
-        answer["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.starts_with("not sent"))
-    );
+    assert!(notice_of(&answer).starts_with("not sent"));
 }
 
 /// A call of `name` with the arguments `arguments`, as the model wrote them.
@@ -1061,11 +1072,7 @@ fn an_approval_is_answered_once_and_a_control_from_before_is_no_consent() {
     let answer =
         page.act(json!({"type": "answer", "session": SESSION, "token": "0", "allow": true}));
     assert_eq!(sent(&answer, "answer").len(), 0);
-    assert!(
-        answer["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.contains("out of date"))
-    );
+    assert!(notice_of(&answer).contains("out of date"));
     assert!(answer["state"]["question"].is_object(), "it still asks");
 
     let answer = page.act(json!({
@@ -1119,7 +1126,7 @@ fn a_stop_is_about_the_turn_showing_and_nothing_else() {
 
     let answer = page.act(json!({"type": "stop", "session": SESSION, "token": "0000000000000000"}));
     assert_eq!(sent(&answer, "stop").len(), 0);
-    assert!(answer["state"]["notice"].as_str().is_some());
+    assert!(!notice_of(&answer).is_empty());
 
     let answer = page.act(json!({"type": "stop", "session": SESSION, "token": token}));
     assert_eq!(sent(&answer, "stop").len(), 1);
@@ -1179,9 +1186,7 @@ fn a_page_that_lags_the_owner_offers_to_go_on_as_the_terminal_does() {
         error: lh_session::protocol::WireError::from(&lh_core::Error::new("Busy")),
     });
     assert!(
-        refused["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.starts_with("not done")),
+        notice_of(&refused).starts_with("not done"),
         "the owner's refusal is the page's to say"
     );
 }
@@ -1221,10 +1226,7 @@ fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
 
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": ""}));
     assert_eq!(sent(&answer, "continue").len(), 0);
-    assert_eq!(
-        answer["state"]["notice"],
-        json!("not sent: nothing was written")
-    );
+    assert_eq!(notice_of(&answer), json!("not sent: nothing was written"));
 }
 
 #[test]
@@ -1412,7 +1414,7 @@ fn a_row_that_is_not_in_the_list_is_no_session_to_follow() {
 
     assert_eq!(answer["state"]["selected"], Value::Null);
     assert_eq!(sent(&answer, "subscribe").len(), 0);
-    assert!(answer["state"]["notice"].as_str().is_some());
+    assert!(!notice_of(&answer).is_empty());
 }
 
 #[test]
@@ -1456,9 +1458,7 @@ fn a_deleted_session_takes_its_prompt_back_and_frees_the_page_to_send() {
         "a session that left the list is none to go back to"
     );
     assert!(
-        answer["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.contains("may have arrived")),
+        notice_of(&answer).contains("may have arrived"),
         "what is uncertain is said"
     );
 
@@ -1497,11 +1497,7 @@ fn a_prompt_taken_before_its_session_left_is_nothing_to_keep() {
         Value::Null,
         "a prompt the session took is no text to keep"
     );
-    assert!(
-        answer["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.contains("deleted"))
-    );
+    assert!(notice_of(&answer).contains("deleted"));
 }
 
 #[test]
@@ -1577,9 +1573,7 @@ fn a_create_the_connection_interrupted_is_not_sent_again() {
     let answer = page.act(json!({"type": "lost"}));
     assert_eq!(answer["state"]["creating"], json!(false));
     assert!(
-        answer["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.contains("made")),
+        notice_of(&answer).contains("made"),
         "what is uncertain is said"
     );
 
@@ -1752,12 +1746,7 @@ fn the_projection_is_bounded_and_says_when_earlier_cannot_help() {
 
     let answer = page.act(json!({"type": "earlier", "session": SESSION}));
     assert!(sent(&answer, "read").is_empty(), "no invisible backfill");
-    assert!(
-        answer["state"]["notice"]
-            .as_str()
-            .unwrap()
-            .contains("window's limit")
-    );
+    assert!(notice_of(&answer).contains("window's limit"));
 }
 
 #[test]
@@ -1857,12 +1846,7 @@ fn an_unrecognized_owner_line_leaves_the_page_and_prompt_intact() {
     assert_eq!(answer["up"], json!([]));
     assert_eq!(answer["state"]["connection"], "online");
     assert_eq!(answer["state"]["selected"], SESSION);
-    assert!(
-        answer["state"]["notice"]
-            .as_str()
-            .unwrap()
-            .contains("could not read")
-    );
+    assert!(notice_of(&answer).contains("could not read"));
     assert!(answer["state"]["pending"].is_object());
     assert_eq!(answer["state"]["pending"], sent["state"]["pending"]);
 }
@@ -2592,7 +2576,7 @@ fn withdrawn_on_background_hot_mirror_and_on_gap() {
     // Out-of-order Record::Withdrawn (Gap) must NOT emit withdrawn or notice.
     let gap = page.down(&record(99, Record::Withdrawn { inputs: vec![1] }));
     assert_eq!(gap["returned"], Value::Null);
-    assert_eq!(gap["state"]["notice"], Value::Null);
+    assert_eq!(notice_of(&gap), "");
 
     // Re-subscribe SESSION cleanly by switching to it and back, then withdraw in-order in background.
     page.act(json!({"type": "select", "session": SESSION}));
@@ -2606,11 +2590,9 @@ fn withdrawn_on_background_hot_mirror_and_on_gap() {
         json!({"session": SESSION, "text": "bg prompt 2", "why": "not sent"})
     );
     assert!(
-        bg["state"]["notice"]
-            .as_str()
-            .is_some_and(|n| n.starts_with(&format!("{SESSION}: "))),
+        notice_of(&bg).starts_with(&format!("{SESSION}: ")),
         "background withdrawal notice must name its session: {:?}",
-        bg["state"]["notice"]
+        notice_of(&bg)
     );
 }
 
@@ -2777,7 +2759,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
 
     let none = run(&mut page, "warm", None);
     assert!(lines(&none).is_empty());
-    assert_eq!(none["state"]["notice"], "warm: no session is open");
+    assert_eq!(notice_of(&none), "warm: no session is open");
     page = Page::new();
 
     let mut glance = Glance {
@@ -2861,7 +2843,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     for (name, arg, notice) in refused {
         let answer = run(&mut page, name, arg);
         assert!(lines(&answer).is_empty(), "{name}");
-        assert_eq!(answer["state"]["notice"], notice);
+        assert_eq!(notice_of(&answer), notice);
     }
 }
 
@@ -2899,7 +2881,7 @@ fn every_offered_command_does_something_when_given_nothing() {
         reach_head(&mut page, Glance::default(), None);
         let answer = run(&mut page, &name, None);
 
-        let told = answer["state"]["notice"].is_string() || answer.get("ask").is_some();
+        let told = !notice_of(&answer).is_empty() || answer.get("ask").is_some();
         let moved = answer["state"]["selected"] != SESSION;
         assert!(told || moved || !lines(&answer).is_empty(), "{name}");
     }
@@ -3108,10 +3090,7 @@ fn a_shell_move_names_its_shell_and_waits_its_turn() {
     page.down(&event(SESSION, head));
     let staged = run(&mut page, "shell", Some("db /var/lib"));
     assert_eq!(sent(&staged, "set").len(), 1);
-    assert_eq!(
-        staged["state"]["notice"],
-        "taken on the next request".to_owned()
-    );
+    assert_eq!(notice_of(&staged), "taken on the next request".to_owned());
 }
 
 /// A profile a page is offered for a session not made yet, with the shells a
@@ -3174,7 +3153,7 @@ fn a_new_session_runs_where_the_page_said_its_shells_run() {
     // of what was typed is the where, spaces and all.
     let held = run(&mut page, "shell", Some("/srv/my work"));
     assert!(lines(&held).is_empty(), "nothing is sent to no session");
-    assert_eq!(held["state"]["notice"], "the next session starts there");
+    assert_eq!(notice_of(&held), "the next session starts there");
     assert_eq!(
         held["state"]["settings"]["shells"],
         json!([
@@ -3207,10 +3186,7 @@ fn a_new_session_runs_where_the_page_said_its_shells_run() {
     // session with shells that it has none.
     let early = run(&mut page, "shell", Some("/srv"));
     assert!(lines(&early).is_empty());
-    assert_eq!(
-        early["state"]["notice"],
-        "shell: the session has not answered yet"
-    );
+    assert_eq!(notice_of(&early), "shell: the session has not answered yet");
 
     // The glance says what it runs through and where, and the same words
     // move it as move a session that has already run.
@@ -3283,10 +3259,7 @@ fn a_shell_held_before_the_profiles_are_read_says_so() {
     for arg in [None, Some("/srv")] {
         let held = run(&mut page, "shell", arg);
         assert!(lines(&held).is_empty(), "{arg:?}");
-        assert_eq!(
-            held["state"]["notice"],
-            "not held: the profiles are not read yet"
-        );
+        assert_eq!(notice_of(&held), "not held: the profiles are not read yet");
     }
 }
 
@@ -3298,7 +3271,7 @@ fn a_session_without_a_shell_says_so() {
     for arg in [None, Some("/srv")] {
         let answer = run(&mut page, "shell", arg);
         assert!(lines(&answer).is_empty(), "{arg:?}");
-        assert_eq!(answer["state"]["notice"], "the session has no shell");
+        assert_eq!(notice_of(&answer), "the session has no shell");
     }
 }
 
@@ -3366,7 +3339,7 @@ fn a_reply_finishes_what_a_command_began() {
         "already warming"
     );
     let warmed = page.down(&Down::Done { tag: warm });
-    assert_eq!(warmed["state"]["notice"], "cache warmed");
+    assert_eq!(notice_of(&warmed), "cache warmed");
 
     // The profiles are read anew, and the reply asks.
     let asked = run(&mut page, "profile", None);
@@ -3427,7 +3400,7 @@ fn an_answer_too_large_without_blocks_sheds_its_heavy_sections() {
     assert_eq!(sections(&overflow), ["profiles"]);
     assert_eq!(overflow["state"]["profiles"], json!([]));
     assert_eq!(
-        overflow["state"]["notice"],
+        notice_of(&overflow),
         "profile: the choices exceed this page's size limit"
     );
 }
@@ -3515,7 +3488,7 @@ fn a_withdrawn_prompt_comes_back_to_the_draft() {
         };
         let text = json!({"session": SESSION, "text": "queued", "why": why});
         assert_eq!(answer["returned"], text, "{notice}");
-        assert_eq!(answer["state"]["notice"], notice);
+        assert_eq!(notice_of(&answer), notice);
 
         let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
         assert_eq!(next["returned"], Value::Null, "said once");
@@ -3659,11 +3632,9 @@ fn ancestor_sessions_queue_descendant_approvals_and_route_answers_to_each_child(
     // Losing connection while leaf1's answer is still unacknowledged warns and clears queue.
     let lost = page.act(json!({"type": "lost"}));
     assert!(
-        lost["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.contains("answer was sent")),
+        notice_of(&lost).contains("answer was sent"),
         "{}",
-        lost["state"]["notice"]
+        notice_of(&lost)
     );
     assert_eq!(lost["state"]["question"], Value::Null);
 }
@@ -3814,23 +3785,20 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
 
     // Deferred notices for mid-turn settings and compact, but not rename.
     assert_eq!(
-        run(&mut page, "effort", Some("low"))["state"]["notice"],
+        notice_of(&run(&mut page, "effort", Some("low"))),
         "taken on the next request"
     );
     assert_eq!(
-        run(&mut page, "profile", Some("other"))["state"]["notice"],
+        notice_of(&run(&mut page, "profile", Some("other"))),
         "taken on the next request"
     );
     assert_eq!(
-        run(&mut page, "mcp", Some("slack"))["state"]["notice"],
+        notice_of(&run(&mut page, "mcp", Some("slack"))),
         "taken on the next request"
     );
+    assert_eq!(notice_of(&run(&mut page, "name", Some("renamed"))), "");
     assert_eq!(
-        run(&mut page, "name", Some("renamed"))["state"]["notice"],
-        Value::Null
-    );
-    assert_eq!(
-        run(&mut page, "compact", Some(""))["state"]["notice"],
+        notice_of(&run(&mut page, "compact", Some(""))),
         "compacts on the next request"
     );
 
@@ -3864,10 +3832,7 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
         "dev → fast · claude-opus · high · settings pending"
     );
     // Compact does not promise deferral when `can_compact` is false.
-    assert_eq!(
-        run(&mut page, "compact", Some(""))["state"]["notice"],
-        Value::Null
-    );
+    assert_eq!(notice_of(&run(&mut page, "compact", Some(""))), "");
 
     // Reverted mid-turn switch alongside staged profile/effort does not show "settings pending".
     let reverted_switch = page.down(&event(
@@ -3924,11 +3889,11 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
     // Offline preserves the connection-lost notice instead of deferred notices.
     page.act(json!({"type": "lost"}));
     assert_eq!(
-        run(&mut page, "effort", Some("low"))["state"]["notice"],
+        notice_of(&run(&mut page, "effort", Some("low"))),
         "not updated: there is no connection"
     );
     assert_eq!(
-        run(&mut page, "compact", Some(""))["state"]["notice"],
+        notice_of(&run(&mut page, "compact", Some(""))),
         "not compacted: there is no connection"
     );
 }
@@ -3952,7 +3917,7 @@ fn an_answer_naming_a_child_session_is_no_consent_for_its_approval() {
     );
     assert!(sent(&refused, "answer").is_empty());
     assert_eq!(
-        refused["state"]["notice"],
+        notice_of(&refused),
         "that approval is out of date: read it again"
     );
     assert_eq!(
@@ -4022,7 +3987,7 @@ fn review_steps_the_approvals_waiting_beneath_the_session_shown() {
     let stale = stepped(&mut page, "next", "0000000000000000");
 
     assert_eq!(
-        stale["state"]["notice"],
+        notice_of(&stale),
         "that approval is out of date: read it again"
     );
     assert_eq!(
@@ -4062,7 +4027,7 @@ fn a_single_approval_is_no_queue_to_step_and_a_loss_forgets_where_it_was() {
 
     let token = question_token(&answer);
     let step = stepped(&mut page, "next", &token);
-    assert_eq!(step["state"]["notice"], "no other approval is waiting");
+    assert_eq!(notice_of(&step), "no other approval is waiting");
     assert_eq!(step["state"]["question"]["session"], leaves[0]);
 
     // Stepped to the second of two, then the connection goes: the queue
@@ -4117,7 +4082,7 @@ fn a_steer_sends_the_queue_into_the_running_turn_and_a_deciding_approval_hides_i
         &format!(r#"{{"type":"steer","session":"{SESSION}"}}"#),
     );
     assert!(sent(&steer, "steer").is_empty());
-    assert_eq!(steer["state"]["notice"], "nothing is queued to send now");
+    assert_eq!(notice_of(&steer), "nothing is queued to send now");
 
     // An approval waiting is decided first: a steer would cancel it.
     let mut glance = Glance::default();
@@ -4137,10 +4102,7 @@ fn a_steer_sends_the_queue_into_the_running_turn_and_a_deciding_approval_hides_i
         &format!(r#"{{"type":"steer","session":"{SESSION}"}}"#),
     );
     assert!(sent(&steer, "steer").is_empty());
-    assert_eq!(
-        steer["state"]["notice"],
-        "decide the pending approval first"
-    );
+    assert_eq!(notice_of(&steer), "decide the pending approval first");
 }
 
 #[test]
@@ -4239,10 +4201,7 @@ fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
         &mut page,
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"1:turn"}}"#),
     );
-    assert_eq!(
-        not_prompt["state"]["notice"],
-        "not rewound: that is not a prompt"
-    );
+    assert_eq!(notice_of(&not_prompt), "not rewound: that is not a prompt");
 
     let elsewhere = raw(
         &mut page,
@@ -4257,10 +4216,7 @@ fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"6:user"}}"#),
     );
     assert!(running.get("ask").is_none());
-    assert_eq!(
-        running["state"]["notice"],
-        "a turn runs: rewind when it ends"
-    );
+    assert_eq!(notice_of(&running), "a turn runs: rewind when it ends");
 
     let stopped = Down::Event {
         session: SESSION.into(),
@@ -4406,7 +4362,7 @@ fn every_row_the_timeline_offers_goes_back_at_once() {
         assert_eq!(rewound.len(), 1, "{value} goes back");
         assert_eq!(format!("{SESSION}:{}", rewound[0]["to"]), value);
         assert!(answer["ask"].is_null(), "{value} asks nothing");
-        assert_eq!(answer["state"]["notice"], "going back…");
+        assert_eq!(notice_of(&answer), "going back…");
     }
 }
 
@@ -4422,7 +4378,7 @@ fn a_jump_before_a_call_leaves_the_draft_alone() {
     assert_eq!(sent(&answer, "rewind")[0]["to"], 0);
     let back = page.down(&record(6, record_of(json!({"type": "rewind", "to": 0}))));
     assert_eq!(back["returned"]["text"], "go");
-    assert_eq!(back["state"]["notice"], Value::Null, "the log has it now");
+    assert_eq!(notice_of(&back), "", "the log has it now");
 
     // Before a call, what going there runs is the call's own: the row it
     // stands before is no prompt to put in the draft.
@@ -4447,9 +4403,7 @@ fn a_jump_the_owner_refused_puts_no_prompt_in_the_draft() {
         error: lh_session::protocol::WireError::from(&lh_core::Error::new("CallsPending")),
     });
     assert!(
-        refused["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.starts_with("not done")),
+        notice_of(&refused).starts_with("not done"),
         "the page is told why"
     );
 
@@ -4509,10 +4463,7 @@ fn the_timeline_that_changes_nothing_is_said_in_the_terminals_words() {
     let answer = run(&mut page, "timeline", None);
 
     assert!(answer["ask"].is_null(), "no row to choose");
-    assert_eq!(
-        answer["state"]["notice"],
-        "there is no prompt to go back to yet"
-    );
+    assert_eq!(notice_of(&answer), "there is no prompt to go back to yet");
 }
 
 #[test]
@@ -4537,10 +4488,7 @@ fn the_way_back_is_drawn_only_where_a_jump_changes_something() {
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"1:user"}}"#),
     );
     assert!(refused.get("ask").is_none());
-    assert_eq!(
-        refused["state"]["notice"],
-        "a turn runs: rewind when it ends"
-    );
+    assert_eq!(notice_of(&refused), "a turn runs: rewind when it ends");
 
     let stopped = Down::Event {
         session: SESSION.into(),
@@ -4557,7 +4505,7 @@ fn the_way_back_is_drawn_only_where_a_jump_changes_something() {
     // palette's either.
     let back = run(&mut page, "timeline", Some(&format!("{SESSION}:8")));
     assert!(back.get("ask").is_none());
-    assert_eq!(back["state"]["notice"], "already here");
+    assert_eq!(notice_of(&back), "already here");
 
     // A prompt of another session's is no jump this page asks about.
     let elsewhere = raw(
@@ -4566,7 +4514,7 @@ fn the_way_back_is_drawn_only_where_a_jump_changes_something() {
     );
     assert!(elsewhere.get("ask").is_none());
     assert_eq!(
-        elsewhere["state"]["notice"],
+        notice_of(&elsewhere),
         "not rewound: that is not the session on screen"
     );
 
@@ -4575,10 +4523,7 @@ fn the_way_back_is_drawn_only_where_a_jump_changes_something() {
         &mut page,
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"8:text"}}"#),
     );
-    assert_eq!(
-        not_prompt["state"]["notice"],
-        "not rewound: that is not a prompt"
-    );
+    assert_eq!(notice_of(&not_prompt), "not rewound: that is not a prompt");
 }
 
 #[test]
@@ -5023,7 +4968,7 @@ fn a_prompt_refused_for_its_words_keeps_the_files_the_person_attached() {
     let oversized = page.act(json!({"type": "send", "session": SESSION, "text": long}));
     assert!(sent(&oversized, "prompt").is_empty());
     assert_eq!(
-        oversized["state"]["notice"],
+        notice_of(&oversized),
         "not sent: it is longer than a prompt may be"
     );
     assert_eq!(oversized["state"]["attachments"][0]["name"], "shot.png");
@@ -5038,7 +4983,7 @@ fn a_prompt_refused_for_its_words_keeps_the_files_the_person_attached() {
     // Blank text with no files attached is still refused.
     let empty = page.act(json!({"type": "send", "session": SESSION, "text": "  "}));
     assert!(sent(&empty, "prompt").is_empty());
-    assert_eq!(empty["state"]["notice"], "not sent: nothing was written");
+    assert_eq!(notice_of(&empty), "not sent: nothing was written");
 }
 
 #[test]
@@ -5053,10 +4998,7 @@ fn a_prompt_waits_for_a_file_that_is_still_arriving() {
 
     let refused = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
     assert!(sent(&refused, "prompt").is_empty());
-    assert_eq!(
-        refused["state"]["notice"],
-        "not sent: a file is still arriving"
-    );
+    assert_eq!(notice_of(&refused), "not sent: a file is still arriving");
     assert_eq!(
         refused["submitted"],
         json!(false),
@@ -5099,10 +5041,7 @@ fn at_most_the_limit_of_files_is_attached_to_one_session() {
         "name": "one-too-many.png",
     }));
     assert!(refused.get("upload_tag").is_none());
-    assert_eq!(
-        refused["state"]["notice"],
-        "at most 16 files can be attached"
-    );
+    assert_eq!(notice_of(&refused), "at most 16 files can be attached");
 
     // One that arrived is one the prompt holds: still as many as a prompt
     // takes, and no room for another.
@@ -5146,7 +5085,7 @@ fn an_upload_refused_by_the_owner_is_no_prompt_returned_to_the_draft() {
         tag,
         error: WireError::new("UploadFailed", "no room on disk", None),
     });
-    assert_eq!(failed["state"]["notice"], "shot.png: no room on disk");
+    assert_eq!(notice_of(&failed), "shot.png: no room on disk");
     assert!(
         failed["refused"].is_null(),
         "a file that failed is no prompt to send again"
@@ -5199,7 +5138,7 @@ fn a_session_that_leaves_takes_its_files_with_it() {
     let gone = page.down(&Down::Gone {
         sessions: vec![SESSION.into()],
     });
-    assert_eq!(gone["state"]["notice"], "not sent: the session is gone");
+    assert_eq!(notice_of(&gone), "not sent: the session is gone");
 
     // The file arriving after the session went is nothing to keep.
     let late = page.down(&Down::Uploaded {
@@ -5227,7 +5166,7 @@ fn a_session_that_leaves_takes_its_files_with_it() {
     let gone = page.down(&Down::Gone {
         sessions: vec![SESSION.into()],
     });
-    assert_eq!(gone["state"]["notice"], "not sent: the session is gone");
+    assert_eq!(notice_of(&gone), "not sent: the session is gone");
 
     // Back in the list, the session holds none of what was not sent.
     page.down(&briefs(vec![brief(SESSION)]));
@@ -5272,10 +5211,7 @@ fn a_cancelled_upload_releases_the_slot_so_sending_unblocks() {
     assert_eq!(start["state"]["uploading"], true);
 
     let blocked = page.act(json!({"type": "send", "session": SESSION, "text": "look"}));
-    assert_eq!(
-        blocked["state"]["notice"],
-        "not sent: a file is still arriving"
-    );
+    assert_eq!(notice_of(&blocked), "not sent: a file is still arriving");
     assert!(sent(&blocked, "prompt").is_empty());
 
     let cancelled = page.act(json!({"type": "cancel_upload", "tag": tag}));
@@ -5463,7 +5399,7 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
         json!([["low", "low"], ["medium · now", "medium"], ["high", "high"]])
     );
     let refused = run(&mut page, "effort", Some("max"));
-    assert_eq!(refused["state"]["notice"], "main takes no effort max");
+    assert_eq!(notice_of(&refused), "main takes no effort max");
     let chosen = run(&mut page, "effort", Some("low"));
     assert_eq!(chosen["state"]["settings"]["effort"]["now"], "low");
 
@@ -5483,7 +5419,7 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     let chosen = run(&mut page, "effort", Some("high"));
     assert_eq!(chosen["state"]["settings"]["effort"]["now"], "high");
     let refused = run(&mut page, "profile", Some("none such"));
-    assert_eq!(refused["state"]["notice"], "there is no profile none such");
+    assert_eq!(notice_of(&refused), "there is no profile none such");
 
     let answer = page.act(json!({"type": "create"}));
     let create = sent(&answer, "create");
@@ -5979,12 +5915,7 @@ fn a_save_the_owner_did_not_keep_is_said_and_asked_for_again() {
         error: lh_session::protocol::WireError::code("DraftUnwritable"),
     });
     assert_eq!(said["draft_failed"], json!([SESSION]));
-    assert!(
-        said["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.starts_with("draft not saved")),
-        "{said}"
-    );
+    assert!(notice_of(&said).starts_with("draft not saved"), "{said}");
     let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
     assert_eq!(next["draft_failed"], json!([]), "said once");
 }
@@ -6000,7 +5931,7 @@ fn a_draft_is_not_saved_with_no_connection_and_one_too_long_is_refused() {
         "from": 0,
     }));
     assert!(sent(&answer, "draft").is_empty(), "{answer}");
-    assert_eq!(answer["state"]["notice"], Value::Null);
+    assert_eq!(notice_of(&answer), "");
 
     let mut page = page([]);
     let long = "x".repeat(lh_core::conversation::PROMPT_LIMIT + 1);
@@ -6012,12 +5943,7 @@ fn a_draft_is_not_saved_with_no_connection_and_one_too_long_is_refused() {
         "from": 0,
     }));
     assert!(sent(&answer, "draft").is_empty(), "nothing is sent");
-    assert!(
-        answer["state"]["notice"]
-            .as_str()
-            .is_some_and(|line| line.starts_with("not saved")),
-        "{answer}"
-    );
+    assert!(notice_of(&answer).starts_with("not saved"), "{answer}");
 }
 
 #[test]
@@ -6420,7 +6346,7 @@ fn a_prompt_the_conversation_stands_on_is_no_way_back_and_a_later_one_is() {
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"2:user"}}"#),
     );
     assert!(refused.get("ask").is_none());
-    assert_eq!(refused["state"]["notice"], "already here");
+    assert_eq!(notice_of(&refused), "already here");
 }
 
 #[test]
@@ -6467,7 +6393,7 @@ fn a_point_the_window_cannot_place_is_no_way_back() {
     );
     assert!(refused.get("ask").is_none());
     assert_eq!(
-        refused["state"]["notice"],
+        notice_of(&refused),
         "not rewound: that is no point of the session shown"
     );
 }
@@ -6551,4 +6477,158 @@ fn a_jump_the_stream_took_away_is_no_longer_waited_on() {
     let back = page.down(&record(5, record_of(json!({"type": "rewind", "to": 1}))));
     assert_eq!(back["returned"], Value::Null);
     assert!(back.get("insert").is_none());
+}
+
+#[test]
+fn a_notice_says_whether_something_happened_or_did_not() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    // A command there is none of: the person's word went nowhere, and it says
+    // so in the fault.
+    let refused = run(&mut page, "no such command", None);
+    assert_eq!(notice_of(&refused), "there is no command no such command");
+    assert_eq!(severity_of(&refused), "problem");
+
+    // A warmth the owner answered: it happened, and it reads as it always did.
+    let tag = sent(&run(&mut page, "warm", None), "warm")[0]["tag"]
+        .as_u64()
+        .expect("a tag");
+    let warmed = page.down(&Down::Done { tag });
+    assert_eq!(notice_of(&warmed), "cache warmed");
+    assert_eq!(severity_of(&warmed), "info");
+
+    // The same words twice are two sayings: the page starts the notice it is
+    // showing again, and the time it stands is the state's to name.
+    let first = run(&mut page, "no such command", None);
+    let again = run(&mut page, "no such command", None);
+
+    assert_eq!(notice_of(&first), notice_of(&again));
+    assert_ne!(
+        first["state"]["notice"]["id"], again["state"]["notice"]["id"],
+        "the second saying is another one"
+    );
+    assert_eq!(again["state"]["notice"]["in_ms"], 3_000);
+}
+
+#[test]
+fn the_notices_said_are_kept_twenty_deep() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    let mut said = Value::Null;
+    for at in 0..25 {
+        said = run(&mut page, &format!("no such {at}"), None);
+    }
+
+    let kept = said["state"]["notices"].as_array().expect("the log");
+    assert_eq!(kept.len(), 20, "twenty are kept");
+    assert_eq!(
+        kept[0]["text"], "there is no command no such 5",
+        "the oldest gave way"
+    );
+    assert_eq!(
+        kept[19]["text"], "there is no command no such 24",
+        "the newest is last"
+    );
+    assert_eq!(kept[0]["severity"], "problem");
+    assert!(
+        kept[0].get("in_ms").is_none(),
+        "a row of the log stands for no time of its own"
+    );
+
+    // A person's action puts the word away, and the log is not said again
+    // while it says the same.
+    let quiet = page.act(json!({"type": "select", "session": SESSION}));
+    assert_eq!(quiet["state"]["notice"], Value::Null);
+    assert!(quiet["state"].get("notices").is_none());
+}
+
+#[test]
+fn a_notice_never_grows_the_answer_past_its_bound() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    let long = "z".repeat(200);
+    let mut said = Value::Null;
+    for at in 0..21 {
+        said = run(&mut page, &format!("{long}{at}"), None);
+    }
+
+    let kept = said["state"]["notices"].as_array().expect("the log");
+    assert_eq!(kept.len(), 20, "what is kept is bounded, not what is said");
+    assert!(
+        serde_json::to_string(&said).expect("JSON").len() <= crate::abi::ANSWER_MOST,
+        "the log is small enough to go in every answer"
+    );
+}
+
+#[test]
+fn a_row_of_the_log_says_when_it_was_said() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    // A sight is when the page says what its clock reads, on the wall as on
+    // its own: the minute and second of a notice are read through it.
+    page.act(json!({"type": "sight", "now_ms": 1_000.0, "wall_ms": 1_000_000}));
+
+    let said = run(&mut page, "no such", None);
+
+    assert_eq!(said["state"]["notice"]["at"], "00:16:40");
+
+    let kept = said["state"]["notices"].as_array().expect("the log");
+
+    assert_eq!(
+        kept[kept.len() - 1]["at"],
+        "00:16:40",
+        "the same second, as the log keeps it"
+    );
+}
+
+#[test]
+fn a_word_standing_is_the_one_the_owner_s_lines_leave_standing() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    let said = run(&mut page, "no such", None);
+    let id = said["state"]["notice"]["id"].clone();
+    let in_ms = said["state"]["notice"]["in_ms"].clone();
+
+    // Nothing of the owner's is the person's doing: the word standing is the
+    // one already standing, with the time it was given and not another.
+    let later = page.down(&briefs(vec![brief(SESSION)]));
+
+    assert_eq!(notice_of(&later), "there is no command no such");
+    assert_eq!(later["state"]["notice"]["id"], id);
+    assert_eq!(later["state"]["notice"]["in_ms"], in_ms);
+}
+
+#[test]
+fn a_name_a_page_gives_is_not_an_answer_no_page_can_be_told() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    let long = "z".repeat(4_000);
+    let said = run(&mut page, &long, None);
+    let kept = said["state"]["notices"].as_array().expect("the log");
+    let row = kept[kept.len() - 1]["text"].as_str().expect("words");
+
+    assert_eq!(
+        row.chars().count(),
+        200,
+        "the terminal's bound on a row of its own"
+    );
+    assert!(row.ends_with('…'), "and it says where it was cut: {row}");
+    assert_eq!(notice_of(&said).chars().count(), 200);
+
+    // Twenty of them is a log a page can still be told whole.
+    let mut last = Value::Null;
+    for at in 0..20 {
+        last = run(&mut page, &format!("{long}{at}"), None);
+    }
+
+    assert!(
+        serde_json::to_string(&last).expect("JSON").len() <= crate::abi::ANSWER_MOST,
+        "the log of the longest words there can be still fits one answer"
+    );
 }
