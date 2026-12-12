@@ -3,14 +3,18 @@ use super::common::*;
 use lh_core::status::{Phase, Retry, Status};
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
-    history::{Id, Part},
-    protocol::{Event, Question},
+    client::Mirror,
+    history::{Called, Id, Part},
+    protocol::Event,
 };
 use lh_view::{
     outline::Content,
     page::{
         Key,
-        lines::{Env, Lines, live::Live},
+        lines::{
+            Env, Lines,
+            live::{Live, Waiting},
+        },
     },
 };
 use serde_json::json;
@@ -29,9 +33,22 @@ fn status(phase: Phase) -> Status {
     }
 }
 
+/// The question a mirror's state holds, as the panel reads it: the call's
+/// record where the history has one, and what the question says.
+fn waiting<'a>(mirror: &'a Mirror, call: &'a str, why: &'a str) -> Waiting<'a> {
+    Waiting {
+        call_id: call,
+        call: mirror.history().waiting(call).map(Called::call),
+        why,
+        loads: &[],
+        from: None,
+        total: 1,
+    }
+}
+
 /// Every fact whole, in the order shown.
-fn lines(live: &Live<'_>, width: usize) -> Vec<Line> {
-    let facts = live.facts(width);
+fn lines(live: &Live<'_>, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Line> {
+    let facts = live.facts_with(width, waiting);
 
     facts.into_iter().flat_map(|fact| fact.lines).collect()
 }
@@ -87,7 +104,7 @@ fn compact_phases_stay_on_the_border() {
                 "offline phase does not count down"
             );
         }
-        assert!(lines(&live, 12).is_empty(), "{phase:?}");
+        assert!(lines(&live, 12, None).is_empty(), "{phase:?}");
     }
 }
 
@@ -99,27 +116,26 @@ fn a_question_says_what_is_asked_and_why() {
     let mut owner = status(Phase::Approval);
     owner.call = Some("rm report".into());
     mirror.status = Some(owner);
-    mirror.question = Some(Question {
-        call: "call-1".into(),
-        loads: Vec::new(),
-        why: "outside workspace".into(),
-    });
+    let question = waiting(&mirror, "call-1", "outside workspace");
     let live = Live::new(&mirror, 1000);
 
     assert_eq!(
-        text(lines(&live, 40)),
+        text(lines(&live, 40, Some(&question))),
         "allow? rm report\noutside workspace"
     );
-    let narrow = lines(&live, 12);
+    let narrow = lines(&live, 12, Some(&question));
     assert_eq!(
         text(narrow.clone()),
         "allow? rm\nreport\noutside\nworkspace"
     );
     assert_eq!(narrow[0].spans[0].style, Style::Ask);
 
+    // The history still has no record of the call, and the status left with
+    // the phase: what is asked is the question's own name for it.
     mirror.status = None;
     let live = Live::new(&mirror, 2000);
-    assert!(text(lines(&live, 40)).contains("allow? call-1"));
+    let question = waiting(&mirror, "call-1", "outside workspace");
+    assert!(text(lines(&live, 40, Some(&question))).contains("allow? call-1"));
 
     // The question says where a command would run when a profile named
     // the shell; the shell of every default says nothing.
@@ -129,15 +145,14 @@ fn a_question_says_what_is_asked_and_why() {
             user("work"),
             call(shell, json!({"command": "drop it"})),
         ];
-        let mut named = super::common::mirror(records);
-        named.question = Some(Question {
-            call: "a".into(),
-            loads: Vec::new(),
-            why: "a rule".into(),
-        });
+        let named = super::common::mirror(records);
+        let question = waiting(&named, "a", "a rule");
         let live = Live::new(&named, 1000);
 
-        assert_eq!(text(lines(&live, 40)), format!("{asked}\na rule"));
+        assert_eq!(
+            text(lines(&live, 40, Some(&question))),
+            format!("{asked}\na rule")
+        );
     }
 }
 
@@ -196,7 +211,7 @@ fn a_status_call_label_does_not_repeat_the_transcript() {
     let tool = Live::new(&mirror, 1000);
 
     assert_eq!(tool.phase(2000).as_deref(), Some("tool"));
-    assert!(lines(&tool, 40).is_empty());
+    assert!(lines(&tool, 40, None).is_empty());
 }
 
 /// The full local end datetime is durable footer detail, including pre-epoch offsets.

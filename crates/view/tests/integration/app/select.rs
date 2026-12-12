@@ -894,6 +894,54 @@ fn a_drag_over_the_fault_in_the_borders_slot_copies_it() {
     );
 }
 
+/// A notice standing over the fault is the border's row and no fault: the row
+/// is named for what it says, so a drag that was holding the fault lets go of
+/// it rather than taking the notice's words as the fault's own.
+#[test]
+fn a_notice_over_the_fault_is_the_borders_row_and_holds_no_fault() {
+    use lh_session::protocol::WireError;
+
+    let mut app = following();
+    let fault = |summary: &str| WireError {
+        code: "Error".into(),
+        summary: summary.into(),
+        detail: None,
+    };
+    app.handle(
+        event(Event::Fault(fault("the provider answered with nothing"))),
+        0,
+    );
+
+    let start = only(&mut app, "fault");
+    let end = after(&mut app, "nothing");
+    assert!(down(&mut app, start, 0).is_empty());
+    assert!(moved(&mut app, end, 5).is_empty());
+
+    // What the client lost stands in the slot over the fault, the button
+    // still down: the row is the border's now, and the drag that held the
+    // fault holds nothing.
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 99,
+            error: fault("not done: something went wrong"),
+        }),
+        10,
+    );
+    let _ = app.screen(15);
+    let up = up(&mut app, end, 20);
+    assert!(
+        !up.iter().any(|intent| matches!(intent, Intent::Copy(_))),
+        "{up:?}"
+    );
+
+    // Read as the row it is now, the notice copies what it says.
+    let start = only(&mut app, "not done");
+    let end = after(&mut app, "wrong");
+    let copied = copy_of(drag(&mut app, start, end, 30)).expect("a copy");
+
+    assert_eq!(copied, "not done: something went wrong");
+}
+
 /// A drag from the fault up into the history reads the history first, the
 /// border after it: what stands under the history is read last.
 #[test]

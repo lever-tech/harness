@@ -998,3 +998,42 @@ fn a_fault_ends_the_turn_it_caught_as_failed() {
     assert!(effects.is_empty(), "a faulted machine takes no input");
     assert!(lh_session::fold::State::replay(&session.log).is_ok());
 }
+
+/// The log a fault left is one a fresh reader has nothing to add to: the turn
+/// it ended is closed in the log and what waited is given back, so the next
+/// owner of the session writes no second end.
+#[test]
+fn a_log_a_fault_left_recovers_to_nothing_more() {
+    let mut session = Session::new(auto());
+
+    session.prompt("run it");
+    session.reply(calls(&[("c1", "echo one")]));
+    session.prompt("after");
+
+    let stray = Message::tool("c9".into(), ToolResult::new(Status::Exited), "ok".into());
+    let effects = session.machine.handle(
+        Input::Ran {
+            call: "c1".into(),
+            ran: Ok(Box::new(stray)),
+        },
+        session.now(),
+    );
+    assert!(session.ended(effects).is_some(), "the machine faulted");
+
+    // Read again by whoever comes next: the turn's end and the withdrawal are
+    // both in it, so `recover` has nothing of its own to say.
+    let mut reader = Session::resumed(auto(), session.log.clone());
+    let written = reader.log.len();
+    let effects = reader.machine.recover(reader.now());
+    assert_eq!(effects.len(), 0, "recover asked for nothing");
+    assert_eq!(reader.log.len(), written, "recover wrote no record");
+
+    let ends = |log: &[Record]| {
+        log.iter()
+            .filter(|record| matches!(record, Record::Done(_)))
+            .count()
+    };
+
+    assert_eq!(ends(&reader.log), 1, "one end, and no second");
+    assert!(reader.machine.state().queue().is_empty(), "and none waits");
+}
