@@ -46,6 +46,11 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      `node --test crates/web/tests/drafts.test.mjs`.
    - `markdown.mjs`: the DOM for `lh_markdown` tokens, over an allow-list of
      tags.
+   - `views/marks.mjs`: what a query marks in a word — the ranges of it that
+     answer what was typed, case folded and joined where they meet — and the
+     nodes those ranges are drawn as, a `match` span each. One walk decides
+     the palette's rows and the `@`-mentions' alike. Tested by
+     `node --test docs/kit/web/palette.test.mjs`.
    - `icons.mjs`: 14px monochrome icons, 1.5px strokes, square caps, miter
      joins.
    - `views/sidebar.mjs`: the head, the `new session` row, the sessions as a

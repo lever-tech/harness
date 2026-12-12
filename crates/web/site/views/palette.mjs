@@ -2,6 +2,7 @@
 // filter that narrows them, the best match nearest the filter. The draft is
 // hidden while it is open and is there again, as it was, when it closes.
 
+import { answers, painted } from './marks.mjs';
 import { NARROW, STATE_WORDS, setText } from './sidebar.mjs';
 
 /**
@@ -661,15 +662,23 @@ export class PaletteView {
     this.handlers.onRunCommand(name, arg);
   }
 
-  /** The rows the filter leaves, in their own order. */
+  /** The rows the filter leaves, in their own order, each with what of it
+   *  answers the query. */
   filtered() {
     const query = this.dom.paletteQuery.value.trim().toLowerCase();
 
     if (query === '') return this.rows();
 
-    return this.rows().filter((row) =>
-      [row.name, row.now, row.about].join(' ').toLowerCase().includes(query),
-    );
+    const left = [];
+
+    for (const row of this.rows()) {
+      const [name, now, about] = answers([row.name, row.now, row.about], query);
+
+      if (name.length + now.length + about.length === 0) continue;
+      left.push({ ...row, hit: { name, now, about } });
+    }
+
+    return left;
   }
 
   /**
@@ -681,7 +690,10 @@ export class PaletteView {
 
     this.items = this.filtered();
 
-    const key = this.items.map((row) => `${row.name}\u0000${row.now}\u0000${row.about}\u0000${row.state}`).join('\u0001');
+    // What the rows say now includes what of them answers the query: a query
+    // that moves is a repaint, even where it leaves the same rows.
+    const said = this.items.map((row) => `${row.name}\u0000${row.now}\u0000${row.about}\u0000${row.state}`);
+    const key = [this.dom.paletteQuery.value.trim(), ...said].join('\u0001');
 
     // Streaming redraws the page many times a second: rows that say the same
     // keep their nodes, and the pointer over one stays over it.
@@ -736,11 +748,16 @@ export class PaletteView {
     // the row's own title, so a launcher line is read by resting on it.
     if (entry.about) li.title = entry.about;
 
-    for (const [cls, text] of [['name', entry.name], ['now', entry.now], ['about', entry.about], ['key', entry.key]]) {
+    for (const [cls, text, held] of [
+      ['name', entry.name, entry.hit?.name],
+      ['now', entry.now, entry.hit?.now],
+      ['about', entry.about, entry.hit?.about],
+      ['key', entry.key, undefined],
+    ]) {
       const span = document.createElement('span');
 
       span.className = cls;
-      span.textContent = text ?? '';
+      span.append(...painted(text ?? '', held ?? []));
       li.append(span);
     }
 
