@@ -15,11 +15,12 @@
 //! - `exit=N`, `clock=MS`: end there; move the test clock.
 //! - `close=FD,...`: close the descriptors named.
 //! - `stop`: write `bye` and end on TERM, move the clock a second, and stop.
-//! - `hang`, `spin`, `flood`: never end; busy; write forever.
-//! - `orphan=FILE`: leave a process that never ends behind, its PID in FILE,
-//!   and end at once.
-//! - `escape=FILE`: leave a process that never ends in a group of its own,
-//!   holding the output, its PID in FILE, and end at once.
+//! - `hang`: end after [`LIFETIME`]; `spin`, `flood`: never end; busy; write
+//!   forever.
+//! - `orphan=FILE`: leave a process that outlives the call behind, its PID in
+//!   FILE, and end at once.
+//! - `escape=FILE`: leave one in a group of its own, holding the output, its
+//!   PID in FILE, and end at once.
 //! - `large=OUT:ERR`: write both, in MiB, at once.
 //! - `wrap`: run the worker again with the words after it, a process
 //!   between lh and the command.
@@ -42,6 +43,10 @@ use std::{
 };
 
 pub const WORKER: &str = "--worker";
+/// How long a `hang` step stays: four times the bound every wait in a test has,
+/// so a call that must be timed out still is, and a process a killed run left
+/// behind still ends rather than sleeping for the life of the machine.
+const LIFETIME: Duration = Duration::from_secs(4 * lh_testkit::HANG.as_secs());
 
 pub fn run(words: &[String]) {
     let mut rest = words;
@@ -98,9 +103,7 @@ pub fn run(words: &[String]) {
             "clock" => clock(value),
             "close" => value.split(',').for_each(|fd| close(number(fd) as i32)),
             "stop" => stop(),
-            "hang" => loop {
-                thread::sleep(Duration::from_secs(3600));
-            },
+            "hang" => thread::sleep(LIFETIME),
             "spin" => loop {
                 std::hint::spin_loop();
             },

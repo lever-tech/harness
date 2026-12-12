@@ -317,6 +317,9 @@ fn a_process_that_left_the_group_keeps_the_call_exited() {
         &clock,
     );
     let pid: libc::pid_t = fs::read_to_string(&left).unwrap().parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(alive, "the process the command left, {pid}, was gone");
     // SAFETY: the PID file names the process this test left; it is ended.
     unsafe { libc::kill(pid, libc::SIGKILL) };
     let (result, text) = run.unwrap().report((None, 5), 7, None);
