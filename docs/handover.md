@@ -204,8 +204,9 @@ at nineteen twentieths in `fault`; below that in `muted`.
   widths in `crates/view/tests/integration/app/border.rs`), and the web's
   state carries no `limits` key and the same `meta` line
   (`crates/web/src/tests.rs`). A page with nothing arriving still drops a
-  spent window: `State.limits.due` carries the next reset on the page's own
-  clock, and `web.mjs` looks again there as it does at a warmth deadline.
+  spent window and turns a countdown that ran out: `State.due` carries the
+  earlier of the next reset and the cache part's own turn, on the page's own
+  clock, and `web.mjs` looks again there, in six-hour bounds.
 - Header names, checked offline and no further: the Codex client's strings
   (`codex-0.163.0`, `codex-0.172.0`) hold `-primary-used-percent`,
   `-secondary-used-percent`, `-primary-window-minutes`,
