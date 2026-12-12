@@ -292,6 +292,15 @@ impl Tree {
         self.whole() || self.alone()
     }
 
+    /// Whether the tree names no code at all. A distance tree that names none
+    /// is what a block that copies nothing writes: RFC 1951 §3.2.9, "one
+    /// distance code of zero bits means that there are no distance codes used
+    /// at all". zlib reads such a block and faults only on a distance that is
+    /// actually read, which `decode` does.
+    fn empty(&self) -> bool {
+        self.longest == 0
+    }
+
     fn decode(&self, bits: &mut Bits) -> Result<u16, &'static str> {
         let mut code = 0i32;
         let mut first = 0i32;
@@ -414,10 +423,12 @@ fn dynamic(bits: &mut Bits) -> Result<(Tree, Tree), &'static str> {
     }
 
     // zlib reads a code set that is not whole only where it is one code of
-    // one bit; anything else is a tree a stream could never have written.
+    // one bit, or no code at all where it is the distance tree; anything else
+    // is a tree a stream could never have written. A literal tree names the
+    // end of the block, so it is never empty.
     let literal = Tree::new(&lengths[..literals])?;
     let distance = Tree::new(&lengths[literals..])?;
-    if !literal.reads() || !distance.reads() {
+    if !literal.reads() || !(distance.reads() || distance.empty()) {
         return Err(CODES);
     }
 

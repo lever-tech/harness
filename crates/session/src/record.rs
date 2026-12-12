@@ -192,15 +192,27 @@ pub enum Standing {
     /// The retry without them was refused the same way: they were not the
     /// cause, so they go again.
     Refused,
+    /// The retry without them was never answered: the turn ended first, so
+    /// nothing says what the provider would have made of it. The files go
+    /// again, as they do after a refusal that was not theirs.
+    Unanswered,
 }
 
 impl Standing {
+    /// Whether the provider took a request it answered with `status` and
+    /// `error`: one notion of accepted, which both a file a request proves
+    /// and a withholding an attempt confirms are read by. A 2xx whose answer
+    /// then failed is no proof that the body was read.
+    pub fn took(error: Option<&str>, status: u16) -> bool {
+        error.is_none() && (200..300).contains(&status)
+    }
+
     /// How an attempt ended in `error` with `status`: whether it got past the
     /// refusal a withholding answers.
     pub fn of(error: Option<&str>, status: u16) -> Self {
         match error {
             Some(Error::PROVIDER_REJECTED) if status == 400 => Self::Refused,
-            None if (200..300).contains(&status) => Self::Accepted,
+            _ if Self::took(error, status) => Self::Accepted,
             _ => Self::Past,
         }
     }
@@ -296,6 +308,28 @@ mod tests {
         };
         assert_eq!(edit.entries[0], Entry::Keep(Source::record(3)));
         assert_eq!(edit.entries[1], Entry::Keep(Source { seq: 5, entry: 2 }));
+    }
+
+    #[test]
+    fn a_request_is_taken_by_an_answer_with_no_error_and_a_2xx_alone() {
+        assert!(Standing::took(None, 200) && Standing::took(None, 299));
+        assert!(!Standing::took(None, 400) && !Standing::took(None, 199));
+        // A reply that broke off after a 2xx was no answer the provider took.
+        assert!(!Standing::took(Some(Error::INCOMPLETE_RESPONSE), 200));
+        assert!(!Standing::took(Some(Error::CANCELLED), 200));
+
+        // The one notion, read the same way by what a file is proven by and
+        // by what a withholding is confirmed by.
+        assert_eq!(Standing::of(None, 200), Standing::Accepted);
+        assert_eq!(
+            Standing::of(Some(Error::INCOMPLETE_RESPONSE), 200),
+            Standing::Past
+        );
+        assert_eq!(
+            Standing::of(Some(Error::PROVIDER_REJECTED), 400),
+            Standing::Refused
+        );
+        assert_eq!(Standing::of(None, 400), Standing::Past);
     }
 
     #[test]

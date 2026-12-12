@@ -203,10 +203,11 @@ fn require(holds: bool) -> Result<()> {
     if holds { Ok(()) } else { Err(invalid()) }
 }
 
-/// Whether the provider took the request: whatever its answer then did, the
-/// body was one it read.
+/// Whether the provider took the request, as [`Standing::took`] reads an
+/// answer, of a purpose whose files the log names.
 fn accepted(attempt: &Attempt) -> bool {
-    (200..300).contains(&attempt.http_status) && attempt.purpose != Purpose::Summary
+    attempt.purpose != Purpose::Summary
+        && Standing::took(attempt.error.as_deref(), attempt.http_status)
 }
 
 fn message_tokens(message: &Message) -> u64 {
@@ -731,7 +732,11 @@ impl State {
 
             Record::Done(done) => {
                 self.done(seq, done)?;
-                self.pending = None;
+
+                // A turn that ended with a withholding waiting for the retry
+                // that answers it: nothing said the media was the cause, so
+                // the files go again, as they do when the retry is refused.
+                self.unanswered();
             }
         }
 
@@ -780,6 +785,31 @@ impl State {
 
         for digest in &digests {
             held.remove(digest);
+        }
+        if held.is_empty() {
+            self.withheld.remove(&provider);
+        }
+    }
+
+    /// Releases a withholding no attempt answered: the turn it was written in
+    /// ended first, so nothing says the media was the cause, and the files are
+    /// as unknown to the provider as they were before it.
+    fn unanswered(&mut self) {
+        let Some((provider, digests)) = self.pending.take() else {
+            return;
+        };
+        let Some(held) = self.withheld.get_mut(&provider) else {
+            return;
+        };
+
+        for digest in &digests {
+            let unconfirmed = held
+                .get(digest)
+                .is_some_and(|one| one.standing == Standing::Out);
+
+            if unconfirmed {
+                held.remove(digest);
+            }
         }
         if held.is_empty() {
             self.withheld.remove(&provider);

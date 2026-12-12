@@ -746,6 +746,19 @@ mod tests {
     }
 
     /// A PNG of `width` by `height` whose IHDR holds `fields` and whose image
+    /// data is the zlib `stream` it is given.
+    fn shaped_stream(width: u32, height: u32, fields: [u8; 5], stream: &[u8]) -> Vec<u8> {
+        let header = [&width.to_be_bytes()[..], &height.to_be_bytes(), &fields].concat();
+        [
+            &b"\x89PNG\r\n\x1a\n"[..],
+            &chunk(b"IHDR", &header),
+            &chunk(b"IDAT", stream),
+            &chunk(b"IEND", b""),
+        ]
+        .concat()
+    }
+
+    /// A PNG of `width` by `height` whose IHDR holds `fields` and whose image
     /// data is `image` deflated: whole but for what a test breaks.
     fn shaped(width: u32, height: u32, fields: [u8; 5], image: &[u8]) -> Vec<u8> {
         let header = [&width.to_be_bytes()[..], &height.to_be_bytes(), &fields].concat();
@@ -1068,6 +1081,55 @@ mod tests {
         alone[0] = 1;
         let w = dynamic((257, 1), &alone, |_| {});
         assert_eq!(read(&stream(&w, b""), 0).unwrap_err(), inflate::CODES);
+    }
+
+    #[test]
+    fn a_block_that_copies_nothing_names_no_distance_code() {
+        // A block that copies nothing writes a distance tree of no code at
+        // all, which zlib reads: RFC 1951 §3.2.9, "one distance code of zero
+        // bits means that there are no distance codes used at all". One row
+        // of one greyscale pixel: the filter, and the pixel.
+        let mut lengths = [0u8; 258];
+        lengths[0] = 2;
+        lengths[65] = 2;
+        lengths[256] = 1;
+        let mut tree = [0u8; 19];
+        tree[0] = 1;
+        tree[1] = 2;
+        tree[2] = 2;
+
+        let w = dynamic((257, 1), &tree, |w| {
+            write(w, &tree, &lengths);
+            let literal = codes(&lengths[..257]);
+            for symbol in [0usize, 65, 256] {
+                let (code, bits) = literal[symbol];
+                w.code(code, bits);
+            }
+        });
+        let row = [0u8, 65];
+        let image = stream(&w, &row);
+
+        assert_eq!(read(&image, 2).unwrap().0, row);
+        // A whole file of it is one any decoder reads, so this one does too.
+        let png = shaped_stream(1, 1, [8, 0, 0, 0, 0], &image);
+        let media = detect(&png, &KINDS, "stdout").unwrap();
+        assert_eq!((media.kind, media.width, media.height), (Kind::Png, 1, 1));
+
+        // A distance read from a tree of none is refused, as zlib refuses it:
+        // the block copies three bytes and names no distance to copy from.
+        let mut lengths = [0u8; 259];
+        lengths[256] = 1;
+        lengths[257] = 1;
+        let mut tree = [0u8; 19];
+        tree[0] = 1;
+        tree[1] = 1;
+        let w = dynamic((258, 1), &tree, |w| {
+            write(w, &tree, &lengths);
+            let literal = codes(&lengths[..258]);
+            let (code, bits) = literal[257];
+            w.code(code, bits);
+        });
+        assert_eq!(read(&stream(&w, b""), 3).unwrap_err(), inflate::CODES);
     }
 
     #[test]

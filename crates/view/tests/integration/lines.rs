@@ -39,7 +39,8 @@ fn picture() -> serde_json::Value {
     })
 }
 
-/// A file a provider refused says so in one row, and what it said below it.
+/// A file a provider refused says so in one row, and what it said below it:
+/// the retry that left it out is out, and nothing answers it yet.
 #[test]
 fn withheld() {
     let mirror = mirror(vec![
@@ -49,7 +50,6 @@ fn withheld() {
             "files": [picture()],
             "detail": "ProviderRejected · status 400 · invalid PNG image",
         }),
-        done(1),
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
@@ -124,6 +124,35 @@ fn sent_again() {
 }
 
 /// Prompts keep their words, with no decoration, and answers use markdown spans.
+/// The turn ended before the retry was answered, so nothing says the
+/// provider would have refused it: the file goes again, and no attempt is
+/// blamed for it.
+#[test]
+fn sent_again_when_the_turn_ended_first() {
+    let mirror = mirror(vec![
+        started(1),
+        json!({
+            "type": "withheld",
+            "files": [picture()],
+            "detail": "ProviderRejected · status 400 · invalid PNG image",
+        }),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let id = node(1, Part::Withheld);
+
+    assert_eq!(
+        lines.statement(&id),
+        "sent again · render.png, image/png 480x300, 1 KiB"
+    );
+    assert_eq!(
+        lines.detail(&id),
+        "the request that carried it was refused (400), and the retry without it was \
+         never answered: ProviderRejected · status 400 · invalid PNG image"
+    );
+}
+
 #[test]
 fn user_and_answer() {
     let mirror = mirror(vec![
