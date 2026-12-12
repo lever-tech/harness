@@ -17,8 +17,13 @@
 //! list that reads the other way, as the chat does: its first row at the
 //! top, and the row the conversation is in against the query.
 use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
-use lh_front::{Line, keys::Key, line::Style, width::columns};
-use std::collections::BTreeSet;
+use lh_front::{
+    Line,
+    keys::Key,
+    line::{Style, safe},
+    width::columns,
+};
+use std::{collections::BTreeSet, ops::Range};
 
 /// Which way a list reads from its query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,16 +66,120 @@ impl<T> Item<T> {
         self
     }
 
-    /// Its three texts as one, whatever their case.
-    fn text(&self) -> String {
-        format!("{} {} {}", self.name, self.about, self.aside).to_lowercase()
+    /// What of its three texts answers `words`, which are in lower case, or
+    /// `None` when one of them is in none of the three: the item is not a
+    /// row. The walk that says it is listed is the one that says what of it
+    /// is painted.
+    fn matches(&self, words: &[&str]) -> Option<Matches> {
+        Matches::of(
+            [
+                Folded::of(&self.name),
+                Folded::of(&self.about),
+                Folded::of(&self.aside),
+            ],
+            words,
+        )
+    }
+}
+
+/// What a row answers of the query: for each text it draws, the byte ranges of
+/// it that hold a word, in the order typed and merged where they meet. A text
+/// the query does not touch has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Matches {
+    name: Vec<Range<usize>>,
+    about: Vec<Range<usize>>,
+    aside: Vec<Range<usize>>,
+}
+
+impl Matches {
+    /// The ranges of `folded`, one text of a row each, that hold a word of
+    /// `words`: `None` where a word holds in none of them.
+    fn of(folded: [Folded; 3], words: &[&str]) -> Option<Self> {
+        let mut matches = Self::default();
+
+        for word in words {
+            let mut heard = false;
+
+            for (folded, held) in
+                (folded.iter()).zip([&mut matches.name, &mut matches.about, &mut matches.aside])
+            {
+                for range in folded.find(word) {
+                    held.push(range);
+                    heard = true;
+                }
+            }
+
+            if !heard {
+                return None;
+            }
+        }
+
+        matches.name = merged(matches.name);
+        matches.about = merged(matches.about);
+        matches.aside = merged(matches.aside);
+        Some(matches)
+    }
+}
+
+/// `ranges` in the order they were found, joined where one meets the next: a
+/// word typed over another is one stretch of paint, never two.
+fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| (range.start, range.end));
+
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
     }
 
-    /// It holds every one of `words`, which are in lower case.
-    pub fn holds(&self, words: &[&str]) -> bool {
-        let text = self.text();
+    merged
+}
 
-        words.iter().all(|word| text.contains(word))
+/// A text in lower case, and where each of its characters stood in the text
+/// it was read from: what a match of the folded text needs to paint the
+/// original, whatever its case, and whatever characters case folding made of
+/// it.
+struct Folded {
+    text: String,
+    /// For each byte of `text`, the bytes of the text read that its character
+    /// covers.
+    at: Vec<Range<usize>>,
+}
+
+impl Folded {
+    fn of(text: &str) -> Self {
+        let mut at = Vec::with_capacity(text.len());
+
+        // A character's own lower case says how much of the folded text it
+        // takes. The whole text is folded whole all the same, since a
+        // character's lower case may turn on the one beside it — a Greek sigma
+        // is a final one at the end of a word — and the two agree in length.
+        for (start, ch) in text.char_indices() {
+            let held = start..start + ch.len_utf8();
+            let to = at.len() + (ch.to_lowercase()).map(char::len_utf8).sum::<usize>();
+
+            at.resize(to, held);
+        }
+
+        let lower = text.to_lowercase();
+        debug_assert_eq!(at.len(), lower.len());
+
+        Self { text: lower, at }
+    }
+
+    /// Where `word`, which is in lower case, stands in this text: the whole of
+    /// each character it is found in, so that a word holding half of one
+    /// paints all of it.
+    fn find<'a>(&'a self, word: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        (self.text.match_indices(word)).map(|(at, found)| {
+            let first = self.at[at].start;
+            let last = (self.at[at + found.len() - 1]).end;
+
+            first..last
+        })
     }
 }
 
@@ -92,6 +201,9 @@ pub struct Menu<T> {
     /// The items the query leaves, in the order shown, with what stands
     /// beneath a closed one left out while the list shows the tree.
     left: Vec<usize>,
+    /// What each item answers of the query, by its place in `items`: the
+    /// ranges the row paints in the match style.
+    matches: Vec<Matches>,
     /// The chosen one's place in `left`.
     at: usize,
     /// The first of `left` on screen.
@@ -125,6 +237,7 @@ impl<T> Menu<T> {
             query: Composer::single_line(),
             items,
             left: Vec::new(),
+            matches: Vec::new(),
             at: 0,
             top: 0,
             shown: 0,
@@ -529,18 +642,22 @@ impl<T> Menu<T> {
     /// query; the order is otherwise the one given, above them. Nothing
     /// typed lists the tree as it stands, every branch closed. Either way the
     /// cursor opens on the row against the query, unless the surface named
-    /// the item it opens on.
+    /// the item it opens on. What each row answers of the query is kept with
+    /// it, for the row to paint.
     fn filter(&mut self) {
         let query = self.query.text().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
         let first = words.first().copied().unwrap_or_default();
 
         let (mut begins, mut holds) = (Vec::new(), Vec::new());
+        self.matches = vec![Matches::default(); self.items.len()];
 
         for (index, item) in self.items.iter().enumerate() {
-            if !item.holds(&words) {
+            let Some(matches) = item.matches(&words) else {
                 continue;
-            }
+            };
+
+            self.matches[index] = matches;
             match item.name.to_lowercase().starts_with(first) {
                 true => begins.push(index),
                 false => holds.push(index),
@@ -716,10 +833,12 @@ impl<T> Menu<T> {
         lines.extend(shown.map(|(at, index)| {
             let item = &self.items[*index];
             let gutter = self.gutter(*index, width, tree);
+            let mark = self.mark(*index, gutter);
 
             row(
                 item,
-                &self.mark(*index, gutter),
+                &self.matches[*index],
+                &mark,
                 at == self.at,
                 names,
                 width,
@@ -736,31 +855,42 @@ impl<T> Menu<T> {
     }
 }
 
-/// The name, what it is, and at the right edge its aside. The aside
-/// gives way if too little of the description would remain. The chosen
-/// item's selection spans the whole width.
-fn row<T>(item: &Item<T>, mark: &str, chosen: bool, names: usize, width: usize) -> Line {
+/// The name, what it is, and at the right edge its aside, each painted with
+/// what of it answers the query. The aside gives way if too little of the
+/// description would remain. The chosen item's selection spans the whole
+/// width, and the match keeps showing on it.
+fn row<T>(
+    item: &Item<T>,
+    matches: &Matches,
+    mark: &str,
+    chosen: bool,
+    names: usize,
+    width: usize,
+) -> Line {
     let style = |style| if chosen { Style::Selection } else { style };
 
     // A name is one line, whatever it was taken from.
     let name = item.name.lines().next().unwrap_or_default();
-    let mut line = Line::new(style(Style::Muted), mark).on(chosen.then_some(Style::Selection));
-    line.spans.extend(Line::new(style(Style::Text), name).spans);
+    let mut line = painted(
+        Line::new(style(Style::Muted), mark).on(chosen.then_some(Style::Selection)),
+        name,
+        &matches.name,
+        style(Style::Text),
+    );
 
     // The column the about begins in.
     let mut begins = columns(&line.text());
 
     if !item.about.is_empty() {
         let gap = names.saturating_sub(begins) + 2;
-        let about = format!("{}{}", " ".repeat(gap), item.about);
 
         begins += gap;
-        line.spans
-            .extend(Line::new(style(Style::Muted), &about).spans);
+        line = line.and(style(Style::Muted), " ".repeat(gap));
+        line = painted(line, &item.about, &matches.about, style(Style::Muted));
     }
 
-    let aside = Line::new(style(Style::Muted), &item.aside);
-    let (taken, wanted) = (columns(&line.text()), columns(&aside.text()));
+    // What the aside takes at the right edge, escaped as it is drawn.
+    let (taken, wanted) = (columns(&line.text()), columns(&safe(&item.aside)));
 
     // What the line has for the name and the about, beside the aside.
     let beside = width.saturating_sub(wanted + 2);
@@ -774,7 +904,36 @@ fn row<T>(item: &Item<T>, mark: &str, chosen: bool, names: usize, width: usize) 
 
     let gap = " ".repeat(width - columns(&line.text()) - wanted);
     line = line.and(style(Style::Muted), gap);
-    line.spans.extend(aside.spans);
+    painted(line, &item.aside, &matches.aside, style(Style::Muted))
+}
+
+/// `line` with `text` after it at `style`, the ranges of `text` that answer
+/// the query in the match style: each of them, and what stands between them.
+/// A range past the text drawn paints nothing: a name is its first line,
+/// while the query searches all of it.
+fn painted(mut line: Line, text: &str, matched: &[Range<usize>], style: Style) -> Line {
+    let mut at = 0;
+
+    for range in matched {
+        let (start, end) = (
+            range.start.max(at).min(text.len()),
+            range.end.min(text.len()),
+        );
+
+        if at < start {
+            line = line.and(style, safe(&text[at..start]));
+        }
+        if start < end {
+            line = line.and(Style::Match, safe(&text[start..end]));
+        }
+
+        at = at.max(end);
+    }
+
+    if at < text.len() {
+        line = line.and(style, safe(&text[at..]));
+    }
+
     line
 }
 
@@ -794,6 +953,57 @@ fn cut(line: Line, width: usize, style: Style) -> Line {
 mod tests {
     use super::*;
     use lh_front::keys::Code;
+
+    /// A text folded is the lower case of it, character for character: what
+    /// the matcher reads is what the one string it used to read was.
+    #[test]
+    fn a_text_folded_is_the_lower_case_of_it() {
+        for text in [
+            "model settings",
+            "İstanbul",
+            "ΑΣ ΣΟΦΟΣ",
+            "ǅungla",
+            "ẞ",
+            "Ō模型",
+        ] {
+            assert_eq!(Folded::of(text).text, text.to_lowercase(), "{text}");
+        }
+    }
+
+    /// An item is kept exactly as the three of its texts read as one string
+    /// kept it: the ranges say what of it answered, never whether it did.
+    #[test]
+    fn an_item_is_kept_exactly_as_its_three_texts_as_one_were() {
+        let items = [
+            ("model settings", "the effort", "ctrl+m"),
+            ("İstanbul", "", ""),
+            ("模型", "a b", ""),
+            ("ΑΣ", "", ""),
+            ("", "", "ctrl+c"),
+        ];
+        let queries = [
+            "mo se", "MO", "i", "İ", "型", "effort", "m", "zz", "", "ctrl", "b a", "ς", "σ",
+        ];
+
+        for (name, about, aside) in items {
+            let item = Item {
+                name: name.into(),
+                about: about.into(),
+                aside: aside.into(),
+                depth: 0,
+                value: (),
+            };
+            let text = format!("{name} {about} {aside}").to_lowercase();
+
+            for query in queries {
+                let lower = query.to_lowercase();
+                let words: Vec<&str> = lower.split_whitespace().collect();
+                let held = words.iter().all(|word| text.contains(word));
+
+                assert_eq!(item.matches(&words).is_some(), held, "{name} / {query}");
+            }
+        }
+    }
 
     #[test]
     fn clicking_single_line_and_multiline_menu_queries_moves_the_caret() {

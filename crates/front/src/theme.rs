@@ -157,6 +157,19 @@ impl Default for Theme {
                 ..plain
             },
         );
+        // What answers the query in a menu row: marked rather than colored, so
+        // that it reads on a terminal of any theme and on a terminal shown no
+        // color at all. It names no color of its own, so the ink of the row it
+        // stands in runs through it, and no background: the row's ground, the
+        // selection's under the cursor, runs under it.
+        theme.set(
+            Style::Match,
+            Look {
+                bold: true,
+                underline: true,
+                ..plain
+            },
+        );
         // The shine of work still going: a header's words left dim, an edge
         // either side of a crown at full brightness. Bright black through
         // white to bright white is in every terminal's first sixteen, and a
