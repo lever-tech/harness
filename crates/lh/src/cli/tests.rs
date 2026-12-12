@@ -905,3 +905,94 @@ fn help_exact_rejects_bogus_args_and_prompt_keeps_help_flags_as_text() {
         assert!(text.contains("lh run"), "{argv:?}: {text}");
     }
 }
+
+/// What a client says past the terminal it gave back: the command that opens
+/// the session it was showing again, with the flags needed to reach that same
+/// session where they are not the ones lh finds by itself. The values are the
+/// shell's words, so a directory and a command with spaces in them are one
+/// each.
+#[test]
+fn a_client_leaves_the_command_that_opens_its_session_again() {
+    let line = |words: &[&str], session: &str| {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        let invocation = parse(&words).unwrap();
+
+        attach::reopen(&invocation, session)
+    };
+
+    // Nothing but the session, where lh finds the owner and the files itself.
+    assert_eq!(
+        line(&["--session", "q58kg9cs"], "q58kg9cs").as_deref(),
+        Some("lh --session q58kg9cs")
+    );
+
+    // A state directory and a configuration that are elsewhere are said with
+    // it, quoted, in the order the usage line gives them.
+    assert_eq!(
+        line(
+            &[
+                "--state-dir",
+                "/tmp/my state",
+                "--config",
+                "/tmp/my config.json",
+                "--session",
+                "q58kg9cs"
+            ],
+            "q58kg9cs"
+        )
+        .as_deref(),
+        Some("lh --config '/tmp/my config.json' --state-dir '/tmp/my state' --session q58kg9cs")
+    );
+
+    // A far owner is the command it was reached through, however many words
+    // that command has.
+    assert_eq!(
+        line(
+            &["--host", "ssh h lh pipe", "--session", "q58kg9cs"],
+            "q58kg9cs"
+        )
+        .as_deref(),
+        Some("lh --host 'ssh h lh pipe' --session q58kg9cs")
+    );
+
+    // The directory the session on the screen was opened in, and not the one
+    // the client was asked with: a session opened from the roster is its own.
+    assert_eq!(
+        line(&["--session", "q58kg9cs"], "other/child").as_deref(),
+        Some("lh --session other/child")
+    );
+
+    // A session that was never made is no session a command opens.
+    assert_eq!(line(&["--state-dir", "/tmp/state"], ""), None);
+}
+
+/// A flag whose value is the one lh would find by itself says nothing: the
+/// command is the same without it.
+#[test]
+fn a_flag_at_its_default_is_left_out_of_the_line() {
+    let line = |words: &[String]| {
+        let invocation = parse(words).unwrap();
+
+        attach::reopen(&invocation, "q58kg9cs")
+    };
+
+    if let Ok(root) = lh_host::config::state_root() {
+        let dir = root.to_string_lossy().into_owned();
+        let words: Vec<String> = ["--state-dir", dir.as_str(), "--session", "q58kg9cs"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        assert_eq!(line(&words).as_deref(), Some("lh --session q58kg9cs"));
+    }
+
+    if let Ok(paths) = lh_host::config::Paths::discover() {
+        let file = paths.config.to_string_lossy().into_owned();
+        let words: Vec<String> = ["--config", file.as_str(), "--session", "q58kg9cs"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        assert_eq!(line(&words).as_deref(), Some("lh --session q58kg9cs"));
+    }
+}

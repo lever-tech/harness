@@ -9,11 +9,14 @@ use super::{
     resolve::{self, Wanted},
     setup,
 };
-use lh_core::error::{Error, Fact, Result};
+use lh_core::{
+    error::{Error, Fact, Result},
+    text::shell_word,
+};
 use lh_daemon::client::Connection;
 use lh_host::{
     clock::Clock,
-    config::{Config, Looks},
+    config::{Config, Looks, Paths},
 };
 use lh_session::protocol::{Down, Event, UPLOAD_LIMIT, Up};
 use lh_terminal::{Input, Terminal};
@@ -538,6 +541,7 @@ fn open(
                     // owner says whether it kept it.
                     Intent::Quit => {
                         return leave(
+                            invocation,
                             &mut terminal,
                             &mut app,
                             &Clock::default(),
@@ -601,6 +605,7 @@ fn open(
             // on once it is.
             Err(error) if error.name() == "TerminalInterrupted" => {
                 return leave(
+                    invocation,
                     &mut terminal,
                     &mut app,
                     &Clock::default(),
@@ -661,6 +666,7 @@ fn open(
 /// the full screen holds the terminal is a notice nobody sees — and a signal
 /// that ended the loop goes on after all of it.
 fn leave(
+    invocation: &Invocation<'_>,
     terminal: &mut Terminal,
     app: &mut App,
     clock: &Clock,
@@ -680,8 +686,73 @@ fn leave(
         Kept::Unsent => eprintln!("lh: {draft} could not be sent: there is no owner to keep it"),
     }
 
+    // The screen is the person's again: one line says how to come back to the
+    // session it showed, said after what became of the drafts and before a
+    // signal that ended the loop goes on.
+    if let Some(again) = reopen(invocation, app.session()) {
+        let mut out = std::io::stdout();
+
+        let _ = writeln!(out, "{again}");
+        let _ = out.flush();
+    }
+
     terminal.end();
     Ok(0)
+}
+
+/// The command that opens the session this client showed again, at the place
+/// it was reached at: the flags it was given that a later command needs.
+/// Nothing where the screen held no session: a client that never made one has
+/// none to name, and a command that opens nothing is one a person retries.
+pub(super) fn reopen(invocation: &Invocation<'_>, session: &str) -> Option<String> {
+    if session.is_empty() {
+        return None;
+    }
+
+    let mut words = vec!["lh".to_owned()];
+    words.extend(config_flag(invocation));
+    words.extend(state_flag(invocation));
+    words.extend(host_flag(invocation));
+    words.push("--session".to_owned());
+    words.push(shell_word(session));
+
+    Some(words.join(" "))
+}
+
+/// `--config FILE` for the file this client read, where that is not the one lh
+/// finds by itself: a file that is the default says nothing a command needs.
+/// A file whose place is unknown is said rather than dropped.
+fn config_flag(invocation: &Invocation<'_>) -> Option<String> {
+    let given = invocation.get("config")?;
+    let flag = format!("--config {}", shell_word(given));
+    let Ok(read) = super::config_path(invocation) else {
+        return Some(flag);
+    };
+
+    match Paths::discover().ok().map(|paths| paths.config) {
+        Some(found) if found == read => None,
+        _ => Some(flag),
+    }
+}
+
+/// `--state-dir DIR` for the directory this client's owner keeps its state in,
+/// where that is not the one lh finds by itself.
+fn state_flag(invocation: &Invocation<'_>) -> Option<String> {
+    let given = invocation.get("state-dir")?;
+    let found = lh_host::config::state_root().ok();
+
+    match found {
+        Some(found) if found == Path::new(given) => None,
+        _ => Some(format!("--state-dir {}", shell_word(given))),
+    }
+}
+
+/// `--host COMMAND` for the owner a far client reached, quoted whole: it is
+/// one word of this line, however many of a shell's it is.
+fn host_flag(invocation: &Invocation<'_>) -> Option<String> {
+    let command = invocation.get("host")?;
+
+    Some(format!("--host {}", shell_word(command)))
 }
 
 /// What became of the drafts a client sent on its way out.
