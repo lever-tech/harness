@@ -166,27 +166,12 @@ fn each_wire_executes_and_continues_with_recorded_output() {
         assert_eq!(read(dir, "counter"), b"xy");
     }
 }
-/// A synthetic 1x1 PNG, with chunks the reader skips.
-fn png() -> Vec<u8> {
-    let chunk = |kind: &[u8], data: &[u8]| {
-        [&(data.len() as u32).to_be_bytes()[..], kind, data, &[0; 4]].concat()
-    };
-    let header = chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
-    [
-        &b"\x89PNG\r\n\x1a\n"[..],
-        &header,
-        &chunk(b"IDAT", b"x"),
-        &chunk(b"IEND", b""),
-    ]
-    .concat()
-}
-
 /// Each request repeats the one before and only appends, across restarts too,
 /// so prefix caches keep hitting. Equal values encode to equal bytes: object
 /// keys are sorted.
 #[test]
 fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
-    let png = png();
+    let png = lh_testkit::png();
     for wire in WIRES {
         let calls = json!([
             view(0, "call-1", "sh -c 'cat shot.png; printf noise >&2'"),
@@ -217,8 +202,8 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         crate::command::stop(dir);
         lh_testkit::succeeded(&run(dir, "again"));
         let output = run(dir, "too big");
-        let fix = "the conversation holds 1 file(s), 58 bytes";
-        assert!(stderr(&output).contains(fix), "{}", stderr(&output));
+        let fix = format!("the conversation holds 1 file(s), {} bytes", png.len());
+        assert!(stderr(&output).contains(fix.as_str()), "{}", stderr(&output));
         let requests = peer.finish();
         assert_eq!(requests.len(), 4);
         assert_prefix_stable(wire, &requests);
@@ -234,14 +219,14 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
             _ => (&body["input"], &body["input"][5]["output"]),
         };
         assert!(viewed.to_string().contains(url), "{input}");
-        let label = "attached: image/png 1x1, 58 bytes\\n[stderr]\\nnoise";
-        assert!(input.to_string().contains(label), "{input}");
+        let label = format!("attached: image/png 1x1, {} bytes\\n[stderr]\\nnoise", png.len());
+        assert!(input.to_string().contains(label.as_str()), "{input}");
         // Changed or missing files stop the request before it is sent.
         let fails = |name: &str| {
             let output = run(dir, "once more");
             let (stdout, stderr) = (stdout(&output), stderr(&output));
             assert!(!output.status.success());
-            assert!(stderr.contains(name) && stderr.contains(fix), "{stderr}");
+            assert!(stderr.contains(name) && stderr.contains(fix.as_str()), "{stderr}");
             assert!(!stdout.contains("config changed:"), "{stdout}");
             assert!(!stderr.contains("config changed:"), "{stderr}");
             assert!(
@@ -271,7 +256,7 @@ fn a_view_call_without_a_file_says_why() {
             ],
             json!({"model":{"provider":{"wire":wire},"media":["image/jpeg"]}}),
         );
-        fs::write(tmp.path().join("shot.png"), png()).unwrap();
+        fs::write(tmp.path().join("shot.png"), lh_testkit::png()).unwrap();
         lh_testkit::succeeded(&run(tmp.path(), "look"));
         let sent = body(&peer.finish()[1]).to_string();
         let refused = r#"no file attached: stdout is not JPEG: convert it; it starts \"usage: x\""#;
@@ -319,7 +304,7 @@ fn a_view_of_a_loaded_value_needs_no_command() {
             ],
             json!({"model":{"provider":{"wire":wire},"media":["image/png"]}}),
         );
-        fs::write(tmp.path().join("shot.png"), png()).unwrap();
+        fs::write(tmp.path().join("shot.png"), lh_testkit::png()).unwrap();
         lh_testkit::succeeded(&run(tmp.path(), "look at a value"));
         let requests = peer.finish();
         let sent = body(&requests[1]).to_string();
