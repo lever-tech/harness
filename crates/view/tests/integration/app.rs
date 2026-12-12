@@ -1071,3 +1071,7 @@ mod grounds;
 
 /// Two keys make one command: the first waits on the border for the second.
 mod prefix;
+
+/// What the screen's motion asks of the clock: a wake for each time a row
+/// that moves paints something else, and none for a row that does not.
+mod motion;
