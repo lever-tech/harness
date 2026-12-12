@@ -86,6 +86,13 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/reveal.mjs"),
     ),
     (
+        // What the status slot says for a moment, and what stands once it is
+        // up.
+        "/notice.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/notice.mjs"),
+    ),
+    (
         "/views/sidebar.mjs",
         "text/javascript; charset=utf-8",
         include_bytes!("../../../../web/site/views/sidebar.mjs"),

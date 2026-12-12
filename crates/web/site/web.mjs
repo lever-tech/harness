@@ -4,6 +4,7 @@ import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Link } from './link.mjs';
 import { Objects, objectPath } from './objects.mjs';
 import { Bridge } from './bridge.mjs';
+import { Slot } from './notice.mjs';
 import { Visits, NEW_SESSION, giveBack, makeOpening } from './drafts.mjs';
 import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MAX } from './views/sidebar.mjs';
 import { TranscriptView } from './views/transcript.mjs';
@@ -179,6 +180,7 @@ const clientId = makeClientId();
 const link = Link.boot();
 const objects = new Objects({ request: link.request.bind(link), url: (path) => link.url(path) });
 const visits = new Visits(link.newDraftKey(location.pathname));
+const slot = new Slot();
 
 let bridge = null;
 let transport = null;
@@ -193,6 +195,7 @@ let seenTimer = 0;
 let retryAnchor = null;
 let retryTimer = 0;
 let dueTimer = 0;
+let noticeTimer = 0;
 let saveDraftTimer = 0;
 let draftSaveFailed = false;
 /** How long after the last edit what is typed is the owner's: the most a page
@@ -1437,6 +1440,7 @@ function apply(answer, sent) {
 
   syncRetry(next.retry);
   scheduleDueTick();
+  scheduleNoticeTick();
   schedule();
   syncSight(false);
 
@@ -1506,6 +1510,24 @@ function scheduleDueTick() {
     dueTimer = 0;
     if (state?.connection === 'online') syncSight(true);
   }, wait);
+}
+
+/* A notice stands for as long as the coordinator said it does, counted on this
+   page's own clock: the slot is emptied here, on a timer of the page's, and
+   nothing of the owner's is asked for that look. */
+function scheduleNoticeTick() {
+  clearTimeout(noticeTimer);
+  noticeTimer = 0;
+
+  const now = performance.now();
+  const standing = slot.said(state?.notice ?? null, now);
+
+  if (standing === null || !Number.isFinite(slot.until)) return;
+
+  noticeTimer = setTimeout(() => {
+    noticeTimer = 0;
+    schedule();
+  }, Math.max(0, slot.until - now));
 }
 
 function syncSight(force) {
@@ -1581,7 +1603,13 @@ function draw() {
 
   setText(dom.connection, word);
   setText(dom.navConnection, word);
-  setText(dom.notice, state?.notice ?? '');
+  // The slot's word while it stands, and nothing once it is up: the
+  // connection's own word and the stream's are what a person reads again.
+  const notice = slot.said(state?.notice ?? null, performance.now());
+  const severity = notice?.severity ?? '';
+
+  setText(dom.notice, notice?.text ?? '');
+  if ((dom.notice.dataset.severity ?? '') !== severity) dom.notice.dataset.severity = severity;
   setText(dom.transport, flash);
   // The engine's own words, for whoever asks what went wrong.
   if (dom.transport.title !== flashDetail) dom.transport.title = flashDetail;
