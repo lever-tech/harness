@@ -158,6 +158,14 @@ test('a spend is shown where it was counted, never rounded by the page', () => {
   }
 });
 
+test('a measured time reads in its two largest units past a minute', () => {
+  // Eleven minutes is minutes and seconds, and eleven hours is hours: the
+  // page never spends a smaller unit on a figure its parent would name.
+  const view = drawn(report({ summary: attempt({ ttft_p50_ms: 62_000, ttft_p95_ms: 39_632_000 }) }));
+
+  assert.ok(words(view.body).includes('1m 02s / 11h 00m'), words(view.body));
+});
+
 test('a spend with no price reads as none, not as zero', () => {
   const view = drawn(
     report({
