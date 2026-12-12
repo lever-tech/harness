@@ -1,4 +1,5 @@
-//! Pending consent and faults for the header, and phase for the border.
+//! The question that waits, for the panel over the draft, and the phase for
+//! the border.
 use super::{calls, format};
 use lh_core::{
     conversation::Call,
@@ -6,7 +7,7 @@ use lh_core::{
     value::{Kind as Shape, Load},
 };
 use lh_front::{Line, line::Style, width::columns};
-use lh_session::{client::Mirror, history::Called};
+use lh_session::client::Mirror;
 
 /// How much a fact matters where the rows are few: the first keeps its
 /// rows the longest.
@@ -14,22 +15,21 @@ use lh_session::{client::Mirror, history::Called};
 pub enum Weight {
     /// What waits on the person's answer.
     Asked,
-    /// What went wrong.
-    Wrong,
     /// What is good to know and can be done without.
     Aside,
 }
 
-/// What says a row above the history is the row it was.
+/// What says a row of the draft's border or of the panel over it is the row
+/// it was.
 ///
-/// A copy anchors to a name that a frame can say again: the fault is the
-/// session's fault, an approval is the call it names, and the prompt pinned
-/// above the history is a row of the history. A fact that comes or goes
-/// leaves every other fact's name alone, so a drag that began before it did
-/// still holds the text it took.
+/// A copy anchors to a name that a frame can say again: the fault is the one
+/// the border's slot says, an approval is the call it names, and the whole of
+/// it read is that call's too. A fact that comes or goes leaves every other
+/// fact's name alone, so a drag that began before it did still holds the text
+/// it took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Above {
-    /// The session's fault.
+pub enum Panel {
+    /// The fault the session says, in the draft's border.
     Fault,
     /// The headline of the approval that waits, by the call it names.
     Asked(u64),
@@ -37,11 +37,9 @@ pub enum Above {
     Why(u64),
     /// The whole of what waits, open in the review.
     Review(u64),
-    /// The prompt pinned above the history: one row of the history.
-    Pinned(crate::page::Key),
 }
 
-impl Above {
+impl Panel {
     /// The name of a call's headline.
     pub fn call(call: &str) -> Self {
         Self::Asked(named(call))
@@ -73,16 +71,16 @@ fn named(call: &str) -> u64 {
     name
 }
 
-/// One detail that should remain in sight even when history scrolls.
+/// One row's worth of what waits, which the history's scroll does not move.
 pub struct Fact {
     pub weight: Weight,
     /// What the fact is, and which one of it, so a copy of its rows holds them.
-    pub band: Above,
+    pub band: Panel,
     pub lines: Vec<Line>,
 }
 
 impl Fact {
-    pub fn new(weight: Weight, band: Above, lines: Vec<Line>) -> Self {
+    pub fn new(weight: Weight, band: Panel, lines: Vec<Line>) -> Self {
         Self {
             weight,
             band,
@@ -93,24 +91,29 @@ impl Fact {
 
 /// One waiting approval to display: either the shown session's own or a
 /// descendant agent's surfaced in its ancestor's queue.
-pub(crate) struct Waiting<'a> {
-    pub(crate) call_id: &'a str,
-    pub(crate) call: Option<&'a Call>,
-    pub(crate) why: &'a str,
-    pub(crate) loads: &'a [Load],
+pub struct Waiting<'a> {
+    /// The call the approval is about, as the session names it.
+    pub call_id: &'a str,
+    /// The call's record, where the history holds one: what it asks in the
+    /// tool's own words.
+    pub call: Option<&'a Call>,
+    /// Why it is asked.
+    pub why: &'a str,
+    /// The inputs it would be given.
+    pub loads: &'a [Load],
     /// Relative path beneath the shown session, or `None` for the shown
     /// session itself.
-    pub(crate) from: Option<&'a str>,
+    pub from: Option<&'a str>,
     /// Number of active (un-deferred) approvals in this queue; shown as
     /// `(1/N)` when greater than 1.
-    pub(crate) total: usize,
+    pub total: usize,
 }
 
 /// The facts in the rows they may have, in the order given. What must be
 /// read takes up to `most` rows, the heaviest first; an aside only what is
 /// then left of `calm`. A fact that loses rows ends in a mark, and
 /// one that must be read in their count.
-pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<(Above, Line)> {
+pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<(Panel, Line)> {
     let mut order: Vec<usize> = (0..facts.len()).collect();
     order.sort_by_key(|at| facts[*at].weight);
 
@@ -168,27 +171,9 @@ impl<'a> Live<'a> {
         Self { mirror, at_ms }
     }
 
-    /// Faults and questions that need their own rows at the top.
-    pub fn facts(&self, width: usize) -> Vec<Fact> {
-        let waiting = self.mirror.question.as_ref().map(|question| Waiting {
-            call_id: &question.call,
-            call: self
-                .mirror
-                .history()
-                .waiting(&question.call)
-                .map(Called::call),
-            why: &question.why,
-            loads: &question.loads,
-            from: None,
-            total: 1,
-        });
-
-        self.facts_with(width, waiting.as_ref())
-    }
-
-    /// Faults and the supplied waiting approval, if any.
-    pub(crate) fn facts_with(&self, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Fact> {
-        let mut facts: Vec<Fact> = self.fault(width).into_iter().collect();
+    /// The supplied waiting approval, if any: what is asked and why.
+    pub fn facts_with(&self, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Fact> {
+        let mut facts: Vec<Fact> = Vec::new();
         // One fact counts its own rows from zero: what another fact does
         // cannot move the name of this one.
         let mut fact = |band, weight, text: &str, style| {
@@ -226,13 +211,13 @@ impl<'a> Live<'a> {
             };
 
             fact(
-                Above::call(waiting.call_id),
+                Panel::call(waiting.call_id),
                 Weight::Asked,
                 &headline,
                 Style::Ask,
             );
             fact(
-                Above::why(waiting.call_id),
+                Panel::why(waiting.call_id),
                 Weight::Aside,
                 waiting.why,
                 Style::Muted,
@@ -240,15 +225,6 @@ impl<'a> Live<'a> {
         }
 
         facts
-    }
-
-    /// A fault is independent of the question being reviewed.
-    pub(crate) fn fault(&self, width: usize) -> Option<Fact> {
-        let fault = self.mirror.fault.as_ref()?;
-        let mut next = 0;
-        let lines = format::text(&format!("fault · {fault}"), Style::Fault, width, &mut next);
-
-        Some(Fact::new(Weight::Wrong, Above::Fault, lines))
     }
 
     /// The pieces of a waiting request in display order, each with its style.

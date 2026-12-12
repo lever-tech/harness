@@ -9,10 +9,10 @@
 //!
 //! A selection is anchored to text, never to the screen (see [`selection`]),
 //! so a streamed delta, a rewrap or an auto-scrolled page under the pointer
-//! never moves what the person is holding. The history, the text above it,
-//! the draft's border and the draft are one screen and one selection: a drag
-//! that begins in the history and ends in the draft takes both, in the order
-//! they are read.
+//! never moves what the person is holding. The history, the question's rows
+//! under it, the draft's border and the draft are one screen and one
+//! selection: a drag that begins in the history and ends in the draft takes
+//! both, in the order they are read.
 use super::{App, Intent};
 use crate::{
     command::{Action, Way},
@@ -45,14 +45,12 @@ pub(super) enum Target {
     /// A block row that draws no text of its own: a click acts on the block
     /// and a drag from it selects nothing.
     Block { key: page::Key, head: bool },
-    /// The prompt pinned above the history: a click shows it.
-    Sticky(page::Key),
     /// The draft's left badge: a click goes to the named row, or lists the
     /// sessions where it names none. Which control it is, and how wide the
     /// badge was, are read where the press lands, so a border that redraws
     /// under the button still acts on the badge that was pressed.
     Badge { of: Badge, width: usize },
-    /// A row a click does nothing on: a fact above the history, the draft's
+    /// A row a click does nothing on: a fact under the history, the draft's
     /// own rows, the border past its badge.
     Nothing,
 }
@@ -132,23 +130,18 @@ impl App {
         if self.view.rows == 0 {
             return (0, None);
         }
-        if row < self.top_rows {
-            return (0, Some(Way::Back));
-        }
-
-        let at = row - self.top_rows;
-        if at >= last {
+        if row >= last {
             return (last, Some(Way::On));
         }
 
-        (at, None)
+        (row, None)
     }
 
     /// The point of text at a surface cell, and the source it names.
     ///
-    /// A row above the history names its own text, the draft's border the one
-    /// row it says, a line of the draft the line it is, and a history row the
-    /// block and the half of it that row belongs to.
+    /// A row under the history names its own text — the question, the fault
+    /// the border says, the border's own row, a line of the draft — and a
+    /// history row the block and the half of it that row belongs to.
     fn place_at(
         &self,
         column: usize,
@@ -157,18 +150,13 @@ impl App {
         if row >= usize::from(self.height) {
             return None;
         }
-        if let Some((band, line)) = self.above.get(row) {
-            return named(line, *band, column);
-        }
         if row >= self.below_top {
             let (band, line) = self.below.get(row - self.below_top)?;
 
             return named(line, band, column);
         }
 
-        let at = row
-            .checked_sub(self.top_rows)
-            .filter(|at| *at < self.view.rows)?;
+        let at = row;
         let outline = &self.view.outline;
         let hit = outline.hit(column, at)?;
         let half = half(hit.part)?;
@@ -193,32 +181,13 @@ impl App {
         self.pointer.drag = None;
         self.pointer.due = None;
 
-        // The prompt pinned above the history is one row of it, and a click
-        // on it goes there.
-        if let Some((sticky_row, key)) = self.sticky_prompt
-            && row == sticky_row
-        {
-            self.pointer.press = Some(Press {
-                target: Target::Sticky(key),
-                cell: (column, row),
-                at: now_ms,
-                count,
-            });
-            self.arm(column, row, count);
-
-            return;
-        }
-
         // A press on a history row arms a selection. Whether it was a click,
         // a double click or a drag is not known until the button comes up.
-        if let Some(at) = row
-            .checked_sub(self.top_rows)
-            .filter(|at| *at < self.view.rows)
-        {
+        if row < self.view.rows {
             let placed = self.place_at(column, row);
             let target = match &placed {
                 Some((point, _)) => Target::Text(*point),
-                None => match self.view.outline.hit(column, at) {
+                None => match self.view.outline.hit(column, row) {
                     Some(hit) => Target::Block {
                         key: hit.key,
                         head: matches!(hit.part, Part::Head(_)),
@@ -274,19 +243,13 @@ impl App {
                 self.view.composer.click(row - self.editor_top, column);
             }
             self.arm(column, row, count);
-
-            return;
         }
+    }
 
-        // Above the history: a fact, a fault, or the prompt pinned there.
-        // Nothing acts at once; a drag takes the text it crosses.
-        self.pointer.press = Some(Press {
-            target: Target::Nothing,
-            cell: (column, row),
-            at: now_ms,
-            count,
-        });
-        self.arm(column, row, count);
+    /// Whether a surface row is one of the question's: the rows a fact stands
+    /// on over the draft, which are text to select while it waits.
+    pub(super) fn on_panel(&self, row: usize) -> bool {
+        row >= self.below_top && row < self.below_top + self.below.panel.len()
     }
 
     /// Arms the drag a press begins, from the text under it.
@@ -339,11 +302,11 @@ impl App {
         let (at, edge) = self.edge(row);
         let last = row + 1 == usize::from(self.height);
         let (point, edge) = match self.point_at(column, row) {
-            Some(point) if row >= self.top_rows && row < self.below_top => (Some(point), edge),
+            Some(point) if row < self.below_top => (Some(point), edge),
             Some(point) => (Some(point), None),
-            None if (last || row < self.top_rows) && !below => {
+            None if last && !below => {
                 let point = match at < self.view.rows {
-                    true => self.point_at(column, self.top_rows + at),
+                    true => self.point_at(column, at),
                     false => None,
                 };
 
@@ -407,7 +370,6 @@ impl App {
 
         self.pointer.drag = None;
         match press.target {
-            Target::Sticky(key) => self.view.outline.show(key),
             Target::Badge { .. } => (),
             Target::Text(point) => {
                 if let Band::History {
@@ -486,7 +448,7 @@ impl App {
             Way::On => self.view.rows.saturating_sub(1),
             Way::Back => 0,
         };
-        if let Some(point) = self.point_at(drag.column, self.top_rows + at)
+        if let Some(point) = self.point_at(drag.column, at)
             && let Some(drag) = &mut self.pointer.drag
         {
             drag.head = point;

@@ -69,12 +69,9 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     let before: Vec<_> = app.screen(0).lines.iter().map(Line::text).collect();
     point(&mut app, MouseKind::WheelUp, 10, 17);
     let after: Vec<_> = app.screen(0).lines.iter().map(Line::text).collect();
-    // `before[0]` is the sticky scrolled-over `prompt 3`; scrolling up 3 lines
-    // brings the real `prompt 3` onto row 0 and shifts history rows `before[1..14]`
-    // down to `after[3..16]`.
-    assert_eq!(before[0], "prompt 3");
-    assert_eq!(after[0], "prompt 3");
-    assert_eq!(&after[3..16], &before[1..14]);
+    // Three rows up over the draft: the history's rows are three rows
+    // higher, and one prompt on the screen is the one they answer.
+    assert_eq!(&after[3..16], &before[..13]);
     assert_eq!(app.focus(), Focus::Composer);
     point(&mut app, MouseKind::WheelDown, 10, 0);
     assert_eq!(text(&mut app), before.join("\n"));
