@@ -949,11 +949,6 @@ fn the_border_says_why_the_cache_is_cold() {
         assert_eq!(app.due(43 * 60_000), None);
     }
 
-    // A reason is a part of the right like any other: whole or not at all, and
-    // never cut into a word that says something else.
-    // A column the words cost, where the columns run short: the count beside
-    // the identity is the first thing the row gives up, and the part itself
-    // always goes whole.
     // A column the words cost, where the columns run short: the count beside
     // the identity is the first thing the row gives up, and the part itself
     // always goes whole. Each row here is one app's, laid once, so nothing
@@ -989,6 +984,8 @@ fn the_border_says_why_the_cache_is_cold() {
         "root $1.50 42k ─── fake m miss"
     );
 
+    // A reason is a part of the right like any other: whole or not at all, and
+    // never cut into a word that says something else.
     let miss = glance(Some(CacheOutcome::Unexplained));
     assert_eq!(
         at(&mut app, &miss, 44, 0),
