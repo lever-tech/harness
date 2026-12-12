@@ -5,11 +5,19 @@
 /// The cleanup a test writes runs for a test that returns and for one that
 /// panics, and for nothing else: a run given `SIGKILL`, an abort, an
 /// interrupt reaches no line of test code at all. So the kernel is told
-/// before the program runs — `PR_SET_PDEATHSIG` with `SIGKILL` — and a run
-/// that ends without reaching one line of test code still takes every process
-/// it started with it. The signal follows the thread that forked, which for a
-/// test is the thread libtest runs it on; a test that starts a program from a
-/// thread of its own keeps that thread for as long as the program is its.
+/// before the program runs — `PR_SET_PDEATHSIG` with `SIGKILL` — and the
+/// process spawned here ends with the test that spawned it, however that test
+/// ends. The signal follows the thread that forked, which for a test is the
+/// thread libtest runs it on; a test that starts a program from a thread of
+/// its own keeps that thread for as long as the program is its.
+///
+/// What that process starts is not covered: the signal is cleared by `fork`,
+/// so it is one bound deep. A process lh detaches for itself — the owner a
+/// client starts when no daemon is there, which `setsid`s to outlive the
+/// client, and the command of a turn — outlives the test on its own terms. So
+/// a test that needs an owner starts one here; the owner a test lets its own
+/// client start leaves when the test's temporary root goes, which it watches,
+/// and one a killed test leaves behind waits out its rest.
 ///
 /// `--test-threads=1` runs a test on the thread that started the run, so a
 /// panic there ends the test and not the thread: [`Child`]'s own end covers

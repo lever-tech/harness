@@ -135,10 +135,26 @@ fn ended(path: &Path, outcome: &str) -> usize {
         .count()
 }
 
-/// Whether the process `pid` is there to be signalled.
+/// Whether the process `pid` is there and still running: one a reaper has yet
+/// to wait for answers `kill` like any other, and nothing can signal it, so
+/// what waits for a process to be gone reads its state where the kernel keeps
+/// it. A system without `/proc` gives only the signal's own answer.
 fn alive(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 asks about a process and signals nothing.
-    unsafe { libc::kill(pid, 0) == 0 }
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    // `pid (comm) state ...`, and the name is the one field that may hold a
+    // space or a bracket: the state follows the last of them.
+    let after = stat.rsplit_once(')').map(|(_, after)| after);
+
+    !matches!(
+        after.and_then(|after| after.trim_start().chars().next()),
+        Some('Z')
+    )
 }
 
 /// The pid the shell at `path` wrote, once the file holds a whole one: the

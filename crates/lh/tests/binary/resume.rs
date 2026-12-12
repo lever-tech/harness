@@ -265,8 +265,24 @@ fn counted(path: &Path, kind: &str) -> usize {
         .count()
 }
 
-/// Ends the owner the run of `state` started: it is nobody's child here, so
-/// it is let go the way it goes when its rest is over.
+/// The owner these runs are clients of, started here: one lh starts for
+/// itself is detached from the client that started it, and is no child of
+/// this process, while one started here ends with the test. The state is the
+/// one these runs name.
+fn owned(root: &Path) -> crate::daemon::Owner {
+    let mut command = crate::lh(root);
+    command
+        .args(["daemon", "--state-dir"])
+        .arg(root.join("daemon"));
+    let (owner, connection) = crate::daemon::Owner::launch(root, command);
+    drop(connection);
+
+    owner
+}
+
+/// Ends the owner holding `state`, whichever started it, and waits until it
+/// has left: the test's own, or the one a run started when the test killed
+/// the owner it had.
 fn end(state: &Path) {
     let socket = state.join("daemon.sock");
     let Some(pid) = lh_testkit::runtime_pid(&socket) else {
@@ -286,6 +302,7 @@ fn a_lost_connection_mid_turn_comes_back_to_it() {
     let provider = Provider::start(vec![chat(None, "finished")]);
     settings(root.path(), &provider.url());
     let state = root.path().join("daemon");
+    let _owner = owned(root.path());
     let again = root.path().join("again");
     gate(&again);
     let host = way(root.path(), &state, &back(&state, &again));
@@ -317,6 +334,7 @@ fn a_turn_that_ended_while_away_is_reported_whole() {
     let provider = Provider::start(vec![chat(None, "finished")]);
     settings(root.path(), &provider.url());
     let state = root.path().join("daemon");
+    let _owner = owned(root.path());
     let again = root.path().join("again");
     gate(&again);
     let host = way(root.path(), &state, &back(&state, &again));
@@ -346,6 +364,7 @@ fn the_way_back_is_bounded() {
     let provider = Provider::start(vec![chat(None, "finished")]);
     settings(root.path(), &provider.url());
     let state = root.path().join("daemon");
+    let _owner = owned(root.path());
     let host = way(root.path(), &state, "exit 1");
     let client = started(root.path(), Some(&host));
 
@@ -405,6 +424,7 @@ fn a_completed_turn_whose_reader_left_keeps_its_code() {
     let provider = Provider::start(vec![chat(None, "finished")]);
     settings(root.path(), &provider.url());
     let state = root.path().join("daemon");
+    let _owner = owned(root.path());
     let mut command = run(root.path(), None);
     command.stdout(Stdio::piped()).stderr(Stdio::null());
 
@@ -431,6 +451,7 @@ fn another_clients_turn_ending_while_away_is_not_this_runs_end() {
     let provider = Provider::start(vec![chat(None, "A"), chat(None, "B")]);
     settings(root.path(), &provider.url());
     let state = root.path().join("daemon");
+    let _owner = owned(root.path());
     let again = root.path().join("again");
     gate(&again);
     let host = dropping(root.path(), &state, &back(&state, &again));
@@ -485,6 +506,7 @@ fn a_json_reader_that_left_is_no_failure() {
     let provider = Provider::start(vec![chat(None, "finished")]);
     settings(root.path(), &provider.url());
     let state = root.path().join("daemon");
+    let _owner = owned(root.path());
     let mut command = run(root.path(), None);
     command.args(["--json"]);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -531,6 +553,7 @@ fn a_turn_over_its_time_is_stopped_and_named() {
     let provider = Provider::start(vec![chat(None, "finished")]);
     settings(root.path(), &provider.url());
     let state = root.path().join("daemon");
+    let _owner = owned(root.path());
     let mut command = run(root.path(), None);
     command.args(["--timeout", "1"]);
     let client = thread::spawn(move || crate::command::output(&mut command));

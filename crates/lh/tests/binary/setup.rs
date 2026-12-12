@@ -304,11 +304,12 @@ fn run_session_new_deletes_created_session_and_hides_id_when_settle_fails() {
     p["model"]["efforts"] = json!(["low"]);
     configure(tmp.path(), lh_testkit::single(p));
 
+    // No `--state-dir`: the daemon this run needs is the test's own, started
+    // where it would be, and ended with the test.
     let state = tmp.path().join("daemon");
     let out = output(
         crate::lh(tmp.path())
-            .args(["run", "--config", "config.yaml", "--state-dir"])
-            .arg(&state)
+            .args(["run", "--config", "config.yaml"])
             .args(["--session", "new", "--effort", "max", "--prompt", "Hello."]),
     );
     assert_eq!(out.status.code(), Some(1));
