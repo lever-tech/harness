@@ -884,9 +884,18 @@ impl History {
                 self.rewind(seq, *to);
             }
             Record::Done(done) => {
+                // The turn ended before the retry that left the files out was
+                // answered: nothing says the provider would have refused it,
+                // and the files go again.
+                if let Some(id) = self.last_withheld.take()
+                    && let Some(node) = find(&mut self.nodes, id)
+                    && let Kind::Withheld(refused) = &mut node.kind
+                {
+                    refused.standing = Standing::Unanswered;
+                }
+
                 self.flush_unreplied();
                 self.last_attempt = None;
-                self.last_withheld = None;
 
                 let ended = match self.turn() {
                     Some((turn, children)) => {

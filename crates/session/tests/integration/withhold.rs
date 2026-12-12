@@ -524,6 +524,82 @@ fn another_endpoint_or_model_proves_nothing() {
 }
 
 #[test]
+fn a_turn_a_crash_left_between_the_record_and_the_retry_lets_the_file_go() {
+    let file = image('4');
+    let mut log = opening();
+
+    log.extend([
+        Record::Started { turn: 1, at_ms: 2 },
+        Record::Message {
+            message: Box::new(Message {
+                files: vec![file.clone()],
+                ..Message::text(Role::User, "look".into())
+            }),
+            input: None,
+        },
+        Record::Withheld(Withheld {
+            files: vec![file.clone()],
+            detail: "ProviderRejected · status 400 · invalid PNG image".into(),
+        }),
+        // And then nothing: the process that would have asked again is gone,
+        // so no attempt says the media was the cause.
+    ]);
+
+    let mut session = Session::resumed(auto(), log);
+    let effects = session.machine.recover(session.now());
+    session.take(effects);
+
+    // The turn ends as an interrupted one, and the file it never proved is
+    // the provider's to refuse again.
+    assert_eq!(outcome(&session), Outcome::Failed);
+    assert!(state(&session).withheld(&file.sha256).is_none());
+
+    asked(&mut session, "again", Vec::new());
+    let (files, said) = carried(&session);
+    assert_eq!(files, vec![file]);
+    assert!(
+        !said.iter().any(|text| text.contains("withheld")),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_request_that_failed_after_the_provider_took_it_proves_no_file() {
+    let file = image('5');
+    let mut log = opening();
+
+    log.extend([
+        Record::Started { turn: 1, at_ms: 2 },
+        Record::Message {
+            message: Box::new(Message {
+                files: vec![file.clone()],
+                ..Message::text(Role::User, "look".into())
+            }),
+            input: None,
+        },
+        // A 2xx whose reply broke after the body was read: whatever the
+        // status says, there is no answer the provider gave of this request.
+        Record::Attempt(Attempt {
+            attempt: 1,
+            http_status: 200,
+            error: Some(Error::INCOMPLETE_RESPONSE.into()),
+            body_sha256: "0123456789abcdef".into(),
+            ..Attempt::default()
+        }),
+    ]);
+
+    // What a request proves and how an attempt judges a withholding are one
+    // notion of accepted, so they agree about this one.
+    let state = State::replay(&log).unwrap();
+
+    assert_eq!(state.unproven(std::slice::from_ref(&file)), vec![file]);
+    assert_eq!(
+        Standing::of(Some(Error::INCOMPLETE_RESPONSE), 200),
+        Standing::Past
+    );
+}
+
+#[test]
 fn history_says_which_files_were_withheld() {
     let mut session = Session::new(auto());
     let file = image('2');
@@ -555,8 +631,11 @@ fn history_says_which_files_were_withheld() {
     assert_eq!(found[0].1, Some(Standing::Accepted));
 }
 
+/// A row a history holds with no turn open: no log the machine writes has
+/// one, since the fold refuses a `withheld` outside a turn, but a window is a
+/// view of records and drops none for the shape it is in.
 #[test]
-fn history_says_a_file_went_again_and_keeps_a_row_with_no_turn_open() {
+fn history_keeps_a_row_with_no_turn_open_and_says_the_file_went_again() {
     let file = image('3');
     let detail = "ProviderRejected · status 400 · credit balance is too low";
     let log: Vec<Record> = (opening())

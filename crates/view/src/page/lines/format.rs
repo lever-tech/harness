@@ -380,7 +380,7 @@ pub(super) fn edit(edited: &Edited) -> String {
 pub(super) fn withheld(refused: &Refused) -> String {
     let labels: Vec<String> = refused.files.iter().map(Media::label).collect();
     let word = match refused.standing {
-        Standing::Refused => "sent again",
+        Standing::Refused | Standing::Unanswered => "sent again",
         _ => "withheld",
     };
 
@@ -399,6 +399,7 @@ pub(super) fn refused(refused: &Refused) -> String {
         Standing::Accepted => ", and the retry without it was accepted",
         Standing::Past => ", and the retry without it was not refused",
         Standing::Refused => ", and the retry without it was refused too",
+        Standing::Unanswered => ", and the retry without it was never answered",
     };
 
     format!(
