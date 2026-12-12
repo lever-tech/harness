@@ -870,6 +870,21 @@ fn utc_offset() -> i32 {
 }
 
 /// RAII counter for running background worker threads, decrementing even on panic.
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl WorkerGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// The results the loop is still owed, one for each worker started: a result
 /// is read by the drain, and a wait must never sleep past one already sent.
 #[derive(Default)]
@@ -915,21 +930,6 @@ impl Owed {
         }
 
         look
-    }
-}
-
-struct WorkerGuard(Arc<AtomicUsize>);
-
-impl WorkerGuard {
-    fn enter(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(counter))
-    }
-}
-
-impl Drop for WorkerGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
