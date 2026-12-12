@@ -885,10 +885,9 @@ impl App {
         let most = above.min(height / 2);
         let waiting_view = self.waiting_view();
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
-        let facts = if self.review.is_some() {
-            live.fault(width).into_iter().collect()
-        } else {
-            live.facts_with(width, waiting_view.as_ref())
+        let facts = match self.review.is_some() {
+            true => Vec::new(),
+            false => live.facts_with(width, waiting_view.as_ref()),
         };
 
         // Fit faults before a full-height approval review so long reviews
@@ -1166,18 +1165,28 @@ impl App {
     }
 
     /// What the status slot says, and how it reads: a notice while it is
-    /// live, a problem that is not resolved yet, and otherwise the keys of a
-    /// sequence that waits for its next one. Nothing where none is.
+    /// live, then a problem that is not resolved yet — a fault the session
+    /// has not run past, a connection that is gone — and otherwise the keys
+    /// of a sequence that waits for its next one. Nothing where none is.
     fn saying(&self) -> Option<(notice::Severity, Cow<'_, str>)> {
-        match (&self.notice, &self.lost) {
-            (Some(notice), _) => Some((notice.severity, Cow::Borrowed(notice.text.as_str()))),
-            (None, Some(lost)) => Some((notice::Severity::Problem, Cow::Borrowed(lost.as_str()))),
-            (None, None) if !self.pending.is_empty() => {
+        match (&self.notice, &self.view.mirror.fault, &self.lost) {
+            (Some(notice), ..) => Some((notice.severity, Cow::Borrowed(notice.text.as_str()))),
+            (None, Some(fault), _) => Some((
+                notice::Severity::Problem,
+                Cow::Owned(format!(
+                    "fault · {}",
+                    lh_front::line::safe_borrowed(&fault.summary)
+                )),
+            )),
+            (None, None, Some(lost)) => {
+                Some((notice::Severity::Problem, Cow::Borrowed(lost.as_str())))
+            }
+            (None, None, None) if !self.pending.is_empty() => {
                 let keys = self.pending.said();
 
                 Some((notice::Severity::Info, Cow::Owned(format!("{keys} …"))))
             }
-            (None, None) => None,
+            (None, None, None) => None,
         }
     }
 
