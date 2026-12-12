@@ -792,9 +792,9 @@ impl Coordinator {
     }
 
     /// What gives way when an answer is too large even without blocks: the
-    /// heavy sections, said empty rather than passed off as whole. What a person
-    /// attached or staged is never emptied here: it is theirs, and not a section
-    /// one exchange may pass off as nothing.
+    /// heavy sections, said empty rather than passed off as whole. What a
+    /// person attached or staged is never emptied here: it is theirs, and not
+    /// a section one exchange may pass off as nothing.
     fn shed(&mut self, answer: &mut Answer) {
         let asked = answer.ask.take().map(|ask| ask.name);
 

@@ -24,7 +24,11 @@ export class Slot {
 
     if (id !== this.id) {
       this.id = id;
-      this.until = id === null ? 0 : now + (Number.isFinite(notice?.in_ms) ? notice.in_ms : Infinity);
+      // A word said without a time of its own stands until another takes its
+      // place: nothing is invented for it here.
+      const stands = Number.isFinite(notice?.in_ms) ? notice.in_ms : Infinity;
+
+      this.until = id === null ? 0 : now + stands;
     }
 
     if (id === null || now >= this.until) return null;
