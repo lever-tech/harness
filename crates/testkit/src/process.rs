@@ -1,9 +1,12 @@
 /// The command of a fake MCP server: this test binary again, running only
 /// the test `test`, which calls [`mcp_server`]. It logs each line it reads
-/// to `log`, moves the test clock in `clock`, and answers `initialize` with
-/// `version`.
+/// to `log`, moves the test clock in `clock`, answers `initialize` with
+/// `version`, and is told the PID of the process that starts it — the one that
+/// named itself in `LH_TEST_PARENT_PID`, else the shell's own parent, whether
+/// that is the test, `lh` or a shell of the test's — so it can end with that
+/// process even if that process goes before the server looks.
 pub fn mcp_command(test: &str, log: &Path, clock: &Path, version: &str) -> Vec<String> {
-    let script = r#"LH_TEST_MCP="$1" LH_CLOCK="$2" LH_TEST_MCP_VERSION="$3" exec "$0" --exact "$4" -q --test-threads=1 3>&1 >/dev/null"#;
+    let script = r#"LH_TEST_MCP="$1" LH_CLOCK="$2" LH_TEST_MCP_VERSION="$3" LH_TEST_PARENT_PID="${LH_TEST_PARENT_PID:-$PPID}" exec "$0" --exact "$4" -q --test-threads=1 3>&1 >/dev/null"#;
     let exe = std::env::current_exe().unwrap();
     let path = |path: &Path| path.to_str().unwrap().to_owned();
     let args = [
@@ -30,17 +33,27 @@ const PARENT_CHECK: Duration = Duration::from_millis(50);
 /// parent thread, so a child spawned by a thread that ends early would be
 /// killed while its test still runs, and macOS has no such signal at all. This
 /// asks the kernel who its parent is every `PARENT_CHECK` instead; a live
-/// process keeps its ID, so any other answer is a parent already gone.
+/// process keeps its ID, so any other answer is a parent already gone. The one
+/// that starts a helper names itself in `LH_TEST_PARENT_PID`: a parent killed
+/// between the fork and this first answer would otherwise leave a baseline
+/// taken from the process that reaped the child, and none of it would notice.
 pub fn die_with_parent() {
-    // SAFETY: getppid takes no arguments and reads no memory.
-    let parent = unsafe { libc::getppid() };
+    let named = std::env::var("LH_TEST_PARENT_PID").ok().map(|pid| {
+        pid.trim()
+            .parse::<libc::pid_t>()
+            .unwrap_or_else(|_| panic!("LH_TEST_PARENT_PID={pid}"))
+    });
+    let parent = named.unwrap_or_else(|| {
+        // SAFETY: getppid takes no arguments and reads no memory.
+        unsafe { libc::getppid() }
+    });
     let watch = move || {
         loop {
-            thread::sleep(PARENT_CHECK);
-            // SAFETY: as above.
+            // SAFETY: getppid takes no arguments and reads no memory.
             if unsafe { libc::getppid() } != parent {
                 process::exit(0);
             }
+            thread::sleep(PARENT_CHECK);
         }
     };
     thread::Builder::new()
