@@ -1075,6 +1075,10 @@ mod approvals;
 /// The border says where things are with space, not with marks.
 mod border;
 
+/// What stands where: the history's rows are its own, and what waits on the
+/// person stands over the draft.
+mod layout;
+
 mod drafts;
 /// The screen stands on the terminal's own ground; only the person's own
 /// selection paints a background, and it is a low-glare palette gray.

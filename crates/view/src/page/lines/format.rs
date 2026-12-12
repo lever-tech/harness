@@ -1,6 +1,6 @@
 //! Width-bounded leaf rendering and recorded turn facts.
 use super::{Env, calendar, table};
-use lh_core::usage::Rate;
+use lh_core::{media::Media, usage::Rate};
 use lh_front::{
     Line,
     line::{Cell, Row, RowKind, Span, Style, tokens},
@@ -9,8 +9,8 @@ use lh_front::{
     width::columns,
 };
 use lh_session::{
-    history::{Edited, End, Turn},
-    record::{Done, EditKind, Outcome},
+    history::{Edited, End, Refused, Turn},
+    record::{Done, EditKind, Outcome, Standing},
 };
 use std::sync::Arc;
 
@@ -373,6 +373,39 @@ pub(super) fn edit(edited: &Edited) -> String {
     };
 
     format!("{label} · {measurement}")
+}
+
+/// A withholding in one row: the files no request carries again, or, where
+/// the retry without them was refused as well, the files that go again.
+pub(super) fn withheld(refused: &Refused) -> String {
+    let labels: Vec<String> = refused.files.iter().map(Media::label).collect();
+    let word = match refused.standing {
+        Standing::Refused | Standing::Unanswered => "sent again",
+        _ => "withheld",
+    };
+
+    format!("{word} · {}", labels.join(", "))
+}
+
+/// Why: the request that carried them was refused, and what the retry that
+/// left them out proved about them.
+pub(super) fn refused(refused: &Refused) -> String {
+    let carried = match refused.files.len() {
+        1 => "it",
+        _ => "them",
+    };
+    let retry = match refused.standing {
+        Standing::Out => "",
+        Standing::Accepted => ", and the retry without it was accepted",
+        Standing::Past => ", and the retry without it was not refused",
+        Standing::Refused => ", and the retry without it was refused too",
+        Standing::Unanswered => ", and the retry without it was never answered",
+    };
+
+    format!(
+        "the request that carried {carried} was refused (400){retry}: {}",
+        refused.detail
+    )
 }
 
 /// The turn's end in one line: its outcome, its recorded total, the local

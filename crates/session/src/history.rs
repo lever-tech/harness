@@ -11,7 +11,7 @@
 //! backwards. The tree begins at the window's first `started` record: what
 //! lies before it is the rest of a turn the view has not read yet. So every
 //! turn shown is whole, and a node is the same node whatever the window.
-use crate::record::{Done, Edit, EditKind, Entry, Outcome, Record, Seq};
+use crate::record::{Done, Edit, EditKind, Entry, Outcome, Record, Seq, Standing, Withheld};
 use lh_core::{
     conversation::{Call, Message, Prompt, Role, ToolResult},
     error::Error,
@@ -42,6 +42,7 @@ pub enum Part {
     Call(u32),
     Failure,
     Edit,
+    Withheld,
 }
 
 pub struct Node {
@@ -69,6 +70,9 @@ pub enum Kind {
     Failure(Tried),
     /// The context was made anew. What it left out stays above.
     Edit(Edited),
+    /// A provider refused the request that carried files: no request carries
+    /// them again, unless the retry that left them out was refused as well.
+    Withheld(Refused),
 }
 
 /// A record held where it lies, read as the one thing it is known to carry.
@@ -141,6 +145,34 @@ held!(
     /// An `edit` record.
     Changed, Edit, Record::Edit(edit) => edit
 );
+/// A `withheld` record: the files, what the provider said of the request
+/// that carried them, and what the attempt that answered the retry proved.
+pub struct Refused {
+    record: Arc<Record>,
+    /// How the attempt that answered the retry stands: nothing until one
+    /// comes.
+    pub standing: Standing,
+}
+
+impl Refused {
+    fn of(record: &Arc<Record>) -> Option<Self> {
+        matches!(record.as_ref(), Record::Withheld(_)).then(|| Self {
+            record: record.clone(),
+            standing: Standing::Out,
+        })
+    }
+}
+
+impl Deref for Refused {
+    type Target = Withheld;
+
+    fn deref(&self) -> &Withheld {
+        match self.record.as_ref() {
+            Record::Withheld(withheld) => withheld,
+            _ => unreachable!("checked when it was made"),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Turn {
@@ -703,6 +735,8 @@ pub struct History {
     /// An edit no request has measured yet.
     unmeasured: Option<Id>,
     last_attempt: Option<(Id, u32, Purpose)>,
+    /// The withholding the next attempt answers, whose row says how it went.
+    last_withheld: Option<Id>,
     /// Success is not visibly empty until another attempt or Done confirms it.
     unreplied: Option<(Seq, Arc<Record>)>,
     /// Where the conversation can be taken back to.
@@ -722,6 +756,7 @@ impl History {
             measured: None,
             unmeasured: None,
             last_attempt: None,
+            last_withheld: None,
             unreplied: None,
             timeline: Timeline::new(first),
         }
@@ -777,6 +812,7 @@ impl History {
             self.whole = true;
             self.open = true;
             self.last_attempt = None;
+            self.last_withheld = None;
             self.unreplied = None;
             self.nodes.push(Node {
                 id: Id {
@@ -820,11 +856,44 @@ impl History {
                 self.timeline.changed(seq);
                 self.edit(seq, record);
             }
+            Record::Withheld(_) => {
+                let id = Id {
+                    seq,
+                    part: Part::Withheld,
+                };
+                let Some(refused) = Refused::of(record) else {
+                    return;
+                };
+
+                self.timeline.changed(seq);
+                let node = Node {
+                    id,
+                    kind: Kind::Withheld(refused),
+                    children: Vec::new(),
+                };
+                // Inside a turn it is work; one the window holds with no turn
+                // open is a row of its own, as an edit is.
+                match self.work(id) {
+                    Some(work) => work.push(node),
+                    None => self.nodes.push(node),
+                }
+                self.last_withheld = Some(id);
+            }
             Record::Rewind { to } => {
                 self.flush_unreplied();
                 self.rewind(seq, *to);
             }
             Record::Done(done) => {
+                // The turn ended before the retry that left the files out was
+                // answered: nothing says the provider would have refused it,
+                // and the files go again.
+                if let Some(id) = self.last_withheld.take()
+                    && let Some(node) = find(&mut self.nodes, id)
+                    && let Kind::Withheld(refused) = &mut node.kind
+                {
+                    refused.standing = Standing::Unanswered;
+                }
+
                 self.flush_unreplied();
                 self.last_attempt = None;
 
@@ -958,6 +1027,15 @@ impl History {
     }
 
     fn attempt(&mut self, seq: Seq, record: &Arc<Record>, attempt: &Attempt) {
+        // The attempt that answered a withholding is what says whether the
+        // files were the cause of the refusal before it.
+        if let Some(id) = self.last_withheld.take()
+            && let Some(node) = find(&mut self.nodes, id)
+            && let Kind::Withheld(refused) = &mut node.kind
+        {
+            refused.standing = Standing::of(attempt.error.as_deref(), attempt.http_status);
+        }
+
         let summary = attempt.purpose == Purpose::Summary;
 
         if let Some((turn, _)) = self.turn() {
@@ -1076,6 +1154,7 @@ impl History {
     fn rewind(&mut self, seq: Seq, to: Seq) {
         self.timeline.rewound(seq, to);
         self.cut(to);
+        self.last_withheld = None;
         self.measured = None;
         self.unmeasured = None;
         self.open = false;

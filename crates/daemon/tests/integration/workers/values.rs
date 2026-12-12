@@ -286,7 +286,7 @@ fn tool_message(records: &[Record]) -> lh_core::conversation::Message {
 
 #[test]
 fn shell_view_preserves_value_in_objects_for_subsequent_load() {
-    let png = super::tiny_png();
+    let png = lh_testkit::png();
     let png_path = tempdir();
     let file_path = png_path.path().join("shot.png");
     fs::write(&file_path, &png).unwrap();

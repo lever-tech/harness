@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A failure's facts in one line, cut to this many bytes.
-const DETAIL_LIMIT: usize = 4096;
+pub const DETAIL_LIMIT: usize = 4096;
 /// The most bytes of a policy record's `why`.
 pub const WHY_LIMIT: usize = 8192;
 /// Most agent profile descriptions a settings record holds.

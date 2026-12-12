@@ -26,7 +26,11 @@ impl App {
         self.last_esc = None;
         self.pending.clear();
 
-        if kind == MouseKind::Press && self.focus() == Focus::Question {
+        // The question's keys are the question's, and the mouse's press with
+        // them — but its own rows are text like the rest: a press on one of
+        // them is the selection's, so what it says can be copied whole.
+        if kind == MouseKind::Press && self.focus() == Focus::Question && !self.on_panel(row.into())
+        {
             return;
         }
         let (column, row) = (usize::from(column), usize::from(row));
@@ -86,10 +90,11 @@ impl App {
     }
 
     /// The wheel, without changing focus: over an open review in the review,
-    /// over a draft that shows only a part of itself in the draft, anywhere
-    /// else in the history.
+    /// which stands over the draft, then over a draft that shows only a part
+    /// of itself in the draft, anywhere else in the history.
     fn wheel(&mut self, row: usize, way: Way) {
-        if self.review.is_some() && row < self.review_rows {
+        let review = self.view.rows..self.view.rows + self.review_rows;
+        if self.review.is_some() && review.contains(&row) {
             let delta = match way {
                 Way::On => 3,
                 Way::Back => -3,
