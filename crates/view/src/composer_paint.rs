@@ -1,6 +1,12 @@
 //! A composer viewport with one border row and caller-owned badge spans.
 use crate::composer::{Composer, Laid};
-use lh_front::{Line, line::Style, width::columns};
+use lh_front::{
+    Line,
+    line::Style,
+    source::{RowSource, Slot},
+    width::columns,
+};
+use std::sync::Arc;
 
 /// Painted composer rows and a caret relative to the whole frame, including its border.
 #[derive(Debug, PartialEq, Eq)]
@@ -54,7 +60,12 @@ pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> P
             .iter()
             .take(usize::from(rows))
             .cloned()
-            .map(|line| line.clip(usize::from(width))),
+            // A line that draws nothing has no columns to cut, and keeps the
+            // name a copy of an empty line reaches it by.
+            .map(|line| match line.text().is_empty() {
+                true => line,
+                false => line.clip(usize::from(width)),
+            }),
     );
     lines.resize_with(usize::from(rows) + 1, Line::default);
     let cursor = laid
@@ -135,5 +146,36 @@ fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Li
     }
     left = left.and(Style::Chrome, "─".repeat(after));
     left.spans.extend(right.spans);
-    (left, badge)
+
+    (named(left), badge)
+}
+
+/// Name the border's text for a copy: every span that is not a rule, a frame
+/// or the fill is the border's own text, taken in the order it says them, so
+/// a drag across the border copies what it says and never a cell of a rule.
+fn named(mut line: Line) -> Line {
+    let mut text = String::new();
+    for span in &line.spans {
+        if span.style != Style::Chrome {
+            text.push_str(&span.text);
+        }
+    }
+    if text.is_empty() {
+        return line;
+    }
+
+    let row = Arc::new(RowSource::own(text));
+    let mut at = 0;
+    for span in &mut line.spans {
+        if span.style == Style::Chrome {
+            continue;
+        }
+        span.slot = Some(Slot {
+            row: row.clone(),
+            at,
+        });
+        at += span.text.len() as u32;
+    }
+
+    line
 }

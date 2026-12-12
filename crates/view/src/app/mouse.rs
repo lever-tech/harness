@@ -45,7 +45,7 @@ impl App {
                 };
                 self.wheel(row, way);
             }
-            MouseKind::Press => self.press(column, row, now_ms, intents),
+            MouseKind::Press => self.press(column, row, now_ms),
             MouseKind::Drag => self.drag(column, row, now_ms),
             MouseKind::Release => self.release(intents),
         }
