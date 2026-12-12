@@ -891,3 +891,53 @@ fn the_row_under_the_cursor_keeps_the_match_it_draws() {
         ]
     );
 }
+#[test]
+fn a_row_of_a_tree_is_painted_where_the_row_draws_it() {
+    // A branch of two rows, and the row beneath them that answers the query.
+    let items = || {
+        vec![
+            item("build", "", ""),
+            item("lint", "", "").at(1),
+            item("model settings", "", "").at(2),
+        ]
+    };
+
+    // Nothing typed, the tree stands: the root carries its chevron and its
+    // gutter, and answers nothing.
+    let mut tree = Menu::new("sessions", items());
+    let (lines, _) = tree.screen(40, 8, None);
+    assert_eq!(matched(row_of(&lines, "▸ build")), []);
+
+    // Typed, a query lists its matches directly, however deep they hung: the
+    // row stands at the edge of the list and its name with it, so the match
+    // is painted from the name's first column, never from the line's.
+    let mut typed = Menu::new("sessions", items()).typed("mo");
+    let (lines, _) = typed.screen(40, 8, None);
+    assert_eq!(
+        painted(&lines, "model settings"),
+        [
+            (Style::Match, "mo".to_owned()),
+            (Style::Selection, "del settings".to_owned()),
+        ]
+    );
+    assert_eq!(matched(row_of(&lines, "model settings")), [(0, 2)]);
+}
+#[test]
+fn a_match_the_cut_falls_inside_is_painted_up_to_the_mark() {
+    let items = vec![item("settings", "", ""), item("alpha settings", "", "")];
+    let mut menu = Menu::new("pick", items).typed("settings");
+    let (lines, _) = menu.screen(10, 8, None);
+
+    // Ten columns hold nine of the row and the mark of what is cut: the match
+    // ends where the row does, and the mark that ends it is no match.
+    let row = "alpha set…";
+    assert_eq!(
+        painted(&lines, row),
+        [
+            (Style::Text, "alpha ".to_owned()),
+            (Style::Match, "set".to_owned()),
+            (Style::Muted, "…".to_owned()),
+        ]
+    );
+    assert_eq!(matched(row_of(&lines, row)), [(6, 9)]);
+}
