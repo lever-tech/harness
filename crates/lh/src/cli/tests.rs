@@ -944,6 +944,34 @@ fn a_client_leaves_the_command_that_opens_its_session_again() {
         Some("lh --config '/tmp/my config.json' --state-dir '/tmp/my state' --session q58kg9cs")
     );
 
+    // A path given in the directory the client was in is named whole: the
+    // line is run from where the person is, and a command that only opens a
+    // session from one directory is no command to come back by.
+    let here = std::env::current_dir().unwrap();
+    let (config, state) = (here.join("config.json"), here.join("state"));
+    assert_eq!(
+        line(
+            &[
+                "--state-dir",
+                "state",
+                "--config",
+                "config.json",
+                "--session",
+                "q58kg9cs"
+            ],
+            "q58kg9cs"
+        )
+        .as_deref(),
+        Some(
+            format!(
+                "lh --config {} --state-dir {} --session q58kg9cs",
+                lh_core::text::shell_word(&config.to_string_lossy()),
+                lh_core::text::shell_word(&state.to_string_lossy()),
+            )
+            .as_str()
+        )
+    );
+
     // A far owner is the command it was reached through, however many words
     // that command has.
     assert_eq!(

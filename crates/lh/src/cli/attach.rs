@@ -721,29 +721,37 @@ pub(super) fn reopen(invocation: &Invocation<'_>, session: &str) -> Option<Strin
 
 /// `--config FILE` for the file this client read, where that is not the one lh
 /// finds by itself: a file that is the default says nothing a command needs.
-/// A file whose place is unknown is said rather than dropped.
+/// The path is named whole, so the line works from whatever directory the
+/// person runs it in; one whose place cannot be named is said as it was given
+/// rather than dropped.
 fn config_flag(invocation: &Invocation<'_>) -> Option<String> {
     let given = invocation.get("config")?;
-    let flag = format!("--config {}", shell_word(given));
-    let Ok(read) = super::config_path(invocation) else {
-        return Some(flag);
-    };
+    let path = super::config_path(invocation).unwrap_or_else(|_| PathBuf::from(given));
 
     match Paths::discover().ok().map(|paths| paths.config) {
-        Some(found) if found == read => None,
-        _ => Some(flag),
+        Some(found) if found == path => None,
+        _ => Some(format!("--config {}", shell_word(&path.to_string_lossy()))),
     }
 }
 
 /// `--state-dir DIR` for the directory this client's owner keeps its state in,
-/// where that is not the one lh finds by itself.
+/// where that is not the one lh finds by itself: a directory that is the
+/// default, or one named another way that comes to the same place, says
+/// nothing a command needs. The path is named whole, so the line works from
+/// whatever directory the person runs it in.
 fn state_flag(invocation: &Invocation<'_>) -> Option<String> {
     let given = invocation.get("state-dir")?;
-    let found = lh_host::config::state_root().ok();
+    let dir = super::state_dir(invocation)
+        .ok()
+        .and_then(|dir| lh_host::file::absolute(&dir).ok())
+        .unwrap_or_else(|| PathBuf::from(given));
 
-    match found {
-        Some(found) if found == Path::new(given) => None,
-        _ => Some(format!("--state-dir {}", shell_word(given))),
+    match lh_host::config::state_root().ok() {
+        Some(found) if found == dir => None,
+        _ => Some(format!(
+            "--state-dir {}",
+            shell_word(&dir.to_string_lossy())
+        )),
     }
 }
 
