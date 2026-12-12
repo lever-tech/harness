@@ -430,6 +430,10 @@ pub struct Machine {
     pending_settings: settings::PendingSettings,
     /// Deferred manual compaction focus waiting for the next step boundary.
     pending_compact: Option<Option<String>>,
+    /// The error the request that carried files a provider refused got, while
+    /// the retry that left them out is out: one refused the same way again
+    /// says the files were not the cause, and the turn ends with this one.
+    refusal: Option<Error>,
     effects: Vec<Effect>,
     fault: Option<Error>,
 }
@@ -452,6 +456,7 @@ impl Machine {
             summary_failed: false,
             pending_settings: settings::PendingSettings::default(),
             pending_compact: None,
+            refusal: None,
             effects: Vec::new(),
             fault: None,
         };
@@ -930,6 +935,7 @@ impl Machine {
         self.stage = Stage::Idle;
         self.interrupt = Interrupt::None;
         self.pending_compact = None;
+        self.refusal = None;
         self.settle_settings()?;
 
         // A turn that did not complete takes no follow-up: what waited goes

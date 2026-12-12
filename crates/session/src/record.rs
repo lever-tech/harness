@@ -4,6 +4,7 @@
 use lh_core::{
     argv::Shell,
     conversation::Message,
+    error::Error,
     grant::Grant,
     media::Media,
     record::{
@@ -94,8 +95,10 @@ pub enum Record {
     /// One exchange with the model, as facts: never content or a credential.
     /// A warm request writes one in no turn: it changed nothing.
     Attempt(Attempt),
-    /// Files a provider refused, and what it said: no request carries them
-    /// again, and one that would says that instead.
+    /// Files the request before this carried and a provider refused, and what
+    /// it said: no request carries them again, and one that would says that
+    /// instead. The attempt that answers the retry without them is what says
+    /// whether they were the cause.
     Withheld(Withheld),
     /// The decision for one call, written before the call has any effect.
     Policy(PolicyRecord),
@@ -161,14 +164,46 @@ pub struct Accepted {
     pub origin: InputOrigin,
 }
 
-/// Files one refusal took out of every request after it.
+/// Files one refusal took out of the requests after it, until one without
+/// them says whether they were why it was refused.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Withheld {
     /// The files, as the messages that carried them name them, each once.
     pub files: Vec<Media>,
-    /// The provider's own words for the refusal, bounded as a failure's.
+    /// What the provider said of the request that carried them, bounded as a
+    /// failure's.
     pub detail: String,
+}
+
+/// What the attempt that answered a withholding proves about its files: the
+/// retry that followed left them out, so what became of it says whether they
+/// were the reason the request was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// No attempt answered the retry yet, or none the log kept: nothing
+    /// proves the files were the cause, and nothing proves they were not.
+    Out,
+    /// The retry without them was accepted: the refusal was theirs.
+    Accepted,
+    /// The retry failed otherwise: what the provider refused was the request
+    /// that carried them, and this failure is something else.
+    Past,
+    /// The retry without them was refused the same way: they were not the
+    /// cause, so they go again.
+    Refused,
+}
+
+impl Standing {
+    /// How an attempt ended in `error` with `status`: whether it got past the
+    /// refusal a withholding answers.
+    pub fn of(error: Option<&str>, status: u16) -> Self {
+        match error {
+            Some(Error::PROVIDER_REJECTED) if status == 400 => Self::Refused,
+            None if (200..300).contains(&status) => Self::Accepted,
+            _ => Self::Past,
+        }
+    }
 }
 
 impl Withheld {

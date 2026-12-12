@@ -6,7 +6,8 @@ use super::{
     warm::{self, cut},
 };
 use crate::{
-    record::{Outcome, Record, Withheld},
+    fold::Withholding,
+    record::{Outcome, Record, Standing, Withheld},
     retry::{self, Retries},
 };
 use lh_core::{
@@ -200,17 +201,25 @@ impl Machine {
     }
 
     /// Writes that the provider refused `files`, and sends the request once
-    /// more without them. What goes again carries no file it refused, so a
-    /// second refusal has nothing left to blame and ends the turn as one
-    /// does.
+    /// more without them. What goes again carries no file it refused; the
+    /// attempt that answers it is what says whether the files were the cause.
+    /// One refused the same way again releases them, and the turn ends with
+    /// the error the request that carried them got.
     fn withhold(
         &mut self,
         attempted: Requesting,
         files: Vec<Media>,
-        detail: String,
+        error: Error,
         now: Now,
     ) -> Result<()> {
+        let failure = Failure::of::<()>(&Err(error.clone()));
+        let detail = match failure.detail {
+            Some(detail) => detail,
+            None => failure.error.unwrap_or_default(),
+        };
+
         self.append(Record::Withheld(Withheld { files, detail }))?;
+        self.refusal = Some(error);
 
         let call = Call {
             mode: attempted.call.mode,
@@ -225,8 +234,8 @@ impl Machine {
     /// sends what happened to it instead, and the rest of its files as they
     /// were.
     fn without(&self, message: Arc<Message>) -> Arc<Message> {
-        let said = |file: &Media| self.state.withheld(&file.sha256).cloned();
-        let refused: Vec<(Media, Arc<str>)> = message
+        let said = |file: &Media| self.state.withheld(&file.sha256);
+        let refused: Vec<(Media, Withholding)> = message
             .files
             .iter()
             .filter_map(|file| said(file).map(|said| (file.clone(), said)))
@@ -238,10 +247,11 @@ impl Machine {
 
         let mut content = message.content.clone().unwrap_or_default();
         for (file, said) in &refused {
+            let accepted = said.standing == Standing::Accepted;
             if !content.is_empty() {
                 content.push('\n');
             }
-            content.push_str(&file.withheld(said));
+            content.push_str(&file.withheld(&said.detail, accepted));
         }
         let files = message
             .files
@@ -445,6 +455,12 @@ impl Machine {
         };
 
         let cancelled = matches!(&result, Err(error) if error.name() == Error::CANCELLED);
+        // What the retry that left the refused files out got: one refused the
+        // same way again was refused for something else, and the files go
+        // again. A stop is no answer about them.
+        let refused_again = !cancelled
+            && status == 400
+            && matches!(&result, Err(error) if error.name() == Error::PROVIDER_REJECTED);
         // A warm asks once: what did not reach the provider is no reason to
         // spend the prompt again.
         let warm = purpose == Purpose::Warm;
@@ -552,6 +568,14 @@ impl Machine {
             Purpose::Summary | Purpose::Warm => {}
         }
 
+        // The files were not what it refused: they go again from the next
+        // request, and the turn ends as the request that carried them did.
+        if let Some(refusal) = self.refusal.take()
+            && refused_again
+        {
+            return self.finish(Outcome::Failed, Some(refusal), now);
+        }
+
         // A provider that refused a request for what it carried refuses every
         // request that carries it: the files no accepted request carried are
         // the ones to blame, and the request goes once more without them.
@@ -561,15 +585,7 @@ impl Machine {
             false => Vec::new(),
         };
         if !suspects.is_empty() {
-            // What a person reads of it, and what a request says where the
-            // file was: the words the failure has.
-            let failure = Failure::of::<()>(&Err(error));
-            let detail = match failure.detail {
-                Some(detail) => detail,
-                None => failure.error.unwrap_or_default(),
-            };
-
-            return self.withhold(requesting, suspects, detail, now);
+            return self.withhold(requesting, suspects, error, now);
         }
 
         match wait {
