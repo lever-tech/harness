@@ -20,15 +20,72 @@ pub enum Weight {
     Aside,
 }
 
+/// What says a row above the history is the row it was.
+///
+/// A copy anchors to a name that a frame can say again: the fault is the
+/// session's fault, an approval is the call it names, and the prompt pinned
+/// above the history is a row of the history. A fact that comes or goes
+/// leaves every other fact's name alone, so a drag that began before it did
+/// still holds the text it took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Above {
+    /// The session's fault.
+    Fault,
+    /// The headline of the approval that waits, by the call it names.
+    Asked(u64),
+    /// Why that approval is asked.
+    Why(u64),
+    /// The whole of what waits, open in the review.
+    Review(u64),
+    /// The prompt pinned above the history: one row of the history.
+    Pinned(crate::page::Key),
+}
+
+impl Above {
+    /// The name of a call's headline.
+    pub fn call(call: &str) -> Self {
+        Self::Asked(named(call))
+    }
+
+    /// The name of a call's reason.
+    pub fn why(call: &str) -> Self {
+        Self::Why(named(call))
+    }
+
+    /// The name of a call's review.
+    pub fn review(call: &str) -> Self {
+        Self::Review(named(call))
+    }
+}
+
+/// A call's id as one number, by FNV-1a: the same id names the same fact in
+/// every frame, and two ids are not counted alike.
+fn named(call: &str) -> u64 {
+    let mut name: u64 = 0xcbf2_9ce4_8422_2325;
+
+    for byte in call.as_bytes() {
+        name ^= u64::from(*byte);
+        name = name.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    name
+}
+
 /// One detail that should remain in sight even when history scrolls.
 pub struct Fact {
     pub weight: Weight,
+    /// What the fact is, and which one of it, so a copy of its rows holds them.
+    pub band: Above,
     pub lines: Vec<Line>,
 }
 
 impl Fact {
-    pub fn new(weight: Weight, lines: Vec<Line>) -> Self {
-        Self { weight, lines }
+    pub fn new(weight: Weight, band: Above, lines: Vec<Line>) -> Self {
+        Self {
+            weight,
+            band,
+            lines,
+        }
     }
 }
 
@@ -51,7 +108,7 @@ pub(crate) struct Waiting<'a> {
 /// read takes up to `most` rows, the heaviest first; an aside only what is
 /// then left of `calm`. A fact that loses rows ends in a mark, and
 /// one that must be read in their count.
-pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<Line> {
+pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<(Above, Line)> {
     let mut order: Vec<usize> = (0..facts.len()).collect();
     order.sort_by_key(|at| facts[*at].weight);
 
@@ -80,7 +137,10 @@ pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<
         used += fact.lines.len();
     }
 
-    facts.into_iter().flat_map(|fact| fact.lines).collect()
+    facts
+        .into_iter()
+        .flat_map(|fact| fact.lines.into_iter().map(move |line| (fact.band, line)))
+        .collect()
 }
 
 /// A fact's last row that shows, marked as not its end, with how many
@@ -127,10 +187,13 @@ impl<'a> Live<'a> {
     /// Faults and the supplied waiting approval, if any.
     pub(crate) fn facts_with(&self, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Fact> {
         let mut facts: Vec<Fact> = self.fault(width).into_iter().collect();
-        let mut next = 0;
-        let mut fact = |weight, text: &str, style| {
+        // One fact counts its own rows from zero: what another fact does
+        // cannot move the name of this one.
+        let mut fact = |band, weight, text: &str, style| {
+            let mut next = 0;
             facts.push(Fact::new(
                 weight,
+                band,
                 format::text(text, style, width, &mut next),
             ));
         };
@@ -160,8 +223,18 @@ impl<'a> Live<'a> {
                 None => format!("{prefix} {label}"),
             };
 
-            fact(Weight::Asked, &headline, Style::Ask);
-            fact(Weight::Aside, waiting.why, Style::Muted);
+            fact(
+                Above::call(waiting.call_id),
+                Weight::Asked,
+                &headline,
+                Style::Ask,
+            );
+            fact(
+                Above::why(waiting.call_id),
+                Weight::Aside,
+                waiting.why,
+                Style::Muted,
+            );
         }
 
         facts
@@ -173,7 +246,7 @@ impl<'a> Live<'a> {
         let mut next = 0;
         let lines = format::text(&format!("fault · {fault}"), Style::Fault, width, &mut next);
 
-        Some(Fact::new(Weight::Wrong, lines))
+        Some(Fact::new(Weight::Wrong, Above::Fault, lines))
     }
 
     /// The pieces of a waiting request in display order, each with its style.

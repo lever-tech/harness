@@ -2,8 +2,8 @@
 use crate::composer::{Composer, Laid};
 use lh_front::{
     Line,
-    line::Style,
-    source::{RowSource, Slot},
+    line::{Span, Style},
+    source::RowSource,
     width::columns,
 };
 use std::sync::Arc;
@@ -151,31 +151,51 @@ fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Li
 }
 
 /// Name the border's text for a copy: every span that is not a rule, a frame
-/// or the fill is the border's own text, taken in the order it says them, so
-/// a drag across the border copies what it says and never a cell of a rule.
-fn named(mut line: Line) -> Line {
-    let mut text = String::new();
-    for span in &line.spans {
-        if span.style != Style::Chrome {
-            text.push_str(&span.text);
-        }
-    }
+/// or the fill is one item of what the border says, and the border is one row
+/// of the screen.
+///
+/// What is named is the words of an item and no cell of the space that holds
+/// it off its neighbour: those spaces are the border's own padding, drawn but
+/// never copied. The row's text keeps one space between two items, so a drag
+/// across the border reads as the line it is.
+fn named(line: Line) -> Line {
+    let words: Vec<&str> = line
+        .spans
+        .iter()
+        .filter(|span| span.style != Style::Chrome)
+        .map(|span| span.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect();
+    let text = words.join(" ");
     if text.is_empty() {
         return line;
     }
 
     let row = Arc::new(RowSource::own(text));
     let mut at = 0;
-    for span in &mut line.spans {
-        if span.style == Style::Chrome {
+    let mut spans = Vec::with_capacity(line.spans.len() + words.len());
+    for span in line.spans {
+        let words = match span.style {
+            Style::Chrome => "",
+            _ => span.text.trim(),
+        };
+        if words.is_empty() {
+            spans.push(Span::of(span.style, span.text));
+
             continue;
         }
-        span.slot = Some(Slot {
-            row: row.clone(),
-            at,
-        });
-        at += span.text.len() as u32;
+
+        let from = span.text.len() - span.text.trim_start().len();
+        let to = from + words.len();
+        if from > 0 {
+            spans.push(Span::of(span.style, span.text[..from].to_owned()));
+        }
+        spans.push(Span::at(span.style, words.to_owned(), &row, at));
+        if to < span.text.len() {
+            spans.push(Span::of(span.style, span.text[to..].to_owned()));
+        }
+        at += words.len() as u32 + 1;
     }
 
-    line
+    Line { spans, ..line }
 }
