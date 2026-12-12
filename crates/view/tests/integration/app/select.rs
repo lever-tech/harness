@@ -727,6 +727,36 @@ fn a_drag_across_the_border_copies_no_rule_it_crossed() {
 }
 
 #[test]
+fn a_drag_across_a_border_of_two_items_copies_them_a_space_apart() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    // What the context holds stands beside the session's name: two items of
+    // the border, and the one space that holds them apart.
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Runtime {
+                context_used: Some(48_000),
+                context_tokens: Some(200_000),
+                ..Runtime::default()
+            },
+        }),
+        0,
+    );
+    let row = only(&mut app, "root").1;
+    assert!(
+        app.screen(0).lines[usize::from(row)]
+            .text()
+            .contains("root 48k/200k"),
+        "the border says both"
+    );
+
+    let copied = copy_of(drag(&mut app, (0, row), (40, row), 0)).expect("a copy");
+
+    assert_eq!(copied, "root 48k/200k", "the two items, one space apart");
+    assert!(!copied.contains('─'), "{copied:?}");
+}
+
+#[test]
 fn a_drag_from_the_history_into_the_border_copies_both_in_order() {
     let mut app = said("alpha beta gamma", 60, 18);
     let start = at(&mut app, "alpha");
@@ -1137,6 +1167,53 @@ fn a_drag_away_from_the_badge_and_back_is_still_its_click() {
         "{up:?}"
     );
     assert!(copy_of(up).is_none(), "a click copies nothing");
+}
+
+#[test]
+fn a_badge_that_names_nothing_is_no_control_and_opens_no_menu() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 18).unwrap();
+    app.open();
+    // A session whose name is a space: the border is drawn, and no word of
+    // it is one a copy could take.
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                name: Some(" ".into()),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    let records = [
+        started(1),
+        user("begin"),
+        answer("alpha beta gamma"),
+        done(1),
+    ];
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+    let rows: Vec<String> = app.screen(0).lines.iter().map(Line::text).collect();
+    let border = u16::try_from(
+        rows.iter()
+            .position(|row| row.contains('─'))
+            .expect("a border"),
+    )
+    .unwrap();
+    let start = at(&mut app, "alpha");
+
+    // A drag across it goes where it was going and opens nothing: a cell of
+    // a row with no name of its own is no control to press.
+    down(&mut app, (0, border), 0);
+    moved(&mut app, start, 0);
+    let up = up(&mut app, start, 0);
+
+    assert!(copy_of(up).is_none(), "no text was named to take");
+    assert_eq!(app.focus(), Focus::Composer, "no menu was opened");
 }
 
 #[test]

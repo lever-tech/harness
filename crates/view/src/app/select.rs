@@ -247,7 +247,14 @@ impl App {
         // drag would take, so a drag from the draft selects instead of
         // leaving it.
         if row >= self.below_top {
-            let target = match row + 1 == self.editor_top && column < self.badge {
+            // The badge is a control only where the border names something
+            // to press: a cell of a row with no word of its own is no
+            // control, so a drag across it goes where it was going and opens
+            // no menu.
+            let target = match row + 1 == self.editor_top
+                && column < self.badge
+                && self.place_at(column, row).is_some()
+            {
                 true => Target::Badge {
                     of: match self.parent_at(column) {
                         Some(parent) => Badge::Parent(parent),
