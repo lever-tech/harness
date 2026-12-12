@@ -565,6 +565,15 @@ impl Content<Key> for Lines<'_> {
         lines
     }
 
+    /// When the row its mark is on next paints something else: the words of
+    /// that row are what the window crosses and what swells.
+    fn turning(&self, key: &Key, width: usize) -> Option<u64> {
+        let mark = self.motion(key)?;
+        let row = self.words(key, width).into_iter().next()?;
+
+        motion::turning(&row, mark, self.now_ms)
+    }
+
     /// An unfolded block's detail, retaining the same source and width bound.
     fn body(&self, key: &Key, width: usize) -> Vec<Line> {
         let mut next = 0;
