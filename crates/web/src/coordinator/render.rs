@@ -634,7 +634,8 @@ impl Coordinator {
             creating: self.creating.is_some(),
             ready: self.ready(),
             blank: self.blank(),
-            notice: self.notice.clone(),
+            notice: self.notice_out(),
+            notices: self.notices_dirty.then(|| self.log_out()),
             pending: self.pending().map(|(session, pending)| PendingOut {
                 session: session.to_owned(),
                 text: if pending.uncertain {
@@ -678,6 +679,7 @@ impl Coordinator {
         self.blocks_dirty = false;
         self.profiles_dirty = false;
         self.loadable_dirty = false;
+        self.notices_dirty = false;
     }
 
     /// This exchange, as JSON, within [`ANSWER_MOST`]: the blocks are what
@@ -727,7 +729,7 @@ impl Coordinator {
                 return b"{}".to_vec();
             };
             if bytes.len() > ANSWER_MOST {
-                shed(&mut answer);
+                self.shed(&mut answer);
                 bytes = serde_json::to_vec(&answer).unwrap_or_default();
             }
             self.clear_dirty();
@@ -774,7 +776,7 @@ impl Coordinator {
             if budget == 0 {
                 // Keep the exchange itself (including a prompt or refusal),
                 // not a cut approval or a partial roster passed off as whole.
-                shed(&mut answer);
+                self.shed(&mut answer);
                 let state = &mut answer.state;
                 state.blocks = Some(Vec::new());
                 state.earlier_ready = false;
@@ -788,32 +790,35 @@ impl Coordinator {
             budget /= 2;
         }
     }
-}
 
-/// What gives way when an answer is too large even without blocks: the
-/// heavy sections, said empty rather than passed off as whole. What a person
-/// attached or staged is never emptied here: it is theirs, and not a section
-/// one exchange may pass off as nothing.
-fn shed(answer: &mut Answer) {
-    let asked = answer.ask.take().map(|ask| ask.name);
-    let state = &mut answer.state;
-    state.question = None;
-    if let Some(sessions) = state.sessions.as_mut() {
-        sessions.clear();
+    /// What gives way when an answer is too large even without blocks: the
+    /// heavy sections, said empty rather than passed off as whole. What a person
+    /// attached or staged is never emptied here: it is theirs, and not a section
+    /// one exchange may pass off as nothing.
+    fn shed(&mut self, answer: &mut Answer) {
+        let asked = answer.ask.take().map(|ask| ask.name);
+
+        self.tell_problem(match asked {
+            Some(name) => format!("{name}: the choices exceed this page's size limit"),
+            None => "session details exceed this page's size limit".into(),
+        });
+
+        answer.state.question = None;
+        if let Some(sessions) = answer.state.sessions.as_mut() {
+            sessions.clear();
+        }
+        for list in [&mut answer.state.known, &mut answer.state.profiles]
+            .into_iter()
+            .flatten()
+        {
+            list.clear();
+        }
+        if let Some(files) = answer.state.loadable.as_mut() {
+            files.clear();
+        }
+        answer.state.notice = self.notice_out();
+        answer.state.notices = Some(self.log_out());
     }
-    for list in [&mut state.known, &mut state.profiles]
-        .into_iter()
-        .flatten()
-    {
-        list.clear();
-    }
-    if let Some(files) = state.loadable.as_mut() {
-        files.clear();
-    }
-    state.notice = Some(match asked {
-        Some(name) => format!("{name}: the choices exceed this page's size limit"),
-        None => "session details exceed this page's size limit".into(),
-    });
 }
 
 /// What a session's end is to a person, in a word.

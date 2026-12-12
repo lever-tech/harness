@@ -21,7 +21,7 @@ impl Coordinator {
         if let Some(id) = &session
             && !self.briefs.contains_key(id)
         {
-            self.notice = Some(format!("no session {}: the list is what there is", id));
+            self.tell_problem(format!("no session {}: the list is what there is", id));
             return;
         }
         self.show(session);
@@ -91,7 +91,7 @@ impl Coordinator {
     /// connection to send it on; `not` words what was not done.
     pub(super) fn tagged(&mut self, not: &str, up: impl FnOnce(u64) -> Up) -> Option<u64> {
         if self.connection != Connection::Online {
-            self.notice = Some(format!("not {not}: there is no connection"));
+            self.tell_problem(format!("not {not}: there is no connection"));
             return None;
         }
         self.tag = self.tag.saturating_add(1);
@@ -114,7 +114,7 @@ impl Coordinator {
     /// owner's to fill.
     pub(super) fn create(&mut self) {
         if self.creating.is_some() {
-            self.notice = Some("a session is already being made".into());
+            self.tell_problem("a session is already being made");
             return;
         }
         let profile = self.fresh.profile.clone().unwrap_or_default();
@@ -139,22 +139,22 @@ impl Coordinator {
     /// answers them by it.
     pub(super) fn start_upload(&mut self, session: &str, name: &str) {
         if self.connection != Connection::Online {
-            self.notice = Some("not attached: there is no connection".into());
+            self.tell_problem("not attached: there is no connection");
             return;
         }
         if !self.briefs.contains_key(session) {
-            self.notice = Some(format!(
+            self.tell_problem(format!(
                 "not attached: no session {session}: the list is what there is"
             ));
             return;
         }
         if !lh_core::media::name(name) {
-            self.notice = Some(format!("not attached: {name:?} is not a file name"));
+            self.tell_problem(format!("not attached: {name:?} is not a file name"));
             return;
         }
 
         if !self.tray.can_add(session) {
-            self.notice = Some(format!(
+            self.tell_problem(format!(
                 "at most {} files can be attached",
                 lh_core::media::FILES_LIMIT
             ));
@@ -190,15 +190,15 @@ impl Coordinator {
     /// person attached to it.
     pub(super) fn send_prompt(&mut self, session: &str, text: String) {
         if self.connection != Connection::Online || !self.ready() {
-            self.notice = Some("not sent: the session is not connected".into());
+            self.tell_problem("not sent: the session is not connected");
             return;
         }
         if self.selected.as_deref() != Some(session) {
-            self.notice = Some("not sent: that is not the session on screen".into());
+            self.tell_problem("not sent: that is not the session on screen");
             return;
         }
         if self.tray.uploading(session) {
-            self.notice = Some("not sent: a file is still arriving".into());
+            self.tell_problem("not sent: a file is still arriving");
             return;
         }
         let has_files = !self.tray.staged(session).is_empty();
@@ -210,11 +210,11 @@ impl Coordinator {
                 return self.go_on(session);
             }
 
-            self.notice = Some("not sent: nothing was written".into());
+            self.tell_problem("not sent: nothing was written");
             return;
         }
         if text.len() > PROMPT_LIMIT {
-            self.notice = Some("not sent: it is longer than a prompt may be".into());
+            self.tell_problem("not sent: it is longer than a prompt may be");
             return;
         }
         let text = if text.trim().is_empty() {
@@ -223,7 +223,7 @@ impl Coordinator {
             text
         };
         if self.pending().is_some() {
-            self.notice = Some("not sent: a prompt of this page is unresolved".into());
+            self.tell_problem("not sent: a prompt of this page is unresolved");
             return;
         }
 
@@ -261,7 +261,7 @@ impl Coordinator {
             return;
         }
         if text.len() > PROMPT_LIMIT {
-            self.notice = Some("not saved: the draft is longer than a prompt may be".into());
+            self.tell_problem("not saved: the draft is longer than a prompt may be");
             return;
         }
 
@@ -280,16 +280,16 @@ impl Coordinator {
     /// Sends the unresolved prompt again, under the key it already has.
     pub(super) fn retry(&mut self) {
         if !self.ready() {
-            self.notice = Some("not sent: the session is not connected".into());
+            self.tell_problem("not sent: the session is not connected");
             return;
         }
         let Some((pending_session, _)) = self.pending() else {
-            self.notice = Some("nothing is unresolved".into());
+            self.tell_problem("nothing is unresolved");
             return;
         };
         let pending_session = pending_session.to_owned();
         if self.selected.as_deref() != Some(pending_session.as_str()) {
-            self.notice = Some("not sent: that prompt is of a session not on screen".into());
+            self.tell_problem("not sent: that prompt is of a session not on screen");
             return;
         }
         let (mut tag, generation) = (self.tag, self.generation);
@@ -306,11 +306,11 @@ impl Coordinator {
     /// showing now.
     pub(super) fn stop(&mut self, session: &str, token: &str) {
         if self.selected.as_deref() != Some(session) || self.connection != Connection::Online {
-            self.notice = Some("that stop is out of date".into());
+            self.tell_problem("that stop is out of date");
             return;
         }
         if self.stop_token().as_deref() != Some(token) {
-            self.notice = Some("that stop is out of date".into());
+            self.tell_problem("that stop is out of date");
             return;
         }
         self.send(Up::Stop {
@@ -324,11 +324,11 @@ impl Coordinator {
     /// showing now. Nothing else gives consent.
     pub(super) fn answer(&mut self, session: &str, token: &str, allow: bool, note: Option<String>) {
         let Some(asking) = self.asking() else {
-            self.notice = Some("there is no question to answer".into());
+            self.tell_problem("there is no question to answer");
             return;
         };
         if self.selected.as_deref() != Some(session) || asking.out.token != token {
-            self.notice = Some("that approval is out of date: read it again".into());
+            self.tell_problem("that approval is out of date: read it again");
             return;
         }
         let approval = if allow {
@@ -343,7 +343,7 @@ impl Coordinator {
             .filter(|text| !text.is_empty());
 
         if note.as_ref().is_some_and(|text| text.len() > PROMPT_LIMIT) {
-            self.notice = Some("not sent: the note is longer than a prompt may be".into());
+            self.tell_problem("not sent: the note is longer than a prompt may be");
             return;
         }
 
@@ -371,7 +371,7 @@ impl Coordinator {
         });
 
         if !fresh {
-            self.notice = Some("that approval is out of date: read it again".into());
+            self.tell_problem("that approval is out of date: read it again");
             return;
         }
 
@@ -379,7 +379,7 @@ impl Coordinator {
         let total = items.len();
 
         if total <= 1 {
-            self.notice = Some("no other approval is waiting".into());
+            self.tell_problem("no other approval is waiting");
             return;
         }
 
@@ -400,11 +400,11 @@ impl Coordinator {
             return;
         }
         if self.asking().is_some() {
-            self.notice = Some("decide the pending approval first".into());
+            self.tell_problem("decide the pending approval first");
             return;
         }
         if self.current_mirror().glance.queue.is_empty() {
-            self.notice = Some("nothing is queued to send now".into());
+            self.tell_problem("nothing is queued to send now");
             return;
         }
 
@@ -419,22 +419,22 @@ impl Coordinator {
     /// nothing, rather than nothing at all.
     pub(super) fn rewind_block(&mut self, session: &str, block: &str) {
         if self.selected.as_deref() != Some(session) {
-            self.notice = Some("not rewound: that is not the session on screen".into());
+            self.tell_problem("not rewound: that is not the session on screen");
             return;
         }
         if !self.ready() {
-            self.notice = Some("not rewound: there is no connection".into());
+            self.tell_problem("not rewound: there is no connection");
             return;
         }
         if self.current_mirror().status.is_some() {
-            self.notice = Some("a turn runs: rewind when it ends".into());
+            self.tell("a turn runs: rewind when it ends");
             return;
         }
 
         // The context a rewind keeps is what was there before the prompt.
         let prompt = blocks::named(block).filter(|id| id.part == Part::User);
         let Some(to) = prompt.and_then(|id| id.seq.checked_sub(1)) else {
-            self.notice = Some("not rewound: that is not a prompt".into());
+            self.tell_problem("not rewound: that is not a prompt");
             return;
         };
         // What stands at the point before the prompt is what the confirmation
@@ -447,7 +447,9 @@ impl Coordinator {
         let text = match text {
             Ok(text) => text,
             Err(why) => {
-                self.notice = Some(why.into());
+                let (severity, words) = why.said();
+
+                self.tell_as(severity, words.into());
                 return;
             }
         };
@@ -461,7 +463,7 @@ impl Coordinator {
     /// written: what the state said was there to go on with.
     fn go_on(&mut self, session: &str) {
         if self.selected.as_deref() != Some(session) {
-            self.notice = Some("that is not the session on screen".into());
+            self.tell_problem("that is not the session on screen");
             return;
         }
 
@@ -474,15 +476,15 @@ impl Coordinator {
     /// Reads records before the window shown.
     pub(super) fn earlier(&mut self, session: &str) {
         if self.selected.as_deref() != Some(session) {
-            self.notice = Some("that page is not on screen".into());
+            self.tell_problem("that page is not on screen");
             return;
         }
         if !self.ready() {
-            self.notice = Some("not read: there is no connection".into());
+            self.tell_problem("not read: there is no connection");
             return;
         }
         if !self.older() {
-            self.notice = Some("the session begins here".into());
+            self.tell("the session begins here");
             return;
         }
         let Some(hot) = self.mirrors.get_mut(session) else {
@@ -492,7 +494,7 @@ impl Coordinator {
             return;
         }
         if hot.projection_cut || !hot.mirror.earlier_fits() {
-            self.notice = Some("earlier history is outside this window's limit".into());
+            self.tell_problem("earlier history is outside this window's limit");
             return;
         }
         hot.further = true;
@@ -501,12 +503,12 @@ impl Coordinator {
     /// Switches back to the session shown before this one.
     pub(super) fn before(&mut self) {
         let Some(prev) = self.previous_selected.clone() else {
-            self.notice = Some("no other session was shown yet".into());
+            self.tell("no other session was shown yet");
             return;
         };
         if !self.briefs.contains_key(&prev) {
             self.previous_selected = None;
-            self.notice = Some("the previous session is no longer listed".into());
+            self.tell_problem("the previous session is no longer listed");
             return;
         }
         self.show(Some(prev));
@@ -560,7 +562,7 @@ impl Coordinator {
         } else {
             self.tray.settle_prompt(&session);
         }
-        self.notice = Some(format!("not sent: {}", error_words(error)));
+        self.tell_problem(format!("not sent: {}", error_words(error)));
         self.refused = Some(Refused {
             session,
             text: pending.text,
