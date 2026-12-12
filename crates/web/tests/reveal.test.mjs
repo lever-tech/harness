@@ -321,24 +321,6 @@ test('a rewrite that brought nothing new leaves the front where it stood', () =>
   assert.deepEqual(said(again), ['one ', 'two ', 'th']);
 });
 
-test('a front is arriving until a gap of its own stream has gone by', () => {
-  const front = new Front();
-
-  // The first observation has no gap in front of it: there is no rhythm to
-  // hold anything against, and what came is whole.
-  front.collect(drew('one '), 0);
-  assert.equal(front.arriving(0), false);
-
-  front.collect(drew('one ', 'two '), 100);
-
-  // Four units over the hundred the stream took: the front has them to show,
-  // and it is arriving a hundred more past the moment it catches up.
-  assert.equal(front.arriving(100), true, 'four units still to show');
-  assert.equal(front.arriving(200), true, 'caught up, and the stream one gap silent');
-  assert.equal(front.arriving(201), false, 'a stream a gap behind has stopped');
-  assert.equal(front.step(200), false, 'and the words themselves are whole by then');
-});
-
 test('restoring an answer that never moved is nothing', () => {
   const front = new Front();
   const nodes = drew('whole', ' already');

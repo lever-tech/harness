@@ -397,10 +397,14 @@ summary > .head { user-select: text; }
 
 /* Sweeping: the train moves a tile in a period, which is one cell a frame
    and 2.4 s for a light to come round to a cell again — the clock the
-   terminal moves at. */
+   terminal moves at. It starts where the crown of a light that let go of a
+   front stood, `--shine-from`: the cell the crown was on is the tile's middle
+   at the start, so the hand-over goes on from the last of the words. A light
+   that never held a front starts a tile before the row, and comes in from the
+   left. */
 @keyframes shine {
-  from { background-position: -48ch 0; }
-  to { background-position: 0 0; }
+  from { background-position: var(--shine-from, -48ch) 0; }
+  to { background-position: calc(var(--shine-from, -48ch) + 48ch) 0; }
 }
 
 [data-motion="sweep"] > details > summary .head {
@@ -409,11 +413,11 @@ summary > .head { user-select: text; }
   animation: shine 2.4s linear infinite;
 }
 
-/* Held at the front: the words are still arriving and the row holds all of
-   them, so the crown stands at the last of them, where the reveal draws them
-   up to, and the words are what moves. The crown is one cell wide at the end
-   of the words, whatever the row's width, and nothing is animated: a light
-   that moved would be the token rate's, not the row's. */
+/* Held at the front: the words are still being written and the row holds all
+   of them, so the crown stands at the last of them, where the reveal draws
+   them up to, and the words are what moves. The crown is one cell wide at the
+   end of the words, whatever the row's width, and nothing is animated: a
+   light that moved would be the token rate's, not the row's. */
 [data-motion="front"] > details > summary .head {
   background-image: linear-gradient(90deg, var(--shine-base) 0 calc(100% - 2.5ch), var(--lv-ink) calc(100% - 0.5ch), var(--shine-base) 100%);
 }
