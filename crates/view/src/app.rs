@@ -877,51 +877,42 @@ impl App {
             .flatten();
         let strip_rows = usize::from(strip.is_some());
 
-        // Consent is a transient header row. Feedback is not: it says its
-        // piece on the draft's border, and takes no row of the history.
-        // There is nothing between the transcript and the draft border
-        // except an active strip.
+        // What waits on the person stands over the draft, as the web's dock
+        // does: what is asked and why in two rows, or the whole of the request
+        // while it is read, up to the bound a header had. The history gives
+        // its rows from the bottom, so nothing above it moves.
         let above = height.saturating_sub(draft.lines.len() + strip_rows);
         let most = above.min(height / 2);
         let waiting_view = self.waiting_view();
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
-        let facts = match self.review.is_some() {
-            true => Vec::new(),
-            false => live.facts_with(width, waiting_view.as_ref()),
-        };
-
-        // Fit faults before a full-height approval review so long reviews
-        // never starve errors to zero rows.
-        let review_lines = self
-            .review
-            .is_some()
-            .then(|| {
-                waiting_view
-                    .as_ref()
-                    .map(|waiting| Live::review(waiting, width))
-            })
-            .flatten();
-        let (mut lines, read) = match (self.review.as_mut(), review_lines) {
-            (Some(review), Some(review_lines)) => {
-                let review_min = review_lines.len().min(most.div_ceil(2));
-                let facts_cap = most.saturating_sub(review_min);
-                let mut fitted = live::fit(facts, width, facts_cap, height / 3);
-                let review_room = most.saturating_sub(fitted.len());
-                let reading = review.region(review_lines, review_room);
+        let asked = waiting_view
+            .as_ref()
+            .map(|waiting| match self.review.is_some() {
+                true => Live::review(waiting, width),
+                false => live::fit(
+                    live.facts_with(width, waiting_view.as_ref()),
+                    width,
+                    most,
+                    height / 3,
+                ),
+            });
+        let (panel, read) = match (self.review.as_mut(), asked) {
+            (Some(review), Some(lines)) => {
+                let reading = review.region(lines, most);
                 let read = reading.len();
 
-                fitted.splice(0..0, reading);
-                (fitted, read)
+                (reading, read)
             }
-            _ => (live::fit(facts, width, most, height / 3), 0),
+            (_, asked) => (asked.unwrap_or_default(), 0),
         };
         self.review_rows = read;
 
-        self.top_rows = lines.len();
-        let mut history = above.saturating_sub(self.top_rows);
+        let mut lines = Vec::new();
+        let mut history = above.saturating_sub(panel.len());
 
         self.view.rows = history;
         self.lay();
+        self.top_rows = lines.len();
         self.pin_scrolled_user(&mut lines, &mut history, width);
 
         let draft_top = above + strip_rows;
@@ -941,6 +932,7 @@ impl App {
             None => Vec::new(),
         };
         lines.extend(paint::paint(&self.view.outline, history, &marks));
+        lines.extend(panel);
         if let Some(strip) = strip {
             lines.push(strip);
         }
