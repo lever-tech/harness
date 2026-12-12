@@ -130,15 +130,28 @@ impl Session {
     }
 
     pub fn take(&mut self, effects: Vec<Effect>) {
+        if let Some(error) = self.ended(effects) {
+            panic!("the machine faulted: {error:?}");
+        }
+    }
+
+    /// Takes what the machine asks of a session that cannot go on: the
+    /// records are the log's as ever, and what it faulted with is given back
+    /// for the test to read instead of ending it.
+    pub fn ended(&mut self, effects: Vec<Effect>) -> Option<Error> {
+        let mut fault = None;
+
         for effect in effects {
             if let Effect::Append(record) = &effect {
                 self.log.push((**record).clone());
             }
             if let Effect::Fault(error) = &effect {
-                panic!("the machine faulted: {error:?}");
+                fault = Some(error.clone());
             }
             self.effects.push(effect);
         }
+
+        fault
     }
 
     pub fn feed(&mut self, input: Input) {

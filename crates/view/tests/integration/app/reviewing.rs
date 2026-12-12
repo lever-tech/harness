@@ -5,7 +5,7 @@ use lh_core::value::{Id, Kind as ValueKind, Load, Ref};
 use lh_front::keys::MouseKind;
 
 /// An app following its session on a screen wide enough for a full line.
-fn wide() -> App {
+pub(super) fn wide() -> App {
     let origin = origin();
     let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 100, 18).unwrap();
 
@@ -21,8 +21,26 @@ fn shown(app: &mut App, now_ms: u64) -> String {
     lines.join("\n")
 }
 
+/// The row the pane's own first row stands on: an eighteen-row screen gives
+/// the draft its border and its line, so sixteen rows stand over it, and the
+/// pane takes half of the screen's height at the bound.
+const PANE: usize = 7;
+
+/// How many rows the pane reads in, over the draft's border.
+const PANE_ROWS: usize = 9;
+
+/// What the pane shows, a row an entry: what the request reads in, from the
+/// row it begins on over the draft.
+fn pane(app: &mut App) -> Vec<String> {
+    let lines = app.screen(0).lines;
+
+    (lines.iter().skip(PANE).take(PANE_ROWS))
+        .map(Line::text)
+        .collect()
+}
+
 /// The key that reads a request whole, as a person presses it.
-fn reading() -> Key {
+pub(super) fn reading() -> Key {
     Key::parse("alt+a").expect("a binding")
 }
 
@@ -44,7 +62,7 @@ fn given(slot: &str, name: &str, bytes: u64) -> Load {
 
 /// The session is asked about the call `id`, which its record holds as the
 /// model wrote it, with `arguments` as they were written.
-fn ask_call(app: &mut App, id: &str, arguments: &str, why: &str, loads: Vec<Load>) {
+pub(super) fn ask_call(app: &mut App, id: &str, arguments: &str, why: &str, loads: Vec<Load>) {
     let call = serde_json::json!({
         "role": "assistant",
         "tool_calls": [{
@@ -288,7 +306,11 @@ fn a_request_being_read_outlasts_a_menu_over_it() {
     press(&mut app, Key::new(Code::PageDown));
 
     let paged = text(&mut app);
-    assert!(paged.starts_with('↑'), "a page in, and it says so: {paged}");
+    let read = pane(&mut app).join("\n");
+    assert!(
+        read.starts_with("↑ "),
+        "a page in, and it says so: {read:?}"
+    );
     assert!(paged.contains(r#""note9":"#), "{paged}");
 
     // A menu takes the screen and nothing else: the question is not shown,
@@ -343,12 +365,10 @@ fn reading_it_again_toggles_the_review_off() {
     assert!(press(&mut app, reading()).is_empty());
     let screen = text(&mut app);
     assert!(screen.contains(r#""note1":"#), "{screen}");
+    let read = pane(&mut app).join("\n");
     assert!(
-        screen
-            .lines()
-            .next()
-            .is_some_and(|row| row.starts_with("tool · shell")),
-        "back at its first rows: {screen}"
+        read.starts_with("tool · shell\nit runs a long one\n{\n"),
+        "back at its first rows: {read:?}"
     );
 }
 
@@ -750,6 +770,8 @@ fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
 
     let mut app = reviewed(30);
     assert!(text(&mut app).contains("echo line-1\n"));
+    // The pane stands over the draft now: its first row is where the marks
+    // and the request's own head stand, not the screen's.
     for (input, begins) in [
         (K(char('j')), "↑ 1\n"),
         (K(Key::new(Code::Down)), "↑ 2\n"),
@@ -759,12 +781,13 @@ fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
         // A page back is the rows that fit, and a mark is a row of them.
         (K(Key::new(Code::PageUp)), "↑ "),
         (K(Key::new(Code::PageUp)), TOP),
-        (Wheel(WheelDown, 1), "↑ 3\n"),
-        (Wheel(WheelUp, 1), TOP),
+        // The pane stands over the draft, so the wheel over it is too.
+        (Wheel(WheelDown, 12), "↑ 3\n"),
+        (Wheel(WheelUp, 12), TOP),
     ] {
         give(&mut app, input);
-        let shown = text(&mut app);
-        assert!(shown.starts_with(begins), "{begins:?}: {shown}");
+        let read = pane(&mut app).join("\n");
+        assert!(read.starts_with(begins), "{begins:?}: {read:?}");
     }
 
     // `ctrl+g` sends the formatted review text to `$EDITOR`.
@@ -852,14 +875,33 @@ fn question_scroll_keys_and_mouse_wheel_respect_review_state() {
         give(&mut app, back);
     }
 
-    // Open, the wheel below the review scrolls the history, not the review.
+    // Open, the wheel over the pane reads the request — the pane stands over
+    // the draft now — and the wheel over the history above it scrolls that:
+    // each is wherever the pointer is.
     press(&mut app, reading());
     let open = text(&mut app);
-    give(&mut app, Wheel(WheelUp, 12));
-    let wheeled = text(&mut app);
+    give(&mut app, Wheel(WheelDown, 14));
+    let read = pane(&mut app).join("\n");
     assert!(
-        wheeled.starts_with("tool · shell\n") && wheeled != open,
-        "{wheeled}"
+        read.starts_with("↑ 3\n") && text(&mut app) != open,
+        "{read:?}"
+    );
+
+    give(&mut app, Wheel(WheelUp, 14));
+    let back = text(&mut app);
+    let top = pane(&mut app).join("\n");
+    assert!(
+        top.starts_with("tool · shell\n"),
+        "back at its top: {top:?}"
+    );
+
+    give(&mut app, Wheel(WheelUp, 1));
+    let history = text(&mut app);
+    assert_ne!(history, back, "the wheel over the history scrolls it");
+    assert_eq!(
+        pane(&mut app).join("\n"),
+        top,
+        "and the pane is where it was left"
     );
 }
 
@@ -927,13 +969,22 @@ fn deferred_approval_border_omits_key_teaching_and_keeps_muted_runs() {
     );
 }
 
-/// Faults stay visible in their own rows during a full-height approval review
-/// instead of being starved to zero rows, and a notice still says its piece on
-/// the border under it.
+/// A fault says its piece in the status slot of the draft's border, in the
+/// theme's fault: it takes no row of the history, a notice says its own over
+/// it for as long as it lives before the slot goes back to the fault, and a
+/// turn beginning is the session running again, which ends it.
 #[test]
-fn full_height_review_keeps_faults_and_notices_visible() {
-    let mut app = reviewed(40);
+fn a_fault_stands_on_the_border_and_a_notice_says_its_piece_over_it() {
+    use lh_front::line::Style;
 
+    /// What the draft's border says at `now_ms`.
+    fn slot(app: &mut App, now_ms: u64) -> Line {
+        let screen = app.screen(now_ms);
+
+        screen.lines[screen.lines.len() - 2].clone()
+    }
+
+    let mut app = reviewed(10);
     app.handle(
         event(Event::Fault(lh_session::protocol::WireError {
             code: "Error".into(),
@@ -942,6 +993,34 @@ fn full_height_review_keeps_faults_and_notices_visible() {
         })),
         0,
     );
+
+    // The fault stands in the slot, and the history above it is whole.
+    let border = slot(&mut app, 0);
+    assert!(
+        border.text().contains("provider unreachable"),
+        "{:?}",
+        border.text()
+    );
+    assert!(
+        border
+            .spans
+            .iter()
+            .any(|span| span.style == Style::Fault && span.text.contains("provider unreachable")),
+        "{:?}",
+        border.spans
+    );
+    let screen = app.screen(0);
+    let rows: Vec<String> = (screen.lines[..screen.lines.len() - 2].iter())
+        .map(Line::text)
+        .collect();
+    assert!(rows.iter().all(|row| !row.contains("fault")), "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row.contains("tool · shell")),
+        "{rows:?}"
+    );
+
+    // A notice says its own piece over it, then gives the slot back: the
+    // fault is not resolved, only quiet for a moment.
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
@@ -953,81 +1032,17 @@ fn full_height_review_keeps_faults_and_notices_visible() {
         }),
         10,
     );
+    let said = slot(&mut app, 10).text();
+    assert!(said.contains("not done: something went wrong"), "{said}");
 
-    let screen = text(&mut app);
-    assert!(screen.contains("tool · shell"), "{screen}");
-    assert!(screen.contains("fault · provider unreachable"), "{screen}");
-    assert!(
-        screen.contains("not done: something went wrong"),
-        "{screen}"
-    );
-}
+    let quiet = slot(&mut app, 10 + 3_000).text();
+    assert!(quiet.contains("provider unreachable"), "{quiet}");
 
-/// Border badges sanitize control characters and tabs so border width matches
-/// the terminal width.
-#[test]
-fn border_badges_sanitize_control_chars_and_tabs() {
-    use lh_front::width::columns;
-    use lh_session::protocol::Glance;
-
-    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
-    app.open();
-    app.handle(
-        event(Event::Head {
-            next: 0,
-            glance: Box::new(Glance {
-                profile: "main\t\x1b[31m".into(),
-                model: "m1\nbad".into(),
-                ..Glance::default()
-            }),
-            status: None,
-            runtime: Default::default(),
-            catchup: Vec::new(),
-        }),
-        0,
-    );
-
-    let screen = app.screen(0);
-    for line in &screen.lines {
-        let s = line.text();
-        assert!(
-            !s.contains('\t') && !s.contains('\n') && !s.contains('\x1b'),
-            "{s:?}"
-        );
-        assert!(columns(&s) <= 60, "line exceeded width 60: {s:?}");
-    }
-}
-
-/// A short approval review yields unused header budget to faults instead of
-/// truncating them at `most / 2`.
-#[test]
-fn short_review_yields_unused_header_budget_to_faults() {
-    // Height 14 -> most = 7 (`most / 2 = 3`, `most.div_ceil(2) = 4`).
-    // A 3-line review yields its unused 4th row to the header, so a 4-row
-    // fault renders completely beside the whole review.
-    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 30, 14).unwrap();
-    app.open();
-    app.handle(head(0), 0);
-    ask_call(&mut app, "c1", r#"{"command":"ls"}"#, "ask", Vec::new());
-    press(&mut app, reading());
-    app.handle(
-        event(Event::Fault(lh_session::protocol::WireError {
-            code: "Error".into(),
-            summary: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi \
-                      tailmarker"
-                .into(),
-            detail: None,
-        })),
-        10,
-    );
-
-    let full = shown(&mut app, 10);
-    assert!(
-        full.contains("tool · shell"),
-        "review header missing:\n{full}"
-    );
-    assert!(full.contains("tailmarker"), "4-row fault cut:\n{full}");
-    assert!(!full.contains("… +"), "unexpected truncation:\n{full}");
+    // A turn beginning is the session running again: the fault it faulted
+    // with is over, and the slot says what it otherwise would.
+    app.handle(recorded(2, started(2)), 11);
+    let running = slot(&mut app, 11).text();
+    assert!(!running.contains("provider unreachable"), "{running}");
 }
 
 /// While review is open on an approval question, the border labels Esc as

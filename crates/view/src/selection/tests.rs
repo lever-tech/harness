@@ -117,10 +117,9 @@ fn point(key: Key, index: u32, at: u32) -> Point {
     }
 }
 
-/// The screen a test reads: the history alone, with nothing above or below it.
+/// The screen a test reads: the history alone, with nothing under it.
 fn framed<'a>(outline: &'a Outline<Key, Line>, below: &'a Below) -> Frame<'a> {
     Frame {
-        above: &[],
         outline,
         history: 40,
         below,
