@@ -30,8 +30,15 @@ pub(super) const CLICK_MS: u64 = 400;
 /// How often a drag held past the edge of the history takes one more row.
 pub(super) const EDGE_MS: u64 = 60;
 
-/// What the button went down on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The control a press on the border's badge is, named by the row it opens.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Badge {
+    Parent(String),
+    Sessions,
+}
+
+/// What pressing a cell asks for.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Target {
     /// A row of the history's text: the selection begins here.
     Text(selection::Point),
@@ -40,19 +47,22 @@ pub(super) enum Target {
     Block { key: page::Key, head: bool },
     /// The prompt pinned above the history: a click shows it.
     Sticky(page::Key),
-    /// The draft's left badge: a click goes to the parent named there, or
-    /// lists the sessions where it names none.
-    Badge,
+    /// The draft's left badge: a click goes to the named row, or lists the
+    /// sessions where it names none. Which control it is, and how wide the
+    /// badge was, are read where the press lands, so a border that redraws
+    /// under the button still acts on the badge that was pressed.
+    Badge { of: Badge, width: usize },
     /// A row a click does nothing on: a fact above the history, the draft's
     /// own rows, the border past its badge.
     Nothing,
 }
 
 /// The press the button is down from, and what its click was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Press {
     pub target: Target,
-    /// The surface cell it went down on: a second click counts only here.
+    /// The surface cell it went down on: a second click counts only here, and
+    /// a release inside the badge counts while it is still inside it.
     pub cell: (usize, usize),
     pub at: u64,
     /// How many clicks this one is, from one. A fourth begins again.
@@ -80,7 +90,7 @@ pub(super) struct Drag {
 /// edge it is held past takes its next row.
 ///
 /// A key, a paste, a resize or another session ends it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Pointer {
     /// The last press, kept past its release so a second click on the same
     /// cell and within [`CLICK_MS`] counts as one more.
@@ -93,7 +103,7 @@ pub(super) struct Pointer {
 impl Pointer {
     /// How many clicks a press on `cell` at `now_ms` is.
     fn count(&self, cell: (usize, usize), now_ms: u64) -> u8 {
-        let Some(press) = self.press else {
+        let Some(press) = &self.press else {
             return 1;
         };
         if press.cell != cell || now_ms.saturating_sub(press.at) > CLICK_MS {
@@ -147,8 +157,8 @@ impl App {
         if row >= usize::from(self.height) {
             return None;
         }
-        if let Some(line) = self.above.get(row) {
-            return named(line, Band::Above, column);
+        if let Some((band, line)) = self.above.get(row) {
+            return named(line, *band, column);
         }
         if row >= self.below_top {
             let (band, line) = self.below.get(row - self.below_top)?;
@@ -238,7 +248,13 @@ impl App {
         // leaving it.
         if row >= self.below_top {
             let target = match row + 1 == self.editor_top && column < self.badge {
-                true => Target::Badge,
+                true => Target::Badge {
+                    of: match self.parent_at(column) {
+                        Some(parent) => Badge::Parent(parent),
+                        None => Badge::Sessions,
+                    },
+                    width: self.badge,
+                },
                 false => Target::Nothing,
             };
             self.pointer.press = Some(Press {
@@ -297,12 +313,17 @@ impl App {
 
     /// The button moved to a surface cell while it is down.
     pub(super) fn drag(&mut self, column: usize, row: usize, now_ms: u64) {
-        let Some(press) = self.pointer.press else {
+        let Some(cell) = self.pointer.press.as_ref().map(|press| press.cell) else {
             return;
         };
         if self.pointer.drag.is_none() {
             return;
         }
+
+        // A drag that began below the history keeps its head there: over the
+        // empty rows of a draft it takes nothing, and never reaches back into
+        // the history to scroll it under the person's hand.
+        let below = cell.1 >= self.below_top;
 
         // The head is the text under the pointer. A row that draws nothing of
         // its own — a blank line of the draft — leaves the head where it is,
@@ -313,7 +334,7 @@ impl App {
         let (point, edge) = match self.point_at(column, row) {
             Some(point) if row >= self.top_rows && row < self.below_top => (Some(point), edge),
             Some(point) => (Some(point), None),
-            None if last || row < self.top_rows => {
+            None if (last || row < self.top_rows) && !below => {
                 let point = match at < self.view.rows {
                     true => self.point_at(column, self.top_rows + at),
                     false => None,
@@ -324,7 +345,7 @@ impl App {
             None => (None, None),
         };
 
-        let moved = press.cell != (column, row);
+        let moved = cell != (column, row);
         let Some(drag) = &mut self.pointer.drag else {
             return;
         };
@@ -339,9 +360,9 @@ impl App {
         self.pointer.due = edge.map(|_| now_ms.saturating_add(EDGE_MS));
     }
 
-    /// The button came up: what the gesture turned out to be.
-    pub(super) fn release(&mut self, intents: &mut Vec<Intent>) {
-        let Some(press) = self.pointer.press else {
+    /// The button came up at a surface cell: what the gesture turned out to be.
+    pub(super) fn release(&mut self, column: usize, row: usize, intents: &mut Vec<Intent>) {
+        let Some(press) = self.pointer.press.clone() else {
             self.pointer.drag = None;
             self.pointer.due = None;
 
@@ -350,6 +371,23 @@ impl App {
 
         let moved = self.pointer.drag.is_some_and(|drag| drag.moved);
         self.pointer.due = None;
+
+        // A press on the border's badge that comes up in the cells it was
+        // pressed in is still its click, however far into them the pointer
+        // drifted: the control was resolved where the button went down, so a
+        // border redrawn under it still opens the row the badge named. A
+        // drag that leaves the badge's cells selects instead.
+        if let Target::Badge { of: badge, width } = &press.target
+            && (!moved || row == press.cell.1 && column < *width)
+        {
+            self.pointer.drag = None;
+            match badge {
+                Badge::Parent(parent) => self.show(parent),
+                Badge::Sessions => self.act(Action::Sessions, intents),
+            }
+
+            return;
+        }
 
         // A drag, or a click that took a word or a row, copies what it took
         // and is gone: what was selected is not left on the screen.
@@ -363,12 +401,7 @@ impl App {
         self.pointer.drag = None;
         match press.target {
             Target::Sticky(key) => self.view.outline.show(key),
-            // The parent's name is read again where the click lands: a press
-            // names no session of its own, and the border is the same border.
-            Target::Badge => match self.parent_at(press.cell.0) {
-                Some(parent) => self.show(&parent),
-                None => self.act(Action::Sessions, intents),
-            },
+            Target::Badge { .. } => (),
             Target::Text(point) => {
                 if let Band::History {
                     key,

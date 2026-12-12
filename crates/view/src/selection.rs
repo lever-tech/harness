@@ -20,10 +20,10 @@
 //! person typed, the border says what the session is — and copies exactly as
 //! it is drawn. A run that names no row of its own (a rule, the fill of a
 //! border, a frame) copies nothing: it is never a column of the copy.
-use crate::{outline::Outline, page};
+use crate::{outline::Outline, page, page::lines::live::Above};
 use lh_front::{
     Line,
-    source::{self, Place, RowSource, Slot},
+    source::{self, Place, RowSource},
 };
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
@@ -50,8 +50,8 @@ pub(crate) enum Half {
 pub(crate) enum Band {
     /// A logical row of the history, in one block's half.
     History { key: page::Key, half: Half },
-    /// A row of the text above the history: a fact, a notice, the pinned prompt.
-    Above,
+    /// A row of the text above the history, by the fact it belongs to.
+    Above(Above),
     /// The attachment strip above the draft's border.
     Strip,
     /// The draft's border.
@@ -93,8 +93,9 @@ pub(crate) struct Row<'a> {
 /// The screen as a selection reads it: the rows above the history, the
 /// history, and what lies below it.
 pub(crate) struct Frame<'a> {
-    /// Facts, faults and the prompt pinned above the history.
-    pub above: &'a [Line],
+    /// Facts, faults and the prompt pinned above the history, each with what
+    /// says it is the row it was.
+    pub above: &'a [(Band, Line)],
     pub outline: &'a Outline<page::Key, Line>,
     /// The screen rows the history takes: its own, and the blank ones under them.
     pub history: usize,
@@ -191,9 +192,9 @@ impl Frame<'_> {
     /// each with the screen row it stands on.
     fn rows(&self, scope: Scope) -> Vec<Row<'_>> {
         let mut rows = Vec::new();
-        for (at, line) in self.above.iter().enumerate() {
+        for (at, (band, line)) in self.above.iter().enumerate() {
             rows.push(Row {
-                band: Some(Band::Above),
+                band: Some(*band),
                 line: Some(line),
                 at: Some(at),
             });
@@ -352,36 +353,6 @@ pub(crate) fn text(frame: &Frame, anchor: Point, head: Point) -> Option<Copied> 
     }
 
     walk.finish()
-}
-
-/// Names the rows above the history afresh, in reading order: one name per
-/// logical row, so a copy of them anchors to the row it began on and no two
-/// of them — two facts, each counted from zero of its own — share one.
-pub(crate) fn name_above(lines: &mut [Line]) {
-    let mut names: BTreeMap<usize, Arc<RowSource>> = BTreeMap::new();
-    let mut next = 0;
-
-    for line in lines {
-        for span in &mut line.spans {
-            let Some(slot) = &span.slot else {
-                continue;
-            };
-            let identity = Arc::as_ptr(&slot.row) as usize;
-            let at = slot.at;
-            let old = slot.row.clone();
-            let row = names.entry(identity).or_insert_with(|| {
-                let mut source = (*old).clone();
-                source.index = next;
-                next += 1;
-
-                Arc::new(source)
-            });
-            span.slot = Some(Slot {
-                row: row.clone(),
-                at,
-            });
-        }
-    }
 }
 
 /// Where one end of a selection stands on the last layout: the screen row of
