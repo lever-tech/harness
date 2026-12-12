@@ -1,9 +1,12 @@
 /// The command of a fake MCP server: this test binary again, running only
 /// the test `test`, which calls [`mcp_server`]. It logs each line it reads
-/// to `log`, moves the test clock in `clock`, and answers `initialize` with
-/// `version`.
+/// to `log`, moves the test clock in `clock`, answers `initialize` with
+/// `version`, and is told the PID of the process that starts it — the one that
+/// named itself in `LH_TEST_PARENT_PID`, else the shell's own parent, whether
+/// that is the test, `lh` or a shell of the test's — so it can end with that
+/// process even if that process goes before the server looks.
 pub fn mcp_command(test: &str, log: &Path, clock: &Path, version: &str) -> Vec<String> {
-    let script = r#"LH_TEST_MCP="$1" LH_CLOCK="$2" LH_TEST_MCP_VERSION="$3" exec "$0" --exact "$4" -q --test-threads=1 3>&1 >/dev/null"#;
+    let script = r#"LH_TEST_MCP="$1" LH_CLOCK="$2" LH_TEST_MCP_VERSION="$3" LH_TEST_PARENT_PID="${LH_TEST_PARENT_PID:-$PPID}" exec "$0" --exact "$4" -q --test-threads=1 3>&1 >/dev/null"#;
     let exe = std::env::current_exe().unwrap();
     let path = |path: &Path| path.to_str().unwrap().to_owned();
     let args = [
@@ -18,6 +21,46 @@ pub fn mcp_command(test: &str, log: &Path, clock: &Path, version: &str) -> Vec<S
         .chain(args)
         .collect()
 }
+/// How long a fake server's parent may be gone before its child notices: the
+/// bound on a helper's life that no cleanup in the test can promise.
+const PARENT_CHECK: Duration = Duration::from_millis(50);
+
+/// Ends this process once the one that started it is gone, however that parent
+/// went: a `Drop` in the test covers a test that returns, and nothing covers a
+/// run that is killed, aborts or is interrupted. The fixtures that must ignore
+/// TERM and their stdin closing would otherwise park until the machine noticed.
+/// Nothing portable names a parent's death: `PR_SET_PDEATHSIG` follows the
+/// parent thread, so a child spawned by a thread that ends early would be
+/// killed while its test still runs, and macOS has no such signal at all. This
+/// asks the kernel who its parent is every `PARENT_CHECK` instead; a live
+/// process keeps its ID, so any other answer is a parent already gone. The one
+/// that starts a helper names itself in `LH_TEST_PARENT_PID`: a parent killed
+/// between the fork and this first answer would otherwise leave a baseline
+/// taken from the process that reaped the child, and none of it would notice.
+pub fn die_with_parent() {
+    let named = std::env::var("LH_TEST_PARENT_PID").ok().map(|pid| {
+        pid.trim()
+            .parse::<libc::pid_t>()
+            .unwrap_or_else(|_| panic!("LH_TEST_PARENT_PID={pid}"))
+    });
+    let parent = named.unwrap_or_else(|| {
+        // SAFETY: getppid takes no arguments and reads no memory.
+        unsafe { libc::getppid() }
+    });
+    let watch = move || {
+        loop {
+            // SAFETY: getppid takes no arguments and reads no memory.
+            if unsafe { libc::getppid() } != parent {
+                process::exit(0);
+            }
+            thread::sleep(PARENT_CHECK);
+        }
+    };
+    thread::Builder::new()
+        .name("parent".into())
+        .spawn(watch)
+        .unwrap();
+}
 /// A fake MCP server over stdio, when `LH_TEST_MCP` names its log; else it
 /// returns at once. Messages go out on descriptor 3, as the test harness
 /// owns stdout. Its tools, over two pages: `echo` gives its arguments back,
@@ -30,7 +73,8 @@ pub fn mcp_command(test: &str, log: &Path, clock: &Path, version: &str) -> Vec<S
 /// and exits; `batch` sends a batch of notifications and one of requests,
 /// gives back the line lh answers with, and answers in a batch with a
 /// `ping`; `stubborn` makes it ignore TERM and its stdin closing, and
-/// `deaf` makes it ignore both too and never answer. With
+/// `deaf` makes it ignore both too and never answer; either ends with the
+/// test that started it. With
 /// `LH_TEST_MCP_LIST` set to `PAGES,TOOLS`, the list is that many pages of
 /// that many tools; with `LH_TEST_MCP_LIST_MS`, listing moves the clock that
 /// many milliseconds; with `LH_TEST_MCP_NOISE` set to a count, it prints that
@@ -55,6 +99,9 @@ pub fn mcp_server() {
     let Some(log) = std::env::var_os("LH_TEST_MCP") else {
         return;
     };
+    // A test may end in a way no cleanup of its own sees: this server ends
+    // with it regardless.
+    die_with_parent();
     // SAFETY: the command opens descriptor 3 for this process to write.
     let mut out = unsafe { fs::File::from_raw_fd(3) };
     let mut log = fs::OpenOptions::new()
@@ -327,7 +374,8 @@ pub fn mcp_server() {
             }
         }
     }
-    // A stubborn one outlives its stdin, its output open, until killed.
+    // A stubborn one outlives its stdin and its output stays open, until it is
+    // killed or the test that started it ends.
     if stubborn {
         loop {
             thread::park();

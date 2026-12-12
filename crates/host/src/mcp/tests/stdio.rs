@@ -483,6 +483,110 @@ fn a_call_that_times_out_kills_a_server_that_ignores_term_and_its_stdin_closing(
     );
 }
 
+/// The shell that starts the fake server in
+/// [`a_fake_server_ends_when_the_test_that_started_it_is_killed`], ended by the
+/// test or, if the test panics first, by this `Drop`: a shell left alive keeps
+/// the server it parked running, its parent still there.
+struct Shell(Option<Child>);
+impl Shell {
+    /// Ends it as a killed run would, with no cleanup of its own, then reaps it.
+    fn end(&mut self) {
+        let mut child = self.0.take().unwrap();
+        // SAFETY: this test's own unreaped child, so the PID is still its own.
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        child.wait().unwrap();
+    }
+}
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A killed test run reaches no `Drop`, so nothing in the test can end the
+/// fake server it started. A `stubborn` one answers and then ignores TERM and
+/// its stdin closing: only its parent's death ends it, and the output it holds
+/// open closes with it.
+#[test]
+fn a_fake_server_ends_when_the_test_that_started_it_is_killed() {
+    let fake = fixture("2025-06-18");
+    let call = json!({"jsonrpc": "2.0", "id": 0, "method": "tools/call",
+        "params": {"name": "stubborn"}});
+    let fed = fake.dir.path().join("call");
+    fs::write(&fed, format!("{call}\n")).unwrap();
+    let wired = fake.dir.path().join("parent");
+    // A parent of this test's own, so the test can end it as a killed run
+    // does: the shell starts the server on the call it is fed, names itself as
+    // the parent the server has, and waits. Its standard input is a file, as a
+    // shell gives its own background.
+    let script = format!(
+        r#"LH_TEST_PARENT_PID="$$" "$@" < "{}" & echo $! > "{}"; wait"#,
+        fed.display(),
+        wired.display()
+    );
+    let mut spawned = Command::new("/bin/sh")
+        .args(["-c", &script, "--"])
+        .args(&fake.command)
+        .stdout(ProcessStdio::piped())
+        .spawn()
+        .unwrap();
+    // The server's output is what keeps this pipe open once its parent is
+    // gone, so it closes only when the server ends.
+    let mut output = spawned.stdout.take().unwrap();
+    let mut parent = Shell(Some(spawned));
+    let heard = Arc::new(Mutex::new(String::new()));
+    let copy = heard.clone();
+    let answered = thread::spawn(move || {
+        let mut chunk = [0u8; 1024];
+        while let Ok(read) = output.read(&mut chunk)
+            && read > 0
+        {
+            let text = String::from_utf8_lossy(&chunk[..read]).into_owned();
+            copy.lock().unwrap().push_str(&text);
+        }
+    });
+    let pid_of = || -> Option<libc::pid_t> {
+        // A line the shell finished writing: a number still being written is
+        // no process ID to signal.
+        fs::read_to_string(&wired)
+            .ok()?
+            .strip_suffix('\n')?
+            .parse()
+            .ok()
+    };
+    assert!(
+        until(|| pid_of().is_some()),
+        "the fake server never started"
+    );
+    // It answered, and its stdin is closed behind it: only the end of its
+    // parent can end it now.
+    assert!(
+        until(|| heard.lock().unwrap().contains("stubborn")),
+        "the fake server never answered"
+    );
+    let server = pid_of().unwrap();
+    parent.end();
+    let ended = until(|| answered.is_finished());
+    if !ended {
+        // SAFETY: the fake server this test started, named by a line its own
+        // parent finished writing.
+        unsafe {
+            libc::kill(server, libc::SIGKILL);
+        }
+    }
+    answered.join().unwrap();
+    let heard = heard.lock().unwrap().clone();
+    assert!(
+        ended,
+        "the fake server outlived the parent that started it: {heard:?}"
+    );
+}
+
 #[test]
 fn an_initialize_answer_past_the_limit_fails_the_start() {
     let fake = fixture("2025-06-18");
