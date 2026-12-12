@@ -196,6 +196,17 @@ impl<K, L> Row<K, L> {
     }
 }
 
+/// The cells a block's own words have on a surface `width` wide: the screen
+/// less the column its depth and its mark stand in, which is what a caller
+/// outside the layout needs to know where a row's words end.
+pub(crate) fn room<K>(width: usize, block: &Block<K>) -> usize {
+    let marked = block.depth > 0 || block.shape != Shape::Plain;
+    // A narrow screen still keeps a column for the text.
+    let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
+
+    width.saturating_sub(gutter)
+}
+
 fn gutter(depth: usize, marked: bool) -> usize {
     match (depth, marked) {
         (depth, false) => depth * 2,
@@ -373,10 +384,9 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             let open = self.is_open(block);
             let last = is_last(blocks, index);
 
-            let marked = block.depth > 0 || block.shape != Shape::Plain;
-            // A narrow screen still keeps a column for the text.
-            let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
-            let room = width.saturating_sub(gutter);
+            let room = room(width, block);
+            // The column the block's own words stand clear of.
+            let gutter = width - room;
 
             let fresh = |lines: &Lines<L>| {
                 lines.stamp == block.stamp && lines.width == room && lines.mover == mover[index]
