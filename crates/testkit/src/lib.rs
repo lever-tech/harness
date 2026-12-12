@@ -829,17 +829,15 @@ pub fn succeeded(output: &Output) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+/// What `command` printed, both pipes read as they come: a program a test runs
+/// to its end, started as [`spawn`] starts one.
 pub fn output(command: &mut Command) -> Output {
-    collect(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    )
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    collect(spawn(command).unwrap())
 }
 /// `output` of a `child` spawned with piped stdout and stderr.
-pub fn collect(mut child: process::Child) -> Output {
+pub fn collect(mut child: Child) -> Output {
     // Drained as it comes, so a full pipe never stalls the child.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         thread::spawn(move || {

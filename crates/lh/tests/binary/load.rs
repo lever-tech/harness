@@ -98,19 +98,18 @@ fn run_expands_mentioned_mount_files_and_archives_on_completion() {
     let (owner, client) = Owner::start(root.path());
     drop(client);
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lh"))
-        .args([
-            "run",
-            "--state-dir",
-            owner.state.to_str().unwrap(),
-            "--session",
-            "new",
-            "--prompt",
-            "do as @own/fix.md says, ignoring @not/a/file",
-            "--archive",
-        ])
-        .output()
-        .unwrap();
+    let mut command = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root.path());
+    command.args([
+        "run",
+        "--state-dir",
+        owner.state.to_str().unwrap(),
+        "--session",
+        "new",
+        "--prompt",
+        "do as @own/fix.md says, ignoring @not/a/file",
+        "--archive",
+    ]);
+    let output = lh_testkit::output(&mut command);
 
     assert!(
         output.status.success(),

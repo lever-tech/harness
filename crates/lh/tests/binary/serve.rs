@@ -373,7 +373,7 @@ fn serve_serves_a_configuration_it_cannot_read_and_its_stats_say_why() {
 /// `lh serve` started as a service manager starts it: `listener` as
 /// descriptor 3, and `LISTEN_PID` and `LISTEN_FDS` saying it is for this
 /// process.
-fn started_with(root: &std::path::Path, listener: std::os::fd::RawFd) -> std::process::Child {
+fn started_with(root: &std::path::Path, listener: std::os::fd::RawFd) -> lh_testkit::Child {
     use std::os::unix::process::CommandExt;
 
     let lh = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root);
@@ -409,7 +409,8 @@ fn started_with(root: &std::path::Path, listener: std::os::fd::RawFd) -> std::pr
     }
 
     let _forking = crate::FORKING.read();
-    command.spawn().unwrap()
+
+    lh_testkit::spawn(&mut command).unwrap()
 }
 
 #[test]

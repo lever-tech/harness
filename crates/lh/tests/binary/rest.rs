@@ -13,7 +13,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
-    process::{Child, Stdio},
+    process::Stdio,
     sync::mpsc,
 };
 
@@ -22,14 +22,8 @@ const CHILD_WORDS: &str = "private child findings available only through wait";
 const RESTING: &str = "I delegated the work";
 const LAST: &str = "the lead's last answer";
 
-struct Run(Child);
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+/// The lead's run: ended with the test by the guard its child carries.
+struct Run(lh_testkit::Child);
 
 fn agent(id: &str, arguments: serde_json::Value) -> serde_json::Value {
     json!([lh_testkit::tool_call(0, id, "agent", arguments)])
