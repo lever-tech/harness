@@ -939,8 +939,9 @@ fn deferred_approval_border_omits_key_teaching_and_keeps_muted_runs() {
 }
 
 /// A fault says its piece in the status slot of the draft's border, in the
-/// theme's fault: it takes no row of the history, and a notice says its own
-/// over it for as long as it lives before the slot goes back to the fault.
+/// theme's fault: it takes no row of the history, a notice says its own over
+/// it for as long as it lives before the slot goes back to the fault, and a
+/// turn beginning is the session running again, which ends it.
 #[test]
 fn a_fault_stands_on_the_border_and_a_notice_says_its_piece_over_it() {
     use lh_front::line::Style;
@@ -1005,6 +1006,12 @@ fn a_fault_stands_on_the_border_and_a_notice_says_its_piece_over_it() {
 
     let quiet = slot(&mut app, 10 + 3_000).text();
     assert!(quiet.contains("provider unreachable"), "{quiet}");
+
+    // A turn beginning is the session running again: the fault it faulted
+    // with is over, and the slot says what it otherwise would.
+    app.handle(recorded(2, started(2)), 11);
+    let running = slot(&mut app, 11).text();
+    assert!(!running.contains("provider unreachable"), "{running}");
 }
 
 /// While review is open on an approval question, the border labels Esc as

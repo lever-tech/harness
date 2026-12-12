@@ -127,7 +127,7 @@ fn copy_of(intents: Vec<Intent>) -> Option<String> {
 }
 
 /// The screen as a person sees it: what each row says, and the ground it
-/// stands on, which is how a row pinned above the history reads.
+/// stands on.
 fn shown(app: &mut App, now: u64) -> Vec<(String, Option<Style>)> {
     let screen = app.screen(now);
 
