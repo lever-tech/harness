@@ -275,7 +275,10 @@ impl Pty {
         );
         let before = modes(&master);
         let mut command = crate::lh(root);
-        command.args([kind, "--state-dir"]).arg(state);
+        if !kind.is_empty() {
+            command.arg(kind);
+        }
+        command.arg("--state-dir").arg(state);
         if root.join("config.json").exists() {
             command.args(["--config", "config.json"]);
         } else if root.join("config").is_file() {
@@ -414,6 +417,20 @@ impl Pty {
         );
     }
 
+    /// What the client left on, past the terminal it gave back: the one line
+    /// that opens the session it was showing again.
+    fn again(&self) -> String {
+        let at = self
+            .output
+            .windows(LEAVE.len())
+            .rposition(|window| window == LEAVE)
+            .expect("the terminal given back")
+            + LEAVE.len();
+        let said = String::from_utf8_lossy(&self.output[at..]);
+
+        said.lines().next_back().unwrap_or_default().to_owned()
+    }
+
     fn exit(&mut self) {
         let mut status = None;
         self.until("client exit", |pty| {
@@ -427,9 +444,12 @@ impl Pty {
             self.screen.text()
         );
         self.read();
+        // The terminal is the person's again before anything is said of it:
+        // the leave, and then the line that opens what it showed again.
+        let again = self.again();
         assert!(
-            self.output.ends_with(LEAVE),
-            "missing final leave: {:?}",
+            again.starts_with("lh ") && again.contains(" --session "),
+            "missing the line this leaves on: {again:?} of {:?}",
             String::from_utf8_lossy(&self.output)
         );
         let after = modes(&self.master);
@@ -527,6 +547,15 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     first.shown("finished");
     first.finished(&owner.state, &session, 1);
     first.quit();
+    // The line the client leaves on names the session it showed, and where it
+    // was found: the two are what a person needs to be back in it.
+    assert_eq!(
+        first.again(),
+        format!(
+            "lh --config config.json --state-dir {} --session {session}",
+            owner.state.display()
+        )
+    );
     assert!(owner.alive());
     assert!(owner.state.join("daemon.sock").exists());
 
@@ -537,6 +566,29 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     second.quit();
     assert!(owner.alive());
     assert_eq!(provider.finish().len(), 1);
+}
+
+/// The plain command is the same client under another name, and it leaves the
+/// same line: the session it showed, by the command that opens it again.
+#[test]
+fn the_plain_command_leaves_the_line_that_opens_its_session_again() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let mut tty = Pty::command(root.path(), &owner.state, "", &[], &[]);
+    let session = tty.session(&owner.state);
+
+    tty.quit();
+    assert_eq!(
+        tty.again(),
+        format!(
+            "lh --config config.json --state-dir {} --session {session}",
+            owner.state.display()
+        )
+    );
+    assert!(owner.alive());
+    assert_eq!(provider.finish().len(), 0);
 }
 
 #[test]

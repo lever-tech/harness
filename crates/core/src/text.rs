@@ -3,7 +3,7 @@
 use std::{collections::VecDeque, fmt::Write};
 
 /// Quote a word for a POSIX shell unless it is plainly safe.
-pub(crate) fn shell_word(word: &str) -> String {
+pub fn shell_word(word: &str) -> String {
     let plain = |ch: char| ch.is_ascii_alphanumeric() || "/._-+=:@,".contains(ch);
     if !word.is_empty() && word.chars().all(plain) {
         word.into()
