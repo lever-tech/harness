@@ -1419,7 +1419,7 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
         &mut out,
         "latency",
         &[format!(
-            "ttft p50 {} / p95 {} · decode {} t/s",
+            "ttft p50 {} / p95 {} · dec {} t/s",
             fmt_ms(s.ttft_p50_ms),
             fmt_ms(s.ttft_p95_ms),
             fmt_rate(s.avg_decode_tok_s),

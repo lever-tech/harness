@@ -1114,7 +1114,7 @@ fn a_turn_shows_rates_when_known_and_falls_back_to_observed_first_output() {
                     "decode": {"tokens": 60, "ms": 1000, "measured": false}},
     }));
     assert!(
-        speeds.contains("encode 400.0 tok/s · decode 60.0 tok/s"),
+        speeds.contains("enc 400.0 tok/s · dec 60.0 tok/s"),
         "{speeds}"
     );
     assert!(!speeds.contains("TTFT"));
@@ -1123,7 +1123,7 @@ fn a_turn_shows_rates_when_known_and_falls_back_to_observed_first_output() {
         "http_status": 200, "answer_ms": [300, 1300], "output_ms": [250, 1300],
         "usage": {"prompt_tokens": 100, "completion_tokens": 61, "reasoning_tokens": 0},
     }));
-    assert!(measured.contains("decode 60.0 tok/s"), "{measured}");
+    assert!(measured.contains("dec 60.0 tok/s"), "{measured}");
     assert!(!measured.contains("TTFT"));
 
     let buffered = show(json!({"http_status": 200, "output_ms": [237, 238]}));

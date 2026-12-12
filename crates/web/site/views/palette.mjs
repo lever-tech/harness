@@ -624,7 +624,7 @@ export class PaletteView {
     if (this.handlers.onStats) {
       own.push(
         item('stats', () => { this.close(); this.handlers.onStats(); }, {
-          about: 'usage, cost, cache hit rate, TTFT, and decode speeds',
+          about: 'usage, cost, cache hit rate, TTFT, and dec speeds',
         }),
       );
     }
