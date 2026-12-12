@@ -15,7 +15,7 @@ use lh_core::{
     conversation::Role,
     error::{Error, Fact, Result},
 };
-use lh_host::clock::Clock;
+use lh_host::{cancel, clock::Clock};
 use lh_session::{
     machine::Live,
     protocol::{Down, Event, Glance, PAGE_RECORDS, Runtime, Up},
@@ -802,6 +802,14 @@ impl Mine {
             over_said(session, seconds, timed_out, self.stopped())
         )?;
 
-        Ok(Some(exit_code(TIMEOUT)))
+        // A run the person's own signal ended, with the stop in the session's
+        // hands, leaves as any other cancellation does: the turn is not this
+        // run's to wait for any more, and its own time is not what ran out.
+        let cancelled = !timed_out && cancel::requested() && self.stopped();
+
+        Ok(Some(match cancelled {
+            true => exit_code(Error::CANCELLED),
+            false => exit_code(TIMEOUT),
+        }))
     }
 }
