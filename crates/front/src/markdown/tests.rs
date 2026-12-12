@@ -583,10 +583,46 @@ fn an_indented_row_is_code_only_after_a_blank_row() {
             Line::raw(Style::Muted, "    **raw**".into()),
         ]
     );
+    // The top of a document is where a block begins, so the row above it is a
+    // blank one: an indented first row is code, and its marks are no marks.
+    assert_eq!(
+        all("    **raw**"),
+        [Line::raw(Style::Muted, "    **raw**".into())]
+    );
     // After a list item the indented row still belongs to the item, so it
     // is parsed as text.
     assert_eq!(texts(&all("- item\n\n    **raw**")), ["- item", "    raw"]);
     assert_eq!(texts(&all("text\n    more")), ["text", "    more"]);
+}
+
+#[test]
+fn an_indented_code_block_goes_on_with_the_rows_indented_as_it_was() {
+    let code = |text: &str| Line::raw(Style::Muted, text.into());
+    let (one, two) = (code("    one"), code("    two"));
+
+    // Four columns open the block at the top of a document, and the row
+    // indented as it was is its own too.
+    assert_eq!(all("    one\n    two"), [one.clone(), two.clone()]);
+
+    // The same after a blank row, where the block is opened mid-document.
+    assert_eq!(
+        all("text\n\n    one\n    two"),
+        [
+            Line::raw(Style::Text, "text".into()),
+            one.clone(),
+            two.clone()
+        ]
+    );
+
+    // A blank row inside it does not end it: the row after is indented as the
+    // block was, so it stands in the block still.
+    assert_eq!(all("    one\n\n    two"), [one.clone(), two]);
+
+    // A row indented less than the block is no row of it, and ends it: after a
+    // blank row as after none.
+    let text = Line::raw(Style::Text, "text".into());
+    assert_eq!(all("    one\ntext"), [one.clone(), text.clone()]);
+    assert_eq!(all("    one\n\ntext"), [one, text]);
 }
 
 #[test]

@@ -7,6 +7,7 @@
 use super::*;
 use lh_front::{keys::MouseKind, line::Style, width::columns};
 use lh_session::machine::{Delta, Live};
+use lh_view::page::Zoom;
 
 /// An app whose one answer is `markdown`, drawn at `width` by `height`.
 fn said(markdown: &str, width: u16, height: u16) -> App {
@@ -157,6 +158,60 @@ fn table_copies(markdown: &str, from: &str, to: &str, width: u16) -> String {
 }
 
 const TABLE: &str = "| A | B |\n| --- | --- |\n| a | b |\n| c | d |";
+
+/// An app whose one call read `output` back, every detail open so what the
+/// tool said stands in the history.
+fn read(output: &str, width: u16, height: u16) -> App {
+    let mut app = App::new(
+        "root".into(),
+        ME.into(),
+        origin(),
+        Env::default(),
+        width,
+        height,
+    )
+    .unwrap();
+    app.open();
+    app.set_zoom(Zoom::All);
+    app.handle(head(0), 0);
+    let records = [
+        started(1),
+        user("begin"),
+        command("a", "printf hello"),
+        message(serde_json::json!({
+            "role": "tool", "tool_call_id": "a", "content": output,
+            "result": {"status": "exited", "exit_code": 0},
+        })),
+        done(1),
+    ];
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    app
+}
+
+/// The whitespace at a message's edges stands on no row, so a drag across the
+/// words copies exactly them.
+#[test]
+fn a_drag_across_a_trimmed_reply_copies_the_words_that_stand() {
+    assert_eq!(copies("\n\n  hello\n\n", "hel", "llo"), "hello");
+    assert_eq!(copies("\n\n\thello\n\n", "hello", "hello"), "hello");
+}
+
+/// A tool's answer is drawn as it was written, its first line's indentation
+/// with it, and a copy of it reads that line as the screen does. The whitespace
+/// around it stands on no row, so a drag that crosses the call crosses no blank
+/// row on its way to the answer.
+#[test]
+fn a_drag_across_a_tool_s_answer_keeps_the_indentation_of_its_first_line() {
+    let mut app = read("\n\n    indented first\n  and second\n\n", 60, 18);
+    let row = at(&mut app, "printf hello").1;
+    let end = after(&mut app, "second");
+    let copied = copy_of(drag(&mut app, (0, row), end, 0)).expect("a copy");
+
+    assert_eq!(copied, "printf hello\n    indented first\n  and second");
+}
 
 #[test]
 fn a_wrapped_paragraph_copies_as_the_one_line_it_was() {
@@ -672,4 +727,649 @@ fn a_window_that_loses_focus_ends_the_drag() {
 
     assert_eq!(app.due(0), None, "no edge tick outlives the gesture");
     assert!(copy_of(up(&mut app, end, 0)).is_none(), "nothing is copied");
+}
+
+/// The screen row and display column of the one row that holds `needle`, and
+/// nothing else on the screen does: what a draft row or the border says.
+fn only(app: &mut App, needle: &str) -> (u16, u16) {
+    let screen = app.screen(0);
+    let found: Vec<(usize, usize)> = screen
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(row, line)| {
+            let text = line.text();
+            let at = text.find(needle)?;
+
+            Some((columns(&text[..at]), row))
+        })
+        .collect();
+
+    assert_eq!(found.len(), 1, "{needle:?} stands on one row");
+
+    (
+        u16::try_from(found[0].0).unwrap(),
+        u16::try_from(found[0].1).unwrap(),
+    )
+}
+
+#[test]
+fn a_drag_from_the_border_out_of_its_badge_copies_the_id_it_crossed() {
+    let mut app = following();
+    let start = only(&mut app, "root");
+    // The left badge is a control: a press on it is its click until the drag
+    // leaves it, so the drag that copies the id ends past the badge.
+    let end = (40, start.1);
+
+    assert_eq!(
+        copy_of(drag(&mut app, start, end, 0)).as_deref(),
+        Some("root"),
+        "the id, and no rule or space of the border around it"
+    );
+}
+
+#[test]
+fn a_drag_across_the_border_copies_no_rule_it_crossed() {
+    let mut app = following();
+    let row = only(&mut app, "root").1;
+
+    // From the frame at the left of the border to the fill at its right: the
+    // drag crosses both, and neither is text of the border.
+    let copied = copy_of(drag(&mut app, (0, row), (40, row), 0)).expect("a copy");
+
+    assert_eq!(copied, "root", "the id, whole, and no pad of its space");
+    assert!(!copied.contains('─'), "{copied:?}");
+}
+
+#[test]
+fn a_drag_across_a_border_of_two_items_copies_them_a_space_apart() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    // What the context holds stands beside the session's name: two items of
+    // the border, and the one space that holds them apart.
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Runtime {
+                context_used: Some(48_000),
+                context_tokens: Some(200_000),
+                ..Runtime::default()
+            },
+        }),
+        0,
+    );
+    let row = only(&mut app, "root").1;
+    assert!(
+        app.screen(0).lines[usize::from(row)]
+            .text()
+            .contains("root 48k/200k"),
+        "the border says both"
+    );
+
+    let copied = copy_of(drag(&mut app, (0, row), (40, row), 0)).expect("a copy");
+
+    assert_eq!(copied, "root 48k/200k", "the two items, one space apart");
+    assert!(!copied.contains('─'), "{copied:?}");
+}
+
+#[test]
+fn a_drag_from_the_history_into_the_border_copies_both_in_order() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    let start = at(&mut app, "alpha");
+    let id = only(&mut app, "root");
+    let copied = copy_of(drag(&mut app, start, (id.0 + 4, id.1), 0)).expect("a copy");
+
+    assert!(copied.starts_with("alpha beta gamma\n"), "{copied:?}");
+    assert!(copied.ends_with("root"), "{copied:?}");
+    assert!(!copied.contains('─'), "{copied:?}");
+}
+
+#[test]
+fn a_drag_over_a_wrapped_draft_copies_the_lines_as_they_were_typed() {
+    // Narrow enough that the first line of the draft wraps, and two lines
+    // under it.
+    let mut app = said("alpha beta gamma", 22, 18);
+    let typed = "one two three four five six\nsecond line";
+    app.handle(Occurrence::Paste(typed.into()), 0);
+
+    let start = only(&mut app, "one two");
+    let end = after(&mut app, "line");
+    assert_ne!(start.1, end.1, "the draft takes more than one screen row");
+
+    assert_eq!(
+        copy_of(drag(&mut app, start, end, 0)).as_deref(),
+        Some(typed),
+        "no break where the draft wrapped, and one where it was typed"
+    );
+}
+
+#[test]
+fn a_drag_over_the_draft_copies_its_blank_line() {
+    let mut app = following();
+    let typed = "first\n\nsecond";
+    app.handle(Occurrence::Paste(typed.into()), 0);
+
+    let start = only(&mut app, "first");
+    let end = after(&mut app, "second");
+
+    assert_eq!(
+        copy_of(drag(&mut app, start, end, 0)).as_deref(),
+        Some(typed)
+    );
+}
+
+#[test]
+fn a_click_in_the_draft_still_places_the_caret() {
+    let mut app = following();
+    kind(&mut app, "abc");
+    let row = only(&mut app, "abc").1;
+
+    click(&mut app, (1, row), 0);
+    kind(&mut app, "X");
+
+    assert!(text(&mut app).contains("aXbc"), "{:?}", text(&mut app));
+}
+
+/// The fault the session says is the draft's border, and a drag over its
+/// words copies them: the slot is named for the fault, so a copy of it holds
+/// that fault and never the border that says it.
+#[test]
+fn a_drag_over_the_fault_in_the_borders_slot_copies_it() {
+    let mut app = following();
+    app.handle(
+        event(Event::Fault(lh_session::protocol::WireError {
+            code: "Error".into(),
+            summary: "the provider answered with nothing".into(),
+            detail: None,
+        })),
+        0,
+    );
+
+    let start = only(&mut app, "fault");
+    let end = after(&mut app, "nothing");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert_eq!(
+        copied, "fault · the provider answered with nothing",
+        "the words as they stand, and nothing beside them"
+    );
+}
+
+/// A drag from the fault up into the history reads the history first, the
+/// border after it: what stands under the history is read last.
+#[test]
+fn a_drag_from_the_fault_up_into_the_history_copies_both_in_order() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    app.handle(
+        event(Event::Fault(lh_session::protocol::WireError {
+            code: "Error".into(),
+            summary: "the provider answered with nothing".into(),
+            detail: None,
+        })),
+        0,
+    );
+
+    let start = at(&mut app, "alpha");
+    let end = after(&mut app, "nothing");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert!(copied.starts_with("alpha beta gamma"), "{copied:?}");
+    assert!(
+        copied.ends_with("fault · the provider answered with nothing"),
+        "the border crossed to the fault is drawn as it is: {copied:?}"
+    );
+}
+
+#[test]
+fn a_drag_from_the_draft_up_into_the_history_copies_both_in_order() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    app.handle(Occurrence::Paste("draft words".into()), 0);
+
+    let start = after(&mut app, "draft words");
+    let end = at(&mut app, "alpha");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert!(copied.starts_with("alpha beta gamma"), "{copied:?}");
+    assert!(copied.ends_with("draft words"), "{copied:?}");
+    assert!(!copied.contains('─'), "{copied:?}");
+}
+
+#[test]
+fn a_drag_over_the_draft_marks_it_while_the_button_is_down() {
+    let mut app = following();
+    kind(&mut app, "alpha beta");
+    let start = only(&mut app, "alpha beta");
+    let end = after(&mut app, "beta");
+
+    down(&mut app, start, 0);
+    moved(&mut app, end, 0);
+    let screen = app.screen(0);
+    let line = screen
+        .lines
+        .iter()
+        .find(|line| line.text().contains("alpha beta"))
+        .expect("the draft row");
+    let marked: String = line
+        .spans
+        .iter()
+        .filter(|span| span.style == Style::Selection)
+        .map(|span| span.text.as_str())
+        .collect();
+
+    assert_eq!(marked, "alpha beta", "the draft's own text, on the ground");
+    assert_eq!(copy_of(up(&mut app, end, 0)).as_deref(), Some("alpha beta"));
+}
+
+#[test]
+fn a_drag_over_a_blank_line_of_the_draft_keeps_the_selection_in_the_draft() {
+    let mut app = following();
+    app.handle(Occurrence::Paste("first\n\nthird".into()), 0);
+
+    let start = only(&mut app, "first");
+    let blank = only(&mut app, "third").1 - 1;
+    let end = after(&mut app, "third");
+
+    down(&mut app, start, 0);
+    moved(&mut app, (0, blank), 0);
+    assert_ne!(
+        app.due(0),
+        Some(60),
+        "the pointer is in the draft: no edge of the history asks for a row"
+    );
+
+    moved(&mut app, end, 0);
+    assert_eq!(
+        copy_of(up(&mut app, end, 0)).as_deref(),
+        Some("first\n\nthird"),
+        "the blank line the draft has is kept"
+    );
+}
+
+#[test]
+fn a_draft_head_kept_over_the_empty_last_row_scrolls_no_history() {
+    let mut app = following();
+    app.handle(Occurrence::Paste("first\n\nthird\n".into()), 0);
+
+    let start = only(&mut app, "first");
+    let end = after(&mut app, "third");
+    let last = u16::try_from(app.screen(0).lines.len() - 1).unwrap();
+
+    down(&mut app, start, 0);
+    moved(&mut app, end, 0);
+    // The last row is the empty line the draft ends with, and no text of it
+    // can be reached: the head stays in the draft, and the history is not
+    // asked for another row.
+    moved(&mut app, (0, last), 0);
+    assert_ne!(
+        app.due(0),
+        Some(60),
+        "no edge of the history asks for a row"
+    );
+
+    assert_eq!(
+        copy_of(up(&mut app, (0, last), 0)).as_deref(),
+        Some("first\n\nthird"),
+        "the head the drag held, and never the last row of the history"
+    );
+}
+
+#[test]
+fn a_draft_that_wraps_over_a_run_of_spaces_copies_the_spaces_it_dropped() {
+    let typed = format!("abc{}def", " ".repeat(20));
+    let mut app = said("alpha beta gamma", 20, 18);
+    app.handle(Occurrence::Paste(typed.clone()), 0);
+
+    let start = only(&mut app, "abc");
+    let end = after(&mut app, "def");
+    assert_ne!(start.1, end.1, "the spaces wrap the draft onto two rows");
+
+    assert_eq!(
+        copy_of(drag(&mut app, start, end, 0)).as_deref(),
+        Some(typed.as_str()),
+        "the run of spaces the wrap moved to the next row comes back once"
+    );
+}
+
+#[test]
+fn a_draft_scrolled_down_copies_the_lines_it_shows() {
+    let mut app = following();
+    let lines: Vec<String> = (0..10).map(|at| format!("l{at}")).collect();
+    let typed = lines.join("\n");
+    app.handle(Occurrence::Paste(typed), 0);
+
+    // The draft shows six rows, and the caret at its end has scrolled the
+    // first four out of it.
+    let screen = app.screen(0);
+    let rows: Vec<String> = screen.lines.iter().map(Line::text).collect();
+    assert!(!rows.iter().any(|row| row == "l0"), "{rows:?}");
+    assert!(rows.iter().any(|row| row == "l4"), "{rows:?}");
+
+    let start = only(&mut app, "l4");
+    let end = after(&mut app, "l9");
+    assert_eq!(
+        copy_of(drag(&mut app, start, end, 0)).as_deref(),
+        Some("l4\nl5\nl6\nl7\nl8\nl9"),
+        "the rows the draft shows, and no line scrolled out of it"
+    );
+}
+
+#[test]
+fn a_drag_over_a_line_of_the_draft_takes_no_prompt_marker_or_padding() {
+    let mut app = following();
+    app.handle(Occurrence::Paste("indented twice".into()), 0);
+
+    let row = only(&mut app, "indented twice").1;
+    let end = after(&mut app, "twice");
+    // From the row's first cell: a marker or a pad drawn before the text is
+    // crossed, and neither is text of the draft.
+    let copied = copy_of(drag(&mut app, (0, row), end, 0)).expect("a copy");
+
+    assert_eq!(copied, "indented twice");
+}
+
+/// An app whose history is longer than its pane, so a question's rows take
+/// two of the history's own off its bottom.
+fn tall() -> App {
+    let reply = (1..=30)
+        .map(|row| format!("reply {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    said(&reply, 60, 20)
+}
+
+/// The session asks whether `call` may run.
+fn asks(app: &mut App, call: &str, why: &str, now: u64) {
+    app.handle(
+        event(Event::Live(Live::Asked {
+            call: call.into(),
+            why: why.into(),
+            loads: Vec::new(),
+        })),
+        now,
+    );
+}
+
+#[test]
+fn a_fact_that_arrives_mid_drag_leaves_the_anchor_the_text_it_took() {
+    // The text this drag takes with nothing arriving.
+    let mut quiet = tall();
+    let from = at(&mut quiet, "reply 20");
+    let to = after(&mut quiet, "reply 24");
+    let plain = copy_of(drag(&mut quiet, from, to, 0)).expect("a copy");
+    assert_eq!(plain, "reply 20\nreply 21\nreply 22\nreply 23\nreply 24");
+
+    let mut app = tall();
+    let from = at(&mut app, "reply 20");
+    let to = after(&mut app, "reply 24");
+    down(&mut app, from, 0);
+    moved(&mut app, to, 0);
+
+    // A question arrives and takes the two rows of its panel off the bottom
+    // of the history: the rows the drag holds are two rows higher, and the
+    // row under the button is not the row it went down on.
+    asks(&mut app, "call-9", "needs a word", 10);
+    assert!(
+        app.screen(10)
+            .lines
+            .iter()
+            .any(|line| line.text().starts_with("allow?")),
+        "the question stands over the draft"
+    );
+    assert_eq!(
+        at(&mut app, "reply 20").1,
+        from.1 - 2,
+        "the history's rows moved up under the button"
+    );
+
+    let copied = copy_of(up(&mut app, to, 10)).expect("a copy");
+
+    assert_eq!(
+        copied, plain,
+        "the text the drag took, whatever moved under it"
+    );
+}
+
+#[test]
+fn an_approval_that_arrives_mid_drag_leaves_the_anchor_the_text_it_took() {
+    let mut app = tall();
+    app.handle(
+        event(Event::Fault(lh_session::protocol::WireError {
+            code: "Error".into(),
+            summary: "the provider answered with nothing".into(),
+            detail: None,
+        })),
+        0,
+    );
+
+    // A drag from the history down to the fault the border says.
+    let start = at(&mut app, "reply 24");
+    let end = after(&mut app, "nothing");
+    down(&mut app, start, 0);
+    moved(&mut app, end, 0);
+
+    // A question arrives, and its rows come off the history's bottom: the
+    // drag still holds the text it began on and the fault it ended on.
+    asks(&mut app, "call-9", "needs a word", 10);
+    assert!(
+        app.screen(10)
+            .lines
+            .iter()
+            .any(|line| line.text().starts_with("allow?")),
+        "the question stands over the draft"
+    );
+
+    let copied = copy_of(up(&mut app, end, 10)).expect("a copy");
+
+    assert!(
+        copied.starts_with("reply 24\n"),
+        "the text the drag began on: {copied:?}"
+    );
+    assert!(
+        copied.ends_with("fault · the provider answered with nothing"),
+        "and the fault it ended on: {copied:?}"
+    );
+}
+
+/// The question's two rows are named for what they say, and a drag over them
+/// copies them: the question's keys are its own, but its rows are text.
+#[test]
+fn a_drag_over_the_question_copies_what_is_asked_and_why() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    asks(&mut app, "call-9", "needs a word", 0);
+
+    let start = at(&mut app, "allow?");
+    let end = after(&mut app, "word");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert_eq!(copied, "allow? call-9\nneeds a word");
+
+    // A click on the question's row answers nothing and copies nothing: only
+    // the drag is the selection's, and what a click does there is unchanged.
+    let clicked = click(&mut app, end, 10);
+    assert!(
+        !clicked
+            .iter()
+            .any(|intent| matches!(intent, Intent::Copy(_) | Intent::Send(Up::Answer { .. }))),
+        "{clicked:?}"
+    );
+}
+
+/// Read whole, the question's rows are one fact: a drag over them copies the
+/// rows they show, and the marks of what stands beyond them are no text.
+#[test]
+fn a_drag_over_the_open_review_copies_its_rows() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    asks(&mut app, "call-9", "needs a word", 0);
+    press(&mut app, super::reviewing::reading());
+
+    let start = at(&mut app, "approval ·");
+    let end = after(&mut app, "yet");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
+
+    assert_eq!(
+        copied,
+        "approval · call-9\nneeds a word\nthe request is not in the session's records yet"
+    );
+}
+
+#[test]
+fn a_slide_within_the_badge_is_still_its_click() {
+    let mut app = App::new(
+        "top/middle/leaf".into(),
+        ME.into(),
+        origin(),
+        Env::default(),
+        60,
+        18,
+    )
+    .unwrap();
+    let border = only(&mut app, "… › middle › leaf").1;
+
+    // Eight columns of drift under the button, inside the badge it went down
+    // in: a control's press with a hand that is not quite still.
+    down(&mut app, (6, border), 0);
+    moved(&mut app, (14, border), 0);
+    let up = up(&mut app, (14, border), 0);
+
+    assert!(
+        up.contains(&Intent::Send(Up::Subscribe {
+            session: "top/middle".into(),
+            after: None,
+        })),
+        "{up:?}"
+    );
+    assert!(copy_of(up).is_none(), "a click copies nothing");
+}
+
+#[test]
+fn a_drag_away_from_the_badge_and_back_is_still_its_click() {
+    let mut app = App::new(
+        "top/middle/leaf".into(),
+        ME.into(),
+        origin(),
+        Env::default(),
+        60,
+        18,
+    )
+    .unwrap();
+    let border = only(&mut app, "… › middle › leaf").1;
+
+    // Out of the badge and back into it before the button comes up: the
+    // control it went down in is still the one it acts on.
+    down(&mut app, (6, border), 0);
+    moved(&mut app, (40, border), 0);
+    moved(&mut app, (6, border), 0);
+    let up = up(&mut app, (6, border), 0);
+
+    assert!(
+        up.contains(&Intent::Send(Up::Subscribe {
+            session: "top/middle".into(),
+            after: None,
+        })),
+        "{up:?}"
+    );
+    assert!(copy_of(up).is_none(), "a click copies nothing");
+}
+
+#[test]
+fn a_badge_that_names_nothing_is_no_control_and_opens_no_menu() {
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 18).unwrap();
+    app.open();
+    // A session whose name is a space: the border is drawn, and no word of
+    // it is one a copy could take.
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                name: Some(" ".into()),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+    let records = [
+        started(1),
+        user("begin"),
+        answer("alpha beta gamma"),
+        done(1),
+    ];
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+    let rows: Vec<String> = app.screen(0).lines.iter().map(Line::text).collect();
+    let border = u16::try_from(
+        rows.iter()
+            .position(|row| row.contains('─'))
+            .expect("a border"),
+    )
+    .unwrap();
+    let start = at(&mut app, "alpha");
+
+    // A drag across it goes where it was going and opens nothing: a cell of
+    // a row with no name of its own is no control to press.
+    down(&mut app, (0, border), 0);
+    moved(&mut app, start, 0);
+    let up = up(&mut app, start, 0);
+
+    assert!(copy_of(up).is_none(), "no text was named to take");
+    assert_eq!(app.focus(), Focus::Composer, "no menu was opened");
+}
+
+#[test]
+fn a_drag_out_of_the_badge_selects_and_opens_no_menu() {
+    let mut app = said("alpha beta gamma", 60, 18);
+    let id = only(&mut app, "root");
+
+    // From the end of the id, up into the history: the badge is left, and
+    // what the drag crossed is copied instead of the sessions listed.
+    down(&mut app, (id.0 + 4, id.1), 0);
+    let end = at(&mut app, "beta");
+    moved(&mut app, end, 0);
+    let copied = copy_of(up(&mut app, end, 0)).expect("a copy");
+
+    assert!(copied.ends_with("root"), "{copied:?}");
+    assert!(!copied.contains('─'), "{copied:?}");
+    assert_eq!(app.focus(), Focus::Composer, "no menu was opened");
+}
+
+#[test]
+fn a_border_that_reflows_under_the_button_still_acts_on_the_pressed_name() {
+    let mut app = App::new(
+        "top/middle/leaf".into(),
+        ME.into(),
+        origin(),
+        Env::default(),
+        60,
+        18,
+    )
+    .unwrap();
+    let border = only(&mut app, "… › middle › leaf").1;
+
+    down(&mut app, (6, border), 0);
+    // A refusal this client never asked for puts a notice on the border
+    // while the button is down: the row is said again, and the press is not.
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 99,
+            error: lh_session::protocol::WireError {
+                code: "Error".into(),
+                summary: "the file was not sent".into(),
+                detail: None,
+            },
+        }),
+        0,
+    );
+    app.screen(0);
+
+    let up = up(&mut app, (6, border), 0);
+    assert!(
+        up.contains(&Intent::Send(Up::Subscribe {
+            session: "top/middle".into(),
+            after: None,
+        })),
+        "{up:?}"
+    );
 }

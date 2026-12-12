@@ -8,10 +8,13 @@ mod table;
 
 pub(super) use calls::going as call_going;
 
-use super::{Arriving, Key, Motion, Shown, actions_active, arriving, thought_active};
-use crate::{motion, outline::Content};
+use super::{Arriving, Key, Shown, actions_active, arriving, thought_active};
+use crate::{
+    motion::{self, Crown},
+    outline::Content,
+};
 use lh_core::conversation::Message;
-use lh_front::{Line, line::Style};
+use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     client::Mirror,
     history::{Called, End, Id, Kind, Tried, Turn},
@@ -47,6 +50,12 @@ pub struct Lines<'a> {
     /// How much of what is arriving these lines show: whole, until a client
     /// that shows text as it comes says otherwise.
     shown: Shown,
+    /// When the words of what is arriving next paint something else, while
+    /// they are still arriving: the same front `shown` draws them up to.
+    arriving: Option<u64>,
+    /// Where this client has seen each block's light stand, so that a light
+    /// that has let go of a front goes on from the cell it was held on.
+    phases: Option<&'a crate::page::Shine>,
     nodes: BTreeMap<Id, index::Entry<'a>>,
     between: BTreeMap<Id, index::Counts>,
     queued: BTreeMap<u64, &'a str>,
@@ -83,6 +92,8 @@ impl<'a> Lines<'a> {
             env,
             now_ms: 0,
             shown: Shown::whole(mirror),
+            arriving: None,
+            phases: None,
             nodes: index.nodes,
             between: index.between,
             queued: mirror
@@ -104,6 +115,21 @@ impl<'a> Lines<'a> {
     /// The same lines showing only what `shown` shows of what is arriving.
     pub fn showing(mut self, shown: Shown) -> Self {
         self.shown = shown;
+        self
+    }
+
+    /// The same lines while their words are still arriving, painting
+    /// something else next at `next`: a mark of work still going holds its
+    /// crown at the front `shown` draws them up to until that moment.
+    pub fn arriving(mut self, next: Option<u64>) -> Self {
+        self.arriving = next;
+        self
+    }
+
+    /// The same lines on the phases the client has seen their lights keep: a
+    /// block whose words are whole carries on from the cell it was held on.
+    pub(crate) fn phases(mut self, phases: &'a crate::page::Shine) -> Self {
+        self.phases = Some(phases);
         self
     }
 
@@ -142,14 +168,15 @@ impl<'a> Lines<'a> {
     pub fn source(&self, key: &Key) -> String {
         let id = match key {
             Key::Thinking => {
-                return self
-                    .shown
-                    .of_reasoning(&self.mirror.stream.reasoning)
-                    .to_owned();
+                return trimmed(self.shown.of_reasoning(&self.mirror.stream.reasoning)).to_owned();
             }
             Key::Calling => return String::new(),
-            Key::Saying => return self.shown.of_text(&self.mirror.stream.text).to_owned(),
-            Key::Queued(id) => return self.queued.get(id).copied().unwrap_or_default().into(),
+            Key::Saying => {
+                return trimmed_markdown(self.shown.of_text(&self.mirror.stream.text)).to_owned();
+            }
+            Key::Queued(id) => {
+                return trimmed(self.queued.get(id).copied().unwrap_or_default()).into();
+            }
             // A list is copied as what is in it.
             Key::Between(_) => return String::new(),
             Key::Footer(_) => {
@@ -168,13 +195,22 @@ impl<'a> Lines<'a> {
         };
 
         match &entry.node.kind {
-            Kind::User(said) | Kind::Text(said) => said.content.clone().unwrap_or_default(),
-            Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
-            Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
+            Kind::User(said) => trimmed(said.content.as_deref().unwrap_or_default()).to_owned(),
+            Kind::Text(said) => {
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()).to_owned()
+            }
+            Kind::Thought(said) => {
+                trimmed(said.reasoning.as_deref().unwrap_or_default()).to_owned()
+            }
+            Kind::Edit(edited) => trimmed(edited.summary().unwrap_or_default()).to_owned(),
             Kind::Failure(tried) => {
-                let mut text = tried.error.clone().unwrap_or_default();
-                if let Some(detail) = tried.detail.as_ref().filter(|detail| !detail.is_empty()) {
-                    text.push('\n');
+                let mut text = trimmed(tried.error.as_deref().unwrap_or_default()).to_owned();
+                let detail = trimmed(tried.detail.as_deref().unwrap_or_default());
+
+                if !detail.is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
                     text.push_str(detail);
                 }
                 text
@@ -195,7 +231,7 @@ impl<'a> Lines<'a> {
             Key::Queued(id) => self
                 .queued
                 .get(id)
-                .map_or_else(String::new, |text| format!("queued · {text}")),
+                .map_or_else(String::new, |text| format!("queued · {}", trimmed(text))),
             Key::Between(id) => self
                 .between
                 .get(id)
@@ -218,8 +254,8 @@ impl<'a> Lines<'a> {
     /// its own splits these itself.
     pub fn detail(&self, key: &Key) -> String {
         let id = match key {
-            Key::Thinking => return self.mirror.stream.reasoning.clone(),
-            Key::Saying => return self.mirror.stream.text.clone(),
+            Key::Thinking => return trimmed(&self.mirror.stream.reasoning).to_owned(),
+            Key::Saying => return trimmed_markdown(&self.mirror.stream.text).to_owned(),
             // A prompt waiting is its statement, and a list what it holds.
             Key::Queued(_) | Key::Calling | Key::Between(_) => return String::new(),
             Key::Footer(id) => return self.footer_detail(id),
@@ -231,20 +267,24 @@ impl<'a> Lines<'a> {
 
         match &entry.node.kind {
             Kind::Call(called) => calls::detail(called),
-            Kind::Failure(tried) => tried.detail.clone().unwrap_or_default(),
-            Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
-            Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
+            Kind::Failure(tried) => trimmed(tried.detail.as_deref().unwrap_or_default()).to_owned(),
+            Kind::Edit(edited) => trimmed(edited.summary().unwrap_or_default()).to_owned(),
+            Kind::Thought(said) => {
+                trimmed(said.reasoning.as_deref().unwrap_or_default()).to_owned()
+            }
             Kind::User(said) => {
-                let mut text = said.content.clone().unwrap_or_default();
+                let mut text = trimmed(said.content.as_deref().unwrap_or_default()).to_owned();
                 for file in &said.files {
-                    if !text.is_empty() && !text.ends_with('\n') {
+                    if !text.is_empty() {
                         text.push('\n');
                     }
                     text.push_str(&format!("attached · {}", file.label()));
                 }
                 text
             }
-            Kind::Text(said) => said.content.clone().unwrap_or_default(),
+            Kind::Text(said) => {
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()).to_owned()
+            }
             Kind::Work | Kind::Turn(_) => String::new(),
         }
     }
@@ -274,6 +314,28 @@ impl<'a> Lines<'a> {
             Kind::Work => entry.counts.summary(),
             _ => String::new(),
         }
+    }
+
+    /// The words of a thought's one row, whole: what it is and the first thing
+    /// it says, as far as the reveal has shown it. `words` clips them to the
+    /// width of the surface, and a mark of work still going crosses them.
+    fn thinking(&self) -> String {
+        title(
+            self.thinking_label(),
+            trimmed(self.shown.of_reasoning(&self.mirror.stream.reasoning)),
+        )
+    }
+
+    /// Whether the words a block's head is drawn from are still being written,
+    /// so that its row is drawn up to the front of them a character at a time.
+    /// The thought's head is the only one that arrives that way; every other
+    /// row says what a call is, whole, from the moment the log knows it.
+    pub fn writing(&self, key: &Key) -> bool {
+        let Key::Thinking = key else {
+            return false;
+        };
+
+        thought_active(self.mirror) && !line_ended(&self.mirror.stream.reasoning)
     }
 
     /// Whether streamed reasoning is still actively arriving or already settled.
@@ -314,23 +376,20 @@ impl<'a> Lines<'a> {
                 Some(turn) => format::footer(turn, self.env, width, &mut next),
                 None => Vec::new(),
             },
-            Key::Thinking => thought(
-                self.thinking_label(),
-                self.shown.of_reasoning(&self.mirror.stream.reasoning),
-                width,
-                &mut next,
-            ),
+            Key::Thinking => row_of(&self.thinking(), width, &mut next),
             Key::Calling => {
                 let line = Line::new(Style::Muted, &calling(&self.mirror.stream.calls)).clip(width);
                 vec![line.own(format::take(&mut next))]
             }
             Key::Saying => format::markdown(
-                self.shown.of_text(&self.mirror.stream.text),
+                trimmed_markdown(self.shown.of_text(&self.mirror.stream.text)),
                 width,
                 &mut next,
             ),
             Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
-                format::text(&format!("queued · {text}"), Style::Muted, width, &mut next)
+                let note = format!("queued · {}", trimmed(text));
+
+                format::text(&note, Style::Muted, width, &mut next)
             }),
             Key::Between(id) => self.between.get(id).map_or_else(Vec::new, |counts| {
                 format::text(&counts.summary(), Style::Muted, width, &mut next)
@@ -338,32 +397,60 @@ impl<'a> Lines<'a> {
         }
     }
 
-    /// What a block shows of work still going: a call the log let run and a
-    /// tool owes its result, the reply still arriving, and whatever list
-    /// holds either — shining where the work goes, and swelling where it is
-    /// paused waiting on a child. Nothing moves once the owner reports no
-    /// phase, so a call that waits on a person is still.
-    pub fn motion(&self, key: &Key) -> Option<Motion> {
+    /// Whether the block shows work still going: a call the log let run and a
+    /// tool owes its result, the reply still arriving, and whatever list holds
+    /// either. Nothing moves once the owner reports no phase, so a call that
+    /// waits on a person is still.
+    pub fn active(&self, key: &Key) -> bool {
         if !actions_active(self.mirror) {
-            return None;
+            return false;
         }
 
         match key {
-            Key::Thinking => thought_active(self.mirror).then_some(Motion::Shine),
-            Key::Calling => (self.mirror.stream.calling || !self.mirror.stream.calls.is_empty())
-                .then_some(Motion::Shine),
-            Key::Saying | Key::Queued(_) | Key::Footer(_) => None,
-            Key::Between(id) => self.between.get(id).and_then(index::Counts::motion),
-            Key::Node(id) => match self.nodes.get(id) {
-                Some(entry) => entry.counts.motion(),
-                None => None,
-            },
+            Key::Thinking => thought_active(self.mirror),
+            Key::Calling => self.mirror.stream.calling || !self.mirror.stream.calls.is_empty(),
+            Key::Saying | Key::Queued(_) | Key::Footer(_) => false,
+            Key::Between(id) => self.between.get(id).is_some_and(index::Counts::shines),
+            Key::Node(id) => self
+                .nodes
+                .get(id)
+                .is_some_and(|entry| entry.counts.shines()),
         }
     }
 
-    /// Whether the block shows work that is not done.
-    pub fn active(&self, key: &Key) -> bool {
-        self.motion(key).is_some()
+    /// The cells of `key`'s own row the reveal has shown, while the words it
+    /// is drawn from are still being written inside the `room` the row has:
+    /// where a crown is held, and `None` where the light is the row's own.
+    pub(crate) fn front(&self, key: &Key, room: usize) -> Option<usize> {
+        if !self.writing(key) {
+            return None;
+        }
+
+        let cells = columns(&self.thinking());
+
+        (cells < room).then_some(cells)
+    }
+
+    /// Where the mark of work still going stands on `key`'s row: held at the
+    /// front of words still being written inside the row, or let go of it once
+    /// they are whole or have filled the row.
+    pub(crate) fn crown(&self, key: &Key, room: usize) -> Option<Crown> {
+        if !self.active(key) {
+            return None;
+        }
+
+        match self.front(key, room) {
+            Some(cells) => Some(Crown::Held {
+                cells,
+                next: self.arriving,
+            }),
+            None => Some(Crown::LetGo),
+        }
+    }
+
+    /// How far the light of `key` stands off the frame's own phase.
+    fn phase(&self, key: &Key) -> u64 {
+        self.phases.map_or(0, |phases| phases.phase(key))
     }
 
     /// What a surface marks of a block besides its words: `fault` where a
@@ -440,10 +527,10 @@ impl<'a> Lines<'a> {
         match &entry.node.kind {
             Kind::User(said) => {
                 let (written, along) = parts(said);
-                let mut lines = format::words(written, width, next);
+                let mut lines = format::words(trimmed(written), width, next);
 
                 // What went with it is its detail: here, how much it is.
-                if let Some(along) = along {
+                if let Some(along) = along.map(trimmed) {
                     let amount = crate::page::count(along.lines().count(), "line");
                     let note = format!("sent along · {amount}");
 
@@ -455,13 +542,15 @@ impl<'a> Lines<'a> {
                 }
                 lines
             }
-            Kind::Text(said) => {
-                format::markdown(said.content.as_deref().unwrap_or_default(), width, next)
-            }
+            Kind::Text(said) => format::markdown(
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()),
+                width,
+                next,
+            ),
             // A thought shows one clipped row of itself, whatever its length.
             Kind::Thought(said) => thought(
                 "thought",
-                said.reasoning.as_deref().unwrap_or_default(),
+                trimmed(said.reasoning.as_deref().unwrap_or_default()),
                 width,
                 next,
             ),
@@ -476,10 +565,84 @@ impl<'a> Lines<'a> {
     }
 }
 
+/// A message as a client shows it: what was said without the whitespace
+/// standing at either end of it, so a blank line or a run of spaces that a
+/// model or a person left at the head or the tail of a message takes no
+/// room. What lies between them is kept as the log wrote it — indentation in
+/// a fence, a blank line between two paragraphs — and the log is never
+/// touched: storage and what the provider is sent keep the exact bytes.
+fn trimmed(text: &str) -> &str {
+    text.trim()
+}
+
+/// The same for a body that says what it is by its first line: the blank
+/// lines above it and the whitespace after its last word still go, while the
+/// indentation of the first line it does say stays, because a body drawn as it
+/// was written — what a tool read back, what a child answered — reads no
+/// indentation away. A body of nothing but whitespace is nothing, as an empty
+/// one is.
+///
+/// The lines above are whole lines of whitespace, which is why this cannot be
+/// a trim: the spaces of the first line it keeps stand below the fold it drops.
+fn trimmed_block(text: &str) -> &str {
+    let text = text.trim_end();
+
+    let mut at = 0;
+    for line in text.split('\n') {
+        if !line.trim().is_empty() {
+            return &text[at..];
+        }
+        at += line.len() + 1;
+    }
+
+    ""
+}
+
+/// The columns of a first line that markdown reads as no indentation at all:
+/// from four it opens an indented code block instead.
+const CODE_COLUMNS: usize = 4;
+
+/// The column a tab advances to, counted from the one before it.
+const TAB_COLUMNS: usize = 4;
+
+/// How many columns `text` is indented by: the whitespace its first line starts
+/// with, a character a column, but a tab advancing to the next tab stop, which
+/// is how markdown reads one. A tab is no single character, so three spaces and
+/// a tab are four columns and open a code block as four spaces there do.
+fn indent_columns(text: &str) -> usize {
+    let mut column = 0;
+
+    for ch in text.chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        column = match ch {
+            '\t' => (column / TAB_COLUMNS + 1) * TAB_COLUMNS,
+            _ => column + 1,
+        };
+    }
+
+    column
+}
+
+/// The same for a body drawn as markdown: the indentation of its first line
+/// stays only where markdown opens a code block with it. Up to three columns
+/// stand before a paragraph and go with the rest of the edge, which loses
+/// nothing on a page — its markdown reads them away — and keeps the terminal
+/// showing what the page shows.
+fn trimmed_markdown(text: &str) -> &str {
+    let text = trimmed_block(text);
+
+    match indent_columns(text) < CODE_COLUMNS {
+        true => text.trim_start(),
+        false => text,
+    }
+}
+
 /// A request that failed, as it stands: what it was, and whether another
 /// attempt followed it.
 fn failure(tried: &Tried, retried: bool) -> String {
-    let mut facts = vec![tried.error.as_deref().unwrap_or("UnknownError").to_owned()];
+    let mut facts = vec![trimmed(tried.error.as_deref().unwrap_or("UnknownError")).to_owned()];
     if tried.http_status != 0 {
         facts.push(tried.http_status.to_string());
     }
@@ -499,7 +662,12 @@ fn bounded(text: &str) -> String {
 
 /// A disclosure says what it is and shows one line of the work itself.
 fn thought(label: &str, text: &str, width: usize, next: &mut u32) -> Vec<Line> {
-    let line = Line::new(Style::Muted, &title(label, text)).clip(width);
+    row_of(&title(label, text), width, next)
+}
+
+/// One row of a block's own words, clipped to the width the surface gives it.
+fn row_of(text: &str, width: usize, next: &mut u32) -> Vec<Line> {
+    let line = Line::new(Style::Muted, text).clip(width);
 
     vec![line.own(format::take(next))]
 }
@@ -517,6 +685,19 @@ fn calling(calls: &[String]) -> String {
     } else {
         format!("call · {}", names.join(", "))
     }
+}
+
+/// Whether the first line of `text` has ended: the line a thought's head is
+/// drawn from is the first one that says anything, and once a line ends under
+/// it nothing the stream says can change it again.
+fn line_ended(text: &str) -> bool {
+    for line in text.split_inclusive('\n') {
+        if !line.trim().is_empty() && line.ends_with('\n') {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// `label · the first thing it says`, or the label alone.
@@ -557,21 +738,23 @@ impl Content<Key> for Lines<'_> {
 
         // The mark of work still going is a motion across the block's first
         // row: it costs no cell, and the chevron before it stays a chevron.
-        // Only the one block of a chain the person sees moving wears it, and
-        // the motion is the one its own work has.
-        if mover && let (Some(first), Some(motion)) = (lines.first_mut(), self.motion(key)) {
-            *first = motion::across(first, motion, self.now_ms);
+        // Only the one block of a chain the person sees moving wears it.
+        if mover
+            && let Some(first) = lines.first_mut()
+            && let Some(crown) = self.crown(key, width)
+        {
+            *first = motion::across(first, crown, self.now_ms, self.phase(key));
         }
         lines
     }
 
     /// When the row its mark is on next paints something else: the words of
-    /// that row are what the window crosses and what swells.
+    /// that row are what the light crosses and what it is held at.
     fn turning(&self, key: &Key, width: usize) -> Option<u64> {
-        let mark = self.motion(key)?;
+        let crown = self.crown(key, width)?;
         let row = self.words(key, width).into_iter().next()?;
 
-        motion::turning(&row, mark, self.now_ms)
+        motion::turning(&row, crown, self.now_ms, self.phase(key))
     }
 
     /// An unfolded block's detail, retaining the same source and width bound.
@@ -579,7 +762,7 @@ impl Content<Key> for Lines<'_> {
         let mut next = 0;
         if *key == Key::Thinking {
             return format::text(
-                self.shown.of_reasoning(&self.mirror.stream.reasoning),
+                trimmed(self.shown.of_reasoning(&self.mirror.stream.reasoning)),
                 Style::Muted,
                 width,
                 &mut next,
@@ -598,24 +781,31 @@ impl Content<Key> for Lines<'_> {
             Kind::User(said) => {
                 let (_, along) = parts(said);
 
-                format::text(along.unwrap_or_default(), Style::Muted, width, &mut next)
+                format::text(
+                    trimmed(along.unwrap_or_default()),
+                    Style::Muted,
+                    width,
+                    &mut next,
+                )
             }
             Kind::Thought(said) => format::text(
-                said.reasoning.as_deref().unwrap_or_default(),
+                trimmed(said.reasoning.as_deref().unwrap_or_default()),
                 Style::Muted,
                 width,
                 &mut next,
             ),
             Kind::Call(called) => calls::body(called, width, &mut next),
             Kind::Failure(tried) => format::text(
-                tried.detail.as_deref().unwrap_or_default(),
+                trimmed(tried.detail.as_deref().unwrap_or_default()),
                 Style::Muted,
                 width,
                 &mut next,
             ),
-            Kind::Edit(edited) => {
-                format::markdown(edited.summary().unwrap_or_default(), width, &mut next)
-            }
+            Kind::Edit(edited) => format::markdown(
+                trimmed(edited.summary().unwrap_or_default()),
+                width,
+                &mut next,
+            ),
             Kind::Turn(turn) if matches!(key, Key::Footer(_)) => {
                 let End::Done(done) = &turn.end else {
                     return Vec::new();

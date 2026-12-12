@@ -1,8 +1,9 @@
-//! What a drag over the history selects, and the text it copies out of it.
+//! What a drag over the screen selects, and the text it copies out of it.
 //!
-//! A selection anchors to the text, never to the screen: a block, the half of
-//! it (head or body), the name of one logical row in that half, and a byte of
-//! the row's drawn text. Columns, screen rows and the copy itself are read
+//! A selection anchors to the text, never to the screen: the run of the screen
+//! it began in (a block of the history, the panel over the draft, its border,
+//! a line of the draft), the name of one logical row in that run, and a byte
+//! of the row's drawn text. Columns, screen rows and the copy itself are read
 //! afresh from the last layout, so a rewrap, a streamed delta or a page that
 //! scrolled under the pointer never moves what the person selected: the text
 //! they took is the text they saw.
@@ -12,7 +13,14 @@
 //! is sliced, so the space it dropped comes back exactly once and a hanging
 //! indent is never repeated; markers come back when the selection crosses
 //! them; a table is emitted as the table it is, in `(row, col)` order.
-use crate::{outline::Outline, page};
+//!
+//! The history is a transcript, and its copy reads as one: a line's trailing
+//! spaces go, and a blank line that separates nothing goes with them. Every
+//! other run of the screen is the client's own text — the draft is what the
+//! person typed, the border says what the session is — and copies exactly as
+//! it is drawn. A run that names no row of its own (a rule, the fill of a
+//! border, a frame) copies nothing: it is never a column of the copy.
+use crate::{outline::Outline, page, page::lines::live::Panel};
 use lh_front::{
     Line,
     source::{self, Place, RowSource},
@@ -33,15 +41,226 @@ pub(crate) enum Half {
     Body,
 }
 
-/// One end of a selection: a logical row of one block part, and a byte in it.
+/// Which run of the screen a point anchors to.
+///
+/// The runs stand in the order they are drawn, and a point in one of them is
+/// reached the same way whatever the others do: a drag that begins in the
+/// history and ends in the draft copies both, in the order the two are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Band {
+    /// A logical row of the history, in one block's half.
+    History { key: page::Key, half: Half },
+    /// A row of what waits on the person, by the fact it belongs to: the
+    /// panel over the draft, or the fault the border's slot says.
+    Panel(Panel),
+    /// The attachment strip above the draft's border.
+    Strip,
+    /// The draft's border.
+    Border,
+    /// A logical line of the draft's text.
+    Draft,
+}
+
+impl Band {
+    /// Whether a row of this band copies as it is drawn — blank lines and the
+    /// spaces a line ends with kept — rather than as a transcript reads it.
+    fn verbatim(self) -> bool {
+        !matches!(self, Band::History { .. })
+    }
+}
+
+/// One end of a selection: a logical row of one band, and a byte in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Point {
-    pub key: page::Key,
-    pub half: Half,
-    /// The row's name within `(key, half)`.
+    pub band: Band,
+    /// The row's name within its band, as the row's source names it.
     pub index: u32,
     /// A byte of the row's drawn text.
     pub at: u32,
+}
+
+/// One row of the screen, and what a point on it anchors to.
+#[derive(Clone, Copy)]
+pub(crate) struct Row<'a> {
+    /// `None` where the row anchors nothing: a gap between two blocks, the
+    /// banner above them, the blank rows under a short history.
+    pub band: Option<Band>,
+    /// What the row draws, where it draws anything at all.
+    pub line: Option<&'a Line>,
+    /// The screen row it stands on, where the screen shows it.
+    pub at: Option<usize>,
+}
+
+/// The screen as a selection reads it: the history, and what lies under it.
+pub(crate) struct Frame<'a> {
+    pub outline: &'a Outline<page::Key, Line>,
+    /// The screen rows the history takes: its own, and the blank ones under them.
+    pub history: usize,
+    pub below: &'a Below,
+}
+
+/// Which rows a selection reads.
+///
+/// Two ends in the history are read out of the history whole, whatever the
+/// screen shows of it: a row a scroll hid is still the row the person took,
+/// and a click that takes a row takes all of it. A selection that reaches a
+/// row under the history reads the screen instead, in the order the screen
+/// reads: those rows are the screen's own, and no scroll reaches them.
+#[derive(Clone, Copy)]
+enum Scope {
+    Layout,
+    Screen,
+}
+
+/// The rows under the history, in the order they are read: what waits on the
+/// person, the attachment strip, the draft's border, and the draft's own rows.
+#[derive(Default)]
+pub(crate) struct Below {
+    pub panel: Vec<(Band, Line)>,
+    pub strip: Option<Line>,
+    /// The draft's border, with the name of the row it is: the fault the
+    /// session says while its slot says one, and the border otherwise.
+    pub border: Option<(Band, Line)>,
+    pub draft: Vec<Line>,
+}
+
+impl Below {
+    /// The rows under the history, from what the composer painted: the draft's
+    /// border comes first of them, and the draft's own rows under it. A screen
+    /// one row tall keeps the draft and gives up the border.
+    pub(crate) fn of(
+        panel: Vec<(Band, Line)>,
+        strip: Option<Line>,
+        mut painted: Vec<Line>,
+        border: Band,
+    ) -> Self {
+        let mut said = None;
+        if painted.len() > 1 {
+            said = Some((border, painted.remove(0)));
+        }
+
+        Self {
+            panel,
+            strip,
+            border: said,
+            draft: painted,
+        }
+    }
+
+    /// The rows under the history, top to bottom.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
+        let panel = self.panel.iter().map(|(band, line)| held(*band, line));
+        let strip = self.strip.iter().map(|line| held(Band::Strip, line));
+        let border = self.border.iter().map(|(band, line)| held(*band, line));
+        let draft = self.draft.iter().map(|line| held(Band::Draft, line));
+
+        panel.chain(strip).chain(border).chain(draft)
+    }
+
+    /// The rows under the history, top to bottom.
+    pub(crate) fn lines(&self) -> impl Iterator<Item = &Line> {
+        let panel = self.panel.iter().map(|(_, line)| line);
+
+        panel
+            .chain(self.strip.iter())
+            .chain(self.border.iter().map(|(_, line)| line))
+            .chain(self.draft.iter())
+    }
+
+    /// The row `at` under the history, and the band it belongs to.
+    pub(crate) fn get(&self, at: usize) -> Option<(Band, &Line)> {
+        if let Some((band, line)) = self.panel.get(at) {
+            return Some((*band, line));
+        }
+        let mut at = at.checked_sub(self.panel.len())?;
+
+        if let Some(strip) = &self.strip {
+            if at == 0 {
+                return Some((Band::Strip, strip));
+            }
+            at -= 1;
+        }
+        if let Some((band, line)) = &self.border {
+            if at == 0 {
+                return Some((*band, line));
+            }
+            at -= 1;
+        }
+
+        self.draft.get(at).map(|line| (Band::Draft, line))
+    }
+}
+
+/// One row of the screen that belongs to `band`, and draws `line`.
+fn held(band: Band, line: &Line) -> Row<'_> {
+    Row {
+        band: Some(band),
+        line: Some(line),
+        at: None,
+    }
+}
+
+impl Frame<'_> {
+    /// The rows a selection of this scope reads, in the order it reads them,
+    /// each with the screen row it stands on.
+    fn rows(&self, scope: Scope) -> Vec<Row<'_>> {
+        let mut rows = Vec::new();
+
+        match scope {
+            Scope::Screen => {
+                for (at, row) in self.outline.screen().iter().enumerate() {
+                    rows.push(Row {
+                        band: band(row.key, row.part),
+                        line: row.line(),
+                        at: Some(at),
+                    });
+                }
+                // A history shorter than its room leaves blank rows under it.
+                for at in rows.len()..self.history {
+                    rows.push(Row {
+                        band: None,
+                        line: None,
+                        at: Some(at),
+                    });
+                }
+            }
+            Scope::Layout => {
+                let top = self.outline.top();
+                for (index, row) in self.outline.rows().iter().enumerate() {
+                    let at = index.checked_sub(top).filter(|at| *at < self.history);
+
+                    rows.push(Row {
+                        band: band(row.key, row.part),
+                        line: row.line(),
+                        at,
+                    });
+                }
+            }
+        }
+
+        let below = self.history;
+        for (at, row) in self.below.rows().enumerate() {
+            rows.push(Row {
+                at: Some(below + at),
+                ..row
+            });
+        }
+
+        rows
+    }
+
+    /// The screen rows the frame covers: the ones a drag may mark.
+    fn height(&self) -> usize {
+        self.history + self.below.rows().count()
+    }
+}
+
+/// The scope a selection of these two ends reads.
+fn scope(anchor: Point, head: Point) -> Scope {
+    match (anchor.band, head.band) {
+        (Band::History { .. }, Band::History { .. }) => Scope::Layout,
+        _ => Scope::Screen,
+    }
 }
 
 /// The two ends of a selection, in reading order.
@@ -53,25 +272,19 @@ struct Ends {
 }
 
 /// The display-column ranges a selection marks, one per screen row, top to
-/// bottom of the history. A row outside the selection keeps none.
-pub(crate) fn marks(
-    outline: &Outline<page::Key, Line>,
-    anchor: Point,
-    head: Point,
-    height: usize,
-) -> Vec<Option<Range<usize>>> {
-    let mut marks = vec![None; height];
-    let Some(ends) = ordered(outline, anchor, head) else {
+/// bottom. A row outside the selection keeps none.
+pub(crate) fn marks(frame: &Frame, anchor: Point, head: Point) -> Vec<Option<Range<usize>>> {
+    let rows = frame.rows(scope(anchor, head));
+    let mut marks = vec![None; frame.height()];
+    let Some(ends) = ordered(&rows, anchor, head) else {
         return marks;
     };
 
-    let top = outline.top();
-    for (at, mark) in marks.iter_mut().enumerate() {
-        let position = top + at;
+    for (position, row) in rows.iter().enumerate() {
         if position < ends.from.0 || ends.to.0 < position {
             continue;
         }
-        let Some(line) = outline.rows().get(position).and_then(|row| row.line()) else {
+        let (Some(line), Some(at)) = (row.line, row.at) else {
             continue;
         };
         let from = match position == ends.from.0 {
@@ -82,7 +295,7 @@ pub(crate) fn marks(
             true => ends.to.1,
             false => usize::MAX,
         };
-        *mark = paint(line, from, to);
+        marks[at] = paint(line, from, to);
     }
 
     marks
@@ -97,16 +310,13 @@ pub(crate) enum Copied {
 }
 
 /// The text a selection copies, or `None` when it covers no text at all.
-pub(crate) fn text(
-    outline: &Outline<page::Key, Line>,
-    anchor: Point,
-    head: Point,
-) -> Option<Copied> {
-    let ends = ordered(outline, anchor, head)?;
+pub(crate) fn text(frame: &Frame, anchor: Point, head: Point) -> Option<Copied> {
+    let rows = frame.rows(scope(anchor, head));
+    let ends = ordered(&rows, anchor, head)?;
 
     let mut walk = Walk::default();
     for position in ends.from.0..=ends.to.0 {
-        let Some(row) = outline.rows().get(position) else {
+        let Some(row) = rows.get(position) else {
             break;
         };
         let from = match position == ends.from.0 {
@@ -118,10 +328,15 @@ pub(crate) fn text(
             false => usize::MAX,
         };
 
-        let Some(line) = row.line() else {
+        let Some(line) = row.line else {
             // A gap row stands between two blocks: what a copy crossing it
             // keeps is one blank line.
             walk.separate();
+            continue;
+        };
+        // A banner row belongs to no band: nothing of it carries a name, so
+        // nothing of it is text of the copy.
+        let Some(band) = row.band else {
             continue;
         };
 
@@ -132,24 +347,24 @@ pub(crate) fn text(
                 let Some((row, _)) = line.source_at(0) else {
                     continue;
                 };
-                walk.silent(row);
+                walk.silent(band, row);
             }
-            _ => line.runs(from..to, |row, bytes| walk.reach(row, bytes)),
+            _ => line.runs(from..to, |row, bytes| walk.reach(band, row, bytes)),
         }
     }
 
     walk.finish()
 }
 
-/// Where one end of a selection stands on the last layout: the screen row in
-/// `Outline::rows` and the display column of its byte.
-fn locate(outline: &Outline<page::Key, Line>, point: Point) -> Option<(usize, usize)> {
+/// Where one end of a selection stands on the last layout: the screen row of
+/// `rows` and the display column of its byte.
+fn locate(rows: &[Row], point: Point) -> Option<(usize, usize)> {
     let mut last = None;
-    for (position, row) in outline.rows().iter().enumerate() {
-        if row.key != Some(point.key) || half(row.part) != Some(point.half) {
+    for (position, row) in rows.iter().enumerate() {
+        if row.band != Some(point.band) {
             continue;
         }
-        let Some(line) = row.line() else {
+        let Some(line) = row.line else {
             continue;
         };
         let Some((row, from, to)) = named(line, point.index) else {
@@ -178,9 +393,9 @@ fn locate(outline: &Outline<page::Key, Line>, point: Point) -> Option<(usize, us
 
 /// Both ends in reading order: the earlier row first, and within one row the
 /// smaller column.
-fn ordered(outline: &Outline<page::Key, Line>, anchor: Point, head: Point) -> Option<Ends> {
-    let at = locate(outline, anchor)?;
-    let other = locate(outline, head)?;
+fn ordered(rows: &[Row], anchor: Point, head: Point) -> Option<Ends> {
+    let at = locate(rows, anchor)?;
+    let other = locate(rows, head)?;
 
     Some(match (at.0, at.1) <= (other.0, other.1) {
         true => Ends {
@@ -192,6 +407,14 @@ fn ordered(outline: &Outline<page::Key, Line>, anchor: Point, head: Point) -> Op
             to: at,
         },
     })
+}
+
+/// Which band a laid-out history row belongs to, and which half of its block.
+fn band(key: Option<page::Key>, part: crate::outline::Part) -> Option<Band> {
+    match (key, half(part)) {
+        (Some(key), Some(half)) => Some(Band::History { key, half }),
+        _ => None,
+    }
 }
 
 /// The half of a block a laid-out row belongs to.
@@ -243,6 +466,8 @@ fn paint(line: &Line, from: usize, to: usize) -> Option<Range<usize>> {
 
 /// One logical row the selection reached, once, and the bytes of it.
 struct Run {
+    /// The band the row was reached in: what tells a transcript from a draft.
+    band: Band,
     row: Arc<RowSource>,
     from: u32,
     to: u32,
@@ -255,8 +480,9 @@ enum Item {
     /// A row that draws nothing — a rule, a quote's bare `>`, a list's marker
     /// with no words after it — copied as the spelling it stands for.
     Bare(Arc<RowSource>),
-    /// A blank line inside a block, or the gap between two blocks.
-    Blank,
+    /// A blank line the text has, and whether it is kept as it is drawn or
+    /// dropped where it separates nothing.
+    Blank { kept: bool },
 }
 
 /// The rows a selection reached, as one walk of the layout.
@@ -271,7 +497,7 @@ struct Walk {
 
 impl Walk {
     /// One run of one logical row, as some screen row of it drew it.
-    fn reach(&mut self, row: &Arc<RowSource>, bytes: Range<u32>) {
+    fn reach(&mut self, band: Band, row: &Arc<RowSource>, bytes: Range<u32>) {
         let identity = Arc::as_ptr(row) as usize;
         match self.seen.get(&identity) {
             Some(&at) => {
@@ -286,6 +512,7 @@ impl Walk {
                 self.seen.insert(identity, self.runs.len());
                 self.items.push(Item::Text(self.runs.len()));
                 self.runs.push(Run {
+                    band,
                     row: row.clone(),
                     from: bytes.start,
                     to: bytes.end,
@@ -296,7 +523,7 @@ impl Walk {
 
     /// A logical row that draws nothing: a rule, a blank line, or a marker
     /// that stands alone.
-    fn silent(&mut self, row: &Arc<RowSource>) {
+    fn silent(&mut self, band: Band, row: &Arc<RowSource>) {
         // A cell that draws nothing is no text of the table's: the cells the
         // selection names are the ones it reached.
         if let Place::Cell { .. } = row.place {
@@ -314,13 +541,15 @@ impl Walk {
 
         // A row of text with nothing in it is a blank line: a fence's own, or
         // one between two paragraphs of a block.
-        self.items.push(Item::Blank);
+        self.items.push(Item::Blank {
+            kept: band.verbatim(),
+        });
     }
 
     /// A gap row: two blocks met, and a copy keeps one blank line between them.
     fn separate(&mut self) {
         if !self.items.is_empty() {
-            self.items.push(Item::Blank);
+            self.items.push(Item::Blank { kept: false });
         }
     }
 
@@ -332,7 +561,11 @@ impl Walk {
             match &self.items[at] {
                 Item::Text(run) => {
                     if !matches!(self.runs[*run].row.place, Place::Cell { .. }) {
-                        out.line(&row_text(&self.runs[*run]));
+                        let run = &self.runs[*run];
+                        match run.band.verbatim() {
+                            true => out.kept(&row_text(run)),
+                            false => out.line(&row_text(run)),
+                        }
                         at += 1;
                         continue;
                     }
@@ -348,7 +581,8 @@ impl Walk {
                     continue;
                 }
                 Item::Bare(row) => out.line(row.prefix.as_deref().unwrap_or_default()),
-                Item::Blank => out.line(""),
+                Item::Blank { kept: true } => out.kept(""),
+                Item::Blank { kept: false } => out.line(""),
             }
             at += 1;
         }
@@ -527,7 +761,8 @@ fn separator(columns: u32) -> String {
 /// large the text they selected is.
 #[derive(Default)]
 struct Writer {
-    lines: Vec<String>,
+    /// Each line kept, and whether it is kept as it was drawn.
+    lines: Vec<(String, bool)>,
     kept: usize,
     total: usize,
 }
@@ -536,11 +771,22 @@ impl Writer {
     /// One line of the copy, its trailing spaces left off. A blank line that
     /// separates nothing — a leading one, or a second in a row — is dropped.
     fn line(&mut self, text: &str) {
-        let text = text.trim_end();
+        self.push(text.trim_end(), false);
+    }
+
+    /// One line of the copy as it was drawn: a draft's own text keeps the
+    /// spaces its lines end with and the blank lines it has, because the
+    /// person wrote them.
+    fn kept(&mut self, text: &str) {
+        self.push(text, true);
+    }
+
+    fn push(&mut self, text: &str, kept: bool) {
         self.total = self.total.saturating_add(text.len() + 1);
-        if text.is_empty()
-            && (self.lines.is_empty() || self.lines.last().is_some_and(String::is_empty))
-        {
+        let blank = text.is_empty()
+            && (self.lines.is_empty()
+                || self.lines.last().is_some_and(|(line, _)| line.is_empty()));
+        if !kept && blank {
             return;
         }
         if self.kept.saturating_add(text.len() + 1) > COPY_LIMIT {
@@ -548,11 +794,15 @@ impl Writer {
         }
 
         self.kept += text.len() + 1;
-        self.lines.push(text.to_owned());
+        self.lines.push((text.to_owned(), kept));
     }
 
     fn finish(mut self) -> Option<Copied> {
-        while self.lines.last().is_some_and(String::is_empty) {
+        while self
+            .lines
+            .last()
+            .is_some_and(|(text, kept)| text.is_empty() && !kept)
+        {
             self.lines.pop();
         }
         if self.total > COPY_LIMIT {
@@ -562,7 +812,9 @@ impl Writer {
             return None;
         }
 
-        Some(Copied::Text(self.lines.join("\n")))
+        let lines: Vec<String> = self.lines.into_iter().map(|(text, _)| text).collect();
+
+        Some(Copied::Text(lines.join("\n")))
     }
 }
 
