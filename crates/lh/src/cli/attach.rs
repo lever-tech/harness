@@ -896,9 +896,12 @@ struct Owed {
 }
 
 impl Owed {
-    /// A worker was started, and one result will be sent.
+    /// A worker was started, and one result will be sent. A quiet the round
+    /// before gave up on said nothing of this one: it is looked for once of
+    /// its own, however fast it answers.
     fn started(&mut self) {
         self.count += 1;
+        self.quiet = false;
     }
 
     /// One result was read.
@@ -1101,7 +1104,14 @@ mod tests {
         assert!(!owed.keep_awake(0), "no worker is alive: nothing will come");
         assert!(!owed.keep_awake(0), "and the loop sleeps again");
 
-        // One that starts again after a stall is owed again.
+        // The next worker is looked for once even where it has already
+        // finished: the quiet the round before gave up on says nothing of it.
+        owed.started();
+        assert!(owed.keep_awake(0), "a new result is looked for once");
+        owed.drained();
+        assert!(!owed.keep_awake(0), "read");
+
+        // And one that runs is owed for as long as it takes.
         owed.started();
         assert!(owed.keep_awake(1), "a new worker is running");
         owed.drained();
