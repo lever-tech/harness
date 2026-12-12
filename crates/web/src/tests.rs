@@ -6562,3 +6562,73 @@ fn a_notice_never_grows_the_answer_past_its_bound() {
         "the log is small enough to go in every answer"
     );
 }
+
+#[test]
+fn a_row_of_the_log_says_when_it_was_said() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    // A sight is when the page says what its clock reads, on the wall as on
+    // its own: the minute and second of a notice are read through it.
+    page.act(json!({"type": "sight", "now_ms": 1_000.0, "wall_ms": 1_000_000}));
+
+    let said = run(&mut page, "no such", None);
+
+    assert_eq!(said["state"]["notice"]["at"], "00:16:40");
+
+    let kept = said["state"]["notices"].as_array().expect("the log");
+
+    assert_eq!(
+        kept[kept.len() - 1]["at"],
+        "00:16:40",
+        "the same second, as the log keeps it"
+    );
+}
+
+#[test]
+fn a_word_standing_is_the_one_the_owner_s_lines_leave_standing() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    let said = run(&mut page, "no such", None);
+    let id = said["state"]["notice"]["id"].clone();
+    let in_ms = said["state"]["notice"]["in_ms"].clone();
+
+    // Nothing of the owner's is the person's doing: the word standing is the
+    // one already standing, with the time it was given and not another.
+    let later = page.down(&briefs(vec![brief(SESSION)]));
+
+    assert_eq!(notice_of(&later), "there is no command no such");
+    assert_eq!(later["state"]["notice"]["id"], id);
+    assert_eq!(later["state"]["notice"]["in_ms"], in_ms);
+}
+
+#[test]
+fn a_name_a_page_gives_is_not_an_answer_no_page_can_be_told() {
+    let mut page = Page::new();
+    reach_head(&mut page, Glance::default(), None);
+
+    let long = "z".repeat(4_000);
+    let said = run(&mut page, &long, None);
+    let kept = said["state"]["notices"].as_array().expect("the log");
+    let row = kept[kept.len() - 1]["text"].as_str().expect("words");
+
+    assert_eq!(
+        row.chars().count(),
+        200,
+        "the terminal's bound on a row of its own"
+    );
+    assert!(row.ends_with('…'), "and it says where it was cut: {row}");
+    assert_eq!(notice_of(&said).chars().count(), 200);
+
+    // Twenty of them is a log a page can still be told whole.
+    let mut last = Value::Null;
+    for at in 0..20 {
+        last = run(&mut page, &format!("{long}{at}"), None);
+    }
+
+    assert!(
+        serde_json::to_string(&last).expect("JSON").len() <= crate::abi::ANSWER_MOST,
+        "the log of the longest words there can be still fits one answer"
+    );
+}

@@ -207,6 +207,10 @@ pub struct NoticeOut {
     /// The number of the saying, counting up: the page times the notice it is
     /// showing, and starts again where this is another.
     pub id: u64,
+    /// When it was said, on the wall: `hh:mm:ss`, as the terminal's help reads
+    /// a notice's second, and empty where the client has not been told the
+    /// time.
+    pub at: String,
     /// How long it stands from the moment the page reads it, said of the
     /// notice standing and of no row of the log.
     #[serde(skip_serializing_if = "Option::is_none")]

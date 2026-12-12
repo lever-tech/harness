@@ -35,4 +35,15 @@ export class Slot {
 
     return notice;
   }
+
+  /**
+   * When the word standing at `now` is up, on the page's own clock: nothing
+   * where nothing stands, and nothing where no time was given for the one that
+   * does — that word stands until another takes its place, and is no timer's.
+   */
+  due(now) {
+    if (this.id === null || now >= this.until) return null;
+
+    return Number.isFinite(this.until) ? this.until : null;
+  }
 }

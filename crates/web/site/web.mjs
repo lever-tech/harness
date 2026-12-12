@@ -1539,14 +1539,18 @@ function scheduleNoticeTick() {
   noticeTimer = 0;
 
   const now = performance.now();
-  const standing = noticeSlot.said(state?.notice ?? null, now);
+  // The page reads the state's notice as it arms, and asks when that word is
+  // up: a row said without a time of its own is no timer's.
+  if (noticeSlot.said(state?.notice ?? null, now) === null) return;
 
-  if (standing === null || !Number.isFinite(noticeSlot.until)) return;
+  const due = noticeSlot.due(now);
+
+  if (due === null) return;
 
   noticeTimer = setTimeout(() => {
     noticeTimer = 0;
     schedule();
-  }, Math.max(0, noticeSlot.until - now));
+  }, Math.max(0, due - now));
 }
 
 function syncSight(force) {
@@ -1673,10 +1677,14 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) transport?.resume();
   else flushDraftSave();
   syncSight(false);
+  // A word whose time ran out while the page was away is still painted: the
+  // frame that reads the slot again is what puts it away.
+  schedule();
 });
 window.addEventListener('online', () => transport?.resume());
 window.addEventListener('pageshow', (event) => {
   if (event.persisted) transport?.resume();
+  schedule();
 });
 window.addEventListener('pagehide', () => {
   snapshotCurrentSession();

@@ -75,8 +75,8 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
    - `views/palette.mjs`: the commands and their asks in columns, in the
      composer's place — and a setting's choices drawn on the page as they are
      walked, before any of them is taken. Also the log of what the status
-     slot said, the latest first, under the one row that opens it: a row of it
-     is read, never chosen.
+     slot said, the latest first, each with the second it was said in, under
+     the one row that opens it: a row of it is read, never chosen.
    - `link.mjs`: which server the page talks to and with what credential — its
      own, by cookie; another one an app named, by the bearer it paired for, kept
      per address so one app holds many servers; or one on this machine, by the
