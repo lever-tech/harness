@@ -692,6 +692,10 @@ summary > .head { user-select: text; }
 
 .pick .name { color: var(--lv-body); font-size: 14px; letter-spacing: -0.006em; }
 .pick .now { color: var(--lv-body); }
+/* A word the status slot said reads as it read there: a problem in the fault,
+   anything else muted. A row the caret is on stays ink, below. */
+.pick li[data-severity="problem"] .name { color: var(--lv-fault); }
+.pick li[data-severity="info"] .name { color: var(--lv-muted); }
 .pick .key { font: 400 12px var(--lv-font-mono); letter-spacing: 0; }
 .pick li:hover { background: var(--lv-plane-hover); }
 .pick li[aria-selected="true"] { background: var(--lv-plane); }

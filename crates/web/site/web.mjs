@@ -1302,6 +1302,7 @@ function apply(answer, sent) {
   const prevProfiles = state?.profiles ?? null;
   const prevBlocks = state?.blocks ?? null;
   const prevLoadable = state?.loadable ?? null;
+  const prevNotices = state?.notices ?? null;
 
   const next = answer.state;
 
@@ -1311,6 +1312,7 @@ function apply(answer, sent) {
   if (next.profiles === undefined) next.profiles = prevProfiles;
   if (next.blocks === undefined && next.selected === prevSelected) next.blocks = prevBlocks;
   if (next.loadable === undefined && next.selected === prevSelected) next.loadable = prevLoadable;
+  if (next.notices === undefined) next.notices = prevNotices;
 
   state = next;
 
