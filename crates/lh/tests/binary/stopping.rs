@@ -1,6 +1,7 @@
-//! `lh run --continue` and a signal: the turn the session says it took is the
-//! run's to stop before any record of it has come, and a continue the session
-//! refused stops nothing of anyone else's.
+//! A signal that ends `lh run`: the turn the session says it took is the run's
+//! to stop before any record of it has come, a run the person's own signal
+//! ended leaves as a cancellation, and a continue the session refused stops
+//! nothing of anyone else's.
 use crate::{daemon::Owner, gated_provider::Provider, scripted::chat};
 use lh_testkit::{default_shell, profile, sh, single, tempdir, until, write};
 use std::{
@@ -24,16 +25,16 @@ fn settings(root: &Path, url: &str) {
     write(&root.join("config.json"), single(one));
 }
 
+/// The file the way of a blind run makes when its continue goes up.
+const WENT: &str = "continue.went";
+
 /// The command `--host` takes to reach the owner of `state`, with every
-/// message it sends back whose `type` is one of `dropped` dropped: the run
-/// hears only what the test leaves it to hear. A continue it sends is noted
-/// by the file [`WENT`] in `root`, so the test knows the request is on its
-/// way before it signals the run.
+/// message it sends back that holds one of `dropped` dropped: the run hears
+/// only what the test leaves it to hear. A continue it sends is noted by the
+/// file [`WENT`] in `root`, so the test knows the request is on its way before
+/// it signals the run.
 fn blind(root: &Path, state: &Path, dropped: &[&str]) -> String {
-    let patterns: Vec<String> = dropped
-        .iter()
-        .map(|kind| format!("*'\"type\":\"{kind}\"'*"))
-        .collect();
+    let patterns: Vec<String> = dropped.iter().map(|held| format!("*'{held}'*")).collect();
     let script = root.join("blind.sh");
     let text = format!(
         r#"#!/bin/sh
@@ -60,9 +61,6 @@ done
     format!("sh '{}'", script.display())
 }
 
-/// The file the way of a blind run makes when its continue goes up.
-const WENT: &str = "continue.went";
-
 /// A run of `words` in the owner of `state`, on a thread: the test drives the
 /// model while the run goes on.
 fn running(state: &Path, root: &Path, words: &[&str]) -> thread::JoinHandle<std::process::Output> {
@@ -88,14 +86,42 @@ fn log(state: &Path, session: &str) -> PathBuf {
     state.join("sessions").join(session).join("log.jsonl")
 }
 
-/// How many turns of the log at `path` ended `outcome`.
-fn ended(path: &Path, outcome: &str) -> usize {
+/// The one session the owner of `state` holds, once its log is there.
+fn only_session(state: &Path) -> Option<String> {
+    let found: Vec<String> = (fs::read_dir(state.join("sessions")).ok()?)
+        .flatten()
+        .filter(|entry| entry.path().join("log.jsonl").is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+
+    match found.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// The records the log at `path` holds as this reads them: a line still being
+/// written is no record yet.
+fn so_far(path: &Path) -> Vec<serde_json::Value> {
     let Ok(text) = fs::read_to_string(path) else {
-        return 0;
+        return Vec::new();
     };
 
     (text.lines())
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// How many records of the log at `path` are of `kind`.
+fn counted(path: &Path, kind: &str) -> usize {
+    (so_far(path).iter())
+        .filter(|record| record["type"] == kind)
+        .count()
+}
+
+/// How many turns of the log at `path` ended `outcome`.
+fn ended(path: &Path, outcome: &str) -> usize {
+    (so_far(path).iter())
         .filter(|record| record["type"] == "done" && record["outcome"] == outcome)
         .count()
 }
@@ -106,10 +132,60 @@ fn alive(pid: libc::pid_t) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// The pid the shell at `path` wrote, once the file holds a whole one: the
+/// name is made before the number is written, so a file that is there may be
+/// empty still.
+fn pid_of(path: &Path) -> Option<libc::pid_t> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// The shell a turn began, killed however the test ends: an assertion that
+/// fails before the turn's own end has killed it must not leave it sleeping.
+struct Shell(libc::pid_t);
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if !alive(self.0) {
+            return;
+        }
+        // SAFETY: the pid this test read from the shell's own file. A shell
+        // the turn ended is gone, and one that is not is the test's to end.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
 /// The signal `signal` sent to `child`, as a terminal sends one to the run.
 fn signal(child: &std::process::Child, signal: libc::c_int) {
     // SAFETY: the live, unreaped child this test spawned.
     assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+}
+
+/// What `child` leaves with once the test clock is past the bound a stop no
+/// turn answers has. The clock is moved from the poll, so a run slow to fold
+/// its signal is waited for rather than guessed at.
+fn bound(root: &Path, child: &mut std::process::Child) -> Option<i32> {
+    let mut code = None;
+    let left = until(|| {
+        lh_testkit::advance(root, Duration::from_secs(1));
+        code = child.try_wait().unwrap().and_then(|status| status.code());
+        code.is_some()
+    });
+    assert!(left, "the run waited past the bound");
+
+    code
+}
+
+/// What `child` said, once it has left.
+fn said(child: &mut std::process::Child) -> String {
+    let mut said = String::new();
+    child
+        .stderr
+        .take()
+        .expect("the run's stderr is a pipe")
+        .read_to_string(&mut said)
+        .unwrap();
+
+    said
 }
 
 /// A session whose one turn failed, for a continue to go on with.
@@ -139,8 +215,10 @@ fn a_signal_stops_the_turn_a_continue_began_before_the_run_saw_it() {
     let session = failed_turn(&provider, &owner.state, root.path());
 
     // The run hears the session's word that it took the continue, and no
-    // record of the turn that word begins.
-    let host = blind(root.path(), &owner.state, &["event"]);
+    // record at all: one record dropped from the middle of the stream is a
+    // gap the run refuses, and the record that a turn began is the one that
+    // would tell it what to stop.
+    let host = blind(root.path(), &owner.state, &[r#""type":"event""#]);
     let mut command = crate::lh(root.path());
     command.args(["run", "--session", &session, "--continue", "--host", &host]);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -148,13 +226,15 @@ fn a_signal_stops_the_turn_a_continue_began_before_the_run_saw_it() {
 
     provider.arrived(1);
     provider.reply();
+    let mut pid = None;
     assert!(
-        until(|| turned.is_file()),
+        until(|| {
+            pid = pid_of(&turned);
+            pid.is_some()
+        }),
         "the turn's shell never began: the continue took no turn"
     );
-    let pid = (fs::read_to_string(&turned).unwrap().trim())
-        .parse::<libc::pid_t>()
-        .unwrap();
+    let shell = Shell(pid.unwrap());
 
     // The signal comes at the earliest point there is: the run has folded no
     // record of the turn, and the turn is running a child of its own.
@@ -162,22 +242,130 @@ fn a_signal_stops_the_turn_a_continue_began_before_the_run_saw_it() {
 
     let log = log(&owner.state, &session);
     let stopped = until(|| ended(&log, "cancelled") == 1);
-    let gone = until(|| !alive(pid));
-    if !gone {
-        // SAFETY: the shell this test began, left by a turn nothing stopped.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    }
+    let gone = until(|| !alive(shell.0));
     assert!(stopped, "the signal left the turn running");
     assert!(gone, "a child of the turn outlived it");
 
     // Nothing was told the run how the turn ended: the bound a stop no turn
-    // answers has is what ends it.
-    lh_testkit::advance(root.path(), Duration::from_secs(11));
-    assert_eq!(
-        lh_testkit::exited(&mut client),
-        Some(1),
-        "a run told nothing ends at the bound"
+    // answers has is what ends it, and the person's signal leaves as any
+    // cancellation does.
+    let code = bound(root.path(), &mut client);
+    let said = said(&mut client);
+    assert_eq!(code, Some(130), "{said}");
+    assert!(said.contains("asked to stop"), "{said}");
+}
+
+#[test]
+fn a_prompt_run_ends_as_a_cancellation_when_its_turn_never_says_it_ended() {
+    let root = tempdir();
+    let provider = Provider::start(vec![chat(None, "never sent")]);
+    settings(root.path(), &provider.url());
+    let (owner, connection) = Owner::start(root.path());
+    drop(connection);
+
+    // The one message the run is left without is its turn's end, the last
+    // record the turn writes: a record dropped from the middle of the stream
+    // is a gap the run names and leaves on, and this one no record follows.
+    let host = blind(root.path(), &owner.state, &[r#""outcome":"cancelled""#]);
+    let mut command = crate::lh(root.path());
+    command.args(["run", "--session", "new", "--prompt", "go", "--host", &host]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut client = command.spawn().unwrap();
+
+    provider.arrived(0);
+    signal(&client, libc::SIGINT);
+
+    let mut session = None;
+    assert!(
+        until(|| {
+            session = only_session(&owner.state);
+            session.is_some()
+        }),
+        "the run made no session"
     );
+    let log = log(&owner.state, &session.unwrap());
+    assert!(
+        until(|| ended(&log, "cancelled") == 1),
+        "the turn the prompt began was not stopped"
+    );
+
+    let code = bound(root.path(), &mut client);
+    let said = said(&mut client);
+    assert_eq!(code, Some(130), "{said}");
+    assert!(said.contains("asked to stop"), "{said}");
+    assert_eq!(counted(&log, "input"), 1, "one prompt, one turn");
+}
+
+#[test]
+fn a_second_signal_leaves_the_run_at_the_bound() {
+    let root = tempdir();
+    let provider = Provider::start(vec![REFUSAL.to_vec(), chat(None, "never sent")]);
+    settings(root.path(), &provider.url());
+    let (owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let session = failed_turn(&provider, &owner.state, root.path());
+
+    let host = blind(root.path(), &owner.state, &[r#""type":"event""#]);
+    let mut command = crate::lh(root.path());
+    command.args(["run", "--session", &session, "--continue", "--host", &host]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut client = command.spawn().unwrap();
+
+    provider.arrived(1);
+    signal(&client, libc::SIGINT);
+
+    // The stop went in, and the turn ended: the run is stopping, and waits
+    // for an end it is never told of.
+    let log = log(&owner.state, &session);
+    assert!(
+        until(|| ended(&log, "cancelled") == 1),
+        "the turn was not stopped"
+    );
+
+    // A second signal is no more than the first to `lh run`: it leaves at the
+    // bound, as a cancellation, rather than forcing its way out.
+    signal(&client, libc::SIGINT);
+    let code = bound(root.path(), &mut client);
+    let said = said(&mut client);
+    assert_eq!(code, Some(130), "{said}");
+    assert!(said.contains("asked to stop"), "{said}");
+}
+
+#[test]
+fn a_continue_the_owner_says_nothing_of_leaves_the_run_at_the_bound() {
+    let root = tempdir();
+    let provider = Provider::start(vec![REFUSAL.to_vec(), chat(None, "never sent")]);
+    settings(root.path(), &provider.url());
+    let (owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let session = failed_turn(&provider, &owner.state, root.path());
+
+    // The owner takes the request and says nothing of it: no word that the
+    // turn began, and no record of it either.
+    let host = blind(
+        root.path(),
+        &owner.state,
+        &[r#""type":"event""#, r#""type":"done""#],
+    );
+    let mut command = crate::lh(root.path());
+    command.args(["run", "--session", &session, "--continue", "--host", &host]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut client = command.spawn().unwrap();
+    let went = root.path().join(WENT);
+    assert!(until(|| went.is_file()), "the run never asked to go on");
+
+    provider.arrived(1);
+    signal(&client, libc::SIGINT);
+
+    // No turn is named to this run, so no stop of its goes in: the turn it
+    // began is still the session's to run when the run leaves.
+    let log = log(&owner.state, &session);
+    let code = bound(root.path(), &mut client);
+    let said = said(&mut client);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("no stop went in"), "{said}");
+    assert_eq!(counted(&log, "started"), 2, "the continued turn began");
+    assert_eq!(counted(&log, "done"), 1, "and nothing has ended it");
 }
 
 #[test]
@@ -200,7 +388,11 @@ fn a_refused_continue_stops_no_turn_another_client_runs() {
     // A second client asks to go on with the same session and hears nothing
     // of the refusal: the signal is the one thing it has to go by, and it
     // comes once the request is on its way.
-    let host = blind(root.path(), &owner.state, &["event", "failed"]);
+    let host = blind(
+        root.path(),
+        &owner.state,
+        &[r#""type":"event""#, r#""type":"failed""#],
+    );
     let mut command = crate::lh(root.path());
     command.args(["run", "--session", &session, "--continue", "--host", &host]);
     command.stdout(Stdio::null()).stderr(Stdio::piped());
@@ -228,17 +420,9 @@ fn a_refused_continue_stops_no_turn_another_client_runs() {
     );
 
     // The run that was refused, and heard nothing of it, has no stop to send
-    // and no word to go by: the bound a stop no turn answers has ends it, and
-    // it says no stop went in.
-    lh_testkit::advance(root.path(), Duration::from_secs(11));
-    let code = lh_testkit::exited(&mut refused);
-    let mut said = String::new();
-    refused
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut said)
-        .unwrap();
+    // and no word to go by: the bound ends it, and it says no stop went in.
+    let code = bound(root.path(), &mut refused);
+    let said = said(&mut refused);
     assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("no stop went in"), "{said}");
 }
