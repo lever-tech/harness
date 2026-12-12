@@ -208,8 +208,11 @@ prompt, nothing says.
 
 A request that comes back says what the provider did, and the border repeats
 that in place of the countdown while lh's countdown for that request has
-anything left — ten columns at most, so it never costs the row a part it
-had:
+anything left. The words are ten columns at most, and `stale $0.34` eleven.
+Where the columns run short a longer word costs the row the count beside the
+person's name a little sooner: `miss:timer` keeps it at 34 columns and loses
+it at 33, `stale $0.34` at 35 and 34, where `miss` keeps it down to 30. The
+cache part itself always goes whole, never cut:
 
 - `warm 43m`: it served part of the prompt from what it kept, or wrote the
   prefix anew (`cache_write_tokens`), so the next request finds one again.
