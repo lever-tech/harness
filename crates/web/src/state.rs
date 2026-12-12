@@ -49,18 +49,13 @@ pub struct Answer<'a> {
     pub upload_tag: Option<u64>,
 }
 
-/// A plan's rate windows as the header says them: `5h 37% · 7d 12%`, the
-/// palette word that says how near the limit they are, and when to look
-/// again.
+/// A plan's rate windows as the header says them: `5h 37% · 7d 12%`, and the
+/// palette word that says how near the limit they are.
 #[derive(Serialize)]
 pub struct LimitsOut {
     pub text: String,
     /// `muted`, `ask` near the limit, or `fault` at it.
     pub level: &'static str,
-    /// When the page is to look again, on its own clock, because a window
-    /// resets then: the same instant shape as `seen_due`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub due: Option<u64>,
 }
 
 /// A session as it stands now.
@@ -122,6 +117,13 @@ pub struct State {
     pub blocks: Option<Vec<BlockOut>>,
     /// What the session shown runs on, has spent and holds, in one line.
     pub meta: Option<String>,
+    /// When the page is to look again on its own clock, because a word of
+    /// that line changes then and nothing of the owner's will say so: a
+    /// countdown turning its minute, the end of the countdown a miss was
+    /// measured at, or a plan's window resetting. The same instant shape as
+    /// `seen_due`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<u64>,
     /// The prompts of the transcript whose going back changes something, by
     /// the name of their block: the rows that draw the way back to the point
     /// before them. Omitted when there are none, which is no row at all.

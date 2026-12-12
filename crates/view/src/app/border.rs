@@ -248,29 +248,25 @@ impl App {
     }
 
     /// For how long the provider still has the context, to the minute, or
-    /// that it has let go and what the next request costs for it.
+    /// what the last request found of it, or that lh's countdown has run out
+    /// and what the next request costs for it.
     fn cache(&self) -> Option<String> {
         crate::cache_warmth(&self.view.mirror, self.wall_ms())
     }
 
-    /// For how long the provider still has the context: nothing once it
-    /// has let go.
-    fn held_ms(&self) -> Option<u64> {
-        crate::cache_held_ms(&self.view.mirror, self.wall_ms())
-    }
-
-    /// When the border next changes with nothing happening: when a minute of
-    /// what the provider still holds is over, or when a plan's window resets.
+    /// When the border next changes with nothing happening: when the cache
+    /// part says something else, where lh's countdown is what it goes by — a
+    /// minute of a countdown, the end of the countdown a request that read
+    /// nothing was counted at, and nothing past either — or when a plan's
+    /// window resets, whichever comes first.
     pub(super) fn border_due(&self, now_ms: u64) -> Option<u64> {
-        let held = self
-            .held_ms()
-            .filter(|held| *held > 0)
-            .map(|held| now_ms.saturating_add((held - 1) % 60_000 + 1));
+        let cache = crate::cache_due_in(&self.view.mirror, self.wall_ms())
+            .map(|in_ms| now_ms.saturating_add(in_ms));
         let reset = crate::next_reset(&self.view.mirror, self.wall_ms())
             .map(|left| now_ms.saturating_add(left));
 
-        match (held, reset) {
-            (Some(held), Some(reset)) => Some(held.min(reset)),
+        match (cache, reset) {
+            (Some(cache), Some(reset)) => Some(cache.min(reset)),
             (due, None) | (None, due) => due,
         }
     }

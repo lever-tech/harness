@@ -12,6 +12,7 @@ use lh_core::usage::UsageTotal;
 use lh_front::line::Style;
 use lh_session::protocol::Runtime;
 use lh_view::page::Zoom;
+use serde_json::json;
 use std::collections::BTreeSet;
 
 /// The glyphs of `row` that no word or number carries: what a border spends
@@ -273,6 +274,72 @@ fn a_zoom_says_nothing_at_the_level_a_file_with_no_zoom_opens_at() {
 
     press_at(&mut app, control('t'), 8_000);
     assert_eq!(named_at(&mut app, 11_000), None);
+}
+
+/// A miss says what the last request found until the lifetime lh counted for
+/// it is out, and gives up the minute tick only: a plan's window still wakes
+/// the border when it resets, sooner or later.
+#[test]
+fn a_miss_gives_up_the_minute_tick_and_not_the_plans() {
+    use lh_core::model::CacheTtl;
+    use lh_session::protocol::CacheOutcome;
+
+    let mut app = app();
+    let counted = json!({"prompt_tokens": 41_000, "completion_tokens": 1_400});
+    let glance = |outcome| Glance {
+        profile: "fake".into(),
+        model: "m".into(),
+        measured: Some(serde_json::from_value(counted.clone()).unwrap()),
+        // Counted 17 minutes before this client began, of an hour.
+        measured_ms: 10 * DAY_MS - 17 * 60_000,
+        cold_usd: Some(0.34),
+        cache_ttl: Some(CacheTtl::OneHour),
+        cache_outcome: Some(outcome),
+        usage: UsageTotal {
+            cost_usd: 1.5,
+            reported: 1,
+            ..UsageTotal::default()
+        },
+        ..Glance::default()
+    };
+    let head = |glance: &Glance| {
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+            runtime: Runtime {
+                context_used: Some(48_000),
+                context_tokens: Some(200_000),
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        })
+    };
+    let wall = |ms: u64| 10 * DAY_MS + ms;
+
+    app.open();
+    app.handle(head(&glance(CacheOutcome::Unexplained)), 0);
+
+    // The miss stands, and nothing on the clock changes it but the end of the
+    // countdown lh counted for it.
+    assert_eq!(app.due(0), Some(43 * 60_000));
+
+    // A window resetting in half a minute still wakes it: what a miss gives up
+    // is the minute tick, not the plan's.
+    planned(&mut app, vec![window(0.37, Some(wall(30_000)))]);
+    assert_eq!(app.due(0), Some(30_000));
+
+    // A window resetting past the countdown is the later of the two: the miss
+    // is the one that turns first.
+    planned(&mut app, vec![window(0.37, Some(wall(60 * 60_000)))]);
+    assert_eq!(app.due(0), Some(43 * 60_000));
+
+    // A hit keeps the minute tick, and the sooner of the two still wins.
+    app.handle(head(&glance(CacheOutcome::Hit)), 0);
+    assert_eq!(app.due(0), Some(60_000));
+
+    planned(&mut app, vec![window(0.37, Some(wall(30_000)))]);
+    assert_eq!(app.due(0), Some(30_000));
 }
 
 /// What the daemon says of a plan at this moment: `windows` as the provider

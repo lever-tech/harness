@@ -570,23 +570,37 @@ impl Coordinator {
                 in_ms: retry.in_ms,
             });
         let fault = mirror.fault.as_ref().map(|fault| fault.summary.clone());
-        // What the plan has left, and when the page is to look again: a
-        // window that resets is dropped by the sight this answers, not by
-        // one the owner has to make.
+        // What the plan has left: a window that resets is dropped by the
+        // sight this answers, not by one the owner has to make.
         let limits = hot
             .filter(|hot| hot.mirror.head().is_some())
             .zip(self.wall_ms)
             .and_then(|(hot, wall)| {
                 let plan = lh_view::limits(&hot.mirror, wall)?;
-                let due = lh_view::next_reset(&hot.mirror, wall)
-                    .zip(self.now_ms)
-                    .map(|(left, now)| now.saturating_add(left));
 
                 Some(LimitsOut {
                     text: plan.text,
                     level: plan.word,
-                    due,
                 })
+            });
+
+        // When the page is to look again, on its own clock, because a word it
+        // says changes then: a countdown turning its minute, the end of the
+        // countdown a miss was measured at, or a plan's window resetting. The
+        // sooner of them, and nothing where nothing is to change by itself.
+        let due = hot
+            .filter(|hot| hot.mirror.head().is_some())
+            .zip(self.wall_ms)
+            .zip(self.now_ms)
+            .and_then(|((hot, wall), now)| {
+                let cache = lh_view::cache_due_in(&hot.mirror, wall);
+                let reset = lh_view::next_reset(&hot.mirror, wall);
+
+                cache
+                    .into_iter()
+                    .chain(reset)
+                    .min()
+                    .map(|left| now.saturating_add(left))
             });
 
         let reading = hot.is_some_and(|hot| hot.mirror.reading());
@@ -641,6 +655,7 @@ impl Coordinator {
             context_percent: self.context_percent(),
             context: self.context(),
             limits,
+            due,
             phase,
             retry,
             fault,

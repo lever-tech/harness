@@ -17,10 +17,10 @@ const LAYOUT_KEY = 'lh.layout.v1';
 const RAIL_KEY = 'lh.rail.v1';
 const SIGHT_FLOOR_MS = 200;
 const SIGHT_CEILING_MS = 1000;
-/** The longest a page waits to look again at a plan's reset: a timer counts
- * milliseconds in a signed 32-bit word, and nothing about a window is worth
- * trusting that far ahead. */
-const LIMITS_STEP_MS = 6 * 60 * 60 * 1000;
+/** The longest a page waits to look again at an instant the coordinator
+ * names: a timer counts milliseconds in a signed 32-bit word, and nothing
+ * about a countdown or a window is worth trusting that far ahead. */
+const DUE_STEP_MS = 6 * 60 * 60 * 1000;
 const FLASH_MS = 12_000;
 const NO_SIGHT = '!';
 
@@ -192,8 +192,7 @@ let sightKey = NO_SIGHT;
 let seenTimer = 0;
 let retryAnchor = null;
 let retryTimer = 0;
-let warmthTimer = 0;
-let limitsTimer = 0;
+let dueTimer = 0;
 let saveDraftTimer = 0;
 let draftSaveFailed = false;
 /** How long after the last edit what is typed is the owner's: the most a page
@@ -931,8 +930,8 @@ function fail(error) {
   clearTimeout(retryTimer);
   retryTimer = 0;
   retryAnchor = null;
-  clearTimeout(warmthTimer);
-  warmthTimer = 0;
+  clearTimeout(dueTimer);
+  dueTimer = 0;
   transport?.close?.();
   schedule();
 }
@@ -1438,8 +1437,7 @@ function apply(answer, sent) {
   }
 
   syncRetry(next.retry);
-  scheduleWarmthTick();
-  scheduleLimitsTick();
+  scheduleDueTick();
   schedule();
   syncSight(false);
 
@@ -1487,37 +1485,26 @@ function formatRetry() {
   return `retry #${retryAnchor.attempt} in ${left}s`;
 }
 
-function scheduleWarmthTick() {
-  clearTimeout(warmthTimer);
-  warmthTimer = 0;
-  if (!bridge || fatal !== '' || state?.connection !== 'online') return;
-  if (!/(^| · )warm /.test(state?.meta ?? '')) return;
-
-  warmthTimer = setTimeout(() => {
-    warmthTimer = 0;
-    if (state?.connection === 'online') syncSight(true);
-  }, 60_000);
-}
-
-/* A plan's window resets at an instant the coordinator names on this page's
-   own clock, and the reading past it is not said: the page looks again then,
-   as it does for the warmth of a cache. Nothing of the owner's is asked for
-   that one look beyond what a sight says. */
-function scheduleLimitsTick() {
-  clearTimeout(limitsTimer);
-  limitsTimer = 0;
+/* A word of the line changes at an instant the coordinator names on this
+   page's own clock — a countdown turning its minute, the end of the countdown
+   a miss was measured at, or a plan's window resetting — and the reading past
+   it is not said: the page looks again then. Nothing of the owner's is asked
+   for that look beyond what a sight says. */
+function scheduleDueTick() {
+  clearTimeout(dueTimer);
+  dueTimer = 0;
   if (!bridge || fatal !== '' || state?.connection !== 'online') return;
 
-  const due = state?.limits?.due;
+  const due = state?.due;
   if (typeof due !== 'number') return;
 
-  /* A timer is a signed 32-bit count of milliseconds: a window that lasts
-     longer than about twenty-four days waits in six-hour steps, and each step
-     looks again and names the next. */
-  const wait = Math.min(Math.max(0, due - performance.now()), LIMITS_STEP_MS);
+  /* A timer is a signed 32-bit count of milliseconds: an instant more than
+     about twenty-four days off waits in six-hour steps, and each step looks
+     again and names the next. */
+  const wait = Math.min(Math.max(0, due - performance.now()), DUE_STEP_MS);
 
-  limitsTimer = setTimeout(() => {
-    limitsTimer = 0;
+  dueTimer = setTimeout(() => {
+    dueTimer = 0;
     if (state?.connection === 'online') syncSight(true);
   }, wait);
 }
