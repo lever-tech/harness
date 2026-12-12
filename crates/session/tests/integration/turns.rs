@@ -1,7 +1,7 @@
 //! Turns, driven by values: no thread, no sleep, no clock.
 use super::common::*;
 use lh_core::{
-    conversation::{Message, Status},
+    conversation::{Message, Status, ToolResult},
     policy::{Action, Approval},
     record::InputOrigin,
     status::Phase,
@@ -928,5 +928,73 @@ fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
     });
     assert_eq!(outcome(&session), Outcome::Cancelled);
     assert!(session.machine.is_idle());
+    assert!(lh_session::fold::State::replay(&session.log).is_ok());
+}
+
+/// A machine that cannot go on ends the turn it caught, as any turn that
+/// fails ends: the log says so before the fault is told, so the history has
+/// the turn's end to show and the views hear the fault after it.
+#[test]
+fn a_fault_ends_the_turn_it_caught_as_failed() {
+    let mut session = Session::new(auto());
+
+    session.prompt("run it");
+    session.reply(calls(&[("c1", "echo one")]));
+    assert!(session.runs("c1"));
+
+    // A second prompt waits: a turn that fails takes no follow-up, and what
+    // waited is given back to whoever sent it.
+    session.prompt("after");
+    assert!(!session.machine.state().queue().is_empty());
+
+    // The host answers with a result for a call this reply never made: a
+    // state the machine cannot explain, with one turn open.
+    let stray = Message::tool("c9".into(), ToolResult::new(Status::Exited), "ok".into());
+    let effects = session.machine.handle(
+        Input::Ran {
+            call: "c1".into(),
+            ran: Ok(Box::new(stray)),
+        },
+        session.now(),
+    );
+    let fault = session.ended(effects).expect("the machine faulted");
+    assert_eq!(fault.name(), "InvalidTranscript");
+
+    // The turn ended as failed, and gave up what waited, as a stopped turn
+    // does.
+    let kinds = session.kinds();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        ["done:failed".to_owned(), "withdrawn".to_owned()]
+    );
+    let done = session.log.iter().rev().find_map(|record| match record {
+        Record::Done(done) => Some(done),
+        _ => None,
+    });
+    let done = done.expect("the turn ended");
+    assert_eq!(done.outcome, Outcome::Failed);
+    assert_eq!(
+        done.failure
+            .as_ref()
+            .and_then(|failure| failure.error.as_deref()),
+        Some("InvalidTranscript")
+    );
+
+    // Its record was asked for before the fault was, so the daemon writes it
+    // before it publishes either.
+    let tail: Vec<String> = (session.effects.iter().rev().take(3).rev())
+        .filter_map(|effect| match effect {
+            Effect::Append(record) => Some(kind(record)),
+            Effect::Fault(_) => Some("fault".into()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tail, ["done:failed", "withdrawn", "fault"]);
+
+    // A faulted machine takes no more input: the log is whole up to the
+    // last record, and the session's next owner goes on from it.
+    assert!(session.machine.fault().is_some());
+    let effects = session.machine.handle(Input::Tick, session.now());
+    assert!(effects.is_empty(), "a faulted machine takes no input");
     assert!(lh_session::fold::State::replay(&session.log).is_ok());
 }
