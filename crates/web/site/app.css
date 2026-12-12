@@ -377,46 +377,53 @@ summary > .head { user-select: text; }
 
 /* ---- motion: only the work in progress, and only one place of it ---- */
 
-/* The colour a motion leaves the words in between its passes: the one the
+/* The colour the light leaves the words in between its passes: the one the
    block rests in, so nothing jumps when the work ends. A call and an agent
    are written in the body's ink, and are left in it. */
 [data-motion] > details > summary .head { --shine-base: var(--lv-muted); }
 .block:is([data-kind="call"], [data-kind="agent"])[data-motion] > details > summary .head { --shine-base: var(--lv-body); }
 
-/* Shine: a light passing left to right through the words of work running. */
-@keyframes shine {
-  from { background-position: 100% 0; }
-  to { background-position: 0 0; }
-}
-
-[data-motion="shine"] > details > summary .head {
-  background: linear-gradient(90deg, var(--shine-base) 0 42%, var(--lv-ink) 50%, var(--shine-base) 58% 100%);
-  background-size: 300% 100%;
+/* The light is drawn through the words it crosses, in cells: a crown one cell
+   wide, an edge two either side of it, and forty-eight cells between one
+   light and the next. Sized in `ch` rather than in percent, so a long row
+   holds more lights and not a faster one: it is the size in the words the
+   light crosses, and a size in the words is a size the row cannot stretch. */
+[data-motion] > details > summary .head {
+  background-repeat: repeat-x;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: shine 2.4s linear infinite -1.1s;
 }
 
-/* Breathe: work paused while it waits on a child, its words swelling from
-   the colour they rest in and back, over two turns of the shine. */
-@keyframes breathe {
-  0%, 100% { color: var(--shine-base); }
-  50% { color: var(--lv-ink); }
+/* Sweeping: the train moves a tile in a period, which is one cell a frame
+   and 2.4 s for a light to come round to a cell again — the clock the
+   terminal moves at. */
+@keyframes shine {
+  from { background-position: -48ch 0; }
+  to { background-position: 0 0; }
 }
 
-[data-motion="breathe"] > details > summary .head {
-  color: var(--shine-base);
-  animation: breathe 4.8s ease-in-out infinite;
+[data-motion="sweep"] > details > summary .head {
+  background-image: linear-gradient(90deg, var(--shine-base) 0 21.5ch, var(--lv-ink) 24ch, var(--shine-base) 26.5ch 48ch);
+  background-size: 48ch 100%;
+  animation: shine 2.4s linear infinite;
+}
+
+/* Held at the front: the words are still arriving and the row holds all of
+   them, so the crown stands at the last of them, where the reveal draws them
+   up to, and the words are what moves. The crown is one cell wide at the end
+   of the words, whatever the row's width, and nothing is animated: a light
+   that moved would be the token rate's, not the row's. */
+[data-motion="front"] > details > summary .head {
+  background-image: linear-gradient(90deg, var(--shine-base) 0 calc(100% - 2.5ch), var(--lv-ink) calc(100% - 0.5ch), var(--shine-base) 100%);
 }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; }
 
-  /* Frozen, the shine leaves its words transparent: they take the base
-     colour back, and the row still says its work is running. The breathe
-     holds the colour it rests in, which is what it already says. */
-  [data-motion="shine"] > details > summary .head { background: none; color: var(--shine-base); }
+  /* Frozen, the light leaves its words transparent: they take the base colour
+     back, and the row still says its work is running. */
+  [data-motion] > details > summary .head { background-image: none; color: var(--shine-base); }
 }
 
 /* ---- a turn's own line ---- */
