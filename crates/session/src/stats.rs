@@ -1652,13 +1652,15 @@ pub fn fmt_count(n: u64) -> String {
 
 /// A measured length of time: milliseconds under a second, tenths and
 /// hundredths of one above it, and past a minute the two largest units,
-/// where a tenth is noise: `1m 02s`, never `62.5s`.
+/// where a tenth is noise: `1m 02s`, never `62.5s`. What is left over is cut
+/// rather than rounded, as a turn's own time is: no figure reads as the second
+/// it has not reached.
 pub fn fmt_ms(ms: Option<u64>) -> String {
     match ms {
         None => "-".into(),
         Some(ms) if ms >= 60_000 => lh_core::time::span(ms / 1000, true),
-        Some(ms) if ms >= 10_000 => format!("{:.1}s", ms as f64 / 1000.0),
-        Some(ms) if ms >= 1_000 => format!("{:.2}s", ms as f64 / 1000.0),
+        Some(ms) if ms >= 10_000 => format!("{}.{:01}s", ms / 1_000, (ms % 1_000) / 100),
+        Some(ms) if ms >= 1_000 => format!("{}.{:02}s", ms / 1_000, (ms % 1_000) / 10),
         Some(ms) => format!("{ms}ms"),
     }
 }
@@ -1710,9 +1712,11 @@ mod tests {
             (Some(999), "999ms"),
             (Some(1_000), "1.00s"),
             (Some(1_500), "1.50s"),
-            (Some(9_999), "10.00s"),
+            (Some(9_999), "9.99s"),
             (Some(10_000), "10.0s"),
-            (Some(59_999), "60.0s"),
+            // A tenth short of a minute is no minute, and no 60 seconds.
+            (Some(59_949), "59.9s"),
+            (Some(59_999), "59.9s"),
             (Some(60_000), "1m 00s"),
             (Some(3_600_000), "1h 00m"),
             (Some(86_400_000), "1d 00h"),

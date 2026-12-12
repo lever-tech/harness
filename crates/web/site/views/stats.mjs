@@ -35,12 +35,16 @@ function span(seconds) {
   return `${Math.floor(seconds / 86400)}d ${String(Math.floor((seconds % 86400) / 3600)).padStart(2, '0')}h`;
 }
 
-/** A measured length of time: milliseconds, seconds, then the two largest units. */
+/**
+ * A measured length of time: milliseconds, seconds, then the two largest
+ * units. What is left over is cut rather than rounded, as a turn's own time
+ * is: no figure reads as the second it has not reached.
+ */
 function fmtMs(ms) {
   if (ms == null) return '-';
   if (ms >= 60000) return span(ms / 1000);
-  if (ms >= 10000) return `${(ms / 1000).toFixed(1)}s`;
-  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  if (ms >= 10000) return `${Math.floor(ms / 1000)}.${Math.floor((ms % 1000) / 100)}s`;
+  if (ms >= 1000) return `${Math.floor(ms / 1000)}.${String(Math.floor((ms % 1000) / 10)).padStart(2, '0')}s`;
   return `${ms}ms`;
 }
 
