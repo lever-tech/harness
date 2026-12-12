@@ -310,8 +310,9 @@ pub struct Attempt {
     /// go of this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cold_usd_estimate: Option<f64>,
-    /// When the exchange ended, on the wall: a provider's cache is counted
-    /// from it, and its own records are found by it.
+    /// When the exchange ended, on the wall: a provider's own records are
+    /// found by it. Its cache is not counted from it but from when it got the
+    /// prefix, which is `ms` before this.
     #[serde(default, skip_serializing_if = "is_zero_ms")]
     pub ended_unix_ms: u64,
 }

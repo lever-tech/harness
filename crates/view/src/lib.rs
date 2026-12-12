@@ -42,7 +42,7 @@ use lh_front::line::{token_window, tokens};
 use lh_session::{
     client::Mirror,
     history::{Point, What},
-    protocol::WireError,
+    protocol::{CacheOutcome, WireError},
 };
 use std::{collections::BTreeSet, path::Path};
 
@@ -165,18 +165,77 @@ pub fn cache_held_ms(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
     Some(lifetime.saturating_sub(age))
 }
 
-/// For how long the provider still has the context, to the minute, or that it
-/// has let go and what the next request costs for it.
-pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
+/// What the cache part says, and how long lh's countdown for it has left.
+enum Warmth {
+    /// lh's countdown still has the provider holding it, for this long.
+    Warm(u64),
+    /// A request measured the cache and read nothing of it: the words for it,
+    /// and the rest of the countdown lh counted for that request.
+    Cold { said: &'static str, held: u64 },
+    /// lh's countdown is out: nothing measured the cache inside it.
+    Stale,
+}
+
+/// What the cache part is, where it says anything.
+fn warmth(mirror: &Mirror, wall_ms: u64) -> Option<Warmth> {
     let held = cache_held_ms(mirror, wall_ms)?;
 
-    if held > 0 {
-        return Some(format!("warm {}m", held.div_ceil(60_000)));
+    // A request that read nothing and wrote nothing is the provider's own
+    // word, and it stands while lh's countdown for that request has anything
+    // left: past it, the miss is older than the lifetime lh counts, and the
+    // part says what the countdown says.
+    match cache_miss(mirror) {
+        Some(said) if held > 0 => Some(Warmth::Cold { said, held }),
+        _ if held == 0 => Some(Warmth::Stale),
+        _ => Some(Warmth::Warm(held)),
     }
+}
 
-    Some(match mirror.glance.cold_usd {
-        Some(cost) => format!("cold {}", dollars(cost)),
-        None => "cold".into(),
+/// What the border says of the context the provider keeps: for how long lh's
+/// countdown has it warm; why the last request that measured it read nothing,
+/// where that request said so; and, where lh's countdown is out and nothing
+/// has measured the cache since, that it is out and what a request that finds
+/// none costs.
+pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
+    Some(match warmth(mirror, wall_ms)? {
+        Warmth::Warm(held) => format!("warm {}m", held.div_ceil(60_000)),
+        Warmth::Cold { said, .. } => said.to_owned(),
+        // Whether the provider still holds it, nothing says: the border says
+        // what it knows, which is that its own countdown is out, and what a
+        // request that finds none would cost.
+        Warmth::Stale => match mirror.glance.cold_usd {
+            Some(cost) => format!("stale {}", dollars(cost)),
+            None => "stale".into(),
+        },
+    })
+}
+
+/// When the cache part next says something else with nothing happening: the
+/// minute a countdown turns over, or the moment a miss is older than the
+/// lifetime lh counted for it and the part says so. Nothing once that is past:
+/// no minute changes it.
+pub fn cache_due_in(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
+    match warmth(mirror, wall_ms)? {
+        Warmth::Warm(held) => Some((held - 1) % 60_000 + 1),
+        Warmth::Cold { held, .. } => Some(held),
+        Warmth::Stale => None,
+    }
+}
+
+/// Why the last request that measured the context read nothing of the
+/// provider's cache, where it read nothing and wrote nothing of it: the words
+/// the border says, kept inside ten columns. Nothing, where that request found
+/// the cache, said nothing of it, or wrote the prefix anew — a cache written
+/// is one the next request finds.
+pub(crate) fn cache_miss(mirror: &Mirror) -> Option<&'static str> {
+    Some(match mirror.glance.cache_outcome? {
+        // The context was made anew since the request that measured it.
+        CacheOutcome::Rebuilt => "miss:new",
+        // It went out after lh's own countdown for the last one ran out.
+        CacheOutcome::Lapsed => "miss:timer",
+        // A miss lh can name no cause for, which is all it can say of it.
+        CacheOutcome::Unexplained => "miss",
+        CacheOutcome::Hit | CacheOutcome::Wrote | CacheOutcome::Unknown => return None,
     })
 }
 
@@ -432,11 +491,16 @@ mod motion {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_held_ms, cache_warmth, error_words, motion, withdrawn_own};
+    use super::{
+        cache_due_in, cache_held_ms, cache_miss, cache_warmth, error_words, motion, withdrawn_own,
+    };
     use lh_core::record::InputOrigin;
     use lh_core::{model::CacheTtl, usage::Usage};
     use lh_session::client::Mirror;
-    use lh_session::{protocol::WireError, record::Accepted};
+    use lh_session::{
+        protocol::{CacheOutcome, WireError},
+        record::Accepted,
+    };
     use std::collections::BTreeSet;
 
     #[test]
@@ -502,23 +566,85 @@ mod tests {
         assert_eq!(withdrawn_own(&mirror, &[2], "a", &asked), None);
     }
 
+    /// A mirror that measured `outcome` a minute ago, of a five-minute cache.
+    fn telling(outcome: Option<CacheOutcome>) -> Mirror {
+        let mut mirror = Mirror::new("s").paged(0);
+        mirror.glance.measured = Usage::from_anthropic(1, 0, None, None, None);
+        // The request began a minute ago, and the provider counts from then.
+        mirror.glance.measured_ms = 10_000;
+        mirror.glance.cache_ttl = Some(CacheTtl::FiveMinutes);
+        mirror.glance.cold_usd = Some(0.34);
+        mirror.glance.cache_outcome = outcome;
+
+        mirror
+    }
+
     #[test]
-    fn cache_warmth_formats_warm_cold_and_unmeasured() {
+    fn cache_warmth_formats_warm_stale_and_unmeasured() {
         let mut mirror = Mirror::new("s").paged(0);
         assert_eq!(cache_warmth(&mirror, 100_000), None);
 
-        mirror.glance.measured = Usage::from_anthropic(1, 0, None, None, None);
-        mirror.glance.measured_ms = 10_000;
-        mirror.glance.cache_ttl = Some(CacheTtl::FiveMinutes);
+        mirror = telling(None);
 
         assert_eq!(cache_held_ms(&mirror, 70_000), Some(240_000));
         assert_eq!(cache_warmth(&mirror, 70_000), Some("warm 4m".into()));
+        assert_eq!(cache_due_in(&mirror, 70_000), Some(60_000));
 
+        // lh's countdown is out, and nothing has measured the cache since:
+        // what the provider still holds, nothing says, so the part says only
+        // that lh's own clock is past it, and what a miss would cost.
         assert_eq!(cache_held_ms(&mirror, 400_000), Some(0));
-        assert_eq!(cache_warmth(&mirror, 400_000), Some("cold".into()));
+        assert_eq!(cache_warmth(&mirror, 400_000), Some("stale $0.34".into()));
+        assert_eq!(cache_due_in(&mirror, 400_000), None);
+    }
 
-        mirror.glance.cold_usd = Some(0.34);
-        assert_eq!(cache_warmth(&mirror, 400_000), Some("cold $0.34".into()));
+    #[test]
+    fn a_request_that_found_the_cache_says_warm_and_one_that_wrote_it_too() {
+        for found in [CacheOutcome::Hit, CacheOutcome::Wrote] {
+            let mirror = telling(Some(found));
+            assert_eq!(cache_warmth(&mirror, 70_000), Some("warm 4m".into()));
+            assert_eq!(cache_miss(&mirror), None);
+        }
+
+        // `unknown` is a wire that counts no cache, and a session whose first
+        // request found nothing to read: neither is a cache lh saw go, so both
+        // leave lh's own countdown to say what it says.
+        let unknown = telling(Some(CacheOutcome::Unknown));
+        assert_eq!(cache_warmth(&unknown, 70_000), Some("warm 4m".into()));
+        assert_eq!(cache_warmth(&unknown, 400_000), Some("stale $0.34".into()));
+    }
+
+    #[test]
+    fn a_miss_says_why_in_ten_columns_while_lh_counts_it() {
+        for (outcome, said) in [
+            (CacheOutcome::Rebuilt, "miss:new"),
+            (CacheOutcome::Lapsed, "miss:timer"),
+            (CacheOutcome::Unexplained, "miss"),
+        ] {
+            let mirror = telling(Some(outcome));
+
+            // The countdown still has it warm, and the provider's own count
+            // says otherwise: the count is the fact.
+            assert_eq!(cache_warmth(&mirror, 70_000), Some(said.into()));
+            assert_eq!(cache_miss(&mirror), Some(said));
+            assert!(said.chars().count() <= 10, "{said}");
+
+            // Nothing changes until lh's countdown for that request is out.
+            assert_eq!(cache_due_in(&mirror, 70_000), Some(240_000));
+        }
+    }
+
+    #[test]
+    fn a_miss_older_than_its_lifetime_says_what_the_countdown_says() {
+        let mut mirror = telling(Some(CacheOutcome::Unexplained));
+
+        // A miss stands while lh's countdown for that request has anything
+        // left, and gives way to the countdown's own word past it.
+        assert_eq!(cache_warmth(&mirror, 309_999), Some("miss".into()));
+        assert_eq!(cache_warmth(&mirror, 310_000), Some("stale $0.34".into()));
+
+        mirror.glance.cold_usd = None;
+        assert_eq!(cache_warmth(&mirror, 310_000), Some("stale".into()));
     }
 
     /// When a motion turns: the breathe over a whole period, the window by the

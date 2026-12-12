@@ -126,8 +126,10 @@ planned 180/240/360 min probes; those gaps are untested.
   mining finds 3,866/24,045 pairs >5% short; shortfalls fall 71% to 3.5%
   alongside affinity, not proof of causation; estimated missed reuse 166M
   tokens. Residual 3.5% and Luna's historical zero median reuse are unexplained.
-- Display is an estimate from last attempt wall time and configured lifetime,
-  not a provider query. Cold cost counts input, or cache writes when reported.
+- Display is an estimate from when the last measured request began on the
+  wall and the configured lifetime, not a provider query: a provider counts
+  its cache from when it got the prefix, not from when it answered. Cold
+  cost counts input, or cache writes when reported.
   X120 Sol/Luna/Haiku live checks cost $0.007: timestamps within 1 s of wall;
   glance matches last attempt. Claude over another wire uses input pricing
   until a write is reported. No cold-request approval threshold is built.

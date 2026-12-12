@@ -2585,6 +2585,14 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     let runtime = Runtime {
         context_used: Some(12_000),
         context_tokens: Some(200_000),
+        // A plan's window, which a border says after the cache's own part.
+        limits: Some(lh_core::limits::Limits {
+            windows: vec![lh_core::limits::Window {
+                label: "5h".into(),
+                used: 0.37,
+                reset_ms: None,
+            }],
+        }),
         pending_settings: true,
         ..Runtime::default()
     };
@@ -2593,13 +2601,14 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     page.act(json!({"type": "select", "session": SESSION}));
     let head = Event::Head {
         next: 0,
-        glance: Box::new(glance),
+        glance: Box::new(glance.clone()),
         status: None,
-        runtime,
+        runtime: runtime.clone(),
         catchup: Vec::new(),
     };
     let meta = |answer: Value| answer["state"]["meta"].as_str().unwrap().to_owned();
     let line = "dev · claude-opus · high · $0.42 · 12k/200k";
+    let plan = " · 5h 37%";
 
     // Without the page's wall clock there is no telling the cache's warmth.
     let headed = page.down(&event(SESSION, head));
@@ -2609,11 +2618,13 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         |wall_ms: u64| meta(page.act(json!({"type": "sight", "now_ms": 1.0, "wall_ms": wall_ms})));
     assert_eq!(
         at(1_060_000),
-        format!("{line} · warm 4m · settings pending")
+        format!("{line} · warm 4m{plan} · settings pending")
     );
+    // lh's countdown is out: the page says which clock ran out, as the
+    // terminal's border does.
     assert_eq!(
         at(1_500_000),
-        format!("{line} · cold $0.12 · settings pending")
+        format!("{line} · stale $0.12{plan} · settings pending")
     );
 
     for zoom in [" · steps", " · everything", ""] {
@@ -2621,7 +2632,40 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         assert!(zoomed["state"].get("blocks").is_some());
         assert_eq!(
             meta(zoomed),
-            format!("{line} · cold $0.12{zoom} · settings pending")
+            format!("{line} · stale $0.12{plan}{zoom} · settings pending")
+        );
+    }
+
+    // A request that read nothing of the cache says why, and no minute of
+    // the countdown says otherwise: one line, one wording, both surfaces.
+    for (why, said) in [
+        (lh_session::protocol::CacheOutcome::Rebuilt, "miss:new"),
+        (lh_session::protocol::CacheOutcome::Lapsed, "miss:timer"),
+        (lh_session::protocol::CacheOutcome::Unexplained, "miss"),
+    ] {
+        let mut missed = glance.clone();
+        missed.cache_outcome = Some(why);
+        page.down(&event(
+            SESSION,
+            Event::Head {
+                next: 0,
+                glance: Box::new(missed),
+                status: None,
+                runtime: runtime.clone(),
+                catchup: Vec::new(),
+            },
+        ));
+
+        let sight = |page: &mut Page, wall_ms: u64| {
+            meta(page.act(json!({"type": "sight", "now_ms": 1.0, "wall_ms": wall_ms})))
+        };
+        assert_eq!(
+            sight(&mut page, 1_060_000),
+            format!("{line} · {said}{plan} · settings pending")
+        );
+        assert_eq!(
+            sight(&mut page, 1_120_000),
+            format!("{line} · {said}{plan} · settings pending")
         );
     }
 
@@ -6075,7 +6119,7 @@ fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
     assert_eq!(headed["state"]["limits"]["text"], "5h 37%");
     // The instant the page is to look again, on its own clock: thirty
     // seconds after the one it sent.
-    assert_eq!(headed["state"]["limits"]["due"], 31_000);
+    assert_eq!(headed["state"]["due"], 31_000);
 
     // Nothing of the owner's arrives: the page only looks again, and the
     // window it was told about has reset.
@@ -6088,6 +6132,85 @@ fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
     let quiet = sight(&mut page, 32_000.0, 1_031_000);
 
     assert!(quiet["state"].get("limits").is_none(), "{quiet}");
+}
+
+#[test]
+fn an_idle_page_looks_again_when_the_cache_word_changes() {
+    use lh_core::{model::CacheTtl, usage::Usage};
+    use lh_session::protocol::{CacheOutcome, Runtime};
+
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    // The page's own clock, and a wall the cache is counted from.
+    page.act(json!({"type": "sight", "now_ms": 1_000.0, "wall_ms": 100_000_000}));
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(Glance {
+            profile: "dev".into(),
+            model: "m".into(),
+            measured: Usage::from_anthropic(1, 0, None, None, None),
+            // Counted seventeen minutes before the wall the page sent, of an
+            // hour: forty-three are left of the countdown lh keeps.
+            measured_ms: 100_000_000 - 17 * 60_000,
+            cold_usd: Some(0.34),
+            cache_ttl: Some(CacheTtl::OneHour),
+            cache_outcome: Some(CacheOutcome::Unexplained),
+            ..Glance::default()
+        }),
+        status: None,
+        runtime: Runtime {
+            context_used: Some(12_000),
+            context_tokens: Some(200_000),
+            ..Runtime::default()
+        },
+        catchup: Vec::new(),
+    };
+    let headed = page.down(&event(SESSION, head));
+
+    // No plan is read here, and the page is still told when to look again: a
+    // miss says why, and lh's countdown for it runs out at an instant nothing
+    // of the owner's will announce.
+    assert_eq!(headed["state"]["meta"], "dev · m · 12k/200k · miss");
+    assert_eq!(headed["state"]["due"], 1_000 + 43 * 60_000);
+
+    // Nothing arrives: the page only looks again, and the word has turned.
+    let later = page.act(
+        json!({"type": "sight", "now_ms": (1_000 + 43 * 60_000) as f64,
+        "wall_ms": 100_000_000 + 43 * 60_000}),
+    );
+
+    assert_eq!(later["state"]["meta"], "dev · m · 12k/200k · stale $0.34");
+    assert!(later["state"].get("due").is_none(), "{later}");
+
+    // A countdown names its next minute, so the words keep step with the
+    // clock it is counted on.
+    page.act(json!({"type": "sight", "now_ms": 1_000.0, "wall_ms": 100_000_000}));
+    let counted = page.down(&event(
+        SESSION,
+        Event::Head {
+            next: 0,
+            glance: Box::new(Glance {
+                profile: "dev".into(),
+                model: "m".into(),
+                measured: Usage::from_anthropic(1, 0, None, None, None),
+                measured_ms: 100_000_000 - 17 * 60_000,
+                cold_usd: Some(0.34),
+                cache_ttl: Some(CacheTtl::OneHour),
+                cache_outcome: Some(CacheOutcome::Hit),
+                ..Glance::default()
+            }),
+            status: None,
+            runtime: Runtime {
+                context_used: Some(12_000),
+                context_tokens: Some(200_000),
+                ..Runtime::default()
+            },
+            catchup: Vec::new(),
+        },
+    ));
+
+    assert_eq!(counted["state"]["meta"], "dev · m · 12k/200k · warm 43m");
+    assert_eq!(counted["state"]["due"], 1_000 + 60_000);
 }
 
 #[test]

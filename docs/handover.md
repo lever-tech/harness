@@ -83,9 +83,11 @@ His words are in `decisions.md`; these are the patterns that matter.
   lines, comments that say why in plain words (read a few files first and
   match them), crates deny `unreachable_pub`.
 - A change of the log's format bumps `session::record::VERSION` (now 32); of
-  the protocol, `protocol::VERSION` (now 33: a draft set written from a
-  revision, the draft changed, the draft a save was not written from, and a
-  recall that says what nobody sent), and new pinned messages go at the END
+  the protocol, `protocol::VERSION` (now 35: a draft set written from a
+  revision, the draft changed, the draft a save was not written from, a
+  recall that says what nobody sent, the runtime's subscription limits, and
+  a glance's reading of what the last measured request found of the provider
+  cache), and new pinned messages go at the END
   of `downs`/`ups` in `crates/session/tests/integration/protocol.rs`.
 - A page keeps no draft of a session: the owner holds one per session, beside
   its log, and a save is written from the revision it was written from — the
@@ -186,8 +188,8 @@ at nineteen twentieths in `fault`; below that in `muted`.
   head and mails `Mail::Limits { endpoint, reading }` to the session actor,
   which keeps the latest reading for the provider the frame names and drops
   it the moment the session runs elsewhere. The reading rides the protocol's
-  `Runtime` (`VERSION` 34; the record format is unchanged) and reaches both
-  clients without a record and without a file.
+  `Runtime` (the `VERSION` 34 bump; the record format is unchanged) and
+  reaches both clients without a record and without a file.
 - A window that names no reset stands an hour from the reading that said it
   (`lh_core::limits::AGE_MS`), and the actor keeps the frame due at that
   instant only while such a window stands; an unchanged reading publishes
@@ -202,8 +204,9 @@ at nineteen twentieths in `fault`; below that in `muted`.
   widths in `crates/view/tests/integration/app/border.rs`), and the web's
   state carries no `limits` key and the same `meta` line
   (`crates/web/src/tests.rs`). A page with nothing arriving still drops a
-  spent window: `State.limits.due` carries the next reset on the page's own
-  clock, and `web.mjs` looks again there as it does at a warmth deadline.
+  spent window and turns a countdown that ran out: `State.due` carries the
+  earlier of the next reset and the cache part's own turn, on the page's own
+  clock, and `web.mjs` looks again there, in six-hour bounds.
 - Header names, checked offline and no further: the Codex client's strings
   (`codex-0.163.0`, `codex-0.172.0`) hold `-primary-used-percent`,
   `-secondary-used-percent`, `-primary-window-minutes`,
