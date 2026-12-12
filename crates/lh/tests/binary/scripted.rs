@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Child, ExitStatus, Stdio},
+    process::{ExitStatus, Stdio},
 };
 
 /// Scripted commands need a real stdout pipe: drain it while waiting,
@@ -17,7 +17,7 @@ use std::{
 /// `pipe()`, so a sibling test's concurrent spawn could inherit the reader and
 /// keep a deliberately lost stdout alive. [`Script::lose`] closes it.
 pub(super) struct Script {
-    child: Child,
+    child: lh_testkit::Child,
     stdout: Option<File>,
     pub(super) output: Vec<u8>,
     pub(super) stderr: PathBuf,
@@ -139,12 +139,6 @@ impl Script {
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice(line).unwrap())
             .collect()
-    }
-}
-impl Drop for Script {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 fn assert_requests(requests: &[lh_testkit::Captured], prompt: &str, expected: usize) {

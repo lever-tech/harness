@@ -13,12 +13,9 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::process::CommandExt,
-    },
+    os::fd::{AsRawFd, FromRawFd},
     path::Path,
-    process::{Child, Stdio},
+    process::Stdio,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -219,7 +216,7 @@ impl Screen {
 }
 
 struct Pty {
-    child: Child,
+    child: lh_testkit::Child,
     master: File,
     _slave: File,
     before: libc::termios,

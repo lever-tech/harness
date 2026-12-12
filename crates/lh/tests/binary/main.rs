@@ -19,7 +19,7 @@ fn reach(state: &std::path::Path) -> String {
 /// takes this exclusively, so no copy of that reader outlives the close.
 static FORKING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// `command` spawned, by fork, under [`FORKING`].
-fn forked(command: &mut command::Command) -> std::process::Child {
+fn forked(command: &mut command::Command) -> lh_testkit::Child {
     let _forking = FORKING
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

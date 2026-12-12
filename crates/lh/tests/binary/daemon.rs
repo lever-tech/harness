@@ -24,13 +24,13 @@ use std::{
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::Stdio,
     sync::{Arc, Barrier, mpsc},
     thread,
 };
 
 pub(super) struct Owner {
-    child: Option<Child>,
+    child: Option<lh_testkit::Child>,
     pub(super) state: PathBuf,
     /// Dropped, it stops in good order rather than being killed: one
     /// [`Self::start`] made.
@@ -135,10 +135,6 @@ impl Drop for Owner {
     fn drop(&mut self) {
         if self.graceful && self.child.is_some() && !thread::panicking() {
             self.stop(libc::SIGTERM);
-        }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
         }
     }
 }

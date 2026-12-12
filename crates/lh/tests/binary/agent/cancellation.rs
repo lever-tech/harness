@@ -15,7 +15,7 @@ fn broken_required_output_is_not_success() {
 /// These cancellation fixtures own a CLI child and its isolated authority.
 /// Reap the child on every path; a panic must not leave accepted work behind.
 struct RunningScript {
-    child: std::process::Child,
+    child: lh_testkit::Child,
     root: std::path::PathBuf,
 }
 impl Drop for RunningScript {

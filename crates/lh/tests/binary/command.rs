@@ -7,9 +7,10 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     io,
-    ops::{Deref, DerefMut},
+    ops::Deref,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command as Native, Output, Stdio},
+    process::{Command as Native, Output, Stdio},
 };
 
 struct Fixture {
@@ -79,6 +80,12 @@ impl Command {
 
     pub(crate) fn env_clear(&mut self) -> &mut Self {
         self.native.env_clear();
+        self
+    }
+
+    /// The group the program runs in, as [`Native::process_group`] makes one.
+    pub(crate) fn process_group(&mut self, group: i32) -> &mut Self {
+        self.native.process_group(group);
         self
     }
 
@@ -157,9 +164,29 @@ impl Command {
         self.native.args(&self.args);
     }
 
-    pub(crate) fn spawn(&mut self) -> io::Result<Child> {
+    /// The hook the fork runs before the exec, with the trait's own contract.
+    ///
+    /// # Safety
+    ///
+    /// The hook runs between the fork and the exec, where only
+    /// async-signal-safe calls may run.
+    pub(crate) unsafe fn pre_exec(
+        &mut self,
+        hook: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+    ) -> &mut Self {
+        // SAFETY: the caller upholds the hook's contract, as it does for the
+        // trait's own.
+        unsafe { self.native.pre_exec(hook) };
+        self
+    }
+
+    /// The program, started as [`lh_testkit::spawn`] starts one: it ends with
+    /// the test however the test ends. This is the one fork a test of this
+    /// suite takes, and a `Command` here reaches no other.
+    pub(crate) fn spawn(&mut self) -> io::Result<lh_testkit::Child> {
         self.prepare();
-        self.native.spawn()
+
+        lh_testkit::spawn(&mut self.native)
     }
 
     fn remember(&self, output: &Output) {
@@ -193,12 +220,6 @@ impl Deref for Command {
     type Target = Native;
     fn deref(&self) -> &Native {
         &self.native
-    }
-}
-
-impl DerefMut for Command {
-    fn deref_mut(&mut self) -> &mut Native {
-        &mut self.native
     }
 }
 

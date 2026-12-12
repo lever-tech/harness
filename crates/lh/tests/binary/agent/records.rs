@@ -199,7 +199,12 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
         lh_testkit::joined(reader);
         let status = child.wait().unwrap();
         let mut stderr = String::new();
-        child.stderr.unwrap().read_to_string(&mut stderr).unwrap();
+        child
+            .stderr
+            .take()
+            .expect("the run's stderr is a pipe")
+            .read_to_string(&mut stderr)
+            .unwrap();
         assert_eq!(status.success(), !stall, "{stderr}");
         let first = (rest.iter()).find(|line| line.contains(r#""type":"attempt""#));
         let timed_out = first.is_some_and(|line| line.contains(r#""error":"RequestTimeout""#));
