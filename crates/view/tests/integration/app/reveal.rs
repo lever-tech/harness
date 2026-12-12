@@ -49,10 +49,12 @@ fn a_reply_shows_a_little_more_of_itself_as_the_stream_takes_its_time() {
     assert_eq!(front(&mut app, 0), 2, "the first lump is whole");
 
     // Three more bytes, 100ms after those two: the stream says they are
-    // worth that span, so half of them show in half of it.
+    // worth that span, so half of them show in half of it. The third of the
+    // three is a space, and a space at the edge of what has arrived may be
+    // followed by more words, so it draws nothing until `is` is there.
     say(&mut app, " is", 100);
     assert_eq!(front(&mut app, 100), 2);
-    assert_eq!(front(&mut app, 150), 3);
+    assert_eq!(front(&mut app, 150), 2, "a space of its own draws nothing");
     assert_eq!(front(&mut app, 200), 5, "whole by the next lump's time");
 
     say(&mut app, " a", 200);
@@ -167,4 +169,69 @@ fn what_lines_say_is_as_far_as_they_show() {
         REPLY,
         "a surface that invents no pace says the whole answer"
     );
+}
+
+/// The rows the reply stands on: what the screen holds between the prompt's
+/// row and the border under the transcript.
+fn reply_rows(app: &mut App, at: u64) -> Vec<String> {
+    let rows: Vec<String> = app.screen(at).lines.iter().map(Line::text).collect();
+    let start = rows
+        .iter()
+        .position(|row| row.contains("begin"))
+        .expect("the prompt's row")
+        + 2;
+    let mut reply: Vec<String> = rows[start..]
+        .iter()
+        .take_while(|row| !row.starts_with('\u{2500}'))
+        .cloned()
+        .collect();
+
+    while reply.last().is_some_and(String::is_empty) {
+        reply.pop();
+    }
+
+    reply
+}
+
+/// Whether what stands now holds all that stood before: every row but the
+/// last as it was, and the last of those the head of the one that grew.
+fn advances(before: &[String], now: &[String]) -> bool {
+    match before.split_last() {
+        None => true,
+        Some((last, rest)) => {
+            now.len() > rest.len()
+                && now[..rest.len()] == *rest
+                && now[rest.len()].starts_with(last.as_str())
+        }
+    }
+}
+
+/// A reply that arrives with blank lines above it and spaces below draws
+/// neither: the whitespace at its edges is no row of its own, and what has
+/// arrived of it is shown a little further along without ever going back.
+#[test]
+fn a_reply_that_arrives_with_whitespace_at_its_edges_draws_only_its_words() {
+    let mut app = asked();
+    let mut read: Vec<String> = Vec::new();
+
+    for (part, lump) in ["\n\nhel", "lo  \n"].iter().enumerate() {
+        let at = part as u64 * 100;
+        say(&mut app, lump, at);
+
+        for now in at..at + 100 {
+            let rows = reply_rows(&mut app, now);
+
+            assert!(
+                rows.first().is_none_or(|row| !row.trim().is_empty()),
+                "a blank row above the reply at {now}: {rows:?}"
+            );
+            assert!(
+                advances(&read, &rows),
+                "the front went back at {now}: {read:?} then {rows:?}"
+            );
+            read = rows;
+        }
+    }
+
+    assert_eq!(read, ["hello"], "and no row of the whitespace it came in");
 }
