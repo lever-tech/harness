@@ -12,7 +12,7 @@ use std::{
     fs,
     io::Write,
     path::Path,
-    process::{Child, Output, Stdio},
+    process::{Output, Stdio},
     sync::mpsc::{Receiver, channel},
 };
 
@@ -201,7 +201,7 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
 
     let mut seen = 0;
     let mut outputs = Vec::new();
-    let mut background: Option<Child> = None;
+    let mut background: Option<lh_testkit::Child> = None;
     for (n, step) in table["steps"].as_array().unwrap().iter().enumerate() {
         let context = format!("{name} step {n}");
         if step["run"].is_string() {

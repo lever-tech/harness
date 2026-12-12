@@ -66,7 +66,6 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
 fn a_late_summary_log_failure_stops_without_repeating_effects() {
     use std::{
         io::Write,
-        os::unix::process::CommandExt,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},

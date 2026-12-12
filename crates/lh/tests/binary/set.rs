@@ -256,7 +256,7 @@ fn a_model_named_on_the_command_line_is_the_one_the_session_runs_on() {
     drop(client);
 
     let run = |session: &str, words: &[&str]| {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lh"));
+        let mut command = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root.path());
         command.args([
             "run",
             "--state-dir",
@@ -266,7 +266,7 @@ fn a_model_named_on_the_command_line_is_the_one_the_session_runs_on() {
         ]);
         command.args(["--prompt", "go"]).args(words);
 
-        command.output().unwrap()
+        lh_testkit::output(&mut command)
     };
     let made = |output: &std::process::Output| {
         String::from_utf8_lossy(&output.stderr)

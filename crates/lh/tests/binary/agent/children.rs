@@ -62,7 +62,7 @@ fn until(what: &str, done: impl Fn() -> bool) {
     assert!(lh_testkit::until(done), "{what} never came");
 }
 
-fn spawned(dir: &Path, prompt: &str) -> std::process::Child {
+fn spawned(dir: &Path, prompt: &str) -> lh_testkit::Child {
     (turned(dir, prompt))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
