@@ -235,3 +235,34 @@ fn a_reply_that_arrives_with_whitespace_at_its_edges_draws_only_its_words() {
 
     assert_eq!(read, ["hello"], "and no row of the whitespace it came in");
 }
+
+/// A reply that arrives with four columns under it draws no row until the word
+/// those columns stand before is there: an indentation is no line of its own,
+/// and what has arrived of the reply is shown a little further along without
+/// ever going back into the code block it opens.
+#[test]
+fn a_reply_that_arrives_indented_draws_no_row_before_its_first_word() {
+    let mut app = asked();
+    let mut read: Vec<String> = Vec::new();
+
+    for (part, lump) in ["\n\n    ", "code  \n"].iter().enumerate() {
+        let at = part as u64 * 100;
+        say(&mut app, lump, at);
+
+        for now in at..at + 100 {
+            let rows = reply_rows(&mut app, now);
+
+            assert!(
+                rows.iter().all(|row| !row.trim().is_empty()),
+                "a row of no words at {now}: {rows:?}"
+            );
+            assert!(
+                advances(&read, &rows),
+                "the front went back at {now}: {read:?} then {rows:?}"
+            );
+            read = rows;
+        }
+    }
+
+    assert_eq!(read, ["    code"], "and its indentation is what it says");
+}

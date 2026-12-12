@@ -1,5 +1,5 @@
 //! Call labels and facts come from their arguments, policy and result, never a clock.
-use super::{STATEMENT_MOST, format, trimmed};
+use super::{STATEMENT_MOST, format, trimmed_block};
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
@@ -266,7 +266,7 @@ pub(super) fn source(called: &Called) -> String {
         .result
         .as_ref()
         .and_then(|result| result.content.as_deref())
-        .map(trimmed)
+        .map(trimmed_block)
         .filter(|content| !content.is_empty())
     {
         text.push('\n');
@@ -544,7 +544,7 @@ fn pieces(called: &Called, width: usize) -> (Vec<String>, bool) {
         if let Some(content) = result
             .content
             .as_deref()
-            .map(trimmed)
+            .map(trimmed_block)
             .filter(|content| !content.is_empty())
         {
             pieces.push(content.to_owned());
