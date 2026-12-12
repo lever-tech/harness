@@ -1,7 +1,7 @@
 //! The one menu, by itself: typing filters, the cursor chooses, and what it
 //! lists stands over the border and the query at the bottom of the screen.
 use lh_front::keys::{Code, Key};
-use lh_front::{Line, line::Style};
+use lh_front::{Line, line::Style, width::columns};
 use lh_view::{
     command::Way,
     menu::{Hit, Item, Menu},
@@ -142,7 +142,7 @@ fn the_list_stands_over_the_border_and_the_query_with_the_cursor_in_sight() {
         lines[1]
             .spans
             .iter()
-            .all(|span| span.style == Style::Selection)
+            .all(|span| matches!(span.style, Style::Selection | Style::Match))
     );
 
     // Two rows of list: stepping up past them scrolls toward the weaker
@@ -739,4 +739,155 @@ fn paging_moves_through_the_results_above_the_query() {
     assert_eq!(menu.chosen(), Some(&"name"));
     menu.page(Way::On);
     assert_eq!(menu.chosen(), Some(&"stop"));
+}
+
+/// The row of the screen that draws exactly `text`.
+fn row_of<'a>(lines: &'a [Line], text: &str) -> &'a Line {
+    let found = lines.iter().find(|line| line.text() == text);
+
+    assert!(found.is_some(), "no row draws {text:?}");
+    found.unwrap()
+}
+
+/// The row of the screen that draws `text`, as what each of its spans draws
+/// and the style it draws it in, with the spans that draw no column left out.
+fn painted(lines: &[Line], text: &str) -> Vec<(Style, String)> {
+    let spans = row_of(lines, text).spans.iter();
+
+    (spans.filter(|span| !span.text.is_empty()))
+        .map(|span| (span.style, span.text.clone()))
+        .collect()
+}
+
+/// The columns of `row` drawn in the match style, in the order they are drawn,
+/// each as the first and the one past its last.
+fn matched(row: &Line) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    let mut found = Vec::new();
+
+    for span in &row.spans {
+        let cells = columns(&span.text);
+        if span.style == Style::Match {
+            found.push((at, at + cells));
+        }
+        at += cells;
+    }
+
+    found
+}
+#[test]
+fn what_the_query_holds_of_a_row_is_painted_in_the_match_style() {
+    // The row against the query carries the cursor; the row this is about
+    // stands above it, painted as it stands.
+    let items = vec![item("mo se", "", ""), item("model settings", "", "")];
+    let mut menu = Menu::new("pick", items).typed("mo se");
+    let (lines, _) = menu.screen(40, 8, None);
+
+    // `mo` and `se` are what answers the query, and each is what stands in the
+    // match style; what lies between them keeps the row's own.
+    assert_eq!(
+        painted(&lines, "model settings"),
+        [
+            (Style::Match, "mo".to_owned()),
+            (Style::Text, "del ".to_owned()),
+            (Style::Match, "se".to_owned()),
+            (Style::Text, "ttings".to_owned()),
+        ]
+    );
+    assert_eq!(matched(row_of(&lines, "model settings")), [(0, 2), (6, 8)]);
+}
+#[test]
+fn a_row_answers_the_query_whatever_the_case_of_either() {
+    let items = vec![item("MO SE", "", ""), item("Model Settings", "", "")];
+    let mut menu = Menu::new("pick", items).typed("MO sE");
+    let (lines, _) = menu.screen(40, 8, None);
+
+    // The ranges are the row's own characters, in the case it draws them.
+    assert_eq!(
+        painted(&lines, "Model Settings"),
+        [
+            (Style::Match, "Mo".to_owned()),
+            (Style::Text, "del ".to_owned()),
+            (Style::Match, "Se".to_owned()),
+            (Style::Text, "ttings".to_owned()),
+        ]
+    );
+}
+#[test]
+fn a_row_is_painted_where_it_answers_in_any_script() {
+    let items = vec![item("模型 Settings", "", ""), item("型 se", "", "")];
+    let mut menu = Menu::new("pick", items).typed("型 se");
+    let (lines, _) = menu.screen(40, 8, None);
+
+    // Two columns of one script and two of another, and the space between
+    // them in the row's own style.
+    assert_eq!(
+        painted(&lines, "模型 Settings"),
+        [
+            (Style::Text, "模".to_owned()),
+            (Style::Match, "型".to_owned()),
+            (Style::Text, " ".to_owned()),
+            (Style::Match, "Se".to_owned()),
+            (Style::Text, "ttings".to_owned()),
+        ]
+    );
+
+    // A character whose lower case is two of them: a word holding half of it
+    // paints the whole of it.
+    let dotted_items = vec![item("insist", "", ""), item("İstanbul", "", "")];
+    let mut dotted = Menu::new("pick", dotted_items).typed("i");
+    let (lines, _) = dotted.screen(40, 8, None);
+    assert_eq!(
+        painted(&lines, "İstanbul"),
+        [
+            (Style::Match, "İ".to_owned()),
+            (Style::Text, "stanbul".to_owned()),
+        ]
+    );
+}
+#[test]
+fn the_about_and_the_aside_answer_the_query_too() {
+    let items = |last| vec![item("alpha", "the model", "ctrl+m"), item(last, "", "")];
+    let row = "alpha  the model                  ctrl+m";
+
+    // The `mo` of the about, in the column the gap after the name leaves it:
+    // the name takes five columns and the gap two.
+    let mut menu = Menu::new("pick", items("motor")).typed("mo");
+    let (lines, _) = menu.screen(40, 8, None);
+    assert_eq!(matched(row_of(&lines, row)), [(11, 13)]);
+
+    // A word the aside holds is painted there, at the right edge.
+    let mut menu = Menu::new("pick", items("ctrl")).typed("ctr");
+    let (lines, _) = menu.screen(40, 8, None);
+    assert_eq!(matched(row_of(&lines, row)), [(34, 37)]);
+}
+#[test]
+fn the_row_under_the_cursor_keeps_the_match_it_draws() {
+    let items = vec![item("remove", "", ""), item("model settings", "", "")];
+    let mut menu = Menu::new("pick", items).typed("mo");
+    let (lines, _) = menu.screen(40, 8, None);
+
+    // The cursor opens on the row against the query, the one whose name
+    // begins with what was typed: its whole row stands on the selection's
+    // ground, and what answers the query stands on that ground in the match
+    // style.
+    let row = row_of(&lines, "model settings");
+    assert_eq!(row.paper, Some(Style::Selection));
+    assert_eq!(
+        painted(&lines, "model settings"),
+        [
+            (Style::Match, "mo".to_owned()),
+            (Style::Selection, "del settings".to_owned()),
+        ]
+    );
+
+    // The row above it, out of the cursor, is the plain one.
+    assert_eq!(
+        painted(&lines, "remove"),
+        [
+            (Style::Text, "re".to_owned()),
+            (Style::Match, "mo".to_owned()),
+            (Style::Text, "ve".to_owned()),
+        ]
+    );
 }
