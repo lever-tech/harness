@@ -951,6 +951,44 @@ fn the_border_says_why_the_cache_is_cold() {
 
     // A reason is a part of the right like any other: whole or not at all, and
     // never cut into a word that says something else.
+    // A column the words cost, where the columns run short: the count beside
+    // the identity is the first thing the row gives up, and the part itself
+    // always goes whole.
+    // A column the words cost, where the columns run short: the count beside
+    // the identity is the first thing the row gives up, and the part itself
+    // always goes whole. Each row here is one app's, laid once, so nothing
+    // but the width and the words decides it.
+    let row = |outcome, width, now_ms| {
+        let mut fresh = super::app();
+        fresh.open();
+        at(&mut fresh, &glance(outcome), width, now_ms)
+    };
+    let timer = Some(CacheOutcome::Lapsed);
+    assert_eq!(row(timer, 34, 0), "root $1.50 42k ─ fake m miss:timer");
+    assert_eq!(row(timer, 33, 0), "root $1.50 ──── fake m miss:timer");
+    let stale_at = 43 * 60_000;
+    assert_eq!(
+        row(None, 35, stale_at),
+        "root $1.50 42k ─ fake m stale $0.34"
+    );
+    assert_eq!(
+        row(None, 34, stale_at),
+        "root $1.50 ──── fake m stale $0.34"
+    );
+    // The shorter words keep the count two columns further down.
+    assert_eq!(
+        row(Some(CacheOutcome::Unexplained), 32, 0),
+        "─ root $1.50 42k ─ fake m miss ─"
+    );
+    assert_eq!(
+        row(Some(CacheOutcome::Unexplained), 31, 0),
+        "root $1.50 42k ──── fake m miss"
+    );
+    assert_eq!(
+        row(Some(CacheOutcome::Unexplained), 30, 0),
+        "root $1.50 42k ─── fake m miss"
+    );
+
     let miss = glance(Some(CacheOutcome::Unexplained));
     assert_eq!(
         at(&mut app, &miss, 44, 0),
