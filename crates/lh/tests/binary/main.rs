@@ -68,3 +68,5 @@ mod load;
 mod warm;
 
 mod resume;
+
+mod stopping;
