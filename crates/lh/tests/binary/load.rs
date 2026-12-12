@@ -145,23 +145,7 @@ fn run_expands_mentioned_mount_files_and_archives_on_completion() {
 
 #[test]
 fn a_prompt_attaches_non_utf8_media_from_mounts_into_objects() {
-    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
-        let len = (data.len() as u32).to_be_bytes();
-        [&len[..], kind, data, &[0; 4]].concat()
-    };
-    let ihdr = [
-        &1u32.to_be_bytes()[..],
-        &1u32.to_be_bytes(),
-        &[8, 2, 0, 0, 0],
-    ]
-    .concat();
-    let png = [
-        &b"\x89PNG\r\n\x1a\n"[..],
-        &chunk(b"IHDR", &ihdr),
-        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
-        &chunk(b"IEND", b""),
-    ]
-    .concat();
+    let png = lh_testkit::png();
 
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
