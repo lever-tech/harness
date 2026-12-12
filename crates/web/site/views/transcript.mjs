@@ -112,6 +112,21 @@ export function shineFrom(width) {
 }
 
 /**
+ * The head of a fold in its two parts: what the row calls the thing, join and
+ * all, and the words it shows of it. The terminal draws the same head the same
+ * way — the label whole, the words written up to the front of them — so only
+ * the words are ever held back here. A head with no join in it says the label
+ * alone and has no words to write.
+ */
+export function headParts(head) {
+  const join = head.indexOf(' · ');
+
+  return join < 0
+    ? { label: head, words: '' }
+    : { label: head.slice(0, join + 3), words: head.slice(join + 3) };
+}
+
+/**
  * What a fold says under the head it draws: the owner's detail, and above it
  * the head whole where the row the page gave it cut that head and the detail
  * does not carry the request already — `carried`, which the owner says of the
@@ -1032,6 +1047,11 @@ export class TranscriptView {
       details: null,
       children: null,
       summaryText: null,
+      // A fold's head as it is drawn: the label, which is never written, and
+      // the words, which are — the two nodes `headParts` splits it into.
+      headLabel: null,
+      headWords: null,
+      headText: null,
       seen: false,
       applied: false,
       fold: { open: false, manual: false },
@@ -1109,10 +1129,15 @@ export class TranscriptView {
     const details = document.createElement('details');
     const summary = document.createElement('summary');
     const head = document.createElement('span');
+    const label = document.createElement('span');
+    const words = document.createElement('span');
     const pre = document.createElement('pre');
 
     details.className = 'block-details';
     head.className = 'head';
+    // The head is two nodes: what the row calls the thing, which is never
+    // written, and the words, which the reveal writes as far as it has read.
+    head.append(label, words);
     pre.className = 'block-body-pre';
 
     // The chevron has no text: `summary.textContent` is the block's own head.
@@ -1136,6 +1161,8 @@ export class TranscriptView {
     entry.li.append(details);
     entry.details = details;
     entry.summaryText = head;
+    entry.headLabel = label;
+    entry.headWords = words;
     entry.body = pre;
   }
 
@@ -1328,13 +1355,19 @@ export class TranscriptView {
    * Shows the head of a fold a character at a time while its words are still
    * being written, on the same pace as the answer it belongs to: one place
    * reads the stream's own speed, and the light of work still going is held at
-   * the front of exactly what a person reads.
+   * the front of exactly what a person reads. What is read is the words alone:
+   * the label before them is drawn whole, as the terminal draws it.
+   *
+   * The words are put in the node whole before they are read, on every pass.
+   * A frame that wrote a prefix of them left that prefix there, and a pass
+   * that read it would take the prefix for all there is of the words and put
+   * it back whole for good — so nothing is read that was not just written.
    *
    * A head whose words are whole stands as the owner wrote it, and the row it
    * is drawn in reads its width again: the ellipsis a fold's head ends in is
    * the row's, and the light lets go of a front when the row cuts it.
    */
-  revealHead(entry, grown, writing) {
+  revealHead(entry, writing) {
     if (!writing) {
       this.finishHead(entry);
       return;
@@ -1343,8 +1376,10 @@ export class TranscriptView {
     const front = entry.headReveal ?? new Front();
 
     entry.headReveal = front;
-    if (grown && entry.summaryText.firstChild !== null) {
-      front.collect([{ el: null, nodes: [entry.summaryText.firstChild] }], performance.now());
+    setText(entry.headWords, entry.headText?.words ?? '');
+
+    if (entry.headWords.firstChild !== null) {
+      front.collect([{ el: null, nodes: [entry.headWords.firstChild] }], performance.now());
     }
 
     this.revealing.add(entry);
@@ -1510,9 +1545,11 @@ export class TranscriptView {
       const head = block.head || block.kind;
 
       if (entry.lastHead !== head) {
+        entry.headText = headParts(head);
         entry.lastHead = head;
         entry.foldDue = true;
-        setText(entry.summaryText, head);
+        setText(entry.headLabel, entry.headText.label);
+        setText(entry.headWords, entry.headText.words);
       }
 
       this.applyFold(entry, block, zoomChanged);
@@ -1540,7 +1577,7 @@ export class TranscriptView {
       const arriving = block.id === 'thinking' && !entry.expanded && !reducedMotion();
 
       this.revealAnswer(entry, grown, arriving);
-      this.revealHead(entry, grown, arriving && entry.writing);
+      this.revealHead(entry, arriving && entry.writing);
       return;
     }
 
