@@ -5,6 +5,7 @@ use crate::{daemon::Owner, gated_provider::Provider, scripted::chat};
 use lh_testkit::{default_shell, profile, sh, single, tempdir, until, write};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
     thread,
@@ -25,7 +26,9 @@ fn settings(root: &Path, url: &str) {
 
 /// The command `--host` takes to reach the owner of `state`, with every
 /// message it sends back whose `type` is one of `dropped` dropped: the run
-/// hears only what the test leaves it to hear.
+/// hears only what the test leaves it to hear. A continue it sends is noted
+/// by the file [`WENT`] in `root`, so the test knows the request is on its
+/// way before it signals the run.
 fn blind(root: &Path, state: &Path, dropped: &[&str]) -> String {
     let patterns: Vec<String> = dropped
         .iter()
@@ -34,7 +37,12 @@ fn blind(root: &Path, state: &Path, dropped: &[&str]) -> String {
     let script = root.join("blind.sh");
     let text = format!(
         r#"#!/bin/sh
-cat | {pipe} | {{
+while read -r line; do
+case "$line" in
+*'"type":"continue"'*) : > '{went}' ;;
+esac
+printf '%s\n' "$line"
+done | {pipe} | {{
 while read -r line; do
 case "$line" in
 {patterns}) ;;
@@ -43,6 +51,7 @@ esac
 done
 }}
 "#,
+        went = root.join(WENT).display(),
         pipe = crate::reach(state),
         patterns = patterns.join("|"),
     );
@@ -50,6 +59,9 @@ done
 
     format!("sh '{}'", script.display())
 }
+
+/// The file the way of a blind run makes when its continue goes up.
+const WENT: &str = "continue.went";
 
 /// A run of `words` in the owner of `state`, on a thread: the test drives the
 /// model while the run goes on.
@@ -92,6 +104,12 @@ fn ended(path: &Path, outcome: &str) -> usize {
 fn alive(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 asks about a process and signals nothing.
     unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The signal `signal` sent to `child`, as a terminal sends one to the run.
+fn signal(child: &std::process::Child, signal: libc::c_int) {
+    // SAFETY: the live, unreaped child this test spawned.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
 }
 
 /// A session whose one turn failed, for a continue to go on with.
@@ -140,11 +158,7 @@ fn a_signal_stops_the_turn_a_continue_began_before_the_run_saw_it() {
 
     // The signal comes at the earliest point there is: the run has folded no
     // record of the turn, and the turn is running a child of its own.
-    // SAFETY: the live child this test spawned.
-    assert_eq!(
-        unsafe { libc::kill(client.id() as libc::pid_t, libc::SIGINT) },
-        0
-    );
+    signal(&client, libc::SIGINT);
 
     let log = log(&owner.state, &session);
     let stopped = until(|| ended(&log, "cancelled") == 1);
@@ -184,17 +198,19 @@ fn a_refused_continue_stops_no_turn_another_client_runs() {
     provider.arrived(1);
 
     // A second client asks to go on with the same session and hears nothing
-    // of the refusal: the signal is the one thing it has to go by.
+    // of the refusal: the signal is the one thing it has to go by, and it
+    // comes once the request is on its way.
     let host = blind(root.path(), &owner.state, &["event", "failed"]);
     let mut command = crate::lh(root.path());
     command.args(["run", "--session", &session, "--continue", "--host", &host]);
-    command.stdout(Stdio::null()).stderr(Stdio::null());
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
     let mut refused = command.spawn().unwrap();
-    // SAFETY: the live child this test spawned.
-    assert_eq!(
-        unsafe { libc::kill(refused.id() as libc::pid_t, libc::SIGINT) },
-        0
+    let went = root.path().join(WENT);
+    assert!(
+        until(|| went.is_file()),
+        "the refused run never asked to go on"
     );
+    signal(&refused, libc::SIGINT);
 
     // The turn the other client runs is nobody else's to end: the model's
     // answer reaches it, and the session says the turn completed.
@@ -211,7 +227,18 @@ fn a_refused_continue_stops_no_turn_another_client_runs() {
         "the signal stopped a turn of nobody's"
     );
 
-    // The run that was refused hears nothing either: the bound ends it.
+    // The run that was refused, and heard nothing of it, has no stop to send
+    // and no word to go by: the bound a stop no turn answers has ends it, and
+    // it says no stop went in.
     lh_testkit::advance(root.path(), Duration::from_secs(11));
-    lh_testkit::exited(&mut refused);
+    let code = lh_testkit::exited(&mut refused);
+    let mut said = String::new();
+    refused
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("no stop went in"), "{said}");
 }
