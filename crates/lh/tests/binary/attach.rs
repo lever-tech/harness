@@ -775,6 +775,38 @@ fn a_hangup_keeps_what_is_typed_before_the_signal_ends_the_client() {
 }
 
 #[test]
+fn a_spare_record_the_session_never_reads_is_said_by_the_stats_panel_alone() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    // Two records the selected profile never reads: a spare profile naming a
+    // model that is not there, and a provider nothing uses with a key the
+    // schema does not know. Reading a file for billing reads every one of
+    // them; a session reads the profile it runs, and opens.
+    let path = root.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["providers"] =
+        json!({"unused": {"endpoint": "https://unused.invalid", "surplus": true}});
+    config["profiles"]["spare"] = json!({"model": "models/missing"});
+    write(&path, &config);
+
+    let (owner, mut connection) = Owner::start(root.path());
+    let session = daemon::create(&mut connection, false);
+    drop(connection);
+
+    let mut tty = Pty::attach(root.path(), &owner.state, Some(&session));
+
+    assert_eq!(tty.session(&owner.state), session);
+
+    // The panel is where the file is read as a whole, and where its failure is
+    // said: no dollar is drawn from a file it could not read.
+    tty.send(b"\x10");
+    tty.send(b"stats\r");
+    tty.send(b"\r");
+    tty.shown("the configuration could not be read");
+    tty.quit();
+}
+
+#[test]
 fn attach_without_tty_fails_before_starting_an_owner() {
     let provider = Peer::start(vec![]);
     let root = fixture(&provider);

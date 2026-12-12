@@ -104,7 +104,10 @@ struct Served {
     state: PathBuf,
     /// How the configuration says each provider bills, read once at start:
     /// a report over logs can only ask the file what those names mean now.
-    billings: Billings,
+    /// A file that cannot be read is kept as the reason the stats endpoint
+    /// states: the session path reads only the profile it runs, so a spare
+    /// record it never reads is no reason to keep the page from being served.
+    billings: Result<Billings>,
     launch: Launch,
     /// The way up of each open stream, by the name its client gave it.
     streams: Streams,
@@ -261,7 +264,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         grants: pair::Grants::in_state(&state),
         codes: Mutex::default(),
         state,
-        billings: super::setup::billings(invocation).unwrap_or_default(),
+        billings: super::setup::billings(invocation),
         launch,
         streams: Mutex::default(),
         peers: AtomicUsize::new(0),
@@ -899,10 +902,21 @@ impl Served {
             Ok(parts) => parts,
             Err(reason) => return Answered::Told("400 Bad Request", reason),
         };
+        // A file that cannot be read is said in the answer rather than read as
+        // one that names no provider: every attempt would be read as metered,
+        // and a plan's dollars would be fiction.
+        let billings = match &self.billings {
+            Ok(billings) => billings,
+            Err(error) => {
+                let why = format!("the configuration could not be read: {error}");
+
+                return Answered::Told("503 Service Unavailable", why);
+            }
+        };
         let collected = super::stats::collect(
             &self.state,
             filter,
-            &self.billings,
+            billings,
             include_archived,
             now,
             &mut |_| {},
@@ -1350,7 +1364,7 @@ mod tests {
             grants: pair::Grants::in_state(state),
             codes: Mutex::default(),
             state: state.to_path_buf(),
-            billings: Billings::default(),
+            billings: Ok(Billings::default()),
             launch: Launch {
                 program: PathBuf::new(),
                 config: None,

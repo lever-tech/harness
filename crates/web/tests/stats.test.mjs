@@ -32,7 +32,7 @@ globalThis.document = {
   body: node('body'),
 };
 
-const { StatsView } = await import('../site/views/stats.mjs');
+const { StatsView, statsAnswer } = await import('../site/views/stats.mjs');
 
 /** Every text of a subtree, in one string. */
 function words(node) {
@@ -116,6 +116,22 @@ function report(overrides = {}) {
     ...overrides,
   };
 }
+
+test('a refused answer is the server’s words in the status, and no figures', async () => {
+  // The endpoint refuses the whole report when the configuration could not be
+  // read for billing: the dialog says so where the figures would be, and the
+  // body stays empty.
+  const refusal = 'the configuration could not be read: InvalidConfig: unknown field `surplus`';
+  const view = new StatsView(async () =>
+    statsAnswer({ ok: false, status: 503, text: async () => `${refusal}\n` }),
+  );
+
+  view.ensureDialog();
+  await view.load();
+
+  assert.equal(view.status.textContent, `the stats were not read: ${refusal}`);
+  assert.equal(view.body.children.length, 0);
+});
 
 test('nothing matched is one line, and how much there was to match', () => {
   const view = drawn(

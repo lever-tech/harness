@@ -6,7 +6,7 @@ use crate::{
     settings::Config,
     tree::Tree,
 };
-use lh_core::error::Result;
+use lh_core::{error::Result, usage::Billing};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
@@ -129,6 +129,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "context_tokens": profile.context_tokens,
         "max_tokens": profile.max_tokens,
         "cost": profile.cost,
+        "billing": m.typed::<Billing>("billing")?,
         "media": profile.media,
         "cache_ttl": profile.effective_cache_ttl(),
         "extra_body": profile.extra_body,
@@ -157,6 +158,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "ca_file": profile.ca_file.as_ref().map(|path| path_value(path)),
         "allow_http": profile.allow_http,
         "proxy_env": profile.proxy_env,
+        "billing": provider.typed::<Billing>("billing")?,
         "limits": profile.limits,
     });
     rows(

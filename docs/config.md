@@ -130,7 +130,11 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
     bills as each of them says, and the record that counts is the one written — in a `models`
     map, or in place in a profile. An attempt whose endpoint the file no longer names is read as
     metered and counted apart, and `lh stats` says how many there are, because a plan's dollars
-    would be fiction.
+    would be fiction. A file that cannot be read at all is the third case: `lh stats` stops on it
+    rather than read every attempt as unmapped, while a terminal's stats panel and a served page
+    say the configuration could not be read and draw no dollars. A configuration is read for
+    billing record by record, so a file a session never runs may still be one billing refuses:
+    that is no reason to keep a person out of a session, and no figure is made of the guess.
 
 ## Not built yet
 
