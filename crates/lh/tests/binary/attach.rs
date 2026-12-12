@@ -239,6 +239,43 @@ impl Pty {
     }
 
     fn command(root: &Path, state: &Path, kind: &str, more: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut command = crate::lh(root);
+        if !kind.is_empty() {
+            command.arg(kind);
+        }
+        command.arg("--state-dir").arg(state);
+        if root.join("config.json").exists() {
+            command.args(["--config", "config.json"]);
+        } else if root.join("config").is_file() {
+            command.args(["--config", "config"]);
+        }
+        command.args(more);
+        Self::spawn(command, env)
+    }
+
+    /// A client that reaches the owner through `host`, as a person elsewhere
+    /// does: no state directory of its own stands on this machine.
+    fn remote(root: &Path, host: &str, session: Option<&str>, env: &[(&str, &str)]) -> Self {
+        let mut command = crate::lh(root);
+        command.args(["attach", "--host", host]);
+        if let Some(session) = session {
+            command.args(["--session", session]);
+        }
+        Self::spawn(command, env)
+    }
+
+    /// A shell running `line` as the person would, from `dir`: the line a
+    /// client leaves on is a command, and this is that command run.
+    fn line(dir: &Path, line: &str, env: &[(&str, &str)]) -> Self {
+        // Whole, because the child's own `PATH` is the person's: the shell
+        // has to be found before the line's first word is.
+        let mut native = std::process::Command::new("/bin/sh");
+        native.current_dir(dir).args(["-c", line]);
+        Self::spawn(crate::command::Command::new(native, dir), env)
+    }
+
+    /// That command at a terminal of its own, which is the controlling one.
+    fn spawn(mut command: crate::command::Command, env: &[(&str, &str)]) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 24,
@@ -274,15 +311,7 @@ impl Pty {
             0
         );
         let before = modes(&master);
-        let mut command = crate::lh(root);
-        command.args([kind, "--state-dir"]).arg(state);
-        if root.join("config.json").exists() {
-            command.args(["--config", "config.json"]);
-        } else if root.join("config").is_file() {
-            command.args(["--config", "config"]);
-        }
         command
-            .args(more)
             .env("TERM", "xterm-256color")
             .envs(env.iter().copied())
             .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -414,6 +443,19 @@ impl Pty {
         );
     }
 
+    /// What the client said past the terminal it gave back: the one line that
+    /// opens the session it was showing again.
+    fn again(&self) -> &str {
+        let at = self
+            .output
+            .windows(LEAVE.len())
+            .rposition(|window| window == LEAVE)
+            .expect("the terminal given back")
+            + LEAVE.len();
+
+        std::str::from_utf8(&self.output[at..]).expect("text after the leave")
+    }
+
     fn exit(&mut self) {
         let mut status = None;
         self.until("client exit", |pty| {
@@ -427,9 +469,15 @@ impl Pty {
             self.screen.text()
         );
         self.read();
+        // The terminal is the person's again before anything is said of it,
+        // and what is said is one line: the command that opens what it showed.
+        let said = self.again();
         assert!(
-            self.output.ends_with(LEAVE),
-            "missing final leave: {:?}",
+            said.strip_suffix('\n')
+                .is_some_and(|line| line.starts_with("lh ")
+                    && line.contains(" --session ")
+                    && !line.contains('\n')),
+            "the leave, and then the one line this client leaves on: {said:?} of {:?}",
             String::from_utf8_lossy(&self.output)
         );
         let after = modes(&self.master);
@@ -527,6 +575,16 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     first.shown("finished");
     first.finished(&owner.state, &session, 1);
     first.quit();
+    // The line the client leaves on names the session it showed, and where it
+    // was found: the two are what a person needs to be back in it.
+    assert_eq!(
+        first.again().trim_end(),
+        format!(
+            "lh --config {} --state-dir {} --session {session}",
+            root.path().join("config.json").display(),
+            owner.state.display()
+        )
+    );
     assert!(owner.alive());
     assert!(owner.state.join("daemon.sock").exists());
 
@@ -537,6 +595,89 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     second.quit();
     assert!(owner.alive());
     assert_eq!(provider.finish().len(), 1);
+}
+
+/// A directory a shell finds `lh` in: this build's binary, under the name the
+/// line a client leaves begins with.
+fn on_path(dir: &Path) -> String {
+    let binary = std::env::var("LH_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lh").into());
+    let binary = std::path::absolute(&binary).expect("the binary's place");
+    let link = dir.join("lh");
+
+    std::os::unix::fs::symlink(&binary, &link).expect("a link to lh");
+    dir.to_string_lossy().into_owned()
+}
+
+/// The line a client leaves on is a command, not a description: a shell runs
+/// it from another directory, with `lh` where a shell finds it, and the
+/// session the other client showed is the one that opens. Once for a session
+/// this machine keeps, and once for one an owner elsewhere holds.
+#[test]
+fn the_line_a_client_leaves_opens_the_session_it_showed() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+
+    // Another directory entirely, with this build's lh on its path.
+    let elsewhere = tempdir();
+    let path = on_path(elsewhere.path());
+    // A session this machine holds the state of: the line says the state
+    // directory, and the configuration the client read.
+    let mut near = Pty::attach(root.path(), &owner.state, None);
+    let session = near.session(&owner.state);
+    near.quit();
+    let line = near.again().trim_end().to_owned();
+    assert!(line.starts_with("lh --config "), "{line}");
+    assert!(line.contains(" --state-dir "), "{line}");
+    assert!(line.ends_with(&format!(" --session {session}")), "{line}");
+
+    let mut shell = Pty::line(elsewhere.path(), &line, &[("PATH", &path)]);
+    assert_eq!(shell.session(&owner.state), session, "{line}");
+    shell.quit();
+
+    // A session an owner elsewhere holds: the line says the command that
+    // reaches it, and none of this machine's state directory.
+    let mut far = Pty::remote(root.path(), &crate::reach(&owner.state), None, &[]);
+    let held = far.session(&owner.state);
+    far.quit();
+    let line = far.again().trim_end().to_owned();
+    assert!(line.starts_with("lh --host "), "{line}");
+    // The state directory the far command names is its own, and no flag of
+    // this machine's stands on the line beside it.
+    assert!(!line.contains(" --config "), "{line}");
+    assert!(line.ends_with(&format!(" --session {held}")), "{line}");
+
+    let mut shell = Pty::line(elsewhere.path(), &line, &[("PATH", &path)]);
+    assert_eq!(shell.session(&owner.state), held, "{line}");
+    shell.quit();
+
+    assert!(owner.alive());
+    assert_eq!(provider.finish().len(), 0);
+}
+
+/// The plain command is the same client under another name, and it leaves the
+/// same line: the session it showed, by the command that opens it again.
+#[test]
+fn the_plain_command_leaves_the_line_that_opens_its_session_again() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let mut tty = Pty::command(root.path(), &owner.state, "", &[], &[]);
+    let session = tty.session(&owner.state);
+
+    tty.quit();
+    assert_eq!(
+        tty.again().trim_end(),
+        format!(
+            "lh --config {} --state-dir {} --session {session}",
+            root.path().join("config.json").display(),
+            owner.state.display()
+        )
+    );
+    assert!(owner.alive());
+    assert_eq!(provider.finish().len(), 0);
 }
 
 #[test]

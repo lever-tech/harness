@@ -1419,7 +1419,7 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
         &mut out,
         "latency",
         &[format!(
-            "ttft p50 {} / p95 {} · decode {} t/s",
+            "ttft p50 {} / p95 {} · dec {} t/s",
             fmt_ms(s.ttft_p50_ms),
             fmt_ms(s.ttft_p95_ms),
             fmt_rate(s.avg_decode_tok_s),
@@ -1650,11 +1650,17 @@ pub fn fmt_count(n: u64) -> String {
     }
 }
 
+/// A measured length of time: milliseconds under a second, tenths and
+/// hundredths of one above it, and past a minute the two largest units,
+/// where a tenth is noise: `1m 02s`, never `62.5s`. What is left over is cut
+/// rather than rounded, as a turn's own time is: no figure reads as the second
+/// it has not reached.
 pub fn fmt_ms(ms: Option<u64>) -> String {
     match ms {
         None => "-".into(),
-        Some(ms) if ms >= 10_000 => format!("{:.1}s", ms as f64 / 1000.0),
-        Some(ms) if ms >= 1_000 => format!("{:.2}s", ms as f64 / 1000.0),
+        Some(ms) if ms >= 60_000 => lh_core::time::span(ms / 1000, true),
+        Some(ms) if ms >= 10_000 => format!("{}.{:01}s", ms / 1_000, (ms % 1_000) / 100),
+        Some(ms) if ms >= 1_000 => format!("{}.{:02}s", ms / 1_000, (ms % 1_000) / 10),
         Some(ms) => format!("{ms}ms"),
     }
 }
@@ -1666,15 +1672,16 @@ pub fn fmt_rate(rate: Option<f64>) -> String {
     }
 }
 
-/// How long ago, short: `6m`, `3h`, `2d`.
+/// How long ago: `45s` and `6m` under an hour, and then the two largest units
+/// there are, `3h 12m` and `2d 03h` — no figure where its parent would name
+/// it, as a turn's own time is said.
 pub fn fmt_age(ms: u64) -> String {
     let seconds = ms / 1000;
 
     match seconds {
         s if s < 60 => format!("{s}s"),
         s if s < 3_600 => format!("{}m", s / 60),
-        s if s < 86_400 => format!("{}h", s / 3_600),
-        s => format!("{}d", s / 86_400),
+        s => lh_core::time::span(s, true),
     }
 }
 
@@ -1695,6 +1702,50 @@ mod tests {
 
     /// A clock the tests hold still: no test reads the wall.
     const NOW: u64 = 1_800_000_000_000;
+
+    /// How long ago, in the two largest units past an hour, and one unit
+    /// under it: a cache read three hours ago is `3h 12m`, never `192m`.
+    #[test]
+    fn an_age_past_an_hour_is_hours_and_minutes() {
+        for (ms, text) in [
+            (0, "0s"),
+            (45_000, "45s"),
+            (59_999, "59s"),
+            (60_000, "1m"),
+            (3_599_000, "59m"),
+            (3_600_000, "1h 00m"),
+            (3 * 3_600_000 + 12 * 60_000 + 30_000, "3h 12m"),
+            (86_399_000, "23h 59m"),
+            (86_400_000, "1d 00h"),
+            (2 * 86_400_000 + 3 * 3_600_000 + 59 * 60_000, "2d 03h"),
+        ] {
+            assert_eq!(fmt_age(ms), text, "{ms} ms");
+        }
+    }
+
+    /// A latency past a minute is minutes and seconds: whether a reply came
+    /// is never a figure in the hundreds of seconds.
+    #[test]
+    fn a_measured_time_past_a_minute_is_minutes_and_seconds() {
+        for (ms, text) in [
+            (None, "-"),
+            (Some(0), "0ms"),
+            (Some(999), "999ms"),
+            (Some(1_000), "1.00s"),
+            (Some(1_500), "1.50s"),
+            (Some(9_999), "9.99s"),
+            (Some(10_000), "10.0s"),
+            // A tenth short of a minute is no minute, and no 60 seconds.
+            (Some(59_949), "59.9s"),
+            (Some(59_999), "59.9s"),
+            (Some(60_000), "1m 00s"),
+            (Some(3_600_000), "1h 00m"),
+            (Some(86_400_000), "1d 00h"),
+        ] {
+            assert_eq!(fmt_ms(ms), text, "{ms:?}");
+        }
+    }
+
     /// The endpoint the test frames name, and the provider it is of.
     const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 

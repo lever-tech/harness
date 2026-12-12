@@ -158,6 +158,23 @@ test('a spend is shown where it was counted, never rounded by the page', () => {
   }
 });
 
+test('a measured time reads in its two largest units past a minute', () => {
+  // Eleven minutes is minutes and seconds, and eleven hours is hours: the
+  // page never spends a smaller unit on a figure its parent would name.
+  const view = drawn(report({ summary: attempt({ ttft_p50_ms: 62_000, ttft_p95_ms: 39_632_000 }) }));
+
+  assert.ok(words(view.body).includes('1m 02s / 11h 00m'), words(view.body));
+});
+
+test('a time short of a second says the second before it, never the one it has not reached', () => {
+  // Ninety-nine hundredths of a minute is 59.9 s: a page that rounded said
+  // 60.0 s for a reply that never waited a minute.
+  const view = drawn(report({ summary: attempt({ ttft_p50_ms: 59_999, ttft_p95_ms: 9_999 }) }));
+
+  assert.ok(words(view.body).includes('59.9s / 9.99s'), words(view.body));
+  assert.ok(!words(view.body).includes('60.0s'), words(view.body));
+});
+
 test('a spend with no price reads as none, not as zero', () => {
   const view = drawn(
     report({
