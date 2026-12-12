@@ -580,7 +580,12 @@ fn a_prompt_given_back_returns_to_the_draft_after_what_is_typed_now() {
 
     let shown = text(&mut app);
     assert!(shown.contains("mine") && !shown.contains("theirs"));
-    assert!(shown.contains("did not end well: back in the draft"));
+    // On the draft's border, as much of it as the row holds: the notice keeps
+    // a space from the rule that fills it, which is one column of its own.
+    assert!(
+        shown.contains("not sent, the turn did not end well: back in the dra"),
+        "{shown}"
+    );
 
     // A draft begun meanwhile is kept, and the prompt follows it: no word
     // typed here is ever taken away.
