@@ -31,18 +31,22 @@ fn head(records: Vec<serde_json::Value>, key: Key) -> Vec<String> {
     words(Lines::new(&mirror, &env).head(&key, 40, true))
 }
 
+/// The file every withholding in these tests holds.
+fn picture() -> serde_json::Value {
+    json!({
+        "type": "image/png", "bytes": 1024, "width": 480, "height": 300,
+        "sha256": "a".repeat(64), "name": "render.png",
+    })
+}
+
 /// A file a provider refused says so in one row, and what it said below it.
 #[test]
 fn withheld() {
-    let file = json!({
-        "type": "image/png", "bytes": 1024, "width": 480, "height": 300,
-        "sha256": "a".repeat(64), "name": "render.png",
-    });
     let mirror = mirror(vec![
         started(1),
         json!({
             "type": "withheld",
-            "files": [file],
+            "files": [picture()],
             "detail": "ProviderRejected · status 400 · invalid PNG image",
         }),
         done(1),
@@ -51,7 +55,7 @@ fn withheld() {
     let lines = Lines::new(&mirror, &env);
     let id = node(1, Part::Withheld);
     let row = "withheld · render.png, image/png 480x300, 1 KiB";
-    let why = "the provider refused the request that carried it: \
+    let why = "the request that carried it was refused (400): \
                ProviderRejected · status 400 · invalid PNG image";
 
     assert_eq!(lines.kind(&id), "withheld");
@@ -59,6 +63,64 @@ fn withheld() {
     assert_eq!(lines.detail(&id), why);
     assert_eq!(words(lines.head(&id, 40, true)).join(" "), row);
     assert_eq!(lines.source(&id), format!("{row}\n{why}"));
+}
+
+/// The retry without the file was taken: that is what says the file was why
+/// the request before it was refused.
+#[test]
+fn withheld_and_the_retry_taken() {
+    let mirror = mirror(vec![
+        started(1),
+        json!({
+            "type": "withheld",
+            "files": [picture()],
+            "detail": "ProviderRejected · status 400 · invalid PNG image",
+        }),
+        attempt(json!({"http_status": 200})),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let id = node(1, Part::Withheld);
+
+    assert_eq!(
+        lines.statement(&id),
+        "withheld · render.png, image/png 480x300, 1 KiB"
+    );
+    assert_eq!(
+        lines.detail(&id),
+        "the request that carried it was refused (400), and the retry without it was \
+         accepted: ProviderRejected · status 400 · invalid PNG image"
+    );
+}
+
+/// The retry was refused as well, so the file was not the reason: it went
+/// again, and the row says so without claiming the provider refused it.
+#[test]
+fn sent_again() {
+    let mirror = mirror(vec![
+        started(1),
+        json!({
+            "type": "withheld",
+            "files": [picture()],
+            "detail": "ProviderRejected · status 400 · invalid PNG image",
+        }),
+        attempt(json!({"http_status": 400, "error": "ProviderRejected"})),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let id = node(1, Part::Withheld);
+
+    assert_eq!(
+        lines.statement(&id),
+        "sent again · render.png, image/png 480x300, 1 KiB"
+    );
+    assert_eq!(
+        lines.detail(&id),
+        "the request that carried it was refused (400), and the retry without it was \
+         refused too: ProviderRejected · status 400 · invalid PNG image"
+    );
 }
 
 /// Prompts keep their words, with no decoration, and answers use markdown spans.

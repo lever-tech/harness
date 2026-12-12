@@ -241,6 +241,81 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
     }
 }
 
+/// A request the provider would not read: a 400 whose body names the request
+/// as invalid, as one refusing a file does.
+fn refused_reply() -> Vec<u8> {
+    let body = json!({
+        "error": {"type": "invalid_request_error", "message": "invalid PNG image"},
+    })
+    .to_string();
+
+    format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// A file a provider refuses is withheld from every request after it: the
+/// request that carried it goes once more without it, saying where it would
+/// have been, and no later turn sends it again.
+#[test]
+fn each_wire_withholds_a_file_its_provider_refuses() {
+    let png = lh_testkit::png();
+    for wire in WIRES {
+        let calls = json!([view(0, "call-1", "sh -c 'cat shot.png'")]);
+        let (tmp, peer) = fixture(
+            vec![
+                response(&stream(wire, Some(calls))),
+                refused_reply(),
+                response(&stream(wire, None)),
+                response(&stream(wire, None)),
+            ],
+            json!({"model":{"provider":{"wire":wire},"media":["image/png"]}}),
+        );
+        let dir = tmp.path();
+        fs::write(dir.join("shot.png"), &png).unwrap();
+        lh_testkit::succeeded(&run(dir, "look"));
+        lh_testkit::succeeded(&run(dir, "once more"));
+
+        // The log says which file, and what the provider said of it.
+        let log = log(dir);
+        let withheld = of_type(&log, "withheld");
+        assert_eq!(withheld.len(), 1, "{wire}");
+        let digest = lh_core::digest::hex(&lh_host::file::sha256(&png));
+        assert_eq!(withheld[0]["files"][0]["sha256"], json!(digest), "{wire}");
+        let detail = withheld[0]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("invalid PNG image"), "{wire}: {detail}");
+
+        // The request that carries it was refused; the retry without it was
+        // taken, and the turn after it sent no file again.
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 4, "{wire}");
+        let statuses: Vec<_> = (of_type(&log, "attempt").iter())
+            .map(|attempt| attempt["http_status"].clone())
+            .collect();
+        assert_eq!(
+            statuses,
+            [json!(200), json!(400), json!(200), json!(200)],
+            "{wire}"
+        );
+        let url = match wire {
+            "anthropic_messages" => "iVBORw0KGgo",
+            _ => "data:image/png;base64,iVBORw0KGgo",
+        };
+        assert!(body(&requests[1]).to_string().contains(url), "{wire}");
+        for after in [body(&requests[2]), body(&requests[3])] {
+            let sent = after.to_string();
+            assert!(!sent.contains(url), "{wire}: {sent}");
+        }
+        let said = body(&requests[2]).to_string();
+        assert!(
+            said.contains("image withheld: the request that carried it was refused (400)"),
+            "{wire}: {said}"
+        );
+    }
+}
+
 #[test]
 fn a_view_call_without_a_file_says_why() {
     for wire in WIRES {

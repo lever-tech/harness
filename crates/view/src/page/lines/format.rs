@@ -10,7 +10,7 @@ use lh_front::{
 };
 use lh_session::{
     history::{Edited, End, Refused, Turn},
-    record::{Done, EditKind, Outcome},
+    record::{Done, EditKind, Outcome, Standing},
 };
 use std::sync::Arc;
 
@@ -375,22 +375,34 @@ pub(super) fn edit(edited: &Edited) -> String {
     format!("{label} · {measurement}")
 }
 
-/// A withholding in one row: the files no request carries again.
+/// A withholding in one row: the files no request carries again, or, where
+/// the retry without them was refused as well, the files that go again.
 pub(super) fn withheld(refused: &Refused) -> String {
     let labels: Vec<String> = refused.files.iter().map(Media::label).collect();
+    let word = match refused.standing {
+        Standing::Refused => "sent again",
+        _ => "withheld",
+    };
 
-    format!("withheld · {}", labels.join(", "))
+    format!("{word} · {}", labels.join(", "))
 }
 
-/// Why they are withheld: what the provider said of the request they were in.
+/// Why: the request that carried them was refused, and what the retry that
+/// left them out proved about them.
 pub(super) fn refused(refused: &Refused) -> String {
     let carried = match refused.files.len() {
         1 => "it",
         _ => "them",
     };
+    let retry = match refused.standing {
+        Standing::Out => "",
+        Standing::Accepted => ", and the retry without it was accepted",
+        Standing::Past => ", and the retry without it was not refused",
+        Standing::Refused => ", and the retry without it was refused too",
+    };
 
     format!(
-        "the provider refused the request that carried {carried}: {}",
+        "the request that carried {carried} was refused (400){retry}: {}",
         refused.detail
     )
 }
