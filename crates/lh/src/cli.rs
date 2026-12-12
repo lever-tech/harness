@@ -107,7 +107,7 @@ const SPECS: &[Spec] = &[
     (
         "stats",
         "[--config FILE] [--state-dir DIR] [--since DATE|Nd|Nh] [--until DATE] [--model NAME] [--provider HOST] [--profile NAME] [--purpose reply|summary|warm] [--group-by model|provider|profile|day|week|month] [--active-only] [--json | --jsonl]",
-        "analyze token usage, cost, cache hit rate, TTFT, and decode/encode speeds across sessions",
+        "analyze token usage, cost, cache hit rate, TTFT, and dec/enc speeds across sessions",
         stats::run,
     ),
     (

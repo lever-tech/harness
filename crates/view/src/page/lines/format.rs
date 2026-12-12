@@ -415,8 +415,8 @@ pub(super) fn footer_line(turn: &Turn, env: &Env) -> Option<(String, Style)> {
         ));
     }
 
-    parts.extend(speed("encode", usage.encode));
-    if let Some(decode) = speed("decode", usage.decode) {
+    parts.extend(speed("enc", usage.encode));
+    if let Some(decode) = speed("dec", usage.decode) {
         parts.push(decode);
     } else if let Some(first) = turn.first_output_ms {
         let elapsed = if first < 1000 {
