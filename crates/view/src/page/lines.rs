@@ -142,14 +142,15 @@ impl<'a> Lines<'a> {
     pub fn source(&self, key: &Key) -> String {
         let id = match key {
             Key::Thinking => {
-                return self
-                    .shown
-                    .of_reasoning(&self.mirror.stream.reasoning)
-                    .to_owned();
+                return trimmed(self.shown.of_reasoning(&self.mirror.stream.reasoning)).to_owned();
             }
             Key::Calling => return String::new(),
-            Key::Saying => return self.shown.of_text(&self.mirror.stream.text).to_owned(),
-            Key::Queued(id) => return self.queued.get(id).copied().unwrap_or_default().into(),
+            Key::Saying => {
+                return trimmed_markdown(self.shown.of_text(&self.mirror.stream.text)).to_owned();
+            }
+            Key::Queued(id) => {
+                return trimmed(self.queued.get(id).copied().unwrap_or_default()).into();
+            }
             // A list is copied as what is in it.
             Key::Between(_) => return String::new(),
             Key::Footer(_) => {
@@ -168,13 +169,22 @@ impl<'a> Lines<'a> {
         };
 
         match &entry.node.kind {
-            Kind::User(said) | Kind::Text(said) => said.content.clone().unwrap_or_default(),
-            Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
-            Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
+            Kind::User(said) => trimmed(said.content.as_deref().unwrap_or_default()).to_owned(),
+            Kind::Text(said) => {
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()).to_owned()
+            }
+            Kind::Thought(said) => {
+                trimmed(said.reasoning.as_deref().unwrap_or_default()).to_owned()
+            }
+            Kind::Edit(edited) => trimmed(edited.summary().unwrap_or_default()).to_owned(),
             Kind::Failure(tried) => {
-                let mut text = tried.error.clone().unwrap_or_default();
-                if let Some(detail) = tried.detail.as_ref().filter(|detail| !detail.is_empty()) {
-                    text.push('\n');
+                let mut text = trimmed(tried.error.as_deref().unwrap_or_default()).to_owned();
+                let detail = trimmed(tried.detail.as_deref().unwrap_or_default());
+
+                if !detail.is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
                     text.push_str(detail);
                 }
                 text
@@ -195,7 +205,7 @@ impl<'a> Lines<'a> {
             Key::Queued(id) => self
                 .queued
                 .get(id)
-                .map_or_else(String::new, |text| format!("queued · {text}")),
+                .map_or_else(String::new, |text| format!("queued · {}", trimmed(text))),
             Key::Between(id) => self
                 .between
                 .get(id)
@@ -218,8 +228,8 @@ impl<'a> Lines<'a> {
     /// its own splits these itself.
     pub fn detail(&self, key: &Key) -> String {
         let id = match key {
-            Key::Thinking => return self.mirror.stream.reasoning.clone(),
-            Key::Saying => return self.mirror.stream.text.clone(),
+            Key::Thinking => return trimmed(&self.mirror.stream.reasoning).to_owned(),
+            Key::Saying => return trimmed_markdown(&self.mirror.stream.text).to_owned(),
             // A prompt waiting is its statement, and a list what it holds.
             Key::Queued(_) | Key::Calling | Key::Between(_) => return String::new(),
             Key::Footer(id) => return self.footer_detail(id),
@@ -231,20 +241,24 @@ impl<'a> Lines<'a> {
 
         match &entry.node.kind {
             Kind::Call(called) => calls::detail(called),
-            Kind::Failure(tried) => tried.detail.clone().unwrap_or_default(),
-            Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
-            Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
+            Kind::Failure(tried) => trimmed(tried.detail.as_deref().unwrap_or_default()).to_owned(),
+            Kind::Edit(edited) => trimmed(edited.summary().unwrap_or_default()).to_owned(),
+            Kind::Thought(said) => {
+                trimmed(said.reasoning.as_deref().unwrap_or_default()).to_owned()
+            }
             Kind::User(said) => {
-                let mut text = said.content.clone().unwrap_or_default();
+                let mut text = trimmed(said.content.as_deref().unwrap_or_default()).to_owned();
                 for file in &said.files {
-                    if !text.is_empty() && !text.ends_with('\n') {
+                    if !text.is_empty() {
                         text.push('\n');
                     }
                     text.push_str(&format!("attached · {}", file.label()));
                 }
                 text
             }
-            Kind::Text(said) => said.content.clone().unwrap_or_default(),
+            Kind::Text(said) => {
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()).to_owned()
+            }
             Kind::Work | Kind::Turn(_) => String::new(),
         }
     }
@@ -316,7 +330,7 @@ impl<'a> Lines<'a> {
             },
             Key::Thinking => thought(
                 self.thinking_label(),
-                self.shown.of_reasoning(&self.mirror.stream.reasoning),
+                trimmed(self.shown.of_reasoning(&self.mirror.stream.reasoning)),
                 width,
                 &mut next,
             ),
@@ -325,12 +339,14 @@ impl<'a> Lines<'a> {
                 vec![line.own(format::take(&mut next))]
             }
             Key::Saying => format::markdown(
-                self.shown.of_text(&self.mirror.stream.text),
+                trimmed_markdown(self.shown.of_text(&self.mirror.stream.text)),
                 width,
                 &mut next,
             ),
             Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
-                format::text(&format!("queued · {text}"), Style::Muted, width, &mut next)
+                let note = format!("queued · {}", trimmed(text));
+
+                format::text(&note, Style::Muted, width, &mut next)
             }),
             Key::Between(id) => self.between.get(id).map_or_else(Vec::new, |counts| {
                 format::text(&counts.summary(), Style::Muted, width, &mut next)
@@ -440,10 +456,10 @@ impl<'a> Lines<'a> {
         match &entry.node.kind {
             Kind::User(said) => {
                 let (written, along) = parts(said);
-                let mut lines = format::words(written, width, next);
+                let mut lines = format::words(trimmed(written), width, next);
 
                 // What went with it is its detail: here, how much it is.
-                if let Some(along) = along {
+                if let Some(along) = along.map(trimmed) {
                     let amount = crate::page::count(along.lines().count(), "line");
                     let note = format!("sent along · {amount}");
 
@@ -455,13 +471,15 @@ impl<'a> Lines<'a> {
                 }
                 lines
             }
-            Kind::Text(said) => {
-                format::markdown(said.content.as_deref().unwrap_or_default(), width, next)
-            }
+            Kind::Text(said) => format::markdown(
+                trimmed_markdown(said.content.as_deref().unwrap_or_default()),
+                width,
+                next,
+            ),
             // A thought shows one clipped row of itself, whatever its length.
             Kind::Thought(said) => thought(
                 "thought",
-                said.reasoning.as_deref().unwrap_or_default(),
+                trimmed(said.reasoning.as_deref().unwrap_or_default()),
                 width,
                 next,
             ),
@@ -476,10 +494,84 @@ impl<'a> Lines<'a> {
     }
 }
 
+/// A message as a client shows it: what was said without the whitespace
+/// standing at either end of it, so a blank line or a run of spaces that a
+/// model or a person left at the head or the tail of a message takes no
+/// room. What lies between them is kept as the log wrote it — indentation in
+/// a fence, a blank line between two paragraphs — and the log is never
+/// touched: storage and what the provider is sent keep the exact bytes.
+fn trimmed(text: &str) -> &str {
+    text.trim()
+}
+
+/// The same for a body that says what it is by its first line: the blank
+/// lines above it and the whitespace after its last word still go, while the
+/// indentation of the first line it does say stays, because a body drawn as it
+/// was written — what a tool read back, what a child answered — reads no
+/// indentation away. A body of nothing but whitespace is nothing, as an empty
+/// one is.
+///
+/// The lines above are whole lines of whitespace, which is why this cannot be
+/// a trim: the spaces of the first line it keeps stand below the fold it drops.
+fn trimmed_block(text: &str) -> &str {
+    let text = text.trim_end();
+
+    let mut at = 0;
+    for line in text.split('\n') {
+        if !line.trim().is_empty() {
+            return &text[at..];
+        }
+        at += line.len() + 1;
+    }
+
+    ""
+}
+
+/// The columns of a first line that markdown reads as no indentation at all:
+/// from four it opens an indented code block instead.
+const CODE_COLUMNS: usize = 4;
+
+/// The column a tab advances to, counted from the one before it.
+const TAB_COLUMNS: usize = 4;
+
+/// How many columns `text` is indented by: the whitespace its first line starts
+/// with, a character a column, but a tab advancing to the next tab stop, which
+/// is how markdown reads one. A tab is no single character, so three spaces and
+/// a tab are four columns and open a code block as four spaces there do.
+fn indent_columns(text: &str) -> usize {
+    let mut column = 0;
+
+    for ch in text.chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        column = match ch {
+            '\t' => (column / TAB_COLUMNS + 1) * TAB_COLUMNS,
+            _ => column + 1,
+        };
+    }
+
+    column
+}
+
+/// The same for a body drawn as markdown: the indentation of its first line
+/// stays only where markdown opens a code block with it. Up to three columns
+/// stand before a paragraph and go with the rest of the edge, which loses
+/// nothing on a page — its markdown reads them away — and keeps the terminal
+/// showing what the page shows.
+fn trimmed_markdown(text: &str) -> &str {
+    let text = trimmed_block(text);
+
+    match indent_columns(text) < CODE_COLUMNS {
+        true => text.trim_start(),
+        false => text,
+    }
+}
+
 /// A request that failed, as it stands: what it was, and whether another
 /// attempt followed it.
 fn failure(tried: &Tried, retried: bool) -> String {
-    let mut facts = vec![tried.error.as_deref().unwrap_or("UnknownError").to_owned()];
+    let mut facts = vec![trimmed(tried.error.as_deref().unwrap_or("UnknownError")).to_owned()];
     if tried.http_status != 0 {
         facts.push(tried.http_status.to_string());
     }
@@ -579,7 +671,7 @@ impl Content<Key> for Lines<'_> {
         let mut next = 0;
         if *key == Key::Thinking {
             return format::text(
-                self.shown.of_reasoning(&self.mirror.stream.reasoning),
+                trimmed(self.shown.of_reasoning(&self.mirror.stream.reasoning)),
                 Style::Muted,
                 width,
                 &mut next,
@@ -598,24 +690,31 @@ impl Content<Key> for Lines<'_> {
             Kind::User(said) => {
                 let (_, along) = parts(said);
 
-                format::text(along.unwrap_or_default(), Style::Muted, width, &mut next)
+                format::text(
+                    trimmed(along.unwrap_or_default()),
+                    Style::Muted,
+                    width,
+                    &mut next,
+                )
             }
             Kind::Thought(said) => format::text(
-                said.reasoning.as_deref().unwrap_or_default(),
+                trimmed(said.reasoning.as_deref().unwrap_or_default()),
                 Style::Muted,
                 width,
                 &mut next,
             ),
             Kind::Call(called) => calls::body(called, width, &mut next),
             Kind::Failure(tried) => format::text(
-                tried.detail.as_deref().unwrap_or_default(),
+                trimmed(tried.detail.as_deref().unwrap_or_default()),
                 Style::Muted,
                 width,
                 &mut next,
             ),
-            Kind::Edit(edited) => {
-                format::markdown(edited.summary().unwrap_or_default(), width, &mut next)
-            }
+            Kind::Edit(edited) => format::markdown(
+                trimmed(edited.summary().unwrap_or_default()),
+                width,
+                &mut next,
+            ),
             Kind::Turn(turn) if matches!(key, Key::Footer(_)) => {
                 let End::Done(done) = &turn.end else {
                     return Vec::new();

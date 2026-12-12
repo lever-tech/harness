@@ -603,6 +603,36 @@ fn a_page_is_online_only_once_the_owner_greeted_it_and_sent_the_list() {
     assert_eq!(answer["state"]["sessions"][0]["id"], SESSION);
 }
 
+/// What a page is given of a message is its words: the whitespace at either
+/// end of one is no line of the page's, what lies between them stands as the
+/// log wrote it, and a message of nothing but whitespace reads as an empty
+/// one. The terminal reads the same lines, so the two cannot part here.
+#[test]
+fn a_page_is_given_a_message_with_no_whitespace_at_either_end() {
+    let mut page = page([started(1)]);
+
+    let answer = page.down(&record(2, said("\n\none  \n\n  two\n\n")));
+    let reply = blocks(&answer)
+        .into_iter()
+        .find(|block| block["id"] == "2:text")
+        .expect("the reply");
+    assert_eq!(reply["text"], "one  \n\n  two");
+
+    let answer = page.down(&record(3, told("\n\n  a prompt  \n\n")));
+    let prompt = blocks(&answer)
+        .into_iter()
+        .find(|block| block["id"] == "3:user")
+        .expect("the prompt");
+    assert_eq!(prompt["text"], "a prompt");
+
+    let answer = page.down(&record(4, said("   \n\t\n ")));
+    let blank = blocks(&answer)
+        .into_iter()
+        .find(|block| block["id"] == "4:text")
+        .expect("the reply");
+    assert_eq!(blank["text"], "", "a message of whitespace is an empty one");
+}
+
 #[test]
 fn a_listed_session_states_its_detail_beside_its_state_not_only_inside_it() {
     // The palette words the state in its `now` column and what it is about in

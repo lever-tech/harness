@@ -7,6 +7,7 @@
 use super::*;
 use lh_front::{keys::MouseKind, line::Style, width::columns};
 use lh_session::machine::{Delta, Live};
+use lh_view::page::Zoom;
 
 /// An app whose one answer is `markdown`, drawn at `width` by `height`.
 fn said(markdown: &str, width: u16, height: u16) -> App {
@@ -157,6 +158,60 @@ fn table_copies(markdown: &str, from: &str, to: &str, width: u16) -> String {
 }
 
 const TABLE: &str = "| A | B |\n| --- | --- |\n| a | b |\n| c | d |";
+
+/// An app whose one call read `output` back, every detail open so what the
+/// tool said stands in the history.
+fn read(output: &str, width: u16, height: u16) -> App {
+    let mut app = App::new(
+        "root".into(),
+        ME.into(),
+        origin(),
+        Env::default(),
+        width,
+        height,
+    )
+    .unwrap();
+    app.open();
+    app.set_zoom(Zoom::All);
+    app.handle(head(0), 0);
+    let records = [
+        started(1),
+        user("begin"),
+        command("a", "printf hello"),
+        message(serde_json::json!({
+            "role": "tool", "tool_call_id": "a", "content": output,
+            "result": {"status": "exited", "exit_code": 0},
+        })),
+        done(1),
+    ];
+    for (seq, record) in records.into_iter().enumerate() {
+        app.handle(recorded(seq as u64, record), 0);
+    }
+
+    app
+}
+
+/// The whitespace at a message's edges stands on no row, so a drag across the
+/// words copies exactly them.
+#[test]
+fn a_drag_across_a_trimmed_reply_copies_the_words_that_stand() {
+    assert_eq!(copies("\n\n  hello\n\n", "hel", "llo"), "hello");
+    assert_eq!(copies("\n\n\thello\n\n", "hello", "hello"), "hello");
+}
+
+/// A tool's answer is drawn as it was written, its first line's indentation
+/// with it, and a copy of it reads that line as the screen does. The whitespace
+/// around it stands on no row, so a drag that crosses the call crosses no blank
+/// row on its way to the answer.
+#[test]
+fn a_drag_across_a_tool_s_answer_keeps_the_indentation_of_its_first_line() {
+    let mut app = read("\n\n    indented first\n  and second\n\n", 60, 18);
+    let row = at(&mut app, "printf hello").1;
+    let end = after(&mut app, "second");
+    let copied = copy_of(drag(&mut app, (0, row), end, 0)).expect("a copy");
+
+    assert_eq!(copied, "printf hello\n    indented first\n  and second");
+}
 
 #[test]
 fn a_wrapped_paragraph_copies_as_the_one_line_it_was() {
