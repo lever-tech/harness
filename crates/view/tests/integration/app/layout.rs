@@ -128,11 +128,11 @@ fn reading_the_whole_request_grows_the_pane_to_its_bound() {
     assert_eq!(rows_of(&mut app, 0), asked);
 }
 
-/// Nothing above the history moves it: a fault arriving, a question arriving
+/// Nothing under the history moves it: a fault arriving, a question arriving
 /// or leaving, and a request read whole all leave the history's first row on
 /// the row it was on, saying what it said.
 #[test]
-fn nothing_above_the_history_moves_its_first_row() {
+fn nothing_under_the_history_moves_its_first_row() {
     let mut app = reading_from_the_top();
     let first = |app: &mut App| app.screen(0).lines[0].text();
     assert_eq!(first(&mut app), "the prompt");

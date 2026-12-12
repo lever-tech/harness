@@ -26,7 +26,11 @@ impl App {
         self.last_esc = None;
         self.pending.clear();
 
-        if kind == MouseKind::Press && self.focus() == Focus::Question {
+        // The question's keys are the question's, and the mouse's press with
+        // them — but its own rows are text like the rest: a press on one of
+        // them is the selection's, so what it says can be copied whole.
+        if kind == MouseKind::Press && self.focus() == Focus::Question && !self.on_panel(row.into())
+        {
             return;
         }
         let (column, row) = (usize::from(column), usize::from(row));
@@ -45,9 +49,9 @@ impl App {
                 };
                 self.wheel(row, way);
             }
-            MouseKind::Press => self.press(column, row, now_ms, intents),
+            MouseKind::Press => self.press(column, row, now_ms),
             MouseKind::Drag => self.drag(column, row, now_ms),
-            MouseKind::Release => self.release(intents),
+            MouseKind::Release => self.release(column, row, intents),
         }
     }
 

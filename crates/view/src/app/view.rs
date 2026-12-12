@@ -119,6 +119,8 @@ pub(super) struct View {
     pub(super) rows: usize,
     /// How far this client has shown of what the session is saying now.
     pub(super) reveal: Reveal,
+    /// Where the light of each block of it stands, as this client has seen it.
+    pub(super) shine: page::Shine,
     /// Why the person wants to see further back than the window goes.
     pub(super) fetch: Fetch,
     /// When the person last left it, as the app counts its leavings.
@@ -144,6 +146,7 @@ impl View {
             stopped_run: None,
             rows: 0,
             reveal: Reveal::default(),
+            shine: page::Shine::default(),
             fetch: Fetch::None,
             left: 0,
             resting: false,

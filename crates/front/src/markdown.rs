@@ -48,9 +48,10 @@ impl Pending {
 }
 
 /// The block a row opened, or the one still open: a fence holds the tag it
-/// opened with, and a table is open while its rows wait for the row that ends
-/// it. The other kinds are what the parser read last, which tells an indented
-/// row after a list item from one that is code.
+/// opened with, a table is open while its rows wait for the row that ends it,
+/// and an indented code block is open on the rows that follow its own. The
+/// other kinds are what the parser read last, which tells an indented row after
+/// a list item from one that is code.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Block {
     #[default]
@@ -58,12 +59,19 @@ pub enum Block {
     Fence,
     List,
     Table,
+    /// Rows of an indented code block: every row indented as the one that
+    /// opened it, and the blank rows between them, are its own.
+    Code,
 }
+
+/// The columns a row starts with to be code, as a row is escaped for a
+/// terminal: four spaces, or the tab that stands for them.
+const INDENT: &str = "    ";
 
 /// The block parser, carried from one row to the next: what waits for the row
 /// that ends it, and the row a setext underline would turn into a heading.
 /// A fence that never closes ends with the text block, not the session.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blocks {
     block: Block,
     /// Only the first raw row waits for its possible delimiter. Every later
@@ -77,6 +85,21 @@ pub struct Blocks {
     /// This is set when the row before was blank, which makes an indented row
     /// code.
     blank: bool,
+}
+
+/// A parser that has read nothing stands at the top of a document, and the top
+/// of a document is where a block begins: the row above it is a blank one, so
+/// an indented first row is code as an indented row after a blank row is.
+impl Default for Blocks {
+    fn default() -> Self {
+        Self {
+            block: Block::Text,
+            table: None,
+            table_row: 0,
+            pending: None,
+            blank: true,
+        }
+    }
 }
 
 impl Blocks {
@@ -127,6 +150,15 @@ impl Blocks {
 
     /// Reads a row outside a fence as the first thing it can be.
     fn outside(&mut self, raw: &str, text: &str, style: Style, rows: &mut Vec<Row>) {
+        // An indented code block goes on with the rows indented as it was,
+        // whatever else one of them looks like.
+        if matches!(self.block, Block::Code) && text.starts_with(INDENT) {
+            let line = Line::raw(Style::Muted, text.to_owned());
+
+            rows.push(row(RowKind::FenceBody, line));
+            return;
+        }
+
         if let Some(lang) = fence(text) {
             rows.extend(self.close());
             rows.push(row(RowKind::FenceOpen { lang }, fence_row(text)));
@@ -183,12 +215,14 @@ impl Blocks {
                 .prefixed(prefix);
 
             rows.push(linked(RowKind::Quote, scanned.line, scanned.links).sourced(source));
-        } else if self.blank && !listed && text.starts_with("    ") {
-            // Four spaces after a blank row, with no list item before it,
-            // are an indented code row.
+        } else if self.blank && !listed && text.starts_with(INDENT) {
+            // Four spaces after a blank row, with no list item before it, open
+            // an indented code block: the rows indented as this one are its
+            // own, and a blank row between them does not end it.
             let line = Line::raw(Style::Muted, text.to_owned());
 
             rows.push(row(RowKind::FenceBody, line));
+            self.block = Block::Code;
         } else if let Some(rest) = heading(text) {
             // A heading of no words shows nothing. The whole row is the
             // heading, not only its `#`s: its own markup is parsed over

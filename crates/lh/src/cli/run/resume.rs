@@ -15,7 +15,7 @@ use lh_core::{
     conversation::Role,
     error::{Error, Fact, Result},
 };
-use lh_host::clock::Clock;
+use lh_host::{cancel, clock::Clock};
 use lh_session::{
     machine::Live,
     protocol::{Down, Event, Glance, PAGE_RECORDS, Runtime, Up},
@@ -83,6 +83,10 @@ pub(super) struct Mine {
     /// No prompt was sent: the turn that begins is the one asked to go on, and
     /// the record that begins that turn is the record that took the request.
     pub(super) going: bool,
+    /// The session's word that it took what this run sent, for a run that only
+    /// goes on with it: the turn that began is this run's to stop, before any
+    /// record of the log says it began.
+    pub(super) begun: bool,
     /// The reply so far: what the model said since it last called a tool.
     pub(super) answer: String,
     /// The person at the keyboard asked to end it, and when: nothing new goes
@@ -236,17 +240,20 @@ impl Mine {
 
         // A turn that took the prompt is ended by the session's stop, whether
         // or not the prompt was ever named: a run that only goes on with a
-        // session sent none of its own, and only a withdraw needs an id.
-        if self.taken() {
+        // session sent none of its own, and only a withdraw needs an id. The
+        // session's word that it took the request says the same of a turn the
+        // log has not shown this run yet.
+        if self.taken() || self.begun {
             return Halt::Stop;
         }
 
         match self.id {
             Some(id) => Halt::Withdraw(id),
-            None => match self.text.is_some() {
-                true => Halt::Waiting,
-                false => Halt::Nothing,
-            },
+            // What this run sent is with the session and unanswered: only the
+            // session can say which turn is this run's, and a stop now would
+            // be for whatever runs instead.
+            None if self.going || self.text.is_some() => Halt::Waiting,
+            None => Halt::Nothing,
         }
     }
 
@@ -344,6 +351,18 @@ impl Mine {
             Down::Page {
                 tag, from, records, ..
             } if Some(tag) == self.reading => self.page(from, &records, session, client),
+
+            // The session took what this run sent. A continue's word is that
+            // the turn it asked for has begun -- a prompt's is only that the
+            // session took it, which may be a place in the queue behind a
+            // turn -- so only the first names a turn of this run's to stop.
+            Down::Done { tag } if tag == self.submit_tag => {
+                if self.going {
+                    self.begun = true;
+                }
+
+                Ok(Step::Wait)
+            }
 
             // The prompt itself was refused: nothing of it will ever run.
             Down::Failed { tag, error } if tag == self.submit_tag => {
@@ -783,6 +802,14 @@ impl Mine {
             over_said(session, seconds, timed_out, self.stopped())
         )?;
 
-        Ok(Some(exit_code(TIMEOUT)))
+        // A run the person's own signal ended, with the stop in the session's
+        // hands, leaves as any other cancellation does: the turn is not this
+        // run's to wait for any more, and its own time is not what ran out.
+        let cancelled = !timed_out && cancel::requested() && self.stopped();
+
+        Ok(Some(match cancelled {
+            true => exit_code(Error::CANCELLED),
+            false => exit_code(TIMEOUT),
+        }))
     }
 }

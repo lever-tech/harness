@@ -1,7 +1,7 @@
 //! What the screen's motion asks of the client's clock: one wake for each time
 //! a row that moves paints something else, and none for a row no person sees.
 use super::*;
-use lh_front::line::Style;
+use lh_front::{line::Style, width::columns};
 use lh_session::machine::Delta;
 use lh_view::page::Zoom;
 use serde_json::json;
@@ -39,6 +39,61 @@ fn waking(app: &mut App, from: u64, span_ms: u64) -> (usize, usize) {
     (wakes, changed)
 }
 
+/// A session that has said `reasoning` and is still thinking: its head is one
+/// row, drawn up to the front of what has arrived.
+fn thinking(reasoning: &str, at: u64) -> App {
+    let mut app = following();
+
+    app.handle(recorded(0, started(1)), at);
+    app.handle(recorded(1, user("go")), at);
+    app.handle(event(phase_status(Phase::Thinking)), at);
+    app.handle(
+        event(Event::Live(Live::Delta(Delta::Reasoning(reasoning.into())))),
+        at,
+    );
+
+    app
+}
+
+/// A reply whose reasoning came in two lumps, so that the front it is shown at
+/// is still moving and the light is held at it.
+fn paced() -> App {
+    let mut app = thinking("first ", 0);
+
+    app.handle(
+        event(Event::Live(Live::Delta(Delta::Reasoning("line".into())))),
+        100,
+    );
+
+    app
+}
+
+/// The row that says `word`, at `at`.
+fn said(app: &mut App, at: u64, word: &str) -> Line {
+    rows(app, at)
+        .into_iter()
+        .find(|row| row.text().contains(word))
+        .expect("the row")
+}
+
+/// The cell the crown of the row that says `word` stands on, where one is on
+/// that row at `at`.
+fn crowned_at(app: &mut App, at: u64, word: &str) -> Option<usize> {
+    let row = said(app, at, word);
+    let mut from = 0;
+
+    for span in &row.spans {
+        let cells = columns(&span.text);
+
+        if span.style == Style::ShineCore {
+            return Some(from);
+        }
+        from += cells;
+    }
+
+    None
+}
+
 fn phase_status(phase: Phase) -> Event {
     Event::Status {
         status: Some(Status { phase, ..working() }),
@@ -60,8 +115,8 @@ fn going(command: &str) -> App {
     app
 }
 
-/// The same turn with its call waiting on a child instead: its header
-/// breathes.
+/// The same turn with its call waiting on a child instead: its work is still
+/// going, and its header moves like any other.
 fn waiting() -> App {
     let mut app = following();
 
@@ -130,7 +185,11 @@ fn changed_by(app: &mut App, from: u64) -> Option<u64> {
 /// where a fold decides which row moves.
 #[test]
 fn the_time_the_screen_names_is_the_frame_that_changes_it() {
-    let mut shapes = vec![("one mover", going("ls"), 1), ("two movers", writing(), 2)];
+    let mut shapes = vec![
+        ("one mover", going("ls"), 1),
+        ("two movers", writing(), 2),
+        ("a held front", paced(), 1),
+    ];
 
     // The same two rows, with the list they stand in closed: the list is what
     // moves now, and the rows under it are not on the screen at all.
@@ -140,7 +199,7 @@ fn the_time_the_screen_names_is_the_frame_that_changes_it() {
 
     for (shape, mut app, moving) in shapes {
         assert_eq!(moving_rows(&mut app, 0), moving, "{shape}");
-        let mut times: Vec<u64> = (0..32).map(|frame| frame * 75).collect();
+        let mut times: Vec<u64> = (0..32).map(|frame| frame * 50).collect();
         // A time between two frames asks for the frame after it.
         times.push(1_037);
 
@@ -161,9 +220,9 @@ fn the_time_the_screen_names_is_the_frame_that_changes_it() {
 fn a_screen_laid_in_the_past_is_drawn_again() {
     let mut app = going("ls");
 
-    // Laid at nothing, the window's next face comes at 375.
+    // Laid at nothing, the light's next cell comes a frame later.
     rows(&mut app, 0);
-    assert_eq!(app.due(0), Some(375));
+    assert_eq!(app.due(0), Some(50));
 
     // Asked at a time past that, the screen says to draw it now.
     assert_eq!(app.due(500), Some(500));
@@ -179,45 +238,136 @@ fn the_end_of_the_clock_names_no_time() {
     assert_eq!(app.due(u64::MAX), None);
 }
 
-/// A header that breathes turns over once a period: it is woken for those two
-/// turns in two periods, and for nothing of the sixty-four frames between.
+/// Work paused on a child is work still going: the header carries the same
+/// light as any other, and is woken for on the frames it paints.
 #[test]
-fn a_header_that_breathes_wakes_once_for_each_time_it_turns() {
+fn a_header_that_waits_on_a_child_shines_like_any_other() {
     let mut app = waiting();
 
-    // The mark it wears is a breathe, and the screen says when it turns next.
     assert!(
         rows(&mut app, 0)
             .iter()
             .any(|row| row.text().contains("review"))
     );
-    assert_eq!(app.due(0), Some(2_400), "one period of the swell");
+    assert_eq!(app.due(0), Some(50), "the next frame of the light");
 
-    let (wakes, painted) = waking(&mut app, 0, 4_800);
-
-    assert_eq!(wakes, 2, "two turns in two periods, not one a frame");
-    assert_eq!(painted, 2, "and each wake paints one of them");
-}
-
-/// A window crosses the row it is on: woken for each face it wears there, and
-/// for a row too short to fill its travel that is fewer than a frame each time.
-#[test]
-fn a_window_wakes_only_for_the_faces_it_wears() {
-    // Two words: three faces a period, since the window leaves the row before
-    // the period ends.
-    let mut short = going("ls");
-    let (wakes, painted) = waking(&mut short, 0, 4_800);
+    let (wakes, painted) = waking(&mut app, 0, 1_000);
 
     assert_eq!(wakes, painted, "every wake paints something else");
-    assert_eq!(wakes, 6, "three faces in each of two periods");
+    assert_eq!(
+        wakes, 15,
+        "one a frame while the light is on its fifteen cells"
+    );
+}
 
-    // A row long enough that the window spends the period over it wears a new
-    // face on every frame but the last two, where it has left the words.
+/// A light moves a cell a frame: a row long enough to hold one is woken for on
+/// every frame, and a row too short for that only for the frames it is lit.
+#[test]
+fn a_light_wakes_only_the_frames_it_is_on_the_row_for() {
+    // Two words: lit for seven frames of each spacing of forty-eight, and no
+    // wake for the forty-one it rests.
+    let mut short = going("ls");
+    let (wakes, painted) = waking(&mut short, 0, 2_400);
+
+    assert_eq!(wakes, painted, "every wake paints something else");
+    assert_eq!(
+        wakes, 3,
+        "the crown on either word, the frame it leaves them, and the one it comes back on"
+    );
+
+    // A row long enough to hold a whole light is crossed on every frame.
     let mut long = going(&"x".repeat(48));
     let (wakes, painted) = waking(&mut long, 0, 2_400);
 
     assert_eq!(wakes, painted);
-    assert_eq!(wakes, 30, "one a frame while the window crosses the words");
+    assert_eq!(wakes, 48, "one a frame for one period");
+}
+
+/// A thought whose first line ends under the light lets it go from the cell it
+/// was held on: the crown goes on from there a cell a frame, and never jumps to
+/// wherever a clock shared with other rows has it.
+#[test]
+fn a_thought_whose_first_line_ends_lets_the_light_go_from_where_it_stood() {
+    let mut app = thinking("first line", 0);
+
+    // Held on the last cell of the words, for as long as they are being
+    // written, whatever the clock says.
+    let front = crowned_at(&mut app, 0, "thinking").expect("a crown");
+    let cells = columns(&said(&mut app, 0, "thinking").text());
+
+    assert_eq!(front, cells - 1, "the last cell the words reach");
+
+    for at in [50, 400, 2_000] {
+        assert_eq!(crowned_at(&mut app, at, "thinking"), Some(front), "{at}");
+    }
+
+    // The first line ends under it, at 2.4 s: the light goes on from that cell
+    // rather than from the cell the frame happens to have it on.
+    app.handle(
+        event(Event::Live(Live::Delta(Delta::Reasoning(
+            "\nand a second".into(),
+        )))),
+        2_400,
+    );
+
+    assert_eq!(
+        crowned_at(&mut app, 2_400, "thinking"),
+        Some(front),
+        "the cell it stood on"
+    );
+
+    // That cell is the last of the row's words, so the light goes on past
+    // them and comes round to the same cell a whole period later: the row is
+    // no wider than what it says.
+    assert_eq!(crowned_at(&mut app, 2_450, "thinking"), None);
+    assert_eq!(
+        crowned_at(&mut app, 4_800, "thinking"),
+        Some(front),
+        "one period on"
+    );
+}
+
+/// A pause of a third of a second is not the end of the words: the light stays
+/// at the front it has reached, and asks for no frame of its own.
+#[test]
+fn a_pause_of_a_third_of_a_second_leaves_the_light_where_it_stands() {
+    let mut app = thinking("first line", 0);
+    let front = crowned_at(&mut app, 0, "thinking").expect("a crown");
+
+    for at in [0, 50, 150, 300, 350] {
+        assert_eq!(crowned_at(&mut app, at, "thinking"), Some(front), "{at}");
+        assert_eq!(app.due(at), None, "nothing paints, nothing to wake for");
+    }
+
+    // The words come again, and the same front takes them: no latch, no
+    // sweep, and nothing to notice but the words themselves.
+    app.handle(
+        event(Event::Live(Live::Delta(Delta::Reasoning(" more".into())))),
+        350,
+    );
+
+    assert_eq!(
+        crowned_at(&mut app, 400, "thinking"),
+        Some(columns(&said(&mut app, 400, "thinking").text()) - 1),
+        "the last cell the words reach"
+    );
+}
+
+/// The end of the clock is no frame at all, at a held front as much as at a
+/// sweeping one: a wake named there is a wake that never ends.
+#[test]
+fn the_end_of_the_clock_names_no_time_at_a_held_front() {
+    // The front is paced — the words came in two lumps — and they are still
+    // being written: the one shape where a frame could be named at all.
+    let mut app = paced();
+    let cells = columns(&said(&mut app, u64::MAX, "thinking").text());
+
+    assert_eq!(
+        crowned_at(&mut app, u64::MAX, "thinking"),
+        Some(cells - 1),
+        "held on the last cell the words reach"
+    );
+    assert_eq!(app.due(u64::MAX), None);
 }
 
 /// Nothing a person cannot see asks for a frame: a row scrolled off the
@@ -246,7 +396,7 @@ fn nothing_that_cannot_be_seen_wakes_the_client() {
     // The same screen, with a menu over it.
     let mut menu = going("ls");
     rows(&mut menu, 0);
-    assert_eq!(menu.due(0), Some(375));
+    assert_eq!(menu.due(0), Some(50));
 
     press(&mut menu, control('p'));
     rows(&mut menu, 0);

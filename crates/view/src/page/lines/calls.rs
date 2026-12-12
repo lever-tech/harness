@@ -1,5 +1,5 @@
 //! Call labels and facts come from their arguments, policy and result, never a clock.
-use super::{STATEMENT_MOST, format};
+use super::{STATEMENT_MOST, format, trimmed_block};
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
@@ -31,20 +31,6 @@ fn gate(called: &Called) -> Option<Result<Option<Skip>>> {
 /// The log decides one call at a time, before dispatch.
 pub(in crate::page) fn going(called: &Called) -> bool {
     called.result.is_none() && matches!(gate(called), Some(Ok(None)))
-}
-
-/// The call the log let run blocks until a child agent is idle: the parent
-/// has nothing of its own to do until that child is. The log states it in the
-/// call's own action, not in a phase of anybody's.
-pub(in crate::page) fn waiting(called: &Called) -> bool {
-    going(called)
-        && matches!(
-            called.call().tool(true),
-            Ok(Tool::Agent(AgentArguments {
-                action: AgentAction::Wait { .. },
-                ..
-            }))
-        )
 }
 
 /// What the log says a call did not do, where it did not run: the reason it
@@ -262,9 +248,15 @@ pub(super) fn source(called: &Called) -> String {
         .map(label)
         .unwrap_or_else(|_| called.call().function.name.clone());
 
-    if let Some(result) = &called.result {
+    if let Some(content) = called
+        .result
+        .as_ref()
+        .and_then(|result| result.content.as_deref())
+        .map(trimmed_block)
+        .filter(|content| !content.is_empty())
+    {
         text.push('\n');
-        text.push_str(result.content.as_deref().unwrap_or_default());
+        text.push_str(content);
     }
     text
 }
@@ -538,6 +530,7 @@ fn pieces(called: &Called, width: usize) -> (Vec<String>, bool) {
         if let Some(content) = result
             .content
             .as_deref()
+            .map(trimmed_block)
             .filter(|content| !content.is_empty())
         {
             pieces.push(content.to_owned());

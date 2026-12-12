@@ -29,10 +29,10 @@ use crate::{
         self, Zoom,
         lines::{
             Env, Lines,
-            live::{self, Live, Waiting},
+            live::{self, Live, Panel, Waiting},
         },
     },
-    paint, roster,
+    paint, roster, selection,
 };
 use lh_core::{
     conversation::{Call, Message},
@@ -346,6 +346,11 @@ pub struct App {
     notify: bool,
     /// The first draft row on the last screen, below the border if any.
     editor_top: usize,
+    /// The rows under the history on the last screen: what waits on the
+    /// person, the strip, the draft's border and the draft's own rows.
+    below: selection::Below,
+    /// The screen row the rows under the history begin at.
+    below_top: usize,
     /// The rows of an open review on the last screen.
     review_rows: usize,
     /// The left badge's visible display columns on the last screen.
@@ -432,6 +437,8 @@ impl App {
             focused: true,
             notify: true,
             editor_top: 0,
+            below: selection::Below::default(),
+            below_top: 0,
             review_rows: 0,
             badge: 0,
             notice: None,
@@ -878,27 +885,45 @@ impl App {
         let most = above.min(height / 2);
         let waiting_view = self.waiting_view();
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
-        let asked = waiting_view
-            .as_ref()
-            .map(|waiting| match self.review.is_some() {
-                true => Live::review(waiting, width),
-                false => live::fit(
-                    live.facts_with(width, waiting_view.as_ref()),
-                    width,
-                    most,
-                    height / 3,
-                ),
+        // The whole of the request while it is read, and what is asked and
+        // why otherwise, each row named by the fact it is.
+        let reviewing = (waiting_view.as_ref())
+            .filter(|_| self.review.is_some())
+            .map(|waiting| {
+                let band = Panel::review(waiting.call_id);
+
+                (band, Live::review(waiting, width))
             });
-        let (panel, read) = match (self.review.as_mut(), asked) {
-            (Some(review), Some(lines)) => {
+        let asked = match (&reviewing, waiting_view.as_ref()) {
+            (None, Some(waiting)) => Some(live::fit(
+                live.facts_with(width, Some(waiting)),
+                width,
+                most,
+                height / 3,
+            )),
+            _ => None,
+        };
+        let (panel, read) = match (self.review.as_mut(), reviewing) {
+            (Some(review), Some((band, lines))) => {
                 let reading = review.region(lines, most);
                 let read = reading.len();
+                let rows = reading.into_iter().map(|line| (band, line)).collect();
 
-                (reading, read)
+                (rows, read)
             }
-            (_, asked) => (asked.unwrap_or_default(), 0),
+            (_, _) => (asked.unwrap_or_default(), 0),
         };
         self.review_rows = read;
+        // Every row under the history says which fact it is — a question, the
+        // fault the border's slot says — so a copy of it holds that fact and
+        // never another that arrived beside it.
+        let panel: Vec<(selection::Band, Line)> = (panel.into_iter())
+            .map(|(band, line)| (selection::Band::Panel(band), line))
+            .collect();
+        let border = match self.view.mirror.fault.is_some() {
+            true => selection::Band::Panel(Panel::Fault),
+            false => selection::Band::Border,
+        };
 
         let history = above.saturating_sub(panel.len());
 
@@ -909,30 +934,49 @@ impl App {
         self.editor_top = draft_top + usize::from(draft.lines.len() > 1);
         self.badge = draft.badge;
 
+        // What the rows under the history say is kept as this screen says it,
+        // so a drag that reaches them copies the text it crossed: a fact, the
+        // border and a line of the draft are named rows like a block's, and
+        // the rules and the fill between them are not.
+        let cursor = draft.cursor;
+        self.below = selection::Below::of(panel, strip, draft.lines, border);
+        self.below_top = history;
+
         let draft_top_u16 = u16::try_from(draft_top).unwrap_or(u16::MAX);
-        let caret = draft
-            .cursor
+        let caret = cursor
             .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(draft_top_u16), column));
 
         let marks = match self.pointer.drag {
-            Some(drag) => {
-                crate::selection::marks(&self.view.outline, drag.anchor, drag.head, history)
-            }
+            Some(drag) => crate::selection::marks(&self.frame(), drag.anchor, drag.head),
             None => Vec::new(),
         };
-        let mut lines = paint::paint(&self.view.outline, history, &marks);
-        lines.extend(panel);
-        if let Some(strip) = strip {
-            lines.push(strip);
+        let history_marks = marks.get(..history).unwrap_or_default();
+        let marked = |at: usize, line: &Line| match marks.get(at).and_then(Option::as_ref) {
+            Some(mark) => line.clone().selected(mark.start, mark.end),
+            None => line.clone(),
+        };
+        let mut screen: Vec<Line> = paint::paint(&self.view.outline, history, history_marks);
+        for (at, line) in self.below.lines().enumerate() {
+            screen.push(marked(self.below_top + at, line));
         }
-        lines.extend(draft.lines);
-        lines.truncate(height);
+        screen.truncate(height);
 
         Screen {
             title,
-            lines,
+            lines: screen,
             caret,
+        }
+    }
+
+    /// The screen as a selection reads it: the history, and the rows it last
+    /// drew under it. A drag's ends and its copy both come from here, so the
+    /// rows the person saw are the rows they took.
+    fn frame(&self) -> selection::Frame<'_> {
+        selection::Frame {
+            outline: &self.view.outline,
+            history: self.view.rows,
+            below: &self.below,
         }
     }
 
@@ -950,13 +994,22 @@ impl App {
         // What is arriving shows as far as this client has shown it, and a
         // block that has grown since the last frame is stamped anew for it.
         let shown = self.view.reveal.shown(self.now_ms);
+        let arriving = self.view.reveal.due(self.now_ms);
         let blocks = page::blocks_at(&self.view.mirror, self.zoom, self.now_ms, &shown);
         // The block kinds and what they say are borrowed from the mirror
         // and the environment, so that the outline beneath is alone.
         let content = Lines::new(&self.view.mirror, &self.env)
             .at(self.now_ms)
-            .showing(shown);
+            .showing(shown)
+            .arriving(arriving);
         let width = usize::from(self.width);
+
+        // A light whose words are whole keeps the cell it was held on: the
+        // frame it lets go on is that block's own from then on.
+        self.view
+            .shine
+            .let_go(&blocks, width, self.now_ms, &content);
+        let content = content.phases(&self.view.shine);
         let banner = self.banner(width);
 
         self.view

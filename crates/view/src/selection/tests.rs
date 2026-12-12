@@ -108,16 +108,29 @@ fn cell_row(row: u32, col: u32, columns: u32, index: u32, text: &str) -> Line {
 /// One end of a selection in a block's body: row `index`, byte `at`.
 fn point(key: Key, index: u32, at: u32) -> Point {
     Point {
-        key,
-        half: Half::Body,
+        band: Band::History {
+            key,
+            half: Half::Body,
+        },
         index,
         at,
     }
 }
 
+/// The screen a test reads: the history alone, with nothing under it.
+fn framed<'a>(outline: &'a Outline<Key, Line>, below: &'a Below) -> Frame<'a> {
+    Frame {
+        outline,
+        history: 40,
+        below,
+    }
+}
+
 /// The copy of a drag from `from` to `to`, as a person would read it.
 fn copy(outline: &Outline<Key, Line>, from: Point, to: Point) -> Option<String> {
-    match text(outline, from, to) {
+    let below = Below::default();
+
+    match text(&framed(outline, &below), from, to) {
         Some(Copied::Text(text)) => Some(text),
         Some(Copied::TooLarge(bytes)) => panic!("{bytes} bytes is too large for this test"),
         None => None,
@@ -227,16 +240,22 @@ fn a_key_that_left_the_layout_copies_nothing() {
     let block = key(0);
     let outline = laid(vec![(block, vec![prose(0, "one")])]);
     let gone = point(key(9), 0, 0);
+    let below = Below::default();
 
     assert_eq!(copy(&outline, point(block, 0, 0), gone), None);
-    assert_eq!(text(&outline, gone, gone), None);
+    assert_eq!(text(&framed(&outline, &below), gone, gone), None);
 }
 
 #[test]
 fn a_row_the_selection_ended_on_marks_its_content_and_not_the_padding() {
     let block = key(0);
     let outline = laid(vec![(block, vec![cell_row(0, 0, 1, 0, "cell")])]);
-    let marks = marks(&outline, point(block, 0, 0), point(block, 0, 4), 40);
+    let below = Below::default();
+    let marks = marks(
+        &framed(&outline, &below),
+        point(block, 0, 0),
+        point(block, 0, 4),
+    );
 
     // Two columns of padding are chrome: the mark begins after them.
     assert_eq!(marks[0], Some(2..6));
@@ -246,7 +265,12 @@ fn a_row_the_selection_ended_on_marks_its_content_and_not_the_padding() {
 fn a_row_outside_the_selection_is_not_marked() {
     let block = key(0);
     let outline = laid(vec![(block, vec![prose(0, "one"), prose(1, "two")])]);
-    let marks = marks(&outline, point(block, 0, 0), point(block, 0, 3), 40);
+    let below = Below::default();
+    let marks = marks(
+        &framed(&outline, &below),
+        point(block, 0, 0),
+        point(block, 0, 3),
+    );
 
     assert_eq!(marks[0], Some(0..3));
     assert_eq!(marks[1], None);
@@ -334,9 +358,11 @@ fn the_copy_is_bounded_and_says_how_large_the_selection_was() {
     let long = "x".repeat(COPY_LIMIT + 32);
     let outline = laid(vec![(block, vec![prose(0, &long)])]);
 
+    let below = Below::default();
+
     assert_eq!(
         text(
-            &outline,
+            &framed(&outline, &below),
             point(block, 0, 0),
             point(block, 0, long.len() as u32)
         ),
