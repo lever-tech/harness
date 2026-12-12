@@ -271,9 +271,16 @@ fn open(
     // Results from local clipboard/file reader workers.
     let (worker_tx, worker_rx) = mpsc::channel::<Occurrence>();
     let active_workers = Arc::new(AtomicUsize::new(0));
+    // Results owed: one for each worker started, one given back for each one
+    // read. While one is owed the loop never waits longer than a worker's
+    // tick, so a result already in the channel is read before the next sleep,
+    // and one whose worker finished between the drain and the wait is no
+    // longer waited past.
+    let mut owed = Owed::default();
 
     loop {
         while let Ok(occurrence) = worker_rx.try_recv() {
+            owed.drained();
             happened.push_back(occurrence);
         }
         // A reconnect away is done when it says so: what it found is the
@@ -304,12 +311,6 @@ fn open(
             // Still away, or none away at all: nothing to hear yet.
             Some(Err(TryRecvError::Empty)) | None => {}
         }
-
-        // A worker can finish before this screen is drawn, and its result is
-        // then in the channel with nothing else to wake the loop for: a spawn
-        // in this round is a reason to look again soon, whatever the count
-        // shared with the workers says by then.
-        let mut workers_started = false;
 
         // Everything asked for is done before the next screen is shown.
         while !intents.is_empty() || !happened.is_empty() {
@@ -432,7 +433,7 @@ fn open(
                                     let _ = tx.send(Occurrence::Stats(outcome));
                                 });
                         match spawned {
-                            Ok(_) => workers_started = true,
+                            Ok(_) => owed.started(),
                             Err(err) => happened.push_back(Occurrence::Stats(Err(format!(
                                 "could not start stats worker: {err}"
                             )))),
@@ -456,7 +457,7 @@ fn open(
                                     });
                                 });
                         match spawned {
-                            Ok(_) => workers_started = true,
+                            Ok(_) => owed.started(),
                             Err(err) => happened.push_back(Occurrence::Clipboard {
                                 id,
                                 session,
@@ -487,7 +488,7 @@ fn open(
                                     });
                                 });
                         match spawned {
-                            Ok(_) => workers_started = true,
+                            Ok(_) => owed.started(),
                             Err(err) => happened.push_back(Occurrence::LocalFile {
                                 id,
                                 session,
@@ -526,7 +527,7 @@ fn open(
                                     let _ = tx.send(occ);
                                 });
                         match spawned {
-                            Ok(_) => workers_started = true,
+                            Ok(_) => owed.started(),
                             Err(_) => {
                                 happened.push_back(Occurrence::PasteFallback { id, text: raw })
                             }
@@ -578,15 +579,18 @@ fn open(
             .map(|due| Duration::from_millis(due.max(at + drew).saturating_sub(at)));
         // A reconnect away is heard on a tick that runs even where the view's
         // clock stands: a key, a redraw and a quit are never held up by an
-        // owner slow to answer.
-        let tick: Option<Duration> =
-            if workers_started || active_workers.load(Ordering::Relaxed) > 0 {
-                Some(Duration::from_millis(WORKER_MS))
-            } else if pending.is_some() {
-                Some(Duration::from_millis(RECONNECT_MS))
-            } else {
-                None
-            };
+        // owner slow to answer. So is a result a worker owes: one started this
+        // round may already be done, its answer in the channel, and one still
+        // running will answer soon — the wait is short either way, so the loop
+        // never sleeps past an answer that has already come.
+        let owed_awake = owed.keep_awake(active_workers.load(Ordering::Relaxed));
+        let tick: Option<Duration> = if owed_awake {
+            Some(Duration::from_millis(WORKER_MS))
+        } else if pending.is_some() {
+            Some(Duration::from_millis(RECONNECT_MS))
+        } else {
+            None
+        };
         let wait = named.into_iter().chain(tick).min();
         let wake = connection.as_ref().map(Connection::wake_fd);
 
@@ -866,6 +870,54 @@ fn utc_offset() -> i32 {
 }
 
 /// RAII counter for running background worker threads, decrementing even on panic.
+/// The results the loop is still owed, one for each worker started: a result
+/// is read by the drain, and a wait must never sleep past one already sent.
+#[derive(Default)]
+struct Owed {
+    count: usize,
+    /// A round stood in which nothing was drained and no worker is alive: the
+    /// one look that settles whether a result was sent just before the wait.
+    quiet: bool,
+}
+
+impl Owed {
+    /// A worker was started, and one result will be sent.
+    fn started(&mut self) {
+        self.count += 1;
+    }
+
+    /// One result was read.
+    fn drained(&mut self) {
+        self.count = self.count.saturating_sub(1);
+        self.quiet = false;
+    }
+
+    /// Whether the loop must look at the channel again before it sleeps, with
+    /// `alive` workers still running. A result owed is a reason to look again
+    /// soon, even where no worker is alive: the send comes before its guard is
+    /// dropped, so one more look finds what the drain before it missed. A
+    /// second such round is a worker that died without answering, and waiting
+    /// for a result that will never come would be a tick for ever.
+    fn keep_awake(&mut self, alive: usize) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        if alive > 0 {
+            self.quiet = false;
+
+            return true;
+        }
+        let look = !self.quiet;
+
+        self.quiet = true;
+        if !look {
+            self.count = 0;
+        }
+
+        look
+    }
+}
+
 struct WorkerGuard(Arc<AtomicUsize>);
 
 impl WorkerGuard {
@@ -1018,8 +1070,43 @@ fn run_tui_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::{Sent, slept};
+    use super::{Owed, Sent, slept};
     use lh_session::protocol::{Down, Event};
+
+    #[test]
+    fn a_result_owed_keeps_the_loop_awake_and_a_worker_that_never_answers_does_not() {
+        let mut owed = Owed::default();
+        assert!(!owed.keep_awake(0), "nothing owed: the loop may sleep");
+
+        // A worker runs: look again soon, however long it takes.
+        owed.started();
+        assert!(owed.keep_awake(1), "a worker is running");
+        assert!(owed.keep_awake(1), "still running");
+
+        // Read: nothing is owed, and the loop may sleep.
+        owed.drained();
+        assert!(!owed.keep_awake(0), "the result was read");
+
+        // A result whose guard is already dropped was sent before it was: one
+        // more look finds it, and the wait never sleeps past it.
+        owed.started();
+        assert!(owed.keep_awake(0), "a result may have just been sent");
+        owed.drained();
+        assert!(!owed.keep_awake(0), "and it was there");
+
+        // A worker that died without answering: one look, and then no more,
+        // rather than a tick for ever.
+        owed.started();
+        assert!(owed.keep_awake(0), "a result may have just been sent");
+        assert!(!owed.keep_awake(0), "no worker is alive: nothing will come");
+        assert!(!owed.keep_awake(0), "and the loop sleeps again");
+
+        // One that starts again after a stall is owed again.
+        owed.started();
+        assert!(owed.keep_awake(1), "a new worker is running");
+        owed.drained();
+        assert!(!owed.keep_awake(0), "read");
+    }
 
     /// The owner's word that it kept a save of a session, by its author and
     /// under its revision.
