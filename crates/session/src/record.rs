@@ -4,16 +4,20 @@
 use lh_core::{
     argv::Shell,
     conversation::Message,
+    error::Error,
     grant::Grant,
     media::Media,
-    record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings},
+    record::{
+        Attempt, DETAIL_LIMIT, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings,
+    },
     status::Timing,
+    text,
 };
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf};
+use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 
 /// A record's ordinal in its log. The `session` record is 0.
 pub type Seq = u64;
@@ -91,6 +95,11 @@ pub enum Record {
     /// One exchange with the model, as facts: never content or a credential.
     /// A warm request writes one in no turn: it changed nothing.
     Attempt(Attempt),
+    /// Files the request before this carried and a provider refused, and what
+    /// it said: no request carries them again, and one that would says that
+    /// instead. The attempt that answers the retry without them is what says
+    /// whether they were the cause.
+    Withheld(Withheld),
     /// The decision for one call, written before the call has any effect.
     Policy(PolicyRecord),
     /// A new context made of kept and authored messages. The history keeps
@@ -153,6 +162,71 @@ pub struct Accepted {
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "InputOrigin::is_view")]
     pub origin: InputOrigin,
+}
+
+/// Files one refusal took out of the requests after it, until one without
+/// them says whether they were why it was refused.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Withheld {
+    /// The files, as the messages that carried them name them, each once.
+    pub files: Vec<Media>,
+    /// What the provider said of the request that carried them, bounded as a
+    /// failure's.
+    pub detail: String,
+}
+
+/// What the attempt that answered a withholding proves about its files: the
+/// retry that followed left them out, so what became of it says whether they
+/// were the reason the request was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// No attempt answered the retry yet, or none the log kept: nothing
+    /// proves the files were the cause, and nothing proves they were not.
+    Out,
+    /// The retry without them was accepted: the refusal was theirs.
+    Accepted,
+    /// The retry failed otherwise: what the provider refused was the request
+    /// that carried them, and this failure is something else.
+    Past,
+    /// The retry without them was refused the same way: they were not the
+    /// cause, so they go again.
+    Refused,
+    /// The retry without them was never answered: the turn ended first, so
+    /// nothing says what the provider would have made of it. The files go
+    /// again, as they do after a refusal that was not theirs.
+    Unanswered,
+}
+
+impl Standing {
+    /// Whether the provider took a request it answered with `status` and
+    /// `error`: one notion of accepted, which both a file a request proves
+    /// and a withholding an attempt confirms are read by. A 2xx whose answer
+    /// then failed is no proof that the body was read.
+    pub fn took(error: Option<&str>, status: u16) -> bool {
+        error.is_none() && (200..300).contains(&status)
+    }
+
+    /// How an attempt ended in `error` with `status`: whether it got past the
+    /// refusal a withholding answers.
+    pub fn of(error: Option<&str>, status: u16) -> Self {
+        match error {
+            Some(Error::PROVIDER_REJECTED) if status == 400 => Self::Refused,
+            _ if Self::took(error, status) => Self::Accepted,
+            _ => Self::Past,
+        }
+    }
+}
+
+impl Withheld {
+    pub fn valid(&self) -> bool {
+        let digests: BTreeSet<&str> = self.files.iter().map(|file| file.sha256.as_str()).collect();
+
+        !self.files.is_empty()
+            && self.files.iter().all(Media::valid)
+            && digests.len() == self.files.len()
+            && text::valid(&self.detail, DETAIL_LIMIT)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -234,6 +308,28 @@ mod tests {
         };
         assert_eq!(edit.entries[0], Entry::Keep(Source::record(3)));
         assert_eq!(edit.entries[1], Entry::Keep(Source { seq: 5, entry: 2 }));
+    }
+
+    #[test]
+    fn a_request_is_taken_by_an_answer_with_no_error_and_a_2xx_alone() {
+        assert!(Standing::took(None, 200) && Standing::took(None, 299));
+        assert!(!Standing::took(None, 400) && !Standing::took(None, 199));
+        // A reply that broke off after a 2xx was no answer the provider took.
+        assert!(!Standing::took(Some(Error::INCOMPLETE_RESPONSE), 200));
+        assert!(!Standing::took(Some(Error::CANCELLED), 200));
+
+        // The one notion, read the same way by what a file is proven by and
+        // by what a withholding is confirmed by.
+        assert_eq!(Standing::of(None, 200), Standing::Accepted);
+        assert_eq!(
+            Standing::of(Some(Error::INCOMPLETE_RESPONSE), 200),
+            Standing::Past
+        );
+        assert_eq!(
+            Standing::of(Some(Error::PROVIDER_REJECTED), 400),
+            Standing::Refused
+        );
+        assert_eq!(Standing::of(None, 400), Standing::Past);
     }
 
     #[test]

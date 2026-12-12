@@ -1355,27 +1355,6 @@ fn a_prompt_ends_with_the_files_a_person_sends_along() {
     }
 }
 
-/// Valid minimal 1x1 PNG bytes for media attachment tests.
-fn tiny_png() -> Vec<u8> {
-    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
-        let len = (data.len() as u32).to_be_bytes();
-        [&len[..], kind, data, &[0; 4]].concat()
-    };
-    let ihdr = [
-        &1u32.to_be_bytes()[..],
-        &1u32.to_be_bytes(),
-        &[8, 2, 0, 0, 0],
-    ]
-    .concat();
-    [
-        &b"\x89PNG\r\n\x1a\n"[..],
-        &chunk(b"IHDR", &ihdr),
-        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
-        &chunk(b"IEND", b""),
-    ]
-    .concat()
-}
-
 /// The digest `lh_core` names stored bytes by.
 fn digest(bytes: &[u8]) -> String {
     lh_core::digest::hex(&lh_host::file::sha256(bytes))
@@ -1397,7 +1376,7 @@ fn attached(id: &str, name: &str) -> lh_session::protocol::Attached {
 fn an_upload_is_stored_by_its_digest_as_media_or_as_text() {
     use lh_session::protocol::UploadedKind;
 
-    let png = tiny_png();
+    let png = lh_testkit::png();
     let mut session = Session::configured(
         "http://127.0.0.1:1",
         "chat_completions",
@@ -1462,7 +1441,7 @@ fn an_upload_no_prompt_could_carry_is_refused() {
         text_only
             .actor
             .workers()
-            .upload("shot.png", &tiny_png())
+            .upload("shot.png", &lh_testkit::png())
             .unwrap_err()
             .report(false)
             .contains("is not text")
@@ -1485,7 +1464,7 @@ fn a_prompt_names_uploads_by_digest_and_their_bytes_are_read_again() {
         "chat_completions",
         json!({"model": {"media": ["image/png"]}}),
     );
-    let png = tiny_png();
+    let png = lh_testkit::png();
     let shot = session.actor.workers().upload("shot.png", &png).unwrap();
     let notes = session
         .actor
@@ -1547,7 +1526,7 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
     let at = |name: &str| root.path().join(name);
     fs::create_dir_all(at("docs/sub")).unwrap();
     fs::create_dir_all(at("own")).unwrap();
-    let png = tiny_png();
+    let png = lh_testkit::png();
     let pdf = b"%PDF-1.7\nbody\n%%EOF";
     fs::write(at("docs/notes"), "plain text").unwrap();
     fs::write(at("docs/sub/chart.png"), &png).unwrap();
@@ -1678,7 +1657,7 @@ fn along_refuses_disallowed_media() {
     let root = tempdir();
     let at = |name: &str| root.path().join(name);
     fs::create_dir_all(at("docs")).unwrap();
-    let png = tiny_png();
+    let png = lh_testkit::png();
     fs::write(at("docs/shot.png"), &png).unwrap();
     fs::write(at("docs/doc.pdf"), b"%PDF-1.7\nbody\n%%EOF").unwrap();
 
@@ -1778,7 +1757,7 @@ fn uploads_and_prompts_sanitize_and_deduplicate_attachment_names() {
     use lh_core::conversation::store_named;
     use lh_session::protocol::Attached;
 
-    let png = tiny_png();
+    let png = lh_testkit::png();
     let mut session = Session::configured(
         "http://127.0.0.1:1",
         "chat_completions",

@@ -45,7 +45,7 @@ large tool call.
 <!-- BEGIN:bounds -->
 | Constant | Value |
 | --- | --- |
-| Session log version | `32` |
+| Session log version | `33` |
 | Provider idle timeout (`IDLE_TIMEOUT_S`) | `300 s` |
 | Default retry budget (`RETRY_BUDGET_S_DEFAULT`) | `300 s` |
 | Max retry budget (`RETRY_BUDGET_S_LIMIT`) | `1800 s` |

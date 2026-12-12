@@ -420,7 +420,7 @@ fn node_blocks(
 
         Kind::User(_) | Kind::Text(_) => blocks.push(block(Shape::Plain, 0)),
 
-        Kind::Thought(_) | Kind::Call(_) | Kind::Failure(_) | Kind::Edit(_) => {
+        Kind::Thought(_) | Kind::Call(_) | Kind::Failure(_) | Kind::Edit(_) | Kind::Withheld(_) => {
             blocks.push(block(leaf, stamp(node, fresh)));
         }
     }

@@ -193,6 +193,7 @@ fn node(id: &Id) -> String {
         Part::Call(index) => format!("call{index}"),
         Part::Failure => "failure".into(),
         Part::Edit => "edit".into(),
+        Part::Withheld => "withheld".into(),
     };
 
     format!("{}:{part}", id.seq)
@@ -237,6 +238,7 @@ fn part_of(name: &str) -> Option<Part> {
         "text" => return Some(Part::Text),
         "failure" => return Some(Part::Failure),
         "edit" => return Some(Part::Edit),
+        "withheld" => return Some(Part::Withheld),
         _ => {}
     }
 
@@ -281,6 +283,7 @@ mod tests {
             id(7, Part::Call(12)),
             id(8, Part::Failure),
             id(9, Part::Edit),
+            id(10, Part::Withheld),
             id(Seq::MAX, Part::Work(u32::MAX)),
         ];
 
