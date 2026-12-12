@@ -3,6 +3,7 @@
 // action that fits now.
 
 import { utf8Length, wellFormed } from '../drafts.mjs';
+import { answers, holds, painted, words } from './marks.mjs';
 import { setText } from './sidebar.mjs';
 
 const MENTION_MOST = 8;
@@ -39,6 +40,8 @@ export class ComposerView {
     this.lastValid = { text: '', start: 0, end: 0 };
     this.mentionMatches = [];
     this.mentionRange = null;
+    // What the open list was filtered by: what its rows were marked for.
+    this.mentionSought = '';
     this.mentionIndex = 0;
     this.mentionKey = '';
     this.mentionEmpty = false;
@@ -428,21 +431,20 @@ export class ComposerView {
       return;
     }
 
-    const query = range.query.toLowerCase();
+    const asked = words(range.query);
     const matches = [];
 
     for (const file of this.loadable) {
-      const name = String(file?.name ?? '');
-      const about = String(file?.about ?? '');
+      // Every word typed stands somewhere in the row, as a menu of the
+      // terminal keeps one.
+      if (asked.length > 0 && !holds([file?.name, file?.about], asked)) continue;
 
-      if (query !== '' && !name.toLowerCase().includes(query) && !about.toLowerCase().includes(query)) {
-        continue;
-      }
       matches.push(file);
       if (matches.length >= MENTION_MOST) break;
     }
 
     this.mentionRange = range;
+    this.mentionSought = range.query.toLowerCase();
 
     if (matches.length === 0) {
       // `@` is answered even with nothing to offer: a list that says so beats
@@ -481,9 +483,11 @@ export class ComposerView {
 
   paintMentions() {
     const list = this.dom.mentionList;
-    const key = this.mentionMatches
-      .map((file) => `${String(file?.name ?? '')}\u0000${String(file?.about ?? '')}`)
-      .join('\u0001');
+    // What a row says includes what of it answers the query: a query that
+    // moves is a repaint, even where it leaves the same rows.
+    const asked = words(this.mentionSought);
+    const said = this.mentionMatches.map((file) => `${String(file?.name ?? '')}\u0000${String(file?.about ?? '')}`);
+    const key = [asked.join(' '), ...said].join('\u0001');
 
     if (key !== this.mentionKey || this.mentionEmpty) {
       const frag = document.createDocumentFragment();
@@ -500,10 +504,13 @@ export class ComposerView {
         li.id = `mention-opt-${index}`;
         li.dataset.mention = String(index);
         li.setAttribute('role', 'option');
+        // What each text answers of the query, read for the row this draws.
+        const [named, told] = answers([file?.name, file?.about], asked);
+
         name.className = 'mention-name';
-        name.textContent = String(file?.name ?? '');
+        name.append(...painted(String(file?.name ?? ''), named));
         about.className = 'mention-about';
-        about.textContent = String(file?.about ?? '');
+        about.append(...painted(String(file?.about ?? ''), told));
         li.append(name, about);
         frag.append(li);
       }

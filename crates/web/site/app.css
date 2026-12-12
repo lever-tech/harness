@@ -682,6 +682,10 @@ summary > .head { user-select: text; }
 .pick li[data-state="asking"] .now { color: var(--lv-ask); }
 .pick li[data-state="failed"] .now { color: var(--lv-fault); }
 
+/* What a query marks in a row, in the palette and in the mentions alike: the
+   parts of a word that answer what was typed. */
+.match { color: var(--lv-match); }
+
 /* The palette's own row is the plane's, like the composer's: the close stands in
    the plane's corner, so it keeps the same air the toolbar keeps and takes the
    same corner the concentric subtraction leaves it. */

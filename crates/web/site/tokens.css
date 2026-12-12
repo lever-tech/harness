@@ -70,6 +70,9 @@
   --lv-ask: light-dark(#7c5518, #ddbb88);
   --lv-ok: light-dark(#256e5c, #77bbaa);
   --lv-info: light-dark(#2b6285, #77aacc);
+  /* What a row of the palette answers of the query, named for what it marks
+     here rather than for the ink the brand already had for it. */
+  --lv-match: var(--lv-info);
 
   /* ---- paint roles ----
      The pane is the ground itself, edge to edge. The plane is the raised surface

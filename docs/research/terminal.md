@@ -113,8 +113,9 @@ A clipboard slice of the painted rows would copy the wrong text.
   in 256-color 236 under bright white: a band must be dark on a light terminal
   too, and palette 8 is already the selection's.
 - Amber distinguishes requests or client feedback; red marks faults. There
-  is no decorative accent role. RGB degradation and colorless selection live
-  in `crates/terminal/src/palette.rs`.
+  is no decorative accent role: `match` marks the parts of a menu row that
+  answer what was typed, and says nothing else. RGB degradation and colorless
+  selection live in `crates/terminal/src/palette.rs`.
 - Approval must not become a policy-file editor. The owner rejects that flow:
   "config should be deterministic, reproducible, and hard to drift" [D-51].
 
