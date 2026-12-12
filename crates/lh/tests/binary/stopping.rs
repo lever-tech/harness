@@ -1,7 +1,8 @@
-//! A signal that ends `lh run`: the turn the session says it took is the run's
-//! to stop before any record of it has come, a run the person's own signal
-//! ended leaves as a cancellation, and a continue the session refused stops
-//! nothing of anyone else's.
+//! A signal that ends `lh run`, and the test that ends it: the turn the session
+//! says it took is the run's to stop before any record of it has come, a run
+//! the person's own signal ended leaves as a cancellation, a continue the
+//! session refused stops nothing of anyone else's, and a run a killed test
+//! started ends with it, waiting for a bound nobody moves.
 use crate::{daemon::Owner, gated_provider::Provider, scripted::chat};
 use lh_testkit::{default_shell, profile, sh, single, tempdir, until, write};
 use std::{
@@ -27,6 +28,14 @@ fn settings(root: &Path, url: &str) {
 
 /// The file the way of a blind run makes when its continue goes up.
 const WENT: &str = "continue.went";
+
+/// The directory
+/// [`a_test_whose_run_waits_on_a_bound_nobody_moves`] is told to start its run
+/// in, as the fake MCP server is told its log: without one, that test does
+/// nothing.
+const ORPHANED_BY: &str = "LH_TEST_ORPHAN";
+/// Where that test says the pid of the run it started, under [`ORPHANED_BY`].
+const ORPHANED: &str = "orphaned.pid";
 
 /// The command `--host` takes to reach the owner of `state`, with every
 /// message it sends back that holds one of `dropped` dropped: the run hears
@@ -425,4 +434,87 @@ fn a_refused_continue_stops_no_turn_another_client_runs() {
     let said = said(&mut refused);
     assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("no stop went in"), "{said}");
+}
+
+/// The test a killed run is left behind by: given the directory in
+/// [`ORPHANED_BY`], it starts a daemon and a run of a new session through a
+/// blind host, says the run's pid in that directory's [`ORPHANED`], and waits
+/// for ever — the turn's request is at a provider that answers nothing, and
+/// the bound on the wait is the test clock, which nobody moves from there on.
+/// Without the directory it is a test that does nothing, as the fake MCP
+/// server is.
+#[test]
+fn a_test_whose_run_waits_on_a_bound_nobody_moves() {
+    let Some(root) = std::env::var_os(ORPHANED_BY) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let provider = Provider::start(vec![chat(None, "never sent")]);
+    settings(&root, &provider.url());
+    let (owner, connection) = Owner::start(&root);
+    drop(connection);
+    let host = blind(&root, &owner.state, &[r#""type":"done""#]);
+    let mut command = crate::lh(&root);
+    command
+        .args(["run", "--session", "new", "--prompt", "go", "--host"])
+        .arg(&host)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let run = command.spawn().unwrap();
+    // The request is at the provider and stays there: the run waits on the
+    // answer with the bound the clock gives it, and the test is done moving
+    // that clock.
+    provider.arrived(0);
+    fs::write(root.join(ORPHANED), run.id().to_string()).unwrap();
+
+    loop {
+        thread::park();
+    }
+}
+
+/// A run that waits on a bound nobody moves ends with the test that started
+/// it: a test killed whole reaches no cleanup of its own, and neither the run
+/// nor the daemon it is a client of may outlive it.
+#[test]
+fn a_run_ends_with_the_test_that_started_it() {
+    let root = tempdir();
+    let orphaned = root.path().join(ORPHANED);
+    // A test of this suite, run again as the test that starts the run: its
+    // own process is what the run is started by, and what goes.
+    let mut parent = std::process::Command::new(std::env::current_exe().unwrap());
+    parent
+        .args([
+            "--exact",
+            "stopping::a_test_whose_run_waits_on_a_bound_nobody_moves",
+        ])
+        .env(ORPHANED_BY, root.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut parent = lh_testkit::spawn(&mut parent).unwrap();
+    let mut run = None;
+    assert!(
+        until(|| {
+            run = pid_of(&orphaned);
+            run.is_some()
+        }),
+        "the run never began"
+    );
+    let run = run.unwrap();
+    let socket = root.path().join("daemon/daemon.sock");
+    assert!(
+        lh_testkit::runtime_pid(&socket).is_some(),
+        "no daemon served the run"
+    );
+    assert!(alive(run), "the run left before it was killed");
+
+    // The test goes as a killed run goes: nothing of its own runs.
+    // SAFETY: the unreaped child this test started, so this PID is its own.
+    let killed = unsafe { libc::kill(parent.id() as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(killed, 0);
+    parent.wait().unwrap();
+
+    let gone = until(|| !alive(run));
+    assert!(gone, "the run outlived the test that started it");
+    let served = until(|| lh_testkit::runtime_pid(&socket).is_none());
+    assert!(served, "the daemon outlived the test that started the run");
 }
