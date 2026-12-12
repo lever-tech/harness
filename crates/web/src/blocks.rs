@@ -59,6 +59,7 @@ pub fn project(
             carried: lines.carried(&block.key),
             depth: block.depth,
             active: lines.active(&block.key),
+            writing: lines.writing(&block.key),
             open,
             group,
             tone: lines.tone(&block.key).into(),
@@ -108,6 +109,8 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
     const FIXED: usize = 40 + 1;
     // ,"active":true = 14 bytes where the block's work is not done.
     const ACTIVE: usize = 14;
+    // ,"writing":true = 15 bytes where its head's words are still coming.
+    const WRITING: usize = 15;
     // ,"carried":true = 15 bytes when the detail carries the request.
     const CARRIED: usize = 15;
     // ,"open":true = 12 bytes when open is true.
@@ -131,6 +134,7 @@ pub(crate) fn json_block_size(block: &BlockOut) -> usize {
         + json_string_size(&block.text)
         + decimal_digits(block.depth)
         + usize::from(block.active) * ACTIVE
+        + usize::from(block.writing) * WRITING
         + usize::from(block.carried) * CARRIED
         + usize::from(block.open) * OPEN
         + usize::from(block.group) * GROUP
@@ -330,6 +334,7 @@ mod tests {
                 carried: false,
                 depth: 0,
                 active: false,
+                writing: false,
                 open: false,
                 group: false,
                 tone: String::new(),
@@ -343,6 +348,7 @@ mod tests {
                 carried: true,
                 depth: 123,
                 active: true,
+                writing: true,
                 open: true,
                 group: false,
                 tone: "fault".into(),
@@ -356,6 +362,7 @@ mod tests {
                 carried: false,
                 depth: 9,
                 active: false,
+                writing: false,
                 open: false,
                 group: true,
                 tone: String::new(),
@@ -369,6 +376,7 @@ mod tests {
                 carried: true,
                 depth: 10,
                 active: true,
+                writing: true,
                 open: true,
                 group: true,
                 tone: String::new(),
@@ -386,6 +394,7 @@ mod tests {
                 carried: false,
                 depth: 0,
                 active: false,
+                writing: false,
                 open: true,
                 group: false,
                 tone: String::new(),
@@ -399,6 +408,7 @@ mod tests {
                 carried: true,
                 depth: 1,
                 active: false,
+                writing: false,
                 open: false,
                 group: true,
                 tone: "ask".into(),
@@ -412,6 +422,7 @@ mod tests {
                 carried: false,
                 depth: 2,
                 active: false,
+                writing: false,
                 open: true,
                 group: true,
                 tone: String::new(),
@@ -425,6 +436,7 @@ mod tests {
                 carried: false,
                 depth: 2,
                 active: false,
+                writing: false,
                 open: false,
                 group: false,
                 tone: String::new(),

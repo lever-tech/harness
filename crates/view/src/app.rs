@@ -969,7 +969,7 @@ impl App {
         // What is arriving shows as far as this client has shown it, and a
         // block that has grown since the last frame is stamped anew for it.
         let shown = self.view.reveal.shown(self.now_ms);
-        let arriving = self.view.reveal.arriving(self.now_ms);
+        let arriving = self.view.reveal.due(self.now_ms);
         let blocks = page::blocks_at(&self.view.mirror, self.zoom, self.now_ms, &shown);
         // The block kinds and what they say are borrowed from the mirror
         // and the environment, so that the outline beneath is alone.
@@ -978,6 +978,13 @@ impl App {
             .showing(shown)
             .arriving(arriving);
         let width = usize::from(self.width);
+
+        // A light whose words are whole keeps the cell it was held on: the
+        // frame it lets go on is that block's own from then on.
+        self.view
+            .shine
+            .let_go(&blocks, width, self.now_ms, &content);
+        let content = content.phases(&self.view.shine);
         let banner = self.banner(width);
 
         self.view

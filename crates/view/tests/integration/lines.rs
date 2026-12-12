@@ -1753,23 +1753,13 @@ fn shines(line: &Line) -> bool {
     })
 }
 
-/// The columns a crown standing at `crown` covers with its edge: the two
-/// either side of it that the row `cells` wide has.
-fn edges(crown: usize, cells: usize) -> Vec<usize> {
-    (crown.saturating_sub(2)..crown.saturating_add(3))
-        .filter(|at| *at != crown && *at < cells)
-        .collect()
-}
-
-/// Work still going shines across a header's own words rather than beside
-/// them: no glyph is added to them, no cell either, and the light is somewhere
-/// else half a second on. Its crown is one cell, an edge two either side of
-/// it, and the words it leaves are the base it comes back to.
-#[test]
-fn a_header_whose_work_goes_shines_and_the_light_moves() {
+/// A session thinking `reasoning` out: what the owner has said of it so far,
+/// and the phase that says it is still being written.
+fn thinking(reasoning: &str) -> lh_session::client::Mirror {
     let mut mirror = mirror(vec![started(1), user("go")]);
+
     mirror.apply(
-        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        Event::Live(Live::Delta(Delta::Reasoning(reasoning.into()))),
         None,
         0,
         0,
@@ -1786,6 +1776,27 @@ fn a_header_whose_work_goes_shines_and_the_light_moves() {
         0,
         0,
     );
+
+    mirror
+}
+
+/// The columns a crown standing at `crown` covers with its edge: the two
+/// either side of it that the row `cells` wide has.
+fn edges(crown: usize, cells: usize) -> Vec<usize> {
+    (crown.saturating_sub(2)..crown.saturating_add(3))
+        .filter(|at| *at != crown && *at < cells)
+        .collect()
+}
+
+/// Work still going shines across a header's own words rather than beside
+/// them: no glyph is added to them, no cell either, and the light is somewhere
+/// else half a second on. Its crown is one cell, an edge two either side of
+/// it, and the words it leaves are the base it comes back to.
+#[test]
+fn a_header_whose_work_goes_shines_and_the_light_moves() {
+    // A thought whose first line has ended: the words of its head are whole,
+    // so the light is the row's own to be crossed.
+    let mirror = thinking("hm\nafter the first line");
     let env = Env::default();
     let at = |now_ms: u64| {
         Lines::new(&mirror, &env)
@@ -1820,65 +1831,69 @@ fn a_header_whose_work_goes_shines_and_the_light_moves() {
     assert!(!body.iter().any(shines));
 }
 
-/// A header whose words are still arriving holds the light on the last cell
-/// they have reached — the front the reveal draws them up to — and lets it
-/// cross the row again once they fill it, or once they stop arriving.
+/// A header whose words are still being written holds the light on the last
+/// cell they have reached — the front the reveal draws them up to — and gives
+/// the row back to it once they fill the row or the first line ends.
 #[test]
-fn a_header_still_arriving_holds_the_light_at_the_front_of_its_words() {
-    let mut mirror = mirror(vec![started(1), user("go")]);
-    mirror.apply(
-        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
-        None,
-        0,
-        0,
-    );
-    mirror.apply(
-        Event::Status {
-            status: Some(lh_core::status::Status {
-                phase: lh_core::status::Phase::Thinking,
-                ..working()
-            }),
-            runtime: Default::default(),
-        },
-        None,
-        0,
-        0,
-    );
+fn a_header_still_being_written_holds_the_light_at_the_front_of_its_words() {
+    let mut mirror = thinking("hm");
     let env = Env::default();
-    let row = |at: u64, arriving: Option<u64>, width: usize| {
-        let mut head =
-            Lines::new(&mirror, &env)
-                .at(at)
-                .arriving(arriving)
-                .head(&Key::Thinking, width, true);
+    let row =
+        |mirror: &lh_session::client::Mirror, at: u64, arriving: Option<u64>, width: usize| {
+            let mut head = Lines::new(mirror, &env).at(at).arriving(arriving).head(
+                &Key::Thinking,
+                width,
+                true,
+            );
 
-        head.remove(0)
-    };
+            head.remove(0)
+        };
 
     // "thinking · hm" is thirteen cells, and the row holds forty of them: the
     // crown stands on the last cell the reveal has shown, from the first frame
-    // of the arrival to the last.
-    let held = row(0, Some(600), 40);
+    // of the arrival to the last, and a pause of any length says nothing.
+    let held = row(&mirror, 0, Some(600), 40);
     assert_eq!(styled_at(&held, Style::ShineCore), [12]);
     assert_eq!(styled_at(&held, Style::ShineEdge), [10, 11]);
+
     for at in [150, 300, 599] {
         assert_eq!(
-            row(at, Some(600), 40),
+            row(&mirror, at, Some(600), 40),
             held,
             "the words move, the light waits for them"
         );
     }
 
-    // Words that have filled the row are crossed again, one cell a frame.
-    let full = row(0, Some(600), 13);
-    assert_eq!(styled_at(&full, Style::ShineCore), [0]);
-    assert_eq!(styled_at(&row(350, Some(600), 13), Style::ShineCore), [7]);
+    // A reveal with nothing left to show paints the same frame: the words are
+    // what the light waits for, and there is nothing to wake a client for.
+    assert_eq!(row(&mirror, 5_000, None, 40), held);
 
-    // And words that have stopped arriving are the row's own: the light
-    // crosses them at the one speed, though they never filled it.
-    let settled = row(350, None, 40);
-    assert_eq!(styled_at(&settled, Style::ShineCore), [7]);
-    assert_ne!(settled, row(0, None, 40));
+    // Words that have filled the row are crossed again, one cell a frame.
+    let full = row(&mirror, 0, Some(600), 13);
+    assert_eq!(styled_at(&full, Style::ShineCore), [0]);
+    assert_eq!(
+        styled_at(&row(&mirror, 350, Some(600), 13), Style::ShineCore),
+        [7]
+    );
+
+    // And a first line that has ended is words whole: the light crosses the
+    // row it was held on, from the cell it was let go on.
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("\nand a second".into()))),
+        None,
+        0,
+        0,
+    );
+    assert_eq!(
+        words(vec![row(&mirror, 350, Some(600), 40)]),
+        ["thinking · hm"],
+        "the head says the first line and no more"
+    );
+    assert_eq!(
+        styled_at(&row(&mirror, 350, Some(600), 40), Style::ShineCore),
+        [7],
+        "not the front it was held at"
+    );
 }
 
 /// A block whose work is done wears no shine: its header is the words it was

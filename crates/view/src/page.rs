@@ -28,7 +28,8 @@ pub use lh_front::zoom::Zoom;
 
 use crate::{
     motion,
-    outline::{Block, Shape},
+    outline::{self, Block, Shape},
+    page::lines::Lines,
 };
 use lh_core::{conversation::Role, status::Phase};
 use lh_session::{
@@ -38,10 +39,76 @@ use lh_session::{
     record::Record,
 };
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     mem::discriminant,
 };
+
+/// Where the light of each block stands, as the client has seen it: a light
+/// held at the front of words still being written, or the phase it keeps once
+/// it has let go of them.
+///
+/// A light that lets go of a front goes on from the cell it stood on, so the
+/// frame it let go on is the block's own from then on and never another row's.
+/// It never goes back to the front: the words are whole, and a row that
+/// widened under them is still the row the light crosses.
+#[derive(Default)]
+pub struct Shine {
+    light: BTreeMap<Key, Light>,
+}
+
+/// What a client has seen of one block's light.
+#[derive(Clone, Copy)]
+enum Light {
+    /// Held at the front, on the last cell the reveal had shown.
+    Held(usize),
+    /// Let go of the front: how far the light stands off the frame's own
+    /// phase.
+    Phase(u64),
+}
+
+impl Shine {
+    /// How far the light of `key` stands off the frame's own phase: nothing at
+    /// all for a block that has never held a front.
+    pub(crate) fn phase(&self, key: &Key) -> u64 {
+        match self.light.get(key) {
+            Some(Light::Phase(phase)) => *phase,
+            _ => 0,
+        }
+    }
+
+    /// Takes the light of every block on the page where its words have left
+    /// it, and forgets every block the page no longer draws.
+    ///
+    /// `lines` is the same lines the page is about to be laid out from, and
+    /// `width` the screen it is laid out on, so that a light lets go of a
+    /// front on the frame the words of that front are whole and on no other.
+    pub fn let_go(&mut self, blocks: &[Block<Key>], width: usize, now_ms: u64, lines: &Lines<'_>) {
+        let drawn: BTreeSet<&Key> = blocks.iter().map(|block| &block.key).collect();
+
+        self.light.retain(|key, _| drawn.contains(key));
+
+        for block in blocks {
+            let room = outline::room(width, block);
+
+            match lines.front(&block.key, room) {
+                Some(cells) => {
+                    self.light.insert(block.key, Light::Held(cells));
+                }
+                // The words are whole, or have filled the row. A light held
+                // there goes on from the cell it stood on; a light that never
+                // held a front is crossed by the train the frame gives it.
+                None => {
+                    if let Some(Light::Held(cells)) = self.light.get(&block.key) {
+                        let phase = motion::phase(cells.saturating_sub(1), now_ms);
+
+                        self.light.insert(block.key, Light::Phase(phase));
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// What a block of the page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
