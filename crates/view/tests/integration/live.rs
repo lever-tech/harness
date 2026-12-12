@@ -91,9 +91,10 @@ fn compact_phases_stay_on_the_border() {
     }
 }
 
-/// Faults and pending consent cannot be folded or scrolled out with history.
+/// Pending consent says what is asked and why, in the call's own words
+/// where the record has them and the question's where it does not.
 #[test]
-fn faults_and_questions() {
+fn a_question_says_what_is_asked_and_why() {
     let mut mirror = mirror(vec![started(1), user("work")]);
     let mut owner = status(Phase::Approval);
     owner.call = Some("rm report".into());
@@ -103,28 +104,22 @@ fn faults_and_questions() {
         loads: Vec::new(),
         why: "outside workspace".into(),
     });
-    mirror.fault = Some(lh_session::protocol::WireError {
-        code: "DiskFull".into(),
-        summary: "DiskFull: cannot write".into(),
-        detail: None,
-    });
     let live = Live::new(&mirror, 1000);
 
     assert_eq!(
         text(lines(&live, 40)),
-        "fault · DiskFull: cannot write\nallow? rm report\noutside workspace"
+        "allow? rm report\noutside workspace"
     );
     let narrow = lines(&live, 12);
     assert_eq!(
         text(narrow.clone()),
-        "fault ·\nDiskFull:\ncannot write\nallow? rm\nreport\noutside\nworkspace"
+        "allow? rm\nreport\noutside\nworkspace"
     );
-    assert_eq!(narrow[0].spans[0].style, Style::Fault);
+    assert_eq!(narrow[0].spans[0].style, Style::Ask);
 
     mirror.status = None;
     let live = Live::new(&mirror, 2000);
     assert!(text(lines(&live, 40)).contains("allow? call-1"));
-    assert!(text(lines(&live, 40)).contains("DiskFull"));
 
     // The question says where a command would run when a profile named
     // the shell; the shell of every default says nothing.

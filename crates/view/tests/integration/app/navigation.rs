@@ -675,8 +675,9 @@ fn sticky_prompt_sent_along_attached_click_below_a_fault_and_question_guard() {
     assert_eq!(scrolled.lines[0].text(), "inspect attached file");
     assert_eq!(scrolled.lines[0].paper, Some(Style::Paper));
 
-    // A fault of the session stands in a row above the history: the prompt
-    // sticks under it, at row 1.
+    // A fault of the session says its piece on the draft's border now: the
+    // prompt keeps the history's first row, and the rows under it do not
+    // move for it.
     app.handle(
         event(Event::Fault(lh_session::protocol::WireError {
             code: "Error".into(),
@@ -686,15 +687,16 @@ fn sticky_prompt_sent_along_attached_click_below_a_fault_and_question_guard() {
         10,
     );
     let with_fault = app.screen(10);
+    let rows: Vec<String> = with_fault.lines.iter().map(Line::text).collect();
+    assert_eq!(rows[0], "inspect attached file", "{rows:?}");
+    assert_eq!(with_fault.lines[0].paper, Some(Style::Paper));
     assert!(
-        with_fault.lines[0].text().contains("fault"),
-        "{:?}",
-        with_fault.lines.iter().map(Line::text).collect::<Vec<_>>()
+        rows[with_fault.lines.len() - 2].contains("the provider answered with nothing"),
+        "{rows:?}"
     );
-    assert_eq!(with_fault.lines[1].text(), "inspect attached file");
 
-    // Clicking the sticky row at y=1 jumps history back to the prompt.
-    click_at(&mut app, 2, 1, 10);
+    // Clicking the sticky row at y=0 jumps history back to the prompt.
+    click_at(&mut app, 2, 0, 10);
     assert_eq!(app.focus(), Focus::Composer);
     let jumped = app.screen(10);
     assert!(
@@ -714,16 +716,16 @@ fn sticky_prompt_sent_along_attached_click_below_a_fault_and_question_guard() {
         jumped.lines.iter().map(Line::text).collect::<Vec<_>>()
     );
 
-    // Scroll back down to bottom. The fault keeps the row above the history,
-    // so the prompt sticks under it, where it was clicked.
+    // Scroll back down to bottom: the prompt sticks where it was clicked,
+    // on the history's first row, the fault's word no row of it.
     press(&mut app, key("ctrl+end"));
     let before_q = app.screen(10);
-    let under_fault = before_q
+    let sticky_at = before_q
         .lines
         .iter()
         .position(|line| line.text() == "inspect attached file" && line.paper == Some(Style::Paper))
         .expect("the sticky prompt stands over the history");
-    assert_eq!(under_fault, 1, "under the fault's row");
+    assert_eq!(sticky_at, 0, "the history's first row");
 
     // Surface an approval question: clicking the sticky row during
     // Focus::Question must be ignored.

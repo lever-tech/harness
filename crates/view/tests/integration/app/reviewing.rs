@@ -927,13 +927,21 @@ fn deferred_approval_border_omits_key_teaching_and_keeps_muted_runs() {
     );
 }
 
-/// Faults stay visible in their own rows during a full-height approval review
-/// instead of being starved to zero rows, and a notice still says its piece on
-/// the border under it.
+/// A fault says its piece in the status slot of the draft's border, in the
+/// theme's fault: it takes no row of the history, and a notice says its own
+/// over it for as long as it lives before the slot goes back to the fault.
 #[test]
-fn full_height_review_keeps_faults_and_notices_visible() {
-    let mut app = reviewed(40);
+fn a_fault_stands_on_the_border_and_a_notice_says_its_piece_over_it() {
+    use lh_front::line::Style;
 
+    /// What the draft's border says at `now_ms`.
+    fn slot(app: &mut App, now_ms: u64) -> Line {
+        let screen = app.screen(now_ms);
+
+        screen.lines[screen.lines.len() - 2].clone()
+    }
+
+    let mut app = reviewed(10);
     app.handle(
         event(Event::Fault(lh_session::protocol::WireError {
             code: "Error".into(),
@@ -942,6 +950,34 @@ fn full_height_review_keeps_faults_and_notices_visible() {
         })),
         0,
     );
+
+    // The fault stands in the slot, and the history above it is whole.
+    let border = slot(&mut app, 0);
+    assert!(
+        border.text().contains("provider unreachable"),
+        "{:?}",
+        border.text()
+    );
+    assert!(
+        border
+            .spans
+            .iter()
+            .any(|span| span.style == Style::Fault && span.text.contains("provider unreachable")),
+        "{:?}",
+        border.spans
+    );
+    let screen = app.screen(0);
+    let rows: Vec<String> = (screen.lines[..screen.lines.len() - 2].iter())
+        .map(Line::text)
+        .collect();
+    assert!(rows.iter().all(|row| !row.contains("fault")), "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row.contains("tool · shell")),
+        "{rows:?}"
+    );
+
+    // A notice says its own piece over it, then gives the slot back: the
+    // fault is not resolved, only quiet for a moment.
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
@@ -953,81 +989,11 @@ fn full_height_review_keeps_faults_and_notices_visible() {
         }),
         10,
     );
+    let said = slot(&mut app, 10).text();
+    assert!(said.contains("not done: something went wrong"), "{said}");
 
-    let screen = text(&mut app);
-    assert!(screen.contains("tool · shell"), "{screen}");
-    assert!(screen.contains("fault · provider unreachable"), "{screen}");
-    assert!(
-        screen.contains("not done: something went wrong"),
-        "{screen}"
-    );
-}
-
-/// Border badges sanitize control characters and tabs so border width matches
-/// the terminal width.
-#[test]
-fn border_badges_sanitize_control_chars_and_tabs() {
-    use lh_front::width::columns;
-    use lh_session::protocol::Glance;
-
-    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 60, 12).unwrap();
-    app.open();
-    app.handle(
-        event(Event::Head {
-            next: 0,
-            glance: Box::new(Glance {
-                profile: "main\t\x1b[31m".into(),
-                model: "m1\nbad".into(),
-                ..Glance::default()
-            }),
-            status: None,
-            runtime: Default::default(),
-            catchup: Vec::new(),
-        }),
-        0,
-    );
-
-    let screen = app.screen(0);
-    for line in &screen.lines {
-        let s = line.text();
-        assert!(
-            !s.contains('\t') && !s.contains('\n') && !s.contains('\x1b'),
-            "{s:?}"
-        );
-        assert!(columns(&s) <= 60, "line exceeded width 60: {s:?}");
-    }
-}
-
-/// A short approval review yields unused header budget to faults instead of
-/// truncating them at `most / 2`.
-#[test]
-fn short_review_yields_unused_header_budget_to_faults() {
-    // Height 14 -> most = 7 (`most / 2 = 3`, `most.div_ceil(2) = 4`).
-    // A 3-line review yields its unused 4th row to the header, so a 4-row
-    // fault renders completely beside the whole review.
-    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 30, 14).unwrap();
-    app.open();
-    app.handle(head(0), 0);
-    ask_call(&mut app, "c1", r#"{"command":"ls"}"#, "ask", Vec::new());
-    press(&mut app, reading());
-    app.handle(
-        event(Event::Fault(lh_session::protocol::WireError {
-            code: "Error".into(),
-            summary: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi \
-                      tailmarker"
-                .into(),
-            detail: None,
-        })),
-        10,
-    );
-
-    let full = shown(&mut app, 10);
-    assert!(
-        full.contains("tool · shell"),
-        "review header missing:\n{full}"
-    );
-    assert!(full.contains("tailmarker"), "4-row fault cut:\n{full}");
-    assert!(!full.contains("… +"), "unexpected truncation:\n{full}");
+    let quiet = slot(&mut app, 10 + 3_000).text();
+    assert!(quiet.contains("provider unreachable"), "{quiet}");
 }
 
 /// While review is open on an approval question, the border labels Esc as

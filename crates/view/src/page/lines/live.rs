@@ -106,7 +106,7 @@ impl<'a> Live<'a> {
         Self { mirror, at_ms }
     }
 
-    /// Faults and questions that need their own rows at the top.
+    /// The question that waits, in the rows it needs.
     pub fn facts(&self, width: usize) -> Vec<Fact> {
         let waiting = self.mirror.question.as_ref().map(|question| Waiting {
             call_id: &question.call,
@@ -124,9 +124,9 @@ impl<'a> Live<'a> {
         self.facts_with(width, waiting.as_ref())
     }
 
-    /// Faults and the supplied waiting approval, if any.
+    /// The supplied waiting approval, if any: what is asked and why.
     pub(crate) fn facts_with(&self, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Fact> {
-        let mut facts: Vec<Fact> = self.fault(width).into_iter().collect();
+        let mut facts: Vec<Fact> = Vec::new();
         let mut next = 0;
         let mut fact = |weight, text: &str, style| {
             facts.push(Fact::new(
@@ -165,15 +165,6 @@ impl<'a> Live<'a> {
         }
 
         facts
-    }
-
-    /// A fault is independent of the question being reviewed.
-    pub(crate) fn fault(&self, width: usize) -> Option<Fact> {
-        let fault = self.mirror.fault.as_ref()?;
-        let mut next = 0;
-        let lines = format::text(&format!("fault · {fault}"), Style::Fault, width, &mut next);
-
-        Some(Fact::new(Weight::Wrong, lines))
     }
 
     /// The pieces of a waiting request in display order, each with its style.
