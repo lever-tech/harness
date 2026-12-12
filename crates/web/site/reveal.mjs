@@ -123,24 +123,6 @@ class Pace {
 
     return Math.min(this.run.from + more, this.arrived);
   }
-
-  /** Whether this run is still arriving at `now`: it has more to show, or the
-   *  stream has not yet missed the rhythm it has been keeping. A run no gap
-   *  was ever measured in has no rhythm to hold anything against, and is not
-   *  arriving: what came is shown whole, and stays whole.
-   *
-   *  This is the rule the terminal keeps in `crates/view/src/reveal.rs`, for
-   *  the same reason: the mark of work still going is held at the front of the
-   *  words while they arrive, and a front that has caught up between two lumps
-   *  of one stream is still a front the stream is writing. */
-  arriving(now) {
-    const span = spanOf(this.gaps);
-
-    if (span === null) return false;
-    if (this.shown(now) < this.arrived) return true;
-
-    return now <= this.at + span;
-  }
 }
 
 /**
@@ -223,13 +205,6 @@ export class Front {
   /** How much of what has arrived the front shows at `now`. */
   shown(now) {
     return this.pace.shown(now);
-  }
-
-  /** Whether the stream this front is paced by is still arriving at `now`:
-   *  the front has more to show, or the stream's own rhythm is still running.
-   *  Whoever holds a light at the front lets go when this says no. */
-  arriving(now) {
-    return this.pace.arriving(now);
   }
 
   /** Brings every box and node to what the front shows at `now`, and says
