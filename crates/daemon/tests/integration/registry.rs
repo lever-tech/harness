@@ -277,6 +277,14 @@ impl Stage {
                 taken.send(Ok(()));
                 format!("prompt {text}")
             }
+            Mail::Submit {
+                input: Input::Continue { .. },
+                mut taken,
+                ..
+            } => {
+                taken.send(Ok(()));
+                "continue".into()
+            }
             Mail::Input(Input::Stop) => "stop".into(),
             Mail::Input(Input::Rested { key }) => format!("rested {key}"),
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
@@ -713,6 +721,79 @@ fn a_shutdown_stops_at_its_deadline_when_a_session_never_does() {
     // At the deadline it closes what is left, busy or not.
     assert!(!stage.registry.deliver(Post::Tick, deadline));
     assert_eq!(stage.mailed(&root), ["close"]);
+}
+
+/// A connection posts a continue and then a stop for one session: the stop
+/// goes in after the continue it followed, whichever of the session's own
+/// states the two find it in.
+#[test]
+fn a_continue_then_a_stop_stops_the_turn_it_began_even_while_the_session_wakes() {
+    let mut stage = Stage::new(1);
+    let root = stage.root.clone();
+
+    // Another turn runs, so the idle session is asked to go: what comes for
+    // it now waits for the actor that is leaving.
+    let (told, _said) = reply();
+    stage.post(send(&root, "review", "look", 7, 4, told));
+    assert_eq!(stage.mailed(&root), ["retire"]);
+
+    // One connection, in the order it posted them: going on, then the stop.
+    let (taken, _told) = channel();
+    stage.post(Post::Mail {
+        id: root.clone(),
+        mail: Mail::Submit {
+            input: Input::Continue { attended: false },
+            load: Vec::new(),
+            attached: Vec::new(),
+            uploads: Vec::new(),
+            mark: 0,
+            taken: taken.into(),
+        },
+    });
+    stage.post(Post::Stop {
+        id: root.clone(),
+        children: true,
+    });
+    assert_eq!(
+        stage.mailed(&root),
+        [""; 0],
+        "nothing of a waking session's moves"
+    );
+
+    // It comes back, and reads both in the order they came: the turn the
+    // continue began is the one the stop is for.
+    let mut gone = idle(0);
+    gone.gone = true;
+    stage.says(&root, gone);
+
+    assert_eq!(stage.starts(&root), 2);
+    assert_eq!(
+        stage.mailed(&root),
+        ["continue", "mark 1", "stop", "mark 2"]
+    );
+
+    // A stop for a session that is idle and owes nothing is no turn's: over
+    // the budget it is asked to go as any idle session is, and the stop adds
+    // nothing to that, and starts nothing.
+    let mut ended = idle(2);
+    ended.glance.turns = 1;
+    ended.ended = Some(Ended {
+        seq: 6,
+        outcome: Outcome::Completed,
+        error: None,
+        said: None,
+    });
+    stage.says(&root, ended);
+    stage.post(Post::Stop {
+        id: root.clone(),
+        children: true,
+    });
+    assert_eq!(stage.mailed(&root), ["retire"]);
+    assert_eq!(
+        stage.starts(&root),
+        2,
+        "an idle session is not started to stop it"
+    );
 }
 
 #[test]
