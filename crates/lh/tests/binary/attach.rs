@@ -552,7 +552,8 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     assert_eq!(
         first.again(),
         format!(
-            "lh --config config.json --state-dir {} --session {session}",
+            "lh --config {} --state-dir {} --session {session}",
+            root.path().join("config.json").display(),
             owner.state.display()
         )
     );
@@ -583,7 +584,8 @@ fn the_plain_command_leaves_the_line_that_opens_its_session_again() {
     assert_eq!(
         tty.again(),
         format!(
-            "lh --config config.json --state-dir {} --session {session}",
+            "lh --config {} --state-dir {} --session {session}",
+            root.path().join("config.json").display(),
             owner.state.display()
         )
     );
