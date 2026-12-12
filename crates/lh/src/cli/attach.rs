@@ -302,10 +302,11 @@ impl Client {
         } = self;
         let client: &str = name;
         let stats_state = super::state_dir(invocation).ok();
-        // A file that cannot be read is carried to the panel rather than kept from
-        // the screen: a session reads only the profile it runs, so a spare record
-        // it never reads must not shut a person out of a session that opened. The
-        // panel says the file could not be read, and draws no figure from a guess.
+        // A file that cannot be read is carried to the panel rather than kept
+        // from the screen: a session reads only the profile it runs, so a spare
+        // record it never reads must not shut a person out of a session that
+        // opened. The panel says the file could not be read, and draws no
+        // figure from a guess.
         let stats_billings = super::setup::billings(invocation);
         let mut lived = Lived::begin(clock);
         let mut now = || lived.millis(clock);
@@ -669,7 +670,8 @@ impl Client {
                         if let Some(heard) = connection.as_ref()
                             && !hear(heard, sent, client, &mut happened)
                         {
-                            // A closed connection stays readable: stop waiting on it.
+                            // A closed connection stays readable: stop waiting
+                            // on it.
                             *connection = None;
                             happened.push_back(Occurrence::Lost(None));
                         }
