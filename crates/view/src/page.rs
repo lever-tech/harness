@@ -53,7 +53,7 @@ use std::{
 /// It never goes back to the front: the words are whole, and a row that
 /// widened under them is still the row the light crosses.
 #[derive(Default)]
-pub struct Shine {
+pub(crate) struct Shine {
     light: BTreeMap<Key, Light>,
 }
 
@@ -83,12 +83,25 @@ impl Shine {
     /// `lines` is the same lines the page is about to be laid out from, and
     /// `width` the screen it is laid out on, so that a light lets go of a
     /// front on the frame the words of that front are whole and on no other.
-    pub fn let_go(&mut self, blocks: &[Block<Key>], width: usize, now_ms: u64, lines: &Lines<'_>) {
+    pub(crate) fn let_go(
+        &mut self,
+        blocks: &[Block<Key>],
+        width: usize,
+        now_ms: u64,
+        lines: &Lines<'_>,
+    ) {
         let drawn: BTreeSet<&Key> = blocks.iter().map(|block| &block.key).collect();
 
         self.light.retain(|key, _| drawn.contains(key));
 
         for block in blocks {
+            // A light that has let go of a front never goes back to one: the
+            // words were whole when it let go, and a row that widened under
+            // them since is still a row it crosses.
+            if let Some(Light::Phase(_)) = self.light.get(&block.key) {
+                continue;
+            }
+
             let room = outline::room(width, block);
 
             match lines.front(&block.key, room) {
@@ -653,5 +666,124 @@ fn stamp(node: &Node, fresh: &Fresh) -> u64 {
         }
         Kind::Edit(edited) => u64::from(edited.after.is_some()),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::lines::{Env, Lines};
+    use lh_core::status::{Phase, Status};
+    use lh_session::{
+        machine::{Delta, Live},
+        protocol::Event as MachineEvent,
+    };
+
+    /// A mirror whose reply is thinking `reasoning`, as the owner says.
+    fn thinking(reasoning: &str) -> Mirror {
+        let mut mirror = Mirror::new("s");
+
+        mirror.apply(
+            MachineEvent::Head {
+                next: 0,
+                glance: Box::default(),
+                status: None,
+                runtime: Default::default(),
+                catchup: Vec::new(),
+            },
+            None,
+            0,
+            0,
+        );
+        mirror.apply(
+            MachineEvent::Live(Live::Delta(Delta::Reasoning(reasoning.into()))),
+            None,
+            0,
+            0,
+        );
+        mirror.apply(
+            MachineEvent::Status {
+                status: Some(Status {
+                    run: 1,
+                    phase: Phase::Thinking,
+                    phase_elapsed_ms: 0,
+                    turn_started_unix_ms: 0,
+                    turn_elapsed_ms: 0,
+                    attempt: 1,
+                    retry: None,
+                    call: None,
+                }),
+                runtime: Default::default(),
+            },
+            None,
+            0,
+            0,
+        );
+
+        mirror
+    }
+
+    /// The one block a thought is.
+    fn block() -> Block<Key> {
+        Block {
+            key: Key::Thinking,
+            depth: 0,
+            shape: Shape::Leaf { open: false },
+            stamp: 0,
+        }
+    }
+
+    /// The width a screen gives a thought's row.
+    const ROOM: usize = 22;
+
+    #[test]
+    fn a_light_that_let_go_of_a_front_is_never_held_at_one_again() {
+        let env = Env::default();
+        // A first line forty cells long with no newline in it: the words are
+        // still being written, and the narrower screen cannot hold them.
+        let mirror = thinking(&"x".repeat(40));
+        let mut shine = Shine::default();
+        let blocks = [block()];
+        let lines = Lines::new(&mirror, &env);
+
+        // A screen wide enough for them: the light is held at their front.
+        shine.let_go(&blocks, 120, 0, &lines);
+        assert_eq!(shine.phase(&Key::Thinking), 0, "held, on the frame's phase");
+
+        // Narrower than the words are: the row cuts them, so the light lets go
+        // of the front and goes on from the cell the front had reached.
+        let held = lines.front(&Key::Thinking, 118).expect("a front");
+        shine.let_go(&blocks, ROOM + 2, 400, &lines);
+        let let_go_at = shine.phase(&Key::Thinking);
+
+        assert_eq!(let_go_at, motion::phase(held - 1, 400));
+
+        // The screen widened under the same words, which have not ended: there
+        // is a front to be held at again, and the light has let go for good.
+        shine.let_go(&blocks, 120, 5_000, &lines);
+
+        assert_eq!(
+            shine.phase(&Key::Thinking),
+            let_go_at,
+            "the phase it was let go on, whatever the row widened to"
+        );
+    }
+
+    #[test]
+    fn a_light_the_page_no_longer_draws_is_forgotten() {
+        let env = Env::default();
+        let mirror = thinking(&"x".repeat(40));
+        let mut shine = Shine::default();
+        let blocks = [block()];
+        let lines = Lines::new(&mirror, &env);
+
+        shine.let_go(&blocks, 120, 0, &lines);
+        shine.let_go(&blocks, ROOM + 2, 400, &lines);
+        assert_ne!(shine.phase(&Key::Thinking), 0);
+
+        // The block is off the page: its light goes with it, and comes back
+        // with the block on the frame's own phase.
+        shine.let_go(&[], ROOM + 2, 500, &lines);
+        assert_eq!(shine.phase(&Key::Thinking), 0);
     }
 }
