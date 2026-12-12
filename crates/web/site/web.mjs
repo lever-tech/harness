@@ -9,7 +9,7 @@ import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MA
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
 import { PaletteView } from './views/palette.mjs';
-import { StatsView } from './views/stats.mjs';
+import { StatsView, statsAnswer } from './views/stats.mjs';
 
 const THEME_KEY = 'lh.theme.v1';
 const GROUND_KEY = 'lh.ground.v1';
@@ -863,10 +863,7 @@ const statsView = new StatsView(async (query) => {
   const response = await link.request(link.url(path), {
     headers: { accept: 'application/json' },
   });
-  // A refusal is this server's own words — a configuration it could not read,
-  // say — and the dialog shows them rather than the status they came under.
-  if (!response.ok) throw new Error((await response.text()).trim() || `HTTP ${response.status}`);
-  return response.json();
+  return statsAnswer(response);
 });
 
 const paletteView = new PaletteView(dom, {
