@@ -128,7 +128,7 @@ impl<'a> Lines<'a> {
 
     /// The same lines on the phases the client has seen their lights keep: a
     /// block whose words are whole carries on from the cell it was held on.
-    pub fn phases(mut self, phases: &'a crate::page::Shine) -> Self {
+    pub(crate) fn phases(mut self, phases: &'a crate::page::Shine) -> Self {
         self.phases = Some(phases);
         self
     }

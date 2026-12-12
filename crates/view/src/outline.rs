@@ -199,7 +199,7 @@ impl<K, L> Row<K, L> {
 /// The cells a block's own words have on a surface `width` wide: the screen
 /// less the column its depth and its mark stand in, which is what a caller
 /// outside the layout needs to know where a row's words end.
-pub fn room<K>(width: usize, block: &Block<K>) -> usize {
+pub(crate) fn room<K>(width: usize, block: &Block<K>) -> usize {
     let marked = block.depth > 0 || block.shape != Shape::Plain;
     // A narrow screen still keeps a column for the text.
     let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
