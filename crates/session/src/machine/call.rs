@@ -636,9 +636,8 @@ impl Machine {
 
     /// Every call of the reply has its result.
     fn end(&mut self, reply: Calls, now: Now) -> Result<()> {
-        if self.interrupt == Interrupt::Steer && !self.state.queue().is_empty() {
-            self.interrupt = Interrupt::None;
-            return self.step(now);
+        if self.steered() {
+            return self.steer_on(now);
         }
         if self.interrupt != Interrupt::None {
             return self.finish(Outcome::Cancelled, None, now);
