@@ -73,10 +73,19 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      note, deny/allow, paging), and the one action slot. Also the
      `@`-mention picker.
    - `views/palette.mjs`: the commands and their asks in columns, in the
-     composer's place — and a setting's choices drawn on the page as they are
-     walked, before any of them is taken. Also the log of what the status
-     slot said, the latest first, each with the second it was said in, under
+     composer's place. Also the log of what the status slot said, the latest first, each with the second it was said in, under
      the one row that opens it: a row of it is read, never chosen.
+   - `views/prefs.mjs`: the preferences, a popover raised from the sidebar's
+     foot (the sessions page's head on a phone) or by `ctrl+,`: the server's
+     settings, then this device's, each a segmented control that takes a
+     value in one press. It places itself inside the room `#app` keeps clear
+     of the screen's cut-outs, read from the frame's padding, so no sheet but
+     `shell.css` reads an inset. `prefRows` is pure and tested by
+     `node --test crates/web/tests/prefs.test.mjs`.
+   - `device.mjs`: what this device keeps of the page and the server never
+     hears of — the column, the send key, motion, notifications — under
+     `lh.device.v1`, only what differs from the defaults. No DOM: storage is
+     handed in. Tested by `node --test crates/web/tests/prefs.test.mjs`.
    - `link.mjs`: which server the page talks to and with what credential — its
      own, by cookie; another one an app named, by the bearer it paired for, kept
      per address so one app holds many servers; or one on this machine, by the
@@ -88,13 +97,16 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      since an `<img src>` carries no bearer. No DOM. Node tests it.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
      the views, plus history, the settings the server keeps — declared in
-     `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, layout. Not one
+     `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, layout —
+     written one at a time, each against the revision the last one left. Not one
      of them says how much of a session shows when it opens: prefs never reach
      the wasm coordinator, so every page opens at the level its code defaults
      to and the person moves from there.
-   - `theme.js`: the saved theme, ground and frame, applied by a blocking
-     script before the stylesheets so the first paint is already the person's
-     choice.
+   - `theme.js`: the saved theme, ground and frame, and the device's column
+     and motion, applied by a blocking script before the stylesheets so the
+     first paint is already the person's choice. A ground a desktop host set
+     clear before it runs is kept apart as `data-host-ground`, which a
+     server's `solid` never paints over.
 
 ## Styling: three sheets, one direction
 
@@ -211,7 +223,8 @@ specificity. No sheet below `tokens.css` holds a hex, a face or a radius.
   and a swipe's peek keep a flat fill, because each of them stands over words
   that scroll beneath it.
 - **Motion only on the last work in flight**, and none under
-  `prefers-reduced-motion`. The motion is an arriving answer or thought
+  `prefers-reduced-motion` or the device's `motion = reduced`
+  (`data-reduce-motion`). The motion is an arriving answer or thought
   showing a little more of itself as the stream takes its time (`reveal.mjs`),
   driven by `requestAnimationFrame` and stopped once nothing is left to catch;
   a settled reply, one opened in full, and a page with no motion all stand
