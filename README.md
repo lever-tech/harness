@@ -6,13 +6,13 @@ _A lean, fast, customizable agent harness_
 
 ## Features
 
-- One daemon owns sessions while terminal, web, and desktop clients attach to it live.
-- Three tool kinds: shells (local or remote), `mcp`, and `agent` — no embedded script runtime.
-- Tool calls run in order, wiring outputs through `store` and `load` without filling context.
+- One daemon holds your sessions. Attach from the terminal, browser, or desktop app at the same time.
+- Three tool kinds: shells (local or remote), MCP servers, and sub-agents.
+- Tool calls chain through `store` and `load`, so large outputs skip the model context.
 - Four provider wires: OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini Interactions.[^dialects]
-- One YAML config file (`~/.config/lh/config.yaml`) with strict validation, explicit `include`s, and zero implicit merging.
-- Scoped mounts (`mounts` and `private_mounts`), per-command policy rules, and isolated sub-agent sessions.
-- Built-in manual: `lh --man` and `lh config help` ship inside the binary.
+- One YAML config (`~/.config/lh/config.yaml`). Bad keys fail at the line they broke.
+- Per-command policies and scoped file mounts control what a model can read or run.
+- Manual ships in the binary: `lh --man` and `lh config help`.
 
 ## Quick Start
 
@@ -22,7 +22,7 @@ nix run github:lever-tech/harness -- config default > ~/.config/lh/config.yaml
 nix run github:lever-tech/harness
 ```
 
-Or build from source with Cargo:
+Or build with Cargo:
 
 ```sh
 cargo install --path crates/lh
@@ -30,12 +30,12 @@ cargo install --path crates/lh
 
 ## Documentation
 
-- [Configuration Manual](./crates/config/src/config.md) (`lh config help`)
-- [Provider Specification](./PROVIDERS.md)
-- [Desktop Wrapper](./desktop/README.md)
+- [Configuration](./crates/config/src/config.md) (`lh config help`)
+- [Providers](./PROVIDERS.md)
+- [Desktop App](./desktop/README.md)
 
 ## License
 
 MIT OR Apache-2.0. See [LICENSE-MIT](./LICENSE-MIT) and [LICENSE-APACHE](./LICENSE-APACHE).
 
-[^dialects]: Auto-detects provider dialects for ChatGPT, Gemini, and OpenCode.
+[^dialects]: Auto-detects ChatGPT, Gemini, and OpenCode dialects from the endpoint.
