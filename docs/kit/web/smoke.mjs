@@ -772,48 +772,92 @@ async function checkRail(page) {
     'a double-click on the edge goes back to the width the page opens on, and saves it');
 }
 
-// Walking `appearance` shows the page as it would be: the choice under the
-// caret or the pointer is drawn on the root, and leaving the list without taking
-// one puts the page back. The clear ground is a desktop host's, so a browser tab
-// is never offered it.
-async function checkAppearance(page) {
-  await page.click('#chat-commands');
-  await page.wait(paletteOpen);
-  await fill(page, 'palette-query', 'appearance');
-  await page.wait(`document.querySelector('#pal-opt-0') !== null`);
-  await page.click('#pal-opt-0');
-  await page.wait(`${paletteOpen} && document.getElementById('palette-heading').textContent === 'appearance'`);
+// The preferences stand at the sidebar's foot, a panel raised over the button
+// that asked for them: the server's settings, then this device's own. One
+// press takes a value and draws it at once; a server's is written there, a
+// device's in this browser alone. The clear ground is a desktop host's, so a
+// browser tab is never offered it. Escape puts the panel away and the caret
+// back on its button.
+async function checkPreferences(page) {
+  const prefsOpen = `document.getElementById('prefs').matches(':popover-open')`;
+  const rows = `[...document.querySelectorAll('#prefs .pref')].map(row => [row.dataset.key, row.dataset.where])`;
+  const choice = (key, value) => `#prefs .pref[data-key="${key}"] [data-value="${value}"]`;
 
-  // The setting's values, reached from the list of settings.
-  await page.js(`[...document.querySelectorAll('#palette-list .palette-item')]
-    .find(item => item.querySelector('.name').textContent === 'layout').click()`);
-  await page.wait(`document.getElementById('palette-heading').textContent === 'layout'`);
-  // The pointer walks the page too: resting where a row of the new list now
-  // stands, it would show that row and take the walk back. It is parked off
-  // the list, so what the page shows is the caret's.
-  await page.pointer('mouseMoved', 8, 8);
-  await page.press('ArrowDown', 0, 'ArrowDown');
+  // The foot is the pane's last row, and the panel grows up from it.
+  await page.click('#prefs-open');
+  await page.wait(`${prefsOpen} && document.activeElement?.getAttribute('role') === 'radio'`);
+  const placed = await page.js(`(() => {
+    const foot = document.getElementById('prefs-open').getBoundingClientRect();
+    const pane = document.getElementById('sidebar').getBoundingClientRect();
+    const panel = document.getElementById('prefs').getBoundingClientRect();
+    return {
+      foot: Math.round(pane.bottom - foot.bottom) <= 8,
+      above: panel.bottom <= foot.top,
+      inside: panel.top >= 0 && panel.left >= 0 && panel.right <= innerWidth,
+      expanded: document.getElementById('prefs-open').getAttribute('aria-expanded'),
+      caret: document.activeElement?.getAttribute('role'),
+    };
+  })()`);
+  assert.deepEqual(placed, {foot: true, above: true, inside: true, expanded: 'true', caret: 'radio'},
+    'the preferences stand at the foot of the sidebar and open above it, the caret on a value');
+
+  assert.deepEqual(await page.js(rows), [
+    ['title', 'server'], ['theme', 'server'], ['layout', 'server'],
+    ['column', 'device'], ['send', 'device'], ['motion', 'device'], ['notify', 'device'],
+  ], 'the server settings a browser can choose between, then the device own; no clear ground');
+
+  // A server setting: drawn at once, and written where every device reads it.
+  await page.click(choice('layout', 'bento'));
   await page.wait(`document.documentElement.dataset.layout === 'bento'`);
-  assert.equal(await page.js(`document.documentElement.dataset.layout`), 'bento',
-    'a choice walked by the caret is drawn on the page as if it were the choice made');
-  assert.equal(await page.js(`localStorage.getItem('lh.layout.v1')`), null,
-    'and nothing of the walk is written down');
+  // The device's copy is the server's answer, so it is written once that comes.
+  await page.wait(`localStorage.getItem('lh.layout.v1') === 'bento'`);
+  const kept = await page.js(`fetch('api/preferences', {headers: {accept: 'application/json'}}).then(r => r.json())`);
+  assert.equal(kept.values.layout, 'bento', 'the frame is the server to keep');
+  await page.click(choice('layout', 'compact'));
+  await page.wait(`document.documentElement.dataset.layout === undefined && localStorage.getItem('lh.layout.v1') === null`);
 
-  // Escape goes back to the settings, and the page it put on goes with it.
+  // Two presses before the first is answered: each write names the revision
+  // the one before it left, so neither is refused as a conflict with the
+  // other, and the page ends on the last one chosen.
+  await page.js(`(() => {
+    document.querySelector('${choice('theme', 'light')}').click();
+    document.querySelector('${choice('theme', 'dark')}').click();
+  })()`);
+  await page.wait(`document.querySelector('${choice('theme', 'dark')}')?.getAttribute('aria-checked') === 'true'
+    && document.documentElement.dataset.theme === 'dark'`);
+  // The device's copy is written only from the server's answer, and only once
+  // no later write waits: it standing at the last press is the server's word.
+  await page.wait(`localStorage.getItem('lh.theme.v1') === 'dark'`);
+  const both = await page.js(`fetch('api/preferences', {headers: {accept: 'application/json'}}).then(r => r.json())`);
+  assert.equal(both.values.theme, 'dark', 'the server keeps the last of two presses');
+  assert.equal(await page.js(`document.querySelector('${choice('theme', 'dark')}').getAttribute('aria-checked')`), 'true',
+    'two presses in a row are both kept, the last one standing');
+  assert.equal(await page.js(`document.getElementById('status').textContent.includes('not saved')`), false,
+    'and neither of them is refused');
+  await page.click(choice('theme', 'system'));
+  await page.wait(`document.documentElement.dataset.theme === undefined`);
+
+  // A device setting: drawn at once, kept here, and never sent to the server.
+  await page.click(choice('column', 'wide'));
+  await page.wait(`document.documentElement.dataset.column === 'wide'`);
+  assert.equal(await page.js(`JSON.parse(localStorage.getItem('lh.device.v1')).column`), 'wide');
+  assert.equal(await page.js(`getComputedStyle(document.documentElement).getPropertyValue('--lv-measure').trim()`), '960px',
+    'the wide column moves the one ruler the column is read from');
+  const after = await page.js(`fetch('api/preferences', {headers: {accept: 'application/json'}}).then(r => r.json())`);
+  assert.equal('column' in after.values, false, 'the server never hears of a device setting');
+  await page.click(choice('column', 'normal'));
+  await page.wait(`document.documentElement.dataset.column === undefined && localStorage.getItem('lh.device.v1') === null`);
+
+  // Escape puts it away, and the caret goes back to the button.
   await page.press('Escape', 0, 'Escape');
-  await page.wait(`document.getElementById('palette-heading').textContent === 'appearance'`);
-  assert.equal(await page.js(`document.documentElement.dataset.layout ?? ''`), '',
-    'leaving the list without taking a value puts the page back');
+  await page.wait(`!(${prefsOpen})`);
+  assert.equal(await page.js(`document.activeElement.id`), 'prefs-open', 'the caret goes back where it came from');
 
-  // A setting with one value to take is no choice: the clear ground is a
-  // desktop host's, so a browser tab keeps only the painted one, which is a
-  // value it already has. The row goes with it.
-  assert.deepEqual(await page.js(`[...document.querySelectorAll('#palette-list .palette-item')]
-    .sort((a, b) => Number(a.dataset.index) - Number(b.dataset.index))
-    .map(item => item.querySelector('.name').textContent)`),
-    ['title', 'theme', 'layout'], 'the appearance list holds only the settings this browser can choose between');
-  await page.click('#palette-close');
-  await page.wait(`!(${paletteOpen})`);
+  // The keyboard way, from anywhere: the palette row and ctrl+comma.
+  await page.press(',', 2, 'Comma');
+  await page.wait(prefsOpen);
+  await page.press(',', 2, 'Comma');
+  await page.wait(`!(${prefsOpen})`);
 }
 
 async function exercise({direct, viaProxy, drop, finish, finishCall, requests, owner}) {
@@ -903,8 +947,8 @@ async function exercise({direct, viaProxy, drop, finish, finishCall, requests, o
     'the sessions page offers the command palette where it is the page');
   await mobile.click('#sidebar-commands');
   await mobile.wait(paletteOpen);
-  assert.equal(await mobile.js(`document.getElementById('palette-list').textContent.includes('appearance')`), true,
-    'the palette the sessions page opens lists the appearance command');
+  assert.equal(await mobile.js(`document.getElementById('palette-list').textContent.includes('preferences')`), true,
+    'the palette the sessions page opens lists the preferences');
   await checkViewport(mobile);
   await mobile.click('#palette-close');
   await mobile.wait(`!(${paletteOpen}) && ${view('roster')} && ${visible('sidebar')}`);
@@ -1604,9 +1648,13 @@ try {
       const touchPoints = type === 'touchEnd' ? [] : [{x,y,id:1,radiusX:2,radiusY:2,force:1}];
       await call('Input.dispatchTouchEvent',{type,touchPoints},sessionId);
     };
+    // A key the browser acts on itself — Escape closing a popover — is read
+    // by its virtual key code, which a real keyboard always sends.
+    const VIRTUAL = { Escape: 27 };
     const press = async (key, modifiers = 0, code = key) => {
-      await call('Input.dispatchKeyEvent',{type:'keyDown',key,code,modifiers},sessionId);
-      await call('Input.dispatchKeyEvent',{type:'keyUp',key,code,modifiers},sessionId);
+      const windowsVirtualKeyCode = VIRTUAL[key];
+      await call('Input.dispatchKeyEvent',{type:'keyDown',key,code,modifiers,windowsVirtualKeyCode},sessionId);
+      await call('Input.dispatchKeyEvent',{type:'keyUp',key,code,modifiers,windowsVirtualKeyCode},sessionId);
     };
     // A real pointer for the rail: the strip captures it, so a drag is the
     // browser's own press, moves and release, and its capture is the browser's.
@@ -1753,9 +1801,9 @@ try {
   await wide.js(`${effortRows}.find(item => item.querySelector('.name').textContent === 'max').click()`);
   await wide.wait(`!(${paletteOpen}) && document.getElementById('chip-effort').textContent.endsWith('max')`);
 
-  // ── The appearance menu: what a walk shows, and what it does not offer ──
-  stage = 'appearance preview';
-  await checkAppearance(wide);
+  // ── The preferences: the server settings and the device own, at the sidebar foot ──
+  stage = 'preferences';
+  await checkPreferences(wide);
 
   // ── One profile: the chip keeps the word that can change, and the settings
   //    list keeps only the settings that can ──

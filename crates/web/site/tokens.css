@@ -92,6 +92,10 @@
      lands on, the one a row holds inside a plane, and the one a plane draws on
      every frame. */
   --lv-measure: 720px;
+  /* The column a device that asked for the wide one reads in (`device.mjs`):
+     a long table or a run of code stops wrapping a turn sooner, and prose
+     stays a readable line. */
+  --lv-measure-wide: 960px;
   --lv-hang: 16px;
   --lv-gutter: calc(2 * var(--lv-hang));
   /* The air a cell stands in: the margin the frame keeps on every outer edge
@@ -167,4 +171,10 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
+}
+
+/* The wide column is the device's choice, and it moves the one ruler every
+   frame reads the column from. */
+:root[data-column="wide"] {
+  --lv-measure: var(--lv-measure-wide);
 }

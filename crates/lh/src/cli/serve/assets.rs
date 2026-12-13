@@ -125,6 +125,18 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/views/stats.mjs"),
     ),
     (
+        // The preferences panel at the sidebar's foot.
+        "/views/prefs.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/views/prefs.mjs"),
+    ),
+    (
+        // What this device keeps of the page, apart from the server.
+        "/device.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/device.mjs"),
+    ),
+    (
         "/fonts/Inter.woff2",
         "font/woff2",
         include_bytes!("../../../../web/site/fonts/Inter.woff2"),

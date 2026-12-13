@@ -46,6 +46,11 @@
       <button class="icon" id="sidebar-commands" type="button" aria-label="commands" title="commands (ctrl+k)">
         <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5h6v6h-6zM8.5 8.5l3 3"/></svg>
       </button>
+      <!-- The phone's way to the preferences: the foot below is the desk's, and
+           this head is the page there, under the thumb. -->
+      <button class="icon" id="sidebar-prefs" type="button" popovertarget="prefs" aria-label="preferences" title="preferences (ctrl+,)">
+        <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 4.5h9M2.5 9.5h9M5 2.5v4M9 7.5v4"/></svg>
+      </button>
       <button class="icon fold" id="sidebar-fold" type="button" aria-label="fold the sidebar" title="fold the sidebar (ctrl+b)">
         <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5h9v9h-9zM5.5 2.5v9"/></svg>
       </button>
@@ -63,6 +68,15 @@
       <h2 class="recovery-title">held here</h2>
       <ul id="recovery-items" role="list"></ul>
     </section>
+
+    <!-- The pane's foot: the page's own preferences, the one thing of the
+         sidebar that is about the page and not about a session. -->
+    <footer class="foot">
+      <button class="foot-row" id="prefs-open" type="button" popovertarget="prefs" title="preferences (ctrl+,)">
+        <svg class="ic" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 4.5h9M2.5 9.5h9M5 2.5v4M9 7.5v4"/></svg>
+        <span class="title">preferences</span>
+      </button>
+    </footer>
   </aside>
 
   <main id="conversation-pane">
@@ -233,6 +247,14 @@
 
     </footer>
   </main>
+
+  <!-- The preferences, raised over whatever control asked for them: what the
+       server keeps for every device, then what this device keeps. A popover,
+       so Escape and a press elsewhere put it away and the caret goes back. -->
+  <div class="prefs" id="prefs" popover role="dialog" aria-labelledby="prefs-title">
+    <h2 class="prefs-title" id="prefs-title">preferences</h2>
+    <div class="prefs-body" id="prefs-body"></div>
+  </div>
 
   <!-- Phone only: the connection when there is none, the sessions, and the
        commands, under the thumb. It sits outside the pane, so the roster shows

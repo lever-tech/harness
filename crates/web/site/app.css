@@ -141,6 +141,82 @@ summary .head,
 }
 .held-actions { display: flex; gap: 16px; padding-top: 2px; color: var(--lv-muted); }
 
+/* ---- the pane's foot: the page's own preferences ----
+   The one row of the sidebar that is about the page and not about a session,
+   so it stands apart from the list at the pane's foot, drawn as the
+   new-session row is drawn: an icon in the icon column, a word in the text
+   column, and the pane's ground until the pointer is on it. */
+.foot { flex: none; margin-top: auto; padding: 8px 0; }
+.foot-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--lv-target);
+  padding: 0 14px 0 32px;
+  text-align: left;
+  font-size: 14px;
+  letter-spacing: -0.006em;
+  color: var(--lv-muted);
+}
+.foot-row .ic { position: absolute; left: 12px; }
+.foot-row:hover, .foot-row[aria-expanded="true"] { background: var(--lv-surface); color: var(--lv-body); }
+.foot-row:focus-visible { outline: 1px solid var(--lv-muted); outline-offset: -1px; }
+
+/* The phone's way to the same panel is the head's: the foot is the desk's. */
+#sidebar-prefs { display: none; }
+
+/* ---- the preferences ----
+   A plane raised over the page, grown up from the control that asked for it,
+   as the palette grows up from its filter: the brand's inner corner, the
+   ground's own line round it, and opaque, since words stand under it. Each
+   setting is its name and what it is for, over its values side by side: one
+   press takes a value, and the one the page has is the raised one. */
+.prefs {
+  position: fixed;
+  inset: auto auto 8px 8px;
+  /* Where it stands and how far it reaches are placed by `prefs.mjs`, from
+     the control it came from and the frame's room. */
+  margin: 0;
+  padding: 0 0 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--lv-pane);
+  color: var(--lv-body);
+  border: 1px solid var(--lv-rule-hi);
+  border-radius: var(--lv-r-inner);
+  font-size: 13px;
+  letter-spacing: -0.003em;
+}
+:root[data-ground="clear"] .prefs { background: var(--lv-surface); }
+.prefs::backdrop { background: none; }
+
+.prefs-title { padding: 14px var(--lv-hang) 2px; font-size: 14px; font-weight: 600; color: var(--lv-ink); }
+.prefs-group { padding: 12px var(--lv-hang) 2px; font-size: 12px; font-weight: 400; color: var(--lv-muted); }
+.prefs-group + .pref { border-top: 0; }
+
+.pref { display: grid; gap: 6px; padding: 10px var(--lv-hang); border-top: 1px solid var(--lv-rule); }
+.pref-label { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.pref-name { flex: none; color: var(--lv-ink); font-size: 14px; letter-spacing: -0.006em; }
+.pref-about { min-width: 0; color: var(--lv-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* A segmented control: the values in one rail, the one taken raised on it. */
+.seg { display: flex; gap: 2px; padding: 2px; background: var(--lv-surface); border-radius: var(--lv-r-control); }
+.seg > button {
+  flex: 1;
+  min-width: 0;
+  height: var(--lv-target-sm);
+  padding: 0 8px;
+  border-radius: calc(var(--lv-r-control) - 2px);
+  color: var(--lv-muted);
+  white-space: nowrap;
+}
+.seg > button:hover { color: var(--lv-ink); }
+.seg > button[aria-checked="true"] { background: var(--lv-pane); color: var(--lv-ink); box-shadow: inset 0 0 0 1px var(--lv-rule-hi); }
+.seg > button:focus-visible { outline: 1px solid var(--lv-rule-control); outline-offset: -1px; }
+
+.prefs-note { padding: 8px var(--lv-hang) 4px; color: var(--lv-muted); text-wrap: pretty; }
+
 /* ---- the pane's corner, while the sidebar is folded ---- */
 
 /* The way back to the sidebar, and under that a new session: one column, because
@@ -422,6 +498,9 @@ summary > .head { user-select: text; }
   background-image: linear-gradient(90deg, var(--shine-base) 0 calc(100% - 2.5ch), var(--lv-ink) calc(100% - 0.5ch), var(--shine-base) 100%);
 }
 
+/* No motion where the system asks for none, or where this device does
+   (`device.mjs`, `data-reduce-motion` on the root): the same rule, said twice
+   because a media query cannot read an attribute. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; }
 
@@ -429,6 +508,9 @@ summary > .head { user-select: text; }
      back, and the row still says its work is running. */
   [data-motion] > details > summary .head { background-image: none; color: var(--shine-base); }
 }
+
+:root[data-reduce-motion] *, :root[data-reduce-motion] *::before, :root[data-reduce-motion] *::after { animation: none !important; }
+:root[data-reduce-motion] [data-motion] > details > summary .head { background-image: none; color: var(--shine-base); }
 
 /* ---- a turn's own line ---- */
 
@@ -849,6 +931,12 @@ summary:hover,
   main { grid-column: 1; }
   #app[data-view="roster"] main { display: none; }
   #sidebar > .head .fold, .corner { display: none !important; }
+  /* The preferences are the head's here, beside the commands: the foot would
+     stand at the top of a list that reads from the bottom. The panel spans
+     the screen above the head, under the thumb. */
+  .foot { display: none; }
+  #sidebar-prefs { display: grid; }
+  .seg > button { height: var(--lv-target); font-size: 14px; }
   /* The mark and the wordmark are the way back to the conversation here, where
      the sessions pane is the page: one target for a thumb, no corner of its
      own. */

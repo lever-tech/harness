@@ -13,7 +13,7 @@ import { NARROW, STATE_WORDS, setText } from './sidebar.mjs';
 const GLOBAL = new Set(['before', 'profile', 'effort', 'shell']);
 
 /** The commands reached for most, in the order the palette lists them first. */
-const FIRST = ['zoom', 'effort', 'profile', 'appearance', 'timeline', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
+const FIRST = ['zoom', 'effort', 'profile', 'preferences', 'timeline', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
 
 /**
  * The two words one row can carry: the sidebar's fold is named by what pressing
@@ -22,36 +22,12 @@ const FIRST = ['zoom', 'effort', 'profile', 'appearance', 'timeline', 'compact',
 const RANK_NAME = { 'unfold sidebar': 'fold sidebar' };
 
 /**
- * What the palette does not offer, whatever the server keeps: the clear ground
- * is a desktop host's, whose window draws the page over its own wallpaper. A
- * browser tab has nothing behind the page, so a clear ground there is a hole
- * with nothing to show through it — the sheet keeps the mode, and a host says
- * so in its own configuration rather than in a menu. A value the server
- * already holds is still listed, so the row that is `now` is never lost.
- */
-const NOT_OFFERED = { ground: new Set(['clear']) };
-
-/**
  * The palette commands the coordinator says cannot act now, by name. A state
  * without the field — a page and an owner that do not know each other's fields
  * — hides nothing: a row is never lost to a fact not yet stated.
  */
 function inertNames(state) {
   return new Set(Array.isArray(state?.inert) ? state.inert : []);
-}
-
-/**
- * The values one setting offers: what the server says there is, less the ones
- * this page is never given to choose. A value the server already holds is still
- * listed, so the row that is `now` is never lost.
- */
-function offered(setting, values) {
-  const held = values[setting.key] ?? '';
-  const off = NOT_OFFERED[setting.key] ?? null;
-
-  if (off === null) return setting.values ?? [];
-
-  return (setting.values ?? []).filter((value) => value === held || !off.has(value));
 }
 
 /**
@@ -67,11 +43,10 @@ function choiceWords(label) {
   return [label, ''];
 }
 
-/** One row: what it is called, what it is now, what it does, its key, what the
- *  page draws while the row is under the pointer or the caret, and — for a word
- *  the status slot once said — how it read then. */
-function item(name, act, { now = '', about = '', key = '', state = '', severity = '', preview = null } = {}) {
-  return { name, now, about, key, state, severity, preview, act };
+/** One row: what it is called, what it is now, what it does, its key, and —
+ *  for a word the status slot once said — how it read then. */
+function item(name, act, { now = '', about = '', key = '', state = '', severity = '' } = {}) {
+  return { name, now, about, key, state, severity, act };
 }
 
 /** The texts of a row the filter reads, in the order it reads them: the four
@@ -89,12 +64,9 @@ export class PaletteView {
     this.handlers = handlers;
     this.commands = [];
     this.state = null;
-    // What the open palette lists: `commands`, `ask`, `sessions`, `settings`
-    // or `appearance`; null while it is closed.
+    // What the open palette lists: `commands`, `ask`, `sessions`, `servers`,
+    // `notices` or `settings`; null while it is closed.
     this.mode = null;
-    // Which setting's values `appearance` is listing, and null while it lists
-    // the settings themselves.
-    this.setting = null;
     this.ask = null;
     this.items = [];
     this.listKey = null;
@@ -108,9 +80,6 @@ export class PaletteView {
     this.pendingBack = null;
     // Where the caret was when the palette opened, to put it back.
     this.returnFocus = null;
-    // The value the page is showing as the person walks a setting's choices:
-    // never written anywhere, and taken back the moment the walk ends.
-    this.previewing = '';
     // The row the list was last drawn selected on: a stream's frame repaints
     // the palette many times a second and the selection moves far less.
     this.painted = null;
@@ -185,16 +154,6 @@ export class PaletteView {
 
       if (li) this.choose(this.items[Number(li.dataset.index)] ?? null);
     });
-
-    // A setting's choices are drawn as they are walked, by the caret or by the
-    // pointer: the page shows the one under it as if it were the one chosen,
-    // and nothing of it is written down until a row is taken.
-    this.dom.paletteList.addEventListener('pointerover', (event) => {
-      const li = event.target.closest?.('[data-index]');
-
-      if (li !== null && li !== undefined && this.dom.paletteList.contains(li)) this.previewRow(li);
-    });
-    this.dom.paletteList.addEventListener('pointerleave', () => this.previewRow(this.selectedRow()));
   }
 
   setCommands(commands) {
@@ -211,41 +170,12 @@ export class PaletteView {
   }
 
   /**
-   * Draws `row`'s value on the page, or takes the page back to what it had
-   * where the row has nothing to show. The walk is not the choice: nothing is
-   * written, and `previewEnd` is the one way back.
-   */
-  previewRow(row) {
-    const wanted = row === null ? null : this.items[Number(row.dataset.index)]?.preview ?? null;
-    const key = wanted === null ? '' : `${wanted.key}\u0000${wanted.value}`;
-
-    if (key === this.previewing) return;
-
-    this.previewing = key;
-    if (this.previewing === '') this.handlers.onPreviewEnd();
-    else this.handlers.onPreview(wanted.key, wanted.value);
-  }
-
-  /** The row of the selection, or null where the list draws none. */
-  selectedRow() {
-    return this.dom.paletteList.querySelector(`[data-index="${this.selected}"]`);
-  }
-
-  /** Back to the value the server has, whatever the walk showed. */
-  previewEnd() {
-    this.previewRow(null);
-  }
-
-  /**
    * Opens at `mode`; an `ask` of the coordinator's opens at what it asks.
    * `back` is where Escape goes, where the caller knows: a list a chosen row
    * opens is reached from the list it was chosen in, and one the page opened on
    * its own (the chip, a rewind's word) has nothing behind it and closes.
    */
   open(ask = null, mode = ask ? 'ask' : 'commands', back = undefined) {
-    // A list reached from another is not the walk that was showing a value.
-    this.previewEnd();
-
     const opened = this.isOpen();
 
     if (!opened) {
@@ -261,7 +191,6 @@ export class PaletteView {
 
     this.mode = mode;
     this.ask = ask;
-    this.setting = null;
     this.items = [];
     this.listKey = null;
     this.selected = 0;
@@ -291,12 +220,11 @@ export class PaletteView {
   }
 
   /**
-   * One step out: a setting's values to its settings, a list to the one it was
-   * reached from, and the top of that path closes the palette.
+   * One step out: a list to the one it was reached from, and the top of that
+   * path closes the palette.
    */
   backOut() {
-    if (this.setting !== null) this.openSetting(null);
-    else if (this.backTo !== null) this.open(null, this.backTo, null);
+    if (this.backTo !== null) this.open(null, this.backTo, null);
     else this.close();
   }
 
@@ -308,10 +236,8 @@ export class PaletteView {
   close() {
     if (!this.isOpen()) return;
 
-    this.previewEnd();
     this.mode = null;
     this.ask = null;
-    this.setting = null;
     this.items = [];
     this.listKey = null;
     this.scrolledTo = null;
@@ -334,9 +260,6 @@ export class PaletteView {
   heading() {
     if (this.mode === 'ask') return this.ask?.name ?? '';
     if (this.mode === 'commands') return '';
-    // A setting's values are named by the setting, where its name is what the
-    // filter row says.
-    if (this.setting !== null) return this.setting;
 
     return this.mode;
   }
@@ -358,40 +281,12 @@ export class PaletteView {
   }
 
   /**
-   * Lists one setting's values, or the settings themselves where `key` is
-   * null. Nothing new is opened: the palette is where a setting is changed,
-   * and this is where it says which of its values it has.
-   */
-  openSetting(key) {
-    // Walking out of one setting's values puts the page back: what the list
-    // showed was never chosen.
-    this.previewEnd();
-    this.setting = key;
-    this.items = [];
-    this.listKey = null;
-    this.selected = 0;
-    this.scrolledTo = null;
-    this.dom.paletteQuery.value = '';
-    this.paintHeading();
-    this.renderList();
-
-    const current = this.items.findIndex((row) => row.now === 'now');
-
-    if (current >= 0) {
-      this.selected = current;
-      this.paintSelection();
-    }
-
-    this.dom.paletteQuery.focus();
-  }
-
-  /**
    * Names the list, and keeps the way back to the list it was reached from
    * beside that name: `settings › effort`, the first part a control.
    */
   paintHeading() {
     const name = this.heading();
-    const back = this.setting !== null ? 'appearance' : this.backTo;
+    const back = this.backTo;
 
     setText(this.dom.paletteHeading, name);
     setText(this.back, back === null ? '' : `${back} ›`);
@@ -487,32 +382,6 @@ export class PaletteView {
 
     if (this.mode === 'settings') return this.settingRows();
 
-    if (this.mode === 'appearance') {
-      // One row a setting, from what the server says there is: the menu cannot
-      // drift from the settings the server keeps, since it is made of them.
-      const preferences = this.handlers.preferences();
-
-      if (!preferences) return [];
-
-      if (this.setting === null) return this.appearanceRows();
-
-      const schema = preferences.schema ?? [];
-      const values = preferences.values ?? {};
-      const setting = schema.find((row) => row.key === this.setting);
-
-      if (!setting) return [];
-
-      const held = values[setting.key] ?? '';
-
-      return offered(setting, values).map((value) =>
-        item(value, () => this.handlers.onPreference(setting.key, value), {
-          now: held === value ? 'now' : '',
-          about: setting.default === value ? 'the default' : '',
-          preview: { key: setting.key, value },
-        }),
-      );
-    }
-
     return this.commandRows();
   }
 
@@ -543,29 +412,6 @@ export class PaletteView {
     ];
 
     return rows.filter((row) => !inert.has(row.name));
-  }
-
-  /**
-   * The `appearance` list: one row a setting that has more than one value to
-   * take. A setting with one value cannot change and is not a row, and a server
-   * that said nothing of what it keeps has no list at all.
-   */
-  appearanceRows() {
-    const preferences = this.handlers.preferences();
-
-    if (!preferences) return [];
-
-    const schema = preferences.schema ?? [];
-    const values = preferences.values ?? {};
-
-    return schema
-      .filter((setting) => offered(setting, values).length > 1)
-      .map((setting) =>
-        item(setting.key, () => this.openSetting(setting.key), {
-          now: values[setting.key] ?? setting.default ?? '',
-          about: setting.about ?? '',
-        }),
-      );
   }
 
   /**
@@ -602,11 +448,13 @@ export class PaletteView {
     const named = new Set(rows.map((row) => row.name));
     const own = [];
 
-    // A server that said nothing of what it keeps, or keeps nothing this page
-    // may choose between, has no settings list to open.
-    if (this.handlers.preferences() !== null && this.appearanceRows().length > 0) {
-      own.push(item('appearance', () => this.open(null, 'appearance'), { now: this.handlers.themeNow(), about: 'how a session is titled, the colours, the ground, the frame' }));
-    }
+    // The page's own preferences stand in their panel at the sidebar's foot:
+    // this row is the way to them from the keyboard, and from a frame whose
+    // sidebar is folded away.
+    own.push(item('preferences', () => this.handlers.onPreferences(), {
+      about: 'the theme, the frame, the column, the send key, motion, notifications',
+      key: 'ctrl+,',
+    }));
 
     if (several) {
       own.push(
@@ -675,10 +523,6 @@ export class PaletteView {
           about: 'the last words the status slot said, the latest first',
         }),
       );
-    }
-
-    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      own.push(item('notifications', () => this.handlers.onNotifications(), { now: 'off', about: 'tell me when a session asks' }));
     }
 
     const all = [...rows, ...own.filter((row) => !named.has(row.name) && !inert.has(row.name))];
@@ -809,9 +653,6 @@ export class PaletteView {
 
     if (active) {
       this.dom.paletteQuery.setAttribute('aria-activedescendant', active.id);
-      // The value the caret moved on to is the value the page shows. A repaint
-      // that moved nothing leaves what the pointer is showing alone.
-      if (moved) this.previewRow(active);
       // An exchange redraws the page many times while a turn streams: the list
       // is scrolled for a move of the selection, never for a repaint.
       if (this.scrolledTo !== this.selected) {
@@ -842,13 +683,7 @@ export class PaletteView {
     if (entry === null || typeof entry.act !== 'function') return;
 
     const from = this.mode;
-    const fromCommands = from === 'commands';
-    const opensSetting = from === 'appearance' && this.setting === null && this.handlers.preferences() != null;
-    const opensList =
-      (fromCommands &&
-        (entry.name === 'appearance' || entry.name === 'go to session' || entry.name === 'notices')) ||
-      opensSetting;
-    const kept = entry.preview ?? null;
+    const opensList = from === 'commands' && (entry.name === 'go to session' || entry.name === 'notices');
 
     if (!opensList) this.close();
     // Whatever this row opens is reached from the list it was chosen in, and
@@ -857,9 +692,5 @@ export class PaletteView {
     this.pendingBack = from;
     entry.act();
     this.pendingBack = null;
-    // The row taken is the person's: the page keeps drawing it while the owner
-    // writes it down, rather than falling back to the value it had for the one
-    // round trip the write takes. A refusal puts it back (`web.mjs`).
-    if (kept !== null) this.handlers.onPreview(kept.key, kept.value);
   }
 }

@@ -20,14 +20,6 @@ const COMMANDS = [
   ['compact', 'summarize the context now'],
 ];
 
-const PREFERENCES = {
-  schema: [
-    { key: 'ground', values: ['solid', 'clear'], default: 'solid' },
-    { key: 'theme', values: ['system', 'light', 'dark'], default: 'system' },
-  ],
-  values: {},
-};
-
 /** The rows the palette would list, taken without the DOM it draws them in. */
 function view(state, handlers = {}, commands = COMMANDS) {
   const palette = Object.create(PaletteView.prototype);
@@ -35,8 +27,6 @@ function view(state, handlers = {}, commands = COMMANDS) {
   palette.state = state;
   palette.commands = commands;
   palette.handlers = {
-    preferences: () => PREFERENCES,
-    themeNow: () => 'system',
     servers: () => [],
     hasQueued: () => false,
     promptCount: () => 0,
@@ -146,10 +136,15 @@ test('the sidebar row is named by the fold it produces', () => {
   assert.ok(!names(view({ ...SESSION }, { folded: () => true }).commandRows()).includes('fold sidebar'));
 });
 
-test('a setting with one value to take is not a row', () => {
-  assert.deepEqual(names(view({ ...SESSION }).appearanceRows()), ['theme'],
-    'the clear ground is not offered here, so the ground has one value and is no choice');
-  assert.deepEqual(names(view({ ...SESSION }, { preferences: () => null }).appearanceRows()), []);
+test('the preferences are one row of the commands, whatever the server said', () => {
+  const rows = view({ ...SESSION }).commandRows();
+  const row = rows.find((entry) => entry.name === 'preferences');
+
+  assert.ok(row, 'the way to the panel from the keyboard');
+  assert.equal(row.key, 'ctrl+,');
+  assert.ok(!names(rows).includes('appearance'), 'the settings left the palette for their panel');
+  assert.ok(!names(rows).includes('notifications'), 'and so did the one-off notification row');
+  assert.ok(names(view({}).commandRows()).includes('preferences'), 'a page with no session still has its own preferences');
 });
 
 test('the chip opens the one setting it holds, and the list where it holds more', () => {
@@ -232,7 +227,7 @@ test('a row the filter keeps is one every word stands somewhere in', () => {
   assert.deepEqual(names(filtering({ ...SESSION }, 'zo sh').filtered()), ['zoom'],
     'two words of one row, in two of its texts');
   assert.deepEqual(names(filtering({ ...SESSION }, 'zoom zzz').filtered()), [], 'one word missing leaves the row out');
-  assert.deepEqual(names(filtering({ ...SESSION }, 'ctrl').filtered()), ['fold sidebar'],
+  assert.deepEqual(names(filtering({ ...SESSION }, 'ctrl+b').filtered()), ['fold sidebar'],
     'the key a row shows is one of its texts, as the terminal reads a row\'s aside');
 });
 

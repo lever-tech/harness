@@ -194,8 +194,10 @@ export function saysNothing(state, blocks) {
 
 const REDUCED_MOTION = matchMedia('(prefers-reduced-motion: reduce)');
 
+/** No motion where the system asks for none, or where this device does
+ *  (`device.mjs`, drawn as `data-reduce-motion` on the root). */
 function reducedMotion() {
-  return REDUCED_MOTION.matches;
+  return REDUCED_MOTION.matches || 'reduceMotion' in document.documentElement.dataset;
 }
 
 /** What the renderer puts in a body for itself is not the reply arriving: the

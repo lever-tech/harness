@@ -3,6 +3,7 @@
 // action that fits now.
 
 import { utf8Length, wellFormed } from '../drafts.mjs';
+import { sendsOn } from '../device.mjs';
 import { answers, holds, painted, words } from './marks.mjs';
 import { setText } from './sidebar.mjs';
 
@@ -70,13 +71,14 @@ export class ComposerView {
       // An empty prompt's first line holds nothing: up is the way back to a
       // prompt written before.
       if (this.emptyDraftRecallKey(event)) return;
-      if (event.key !== 'Enter' || event.shiftKey || this.composing || event.isComposing) return;
+      if (this.composing || event.isComposing) return;
       // An open approval takes Enter as a newline in its optional note: only
       // the explicit × and ✓ controls answer it.
       if (this.activeQuestion) return;
-      // A touch keyboard's return key is how a line breaks there: the send
-      // button sends. A keyboard's ctrl or cmd with Enter still does.
-      if (TOUCH.matches && !event.ctrlKey && !event.metaKey) return;
+      // Which press sends is the device's choice (`device.mjs`): a touch
+      // keyboard's return always breaks the line, and ctrl or cmd with Enter
+      // always sends.
+      if (!sendsOn(event, this.handlers.sendKey?.() ?? 'enter', TOUCH.matches)) return;
       event.preventDefault();
       this.submitDraft();
     });

@@ -10,6 +10,8 @@ import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MA
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
 import { PaletteView } from './views/palette.mjs';
+import { PrefsView } from './views/prefs.mjs';
+import { DEVICE_SCHEMA, isDevice, readDevice, writeDevice } from './device.mjs';
 import { StatsView, statsAnswer } from './views/stats.mjs';
 
 const THEME_KEY = 'lh.theme.v1';
@@ -99,6 +101,10 @@ const dom = {
   app: byId('app'),
   sidebarHome: byId('sidebar-home'),
   sidebarCommands: byId('sidebar-commands'),
+  sidebarPrefs: byId('sidebar-prefs'),
+  prefsOpen: byId('prefs-open'),
+  prefs: byId('prefs'),
+  prefsBody: byId('prefs-body'),
   sidebarFold: byId('sidebar-fold'),
   newSessionOpen: byId('new-session-open'),
   newWord: byId('new-session-word'),
@@ -569,12 +575,37 @@ function syncThemeColor() {
   }
 }
 
+/** What this device keeps of the page: read once here, and again from what
+ *  each write leaves (`device.mjs`). */
+let device = readDevice(storage());
+
+/** The page's storage, or one that keeps nothing where the page may not keep
+ *  anything: a device setting then holds for as long as the page is open. */
+function storage() {
+  try {
+    return window.localStorage;
+  } catch {
+    return { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  }
+}
+
 /**
- * One setting, drawn on the page as it stands: the theme, the ground, the frame,
- * or the name a row is listed by. Nothing here is written down — this is what a
- * choice looks like, and `applyPreference` is what keeps it — so the palette may
- * show a value the person is walking past without it becoming the page's.
- * A value that is the default is drawn by taking the attribute away.
+ * Every setting the page has, in the one shape the server states its own: the
+ * server's (the same on every device of it) and this device's own. What the
+ * server has not said yet is not listed; the device's always are.
+ */
+function settings() {
+  return {
+    schema: [...(preferences?.schema ?? []), ...DEVICE_SCHEMA],
+    values: { ...(preferences?.values ?? {}), ...asked, ...device },
+  };
+}
+
+/**
+ * One setting, drawn on the page as it stands: the theme, the ground, the
+ * frame, the name a row is listed by, the column and the motion. Nothing here
+ * is written down. A value that is the default is drawn by taking the
+ * attribute away.
  */
 function drawPreference(key, value) {
   const root = document.documentElement;
@@ -584,7 +615,10 @@ function drawPreference(key, value) {
     else delete root.dataset.theme;
     syncThemeColor();
   } else if (key === 'ground') {
-    if (value === 'clear') root.dataset.ground = 'clear';
+    // A host that made its window see-through asked for the clear ground
+    // before any of this page ran (`theme.js`): its word stands over the
+    // server's, which cannot know the window it is drawn in.
+    if (value === 'clear' || root.dataset.hostGround === 'clear') root.dataset.ground = 'clear';
     else delete root.dataset.ground;
   } else if (key === 'layout') {
     if (value === 'bento') root.dataset.layout = 'bento';
@@ -595,17 +629,24 @@ function drawPreference(key, value) {
     if (sidebarView.dom.railStrip.checkVisibility()) sidebarView.drawRail();
   } else if (key === 'title') {
     sidebarView.setTitleMode(value);
+  } else if (key === 'column') {
+    if (value === 'wide') root.dataset.column = 'wide';
+    else delete root.dataset.column;
+  } else if (key === 'motion') {
+    if (value === 'reduced') root.dataset.reduceMotion = '';
+    else delete root.dataset.reduceMotion;
   }
 }
 
-/** Where this device keeps each of them, for the frame before the server
- *  answers: `theme.js` reads the same keys before the first paint. */
+/** Where this device keeps a copy of the server's settings, for the frame
+ *  before the server answers: `theme.js` reads the same keys before the first
+ *  paint. */
 const CACHED = { theme: THEME_KEY, ground: GROUND_KEY, layout: LAYOUT_KEY };
 
 /**
- * Sets one setting and keeps it as this device's copy: the setting is the
- * server's to state and the page's to paint before it has an answer, and a
- * cache is what that takes. Nothing here tells the server.
+ * Sets one of the server's settings and keeps it as this device's copy: the
+ * setting is the server's to state and the page's to paint before it has an
+ * answer, and a cache is what that takes. Nothing here tells the server.
  */
 function applyPreference(key, value) {
   drawPreference(key, value);
@@ -663,18 +704,19 @@ function syncPreferences(values, persist) {
  * over this device's copy, which is only what the page is painted with before
  * it comes.
  */
-function applyPreferences(settings) {
-  preferences = settings;
-  if (settings) syncPreferences(settings.values ?? {}, true);
+function applyPreferences(answer) {
+  preferences = answer;
+  if (answer) syncPreferences(answer.values ?? {}, true);
+  prefsView.refresh();
 }
 
 /**
- * The value the server has, drawn again: what a walk through the palette showed
- * was never chosen, and a write that was refused leaves the page saying what
- * the server says rather than what was asked for.
+ * The value the server has, drawn again: a write that was refused leaves the
+ * page saying what the server says rather than what was asked for.
  */
 function revertPreferences() {
   syncPreferences(preferences?.values ?? {}, false);
+  prefsView.refresh();
 }
 
 /** One setting changed, as the server then has it: null where it refused. */
@@ -687,21 +729,113 @@ function writePreference(key, value) {
 }
 
 /**
- * Changes one setting and draws what the server says the settings are after
- * it. A change the server did not take says so, and the page keeps the
- * setting it had: nothing is drawn that was not written down.
+ * Changes one setting. A device's own is kept here and drawn at once. A
+ * server's is drawn at once too — the person's hand is on it — and then drawn
+ * as the server says it is after the write: a change the server did not take
+ * says so, and the page goes back to the setting it had.
  */
-async function changePreference(key, value) {
-  const saved = await writePreference(key, value);
-
-  if (saved === null) {
-    revertPreferences();
-    flashProblem('the setting was not saved', 'the server did not take it');
+function changePreference(key, value) {
+  if (isDevice(key)) {
+    changeDevice(key, value);
     return;
   }
 
-  applyPreferences(saved);
+  asked = { ...asked, [key]: value };
+  writesLeft += 1;
+  drawPreference(key, value);
+  prefsView.refresh();
+
+  // One write at a time, each against the revision the one before it left:
+  // two presses in a row would otherwise both name the same revision, and the
+  // server refuses the second as a conflict with the first.
+  preferenceWrites = preferenceWrites.then(() => sendPreference(key, value));
+}
+
+/** The writes in flight, in the order they were asked for, and how many. */
+let preferenceWrites = Promise.resolve();
+let writesLeft = 0;
+
+/** What the person chose that the server has not answered yet: drawn over
+ *  the server's values until the last write in flight is answered. */
+let asked = {};
+
+async function sendPreference(key, value) {
+  const saved = await writePreference(key, value);
+
+  writesLeft -= 1;
+
+  if (saved === null) {
+    const { [key]: _, ...rest } = asked;
+
+    asked = rest;
+    flashProblem('the setting was not saved', 'the server did not take it');
+  } else {
+    // The revision moves on with every answer, so the next write names it.
+    preferences = saved;
+  }
+
+  // An answer while a later write waits would draw a value the person has
+  // already passed: only the last one draws what the server has.
+  if (writesLeft > 0) return;
+
+  // Where the server never said what it keeps, the page goes back to what it
+  // drew before any of this was asked.
+  asked = {};
+  if (preferences) applyPreferences(preferences);
+  else revertPreferences();
   schedule();
+}
+
+/** One of this device's settings, kept and drawn; a write storage refused is
+ *  said, and the value holds for this page alone. */
+function changeDevice(key, value) {
+  try {
+    device = writeDevice(storage(), key, value);
+  } catch (error) {
+    device = { ...device, [key]: value };
+    flashProblem('the setting holds for this page only', error instanceof Error ? error.message : String(error));
+  }
+
+  drawPreference(key, value);
+  if (key === 'notify' && value === 'on') askToNotify();
+  prefsView.refresh();
+  schedule();
+}
+
+/** Whether the system may be told a session wants the person, now. */
+function notifies() {
+  return device.notify === 'on' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+}
+
+/** Asks the browser once, where it has not been asked: the person's press is
+ *  the gesture a browser wants before it asks them. */
+function askToNotify() {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'default') return;
+
+  void Notification.requestPermission().then((answer) => {
+    if (answer !== 'granted') flashProblem('notifications not allowed', 'the browser was asked and said no');
+    prefsView.refresh();
+  });
+}
+
+/**
+ * What stands between a preference and its effect, said under the panel's
+ * rows: only where something does.
+ */
+function prefsNotes() {
+  const notes = [];
+
+  if (preferences === null) notes.push({ text: 'The server did not say what it keeps: only this device’s settings are here.' });
+
+  if (device.notify === 'on') {
+    if (typeof Notification === 'undefined') notes.push({ text: 'This browser shows no notifications.' });
+    else if (Notification.permission === 'denied') notes.push({ text: 'The browser blocks notifications for this page.' });
+    else if (Notification.permission === 'default') {
+      notes.push({ text: 'Notifications wait for the browser’s permission.', label: 'ask', act: askToNotify });
+    }
+  }
+
+  return notes;
 }
 
 /** What `setRailWidth` writes, and the only thing read back as a width: `Number`
@@ -858,6 +992,7 @@ const composerView = new ComposerView(dom, {
     dispatch({ type: 'detach', session: state.selected, id, ...(slot !== undefined ? { slot } : {}) });
   },
   onRecall: () => dispatch({ type: 'run', name: 'recall', arg: null }),
+  sendKey: () => device.send,
   onFlash: (text) => flashProblem(text),
 });
 
@@ -883,20 +1018,8 @@ const paletteView = new PaletteView(dom, {
   foldCounts: () => transcriptView.foldCounts(),
   folded: () => sidebarView.folded(),
   onFoldSidebar: () => sidebarView.toggleSidebar(),
-  onNotifications: () => {
-    void Notification.requestPermission().then((answer) => {
-      if (answer === 'granted') flashStatus('notifications on');
-      else flashProblem('notifications not allowed');
-    });
-  },
   hasQueued: () => transcriptView.hasQueued(),
-  themeNow,
-  preferences: () => preferences,
-  onPreference: (key, value) => void changePreference(key, value),
-  // A choice walked in `appearance` is drawn on the page as it is passed and
-  // written only when it is taken; nothing of the walk reaches the server.
-  onPreview: (key, value) => drawPreference(key, value),
-  onPreviewEnd: () => revertPreferences(),
+  onPreferences: () => prefsView.open(),
   servers: () => link.saved(),
   onSwitchServer: (base) => {
     const target = Link.target(location.href, base);
@@ -911,6 +1034,14 @@ const paletteView = new PaletteView(dom, {
     link.forget(origin);
     flashStatus(`forgot ${origin}`);
   },
+});
+
+const prefsView = new PrefsView(dom, {
+  settings,
+  isDevice,
+  notes: prefsNotes,
+  narrow: () => NARROW.matches,
+  onChange: (key, value) => void changePreference(key, value),
 });
 
 /** Says what happened in the stream's own line: it reads muted. */
@@ -1441,11 +1572,18 @@ function apply(answer, sent) {
     paletteView.open(answer.ask);
   }
 
-  if (answer.notify && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+  if (answer.notify && document.hidden && notifies()) {
     try {
-      new Notification('lever harness', { body: answer.notify });
+      // One notice of a session at a time: a second replaces the first, and
+      // pressing it brings the page back.
+      const said = new Notification('lever harness', { body: answer.notify, tag: 'lh-attention' });
+
+      said.onclick = () => {
+        window.focus();
+        said.close();
+      };
     } catch {
-      // Ignore restricted notification context.
+      // A context that may not show one (a phone's tab) shows none.
     }
   }
 
@@ -1765,6 +1903,13 @@ document.addEventListener('keydown', (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     paletteView.toggle();
+    return;
+  }
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key === ',') {
+    event.preventDefault();
+    paletteView.close();
+    if (prefsView.isOpen()) prefsView.close();
+    else prefsView.open();
     return;
   }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
