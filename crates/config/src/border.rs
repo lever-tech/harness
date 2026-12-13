@@ -1,37 +1,50 @@
-//! The `border` of a file: what the right of the draft's border says of
-//! the session. The left is fixed: the session, its cost and its context.
+//! The `status` of a file: what each side of the status bar says.
 use crate::tree::{Tree, scalar};
 use lh_core::error::Result;
-use lh_front::border::Part;
+use lh_front::border::{Part, Status};
 
-/// The parts the file lists under `border`, in its order: the profile and
-/// its effort where it says nothing, and none where the list is empty.
-pub fn border(tree: &Tree) -> Result<Vec<Part>> {
-    let Some(found) = tree.find("border")? else {
-        return Ok(Part::unsaid());
+/// The parts the file lists under `status.left` and `status.right`, in its
+/// order; a side it does not name keeps what it says by default.
+pub fn status(tree: &Tree) -> Result<Status> {
+    let mut status = Status::default();
+    let Some(found) = tree.find("status")? else {
+        return Ok(status);
     };
-    let mut parts = Vec::new();
+    let mut seen = Vec::new();
 
-    for at in tree.items(found.at)? {
-        let at = tree.input(at)?;
-        let part = scalar(at.node).and_then(Part::named);
+    for (key, value) in tree.members(found.at)? {
+        let side = match scalar(key) {
+            Some("left") => &mut status.left,
+            Some("right") => &mut status.right,
+            _ => {
+                let reason = "a side of the status bar is left or right";
 
-        match part.filter(|part| !parts.contains(part)) {
-            Some(part) => parts.push(part),
-            None => {
-                let left = matches!(scalar(at.node), Some("cost" | "context"));
-                let reason = if left {
-                    "the cost and the context stand at the left of the border, always".into()
-                } else {
+                return Err(tree.fail(value, "InvalidConfig", reason));
+            }
+        };
+        side.clear();
+
+        for at in tree.items(value)? {
+            let at = tree.input(at)?;
+            let part = scalar(at.node).and_then(Part::named);
+
+            match part.filter(|part| !seen.contains(part)) {
+                Some(part) => {
+                    seen.push(part);
+                    side.push(part);
+                }
+                None => {
                     let names: Vec<_> = Part::ALL.iter().map(|(_, name)| *name).collect();
+                    let reason = format!(
+                        "a part of the status bar is one of {}, once",
+                        names.join(", ")
+                    );
 
-                    format!("a part of the border is one of {}, once", names.join(", "))
-                };
-
-                return Err(tree.fail(at, "InvalidConfig", &reason));
+                    return Err(tree.fail(at, "InvalidConfig", &reason));
+                }
             }
         }
     }
 
-    Ok(parts)
+    Ok(status)
 }

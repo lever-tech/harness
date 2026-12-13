@@ -572,10 +572,8 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
         ),
         (Vec::new(), format!("{spent}{} ─", rule(31))),
     ] {
-        let origin = Origin {
-            border: parts,
-            ..origin()
-        };
+        let mut origin = origin();
+        origin.status.right = parts;
         let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 50, 6).unwrap();
 
         app.open();
@@ -616,10 +614,8 @@ fn a_question_leaves_the_ways_out_and_up_open() {
 
 #[test]
 fn the_default_border_says_the_effort_the_profile_chose() {
-    let origin = Origin {
-        border: Part::unsaid(),
-        ..origin()
-    };
+    let mut origin = origin();
+    origin.status = lh_front::border::Status::default();
     let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 50, 6).unwrap();
     let head = |effort| {
         let glance = Glance {
@@ -642,13 +638,13 @@ fn the_default_border_says_the_effort_the_profile_chose() {
     app.handle(head(Some(Effort::Max)), 0);
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.ends_with("fake max ─"), "{border}");
+    assert!(border.starts_with("─ root m max "), "{border}");
 
     // No effort was chosen: the border says no more than the profile.
     app.handle(head(None), 0);
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.ends_with("fake ─"), "{border}");
+    assert!(border.starts_with("─ root m "), "{border}");
     assert!(!border.contains(" max"), "{border}");
 
     // What the session spent stands after its name, whatever the right
@@ -667,7 +663,7 @@ fn the_default_border_says_the_effort_the_profile_chose() {
     );
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.starts_with("─ root $1.50 "), "{border}");
+    assert!(border.starts_with("─ root m $1.50 "), "{border}");
 }
 
 #[test]

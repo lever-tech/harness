@@ -33,7 +33,14 @@ fn origin() -> Origin {
         shells: Vec::new(),
         auto: false,
         program: String::new(),
-        border: lh_front::border::Part::all(),
+        status: {
+            use lh_front::border::{Part::*, Status};
+
+            Status {
+                left: vec![Cost, Context, Agents, Asks, Running, Plan],
+                right: vec![Phase, Profile, Model, Effort, Cache, Zoom],
+            }
+        },
         started_unix_ms: 10 * DAY_MS,
         remote: false,
     }

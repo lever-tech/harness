@@ -41,7 +41,7 @@ use lh_core::{
     value::Load,
 };
 use lh_front::keys::{Key, MouseKind};
-use lh_front::{Line, border::Part, line::Style};
+use lh_front::{Line, border::Status, line::Style};
 use lh_session::{
     approvals::{Approvals, relative_child},
     history::Called,
@@ -255,9 +255,8 @@ pub struct Origin {
     /// What the program calls itself, with its version: shown with its
     /// mark at the top of a conversation. Empty, neither is.
     pub program: String,
-    /// What the border of the draft says of the session at its right, in
-    /// this order.
-    pub border: Vec<Part>,
+    /// What each side of the status bar says, in its order.
+    pub status: Status,
     /// The time, in milliseconds since 1970, at which the clock `handle`
     /// and `screen` are given read 0.
     pub started_unix_ms: u64,

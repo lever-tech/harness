@@ -83,36 +83,30 @@ fn the_border_gives_way_in_the_order_it_says_things() {
 
     // What the session spent, how full its context is and how many agents
     // work come after where the person is; at its right, what it runs on.
-    let spent = "─ root $1.50 42k/1M 1 agent at work ";
+    let spent = "─ root $1.50 4% 1 agent at work ";
 
     assert_eq!(
         border(&mut app, 80),
-        format!("{spent}{} fake max ─", rule(33))
+        format!("{spent}{} fake max ─", rule(37))
     );
 
     // The counts give way first, then the context, then the cost: what the
     // session runs on is the last to go.
     assert_eq!(
         border(&mut app, 50),
-        format!("{spent}{} fake max ─", rule(3))
+        format!("{spent}{} fake max ─", rule(7))
     );
     assert_eq!(
         border(&mut app, 40),
-        format!("─ root $1.50 42k/1M {} fake max ─", rule(9))
+        format!("root $1.50 4% 1 agent at work {} fake max", rule(1))
     );
     assert_eq!(
         border(&mut app, 30),
-        format!("root $1.50 42k/1M {} fake max", rule(3))
-    );
-
-    // The cost fits in the columns left exactly.
-    assert_eq!(
-        border(&mut app, 29),
-        format!("root $1.50 42k/1M {} fake max", rule(2))
+        format!("─ root $1.50 4% {} fake max ─", rule(3))
     );
     assert_eq!(
         border(&mut app, 24),
-        format!("root $1.50 {} fake max", rule(4))
+        format!("root $1.50 4% {} fake max", rule(1))
     );
 
     // The effort goes before the profile, and the identity is cut last.
@@ -144,11 +138,11 @@ fn the_border_gives_way_in_the_order_it_says_things() {
 
     assert_eq!(
         border(&mut app, 80),
-        format!("{spent}{} fake max {answers} ─", rule(8))
+        format!("{spent}{} fake max {answers} ─", rule(12))
     );
     assert_eq!(
         border(&mut app, 96),
-        format!("{spent}{} fake max {answers} ─", rule(24))
+        format!("{spent}{} fake max {answers} ─", rule(28))
     );
 
     // Too little for both: what it runs on gives way, the answers stay.
@@ -249,7 +243,7 @@ fn an_estimate_stands_beside_the_exact_sum_and_says_so() {
     // The provider's own sum first, and the estimate never folded into it
     // without the word that it is one.
     let line = border(&mut app, 100);
-    assert!(line.contains("$0.25 · est. $0.42 "), "{line}");
+    assert!(line.contains(" ~$0.67 "), "{line}");
 }
 
 #[test]
@@ -299,7 +293,7 @@ fn a_question_put_off_keeps_the_cost_and_the_context() {
 
     let line = border(&mut app, 80);
     assert!(
-        line.starts_with("─ root $1.50 42k/1M 1 agent at work "),
+        line.starts_with("─ root $1.50 4% 1 agent at work "),
         "{line}"
     );
     assert!(line.contains("approval deferred"), "{line}");
@@ -348,7 +342,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     known(&mut app, vec![gauge(paid("root", 1.2), 42_400, 200_000)], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("42k/200k "), "{line}");
+    assert!(line.contains("21% "), "{line}");
 
     // A profile switch writes a frame: what the old model was asked is no
     // longer what this one is.
@@ -386,7 +380,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     );
 
     let line = border(&mut app, 100);
-    assert!(line.contains("41k/200k "), "{line}");
+    assert!(line.contains("20% "), "{line}");
 }
 
 #[test]
@@ -471,5 +465,5 @@ fn the_compaction_gauge_uses_both_numbers_from_the_brief() {
     );
 
     let line = border(&mut app, 100);
-    assert!(line.contains("80k/160k "), "{line}");
+    assert!(line.contains("50% "), "{line}");
 }

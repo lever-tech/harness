@@ -17,7 +17,7 @@ use crate::{
     page::{self, Key, lines::Lines},
     roster,
 };
-use lh_core::usage::{Billing, UsageTotal, money_parts};
+use lh_core::usage::{Billing, UsageTotal, money_short};
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     protocol::Up,
@@ -539,20 +539,12 @@ impl App {
     }
 
     /// The left badge: `identity`, then what `pieces` holds that `room`
-    /// columns take whole, then what a plan has left where any room is still
-    /// going spare. A reading is the last thing said and the first given up:
-    /// no count, and no frame, is ever spent on it.
-    pub(super) fn left(
-        &self,
-        identity: Line,
-        waiting: usize,
-        room: usize,
-        plan: Option<(Style, String)>,
-    ) -> Line {
+    /// columns take whole, in order, up to the first that does not fit.
+    pub(super) fn left(&self, identity: Line, pieces: Vec<(Style, String)>, room: usize) -> Line {
         let mut line = identity;
         let mut room = room.saturating_sub(columns(&line.text()));
 
-        for (style, text) in self.pieces(waiting) {
+        for (style, text) in pieces {
             let width = columns(&text);
 
             if width > room {
@@ -561,23 +553,14 @@ impl App {
             room -= width;
             line = line.and(style, text);
         }
-        if let Some((style, text)) = plan
-            && columns(&text) <= room
-        {
-            line = line.and(style, text);
-        }
 
         line
     }
 
-    /// What the left says after the identity, each whole: what the session
-    /// and the agents beneath it have cost once any of them had a price,
-    /// how full the context is against auto-compaction, how many
-    /// agents of this session run, and how many other sessions need the
-    /// person or run. What is zero is not said. A piece ends in the space
-    /// that separates it from the next: a style and that space say where one
-    /// begins, so no cell is spent on a mark between them.
-    fn pieces(&self, waiting: usize) -> Vec<(Style, String)> {
+    /// What the session and the agents beneath it have cost once any of them
+    /// had a price, how many agents of this session run, and how many other
+    /// sessions run.
+    pub(super) fn tally(&self) -> Tally {
         let session = &self.view.session;
         let beneath = format!("{session}/");
         let own = self.briefs.get(session);
@@ -601,26 +584,19 @@ impl App {
             spend.add(&self.view.mirror.glance.usage);
         }
 
-        let mut said = Vec::new();
-        if let Some(money) = spend.said() {
-            said.push((Style::Muted, format!("{money} ")));
+        Tally {
+            money: spend.said(),
+            agents,
+            running,
         }
-        if let Some(context) = crate::context(&self.view.mirror) {
-            said.push((Style::Muted, format!("{context} ")));
-        }
-        if agents > 0 {
-            let agents = page::count(agents, "agent");
-
-            said.push((Style::Muted, format!("{agents} at work ")));
-        }
-        if waiting > 0 {
-            said.push((Style::Ask, format!("{waiting} waiting ")));
-        }
-        if running > 0 {
-            said.push((Style::Muted, format!("{running} running ")));
-        }
-        said
     }
+}
+
+/// What the tree of the shown session has spent and runs, and what else runs.
+pub(super) struct Tally {
+    pub(super) money: Option<String>,
+    pub(super) agents: usize,
+    pub(super) running: usize,
 }
 
 /// What a tree of sessions has spent, each under its own billing: a plan's
@@ -646,9 +622,10 @@ impl Spend {
         self.unknown += usage.unknown;
     }
 
-    /// The money in parts, or nothing when nothing in the tree had a price.
+    /// The money as one figure, `~` where any of it is estimated, or nothing
+    /// when nothing in the tree had a price.
     fn said(&self) -> Option<String> {
-        money_parts(
+        money_short(
             self.exact,
             self.estimated,
             self.exact_count,

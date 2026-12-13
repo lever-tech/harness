@@ -244,15 +244,17 @@ pub fn gauge(used: u64, threshold: u64) -> String {
     format!("{}/{}", tokens(used), token_window(threshold))
 }
 
-/// How full the context is. A ratio needs both numbers from the owner's
-/// runtime gauge; before an owner reports it, the last provider count can
-/// still stand on its own.
+/// How full the context is, as a share of where it compacts. A share needs
+/// both numbers from the owner's runtime gauge; before an owner reports it,
+/// the last provider count can still stand on its own.
 pub fn context(mirror: &Mirror) -> Option<String> {
     let runtime = &mirror.runtime;
     if let Some(used) = runtime.context_used
-        && let Some(threshold) = runtime.context_tokens
+        && let Some(threshold) = runtime.context_tokens.filter(|tokens| *tokens > 0)
     {
-        return Some(gauge(used, threshold));
+        let percent = u128::from(used) * 100 / u128::from(threshold);
+
+        return Some(format!("{percent}%"));
     }
 
     let usage = mirror.glance.measured?;

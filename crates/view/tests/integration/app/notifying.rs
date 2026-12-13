@@ -78,7 +78,7 @@ fn first_sight_of_a_session_never_notifies() {
         )
         .is_empty()
     );
-    assert!(text(&mut app).contains("3 waiting"));
+    assert!(text(&mut app).contains("3 asks"));
 }
 
 /// A focused screen uses its border, both by default and after focus returns.
@@ -87,13 +87,13 @@ fn focused_transitions_update_the_border_without_notifying() {
     let mut app = following();
     assert!(known(&mut app, vec![brief("other", 1)], 0).is_empty());
     assert!(known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 1).is_empty());
-    assert!(text(&mut app).contains("1 waiting"));
+    assert!(text(&mut app).contains("1 asks"));
 
     app.handle(Occurrence::Focused(false), 2);
     assert!(known(&mut app, vec![brief("other", 1)], 2).is_empty());
     app.handle(Occurrence::Focused(true), 3);
     assert!(known(&mut app, vec![done(brief("other", 1), 4)], 3).is_empty());
-    assert!(text(&mut app).contains("1 waiting"));
+    assert!(text(&mut app).contains("1 asks"));
 }
 
 /// Already needing the person is not another arrival, even when the kind of need changes.

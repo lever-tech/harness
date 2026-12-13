@@ -29,7 +29,7 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
   server, a policy. What kind it is comes from the field that uses it, never from where it sits.
 - An **entry** is a record with a path: `models/strong`, `profiles/home`.
 - A root key is one lh reads (`default`, `profiles`, `models`, `providers`, `policies`, `shells`,
-  `servers`, `theme`, `themes`, `border`, `notify`, `zoom`, `keys`), a file an include brings in, or a
+  `servers`, `theme`, `themes`, `status`, `notify`, `zoom`, `keys`), a file an include brings in, or a
   namespace of entries, as `servers: {slack: ...}` served by `mcp: [servers/slack]`, or the map an
   anchor's fields wait in to be taken with `<<`. `lh config check` refuses a key that is neither,
   and one that holds a value where entries belong: a `profile:` for `profiles:` would otherwise

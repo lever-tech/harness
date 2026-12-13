@@ -801,13 +801,13 @@ fn a_drag_across_a_border_of_two_items_copies_them_a_space_apart() {
     assert!(
         app.screen(0).lines[usize::from(row)]
             .text()
-            .contains("root 48k/200k"),
+            .contains("root 24%"),
         "the border says both"
     );
 
     let copied = copy_of(drag(&mut app, (0, row), (40, row), 0)).expect("a copy");
 
-    assert_eq!(copied, "root 48k/200k", "the two items, one space apart");
+    assert_eq!(copied, "root 24%", "the two items, one space apart");
     assert!(!copied.contains('─'), "{copied:?}");
 }
 

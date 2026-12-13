@@ -1167,10 +1167,8 @@ fn the_border_says_a_deferred_change_it_shows_and_no_notice_repeats_it() {
     use lh_session::protocol::Runtime;
 
     // A border of the model alone has no part that says the effort.
-    let origin = Origin {
-        border: vec![Part::Model],
-        ..origin()
-    };
+    let mut origin = origin();
+    origin.status.right = vec![Part::Phase, Part::Model];
     let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 80, 18).unwrap();
     app.open();
     app.handle(
@@ -2139,7 +2137,7 @@ fn border_shows_settings_pending_for_unshown_staged_changes() {
 
     // 4. Custom border omitting Profile/Effort surfaces "settings pending" for staged profile/effort.
     let mut custom_origin = origin();
-    custom_origin.border = vec![Part::Model];
+    custom_origin.status.right = vec![Part::Model];
     let mut custom = App::new(
         "root".into(),
         ME.into(),

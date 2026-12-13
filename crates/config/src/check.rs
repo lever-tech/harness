@@ -147,7 +147,7 @@ pub fn check(
     if let Err(error) = crate::theme::theme(tree) {
         record(error);
     }
-    if let Err(error) = crate::border::border(tree) {
+    if let Err(error) = crate::border::status(tree) {
         record(error);
     }
     if let Err(error) = crate::notify::notify(tree) {

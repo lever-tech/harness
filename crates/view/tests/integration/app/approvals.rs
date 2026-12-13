@@ -292,11 +292,7 @@ fn descendant_approvals_are_not_double_counted_in_title_border_or_next_waiting_j
     );
     let screen = app.screen(0);
     assert!(screen.title.starts_with("(1) "), "{}", screen.title);
-    assert!(
-        border(&mut app).contains("1 waiting"),
-        "{}",
-        border(&mut app)
-    );
+    assert!(border(&mut app).contains("1 asks"), "{}", border(&mut app));
 
     // Defer `root/a` again so Composer bindings work, then jump to `other`.
     press(&mut app, Key::new(Code::Esc));

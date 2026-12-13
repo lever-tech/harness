@@ -2662,7 +2662,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         catchup: Vec::new(),
     };
     let meta = |answer: Value| answer["state"]["meta"].as_str().unwrap().to_owned();
-    let line = "dev · claude-opus · high · $0.42 · 12k/200k";
+    let line = "dev · claude-opus · high · $0.42 · 6%";
     let plan = " · 5h 37%";
 
     // Without the page's wall clock there is no telling the cache's warmth.
@@ -2749,7 +2749,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     let compacted = page.down(&event(SESSION, compact_head));
     assert_eq!(
         meta(compacted),
-        "dev · claude-opus · high · 12k/200k · compacting next"
+        "dev · claude-opus · high · 6% · compacting next"
     );
 }
 
@@ -4634,7 +4634,7 @@ fn the_zoom_and_how_full_the_context_is_are_said_apart_from_the_line() {
     let answer = gauge(&mut page, Some(12_000), Some(200_000));
     assert_eq!(answer["state"]["context_percent"], json!(6));
     assert_eq!(
-        answer["state"]["context"], "12k/200k",
+        answer["state"]["context"], "6%",
         "the bar's numbers, in the terminal's words"
     );
 
@@ -6041,17 +6041,14 @@ fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
     let none = answered(None);
 
     assert!(none["state"].get("limits").is_none(), "{none}");
-    assert_eq!(none["state"]["meta"], "dev · m · 12k/200k");
+    assert_eq!(none["state"]["meta"], "dev · m · 6%");
 
     // A reading: the words a border says, in the palette's own word.
     let quiet = answered(reading(0.37, None));
 
     assert_eq!(quiet["state"]["limits"]["text"], "5h 37% · 7d 12%");
     assert_eq!(quiet["state"]["limits"]["level"], "muted");
-    assert_eq!(
-        quiet["state"]["meta"],
-        "dev · m · 12k/200k · 5h 37% · 7d 12%"
-    );
+    assert_eq!(quiet["state"]["meta"], "dev · m · 6% · 5h 37% · 7d 12%");
 
     let loud = answered(reading(0.96, None));
 
@@ -6074,7 +6071,7 @@ fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
     }));
 
     assert!(stale["state"].get("limits").is_none(), "{stale}");
-    assert_eq!(stale["state"]["meta"], "dev · m · 12k/200k");
+    assert_eq!(stale["state"]["meta"], "dev · m · 6%");
 }
 
 #[test]
@@ -6125,7 +6122,7 @@ fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
     let later = sight(&mut page, 31_000.0, 1_030_000);
 
     assert!(later["state"].get("limits").is_none(), "{later}");
-    assert_eq!(later["state"]["meta"], "dev · m · 12k/200k");
+    assert_eq!(later["state"]["meta"], "dev · m · 6%");
 
     // A reading whose windows name no reset has no instant to look again at.
     let quiet = sight(&mut page, 32_000.0, 1_031_000);
@@ -6169,7 +6166,7 @@ fn an_idle_page_looks_again_when_the_cache_word_changes() {
     // No plan is read here, and the page is still told when to look again: a
     // miss says why, and lh's countdown for it runs out at an instant nothing
     // of the owner's will announce.
-    assert_eq!(headed["state"]["meta"], "dev · m · 12k/200k · miss");
+    assert_eq!(headed["state"]["meta"], "dev · m · 6% · miss");
     assert_eq!(headed["state"]["due"], 1_000 + 43 * 60_000);
 
     // Nothing arrives: the page only looks again, and the word has turned.
@@ -6178,7 +6175,7 @@ fn an_idle_page_looks_again_when_the_cache_word_changes() {
         "wall_ms": 100_000_000 + 43 * 60_000}),
     );
 
-    assert_eq!(later["state"]["meta"], "dev · m · 12k/200k · stale $0.34");
+    assert_eq!(later["state"]["meta"], "dev · m · 6% · stale $0.34");
     assert!(later["state"].get("due").is_none(), "{later}");
 
     // A countdown names its next minute, so the words keep step with the
@@ -6208,7 +6205,7 @@ fn an_idle_page_looks_again_when_the_cache_word_changes() {
         },
     ));
 
-    assert_eq!(counted["state"]["meta"], "dev · m · 12k/200k · warm 43m");
+    assert_eq!(counted["state"]["meta"], "dev · m · 6% · warm 43m");
     assert_eq!(counted["state"]["due"], 1_000 + 60_000);
 }
 
