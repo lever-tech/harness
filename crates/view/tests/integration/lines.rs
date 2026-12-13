@@ -2117,7 +2117,7 @@ fn a_header_whose_work_goes_shines_and_the_light_moves() {
             .head(&Key::Thinking, 40, true)
     };
 
-    let (start, half, whole) = (at(0), at(500), at(2_400));
+    let (start, half, whole) = (at(0), at(500), at(1_850));
     let row = &start[0];
 
     // The words of a shining header are the words of a settled one: the mark
@@ -2127,7 +2127,8 @@ fn a_header_whose_work_goes_shines_and_the_light_moves() {
     assert_eq!(columns(&row.text()), 13);
 
     // The light moves a cell a frame: ten cells in half a second, whatever
-    // the row is long, and a whole period brings it round to where it began.
+    // the row is long, and a whole period (its 13 cells and 24 more) brings
+    // it round to where it began.
     assert_eq!(styled_at(row, Style::ShineCore), [0]);
     assert_eq!(styled_at(&half[0], Style::ShineCore), [10]);
     assert_eq!(styled_at(&whole[0], Style::ShineCore), [0]);
