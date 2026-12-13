@@ -44,6 +44,19 @@ const SCROLLERS = 'pre, .table-scroll, .block-body-pre';
 
 let insetProbe = null;
 
+/** The width of one cell in `node`'s font, or 0 where it is not on the page. */
+function cellWidth(node) {
+  if (node === null || !node.isConnected) return 0;
+
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:absolute;visibility:hidden;width:1ch;height:0;';
+  node.append(probe);
+  const width = probe.getBoundingClientRect().width;
+  probe.remove();
+
+  return width;
+}
+
 /**
  * How far inside the viewport a touch starts before it is the page's rather
  * than the OS's own back-swipe: `max(24, env(safe-area-inset-left))`.
@@ -99,16 +112,18 @@ export function lightAt({ kind, writing, cut, at }) {
 }
 
 /**
- * Where a light that has let go of a front starts: the width the head was drawn
- * in, less the cell the crown stood on and the tile's own half, so that the
- * crown of the sweep is on the last of the words rather than past them, and the
- * hand-over goes on from the front instead of from a place of the tile's own.
- * The plain tile is the start of a light that never held a front.
+ * The clock of the one light a row holds, from the width the head was drawn in
+ * and the width of a cell: a period is the row's cells and 24 more, a cell a
+ * frame of 50 ms. A light that let go of a front starts with its crown on the
+ * last of the words, which is a delay back into the period; one that never
+ * held a front comes in from the left. A row not measured yet takes 48 cells.
  */
-export function shineFrom(width) {
-  return typeof width === 'number' && width > 0
-    ? `calc(${Math.round(width)}px - 25ch)`
-    : '-48ch';
+export function shineClock(width, ch, held) {
+  const cells = typeof width === 'number' && width > 0 && ch > 0 ? width / ch : 24;
+  const time = Math.round((cells + 24) * 50);
+  const delay = held ? Math.round((Math.max(cells, 1) + 23) * 50) : 0;
+
+  return { time: `${time}ms`, delay: `${-delay}ms` };
 }
 
 /**
@@ -1307,10 +1322,14 @@ export class TranscriptView {
       at: entry.light,
     });
 
-    // The light lets go of the front it was held at: the sweep goes on from
-    // the cell the crown stood on, which is the width the head was drawn in.
-    if (entry.light === 'front' && light === 'sweep') {
-      entry.li.style.setProperty('--shine-from', shineFrom(entry.cutWidth));
+    // The row's light comes round in its own width. One that lets go of the
+    // front it was held at goes on from the cell the crown stood on, which is
+    // the width the head was drawn in.
+    if (light === 'sweep' && entry.light !== 'sweep') {
+      const clock = shineClock(entry.cutWidth, cellWidth(entry.summaryText), entry.light === 'front');
+
+      entry.li.style.setProperty('--shine-time', clock.time);
+      entry.li.style.setProperty('--shine-delay', clock.delay);
     }
 
     entry.light = light;
