@@ -1022,6 +1022,21 @@ impl Machine {
     }
 
     /// Interrupts the current step and delivers queued prompts immediately.
+    /// A steer's stage has wound down and its prompt still waits.
+    fn steered(&self) -> bool {
+        self.interrupt == Interrupt::Steer && !self.state.queue().is_empty()
+    }
+
+    /// The steer is spent: the waiting prompt goes, and the turn works
+    /// again rather than stopping.
+    fn steer_on(&mut self, now: Now) -> Result<()> {
+        self.interrupt = Interrupt::None;
+        if let Some(ledger) = &mut self.ledger {
+            ledger.resumed(now.at);
+        }
+        self.step(now)
+    }
+
     /// Does nothing if the queue is already empty or an interrupt is active.
     fn steer(&mut self, now: Now) -> Result<()> {
         if self.state.queue().is_empty() || self.interrupt != Interrupt::None {
