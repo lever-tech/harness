@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 // where a light stands needs one.
 globalThis.matchMedia = () => ({ matches: false });
 
-const { lightAt, shineFrom } = await import('../site/views/transcript.mjs');
+const { lightAt, shineClock } = await import('../site/views/transcript.mjs');
 
 test('a thought whose words are still being written holds the light at the front', () => {
   assert.equal(lightAt({ kind: 'thought', writing: true, cut: false, at: null }), 'front');
@@ -42,15 +42,14 @@ test('a light lets go of the front once the words are whole, and never goes back
   assert.equal(lightAt({ kind: 'thought', writing: true, cut: false, at: 'sweep' }), 'sweep');
 });
 
-test('a sweep that let go of a front starts under the last cell of the words', () => {
-  // The tile is 48ch and its crown stands at its middle, 24ch in: a light that
-  // begins a tile's half and one cell before the width the head was drawn in
-  // has its crown on the last of the words, and goes on from there at a cell a
-  // frame.
-  assert.equal(shineFrom(320), 'calc(320px - 25ch)');
+test('a row holds one light, and its period is its own width and a gap', () => {
+  // Forty cells of 8px: the crown crosses them and 24 more at 50 ms a cell.
+  assert.deepEqual(shineClock(320, 8, false), { time: '3200ms', delay: '0ms' });
 
-  // A light that never held a front starts a tile before the row, and comes in
-  // from the left of it.
-  assert.equal(shineFrom(null), '-48ch');
-  assert.equal(shineFrom(0), '-48ch');
+  // A light that let go of a front starts with its crown on the last of the
+  // words: the 24 cells before the row and 39 on it are already behind it.
+  assert.deepEqual(shineClock(320, 8, true), { time: '3200ms', delay: '-3150ms' });
+
+  // A row not measured yet takes 48 cells.
+  assert.deepEqual(shineClock(null, 0, false), { time: '2400ms', delay: '0ms' });
 });

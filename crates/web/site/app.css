@@ -384,10 +384,10 @@ summary > .head { user-select: text; }
 .block:is([data-kind="call"], [data-kind="agent"])[data-motion] > details > summary .head { --shine-base: var(--lv-body); }
 
 /* The light is drawn through the words it crosses, in cells: a crown one cell
-   wide, an edge two either side of it, and forty-eight cells between one
-   light and the next. Sized in `ch` rather than in percent, so a long row
-   holds more lights and not a faster one: it is the size in the words the
-   light crosses, and a size in the words is a size the row cannot stretch. */
+   wide and an edge two either side of it. Sized in `ch` rather than in
+   percent, so a long row takes longer to cross and is not crossed faster: it
+   is the size in the words the light crosses, and a size in the words is a
+   size the row cannot stretch. */
 [data-motion] > details > summary .head {
   background-repeat: repeat-x;
   -webkit-background-clip: text;
@@ -395,22 +395,24 @@ summary > .head { user-select: text; }
   color: transparent;
 }
 
-/* Sweeping: the train moves a tile in a period, which is one cell a frame
-   and 2.4 s for a light to come round to a cell again — the clock the
-   terminal moves at. It starts where the crown of a light that let go of a
-   front stood, `--shine-from`: the cell the crown was on is the tile's middle
-   at the start, so the hand-over goes on from the last of the words. A light
-   that never held a front starts a tile before the row, and comes in from the
-   left. */
+/* Sweeping: one light on the row, a cell a frame. The tile is 48ch with its
+   crown at the middle and is not repeated: the row's own base colour shows
+   where the tile is not. The tile goes from where its crown is 24ch before the
+   row to where it is on the row's end, so a period is the row's cells and 24
+   more, the clock the terminal moves at. `--shine-time` is that period and
+   `--shine-delay` puts a light that let go of a front on the cell its crown
+   stood on; both are set from the width the row was measured at. */
 @keyframes shine {
-  from { background-position: var(--shine-from, -48ch) 0; }
-  to { background-position: calc(var(--shine-from, -48ch) + 48ch) 0; }
+  from { background-position: -48ch 0; }
+  to { background-position: calc(100% + 24ch) 0; }
 }
 
 [data-motion="sweep"] > details > summary .head {
+  background-color: var(--shine-base);
   background-image: linear-gradient(90deg, var(--shine-base) 0 21.5ch, var(--lv-ink) 24ch, var(--shine-base) 26.5ch 48ch);
   background-size: 48ch 100%;
-  animation: shine 2.4s linear infinite;
+  background-repeat: no-repeat;
+  animation: shine var(--shine-time, 2.4s) linear var(--shine-delay, 0s) infinite;
 }
 
 /* Held at the front: the words are still being written and the row holds all

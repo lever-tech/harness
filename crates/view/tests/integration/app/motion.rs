@@ -264,15 +264,16 @@ fn a_header_that_waits_on_a_child_shines_like_any_other() {
 /// every frame, and a row too short for that only for the frames it is lit.
 #[test]
 fn a_light_wakes_only_the_frames_it_is_on_the_row_for() {
-    // Two words: lit for seven frames of each spacing of forty-eight, and no
-    // wake for the forty-one it rests.
+    // Two words: lit for the frames the light is on them, and no wake for the
+    // rest of a period that is the row's cells and 24 more, so the light comes
+    // round twice in 2.4 s.
     let mut short = going("ls");
     let (wakes, painted) = waking(&mut short, 0, 2_400);
 
     assert_eq!(wakes, painted, "every wake paints something else");
     assert_eq!(
-        wakes, 3,
-        "the crown on either word, the frame it leaves them, and the one it comes back on"
+        wakes, 5,
+        "the crown on either word and the frame it leaves them, twice"
     );
 
     // A row long enough to hold a whole light is crossed on every frame.
@@ -317,11 +318,14 @@ fn a_thought_whose_first_line_ends_lets_the_light_go_from_where_it_stood() {
     );
 
     // That cell is the last of the row's words, so the light goes on past
-    // them and comes round to the same cell a whole period later: the row is
-    // no wider than what it says.
+    // them and comes round to the same cell a whole period later, the row's
+    // cells and 24 more.
     assert_eq!(crowned_at(&mut app, 2_450, "thinking"), None);
+    // The light crosses the head's words, which start two cells into the
+    // row `said` reads, so its period is two cells shorter than the row's.
+    let period = (cells as u64 - 2 + 24) * 50;
     assert_eq!(
-        crowned_at(&mut app, 4_800, "thinking"),
+        crowned_at(&mut app, 2_400 + period, "thinking"),
         Some(front),
         "one period on"
     );
