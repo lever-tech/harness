@@ -1,53 +1,118 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="696" height="588" viewBox="0 0 696 588" role="img" aria-label="Lever Harness TUI">
-  <style>
-    text {
-      font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 15px;
-      font-weight: 400;
-      font-variant-ligatures: none;
-    }
-    .bold   { fill: #f5f5f5; font-weight: 700; }
-    .paper  { fill: #f5f5f5; font-weight: 400; }
-    .text   { fill: #dcdcdc; }
-    .cmd    { fill: #b0b0b0; }
-    .code   { fill: #6ec6d4; }
-    .muted  { fill: #7a7a7a; }
-    .dim    { fill: #606060; }
-    .rule   { stroke: #2c2c2c; stroke-width: 1; shape-rendering: crispEdges; }
-  </style>
-
-  <!-- Pitch-black terminal canvas with subtle hairline frame -->
-  <rect x="0.5" y="0.5" width="695" height="587" fill="#000000" stroke="#1e1e1e" stroke-width="1"/>
-
-  <!-- User prompt full-width paper band -->
-  <rect x="1" y="106" width="694" height="26" fill="#161616"/>
-
-  <!-- Half-block lever mark (pixel-locked to glyph grid) -->
-  <g shape-rendering="crispEdges">
-    <rect x="78" y="31" width="9" height="11" fill="#f5f5f5"/><rect x="87" y="20" width="9" height="22" fill="#f5f5f5"/><rect x="132" y="31" width="9" height="11" fill="#f5f5f5"/><rect x="141" y="20" width="9" height="22" fill="#f5f5f5"/><rect x="60" y="53" width="9" height="11" fill="#f5f5f5"/><rect x="69" y="42" width="9" height="22" fill="#f5f5f5"/><rect x="78" y="42" width="9" height="22" fill="#f5f5f5"/><rect x="87" y="42" width="9" height="22" fill="#f5f5f5"/><rect x="114" y="53" width="9" height="11" fill="#f5f5f5"/><rect x="123" y="42" width="9" height="22" fill="#f5f5f5"/><rect x="132" y="42" width="9" height="22" fill="#f5f5f5"/><rect x="141" y="42" width="9" height="22" fill="#f5f5f5"/><rect x="42" y="75" width="9" height="11" fill="#f5f5f5"/><rect x="51" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="60" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="69" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="78" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="87" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="96" y="75" width="9" height="11" fill="#f5f5f5"/><rect x="105" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="114" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="123" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="132" y="64" width="9" height="22" fill="#f5f5f5"/><rect x="141" y="64" width="9" height="22" fill="#f5f5f5"/>
-  </g>
-
-  <!-- Fold chevrons and call tree connectors -->
-  <polygon points="25.0,160.5 32.0,160.5 28.5,165.3" fill="#666666"/>
-  
-  <line x1="28.5" y1="175" x2="28.5" y2="206.5" stroke="#3a3a3a" stroke-width="1" shape-rendering="crispEdges"/>
-  <line x1="28.5" y1="184.5" x2="34" y2="184.5" stroke="#3a3a3a" stroke-width="1" shape-rendering="crispEdges"/>
-  <line x1="28.5" y1="206.5" x2="34" y2="206.5" stroke="#3a3a3a" stroke-width="1" shape-rendering="crispEdges"/>
-  <polygon points="26.5,489.0 31.3,492.5 26.5,496.0" fill="#666666"/>
-
-  <!-- Table dividers -->
-  <line class="rule" x1="24" y1="317.5" x2="636" y2="317.5"/>
-  <line class="rule" x1="244.5" y1="286" x2="244.5" y2="391"/>
-  <line class="rule" x1="316.5" y1="286" x2="316.5" y2="391"/>
-
-  <!-- Composer status border rules -->
-  <line class="rule" x1="24" y1="536.5" x2="33" y2="536.5"/>
-  <line class="rule" x1="330" y1="536.5" x2="519" y2="536.5"/>
-  <line class="rule" x1="663" y1="536.5" x2="672" y2="536.5"/>
-
-  <!-- Transcript and status text -->
-  <text x="168" y="36" xml:space="preserve"><tspan class="bold">lever harness</tspan><tspan class="muted"> v0.1.0</tspan></text><text x="168" y="58" xml:space="preserve"><tspan class="muted">shell: cwd=~/lever/harness</tspan></text><text x="168" y="80" xml:space="preserve"><tspan class="muted">mcp: github, linear</tspan></text><text x="24" y="124" xml:space="preserve"><tspan class="paper">find every provider timeout and check none exceeds retry budget</tspan></text><text x="42" y="168" xml:space="preserve"><tspan class="muted">2 calls</tspan></text><text x="42" y="190" xml:space="preserve"><tspan class="cmd">rg -n "TIMEOUT|BUDGET|CONNECT" crates/</tspan><tspan class="code"> → "hits"</tspan><tspan class="dim"> · 14ms</tspan></text><text x="42" y="212" xml:space="preserve"><tspan class="cmd">awk -F: '{print $1, $3}'</tspan><tspan class="code"> &lt; "hits"</tspan><tspan class="dim"> · 6ms</tspan></text><text x="24" y="256" xml:space="preserve"><tspan class="text">All transport and retry bounds stay strictly ordered:</tspan></text><text x="33" y="300" xml:space="preserve"><tspan class="bold">constant</tspan></text><text x="258" y="300" xml:space="preserve"><tspan class="bold">value</tspan></text><text x="330" y="300" xml:space="preserve"><tspan class="bold">location</tspan></text><text x="33" y="344" xml:space="preserve"><tspan class="code">CONNECT</tspan></text><text x="258" y="344" xml:space="preserve"><tspan class="text">  15s</tspan></text><text x="330" y="344" xml:space="preserve"><tspan class="muted">crates/host/src/http/stream.rs:28</tspan></text><text x="33" y="366" xml:space="preserve"><tspan class="code">IDLE_TIMEOUT_S</tspan></text><text x="258" y="366" xml:space="preserve"><tspan class="text"> 300s</tspan></text><text x="330" y="366" xml:space="preserve"><tspan class="muted">crates/config/src/settings.rs:35</tspan></text><text x="33" y="388" xml:space="preserve"><tspan class="code">RETRY_BUDGET_S_LIMIT</tspan></text><text x="258" y="388" xml:space="preserve"><tspan class="text">1800s</tspan></text><text x="330" y="388" xml:space="preserve"><tspan class="muted">crates/config/src/settings.rs:61</tspan></text><text x="24" y="432" xml:space="preserve"><tspan class="code">RETRY_BUDGET_S_DEFAULT</tspan><tspan class="text"> matches </tspan><tspan class="code">IDLE_TIMEOUT_S</tspan><tspan class="text"> (</tspan><tspan class="code">300s</tspan><tspan class="text">), so a stalled</tspan></text><text x="24" y="454" xml:space="preserve"><tspan class="text">stream spends the default budget without exceeding it.</tspan></text><text x="42" y="498" xml:space="preserve"><tspan class="dim">3.4s · 14:22 · $0.008 · dec 94 tok/s</tspan></text><text x="42" y="542" xml:space="preserve"><tspan class="text">harness</tspan><tspan class="muted"> opus-4-6 high 4% $0.008</tspan></text><text x="528" y="542" xml:space="preserve"><tspan class="muted">12% 5h · 8% 7d</tspan></text>
-
-  <!-- Idle block cursor in composer -->
-  <rect x="24" y="551" width="9" height="15" fill="#d9d9d9" shape-rendering="crispEdges"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="612" height="604.5" viewBox="0 0 612 604.5" role="img" aria-label="Lever Harness TUI">
+<style>
+text {
+font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+font-size: 15px;
+font-variant-ligatures: none;
+}
+.b { font-weight: 700; }
+.i { font-style: italic; }
+.u { text-decoration: underline; }
+.d { opacity: 0.55; }
+</style>
+  <rect width="612" height="604.5" fill="#000000"/>
+  <rect x="54" y="29.25" width="9" height="9.75" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="63" y="19.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="108" y="29.25" width="9" height="9.75" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="117" y="19.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <text x="144" y="33.7" class="b" fill="#ffffff" xml:space="preserve">lever harness</text>
+  <text x="261" y="33.7" fill="#666666" xml:space="preserve"> v0.0.0+1088.07003960</text>
+  <rect x="36" y="48.75" width="9" height="9.75" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="45" y="39" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="54" y="39" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="63" y="39" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="90" y="48.75" width="9" height="9.75" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="99" y="39" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="108" y="39" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="117" y="39" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <text x="144" y="53.2" fill="#666666" xml:space="preserve">shell: cwd=~/lever/harness</text>
+  <rect x="18" y="68.25" width="9" height="9.75" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="27" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="36" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="45" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="54" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="63" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="72" y="68.25" width="9" height="9.75" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="81" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="90" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="99" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="108" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <rect x="117" y="58.5" width="9" height="19.5" fill="#ffffff" shape-rendering="crispEdges"/>
+  <text x="144" y="72.7" fill="#666666" xml:space="preserve">mcp: github, linear</text>
+  <rect x="0" y="97.5" width="612" height="19.5" fill="#303030" shape-rendering="crispEdges"/>
+  <text x="0" y="111.7" fill="#dddddd" xml:space="preserve">check every provider timeout against the retry budget</text>
+  <text x="0" y="150.7" fill="#666666" xml:space="preserve">▸ </text>
+  <text x="18" y="150.7" fill="#666666" xml:space="preserve">2 calls</text>
+  <text x="0" y="189.7" fill="#ffffff" xml:space="preserve">All transport and retry bounds stay strictly ordered:</text>
+  <text x="0" y="228.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="9" y="228.7" class="b" fill="#ffffff" xml:space="preserve">constant</text>
+  <text x="81" y="228.7" fill="#666666" xml:space="preserve">             </text>
+  <text x="198" y="228.7" fill="#666666" xml:space="preserve">│</text>
+  <text x="207" y="228.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="216" y="228.7" class="b" fill="#ffffff" xml:space="preserve">value</text>
+  <text x="261" y="228.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="270" y="228.7" fill="#666666" xml:space="preserve">│</text>
+  <text x="279" y="228.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="288" y="228.7" class="b" fill="#ffffff" xml:space="preserve">location</text>
+  <text x="360" y="228.7" fill="#666666" xml:space="preserve">                   </text>
+  <text x="0" y="248.2" fill="#666666" xml:space="preserve">──────────────────────┼───────┼────────────────────────────</text>
+  <text x="0" y="267.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="9" y="267.7" fill="#77aacc" xml:space="preserve">CONNECT</text>
+  <text x="72" y="267.7" fill="#666666" xml:space="preserve">              </text>
+  <text x="198" y="267.7" fill="#666666" xml:space="preserve">│</text>
+  <text x="207" y="267.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="216" y="267.7" fill="#ffffff" xml:space="preserve">15s</text>
+  <text x="243" y="267.7" fill="#666666" xml:space="preserve">   </text>
+  <text x="270" y="267.7" fill="#666666" xml:space="preserve">│</text>
+  <text x="279" y="267.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="288" y="267.7" fill="#ffffff" xml:space="preserve">host/src/http/stream.rs:28</text>
+  <text x="522" y="267.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="0" y="287.2" fill="#666666" xml:space="preserve">──────────────────────┼───────┼────────────────────────────</text>
+  <text x="0" y="306.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="9" y="306.7" fill="#77aacc" xml:space="preserve">IDLE_TIMEOUT_S</text>
+  <text x="135" y="306.7" fill="#666666" xml:space="preserve">       </text>
+  <text x="198" y="306.7" fill="#666666" xml:space="preserve">│</text>
+  <text x="207" y="306.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="216" y="306.7" fill="#ffffff" xml:space="preserve">300s</text>
+  <text x="252" y="306.7" fill="#666666" xml:space="preserve">  </text>
+  <text x="270" y="306.7" fill="#666666" xml:space="preserve">│</text>
+  <text x="279" y="306.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="288" y="306.7" fill="#ffffff" xml:space="preserve">config/src/settings.rs:35</text>
+  <text x="513" y="306.7" fill="#666666" xml:space="preserve">  </text>
+  <text x="0" y="326.2" fill="#666666" xml:space="preserve">──────────────────────┼───────┼────────────────────────────</text>
+  <text x="0" y="345.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="9" y="345.7" fill="#77aacc" xml:space="preserve">RETRY_BUDGET_S_LIMIT</text>
+  <text x="189" y="345.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="198" y="345.7" fill="#666666" xml:space="preserve">│</text>
+  <text x="207" y="345.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="216" y="345.7" fill="#ffffff" xml:space="preserve">1800s</text>
+  <text x="261" y="345.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="270" y="345.7" fill="#666666" xml:space="preserve">│</text>
+  <text x="279" y="345.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="288" y="345.7" fill="#ffffff" xml:space="preserve">config/src/settings.rs:61</text>
+  <text x="513" y="345.7" fill="#666666" xml:space="preserve">  </text>
+  <text x="0" y="384.7" fill="#77aacc" xml:space="preserve">RETRY_BUDGET_S_DEFAULT</text>
+  <text x="198" y="384.7" fill="#ffffff" xml:space="preserve"> matches </text>
+  <text x="279" y="384.7" fill="#77aacc" xml:space="preserve">IDLE_TIMEOUT_S</text>
+  <text x="405" y="384.7" fill="#ffffff" xml:space="preserve"> (</text>
+  <text x="423" y="384.7" fill="#77aacc" xml:space="preserve">300s</text>
+  <text x="459" y="384.7" fill="#ffffff" xml:space="preserve">), so a stalled</text>
+  <text x="0" y="404.2" fill="#ffffff" xml:space="preserve">stream spends the default budget without exceeding it.</text>
+  <text x="0" y="443.2" fill="#666666" xml:space="preserve">▸ </text>
+  <text x="18" y="443.2" fill="#666666" xml:space="preserve">5s · 14:22 · 6.4k tok</text>
+  <text x="0" y="579.7" fill="#666666" xml:space="preserve">─ </text>
+  <text x="18" y="579.7" fill="#666666" xml:space="preserve">k7m2x9</text>
+  <text x="72" y="579.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="81" y="579.7" fill="#666666" xml:space="preserve">qwen-35b</text>
+  <text x="153" y="579.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="162" y="579.7" fill="#666666" xml:space="preserve">high</text>
+  <text x="198" y="579.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="207" y="579.7" fill="#666666" xml:space="preserve">2%</text>
+  <text x="225" y="579.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="234" y="579.7" fill="#666666" xml:space="preserve">───────────────</text>
+  <text x="369" y="579.7" fill="#666666" xml:space="preserve">───────────────</text>
+  <text x="504" y="579.7" fill="#666666" xml:space="preserve"> </text>
+  <text x="513" y="579.7" fill="#666666" xml:space="preserve">1 running</text>
+  <text x="594" y="579.7" fill="#666666" xml:space="preserve"> ─</text>
+  <rect x="0" y="586" width="9" height="17.5" fill="#ffffff" shape-rendering="crispEdges"/>
 </svg>
