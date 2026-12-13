@@ -6,27 +6,19 @@ _A lean, fast, customizable agent harness_
 
 ## Features
 
-- One daemon holds your sessions. Attach from the terminal, browser, or desktop app at the same time.
-- Three tool kinds: shells (local or remote), MCP servers, and sub-agents.
+- One daemon holds your sessions. Attach from the terminal, browser, desktop or mobile apps at the same time.
+- Three tool kinds: pluggable shells (local or remote), MCP servers, and sub-agents.
 - Tool calls chain through `store` and `load`, so large outputs skip the model context.
-- Four provider wires: OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini Interactions.[^dialects]
-- One YAML config (`~/.config/lh/config.yaml`). Bad keys fail at the line they broke.
 - Per-command policies and scoped file mounts control what a model can read or run.
-- Manual ships in the binary: `lh --man` and `lh config help`.
+- 71k lines of runtime code, 55 crates, zero async runtime. No Node, Electron, or embedded script VM.
+- Append-only session logs with recorded effect boundaries. Branch, rewind, edit, or compact any turn without losing history.
+- Steer a running turn mid-stream, queue follow-ups, and approve or deny tool calls from any attached client.
+- `lh serve` ships the WASM web UI inside the binary and pairs phones over QR or deep link. No cloud relay.
+- Four direct provider wires (OpenAI Responses, Chat Completions, Anthropic Messages, Gemini Interactions) and native stdio/HTTP MCP with OAuth PKCE.
+- Closed-schema YAML config with explicit `include`s, line-exact errors, and `lh config check`. No hidden inheritance.
+- Live cost, prompt-cache diagnostics, compaction headroom, and provider rate limits in the status line and `/cost`.
 
-## Quick Start
-
-```sh
-mkdir -p ~/.config/lh
-nix run github:lever-tech/harness -- config default > ~/.config/lh/config.yaml
-nix run github:lever-tech/harness
-```
-
-Or build with Cargo:
-
-```sh
-cargo install --path crates/lh
-```
+<img src="assets/trust-surface.svg" alt="Lines of code you trust to run each harness" width="100%">
 
 ## Documentation
 
@@ -37,5 +29,3 @@ cargo install --path crates/lh
 ## License
 
 MIT OR Apache-2.0. See [LICENSE-MIT](./LICENSE-MIT) and [LICENSE-APACHE](./LICENSE-APACHE).
-
-[^dialects]: Auto-detects ChatGPT, Gemini, and OpenCode dialects from the endpoint.

@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="430" viewBox="0 0 880 430" role="img" aria-label="Lines of code you trust when running each agent harness: runtime source plus dependencies">
+  <defs>
+    <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="#18181b"/>
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#52525b" stroke-width="2"/>
+    </pattern>
+    <pattern id="hatch-lh" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="#27272a"/>
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#a1a1aa" stroke-width="2"/>
+    </pattern>
+  </defs>
+  <style>
+    .bg { fill: #000000; }
+    .title { font: 600 15px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #ffffff; letter-spacing: 0.01em; }
+    .sub { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #a1a1aa; }
+    .axis { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #71717a; }
+    .grid { stroke: #1f1f23; stroke-width: 1; }
+    .baseline { stroke: #3f3f46; stroke-width: 1; }
+    .val { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #d4d4d8; text-anchor: middle; }
+    .val-lh { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #ffffff; text-anchor: middle; }
+    .name { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #d4d4d8; text-anchor: middle; }
+    .name-lh { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #ffffff; text-anchor: middle; }
+    .meta { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #71717a; text-anchor: middle; }
+    .meta-lh { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #ffffff; text-anchor: middle; }
+    .legend { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #a1a1aa; }
+    .foot { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #52525b; }
+  </style>
+  <rect class="bg" width="880" height="430"/>
+  <text class="title" x="62" y="34">Code you trust to run each harness</text>
+  <text class="sub" x="62" y="52">Lines of shipped runtime code + resolved dependencies (linear scale)</text>
+  <rect x="610" y="23" width="12" height="12" fill="#ffffff"/>
+  <text class="legend" x="628" y="33">Harness source</text>
+  <rect x="746" y="23" width="12" height="12" fill="url(#hatch)" stroke="#71717a" stroke-width="1"/>
+  <text class="legend" x="764" y="33">Dependencies</text>
+  <line class="baseline" x1="62" y1="312.0" x2="846" y2="312.0"/>
+  <text class="axis" x="52" y="315.5" text-anchor="end">0</text>
+  <line class="grid" x1="62" y1="256.0" x2="846" y2="256.0"/>
+  <text class="axis" x="52" y="259.5" text-anchor="end">5M</text>
+  <line class="grid" x1="62" y1="200.0" x2="846" y2="200.0"/>
+  <text class="axis" x="52" y="203.5" text-anchor="end">10M</text>
+  <line class="grid" x1="62" y1="144.0" x2="846" y2="144.0"/>
+  <text class="axis" x="52" y="147.5" text-anchor="end">15M</text>
+  <line class="grid" x1="62" y1="88.0" x2="846" y2="88.0"/>
+  <text class="axis" x="52" y="91.5" text-anchor="end">20M</text>
+  <text class="axis" x="52" y="351" text-anchor="end">source</text>
+  <text class="axis" x="52" y="366" text-anchor="end">vs lh</text>
+  <rect x="84.0" y="306.1" width="54" height="3.9" fill="url(#hatch-lh)" stroke="#e4e4e7" stroke-width="1"/>
+  <rect x="84.0" y="310.0" width="54" height="2.0" fill="#ffffff"/>
+  <rect x="85.0" y="285.1" width="52" height="16" fill="#000000"/>
+  <text class="val-lh" x="111.0" y="298.1">531k</text>
+  <text class="name-lh" x="111.0" y="333">lh</text>
+  <text class="meta-lh" x="111.0" y="351">71k</text>
+  <text class="meta-lh" x="111.0" y="366">1×</text>
+  <rect x="182.0" y="268.0" width="54" height="42.0" fill="url(#hatch)" stroke="#52525b" stroke-width="1"/>
+  <rect x="182.0" y="310.0" width="54" height="2.0" fill="#ffffff"/>
+  <rect x="183.0" y="247.0" width="52" height="16" fill="#000000"/>
+  <text class="val" x="209.0" y="260.0">3.92M</text>
+  <text class="name" x="209.0" y="333">crush</text>
+  <text class="meta" x="209.0" y="351">115k</text>
+  <text class="meta" x="209.0" y="366">7.4×</text>
+  <rect x="280.0" y="267.5" width="54" height="41.7" fill="url(#hatch)" stroke="#52525b" stroke-width="1"/>
+  <rect x="280.0" y="309.3" width="54" height="2.7" fill="#ffffff"/>
+  <rect x="281.0" y="246.5" width="52" height="16" fill="#000000"/>
+  <text class="val" x="307.0" y="259.5">3.97M</text>
+  <text class="name" x="307.0" y="333">pi</text>
+  <text class="meta" x="307.0" y="351">245k</text>
+  <text class="meta" x="307.0" y="366">7.5×</text>
+  <rect x="378.0" y="252.2" width="54" height="47.6" fill="url(#hatch)" stroke="#52525b" stroke-width="1"/>
+  <rect x="378.0" y="299.8" width="54" height="12.2" fill="#ffffff"/>
+  <rect x="379.0" y="231.2" width="52" height="16" fill="#000000"/>
+  <text class="val" x="405.0" y="244.2">5.34M</text>
+  <text class="name" x="405.0" y="333">opencode</text>
+  <text class="meta" x="405.0" y="351">1.09M</text>
+  <text class="meta" x="405.0" y="366">10.1×</text>
+  <rect x="476.0" y="229.2" width="54" height="51.4" fill="url(#hatch)" stroke="#52525b" stroke-width="1"/>
+  <rect x="476.0" y="280.6" width="54" height="31.4" fill="#ffffff"/>
+  <rect x="477.0" y="208.2" width="52" height="16" fill="#000000"/>
+  <text class="val" x="503.0" y="221.2">7.39M</text>
+  <text class="name" x="503.0" y="333">qwen-code</text>
+  <text class="meta" x="503.0" y="351">2.81M</text>
+  <text class="meta" x="503.0" y="366">13.9×</text>
+  <rect x="574.0" y="210.5" width="54" height="94.5" fill="url(#hatch)" stroke="#52525b" stroke-width="1"/>
+  <rect x="574.0" y="305.0" width="54" height="7.0" fill="#ffffff"/>
+  <rect x="575.0" y="189.5" width="52" height="16" fill="#000000"/>
+  <text class="val" x="601.0" y="202.5">9.06M</text>
+  <text class="name" x="601.0" y="333">cline</text>
+  <text class="meta" x="601.0" y="351">621k</text>
+  <text class="meta" x="601.0" y="366">17.1×</text>
+  <rect x="672.0" y="191.3" width="54" height="118.1" fill="url(#hatch)" stroke="#52525b" stroke-width="1"/>
+  <rect x="672.0" y="309.4" width="54" height="2.6" fill="#ffffff"/>
+  <rect x="673.0" y="170.3" width="52" height="16" fill="#000000"/>
+  <text class="val" x="699.0" y="183.3">10.8M</text>
+  <text class="name" x="699.0" y="333">goose</text>
+  <text class="meta" x="699.0" y="351">232k</text>
+  <text class="meta" x="699.0" y="366">20.3×</text>
+  <rect x="770.0" y="100.3" width="54" height="200.5" fill="url(#hatch)" stroke="#52525b" stroke-width="1"/>
+  <rect x="770.0" y="300.9" width="54" height="11.1" fill="#ffffff"/>
+  <rect x="771.0" y="79.3" width="52" height="16" fill="#000000"/>
+  <text class="val" x="797.0" y="92.3">18.9M</text>
+  <text class="name" x="797.0" y="333">codex</text>
+  <text class="meta" x="797.0" y="351">994k</text>
+  <text class="meta" x="797.0" y="366">35.6×</text>
+  <text class="foot" x="62" y="408">Measured with tokei (code lines only, tests/docs excluded) + resolved prod dependencies on x86_64-linux.</text>
+</svg>
