@@ -1,0 +1,75 @@
+#!/bin/sh
+# Build the Android app and run it: on the phone adb sees, or, with none, on an
+# emulator this script boots (headless unless LH_EMULATOR_WINDOW is set). Run it
+# inside `nix develop .#android`, from anywhere in the repository.
+#
+#   scripts/android-run            debug build for the device's ABI, installed
+#                                  and started
+#   scripts/android-run release    the release APKs for every ABI, built only
+#
+# What it leaves: the APK under desktop/src-tauri/gen/android/app/build, the
+# emulator's AVD under $ANDROID_AVD_HOME (default ~/.android/avd, as named
+# `lh`), and the emulator itself running, for the next run to reuse.
+set -eu
+
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+app="$root/desktop/src-tauri"
+avd=lh
+package=tech.lever.harness
+
+: "${ANDROID_HOME:?run inside nix develop .#android}"
+
+if [ "${1:-}" = release ]; then
+    cd "$app"
+    exec cargo tauri android build
+fi
+
+# A device, or the emulator: the one already running, or one booted for this.
+device=$(adb devices | awk 'NR > 1 && $2 == "device" { print $1; exit }')
+
+if [ -z "$device" ]; then
+    image="system-images;android-37.0;google_apis;x86_64"
+
+    if ! avdmanager list avd -c | grep -qx "$avd"; then
+        echo no | avdmanager create avd -n "$avd" -k "$image" -d pixel_7 >/dev/null
+    fi
+
+    window=-no-window
+    [ -n "${LH_EMULATOR_WINDOW:-}" ] && window=
+
+    # shellcheck disable=SC2086 # `window` is one flag or none.
+    nohup emulator -avd "$avd" $window -no-audio -no-boot-anim \
+        -gpu swiftshader_indirect -no-snapshot-save >/dev/null 2>&1 &
+
+    adb wait-for-device
+
+    # Booting is bounded: an emulator that has not finished in three minutes
+    # is not going to, and saying so beats waiting on it.
+    tries=0
+    until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 90 ]; then
+            echo "android-run: the emulator did not finish booting in 180 s" >&2
+            exit 1
+        fi
+        sleep 2
+    done
+
+    device=$(adb devices | awk 'NR > 1 && $2 == "device" { print $1; exit }')
+fi
+
+# The ABI the device runs, as `cargo tauri` names its targets.
+case $(adb -s "$device" shell getprop ro.product.cpu.abi | tr -d '\r') in
+    arm64-v8a) target=aarch64 ;;
+    armeabi-v7a) target=armv7 ;;
+    x86_64) target=x86_64 ;;
+    x86) target=i686 ;;
+    *) echo "android-run: no target for this device's ABI" >&2; exit 1 ;;
+esac
+
+cd "$app"
+cargo tauri android build --debug --target "$target" --apk
+
+adb -s "$device" install -r gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+adb -s "$device" shell am start -n "$package/.MainActivity" >/dev/null
+echo "android-run: started on $device"

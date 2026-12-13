@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The page's grounds (tokens.css, lv-ground): dark and light. -->
+    <color name="ic_launcher_background">#FF000000</color>
+    <color name="ground_dark">#FF000000</color>
+    <color name="ground_light">#FFFFFFFF</color>
+</resources>

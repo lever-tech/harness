@@ -1,21 +1,98 @@
 //! The one window: the page `lh serve` hands out, carried in the app, talking
-//! to a server of the person's — their own, or one this app starts on this
-//! machine and ends with the window. A window, a page, a deep link, and the
-//! person's ricing — nothing else, and no capability: the page fetches its own
-//! server with the platform's `fetch`, and no command of the shell's reaches
-//! it.
+//! to a server of the person's. A window, a page, a deep link — nothing else,
+//! and no capability: the page fetches its own server with the platform's
+//! `fetch`, and no command of the shell's reaches it.
+//!
+//! One crate for every platform. A desk adds the person's ricing
+//! (`desktop.json`) and a `lh serve` of this machine's when the ricing names no
+//! server; a phone has neither — no file a person edits and no `lh` to start —
+//! so its page opens on the server it paired with last, or asks for one.
+#[cfg(desktop)]
 mod config;
+#[cfg(desktop)]
 mod server;
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::collections::HashMap;
 
-use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
 
-fn main() {
+/// The app, on whatever it was built for: `main.rs` on a desk, and the
+/// platform's own entry on a phone.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    #[cfg(desktop)]
+    desk();
+
+    #[cfg(mobile)]
+    phone();
+}
+
+/// A phone's app: one window over the whole screen, the page the app carries,
+/// and the pairing links it is handed.
+#[cfg(mobile)]
+fn phone() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_deep_link::init())
+        .setup(|app| {
+            let window = WebviewWindowBuilder::new(app, "main", page(None)).build()?;
+
+            links(app, &window);
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("the window");
+}
+
+/// Hands the pairing links the app is opened with to the page: the one that
+/// started it, and every one after while it runs.
+fn links(app: &tauri::App, window: &tauri::WebviewWindow) {
+    // A link that started the app came before anything listened for it.
+    if let Ok(Some(started)) = app.deep_link().get_current() {
+        follow(window, &started);
+    }
+
+    let handle = app.handle().clone();
+
+    app.deep_link().on_open_url(move |event| {
+        if let Some(window) = handle.get_webview_window("main") {
+            follow(&window, &event.urls());
+        }
+    });
+}
+
+/// Opens the page a pairing link asks for. The last link wins: two in a row
+/// are one person changing their mind about which server.
+///
+/// The page is the app's own bundle, whose address the platform fixes, so it
+/// is named here rather than asked of the webview: on Android that question
+/// waits on the thread a link is delivered on, and the wait ends in a panic.
+fn follow(window: &tauri::WebviewWindow, urls: &[Url]) {
+    let Ok(here) = Url::parse(BUNDLE) else {
+        return;
+    };
+
+    if let Some(page) = urls.iter().rev().find_map(|link| page_url(&here, link)) {
+        let _ = window.navigate(page);
+    }
+}
+
+/// The page the app carries, at the origin each platform loads a bundle from
+/// (`http::APP` on the server's side).
+#[cfg(any(windows, target_os = "android"))]
+const BUNDLE: &str = "http://tauri.localhost/index.html";
+#[cfg(not(any(windows, target_os = "android")))]
+const BUNDLE: &str = "tauri://localhost/index.html";
+
+/// A desk's app: the person's ricing, the window it describes, and the server
+/// it names or the one this app starts.
+#[cfg(desktop)]
+fn desk() {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use tauri::RunEvent;
+
     let ricing = config::Config::load();
 
     // The server this window opens on: the person's, when their ricing names
@@ -71,20 +148,7 @@ fn main() {
             // which one this build has.
             eprintln!("app url: {}", window.url()?);
 
-            let handle = app.handle().clone();
-
-            app.deep_link().on_open_url(move |event| {
-                let Some(window) = handle.get_webview_window("main") else {
-                    return;
-                };
-                // The last link wins: two in a row are one person changing
-                // their mind about which server.
-                for link in event.urls() {
-                    if let Some(page) = page_url(&window.url().expect("a page"), &link) {
-                        let _ = window.navigate(page);
-                    }
-                }
-            });
+            links(app, &window);
 
             Ok(())
         })
@@ -119,7 +183,7 @@ fn main() {
 /// window with no error in it. One dpi says "the default", a CSS pixel per
 /// device pixel; a session that does set an `Xft.dpi` keeps it, and its font
 /// scaling with it.
-#[cfg(target_os = "linux")]
+#[cfg(all(desktop, target_os = "linux"))]
 fn resolution() {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
@@ -132,7 +196,7 @@ fn resolution() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(desktop, not(target_os = "linux")))]
 fn resolution() {}
 
 /// The page the window opens: the app's own bundle, and the server this app

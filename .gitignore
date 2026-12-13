@@ -21,3 +21,11 @@ __pycache__/
 /desktop/dist/
 /desktop/src-tauri/target/
 /desktop/src-tauri/gen/schemas/
+# What Gradle and `cargo tauri android` write into the Android project on every
+# build; the project's own files are tracked.
+/desktop/src-tauri/gen/android/app/build/
+/desktop/src-tauri/gen/android/buildSrc/build/
+/desktop/src-tauri/gen/android/.gradle/
+/desktop/src-tauri/gen/android/app/src/main/java/tech/lever/harness/generated/
+/desktop/src-tauri/gen/android/app/src/main/jniLibs/
+/desktop/src-tauri/gen/android/app/src/main/assets/

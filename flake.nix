@@ -2,8 +2,13 @@
   description = "Lever Harness — Rust development environment";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/31ecbaca1bdefa45dffc409f0250bd8039ea0010";
+  # The Android shell's Rust only: nixpkgs builds `rustc` for the host, and an
+  # app for a phone needs the standard library for the phone's targets too.
+  # Nothing else of the flake reads it.
+  inputs.rust-overlay.url = "github:oxalica/rust-overlay";
+  inputs.rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
 
-  outputs = { self, nixpkgs, ... }:
+  outputs = { self, nixpkgs, rust-overlay, ... }:
     let
       systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAll = nixpkgs.lib.genAttrs systems;
@@ -132,6 +137,55 @@
               export LD_LIBRARY_PATH="${lib.makeLibraryPath gui}:''${LD_LIBRARY_PATH:-}"
             '';
           };
+        } // lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-darwin") {
+          # The same app for Android: `nix develop .#android`, then
+          # `cargo tauri android build` in `desktop/` (`desktop/README.md`).
+          # The SDK is Google's and unfree, and its licence is accepted here,
+          # for this shell alone. The emulator and its image are what
+          # `scripts/android-run` boots to see the app without a phone.
+          android =
+            let
+              mobile = import nixpkgs {
+                inherit system;
+                overlays = [ rust-overlay.overlays.default ];
+                config = { allowUnfree = true; android_sdk.accept_license = true; };
+              };
+              # The toolchain `rust-toolchain.toml` pins, with the phones'
+              # targets beside the host's and the browser's.
+              rust = mobile.rust-bin.stable."1.99.0".default.override {
+                targets = [
+                  "aarch64-linux-android" "armv7-linux-androideabi"
+                  "i686-linux-android" "x86_64-linux-android"
+                  "wasm32-unknown-unknown"
+                ];
+              };
+              sdk = (mobile.androidenv.composeAndroidPackages {
+                # The app compiles against 37, the Tauri library it links
+                # against 36.
+                platformVersions = [ "36" "37.0" ];
+                # The Android Gradle plugin builds with its own default
+                # (36.0.0), and `aapt2` is the newer one's: the store is no
+                # place Gradle can install either into.
+                buildToolsVersions = [ "36.0.0" "37.0.0" ];
+                includeNDK = true;
+                ndkVersions = [ "29.0.14206865" ];
+                includeEmulator = true;
+                includeSystemImages = true;
+                systemImageTypes = [ "google_apis" ];
+                abiVersions = [ "x86_64" ];
+              }).androidsdk;
+              home = "${sdk}/libexec/android-sdk";
+            in
+            mobile.mkShell {
+              packages = [ rust mobile.cargo-tauri mobile.jdk17 mobile.lld sdk ];
+              ANDROID_HOME = home;
+              ANDROID_SDK_ROOT = home;
+              NDK_HOME = "${home}/ndk/29.0.14206865";
+              JAVA_HOME = mobile.jdk17.home;
+              # Gradle's own `aapt2` is a glibc binary NixOS cannot start: the
+              # SDK's, built for this system, stands in for it.
+              GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${home}/build-tools/37.0.0/aapt2";
+            };
         });
 
       # `nix build` and `nix profile install` take the binary; `nix run` runs

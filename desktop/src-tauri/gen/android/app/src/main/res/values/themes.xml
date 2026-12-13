@@ -1,0 +1,10 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- The window is the page's ground before the page has drawn, so the app
+         opens on the colour it will be: white here, black in values-night.
+         The bars are the page's to draw under (`enableEdgeToEdge`). -->
+    <style name="Theme.lever_harness_desktop" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/ground_light</item>
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/ground_light</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@drawable/splash_mark_dark</item>
+    </style>
+</resources>

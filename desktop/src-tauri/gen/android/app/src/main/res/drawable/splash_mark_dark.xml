@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The lever mark, as the page draws it (`index.html`), centred in the
+     adaptive icon's safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FF111111" android:pathData="M50,44h4v4h-4zM74,44h4v4h-4zM46,48h8v4h-8zM70,48h8v4h-8zM42,52h12v4h-12zM66,52h12v4h-12zM38,56h16v4h-16zM62,56h16v4h-16zM34,60h20v4h-20zM58,60h20v4h-20zM30,64h48v4h-48z" />
+</vector>
