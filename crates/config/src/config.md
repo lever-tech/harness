@@ -306,20 +306,20 @@ stderr is captured and bounded, and reaches no surface at all: not the
 border, not the model. It runs no earlier than a request: loading, checking
 and showing a configuration run no command.
 
-Both the border of the terminal client and the header of the web page say
-what the last reading was, after the counts they say of the session:
+The status bar of the terminal client and the header of the web page say
+what the last reading was. In the terminal it is the `plan` part, which the
+default `status` puts at the right after the other sessions waiting and
+running:
 
 ```text
-─ root · $1.50 · 124k/1M · 5h 37% · 7d 12% ───── claude · max ─
+─ root thinking claude max 12% $1.50 ───── 1 asks 2 running 5h 37% 7d 12% ─
 ```
 
 A window at four fifths of its limit or more is said in the color of a
-question, and at nineteen twentieths or more in the color of a fault. It is
-what the border gives up first: a reading stands after every count the border
-says of the session, and where the columns do not hold both, the reading goes
-and the counts stay, with the frame of the border as it was. A reading is
-kept by the daemon for the session's provider and is dropped where it is not
-the provider the session runs at any more.
+question, and at nineteen twentieths or more in the color of a fault. A part
+is said whole or not at all, and the right is placed before the left. A
+reading is kept by the daemon for the session's provider and is dropped where
+it is not the provider the session runs at any more.
 
 Where nothing is known, nothing is said: no `limits` in the file, no reading
 yet, a command that failed or printed what is not that JSON, a header that is

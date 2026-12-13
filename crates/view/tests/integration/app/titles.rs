@@ -113,7 +113,7 @@ fn the_title_and_border_share_the_count_of_other_sessions_needing_the_person() {
         screen
             .lines
             .iter()
-            .any(|line| line.text().contains("2 waiting"))
+            .any(|line| line.text().contains("2 asks"))
     );
 
     known(&mut app, vec![brief("other", 1), brief("ended", 1)], 1);

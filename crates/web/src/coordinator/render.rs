@@ -501,7 +501,7 @@ impl Coordinator {
             lh_view::profile_status(mirror),
             Some(glance.model.clone()).filter(|model| !model.is_empty()),
             lh_view::effort_status(mirror),
-            glance.usage.money(),
+            glance.usage.money_short(),
             lh_view::context(mirror),
             self.wall_ms
                 .and_then(|now| lh_view::cache_warmth(mirror, now)),

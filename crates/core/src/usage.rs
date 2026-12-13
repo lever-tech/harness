@@ -591,6 +591,21 @@ impl UsageTotal {
             self.unknown,
         )
     }
+    /// The money so far as one figure, `~` where any of it is estimated:
+    /// what a status bar says, where `money` says it in parts.
+    pub fn money_short(&self) -> Option<String> {
+        if self.billing == Billing::Plan {
+            return None;
+        }
+
+        money_short(
+            self.cost_usd,
+            self.estimated_usd,
+            self.reported + self.included,
+            self.estimated,
+            self.unknown,
+        )
+    }
     /// The exact spend as a bare number, for a template that formats one: a
     /// plan has none at all, and neither has a session nothing priced.
     pub fn cost_number(&self) -> Option<f64> {
@@ -626,6 +641,32 @@ pub fn money_parts(
         // Parts of one spend, not a sum: the classes never add up.
         false => Some(parts.join(" · ")),
     }
+}
+
+/// A spend as one figure: the exact sum and the estimate together, `~`
+/// before it where any of it is estimated or unpriced. Nothing when nothing
+/// had a price.
+pub fn money_short(
+    cost_usd: f64,
+    estimated_usd: f64,
+    exact: u64,
+    estimated: u64,
+    unknown: u64,
+) -> Option<String> {
+    if exact + estimated == 0 {
+        return None;
+    }
+    let mut total = 0.0;
+
+    if exact > 0 {
+        total += cost_usd;
+    }
+    if estimated > 0 {
+        total += estimated_usd;
+    }
+    let rough = if estimated + unknown > 0 { "~" } else { "" };
+
+    Some(format!("{rough}{}", dollars(total)))
 }
 
 /// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`), and below

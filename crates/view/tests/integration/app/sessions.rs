@@ -393,16 +393,16 @@ fn the_next_session_that_needs_the_person_is_one_key_away() {
         ],
         0,
     );
-    assert!(text(&mut app).contains("root 2 waiting 1 running"));
+    assert!(text(&mut app).contains("2 asks 1 running"));
 
     assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("asks")]);
     assert_eq!(press(&mut app, waiting(Way::On)), [subscribe("ended")]);
 
     // Around the end of the list, and back the other way.
     assert!(press(&mut app, waiting(Way::On)).is_empty());
-    assert!(text(&mut app).contains("asks 1 waiting"));
+    assert!(text(&mut app).contains("asks 1 asks"));
     assert!(press(&mut app, waiting(Way::Back)).is_empty());
-    assert!(text(&mut app).contains("ended 1 waiting"));
+    assert!(text(&mut app).contains("ended 1 asks"));
 }
 
 #[test]

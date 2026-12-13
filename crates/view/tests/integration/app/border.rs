@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 
 /// The glyphs of `row` that no word or number carries: what a border spends
 /// on saying where one thing ends and the next begins. A value names its own
-/// notation in `$1.24` and `48k/200k`, so that is no such glyph.
+/// notation in `$1.24` and `24%`, so that is no such glyph.
 fn glyphs(row: &str) -> BTreeSet<char> {
     row.chars()
         .filter(|ch| !ch.is_alphanumeric() && !ch.is_whitespace() && !"$./".contains(*ch))
@@ -208,7 +208,7 @@ fn a_notice_takes_the_right_of_the_border_and_no_piece_of_the_left() {
         0,
     );
     let at_rest = edge(&mut app);
-    let piece = "48k/200k";
+    let piece = "24%";
     let at = at_rest.find(piece).expect(&at_rest);
 
     assert!(at_rest.starts_with("─ root $1.24 "), "{at_rest:?}");
@@ -372,18 +372,18 @@ fn window(used: f64, reset_ms: Option<u64>) -> lh_core::limits::Window {
 fn a_border_with_no_reading_is_the_border_it_was() {
     for (width, row) in [
         (24, "root $1.24 ──── fake max"),
-        (40, "─ root $1.24 48k/200k ─────── fake max ─"),
+        (40, "─ root $1.24 24% ──────────── fake max ─"),
         (
             60,
-            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
+            "root $1.24 24% 1 agent at work 1 asks 1 running ─── fake max",
         ),
         (
             80,
-            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────── fake max ─",
+            "─ root $1.24 24% 1 agent at work 1 asks 1 running ─────────────────── fake max ─",
         ),
         (
             120,
-            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────────────────────────────────────────────── fake max ─",
+            "─ root $1.24 24% 1 agent at work 1 asks 1 running ─────────────────────────────────────────────────────────── fake max ─",
         ),
     ] {
         let mut app = spent();
@@ -427,28 +427,28 @@ fn a_reading_costs_no_count_and_flips_no_frame() {
     for (width, without, with) in [
         (
             40,
-            "─ root $1.24 48k/200k ─────── fake max ─",
-            "─ root $1.24 48k/200k ─────── fake max ─",
+            "─ root $1.24 24% ──────────── fake max ─",
+            "─ root $1.24 24% ──────────── fake max ─",
         ),
         (
             48,
-            "root $1.24 48k/200k 1 agent at work ─── fake max",
-            "root $1.24 48k/200k 1 agent at work ─── fake max",
+            "root $1.24 24% 1 agent at work 1 asks ─ fake max",
+            "root $1.24 24% 1 agent at work 1 asks ─ fake max",
         ),
         (
             52,
-            "─ root $1.24 48k/200k 1 agent at work ─── fake max ─",
-            "─ root $1.24 48k/200k 1 agent at work ─── fake max ─",
+            "─ root $1.24 24% 1 agent at work 1 asks ─ fake max ─",
+            "─ root $1.24 24% 1 agent at work 1 asks ─ fake max ─",
         ),
         (
             60,
-            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
-            "─ root $1.24 48k/200k 1 agent at work 1 waiting ─ fake max ─",
+            "root $1.24 24% 1 agent at work 1 asks 1 running ─── fake max",
+            "root $1.24 24% 1 agent at work 1 asks 1 running ─── fake max",
         ),
         (
             80,
-            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running ─────────── fake max ─",
-            "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 5h 37% ──── fake max ─",
+            "─ root $1.24 24% 1 agent at work 1 asks 1 running ─────────────────── fake max ─",
+            "─ root $1.24 24% 1 agent at work 1 asks 1 running 5h 37% ──────────── fake max ─",
         ),
     ] {
         assert_eq!(row_at(width, None), without, "at {width}");
@@ -458,7 +458,7 @@ fn a_reading_costs_no_count_and_flips_no_frame() {
         // does not fit, the row is the one it was.
         let bare = row_at(width, None);
         let read = row_at(width, Some(0.37));
-        for piece in ["root", "$1.24", "48k/200k", "fake max"] {
+        for piece in ["root", "$1.24", "24%", "fake max"] {
             assert_eq!(
                 read.contains(piece),
                 bare.contains(piece),
@@ -478,7 +478,7 @@ fn a_plan_reading_stands_after_the_counts_and_never_stale() {
     // Room for everything, so the reading stands after the counts.
     assert_eq!(
         row_at(80, Some(0.37)),
-        "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 5h 37% ──── fake max ─"
+        "─ root $1.24 24% 1 agent at work 1 asks 1 running 5h 37% ──────────── fake max ─"
     );
     // A window that reset is gone, and what is left of a reading still
     // stands: the second window has no reset to pass.
@@ -504,7 +504,7 @@ fn a_plan_reading_stands_after_the_counts_and_never_stale() {
 
     assert_eq!(
         edge(&mut app),
-        "─ root $1.24 48k/200k 1 agent at work 1 waiting 1 running 7d 12% ──── fake max ─"
+        "─ root $1.24 24% 1 agent at work 1 asks 1 running 7d 12% ──────────── fake max ─"
     );
 
     // Four fifths used is said in the voice of a question, and nineteen

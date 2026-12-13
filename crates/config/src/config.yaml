@@ -72,11 +72,12 @@ profiles:
 # A record holds what is written in it: nothing is inherited. To write shared
 # fields once, anchor a map and take its fields with `<<`:
 #   profiles: {base: &base {model: models/claude, rules: [instructions.md], policy: {shell: {'rm .*': ask}}}, claude: {<<: *base}}
-# What the border of the draft says of the session, at its right; at its left
-# it always names the session with what it and its agents have cost and how
-# full the model's context is. A part with nothing to say is left out;
-# `lh config help` lists them all.
-border: [profile, effort]
+# What the status bar under the draft says, each side in its order, after the
+# session's name: phase, model, effort, profile, context, cost, agents, asks,
+# running, plan, cache, zoom. A part with nothing to say is left out.
+status:
+  left: [phase, model, effort, context, cost, agents]
+  right: [asks, running, plan]
 # How the terminal client looks: a look per role. A look is a color, or
 # {fg, bg, bold, dim, italic, underline, reverse}; a color is `default`, a
 # name (red, bright-blue), a palette index 0 to 255, or '#rrggbb'. Remove a

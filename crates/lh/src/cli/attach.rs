@@ -173,7 +173,7 @@ pub(super) fn looks(invocation: &Invocation<'_>) -> Result<Looks> {
     match Config::looks(&config_path(invocation)?) {
         Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Looks {
             theme: Default::default(),
-            border: lh_front::border::Part::unsaid(),
+            status: lh_front::border::Status::default(),
             notify: true,
             keys: BTreeMap::new(),
             zoom: lh_front::zoom::Zoom::default(),
@@ -238,7 +238,7 @@ fn open(
         shells: super::shells(invocation)?,
         auto: invocation.has("auto"),
         program: format!("{} {}", lh_host::TITLE, lh_host::VERSION),
-        border: looks.border,
+        status: looks.status,
         started_unix_ms: clock.wall_ms(),
         remote: invocation.has("host"),
     };

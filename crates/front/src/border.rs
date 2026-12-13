@@ -1,31 +1,52 @@
-//! What the border of the draft says of a session at its right, part by
-//! part. The left is fixed: the session, what it and its agents have cost,
-//! and the context against the model's window.
+//! What the status bar under the draft says of a session, part by part. The
+//! session's name always opens the left; a file lists what follows it there
+//! and what stands at the right, before the slot that says what the next key
+//! does.
 
-/// One thing the right of the border says of the session.
+/// One thing the status bar says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
+    /// What the session is doing, or when it retries.
+    Phase,
+    Model,
+    /// The effort, when the session offers another to run at.
+    Effort,
+    /// The profile, when the owner lists another to choose.
+    Profile,
+    /// How full the context is, as a share of where it compacts.
+    Context,
+    /// What the session and its agents have cost, `~` where any of it is an
+    /// estimate.
+    Cost,
+    /// How many agents of this session are at work.
+    Agents,
+    /// How many other sessions wait on the person.
+    Asks,
+    /// How many other sessions run.
+    Running,
+    /// What the plan has left.
+    Plan,
+    /// For how long the provider still has the context.
+    Cache,
     /// How the history is shown, when not the level this client opens at.
     Zoom,
-    Profile,
-    Model,
-    /// The effort, when the person or the profile chose one.
-    Effort,
-    /// For how long the provider still has the context, what the last request
-    /// found of it, or that lh's countdown has run out and what the next
-    /// request costs for it.
-    Cache,
 }
 
 impl Part {
-    /// Every part by its name, in the order a file that names them all
-    /// has them.
-    pub const ALL: [(Self, &'static str); 5] = [
-        (Self::Zoom, "zoom"),
-        (Self::Profile, "profile"),
+    /// Every part by its name.
+    pub const ALL: [(Self, &'static str); 12] = [
+        (Self::Phase, "phase"),
         (Self::Model, "model"),
         (Self::Effort, "effort"),
+        (Self::Profile, "profile"),
+        (Self::Context, "context"),
+        (Self::Cost, "cost"),
+        (Self::Agents, "agents"),
+        (Self::Asks, "asks"),
+        (Self::Running, "running"),
+        (Self::Plan, "plan"),
         (Self::Cache, "cache"),
+        (Self::Zoom, "zoom"),
     ];
 
     pub fn named(name: &str) -> Option<Self> {
@@ -33,15 +54,29 @@ impl Part {
 
         found.map(|(part, _)| *part)
     }
+}
 
-    /// Every part, in the order of `ALL`.
-    pub fn all() -> Vec<Self> {
-        Self::ALL.iter().map(|(part, _)| *part).collect()
+/// What each side of the status bar says, in its order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub left: Vec<Part>,
+    pub right: Vec<Part>,
+}
+
+impl Default for Status {
+    /// This session on the left, the others and the plan on the right.
+    fn default() -> Self {
+        use Part::*;
+
+        Self {
+            left: vec![Phase, Model, Effort, Context, Cost, Agents],
+            right: vec![Asks, Running, Plan],
+        }
     }
+}
 
-    /// The parts of a file that says nothing: the profile and its effort,
-    /// since the model is what the profile names.
-    pub fn unsaid() -> Vec<Self> {
-        vec![Self::Profile, Self::Effort]
+impl Status {
+    pub fn has(&self, part: Part) -> bool {
+        self.left.contains(&part) || self.right.contains(&part)
     }
 }

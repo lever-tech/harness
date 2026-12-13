@@ -33,11 +33,11 @@ use std::{
 pub const COMPACT: &str = include_str!("prompts/compact.md");
 
 /// What a file says of a client: how it looks, how much of a session it
-/// shows, whether it notifies, the keys it binds, and what the border of
-/// the draft says of a session.
+/// shows, whether it notifies, the keys it binds, and what the status bar
+/// says of a session.
 pub struct Looks {
     pub theme: lh_front::theme::Theme,
-    pub border: Vec<lh_front::border::Part>,
+    pub status: lh_front::border::Status,
     pub notify: bool,
     pub keys: BTreeMap<String, String>,
     pub zoom: lh_front::zoom::Zoom,
@@ -205,19 +205,19 @@ impl Config {
 
     /// How the file at `path` says a client looks, how much of a session it
     /// shows and whether it notifies, the keys it binds, and what the
-    /// border of the draft says of a session.
+    /// status bar says of a session.
     pub fn looks(path: &Path) -> Result<Looks> {
         let path = absolute(path)?;
         let looks = tree(&path).and_then(|(tree, _)| {
             let theme = lh_config::theme::theme(&tree)?;
-            let border = lh_config::border::border(&tree)?;
+            let status = lh_config::border::status(&tree)?;
             let notify = lh_config::notify::notify(&tree)?;
             let keys = lh_config::keys::keys(&tree)?;
             let zoom = lh_config::zoom::zoom(&tree)?;
 
             Ok(Looks {
                 theme,
-                border,
+                status,
                 notify,
                 keys,
                 zoom,

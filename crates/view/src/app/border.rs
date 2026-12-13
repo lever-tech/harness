@@ -1,6 +1,6 @@
-//! The draft's border: at its left where the person is, then what the
-//! session has spent and how full its context is; at its right what the
-//! session runs on, and in the last slot what the next key does.
+//! The draft's border, the status bar: at its left the session's name and
+//! what the file lists for it, at its right what the file lists there, and in
+//! the last slot what the next key does.
 use super::App;
 use crate::{
     command::{Action, Focus},
@@ -18,34 +18,22 @@ use lh_front::{
 pub(super) const EDGE: usize = 2;
 
 impl App {
-    /// What stands on the border, in the order the columns go: where the
-    /// person is, then the left's cost, context and counts, and at the right
-    /// what the session runs on before the one slot that says what the next
-    /// key does. Every piece of the left is said whole or not at all; the
-    /// first answer stands even cut, and an identity too long for the width
-    /// keeps its mark.
-    ///
-    /// What a plan has left is said after every piece, in the room none of
-    /// them took: a reading never displaces a count or the frame.
+    /// What stands on the border, in the order the columns go: the session's
+    /// name and the left's parts, then the right's parts before the one slot
+    /// that says what the next key does. Every part is said whole or not at
+    /// all, the right first, so the left gives way to what the right keeps;
+    /// the first answer stands even cut, and an identity too long for the
+    /// width keeps its mark.
     pub(super) fn badges(&self, waiting: usize) -> (Line, Line) {
         let width = usize::from(self.width);
-        let plan = self.plan();
 
         if self.framed(waiting) {
-            let (left, right) = self.parts(waiting, width.saturating_sub(2 * EDGE), plan);
+            let (left, right) = self.parts(waiting, width.saturating_sub(2 * EDGE));
 
             return frame(left, right);
         }
 
-        self.parts(waiting, width, plan)
-    }
-
-    /// What the provider last said of the plan, as the border says it, and
-    /// nothing at all where it says nothing.
-    fn plan(&self) -> Option<(Style, String)> {
-        let plan = crate::limits(&self.view.mirror, self.wall_ms())?;
-
-        Some((plan.style, format!("{} ", plan.text)))
+        self.parts(waiting, width)
     }
 
     /// Whether the border has a rule and a space at either end. They stay
@@ -56,8 +44,8 @@ impl App {
         let Some(inner) = width.checked_sub(2 * EDGE) else {
             return false;
         };
-        let (kept_left, kept_right) = self.parts(waiting, inner, None);
-        let (left, right) = self.parts(waiting, width, None);
+        let (kept_left, kept_right) = self.parts(waiting, inner);
+        let (left, right) = self.parts(waiting, width);
 
         // The frame's right end is always drawn, so the rule between the two
         // sides always stands: the texts and that rule fit `inner`.
@@ -66,11 +54,18 @@ impl App {
             && columns(&kept_left.text()) + columns(&kept_right.text()) < inner
     }
 
-    /// What stands on the border in `width` columns, without its ends.
-    fn parts(&self, waiting: usize, width: usize, plan: Option<(Style, String)>) -> (Line, Line) {
+    /// What stands on the border in `width` columns, without its ends. The
+    /// right is placed first, the action slot before anything of it, and the
+    /// left takes what the right leaves.
+    fn parts(&self, waiting: usize, width: usize) -> (Line, Line) {
         let identity = self.identity();
-        let right = self.right(&identity, width);
-        let left = self.left(identity, waiting, left_room(width, &right), plan);
+        let room = width.saturating_sub(columns(&identity.text()) + 1);
+        let right = self.right(room, self.action(width), waiting);
+        let left = self.left(
+            identity,
+            self.side(&self.origin.status.left, waiting, true),
+            left_room(width, &right),
+        );
 
         // The status slot speaks over the right, in the room the right had
         // and the left gave up: nothing of the left changes for it, and no
@@ -89,56 +84,129 @@ impl App {
         width.saturating_sub(columns(&left.text()) + 1)
     }
 
-    /// What the border says at its right: phase and what the session runs on
-    /// in muted style, then the answers or the draft state, which hold the
-    /// rightmost slot so that their place never moves.
-    fn right(&self, identity: &Line, width: usize) -> Line {
-        let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
-        let phase = live.phase(self.now_ms);
-        let room = width.saturating_sub(columns(&identity.text()) + 1);
-
-        // The action is what the person reads to answer, so it is placed
-        // before anything beside it gives way: the rest of the right is
-        // built in front of the columns it keeps, and never over them.
+    /// The answers or the draft state, which hold the rightmost slot so that
+    /// their place never moves: placed before anything beside them gives
+    /// way, and the first of them kept even when it is cut.
+    fn action(&self, width: usize) -> Vec<(Style, String)> {
         let (style, words) = self.does().unwrap_or((Style::Muted, Vec::new()));
         let mut action: Vec<(Style, String)> =
             words.into_iter().map(|word| (style, word)).collect();
         let kept = fitting(&action, width).max(1);
 
         action.truncate(kept);
+        action
+    }
+
+    /// What the border says at its right: the right's parts that fit `room`
+    /// beside the identity, then the action.
+    fn right(&self, room: usize, action: Vec<(Style, String)>, waiting: usize) -> Line {
         let held = columns(&badge(&action).text());
         let mut head: Vec<(Style, String)> = Vec::new();
 
-        // Phase takes what the action leaves of the whole width, and stands
-        // even when nothing else does: it is the one word that says the
-        // session is alive.
-        let phase_fits = match phase {
-            None => true,
-            Some(phase) => {
-                head.push((Style::Muted, phase));
-                let fits = columns(&badge(&head).text()) + held <= width;
-
-                if !fits {
-                    head.pop();
-                }
-                fits
-            }
-        };
-
-        // What the session runs on keeps out of the identity's way, and is
-        // said only where the phase beside it is.
-        if phase_fits {
-            for part in self.runs() {
-                head.push((Style::Muted, part));
-                if columns(&badge(&head).text()) + held > room {
-                    head.pop();
-                    break;
-                }
+        for (style, text) in self.side(&self.origin.status.right, waiting, false) {
+            head.push((style, text.trim_end().to_owned()));
+            if columns(&badge(&head).text()) + held > room {
+                head.pop();
+                break;
             }
         }
 
         head.extend(action);
         badge(&head)
+    }
+
+    /// What `parts` say, each that has something to say, as pieces that end
+    /// in the space that parts them from the next. The left also says a
+    /// compaction or settings staged for the next turn, after the phase.
+    fn side(&self, parts: &[Part], waiting: usize, left: bool) -> Vec<(Style, String)> {
+        let mut said = Vec::new();
+
+        for part in parts {
+            if let Some((style, text)) = self.piece(*part, waiting) {
+                said.push((style, format!("{text} ")));
+            }
+            if left && *part == Part::Phase {
+                said.extend(
+                    self.staged()
+                        .into_iter()
+                        .map(|text| (Style::Muted, format!("{text} "))),
+                );
+            }
+        }
+        if left && !parts.contains(&Part::Phase) {
+            said.extend(
+                self.staged()
+                    .into_iter()
+                    .map(|text| (Style::Muted, format!("{text} "))),
+            );
+        }
+        said
+    }
+
+    /// What a turn has staged for the next: a compaction, and settings the
+    /// bar says nothing of.
+    fn staged(&self) -> Vec<String> {
+        let mut staged = Vec::new();
+
+        if self.view.mirror.runtime.pending.compact {
+            staged.push("compacting next".into());
+        }
+        if crate::has_unshown_pending_settings(
+            &self.view.mirror,
+            self.shows_profile(),
+            self.shows_effort(),
+        ) {
+            staged.push("settings pending".into());
+        }
+        staged
+    }
+
+    /// What one part says, and nothing where it has nothing to say.
+    fn piece(&self, part: Part, waiting: usize) -> Option<(Style, String)> {
+        let muted = |text: Option<String>| text.map(|text| (Style::Muted, text));
+        let mirror = &self.view.mirror;
+        let tally = || self.tally();
+
+        match part {
+            Part::Phase => {
+                let live = Live::new(mirror, mirror.status_ms());
+
+                muted(live.phase(self.now_ms))
+            }
+            Part::Model => {
+                muted((!mirror.glance.model.is_empty()).then(|| mirror.glance.model.clone()))
+            }
+            Part::Effort => muted(
+                self.shows_effort()
+                    .then(|| crate::effort_status(mirror))
+                    .flatten(),
+            ),
+            Part::Profile => muted(
+                self.shows_profile()
+                    .then(|| crate::profile_status(mirror))
+                    .flatten(),
+            ),
+            Part::Context => muted(crate::context(mirror)),
+            Part::Cost => muted(tally().money),
+            Part::Agents => {
+                let agents = tally().agents;
+
+                muted((agents > 0).then(|| format!("{} at work", page::count(agents, "agent"))))
+            }
+            Part::Asks => (waiting > 0).then(|| (Style::Ask, format!("{waiting} asks"))),
+            Part::Running => {
+                let running = tally().running;
+
+                muted((running > 0).then(|| format!("{running} running")))
+            }
+            Part::Plan => {
+                let plan = crate::limits(mirror, self.wall_ms())?;
+
+                Some((plan.style, plan.text))
+            }
+            Part::Cache => muted(crate::cache_warmth(mirror, self.wall_ms())),
+            Part::Zoom => muted((self.zoom != self.usual).then(|| self.zoom.name().to_owned())),
+        }
     }
 
     /// What the next key or sending the draft does, where that is not
@@ -192,46 +260,11 @@ impl App {
         })
     }
 
-    /// What the border says of the session at its right, each part the file
-    /// lists that has something to say, plus staged mid-turn changes.
-    fn runs(&self) -> Vec<String> {
-        let glance = &self.view.mirror.glance;
-        let pending = &self.view.mirror.runtime.pending;
-
-        let says = |part: &Part| match part {
-            Part::Zoom => (self.zoom != self.usual).then(|| self.zoom.name().to_owned()),
-            Part::Profile => match self.shows_profile() {
-                true => crate::profile_status(&self.view.mirror),
-                false => None,
-            },
-            Part::Model => (!glance.model.is_empty()).then(|| glance.model.clone()),
-            Part::Effort => match self.shows_effort() {
-                true => crate::effort_status(&self.view.mirror),
-                false => None,
-            },
-            Part::Cache => self.cache(),
-        };
-
-        let mut parts = Vec::new();
-        if pending.compact {
-            parts.push("compacting next".into());
-        }
-        parts.extend(self.origin.border.iter().filter_map(says));
-        if crate::has_unshown_pending_settings(
-            &self.view.mirror,
-            self.shows_profile(),
-            self.shows_effort(),
-        ) {
-            parts.push("settings pending".into());
-        }
-        parts
-    }
-
     /// Whether the border says the profile: only where it lists another to
     /// choose. One profile is what every session of this owner runs, and the
     /// part would say the same thing on the thousandth day.
     pub(super) fn shows_profile(&self) -> bool {
-        let listed = self.origin.border.contains(&Part::Profile);
+        let listed = self.origin.status.has(Part::Profile);
         let many = self.listed_profiles().is_none_or(|profiles| profiles > 1);
 
         listed && many
@@ -240,18 +273,11 @@ impl App {
     /// Whether the border says the effort: only where the session offers
     /// another to run at.
     pub(super) fn shows_effort(&self) -> bool {
-        let listed = self.origin.border.contains(&Part::Effort);
+        let listed = self.origin.status.has(Part::Effort);
         let efforts = self.view.mirror.runtime.efforts.as_ref();
         let many = efforts.is_none_or(|efforts| efforts.len() > 1);
 
         listed && many
-    }
-
-    /// For how long the provider still has the context, to the minute, or
-    /// what the last request found of it, or that lh's countdown has run out
-    /// and what the next request costs for it.
-    fn cache(&self) -> Option<String> {
-        crate::cache_warmth(&self.view.mirror, self.wall_ms())
     }
 
     /// When the border next changes with nothing happening: when the cache

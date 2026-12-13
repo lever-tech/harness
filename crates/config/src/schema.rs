@@ -176,7 +176,7 @@ fields!(ROOT {
     servers: "map of NAME: Server" => "The MCP servers a profile may select.",
     theme: "LOOK name or Theme" => "How the terminal client looks.",
     themes: "map of NAME: Theme" => "Where a theme record waits to be named.",
-    border: "[PART...]" => "What the border of the draft says of a session, at its right.",
+    status: "{left: [PART...], right: [PART...]}" => "What each side of the status bar under the draft says; a side left out keeps its default.",
     notify: "boolean" => "Whether the terminal client tells you when a session you are not looking at needs you; default true.",
     zoom: "story | steps | everything" => "How much of a session the terminal client shows when it opens: the story is prompts and answers, steps a line for each call, everything every output and thought; default story.",
     keys: "text map" => "Key sequences of one key or two, each bound to a command of the terminal client; a command name of nothing unbinds the sequence.",
