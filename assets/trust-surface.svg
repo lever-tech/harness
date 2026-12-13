@@ -1,98 +1,106 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="680" height="344" viewBox="0 0 680 344" role="img" aria-label="Lines of code you trust to run each agent harness: runtime source plus dependencies">
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="382" viewBox="0 0 700 382" role="img" aria-label="lines of code you trust to run each agent harness: runtime source plus dependencies">
   <style>
     .bg { fill: #000000; }
-    .title { font: 600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f4f4f5; }
-    .sub { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #71717a; }
-    .axis { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #63636e; }
-    .grid { stroke: #18181b; stroke-width: 1; }
-    .base { stroke: #27272a; stroke-width: 1; }
+    .title { font: 600 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f4f4f5; letter-spacing: -0.01em; }
+    .sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #71717a; }
+    .axis { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #52525b; }
+    .grid { stroke: #141417; stroke-width: 1; }
+    .grid-major { stroke: #1c1c20; stroke-width: 1; }
+    .base { stroke: #2c2c32; stroke-width: 1; }
+    .divider { stroke: #18181b; stroke-width: 1; }
     .val { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-anchor: middle; }
     .mult { font: 500 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #71717a; text-anchor: middle; }
     .mult-lh { font: 600 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #d4d4d8; text-anchor: middle; }
     .name { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #d4d4d8; text-anchor: middle; }
-    .name-lh { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; text-anchor: middle; }
-    .src { font: 400 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8a8a94; text-anchor: middle; }
-    .src-lh { font: 600 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e4e4e7; text-anchor: middle; }
+    .name-lh { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; text-anchor: middle; }
+    .src { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8a8a94; text-anchor: middle; }
+    .src-lh { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #f4f4f5; text-anchor: middle; }
     .lang { font: 400 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #5c5c66; text-anchor: middle; }
     .legend { font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #a1a1aa; }
     .foot { font: 400 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #52525b; }
   </style>
-  <rect class="bg" width="680" height="344"/>
-  <text x="50" y="30"><tspan class="title">Code you trust</tspan><tspan class="sub" dx="10">runtime + dependencies</tspan></text>
-  <rect x="524" y="21" width="10" height="10" fill="#d4d4d8"/>
-  <text class="legend" x="539" y="30">source</text>
-  <rect x="596" y="21" width="10" height="10" fill="#2c2c30"/>
-  <text class="legend" x="611" y="30">deps</text>
-  <line class="base" x1="50" y1="260.0" x2="658" y2="260.0"/>
-  <text class="axis" x="42" y="263.5" text-anchor="end">0</text>
-  <line class="grid" x1="50" y1="167.0" x2="658" y2="167.0"/>
-  <text class="axis" x="42" y="170.5" text-anchor="end">10M</text>
-  <line class="grid" x1="50" y1="74.0" x2="658" y2="74.0"/>
-  <text class="axis" x="42" y="77.5" text-anchor="end">20M</text>
-  <text class="axis" x="42" y="292" text-anchor="end">source</text>
-  <rect x="65.0" y="255.1" width="46" height="2.9" fill="#2c2c30"/>
-  <rect x="65.0" y="258.0" width="46" height="2.0" fill="#f4f4f5"/>
-  <rect x="64.0" y="225.1" width="48" height="27" fill="#000000"/>
-  <text class="mult-lh" x="88.0" y="236.1">1×</text>
-  <text class="val" x="88.0" y="249.1" fill="#f4f4f5">531k</text>
-  <text class="name-lh" x="88.0" y="278">lh</text>
-  <text class="src-lh" x="88.0" y="292">71k</text>
-  <text class="lang" x="88.0" y="305">Rust</text>
-  <rect x="141.0" y="223.1" width="46" height="34.7" fill="#1d2e3a"/>
-  <rect x="141.0" y="257.7" width="46" height="2.3" fill="#6da7cc"/>
-  <rect x="140.0" y="193.1" width="48" height="27" fill="#000000"/>
-  <text class="mult" x="164.0" y="204.1">7.5×</text>
-  <text class="val" x="164.0" y="217.1" fill="#6da7cc">4.0M</text>
-  <text class="name" x="164.0" y="278">pi</text>
-  <text class="src" x="164.0" y="292">245k</text>
-  <text class="lang" x="164.0" y="305">TS</text>
-  <rect x="217.0" y="210.3" width="46" height="39.5" fill="#3a261b"/>
-  <rect x="217.0" y="249.9" width="46" height="10.1" fill="#d1885e"/>
-  <rect x="216.0" y="180.3" width="48" height="27" fill="#000000"/>
-  <text class="mult" x="240.0" y="191.3">10×</text>
-  <text class="val" x="240.0" y="204.3" fill="#d1885e">5.3M</text>
-  <text class="name" x="240.0" y="278">opencode</text>
-  <text class="src" x="240.0" y="292">1.1M</text>
-  <text class="lang" x="240.0" y="305">TS</text>
-  <rect x="293.0" y="191.3" width="46" height="42.7" fill="#2b253b"/>
-  <rect x="293.0" y="233.9" width="46" height="26.1" fill="#9a85cf"/>
-  <rect x="292.0" y="161.3" width="48" height="27" fill="#000000"/>
-  <text class="mult" x="316.0" y="172.3">14×</text>
-  <text class="val" x="316.0" y="185.3" fill="#9a85cf">7.4M</text>
-  <text class="name" x="316.0" y="278">qwen-code</text>
-  <text class="src" x="316.0" y="292">2.8M</text>
-  <text class="lang" x="316.0" y="305">TS</text>
-  <rect x="369.0" y="175.8" width="46" height="78.5" fill="#1b302d"/>
-  <rect x="369.0" y="254.2" width="46" height="5.8" fill="#5ea89e"/>
-  <rect x="368.0" y="145.8" width="48" height="27" fill="#000000"/>
-  <text class="mult" x="392.0" y="156.8">17×</text>
-  <text class="val" x="392.0" y="169.8" fill="#5ea89e">9.1M</text>
-  <text class="name" x="392.0" y="278">cline</text>
-  <text class="src" x="392.0" y="292">621k</text>
-  <text class="lang" x="392.0" y="305">TS</text>
-  <rect x="445.0" y="163.5" width="46" height="80.8" fill="#382023"/>
-  <rect x="445.0" y="244.3" width="46" height="15.7" fill="#c9737b"/>
-  <rect x="444.0" y="133.5" width="48" height="27" fill="#000000"/>
-  <text class="mult" x="468.0" y="144.5">20×</text>
-  <text class="val" x="468.0" y="157.5" fill="#c9737b">10.4M</text>
-  <text class="name" x="468.0" y="278">omp</text>
-  <text class="src" x="468.0" y="292">1.7M</text>
-  <text class="lang" x="468.0" y="305">TS/Rust</text>
-  <rect x="521.0" y="159.8" width="46" height="98.1" fill="#1f2a3d"/>
-  <rect x="521.0" y="257.8" width="46" height="2.2" fill="#6e95d4"/>
-  <rect x="520.0" y="129.8" width="48" height="27" fill="#000000"/>
-  <text class="mult" x="544.0" y="140.8">20×</text>
-  <text class="val" x="544.0" y="153.8" fill="#6e95d4">10.8M</text>
-  <text class="name" x="544.0" y="278">goose</text>
-  <text class="src" x="544.0" y="292">232k</text>
-  <text class="lang" x="544.0" y="305">Rust</text>
-  <rect x="597.0" y="84.2" width="46" height="166.5" fill="#1c3028"/>
-  <rect x="597.0" y="250.8" width="46" height="9.2" fill="#60a88b"/>
-  <rect x="596.0" y="54.2" width="48" height="27" fill="#000000"/>
-  <text class="mult" x="620.0" y="65.2">36×</text>
-  <text class="val" x="620.0" y="78.2" fill="#60a88b">18.9M</text>
-  <text class="name" x="620.0" y="278">codex</text>
-  <text class="src" x="620.0" y="292">994k</text>
-  <text class="lang" x="620.0" y="305">Rust</text>
-  <text class="foot" x="50" y="330">tokei code lines (tests excluded) · Dec 2026</text>
+  <rect class="bg" width="700" height="382"/>
+  <text class="title" x="58" y="34">code you trust</text>
+  <text class="sub" x="58" y="51">shipped runtime source + production dependencies (linear scale)</text>
+  <rect x="538" y="25" width="10" height="10" fill="#d4d4d8"/>
+  <text class="legend" x="553" y="34">source</text>
+  <rect x="610" y="25" width="10" height="10" fill="#2c2c30"/>
+  <text class="legend" x="625" y="34">deps</text>
+  <line class="base" x1="58" y1="276.0" x2="672" y2="276.0"/>
+  <text class="axis" x="48" y="279.5" text-anchor="end">0</text>
+  <line class="grid" x1="58" y1="230.0" x2="672" y2="230.0"/>
+  <line class="grid-major" x1="58" y1="184.0" x2="672" y2="184.0"/>
+  <text class="axis" x="48" y="187.5" text-anchor="end">10m</text>
+  <line class="grid" x1="58" y1="138.0" x2="672" y2="138.0"/>
+  <line class="grid-major" x1="58" y1="92.0" x2="672" y2="92.0"/>
+  <text class="axis" x="48" y="95.5" text-anchor="end">20m</text>
+  <line class="divider" x1="58" y1="316" x2="672" y2="316"/>
+  <text class="axis" x="48" y="332" text-anchor="end">source</text>
+  <text class="axis" x="48" y="346" text-anchor="end">lang</text>
+  <rect x="73.4" y="271.1" width="46" height="2.9" fill="#2c2c30"/>
+  <rect x="73.4" y="274.0" width="46" height="2.0" fill="#f4f4f5"/>
+  <rect x="72.4" y="240.1" width="48" height="28" fill="#000000"/>
+  <text class="mult-lh" x="96.4" y="251.1">1×</text>
+  <text class="val" x="96.4" y="264.1" fill="#f4f4f5">531k</text>
+  <text class="name-lh" x="96.4" y="292">lever</text>
+  <text class="name-lh" x="96.4" y="305">harness</text>
+  <text class="src-lh" x="96.4" y="332">71k</text>
+  <text class="lang" x="96.4" y="346">rust</text>
+  <rect x="150.1" y="239.5" width="46" height="34.3" fill="#1d2e3a"/>
+  <rect x="150.1" y="273.8" width="46" height="2.2" fill="#6da7cc"/>
+  <rect x="149.1" y="208.5" width="48" height="28" fill="#000000"/>
+  <text class="mult" x="173.1" y="219.5">7.5×</text>
+  <text class="val" x="173.1" y="232.5" fill="#6da7cc">4.0m</text>
+  <text class="name" x="173.1" y="299">pi</text>
+  <text class="src" x="173.1" y="332">245k</text>
+  <text class="lang" x="173.1" y="346">ts</text>
+  <rect x="226.9" y="226.9" width="46" height="39.1" fill="#3a261b"/>
+  <rect x="226.9" y="266.0" width="46" height="10.0" fill="#d1885e"/>
+  <rect x="225.9" y="195.9" width="48" height="28" fill="#000000"/>
+  <text class="mult" x="249.9" y="206.9">10×</text>
+  <text class="val" x="249.9" y="219.9" fill="#d1885e">5.3m</text>
+  <text class="name" x="249.9" y="299">opencode</text>
+  <text class="src" x="249.9" y="332">1.1m</text>
+  <text class="lang" x="249.9" y="346">ts</text>
+  <rect x="303.6" y="208.0" width="46" height="42.2" fill="#2b253b"/>
+  <rect x="303.6" y="250.2" width="46" height="25.8" fill="#9a85cf"/>
+  <rect x="302.6" y="177.0" width="48" height="28" fill="#000000"/>
+  <text class="mult" x="326.6" y="188.0">14×</text>
+  <text class="val" x="326.6" y="201.0" fill="#9a85cf">7.4m</text>
+  <text class="name" x="326.6" y="299">qwen-code</text>
+  <text class="src" x="326.6" y="332">2.8m</text>
+  <text class="lang" x="326.6" y="346">ts</text>
+  <rect x="380.4" y="192.7" width="46" height="77.6" fill="#1b302d"/>
+  <rect x="380.4" y="270.3" width="46" height="5.7" fill="#5ea89e"/>
+  <rect x="379.4" y="161.7" width="48" height="28" fill="#000000"/>
+  <text class="mult" x="403.4" y="172.7">17×</text>
+  <text class="val" x="403.4" y="185.7" fill="#5ea89e">9.1m</text>
+  <text class="name" x="403.4" y="299">cline</text>
+  <text class="src" x="403.4" y="332">621k</text>
+  <text class="lang" x="403.4" y="346">ts</text>
+  <rect x="457.1" y="180.5" width="46" height="79.9" fill="#382023"/>
+  <rect x="457.1" y="260.4" width="46" height="15.6" fill="#c9737b"/>
+  <rect x="456.1" y="149.5" width="48" height="28" fill="#000000"/>
+  <text class="mult" x="480.1" y="160.5">20×</text>
+  <text class="val" x="480.1" y="173.5" fill="#c9737b">10.4m</text>
+  <text class="name" x="480.1" y="299">omp</text>
+  <text class="src" x="480.1" y="332">1.7m</text>
+  <text class="lang" x="480.1" y="346">ts/rust</text>
+  <rect x="533.9" y="176.8" width="46" height="97.0" fill="#1f2a3d"/>
+  <rect x="533.9" y="273.9" width="46" height="2.1" fill="#6e95d4"/>
+  <rect x="532.9" y="145.8" width="48" height="28" fill="#000000"/>
+  <text class="mult" x="556.9" y="156.8">20×</text>
+  <text class="val" x="556.9" y="169.8" fill="#6e95d4">10.8m</text>
+  <text class="name" x="556.9" y="299">goose</text>
+  <text class="src" x="556.9" y="332">232k</text>
+  <text class="lang" x="556.9" y="346">rust</text>
+  <rect x="610.6" y="102.1" width="46" height="164.7" fill="#1c3028"/>
+  <rect x="610.6" y="266.9" width="46" height="9.1" fill="#60a88b"/>
+  <rect x="609.6" y="71.1" width="48" height="28" fill="#000000"/>
+  <text class="mult" x="633.6" y="82.1">36×</text>
+  <text class="val" x="633.6" y="95.1" fill="#60a88b">18.9m</text>
+  <text class="name" x="633.6" y="299">codex</text>
+  <text class="src" x="633.6" y="332">994k</text>
+  <text class="lang" x="633.6" y="346">rust</text>
+  <text class="foot" x="58" y="368">tokei code lines (tests excluded) · dec 2026</text>
 </svg>
