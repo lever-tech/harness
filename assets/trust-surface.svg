@@ -58,7 +58,7 @@
   <rect x="319.1" y="206.0" width="77.8" height="24" fill="#000000"/>
   <text class="val" x="323.1" y="222.0" fill="#5fa8a8">4.0m<tspan class="mult" dx="9">7.5×</tspan></text>
   <text class="name" x="36" y="262.5">hermes</text>
-  <text class="lang" x="36" y="276.0">python / typescript</text>
+  <text class="lang" x="36" y="276.0">typescript / python</text>
   <text class="src" x="204" y="268.0">1.7m</text>
   <rect x="232.0" y="252.0" width="33.9" height="24" fill="#d1aa5c"/>
   <rect x="265.9" y="252.0" width="62.9" height="24" fill="#332917"/>
