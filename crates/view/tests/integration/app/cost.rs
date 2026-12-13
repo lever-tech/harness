@@ -268,6 +268,74 @@ fn a_plan_session_spends_nothing_in_dollars() {
 }
 
 #[test]
+fn a_plan_turn_footer_counts_tokens_instead_of_unknown_spend() {
+    let mut app = app();
+    let glance = Glance {
+        profile: "fake".into(),
+        usage: UsageTotal {
+            billing: Billing::Plan,
+            ..UsageTotal::default()
+        },
+        ..Glance::default()
+    };
+
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+            runtime: lh_session::protocol::Runtime::default(),
+            catchup: Vec::new(),
+        }),
+        0,
+    );
+
+    let records = [
+        json!({"type": "started", "turn": 1, "at_ms": 0}),
+        json!({
+            "type": "message",
+            "input": 1,
+            "message": {"role": "user", "content": "hi"}
+        }),
+        attempt(json!({
+            "usage": {"prompt_tokens": 2400, "completion_tokens": 100}
+        })),
+        json!({
+            "type": "message",
+            "message": {"role": "assistant", "content": "hello"}
+        }),
+        json!({
+            "type": "done",
+            "turn": 1,
+            "outcome": "completed",
+            "timing": {"total_ms": 1000, "ended_unix_ms": 0, "by_phase": {}}
+        }),
+    ];
+
+    for (seq, value) in records.into_iter().enumerate() {
+        let record: Record = serde_json::from_value(value).unwrap();
+        app.handle(
+            event(Event::Record {
+                seq: seq as u64,
+                record: std::sync::Arc::new(record),
+            }),
+            1_000,
+        );
+    }
+
+    let screen = app.screen(1_000);
+    let rows: Vec<String> = screen.lines.iter().map(Line::text).collect();
+    let footer = rows
+        .iter()
+        .find(|row| row.contains("1s · "))
+        .expect("turn footer");
+
+    assert!(footer.contains("2.5k tok"), "{footer}");
+    assert!(!footer.contains("unknown"), "{footer}");
+}
+
+#[test]
 fn a_question_put_off_keeps_the_cost_and_the_context() {
     let mut app = app();
     spending(&mut app);

@@ -247,7 +247,9 @@ impl<'a> Lines<'a> {
                 .map_or_else(String::new, index::Counts::summary),
             Key::Footer(id) => self
                 .turn(id)
-                .and_then(|turn| format::footer_line(turn, self.env))
+                .and_then(|turn| {
+                    format::footer_line(turn, self.mirror.glance.usage.billing, self.env)
+                })
                 .map_or_else(String::new, |(line, _)| line),
             Key::Node(id) => self
                 .nodes
@@ -384,7 +386,13 @@ impl<'a> Lines<'a> {
         match key {
             Key::Node(id) => self.node(id, width, &mut next),
             Key::Footer(id) => match self.turn(id) {
-                Some(turn) => format::footer(turn, self.env, width, &mut next),
+                Some(turn) => format::footer(
+                    turn,
+                    self.mirror.glance.usage.billing,
+                    self.env,
+                    width,
+                    &mut next,
+                ),
                 None => Vec::new(),
             },
             Key::Thinking => row_of(&self.thinking(), width, &mut next),

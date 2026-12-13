@@ -1,6 +1,9 @@
 //! Width-bounded leaf rendering and recorded turn facts.
 use super::{Env, calendar, table};
-use lh_core::{media::Media, usage::Rate};
+use lh_core::{
+    media::Media,
+    usage::{Billing, Rate},
+};
 use lh_front::{
     Line,
     line::{Cell, Row, RowKind, Span, Style, tokens},
@@ -410,7 +413,7 @@ pub(super) fn refused(refused: &Refused) -> String {
 
 /// The turn's end in one line: its outcome, its recorded total, the local
 /// time it ended and the usage known of it. None until the turn has ended.
-pub(super) fn footer_line(turn: &Turn, env: &Env) -> Option<(String, Style)> {
+pub(super) fn footer_line(turn: &Turn, billing: Billing, env: &Env) -> Option<(String, Style)> {
     let End::Done(done) = &turn.end else {
         return None;
     };
@@ -435,7 +438,8 @@ pub(super) fn footer_line(turn: &Turn, env: &Env) -> Option<(String, Style)> {
     ));
 
     let usage = &turn.usage;
-    if let Some(money) = usage.money() {
+    let money = (billing != Billing::Plan).then(|| usage.money()).flatten();
+    if let Some(money) = money {
         parts.push(money);
     } else if usage.prompt > 0 || usage.completion > 0 {
         parts.push(format!(
@@ -467,8 +471,14 @@ pub(super) fn footer_line(turn: &Turn, env: &Env) -> Option<(String, Style)> {
 }
 
 /// Render the outcome, recorded total, local end time and known usage price.
-pub(super) fn footer(turn: &Turn, env: &Env, width: usize, next: &mut u32) -> Vec<Line> {
-    match footer_line(turn, env) {
+pub(super) fn footer(
+    turn: &Turn,
+    billing: Billing,
+    env: &Env,
+    width: usize,
+    next: &mut u32,
+) -> Vec<Line> {
+    match footer_line(turn, billing, env) {
         Some((line, style)) => text(&line, style, width, next),
         None => Vec::new(),
     }
