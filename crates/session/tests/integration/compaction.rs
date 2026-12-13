@@ -66,10 +66,14 @@ fn a_summary_is_one_stable_edit_and_continues_through_step() {
     session.pass(70);
     session.feed(Input::Delta {
         request: id,
-        delta: Delta::Text("hidden".into()),
+        delta: Delta::Text("shown".into()),
     });
+    // The summary shows as it is written, and the phase stays compacting.
     assert_eq!(session.phase(), Some(Phase::Compacting));
-    assert!(!session.has(|effect| matches!(effect, Effect::Live(_))));
+    assert!(session.has(|effect| matches!(
+        effect,
+        Effect::Live(lh_session::machine::Live::Delta(Delta::Text(text))) if text == "shown"
+    )));
     let mut summary = Message::text(Role::Assistant, "summary only".into());
     summary.reasoning = Some("discard".into());
     send(&mut session, id, said(summary));

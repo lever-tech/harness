@@ -285,23 +285,32 @@ impl Machine {
         Ok(())
     }
 
-    /// Shows ordinary reply deltas; a summary stays hidden in its compacting
-    /// phase, and what a warm reads is never shown.
+    /// Shows reply deltas, and a summary's as it is written while the phase
+    /// stays compacting; the compaction's edit clears it, and its note opens
+    /// to the whole text. What a warm reads is never shown.
     pub(super) fn delta(&mut self, request: u64, delta: Delta, now: Now) -> Result<()> {
         let Stage::Request(requesting) = &mut self.stage else {
             return Ok(());
         };
 
-        if requesting.id != request || !matches!(requesting.call.mode, RequestMode::Reply) {
+        if requesting.id != request {
             return Ok(());
         }
+
+        let summary = match requesting.call.mode {
+            RequestMode::Reply => false,
+            RequestMode::Summary(_) => true,
+            RequestMode::Warm => return Ok(()),
+        };
         requesting.streamed = true;
 
-        let phase = match delta {
-            Delta::Reasoning(_) => Phase::Thinking,
-            Delta::Text(_) | Delta::Call(_) => Phase::Generating,
-        };
-        self.phase(now, phase, None);
+        if !summary {
+            let phase = match delta {
+                Delta::Reasoning(_) => Phase::Thinking,
+                Delta::Text(_) | Delta::Call(_) => Phase::Generating,
+            };
+            self.phase(now, phase, None);
+        }
         self.effects.push(Effect::Live(Live::Delta(delta)));
 
         Ok(())
@@ -565,7 +574,14 @@ impl Machine {
                     self.effects.push(Effect::Live(Live::Dropped));
                 }
             }
-            Purpose::Summary | Purpose::Warm => {}
+            // A summary that stopped is written again from the start, or
+            // given up: what it showed so far is not kept.
+            Purpose::Summary => {
+                if requesting.streamed {
+                    self.effects.push(Effect::Live(Live::Dropped));
+                }
+            }
+            Purpose::Warm => {}
         }
 
         // The files were not what it refused: they go again from the next
