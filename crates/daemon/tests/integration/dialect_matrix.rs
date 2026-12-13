@@ -149,6 +149,32 @@ fn ok_stream(wire: Wire, text: &str) -> String {
     }
 }
 
+/// One reply that calls the shell with `command`, on `wire`.
+fn call_stream(wire: Wire, command: &str) -> String {
+    match wire {
+        Wire::GeminiInteractions => {
+            let arguments = json!({ "command": command }).to_string();
+            let events = [
+                json!({"event_type":"interaction.created","interaction":{"object":"interaction"}}),
+                json!({"event_type":"step.start","index":0,"step":{"type":"function_call","id":"c1","name":"shell","arguments":{}}}),
+                json!({"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":arguments}}),
+                json!({"event_type":"step.stop","index":0}),
+                json!({"event_type":"interaction.completed","interaction":{"status":"requires_action"}}),
+            ];
+            let mut stream = String::new();
+            for event in events {
+                let name = event["event_type"].as_str().unwrap().to_owned();
+                stream += &format!("event: {name}\ndata: {event}\n\n");
+            }
+            stream + "event: done\ndata: [DONE]\n\n"
+        }
+        _ => {
+            let calls = json!([lh_testkit::call(0, "c1", command)]);
+            lh_testkit::stream(wire.as_str(), Some(calls))
+        }
+    }
+}
+
 fn partial_truncated_stream(wire: Wire) -> String {
     match wire {
         Wire::ChatCompletions => format!(
@@ -425,5 +451,77 @@ fn fault_matrix_classifies_retries_and_final_errors_uniformly_across_all_wires()
             1,
             "{wire:?} sse rejected must not retry"
         );
+    }
+}
+
+/// A log is a replay case: folded to just before an attempt, it rebuilds the
+/// very bytes that attempt sent, so a past decision point can be put to
+/// another prompt or model with nothing recorded beyond the log. The bodies
+/// are the ones the provider received, the log the one read back from disk.
+#[test]
+fn a_log_rebuilds_every_request_it_sent_byte_for_byte() {
+    use lh_core::media::Urls;
+    use lh_core::record::Purpose;
+    use lh_session::fold::State;
+    use lh_wire::request::{body, cache_key};
+
+    for wire in Wire::ALL {
+        let peer = Peer::start(vec![
+            response(&call_stream(wire, "printf replayed")),
+            response(&ok_stream(wire, "first")),
+            response(&ok_stream(wire, "second")),
+        ]);
+        let mut session = MatrixSession::open(&peer.url, wire, Dialect::Standard);
+        session.run_turn(1, "one");
+        session.run_turn(2, "two");
+        let sent = peer.finish();
+
+        let dir = Directory::open(session._root.path()).unwrap();
+        let records = lh_daemon::log::read(&dir).unwrap();
+        let born = serde_json::to_vec(&records[0]).unwrap();
+        let key = cache_key(lh_host::file::sha256, &born);
+
+        let mut state = State::default();
+        let mut rebuilt = Vec::new();
+        for record in &records {
+            if let Record::Attempt(attempt) = record
+                && attempt.purpose == Purpose::Reply
+            {
+                let frame = state.frame().unwrap();
+                let effort = state.settings().and_then(|settings| settings.effort);
+                let mut messages = vec![frame.system()];
+                let context = state.context().iter();
+                messages.extend(context.map(|slot| (*slot.message).clone()));
+                let mut urls = Urls::default();
+                let encoded = body(
+                    frame,
+                    effort,
+                    &messages,
+                    &mut urls,
+                    &key,
+                    lh_host::file::sha256,
+                )
+                .unwrap();
+
+                assert_eq!(
+                    encoded.sha256, attempt.body_sha256,
+                    "{wire:?}: the hash logged"
+                );
+                rebuilt.push(encoded.bytes);
+            }
+            state.apply(record).unwrap();
+        }
+
+        assert_eq!(
+            rebuilt.len(),
+            3,
+            "{wire:?}: a call, its answer, a second turn"
+        );
+        for (n, (rebuilt, sent)) in rebuilt.iter().zip(&sent).enumerate() {
+            assert!(
+                rebuilt == &sent.body,
+                "{wire:?}: request {n} rebuilt differs"
+            );
+        }
     }
 }
