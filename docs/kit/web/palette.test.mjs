@@ -28,6 +28,7 @@ function view(state, handlers = {}, commands = COMMANDS) {
   palette.commands = commands;
   palette.handlers = {
     servers: () => [],
+    bundled: () => false,
     hasQueued: () => false,
     promptCount: () => 0,
     foldCounts: () => ({ open: 0, closed: 0 }),

@@ -20,6 +20,23 @@ const PAIR = 'pair';
 const TOKEN_KEY = 'lh.link.v1:';
 const SERVER_KEY = 'lh.server.v1:';
 const PROBE_KEY = `${TOKEN_KEY}probe`;
+/** The server an app's page last opened on: where a phone's app, started
+ *  from its icon with no link, goes back to. */
+const LAST_KEY = 'lh.last.v1';
+/** How long a pairing waits for its answer. */
+export const PAIR_WAIT_MS = 15000;
+
+/** The origins an app's own bundle is loaded from — `http::APP` on the
+ *  server's side. A page at one of them is no server's: what it talks to is
+ *  always another origin it was pointed at. */
+const BUNDLE_ORIGINS = new Set(['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost']);
+
+/** Whether `url` is an app's own bundle rather than a page a server served.
+ *  A URL of a scheme it does not know has the opaque origin `null`, so it is
+ *  read from its scheme and host. */
+function bundled(url) {
+  return url !== null && BUNDLE_ORIGINS.has(`${url.protocol}//${url.host}`);
+}
 
 /** Whether a string is an address a page may be pointed at: `http` or `https`
  *  and nothing else. `javascript:` in a navigation is script running as this
@@ -65,6 +82,44 @@ function keyed(url) {
   const segments = url.pathname.split('/').filter((part) => part !== '');
 
   return segments.length === 1 && segments[0].length >= 32 && /^[A-Za-z0-9_-]+$/.test(segments[0]);
+}
+
+/**
+ * What a person can hand an app to reach a server, read as the server and the
+ * code: the address `lh serve --public-url` prints under its QR code
+ * (`https://host/k/pair/CODE`), the deep link a chat or a camera opens
+ * (`lh://pair?url=…&code=…`), or a server's address alone, for one whose
+ * address is its own key. Null for anything else, and for any server that is
+ * not an http address. Spaces a paste brings with it are not the address.
+ */
+export function pairing(text) {
+  const given = parsed(String(text ?? '').trim());
+
+  if (given === null) return null;
+
+  if (given.protocol === 'lh:') {
+    // `lh://pair?…`: the host is `pair`, or the path is, as a URL parser
+    // reads a scheme it does not know.
+    const named = given.host === 'pair' || given.pathname.replace(/^\/+/, '') === 'pair';
+    const server = address(given.searchParams.get('url') ?? '');
+    const code = given.searchParams.get('code') ?? '';
+
+    return named && server !== null && code !== '' ? { server: directory(server), code } : null;
+  }
+
+  if (address(given.href) === null) return null;
+
+  const match = given.pathname.match(/^(.*\/)pair\/([^/]+)$/);
+
+  if (match !== null) {
+    const server = new URL(given.href);
+
+    server.pathname = match[1];
+
+    return { server: directory(server), code: decodeURIComponent(match[2]) };
+  }
+
+  return { server: directory(given), code: null };
 }
 
 export class Link {
@@ -171,10 +226,20 @@ export class Link {
         const token = storage.get(`${TOKEN_KEY}${wanted.origin}`);
 
         erase(SERVER, PAIR, href);
+        if (bundled(opened)) storage.set(LAST_KEY, directory(wanted).href);
 
         return new Link({ base: wanted, token, pending, storage, fetch });
       }
       erase(SERVER);
+    }
+
+    // An app opened with no word of a server — a phone's, from its icon — goes
+    // back to the one it was on, where it still holds a bearer for it.
+    if (bundled(opened)) {
+      const last = address(storage.get(LAST_KEY) ?? '');
+      const token = last === null ? null : storage.get(`${TOKEN_KEY}${last.origin}`);
+
+      if (token !== null) return new Link({ base: last, token, pending, storage, fetch });
     }
 
     const base = here ?? new URL('http://localhost/');
@@ -199,12 +264,16 @@ export class Link {
     // another request.
     this.pending = null;
 
+    // A code is worth a minute, so an answer later than this is no pairing:
+    // a network that holds the request (a phone not yet allowed onto its own
+    // network) is said as one that did not answer, rather than waited on.
     const response = await this.fetch(this.url(`pair/${encodeURIComponent(code)}`), {
       headers: { accept: 'application/json' },
       cache: 'no-store',
       credentials: 'omit',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
+      signal: AbortSignal.timeout(PAIR_WAIT_MS),
     });
 
     if (!response.ok) throw new Error(`pairing refused (${response.status})`);
@@ -249,6 +318,7 @@ export class Link {
   forget(origin) {
     this.storage.remove(`${TOKEN_KEY}${origin}`);
     this.storage.remove(`${SERVER_KEY}${origin}`);
+    if (address(this.storage.get(LAST_KEY) ?? '')?.origin === origin) this.storage.remove(LAST_KEY);
     if (origin === this.origin) this.token = null;
   }
 
@@ -274,6 +344,44 @@ export class Link {
     }
 
     return entries.sort((a, b) => a.host.localeCompare(b.host) || a.path.localeCompare(b.path));
+  }
+
+  /**
+   * The page an app opens to pair with `server` by `code`: the address it is
+   * on, with the two parameters `boot` reads once and erases. With no code,
+   * the page opens on that server with what this device kept for it.
+   */
+  static paired(href, server, code) {
+    const current = parsed(href);
+
+    if (current === null || address(server.href) === null) return null;
+
+    const next = new URL(current.href);
+
+    next.hash = '';
+    next.searchParams.set(SERVER, directory(server).href);
+    if (code === null) next.searchParams.delete(PAIR);
+    else next.searchParams.set(PAIR, code);
+
+    return `${next.pathname}${next.search}`;
+  }
+
+  /** Whether this page is an app's own bundle rather than a server's page. */
+  bundled() {
+    return bundled(parsed(globalThis.location?.href ?? ''));
+  }
+
+  /**
+   * Whether this page has a server to talk to at all: one it was served by,
+   * one whose address is its own key, or one it holds a bearer or a code for.
+   * An app's bundle opened on none of them has only the question of which.
+   */
+  reachable() {
+    // The bundle is the page's own origin and no server: a request to it is
+    // answered by the app's files, and none of them is the daemon.
+    if (bundled(this.base)) return false;
+
+    return this.sameOrigin() || this.keyed || this.token !== null || this.pending !== null;
   }
 
   /** Navigation URL on the current page that switches to `base`. */

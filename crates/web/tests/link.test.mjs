@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { Link, address } from '../site/link.mjs';
+import { Link, address, pairing as handed } from '../site/link.mjs';
 
 /** A place and a history to boot in, as a browser has: the address a page was
  *  opened at, and the one it is left at. */
@@ -362,4 +362,89 @@ test('switching target strips stale pair/hash and draftsKey isolates cross-origi
   place('https://other.example/k/');
   const own = new Link({ base: address('https://other.example/k/'), fetch: async () => ({}) });
   assert.equal(own.newDraftKey('/k/'), 'lh.new-draft.v1:/k/');
+});
+
+test('what a person hands an app is read as a server and a code', () => {
+  const read = (text) => {
+    const got = handed(text);
+
+    return got === null ? null : { server: got.server.href, code: got.code };
+  };
+
+  // The address `lh serve --public-url` prints under its QR code.
+  assert.deepEqual(read('https://lh.example.com/workspace/pair/AbC-_9'), {
+    server: 'https://lh.example.com/workspace/',
+    code: 'AbC-_9',
+  });
+  assert.deepEqual(read('  https://lh.example.com/pair/X\n'), { server: 'https://lh.example.com/', code: 'X' },
+    'what a paste brings around it is not the address');
+
+  // The deep link a chat or a camera opens.
+  assert.deepEqual(read('lh://pair?url=https%3A%2F%2Fh.example%2Fk%2F&code=Q'), { server: 'https://h.example/k/', code: 'Q' });
+
+  // A server's address alone: one whose key is its path, or one paired before.
+  assert.deepEqual(read('http://100.64.0.2:10804/k'), { server: 'http://100.64.0.2:10804/k/', code: null });
+
+  for (const wrong of ['', 'lh serve', 'javascript:alert(1)', 'lh://other?url=https%3A%2F%2Fh%2F&code=A',
+    'lh://pair?url=file%3A%2F%2F%2Fetc&code=A', 'lh://pair?url=https%3A%2F%2Fh%2F', 'ftp://h/pair/A']) {
+    assert.equal(handed(wrong), null, `${JSON.stringify(wrong)} is no way to a server`);
+  }
+});
+
+test('the page that pairs is the one boot reads, and a code is not kept in it once read', () => {
+  const server = address('https://lh.example.com/k/');
+
+  assert.equal(Link.paired('tauri://localhost/index.html', server, 'C D'),
+    '/index.html?server=https%3A%2F%2Flh.example.com%2Fk%2F&pair=C+D');
+  assert.equal(Link.paired('tauri://localhost/index.html?pair=OLD#x', server, null),
+    '/index.html?server=https%3A%2F%2Flh.example.com%2Fk%2F', 'with no code, an old one is not carried');
+
+  const world = place('tauri://localhost/index.html?server=https%3A%2F%2Flh.example.com%2Fk%2F&pair=C+D');
+  const link = Link.boot({ storage: world.storage, fetch: asked().fetch });
+
+  assert.equal(link.base.href, 'https://lh.example.com/k/');
+  assert.equal(link.pending, 'C D');
+});
+
+test('an app opened from its icon goes back to the server it was on', () => {
+  const world = place('tauri://localhost/?server=https%3A%2F%2Flh.example.com%2Fk%2F');
+
+  world.storage.set('lh.link.v1:https://lh.example.com', 'id.secret');
+  Link.boot({ storage: world.storage, fetch: asked().fetch });
+
+  // Started again with no word of a server.
+  const again = Link.boot({ href: 'tauri://localhost/', storage: world.storage, fetch: asked().fetch });
+
+  assert.equal(again.base.href, 'https://lh.example.com/k/');
+  assert.equal(again.token, 'id.secret');
+  assert.equal(again.reachable(), true);
+
+  // A server forgotten is not gone back to: the app asks which instead.
+  again.forget('https://lh.example.com');
+
+  const after = Link.boot({ href: 'tauri://localhost/', storage: world.storage, fetch: asked().fetch });
+
+  assert.equal(after.reachable(), false, 'an app that holds nothing asks which server');
+});
+
+test('a server is remembered as the last one only by an app, never by a tab', () => {
+  const world = place('https://lh.example.com/?server=https%3A%2F%2Fother.example%2F');
+
+  Link.boot({ storage: world.storage, fetch: asked().fetch });
+
+  assert.equal(world.storage.get('lh.last.v1'), null);
+});
+
+test('a page some server served can always reach it; an app pointed at nothing cannot', () => {
+  place('https://lh.example.com/k/');
+  assert.equal(Link.boot({ fetch: asked().fetch }).reachable(), true);
+
+  const world = place('tauri://localhost/');
+
+  assert.equal(Link.boot({ storage: world.storage, fetch: asked().fetch }).reachable(), false);
+  // On Android and Windows the bundle is an http origin, and the page is at
+  // it: it is still no server, though a request to it is a same-origin one.
+  place('http://tauri.localhost/');
+  assert.equal(Link.boot({ storage: world.storage, fetch: asked().fetch }).reachable(), false,
+    'the bundle on Android and Windows is no server either');
 });

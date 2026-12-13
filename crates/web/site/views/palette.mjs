@@ -353,6 +353,14 @@ export class PaletteView {
         );
       }
 
+      if (this.handlers.bundled()) {
+        rows.push(
+          item('add a server', () => { this.close(); this.handlers.onAddServer(); }, {
+            about: 'pair with another by the address it prints',
+          }),
+        );
+      }
+
       return rows;
     }
 
@@ -502,7 +510,10 @@ export class PaletteView {
 
     const servers = this.handlers.servers();
 
-    if (servers.length > 1 || (servers.length === 1 && !servers[0].active)) {
+    // An app holds its servers itself, so it always has the way to another;
+    // a page a server served is that server's, and offers the row only where
+    // this device paired with another.
+    if (this.handlers.bundled() || servers.length > 1 || (servers.length === 1 && !servers[0].active)) {
       const active = servers.find((entry) => entry.active);
 
       own.push(

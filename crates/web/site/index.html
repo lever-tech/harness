@@ -277,5 +277,22 @@
   </nav>
 
 </div>
+
+  <!-- An app with no server to talk to yet: the one question it has, which
+       server, answered by the address `lh serve` printed under its code. A
+       browser tab is always some server's page and never shows it. -->
+  <form class="reach" id="reach" hidden novalidate>
+    <svg class="mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M7 5h1v1H7zM13 5h1v1h-1zM6 6h2v1H6zM12 6h2v1h-2zM5 7h3v1H5zM11 7h3v1h-3zM4 8h4v1H4zM10 8h4v1h-4zM3 9h5v1H3zM9 9h5v1H9zM2 10h12v1H2z"/></svg>
+    <h1 class="reach-title">pair with a server</h1>
+    <p class="reach-about" id="reach-about">The address <code>lh serve --public-url</code> prints under its code, within a minute of it.</p>
+    <div class="reach-field">
+      <input id="reach-address" type="url" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+             enterkeyhint="go" aria-describedby="reach-about reach-said" placeholder="https://host/pair/code">
+      <button class="reach-go" id="reach-go" type="submit">pair</button>
+    </div>
+    <p class="reach-said" id="reach-said" role="status"></p>
+    <ul class="reach-saved" id="reach-saved" role="list" aria-label="paired servers"></ul>
+    <button class="reach-back link" id="reach-back" type="button" hidden>back to the sessions</button>
+  </form>
 </body>
 </html>

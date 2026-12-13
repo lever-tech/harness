@@ -2,6 +2,7 @@
 
 import { Transport, RETRY_LIMIT, randomHex } from './transport.mjs';
 import { Link } from './link.mjs';
+import { ReachView } from './views/reach.mjs';
 import { Objects, objectPath } from './objects.mjs';
 import { Bridge } from './bridge.mjs';
 import { Slot } from './notice.mjs';
@@ -178,6 +179,11 @@ const dom = {
   back: byId('back'),
   navAsks: byId('nav-asks'),
   navCommands: byId('nav-commands'),
+  reach: byId('reach'),
+  reachAddress: byId('reach-address'),
+  reachSaid: byId('reach-said'),
+  reachSaved: byId('reach-saved'),
+  reachBack: byId('reach-back'),
 };
 
 const clientId = makeClientId();
@@ -1021,6 +1027,8 @@ const paletteView = new PaletteView(dom, {
   hasQueued: () => transcriptView.hasQueued(),
   onPreferences: () => prefsView.open(),
   servers: () => link.saved(),
+  bundled: () => link.bundled(),
+  onAddServer: () => reachView.show(),
   onSwitchServer: (base) => {
     const target = Link.target(location.href, base);
 
@@ -1073,6 +1081,19 @@ function says(text, detail, severity) {
     }, FLASH_MS);
   }
   schedule();
+}
+
+/** What a pairing that failed comes to, in words a person can act on. */
+function pairingSentence(error) {
+  const said = error instanceof Error ? error.message : String(error);
+
+  if (/\(404\)/.test(said)) return 'That code is spent or a minute old: ask the server for a new one.';
+  if (/\(403\)/.test(said)) return 'The server refused this app: is its address the one --public-url gives?';
+  if (error instanceof TypeError || error?.name === 'TimeoutError') {
+    return 'The server did not answer at that address. Is this device on its network, and allowed to reach it?';
+  }
+
+  return `Pairing failed: ${said}.`;
 }
 
 function fail(error) {
@@ -2073,9 +2094,32 @@ function openAskedSession() {
   if (asked) dom.draft.focus({ preventScroll: true });
 }
 
+/**
+ * The question an app's page asks when it has no server: which. Answering it
+ * opens the page `Link.boot` reads, so a code typed here is spent where one a
+ * deep link carried is.
+ */
+const reachView = new ReachView(dom, {
+  saved: () => Link.saved(),
+  reachable: () => link.reachable() && bridge !== null,
+  canReach: (server) => Link.saved().some((entry) => entry.origin === server.origin) || new Link({ base: server }).keyed,
+  go: (server, code) => {
+    const target = Link.paired(location.href, server, code);
+
+    if (target !== null) location.assign(target);
+  },
+});
+
 async function boot() {
   syncThemeColor();
   schedule();
+
+  // An app's page that was pointed at nothing asks which server, and does
+  // nothing else: there is no one to ask anything of yet.
+  if (!link.reachable()) {
+    reachView.show();
+    return;
+  }
 
   // A link that carried a code is traded for a bearer before the stream is
   // opened: the code is spent once, and every request after carries the token
@@ -2084,6 +2128,13 @@ async function boot() {
     try {
       await link.pair();
     } catch (error) {
+      // An app that holds nothing else asks again, saying what went wrong; a
+      // page that still reaches its server says so in its own line.
+      if (!link.reachable()) {
+        reachView.show(pairingSentence(error));
+        return;
+      }
+
       fail(error);
       return;
     }

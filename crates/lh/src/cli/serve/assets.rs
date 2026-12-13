@@ -131,6 +131,12 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../../../web/site/views/prefs.mjs"),
     ),
     (
+        // The question an app asks before it has a server.
+        "/views/reach.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/views/reach.mjs"),
+    ),
+    (
         // What this device keeps of the page, apart from the server.
         "/device.mjs",
         "text/javascript; charset=utf-8",

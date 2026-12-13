@@ -217,6 +217,64 @@ summary .head,
 
 .prefs-note { padding: 8px var(--lv-hang) 4px; color: var(--lv-muted); text-wrap: pretty; }
 
+/* ---- the question an app asks before it has a server ----
+   One column on the ground: the mark, what is asked, and one field with its
+   one action — the composer's plane, so the place a person types reads the
+   same before a server as after one. Paired servers stand under it as rows. */
+.reach:not([hidden]) { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
+.reach > * { width: min(100%, 440px); }
+.reach .mark { width: 64px; height: 64px; margin-bottom: 12px; color: var(--lv-rule-control); }
+.reach-title { font-size: 20px; font-weight: 600; letter-spacing: -0.012em; color: var(--lv-ink); }
+.reach-about { color: var(--lv-muted); font-size: 14px; text-wrap: pretty; }
+.reach-about code { font: 400 13px var(--lv-font-mono); color: var(--lv-body); }
+.reach-field {
+  display: flex;
+  gap: 6px;
+  padding: var(--lv-plane-pad);
+  background: var(--lv-ground);
+  border: 1px solid var(--lv-rule);
+  border-radius: var(--lv-r-inner);
+}
+.reach-field:focus-within { border-color: var(--lv-rule-hi); }
+.reach-field input {
+  flex: 1;
+  min-width: 0;
+  height: var(--lv-target-plane);
+  padding: 0 8px;
+  font: 400 14px var(--lv-font-mono);
+  color: var(--lv-ink);
+  background: none;
+  border: 0;
+  outline: none;
+}
+.reach-field input::placeholder { color: var(--lv-muted); }
+.reach-go {
+  flex: none;
+  height: var(--lv-target-plane);
+  padding: 0 14px;
+  border-radius: calc(var(--lv-r-inner) - var(--lv-plane-pad) - 1px);
+  background: var(--lv-ink);
+  color: var(--lv-ground);
+  font-size: 14px;
+}
+.reach-go:focus-visible { outline: 1px solid var(--lv-rule-control); outline-offset: 2px; }
+.reach-said { min-height: 1.4em; font-size: 13px; color: var(--lv-fault); text-wrap: pretty; }
+.reach-saved { display: grid; border-top: 1px solid var(--lv-rule); }
+.reach-server {
+  width: 100%;
+  height: var(--lv-target);
+  padding: 0 4px;
+  text-align: left;
+  color: var(--lv-body);
+  font-size: 14px;
+  border-bottom: 1px solid var(--lv-rule);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reach-server:hover { color: var(--lv-ink); background: var(--lv-surface); }
+.reach > .reach-back { align-self: center; width: auto; height: var(--lv-target); font-size: 14px; }
+
 /* ---- the pane's corner, while the sidebar is folded ---- */
 
 /* The way back to the sidebar, and under that a new session: one column, because

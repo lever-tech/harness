@@ -122,6 +122,20 @@ code, pre {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
+/* An app's page with no server yet is one question, drawn in place of `#app`
+   and keeping the same room from the cut-outs: the one other frame there is.
+   The keyboard is under its field, so it centres on what is left above it. */
+.reach {
+  box-sizing: border-box;
+  height: var(--app-h);
+  padding:
+    calc(env(safe-area-inset-top) + 24px)
+    calc(env(safe-area-inset-right) + var(--lv-hang))
+    calc(env(safe-area-inset-bottom) + 24px)
+    calc(env(safe-area-inset-left) + var(--lv-hang));
+  overflow-y: auto;
+}
+
 /* A soft keyboard covers the bottom edge: the home indicator's room is under it. */
 #app[data-keyboard] { padding-bottom: 0; }
 
