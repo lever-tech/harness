@@ -975,6 +975,9 @@ summary:hover,
   .md ol, .md ul { padding-left: 20px; }
   .copy-button { opacity: 1; pointer-events: auto; }
   .spine { display: none !important; }
+  /* The names take what the longest of them needs and no more, so what a row
+     does keeps the rest of a narrow plane rather than a few letters of it. */
+  .pick { grid-template-columns: minmax(0, max-content) max-content minmax(0, 1fr) max-content; }
   .pick li { column-gap: 16px; }
   .pick .key { display: none; }
 

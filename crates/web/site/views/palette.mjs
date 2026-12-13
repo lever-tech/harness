@@ -13,7 +13,7 @@ import { NARROW, STATE_WORDS, setText } from './sidebar.mjs';
 const GLOBAL = new Set(['before', 'profile', 'effort', 'shell']);
 
 /** The commands reached for most, in the order the palette lists them first. */
-const FIRST = ['zoom', 'effort', 'profile', 'preferences', 'timeline', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
+const FIRST = ['zoom', 'effort', 'profile', 'preferences', 'timeline', 'compact', 'name', 'new session', 'fold sidebar'];
 
 /**
  * The two words one row can carry: the sidebar's fold is named by what pressing
