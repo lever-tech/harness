@@ -49,9 +49,11 @@
           LH_GIT_DIRTY = if gitDirty then "1" else "";
           cargoBuildFlags = [ "-p" "lh" "--bin" "lh" ]
             ++ lib.optionals (!doCheck) [ "--features" "web" ];
-          # Every workspace crate's tests, as `mk test` runs them.
+          # Every workspace crate's tests.
           cargoTestFlags = [ "--workspace" ];
           nativeBuildInputs = [ pkgs.installShellFiles pkgs.lld ];
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
           preBuild = lib.optionalString (!doCheck) ''
             sh scripts/web-wasm "$PWD/target"
             export LH_WEB_WASM="$PWD/target/wasm32-unknown-unknown/release/lh_web.wasm"
@@ -89,6 +91,8 @@
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.lld ] ++ inputs;
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
             doCheck = false;
             buildPhase = command;
             installPhase = "touch $out";
@@ -110,13 +114,15 @@
           default = pkgs.mkShell {
             # Each worktree builds in its own `target/`, cargo's default, so
             # one worktree's tests never run another's `lh`. `lld` brings
-            # `wasm-ld`, which `mk build-web` needs, and `sccache` shares
-            # compiled third-party dependencies across worktrees.
+            # `wasm-ld` and fast Linux linking, and `sccache` shares compiled
+            # third-party dependencies across worktrees.
             packages = [
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
               pkgs.sccache pkgs.gitMinimal pkgs.cacert pkgs.coreutils
             ];
             RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
           };
 
           # Fastest local dev iteration shell: same pinned `rustc`, with
@@ -146,6 +152,8 @@
             packages = [
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
             ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.pkg-config ] ++ gui;
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
             shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               export PKG_CONFIG_PATH="${lib.makeSearchPathOutput "dev" "lib/pkgconfig" gui}:''${PKG_CONFIG_PATH:-}"
               export LD_LIBRARY_PATH="${lib.makeLibraryPath gui}:''${LD_LIBRARY_PATH:-}"
@@ -178,9 +186,8 @@
             touch $out
           '';
           clippy = lint system "clippy" [ pkgs.clippy ] "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";
-          # The portable crates must build for the browser target, as
-          # `mk wasm-core` runs it. `cargo check` links nothing, so it needs
-          # neither clippy nor rustfmt.
+          # The portable crates must build for the browser target. `cargo check`
+          # links nothing, so it needs neither clippy nor rustfmt.
           wasm-core = lint system "wasm-core" [] "sh scripts/wasm-core";
           audit =
             let
@@ -203,25 +210,15 @@
               src = pkgs.lib.fileset.toSource {
                 root = ./.;
                 fileset = pkgs.lib.fileset.unions [
-                  ./crates/web/site/link.mjs
-                  ./crates/web/site/objects.mjs
-                  ./crates/web/site/reveal.mjs
-                  ./crates/web/site/transport.mjs
-                  ./crates/web/tests/link.test.mjs
-                  ./crates/web/tests/objects.test.mjs
-                  ./crates/web/tests/reveal.test.mjs
-                  ./crates/web/tests/transport.test.mjs
+                  ./crates/web/site
+                  ./crates/web/tests
                 ];
               };
             in
             pkgs.runCommand "lh-web-js-check" {
               nativeBuildInputs = [ pkgs.nodejs ];
             } ''
-              node --test \
-                ${src}/crates/web/tests/link.test.mjs \
-                ${src}/crates/web/tests/objects.test.mjs \
-                ${src}/crates/web/tests/reveal.test.mjs \
-                ${src}/crates/web/tests/transport.test.mjs
+              node --test ${src}/crates/web/tests/*.test.mjs
               touch $out
             '';
         });

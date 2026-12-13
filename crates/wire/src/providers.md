@@ -4,7 +4,7 @@ This file is the living specification of `lh`'s provider wires, dialects,
 retry/error policy, and transport bounds. Every table inside
 `<!-- BEGIN:... -->` / `<!-- END:... -->` markers is verified byte-for-byte
 against the Rust source by `crates/daemon/tests/integration/providers_doc.rs`
-during `mk check`.
+during `cargo test`.
 
 ## Wires
 

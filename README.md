@@ -23,7 +23,7 @@ _A lean, fast, customizable agent harness_
 ## Documentation
 
 - [Configuration](./crates/config/src/config.md) (`lh config help`)
-- [Providers](./PROVIDERS.md)
+- [Providers](./crates/wire/src/providers.md)
 - [Desktop App](./desktop/README.md)
 
 ## License

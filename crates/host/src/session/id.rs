@@ -170,10 +170,8 @@ mod tests {
     }
     #[test]
     fn runtime_and_offline_auditor_share_lookup_cases() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/session-lookup.json"
-        ))
-        .unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/session-lookup.json")).unwrap();
         let tmp = lh_testkit::tempdir();
         for directory in fixture["directories"].as_array().unwrap() {
             std::fs::create_dir_all(tmp.path().join(directory.as_str().unwrap())).unwrap();

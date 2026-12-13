@@ -1,4 +1,4 @@
-//! Drift test verifying that `PROVIDERS.md` matches the live Rust constants
+//! Drift test verifying that `crates/wire/src/providers.md` matches the live Rust constants
 //! across `lh-core`, `lh-config`, `lh-wire`, `lh-host`, and `lh-session`, plus
 //! bound-ordering invariants that prevent cross-crate timeout/retry mismatches.
 use lh_config::settings::{
@@ -8,18 +8,18 @@ use lh_config::settings::{
 use lh_core::model::{Dialect, Wire};
 use lh_session::{record::VERSION, retry};
 
-const DOC: &str = include_str!("../../../../PROVIDERS.md");
+const DOC: &str = include_str!("../../../wire/src/providers.md");
 
 fn section(doc: &str, name: &str) -> String {
     let start = format!("<!-- BEGIN:{name} -->\n");
     let end = format!("\n<!-- END:{name} -->");
     let after = doc
         .split_once(&start)
-        .unwrap_or_else(|| panic!("missing {start:?} in PROVIDERS.md"))
+        .unwrap_or_else(|| panic!("missing {start:?} in crates/wire/src/providers.md"))
         .1;
     after
         .split_once(&end)
-        .unwrap_or_else(|| panic!("missing {end:?} in PROVIDERS.md"))
+        .unwrap_or_else(|| panic!("missing {end:?} in crates/wire/src/providers.md"))
         .0
         .to_owned()
 }
