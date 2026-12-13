@@ -1,8 +1,7 @@
 # The desktop wrapper
 
 One window, the page `lh serve` hands out, and a server of the person's — their
-own, or one this app starts on this machine and ends with the window: the "page
-in the app's own bundle" shape `docs/tauri-prep.md` prepared. The app carries
+own, or one this app starts on this machine and ends with the window. The app carries
 `crates/web/site` and `lh_web.wasm` and opens them at `tauri://localhost`
 (macOS, Linux) or `http://tauri.localhost` (Windows), so every request it makes
 to a server is another origin's, with a bearer instead of a cookie.
