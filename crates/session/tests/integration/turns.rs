@@ -1037,3 +1037,35 @@ fn a_log_a_fault_left_recovers_to_nothing_more() {
     assert_eq!(ends(&reader.log), 1, "one end, and no second");
     assert!(reader.machine.state().queue().is_empty(), "and none waits");
 }
+
+#[test]
+fn a_steered_turn_leaves_stopping_once_the_prompt_goes() {
+    use lh_core::conversation::Status;
+    use lh_core::status::Phase;
+
+    // Steered while the request is out: the next request is not stopping.
+    let mut session = Session::new(auto());
+    session.prompt("first");
+    let first = session.request();
+    session.prompt("override now");
+    session.feed(Input::Steer);
+    assert_eq!(session.phase(), Some(Phase::Stopping));
+    session.feed(Input::Replied {
+        request: first,
+        exchange: Box::new(cancelled("")),
+    });
+    let second = session.request();
+    assert_eq!(session.phase(), Some(Phase::Requested));
+
+    // Steered while a call runs: the same, once the call is killed.
+    session.feed(Input::Replied {
+        request: second,
+        exchange: Box::new(calls(&[("c1", "sleep 99")])),
+    });
+    session.prompt("skip tools");
+    session.feed(Input::Steer);
+    assert_eq!(session.phase(), Some(Phase::Stopping));
+    session.ran("c1", Status::Cancelled);
+    let _ = session.request();
+    assert_eq!(session.phase(), Some(Phase::Requested));
+}

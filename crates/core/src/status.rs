@@ -135,6 +135,17 @@ impl Ledger {
         true
     }
 
+    /// A steer's interrupt is spent: the queued prompt goes, and the turn
+    /// works again rather than stopping.
+    pub fn resumed(&mut self, now: Moment) {
+        if self.status.phase != Phase::Stopping {
+            return;
+        }
+        self.accrue(now);
+        self.status.phase = Phase::Queued;
+        self.phase_at = self.at;
+    }
+
     pub fn requested(&mut self, now: Moment, attempt: u32) {
         self.accrue(now);
         self.status.attempt = attempt;
