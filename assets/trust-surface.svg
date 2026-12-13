@@ -1,6 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="766" height="506" viewBox="0 0 766 506" role="img" aria-label="production lines of code for agent harnesses: runtime source plus production dependencies">
   <style>
     .bg { fill: #000000; }
+    .hero-bg { fill: #0f0f13; }
+    .hero-accent { fill: #f4f4f5; }
     .title { font: 600 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f4f4f5; letter-spacing: -0.015em; }
     .legend { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #a1a1aa; }
     .hdr { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #62626c; }
@@ -10,17 +12,19 @@
     .name { font: 500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #e4e4e7; }
     .name-lh { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
     .lang { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #63636e; }
+    .lang-lh { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #8a8a96; }
     .src { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8a8a96; text-anchor: end; }
     .src-lh { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #f4f4f5; text-anchor: end; }
     .val { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .mult { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #71717a; }
-    .mult-lh { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #d4d4d8; }
   </style>
   <rect class="bg" width="766" height="506"/>
+  <rect class="hero-bg" x="22" y="104" width="708" height="44"/>
+  <rect class="hero-accent" x="22" y="104" width="2" height="44"/>
   <text class="title" x="36" y="50">production lines of code</text>
   <rect x="560" y="40" width="10" height="10" fill="#d4d4d8"/>
   <text class="legend" x="576" y="49">source</text>
-  <rect x="634" y="40" width="10" height="10" fill="#27272d"/>
+  <rect x="634" y="40" width="10" height="10" fill="#2c2c34"/>
   <text class="legend" x="650" y="49">dependencies</text>
   <text class="hdr" x="204" y="92" text-anchor="end">source</text>
   <text class="hdr" x="232" y="92" text-anchor="middle">0</text>
@@ -37,12 +41,12 @@
   <line class="axis" x1="232" y1="104" x2="232" y2="472"/>
   <line class="axis" x1="232" y1="472" x2="730" y2="472"/>
   <text class="name-lh" x="36" y="124.5">lever harness</text>
-  <text class="lang" x="36" y="138.0">rust</text>
+  <text class="lang-lh" x="36" y="138.0">rust</text>
   <text class="src-lh" x="204" y="130.0">71k</text>
   <rect x="232.0" y="114.0" width="3.0" height="24" fill="#f4f4f5"/>
-  <rect x="235.0" y="114.0" width="7.6" height="24" fill="#27272d"/>
-  <rect x="250.6" y="114.0" width="63.4" height="24" fill="#000000"/>
-  <text class="val" x="254.6" y="130.0" fill="#f4f4f5">531k<tspan class="mult-lh" dx="9">1×</tspan></text>
+  <rect x="235.0" y="114.0" width="7.6" height="24" fill="#2c2c34"/>
+  <rect x="250.6" y="114.0" width="63.4" height="24" fill="#0f0f13"/>
+  <text class="val" x="254.6" y="130.0" fill="#f4f4f5">531k<tspan class="mult" dx="9">1×</tspan></text>
   <text class="name" x="36" y="170.5">deepseek harness</text>
   <text class="lang" x="36" y="184.0">typescript</text>
   <text class="src" x="204" y="176.0">587k</text>
