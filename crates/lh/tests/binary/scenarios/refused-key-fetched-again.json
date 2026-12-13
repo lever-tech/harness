@@ -1,0 +1,35 @@
+{
+  "replies": [
+    {},
+    {},
+    {
+      "status": 401
+    },
+    {}
+  ],
+  "steps": [
+    {
+      "run": "one",
+      "exit": 0
+    },
+    {
+      "run": "two",
+      "exit": 0
+    },
+    {
+      "run": "refused",
+      "exit": 1
+    },
+    {
+      "run": "after",
+      "exit": 0
+    }
+  ],
+  "requests": 4,
+  "keys": [
+    0,
+    0,
+    0,
+    1
+  ]
+}

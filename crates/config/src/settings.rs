@@ -44,6 +44,9 @@ pub const MCP_TIMEOUT_S: u32 = 60;
 /// Deadline for running `api_key_command` before failing a provider request,
 /// in seconds.
 pub const API_KEY_TIMEOUT_S: u32 = 60;
+/// How long the key an `api_key_command` printed is used before the command
+/// runs again, unless the provider refuses it first, in seconds.
+pub const API_KEY_HOLD_S: u32 = 3600;
 /// Longest `api_key_command` allowed, in bytes.
 pub const API_KEY_COMMAND_LIMIT: usize = 4096;
 /// Tokens kept free at compaction when `compact_reserve` is unset.
