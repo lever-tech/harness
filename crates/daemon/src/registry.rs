@@ -412,10 +412,26 @@ impl<H: Host> Registry<H> {
 
     /// The thread's body: mail until `Close`, a tick when one is due.
     pub fn run(self, mailbox: Receiver<Post>, clock: impl Fn() -> Moment) {
+        self.run_paced(mailbox, None, clock);
+    }
+
+    /// Runs the registry on `clock`, slicing waits when `clock` is synthetic.
+    pub fn run_on(self, mailbox: Receiver<Post>, clock: &lh_host::clock::Clock) {
+        let cap = (!clock.runs()).then_some(std::time::Duration::from_millis(2));
+        self.run_paced(mailbox, cap, || clock.moment());
+    }
+
+    fn run_paced(
+        self,
+        mailbox: Receiver<Post>,
+        poll_cap: Option<std::time::Duration>,
+        clock: impl Fn() -> Moment,
+    ) {
         crate::run_until_deadline(
             self,
             mailbox,
             |registry| registry.deadline().map(|due| due.since(clock())),
+            poll_cap,
             || Post::Tick,
             |registry, post| registry.deliver(post, clock()),
         );

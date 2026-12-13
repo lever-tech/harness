@@ -26,12 +26,19 @@ impl Http {
             .responses
             .pop_front()
             .ok_or_else(|| protocol("disconnected after dispatch; remote outcome unknown"))?;
-        let reader = BufReader::with_capacity(7, Pieces::new(&bytes, &mut Rng::new(29)));
         use crate::http::Headers as _;
-        let mut fixture = crate::http::fixture(reader)
-            .map_err(|_| protocol("invalid HTTP response; remote outcome unknown"))?;
-        let reply = reply_from_headers(fixture.status, |name| fixture.headers(name))?;
-        self.accept(message, reply, &mut fixture, until)
+        if bytes.len() > 64 * 1024 {
+            let mut fixture = crate::http::fixture(BufReader::new(bytes.as_slice()))
+                .map_err(|_| protocol("invalid HTTP response; remote outcome unknown"))?;
+            let reply = reply_from_headers(fixture.status, |name| fixture.headers(name))?;
+            self.accept(message, reply, &mut fixture, until)
+        } else {
+            let reader = BufReader::with_capacity(7, Pieces::new(&bytes, &mut Rng::new(29)));
+            let mut fixture = crate::http::fixture(reader)
+                .map_err(|_| protocol("invalid HTTP response; remote outcome unknown"))?;
+            let reply = reply_from_headers(fixture.status, |name| fixture.headers(name))?;
+            self.accept(message, reply, &mut fixture, until)
+        }
     }
 }
 
@@ -411,6 +418,7 @@ fn response_and_event_limits_are_explicit() {
     );
     let notices = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/test\"}\n\n".repeat(1024);
     let tail = "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n\n";
+    let comment = format!(": {}\n", "c".repeat(4093));
     for (media, body) in [
         ("application/json", raw),
         ("text/event-stream", format!("{notices}{tail}")),
@@ -420,7 +428,10 @@ fn response_and_event_limits_are_explicit() {
         ),
         (
             "text/event-stream",
-            format!("{}\n{tail}", ": comment\n".repeat(OUTPUT_LIMIT / 9 + 1)),
+            format!(
+                "{}\n{tail}",
+                comment.repeat(OUTPUT_LIMIT / comment.len() + 1)
+            ),
         ),
     ] {
         let (servers, sent) = install(

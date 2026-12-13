@@ -2,29 +2,33 @@
 /// it with the note after it, so no backend sees a trailing assistant turn.
 #[test]
 fn broken_stream_keeps_shown_text_and_retries_from_it_on_every_wire() {
-    for wire in WIRES {
-        let truncated = match wire {
-            "chat_completions" => cut(json!({"content":"shown-text"})),
-            "openai_responses" => events(&[
-                json!({"type":"response.created","response":{"id":"response-fixture"}}),
-                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m","role":"assistant","status":"in_progress","content":[]}}),
-                json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"shown-text"}),
-            ]),
-            _ => claude_cut(),
-        };
-        let replies = vec![response(&truncated), response(&stream(wire, None))];
-        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}}}));
-        let output = run_in(tmp.path());
-        assert!(output.status.success(), "{wire}: {}", stderr(&output));
-        assert_eq!(kinds(&output, "attempt"), 2, "{wire}");
-        let requests = peer.finish();
-        assert_eq!(requests.len(), 2, "{wire}");
-        assert_eq!(kinds(&output, "dropped"), 0, "{wire}");
-        assert!(!sent_text(&requests[0]).contains("shown-text"), "{wire}");
-        assert!(sent_text(&requests[1]).contains("shown-text"), "{wire}");
-        assert!(sent_text(&requests[1]).contains(CONTINUED), "{wire}");
-        assert!(logged(tmp.path()).contains("shown-text"), "{wire}");
-    }
+    std::thread::scope(|scope| {
+        for wire in WIRES {
+            scope.spawn(move || {
+                let truncated = match wire {
+                    "chat_completions" => cut(json!({"content":"shown-text"})),
+                    "openai_responses" => events(&[
+                        json!({"type":"response.created","response":{"id":"response-fixture"}}),
+                        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m","role":"assistant","status":"in_progress","content":[]}}),
+                        json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"shown-text"}),
+                    ]),
+                    _ => claude_cut(),
+                };
+                let replies = vec![response(&truncated), response(&stream(wire, None))];
+                let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}}}));
+                let output = run_in(tmp.path());
+                assert!(output.status.success(), "{wire}: {}", stderr(&output));
+                assert_eq!(kinds(&output, "attempt"), 2, "{wire}");
+                let requests = peer.finish();
+                assert_eq!(requests.len(), 2, "{wire}");
+                assert_eq!(kinds(&output, "dropped"), 0, "{wire}");
+                assert!(!sent_text(&requests[0]).contains("shown-text"), "{wire}");
+                assert!(sent_text(&requests[1]).contains("shown-text"), "{wire}");
+                assert!(sent_text(&requests[1]).contains(CONTINUED), "{wire}");
+                assert!(logged(tmp.path()).contains("shown-text"), "{wire}");
+            });
+        }
+    });
 }
 const CONTINUED: &str = "stopped before it was complete";
 fn sent_text(request: &lh_testkit::Captured) -> String {
@@ -84,44 +88,56 @@ fn blank_final_replies_retry_and_a_lone_thought_is_gone_on_from_on_each_wire() {
     let thought = events(&[
         json!({"choices":[{"index":0,"delta":{"reasoning":"not a final answer","content":" \t"},"finish_reason":"stop"}]}),
     ]) + "data: [DONE]\n\n";
-    for wire in WIRES {
-        let chat = wire == "chat_completions";
-        let blank = match wire {
-            "chat_completions" => response(&thought),
-            _ => answer(wire, " \t\n "),
-        };
-        let replies = vec![answer(wire, ""), blank, answer(wire, "usable answer")];
-        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}},"retry_budget_s":5}));
-        lh_testkit::succeeded(&run(tmp.path(), "answer"));
-        let requests = peer.stop();
-        assert_eq!(requests.len(), 3, "{wire}");
-        assert_eq!(requests[0].body, requests[1].body, "{wire}");
-        let log = log(tmp.path());
-        let attempts = of_type(&log, "attempt");
-        assert_eq!(attempts.len(), 3);
-        assert_eq!(attempts[0]["error"], "EmptyResponse", "{wire}");
-        assert!((500..1000).contains(&attempts[0]["retry_ms"].as_u64().unwrap()));
-        match chat {
-            true => {
-                assert_eq!(attempts[1]["error"], "ReasoningOnly", "{wire}");
-                assert_eq!(attempts[1]["retry_ms"], 0, "{wire}");
-                assert!(sent_text(&requests[2]).contains("not a final answer"));
-                assert!(sent_text(&requests[2]).contains(CONTINUED));
-            }
-            false => {
-                assert_eq!(attempts[1]["error"], "EmptyResponse", "{wire}");
-                assert!((1000..2000).contains(&attempts[1]["retry_ms"].as_u64().unwrap()));
-                assert_eq!(requests[1].body, requests[2].body, "{wire}");
-            }
+    std::thread::scope(|scope| {
+        for wire in WIRES {
+            let thought = thought.clone();
+            scope.spawn(move || {
+                let chat = wire == "chat_completions";
+                let blank = match wire {
+                    "chat_completions" => response(&thought),
+                    _ => answer(wire, " \t\n "),
+                };
+                let replies = vec![answer(wire, ""), blank, answer(wire, "usable answer")];
+                let (tmp, peer) = fixture(
+                    replies,
+                    json!({"model":{"provider":{"wire":wire}},"retry_budget_s":5}),
+                );
+                lh_testkit::succeeded(&run(tmp.path(), "answer"));
+                let requests = peer.stop();
+                assert_eq!(requests.len(), 3, "{wire}");
+                assert_eq!(requests[0].body, requests[1].body, "{wire}");
+                let log = log(tmp.path());
+                let attempts = of_type(&log, "attempt");
+                assert_eq!(attempts.len(), 3);
+                assert_eq!(attempts[0]["error"], "EmptyResponse", "{wire}");
+                assert!((500..1000).contains(&attempts[0]["retry_ms"].as_u64().unwrap()));
+                match chat {
+                    true => {
+                        assert_eq!(attempts[1]["error"], "ReasoningOnly", "{wire}");
+                        assert_eq!(attempts[1]["retry_ms"], 0, "{wire}");
+                        assert!(sent_text(&requests[2]).contains("not a final answer"));
+                        assert!(sent_text(&requests[2]).contains(CONTINUED));
+                    }
+                    false => {
+                        assert_eq!(attempts[1]["error"], "EmptyResponse", "{wire}");
+                        assert!((1000..2000).contains(&attempts[1]["retry_ms"].as_u64().unwrap()));
+                        assert_eq!(requests[1].body, requests[2].body, "{wire}");
+                    }
+                }
+                assert!(attempts[2]["error"].is_null());
+                let replies = answers(&log);
+                let last = replies.last().unwrap();
+                assert_eq!(last["message"]["content"], "usable answer");
+                assert!(last["message"]["reasoning"].is_null());
+                assert_eq!(replies.len(), if chat { 2 } else { 1 }, "{wire}");
+                assert_eq!(
+                    logged(tmp.path()).contains("not a final answer"),
+                    chat,
+                    "{wire}"
+                );
+            });
         }
-        assert!(attempts[2]["error"].is_null());
-        let replies = answers(&log);
-        let last = replies.last().unwrap();
-        assert_eq!(last["message"]["content"], "usable answer");
-        assert!(last["message"]["reasoning"].is_null());
-        assert_eq!(replies.len(), if chat { 2 } else { 1 }, "{wire}");
-        assert_eq!(logged(tmp.path()).contains("not a final answer"), chat, "{wire}");
-    }
+    });
 }
 
 /// A server that streams its reasoning as `reasoning_content` may read only

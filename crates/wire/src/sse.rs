@@ -90,14 +90,13 @@ impl<R: BufRead> Events<R> {
             }
 
             let room = max - line.len();
-            let slice = &available[..available.len().min(room)];
-            let end = slice.iter().position(|&b| b == b'\n');
-            let take = end.map_or(slice.len(), |i| i + 1);
-
-            line.extend_from_slice(&slice[..take]);
+            let mut slice = &available[..available.len().min(room)];
+            let before = line.len();
+            let take = slice.read_until(b'\n', &mut line)?;
+            let ended = take > 0 && line.len() > before && line.last() == Some(&b'\n');
             self.input.consume(take);
 
-            if end.is_some() {
+            if ended {
                 line.pop();
                 if line.last() == Some(&b'\r') {
                     line.pop();

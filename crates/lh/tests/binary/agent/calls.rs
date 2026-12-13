@@ -1,136 +1,147 @@
 #[test]
 fn ask_deny_and_unanswerable_calls_never_execute() {
-    for wire in WIRES {
-        for mode in ["ask", "deny", "duplicate", "partial"] {
-            let unsafe_call = "sh -c 'printf unsafe > marker'";
-            let mut calls = json!([call(0, "one", unsafe_call), call(1, "two", unsafe_call)]);
-            if mode == "duplicate" {
-                calls[1]["id"] = "one".into();
-            }
-            let mut body = stream(wire, Some(calls));
-            if mode == "partial" {
-                body.truncate(body.rfind("data: ").unwrap());
-            }
-            let mut replies = vec![response(&body)];
-            if mode == "deny" {
-                replies.push(response(&stream(wire, None)));
-            }
-            let policy = match mode {
-                "ask" => Value::Null,
-                "deny" => json!({"shell": {"sh -c.*": "deny"}}),
-                _ => allow(),
-            };
-            let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}},"policy":policy}));
-            let output = run(tmp.path(), "fixture");
-            let expected = match mode {
-                "ask" => 4,
-                "deny" => 0,
-                _ => 1,
-            };
-            assert_eq!(
-                output.status.code(),
-                Some(expected),
-                "{wire}/{mode}: {}",
-                stderr(&output)
-            );
-            assert!(!tmp.path().join("marker").exists());
-            let requests = peer.finish();
-            let log = logged(tmp.path());
-            if mode == "ask" || mode == "deny" {
-                assert!(log.contains(&format!(r#""decision":"{mode}""#)), "{log}");
-            }
-            if mode == "deny" {
-                // The model hears why, and no one is asked to override it.
-                let body = String::from_utf8_lossy(&requests[1].body);
-                assert!(body.contains("not run: denied by policy"), "{body}");
-            }
-            if mode == "ask" {
-                assert!(log.contains(r#""reason":"approval_required""#));
-            }
-            if mode == "partial" {
-                assert!(!log.contains("tool_calls"));
+    std::thread::scope(|scope| {
+        for wire in WIRES {
+            for mode in ["ask", "deny", "duplicate", "partial"] {
+                scope.spawn(move || {
+                    let unsafe_call = "sh -c 'printf unsafe > marker'";
+                    let mut calls =
+                        json!([call(0, "one", unsafe_call), call(1, "two", unsafe_call)]);
+                    if mode == "duplicate" {
+                        calls[1]["id"] = "one".into();
+                    }
+                    let mut body = stream(wire, Some(calls));
+                    if mode == "partial" {
+                        body.truncate(body.rfind("data: ").unwrap());
+                    }
+                    let mut replies = vec![response(&body)];
+                    if mode == "deny" {
+                        replies.push(response(&stream(wire, None)));
+                    }
+                    let policy = match mode {
+                        "ask" => Value::Null,
+                        "deny" => json!({"shell": {"sh -c.*": "deny"}}),
+                        _ => allow(),
+                    };
+                    let (tmp, peer) =
+                        fixture(replies, json!({"model":{"provider":{"wire":wire}},"policy":policy}));
+                    let output = run(tmp.path(), "fixture");
+                    let expected = match mode {
+                        "ask" => 4,
+                        "deny" => 0,
+                        _ => 1,
+                    };
+                    assert_eq!(
+                        output.status.code(),
+                        Some(expected),
+                        "{wire}/{mode}: {}",
+                        stderr(&output)
+                    );
+                    assert!(!tmp.path().join("marker").exists());
+                    let requests = peer.finish();
+                    let log = logged(tmp.path());
+                    if mode == "ask" || mode == "deny" {
+                        assert!(log.contains(&format!(r#""decision":"{mode}""#)), "{log}");
+                    }
+                    if mode == "deny" {
+                        // The model hears why, and no one is asked to override it.
+                        let body = String::from_utf8_lossy(&requests[1].body);
+                        assert!(body.contains("not run: denied by policy"), "{body}");
+                    }
+                    if mode == "ask" {
+                        assert!(log.contains(r#""reason":"approval_required""#));
+                    }
+                    if mode == "partial" {
+                        assert!(!log.contains("tool_calls"));
+                    }
+                });
             }
         }
-    }
+    });
 }
 #[test]
 fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
-    for wire in WIRES {
-        let mut calls = vec![
-            call(0, "runs", "sh -c 'printf ran > marker'"),
-            call(1, "json", "pwd"),
-            call(2, "tool", "pwd"),
-            call(3, "fields", "pwd"),
-            call(4, "slow", "sleep 600"),
-        ];
-        calls[1]["function"]["arguments"] = r#"{"command":"pwd""#.into();
-        calls[2]["function"]["name"] = "edit".into();
-        calls[3]["function"]["arguments"] = r#"{"command":"pwd","dir":"."}"#.into();
-        // The command moves its clock past its limit, then waits for good. It
-        // starts no process after the move, so none can miss the stop signal.
-        let slow = r#"sh -c 'echo 1000 > "$LH_CLOCK"; exec sleep 600'"#;
-        calls[4]["function"]["arguments"] = json!({"command":slow,"timeout":1}).to_string().into();
-        calls.extend((5..16).map(|i| call(i, &format!("extra-{i}"), "true")));
-        let replies = vec![
-            response(&stream(wire, Some(Value::Array(calls)))),
-            response(&stream(wire, None)),
-            response(&stream(wire, None)),
-        ];
-        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}}}));
-        let output = run(tmp.path(), "fixture");
-        assert!(output.status.success(), "{wire}: {}", stderr(&output));
-        assert_eq!(read(tmp.path(), "marker"), b"ran");
-        let output = run_in(tmp.path());
-        assert!(output.status.success(), "{wire}: {}", stderr(&output));
-        let requests = peer.finish();
-        assert_eq!(requests.len(), 3, "{wire}");
-        let items = items(&requests[1]);
-        let result = |id: &str| {
-            tool_result(&requests[1], id)
-                .lines()
-                .next()
-                .unwrap()
-                .to_owned()
-        };
-        let sent: Vec<_> = match wire {
-            "chat_completions" => {
-                let reply = items.iter().find(|i| i["tool_calls"].is_array()).unwrap();
-                let calls = reply["tool_calls"].as_array().unwrap().iter();
-                calls.map(|c| c["function"]["arguments"].clone()).collect()
-            }
-            "openai_responses" => {
-                let calls = items.iter().filter(|i| i["type"] == "function_call");
-                calls.map(|c| c["arguments"].clone()).collect()
-            }
-            _ => {
-                let calls = items.iter().filter(|i| i["type"] == "tool_use");
-                calls.map(|c| c["input"].to_string().into()).collect()
-            }
-        };
-        assert_eq!(sent[1], "{}", "{wire}");
-        assert_eq!(sent[3], r#"{"command":"pwd","dir":"."}"#, "{wire}");
-        assert_eq!(result("runs"), "exit 0", "{wire}");
-        assert_eq!(
-            result("json"),
-            "not run: the arguments are not valid JSON (EOF while parsing an object at line 1 \
-             column 16), so they were replaced with {}. They were: \"{\\\"command\\\":\\\"pwd\\\"\"",
-            "{wire}"
-        );
-        assert_eq!(
-            result("tool"),
-            r#"not run: unknown tool "edit"; the only tool is shell"#
-        );
-        assert_eq!(
-            result("fields"),
-            r#"not run: unknown argument "dir"; the arguments are ["command", "timeout", "read", "load", "store"]"#
-        );
-        assert_eq!(result("slow"), "timed out", "{wire}");
-        assert_eq!(result("extra-15"), "exit 0", "{wire}");
-        let invalid = (log(tmp.path()).iter())
-            .filter(|r| r["message"]["result"]["reason"] == "invalid")
-            .count();
-        assert_eq!(invalid, 3, "{wire}");
-    }
+    std::thread::scope(|scope| {
+        for wire in WIRES {
+            scope.spawn(move || {
+                let mut calls = vec![
+                    call(0, "runs", "sh -c 'printf ran > marker'"),
+                    call(1, "json", "pwd"),
+                    call(2, "tool", "pwd"),
+                    call(3, "fields", "pwd"),
+                    call(4, "slow", "sleep 600"),
+                ];
+                calls[1]["function"]["arguments"] = r#"{"command":"pwd""#.into();
+                calls[2]["function"]["name"] = "edit".into();
+                calls[3]["function"]["arguments"] = r#"{"command":"pwd","dir":"."}"#.into();
+                // The command moves its clock past its limit, then waits for good. It
+                // starts no process after the move, so none can miss the stop signal.
+                let slow = r#"sh -c 'echo 1000 > "$LH_CLOCK"; exec sleep 600'"#;
+                calls[4]["function"]["arguments"] =
+                    json!({"command":slow,"timeout":1}).to_string().into();
+                calls.extend((5..16).map(|i| call(i, &format!("extra-{i}"), "true")));
+                let replies = vec![
+                    response(&stream(wire, Some(Value::Array(calls)))),
+                    response(&stream(wire, None)),
+                    response(&stream(wire, None)),
+                ];
+                let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}}}));
+                let output = run(tmp.path(), "fixture");
+                assert!(output.status.success(), "{wire}: {}", stderr(&output));
+                assert_eq!(read(tmp.path(), "marker"), b"ran");
+                let output = run_in(tmp.path());
+                assert!(output.status.success(), "{wire}: {}", stderr(&output));
+                let requests = peer.finish();
+                assert_eq!(requests.len(), 3, "{wire}");
+                let items = items(&requests[1]);
+                let result = |id: &str| {
+                    tool_result(&requests[1], id)
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned()
+                };
+                let sent: Vec<_> = match wire {
+                    "chat_completions" => {
+                        let reply = items.iter().find(|i| i["tool_calls"].is_array()).unwrap();
+                        let calls = reply["tool_calls"].as_array().unwrap().iter();
+                        calls.map(|c| c["function"]["arguments"].clone()).collect()
+                    }
+                    "openai_responses" => {
+                        let calls = items.iter().filter(|i| i["type"] == "function_call");
+                        calls.map(|c| c["arguments"].clone()).collect()
+                    }
+                    _ => {
+                        let calls = items.iter().filter(|i| i["type"] == "tool_use");
+                        calls.map(|c| c["input"].to_string().into()).collect()
+                    }
+                };
+                assert_eq!(sent[1], "{}", "{wire}");
+                assert_eq!(sent[3], r#"{"command":"pwd","dir":"."}"#, "{wire}");
+                assert_eq!(result("runs"), "exit 0", "{wire}");
+                assert_eq!(
+                    result("json"),
+                    "not run: the arguments are not valid JSON (EOF while parsing an object at line 1 \
+                     column 16), so they were replaced with {}. They were: \"{\\\"command\\\":\\\"pwd\\\"\"",
+                    "{wire}"
+                );
+                assert_eq!(
+                    result("tool"),
+                    r#"not run: unknown tool "edit"; the only tool is shell"#
+                );
+                assert_eq!(
+                    result("fields"),
+                    r#"not run: unknown argument "dir"; the arguments are ["command", "timeout", "read", "load", "store"]"#
+                );
+                assert_eq!(result("slow"), "timed out", "{wire}");
+                assert_eq!(result("extra-15"), "exit 0", "{wire}");
+                let invalid = (log(tmp.path()).iter())
+                    .filter(|r| r["message"]["result"]["reason"] == "invalid")
+                    .count();
+                assert_eq!(invalid, 3, "{wire}");
+            });
+        }
+    });
 }
 /// The decisions of a session's policy records, with their rules.
 fn decisions(dir: &Path, session: &str) -> Vec<(Value, Value)> {

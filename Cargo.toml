@@ -25,8 +25,8 @@ homepage = "https://github.com/lever-tech/harness"
 
 [workspace.dependencies]
 regex-lite = "0.1.9"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
 unicode-width = { version = "0.2.2", default-features = false }
 
 # The safety lints, which every crate inherits with `[lints] workspace = true`.
@@ -39,22 +39,26 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
-# Tests walk multi-MiB windows, TLS and JSON: dev builds keep debug
-# assertions but are optimized; dependencies and the per-row render and codec
-# crates (core, wire, front) fully. A cold build pays once.
+# Workspace crates stay unoptimized with line-tables-only debuginfo so cold and
+# incremental dev/test builds stay fast while panics keep file:line backtraces.
+# External dependencies (TLS, crypto, JSON, regex) compile once at O2 with no
+# debuginfo so runtime crypto/parsing stays fast without slowing workspace edits.
 [profile.dev]
-opt-level = 1
+opt-level = 0
+debug = "line-tables-only"
 # Debug info lives beside the object files, not inside each binary: test
 # binaries stay small enough to link fast, and a debugger still finds it.
 split-debuginfo = "unpacked"
 [profile.dev.package."*"]
-opt-level = 3
-[profile.dev.package.lh-core]
-opt-level = 3
-[profile.dev.package.lh-wire]
-opt-level = 3
-[profile.dev.package.lh-front]
-opt-level = 3
+opt-level = 1
+debug = 0
+
+# TLS crates are never exercised by offline tests; keep them at O0 so they
+# don't dominate cold dev/test builds.
+[profile.dev.package.rustls]
+opt-level = 0
+[profile.dev.package.rustls-webpki]
+opt-level = 0
 
 # Build-time-only crates: their output is rustc's input, never the binary.
 # The wildcard above would otherwise compile them at O3 while they sit at the

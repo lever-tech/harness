@@ -300,7 +300,8 @@ impl RegistryHost for Host {
         let thread = std::thread::Builder::new()
             .name(format!("session:{}", start.id))
             .spawn(move || {
-                actor.run(mailbox, || Now {
+                let cap = (!clock.runs()).then_some(std::time::Duration::from_millis(2));
+                actor.run_paced(mailbox, cap, || Now {
                     at: clock.moment(),
                     wall: clock.wall(),
                 });

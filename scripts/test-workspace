@@ -1,0 +1,117 @@
+#!/bin/sh
+# Build the workspace's test targets once (sharing feature unification with
+# `cargo clippy --workspace`) and run every test binary inside its
+# `scripts/budget` window across balanced lanes.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+budget="$root/scripts/budget"
+
+# Socket-admission tests open >1024 descriptors; raise soft limit if permitted.
+cur_nofile=$(ulimit -n 2>/dev/null || printf '0')
+case "$cur_nofile" in
+  ''|*[!0-9]*) ;;
+  *)
+    if [ "$cur_nofile" -lt 8192 ]; then
+      ulimit -n 8192 2>/dev/null || true
+    fi
+    ;;
+esac
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+build_log="$tmp/build.log"
+if ! cargo test --offline --locked --workspace --no-run >"$build_log" 2>&1; then
+  cat "$build_log" >&2
+  exit 1
+fi
+
+bins="$tmp/bins"
+sed -n 's/^  Executable .* (\([^)]*\))$/\1/p' "$build_log" >"$bins"
+if [ ! -s "$bins" ]; then
+  cat "$build_log" >&2
+  printf 'test-workspace: no test executables found\n' >&2
+  exit 1
+fi
+
+window_for() {
+  base=$(basename -- "$1")
+  case "$base" in
+    binary-*) printf '12' ;;
+    spawn-*) printf '4' ;;
+    lh_session-*|lh_daemon-*|lh_view-*|lh_terminal-*|lh_host-*|lh_yaml-*|integration-*)
+      printf '2'
+      ;;
+    *) printf '1' ;;
+  esac
+}
+
+run_lane() {
+  threads=$1
+  list=$2
+  out=$3
+  rc=0
+  while IFS= read -r exe; do
+    [ -n "$exe" ] || continue
+    win=$(window_for "$exe")
+    if ! RUST_TEST_NOCAPTURE=1 RUST_TEST_THREADS="$threads" sh "$budget" "$win" "$exe" >>"$out" 2>&1; then
+      rc=1
+    fi
+  done <"$list"
+  return "$rc"
+}
+
+cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '4')
+case "$cpus" in
+  ''|*[!0-9]*) cpus=4 ;;
+esac
+
+if [ "$cpus" -lt 4 ]; then
+  run_lane "$cpus" "$bins" "$tmp/out.all"
+  rc=$?
+  cat "$tmp/out.all"
+  exit "$rc"
+fi
+
+# Lane 0 starts with `spawn` (~1.2s wall, <0.05s CPU), then runs `lh_host`,
+# `lh_web`, and `lh_wire`. Lane 1 runs lightweight unit suites before `binary`
+# so `binary` starts after `daemon/integration` finishes at the head of Lane 2.
+: >"$tmp/lane0_first"
+: >"$tmp/lane0_rest"
+: >"$tmp/lane1_first"
+: >"$tmp/lane1_last"
+: >"$tmp/lane2_first"
+: >"$tmp/lane2_rest"
+while IFS= read -r exe; do
+  base=$(basename -- "$exe")
+  case "$base" in
+    spawn-*) printf '%s\n' "$exe" >>"$tmp/lane0_first" ;;
+    lh_host-*|lh_web-*|lh_wire-*) printf '%s\n' "$exe" >>"$tmp/lane0_rest" ;;
+    lh_daemon-*|lh_front-*|lh_yaml-*) printf '%s\n' "$exe" >>"$tmp/lane1_first" ;;
+    binary-*) printf '%s\n' "$exe" >>"$tmp/lane1_last" ;;
+    integration-*) printf '%s\n' "$exe" >>"$tmp/lane2_first" ;;
+    *) printf '%s\n' "$exe" >>"$tmp/lane2_rest" ;;
+  esac
+done <"$bins"
+cat "$tmp/lane0_first" "$tmp/lane0_rest" >"$tmp/lane0"
+cat "$tmp/lane1_first" "$tmp/lane1_last" >"$tmp/lane1"
+cat "$tmp/lane2_first" "$tmp/lane2_rest" >"$tmp/lane2"
+
+threads=$(( (cpus * 3) / 4 ))
+[ "$threads" -lt 2 ] && threads=2
+
+run_lane "$threads" "$tmp/lane0" "$tmp/out.0" &
+p0=$!
+run_lane "$threads" "$tmp/lane1" "$tmp/out.1" &
+p1=$!
+run_lane "$threads" "$tmp/lane2" "$tmp/out.2" &
+p2=$!
+
+status=0
+wait "$p0" || status=1
+wait "$p1" || status=1
+wait "$p2" || status=1
+
+cat "$tmp/out.0" "$tmp/out.1" "$tmp/out.2"
+exit "$status"

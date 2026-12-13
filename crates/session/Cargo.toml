@@ -13,7 +13,7 @@ doctest = false
 
 [dependencies]
 lh-core = { path = "../core" }
-serde = { workspace = true, features = ["rc"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

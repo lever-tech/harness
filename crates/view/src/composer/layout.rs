@@ -5,6 +5,7 @@ use lh_front::{
     source::{RowSource, Slot},
     width::{clusters, columns},
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub(super) struct Row {
@@ -12,8 +13,8 @@ pub(super) struct Row {
     start: usize,
     end: usize,
     marks: Vec<(usize, usize, usize)>,
-    /// Where each of the row's spans starts in the logical line's own text.
-    offsets: Vec<u32>,
+    /// Where the row's span starts in the logical line's own text.
+    offset: Option<u32>,
 }
 
 impl Row {
@@ -24,23 +25,38 @@ impl Row {
             start,
             end: start,
             marks: Vec::new(),
-            offsets: Vec::new(),
+            offset: None,
         }
     }
 
-    /// Keep the byte boundary and display column of the row's current gap.
+    /// Keep the byte length and display column of the row's current gap.
     fn gap(&self) -> (usize, usize) {
-        (self.line.spans.len(), self.marks.len())
+        let bytes = self.line.spans.first().map_or(0, |span| span.text.len());
+        (bytes, self.marks.len())
     }
 
     /// Drop the gap that moved with its following word, preserving source caret positions.
-    fn cut(&mut self, (spans, marks): (usize, usize)) {
+    fn cut(&mut self, (bytes, marks): (usize, usize)) {
         if let Some(mark) = self.marks.get(marks) {
             self.end = mark.0;
         }
-        self.line.spans.truncate(spans);
-        self.offsets.truncate(spans);
+        if bytes == 0 {
+            self.line.spans.clear();
+            self.offset = None;
+        } else if let Some(span) = self.line.spans.first_mut() {
+            span.text.truncate(bytes);
+        }
         self.marks.truncate(marks);
+    }
+
+    /// Append one display cluster to the row's contiguous span.
+    fn push(&mut self, start: u32, cell: &str) {
+        if let Some(span) = self.line.spans.first_mut() {
+            span.text.push_str(cell);
+        } else {
+            self.offset = Some(start);
+            self.line.spans.push(Span::of(Style::Prompt, cell));
+        }
     }
 
     /// Find a source caret's column without splitting a display cluster.
@@ -65,10 +81,10 @@ fn name(drawn: Vec<Row>, text: &str, index: &mut u32) -> Vec<Row> {
     let mut named = Vec::with_capacity(drawn.len());
 
     for mut row in drawn {
-        for (span, at) in row.line.spans.iter_mut().zip(&row.offsets) {
+        if let (Some(span), Some(at)) = (row.line.spans.first_mut(), row.offset) {
             span.slot = Some(Slot {
                 row: source.clone(),
-                at: *at,
+                at,
             });
         }
         // A line with nothing in it draws no text at all, and draws nothing a
@@ -139,8 +155,14 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
                 gap = None;
             }
         }
-        let cell = shown(cluster, width);
-        let cells = columns(&cell);
+        let (cell, cells) =
+            if cluster.len() == 1 && (0x20..=0x7e).contains(&cluster.as_bytes()[0]) && width >= 1 {
+                (Cow::Borrowed(cluster), 1)
+            } else {
+                let cell = shown(cluster, width);
+                let cells = columns(&cell);
+                (Cow::Owned(cell), cells)
+            };
         // The line keeps every cluster the source has, drawn here or moved to
         // the row below: what a copy joins back is the line as it was typed.
         let start = line.len() as u32;
@@ -165,8 +187,7 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
         }
         row.marks.push((at, used, cells));
         row.end = index;
-        row.offsets.push(start);
-        row.line.spans.push(Span::of(Style::Prompt, cell));
+        row.push(start, &cell);
         used += cells;
     }
     drawn.push(row);

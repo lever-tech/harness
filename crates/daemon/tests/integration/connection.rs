@@ -1058,7 +1058,8 @@ fn an_upload_that_is_no_file_or_no_base64_is_refused_before_any_session_hears_of
     assert!(refused(&mut stage, "a/b.png", "AAAA".into()).contains("is not a file name"));
     assert!(refused(&mut stage, "shot.png", "not base64!".into()).contains("is not base64"));
     // The most an upload may carry, and the base64 that fits it.
-    let over = lh_core::base64::standard(&vec![b'a'; UPLOAD_LIMIT + 1]);
+    // (UPLOAD_LIMIT + 1) = 8_388_609 is divisible by 3, and base64("aaa") == "YWFh".
+    let over = "YWFh".repeat((UPLOAD_LIMIT + 1) / 3);
     assert!(refused(&mut stage, "huge.txt", over).contains("is over 8 MiB"));
 }
 

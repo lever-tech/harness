@@ -42,6 +42,11 @@ if [ "$status" -eq 124 ]; then
       sed -n 's/^test \(.*\) \.\.\. .*/\1/p' "$said" | sort > "$said.ended"
       comm -23 "$said.all" "$said.ended" | sed 's/^/budget: had not ended: /' >&2
       ;;
+    */deps/*)
+      "$@" --list 2>/dev/null | sed -n 's/: test$//p' | sort > "$said.all"
+      sed -n 's/^test \(.*\) \.\.\. .*/\1/p' "$said" | sort > "$said.ended"
+      comm -23 "$said.all" "$said.ended" | sed 's/^/budget: had not ended: /' >&2
+      ;;
   esac
   exit 1
 fi

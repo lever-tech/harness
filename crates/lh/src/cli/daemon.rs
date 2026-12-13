@@ -132,7 +132,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let registry = std::thread::Builder::new()
         .name("registry".into())
         .spawn(move || {
-            registry.run(mailbox, || clock.moment());
+            registry.run_on(mailbox, &clock);
 
             // It ends by itself when the owner makes way for another lh.
             for_another.store(true, Ordering::Release);

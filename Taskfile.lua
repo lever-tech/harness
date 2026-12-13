@@ -26,14 +26,6 @@ end
 local function warmed(seconds, ...)
   return seq(cargo(...), step(seconds, "cargo", ...))
 end
-local function tests(seconds, ...)
-  local run = { "test", "--offline", "--locked", ... }
-  local warm = { unpack(run) }
-  for _, word in ipairs({ "--", "--exact", "warm-up" }) do
-    warm[#warm + 1] = word
-  end
-  return seq(cargo(unpack(warm)), with_env({ RUST_TEST_NOCAPTURE = "1" }, step(seconds, "cargo", unpack(run))))
-end
 
 -- Provision dependencies once; fetching is the one step that needs network.
 task("fetch", cargo("fetch", "--locked"))
@@ -48,27 +40,11 @@ task("clean", cargo("clean"))
 -- Retained session/daemon/view/terminal, binary, spawn and yaml windows stay put.
 -- The fast gate, `mk check`: offline, lockfile-pinned, every workspace crate.
 task("clippy", warmed(1, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
--- One step per target, or per crate when its suite fits one window. Windows
--- sum to 34 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
--- their binary. `lh-testkit` has no test target: the tests that use it are its tests.
-task("test", seq(
-  tests(2, "-p", "lh-session"),
-  tests(2, "-p", "lh-daemon"),
-  tests(2, "-p", "lh-view"),
-  tests(1, "-p", "lh-web"),
-  tests(2, "-p", "lh-terminal"),
-  tests(1, "-p", "lh", "--bin", "lh"),
-  -- The binary suite is the long one: 151 tests, none ignored.
-  -- Stage A: bin <0.01 s; spawn 1.31 s. Keep bin/spawn windows.
-  tests(12, "-p", "lh", "--test", "binary"),
-  tests(4, "-p", "lh", "--test", "spawn"),
-  tests(2, "-p", "lh-host", "--lib"),
-  tests(1, "-p", "lh-core"),
-  tests(1, "-p", "lh-wire"),
-  tests(2, "-p", "lh-yaml"),
-  tests(1, "-p", "lh-config"),
-  tests(1, "-p", "lh-front")
-))
+-- Build all workspace test targets once (sharing feature unification with
+-- `clippy --workspace`) and run every test binary in parallel inside its
+-- `scripts/budget` window. `crates/lh/tests/worker.rs` is the spawn tests'
+-- child program, a module of their binary. `lh-testkit` has no test target.
+task("test", sh(root .. "/scripts/test-workspace"))
 -- The portable crates build for the browser target. With Cargo's edges and
 -- their `clippy.toml` lists of host calls, this is their fence.
 local wasm_core = root .. "/scripts/wasm-core"
@@ -79,7 +55,7 @@ task("check", needs("fmt-check", "clippy", "test", "wasm-core"))
 -- The page's own tests (the carrier, the pace a reply is shown at) and the
 -- session-audit tests: neither `node` nor `python3` is in the devshell, so
 -- these stay out of `check`; run them where installed.
-task("test-js", bin("node")("--test", "crates/web/tests/reveal.test.mjs", "crates/web/tests/notice.test.mjs", "crates/web/tests/transport.test.mjs", "crates/web/tests/link.test.mjs", "crates/web/tests/objects.test.mjs", "crates/web/tests/fold.test.mjs", "crates/web/tests/shine.test.mjs", "crates/web/tests/head.test.mjs", "crates/web/tests/drafts.test.mjs", "crates/web/tests/empty.test.mjs", "crates/web/tests/stats.test.mjs", "docs/kit/web/palette.test.mjs"))
+task("test-js", bin("node")("--test", "crates/web/tests/reveal.test.mjs", "crates/web/tests/notice.test.mjs", "crates/web/tests/transport.test.mjs", "crates/web/tests/link.test.mjs", "crates/web/tests/objects.test.mjs", "crates/web/tests/fold.test.mjs", "crates/web/tests/shine.test.mjs", "crates/web/tests/head.test.mjs", "crates/web/tests/drafts.test.mjs", "crates/web/tests/empty.test.mjs", "crates/web/tests/stats.test.mjs", "crates/web/tests/palette.test.mjs"))
 task("test-audit", bin("python3")("-B", "scripts/test-audit-sessions.py"))
 task("test-release", cargo("test", "--offline", "--locked", "--release", "--workspace"))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints

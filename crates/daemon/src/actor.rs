@@ -838,10 +838,20 @@ impl<W: Workers> Actor<W> {
 
     /// The thread's body: mail until `Close`, a tick when one is due.
     pub fn run(self, mailbox: Receiver<Mail>, clock: impl Fn() -> Now) {
+        self.run_paced(mailbox, None, clock);
+    }
+
+    pub(crate) fn run_paced(
+        self,
+        mailbox: Receiver<Mail>,
+        poll_cap: Option<std::time::Duration>,
+        clock: impl Fn() -> Now,
+    ) {
         crate::run_until_deadline(
             self,
             mailbox,
             |actor| actor.deadline().map(|due| due.since(clock().at)),
+            poll_cap,
             || Mail::Input(Input::Tick),
             |actor, mail| actor.deliver(mail, clock()),
         );

@@ -38,22 +38,39 @@ mod transport;
 
 /// Drains `mailbox` until disconnected or `deliver` returns `false`,
 /// synthesizing `tick` whenever `deadline` elapses before mail arrives.
+/// When `poll_cap` is set (synthetic test clocks), `recv_timeout` slices waits
+/// so advancing the clock wakes the loop promptly without firing `tick` early.
 #[cfg(feature = "server")]
 pub(crate) fn run_until_deadline<S, M>(
     mut state: S,
     mailbox: std::sync::mpsc::Receiver<M>,
     mut deadline: impl FnMut(&S) -> Option<u64>,
+    poll_cap: Option<std::time::Duration>,
     mut tick: impl FnMut() -> M,
     mut deliver: impl FnMut(&mut S, M) -> bool,
 ) {
     loop {
         let mail = match deadline(&state) {
             None => mailbox.recv().ok(),
-            Some(ms) => match mailbox.recv_timeout(std::time::Duration::from_millis(ms)) {
+            Some(0) => match mailbox.try_recv() {
                 Ok(mail) => Some(mail),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(tick()),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => Some(tick()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
             },
+            Some(ms) => {
+                let wait = std::time::Duration::from_millis(ms);
+                let slice = poll_cap.map_or(wait, |cap| wait.min(cap));
+                match mailbox.recv_timeout(slice) {
+                    Ok(mail) => Some(mail),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if poll_cap.is_some() && deadline(&state).is_some_and(|left| left > 0) {
+                            continue;
+                        }
+                        Some(tick())
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            }
         };
 
         let Some(mail) = mail else {

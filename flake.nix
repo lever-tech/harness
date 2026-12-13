@@ -51,7 +51,7 @@
             ++ lib.optionals (!doCheck) [ "--features" "web" ];
           # Every workspace crate's tests, as `mk test` runs them.
           cargoTestFlags = [ "--workspace" ];
-          nativeBuildInputs = [ pkgs.installShellFiles ] ++ lib.optionals (!doCheck) [ pkgs.lld ];
+          nativeBuildInputs = [ pkgs.installShellFiles pkgs.lld ];
           preBuild = lib.optionalString (!doCheck) ''
             sh scripts/web-wasm "$PWD/target"
             export LH_WEB_WASM="$PWD/target/wasm32-unknown-unknown/release/lh_web.wasm"
@@ -88,7 +88,7 @@
             inherit version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = inputs;
+            nativeBuildInputs = [ pkgs.lld ] ++ inputs;
             doCheck = false;
             buildPhase = command;
             installPhase = "touch $out";
@@ -110,11 +110,30 @@
           default = pkgs.mkShell {
             # Each worktree builds in its own `target/`, cargo's default, so
             # one worktree's tests never run another's `lh`. `lld` brings
-            # `wasm-ld`, which `mk build-web` needs.
+            # `wasm-ld`, which `mk build-web` needs, and `sccache` shares
+            # compiled third-party dependencies across worktrees.
             packages = [
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
-              pkgs.gitMinimal pkgs.cacert pkgs.coreutils
+              pkgs.sccache pkgs.gitMinimal pkgs.cacert pkgs.coreutils
             ];
+            RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
+          };
+
+          # Fastest local dev iteration shell: same pinned `rustc`, with
+          # parallel rustc frontend (`-Z threads=4`), `debug = 0`, `lld`, and
+          # `sccache`. Use `nix develop .#fast`.
+          fast = pkgs.mkShell {
+            packages = [
+              pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
+              pkgs.sccache pkgs.gitMinimal pkgs.cacert pkgs.coreutils
+            ];
+            RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
+            RUSTC_BOOTSTRAP = "1";
+            CARGO_PROFILE_DEV_DEBUG = "0";
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld -Z threads=4";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld -Z threads=4";
+            CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS = "-Z threads=4";
+            CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS = "-Z threads=4";
           };
 
           # The desktop wrapper, which is no member of the workspace:
@@ -125,7 +144,7 @@
           # the same shell.
           desktop = pkgs.mkShell {
             packages = [
-              pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy
+              pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
             ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.pkg-config ] ++ gui;
             shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               export PKG_CONFIG_PATH="${lib.makeSearchPathOutput "dev" "lib/pkgconfig" gui}:''${PKG_CONFIG_PATH:-}"

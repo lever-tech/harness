@@ -310,40 +310,46 @@ fn rendering_retains_exact_limits_and_utf8_overflow_evidence() {
     // Literal boundary oracle, independent of the implementation's +4.
     let limit = 16 * 1024 * 1024;
     assert_eq!(OUTPUT_LIMIT, limit);
-    for size in [limit - 1, limit, limit + 1] {
-        let mut out = Render::default();
-        out.text(&"x".repeat(size));
-        let text = out.finish();
-        assert_eq!(text.len(), size);
-        let run = captured(&mut io::sink(), &text);
-        assert_eq!(run.total, size.min(limit));
-        let status = if size > limit {
-            Status::Limit
-        } else {
-            Status::Exited
-        };
-        assert_eq!(run.status, status);
-        assert_eq!(run.error, (size > limit).then_some("OutputLimit"));
-    }
-    for seam in 0..4 {
-        let original = format!("{}😀🦀", "x".repeat(limit - seam));
-        let mut out = Render::default();
-        out.text(&original);
-        let text = out.finish();
-        assert!(text.len() > limit && text.len() <= limit + 4);
-        assert!(text.capacity() <= 2 * (limit + 4));
-        assert!(
-            original.starts_with(text.as_str()),
-            "never synthesize a replacement character"
-        );
-        let mut saved = Vec::new();
-        let run = captured(&mut saved, &text);
-        assert_eq!(
-            (run.status, run.error),
-            (Status::Limit, Some("OutputLimit"))
-        );
-        assert_eq!(saved.as_slice(), &original.as_bytes()[..limit]);
-    }
+    std::thread::scope(|scope| {
+        for size in [limit - 1, limit, limit + 1] {
+            scope.spawn(move || {
+                let mut out = Render::default();
+                out.text(&"x".repeat(size));
+                let text = out.finish();
+                assert_eq!(text.len(), size);
+                let run = captured(&mut io::sink(), &text);
+                assert_eq!(run.total, size.min(limit));
+                let status = if size > limit {
+                    Status::Limit
+                } else {
+                    Status::Exited
+                };
+                assert_eq!(run.status, status);
+                assert_eq!(run.error, (size > limit).then_some("OutputLimit"));
+            });
+        }
+        for seam in 0..4 {
+            scope.spawn(move || {
+                let original = format!("{}😀🦀", "x".repeat(limit - seam));
+                let mut out = Render::default();
+                out.text(&original);
+                let text = out.finish();
+                assert!(text.len() > limit && text.len() <= limit + 4);
+                assert!(text.capacity() <= 2 * (limit + 4));
+                assert!(
+                    original.starts_with(text.as_str()),
+                    "never synthesize a replacement character"
+                );
+                let mut saved = Vec::new();
+                let run = captured(&mut saved, &text);
+                assert_eq!(
+                    (run.status, run.error),
+                    (Status::Limit, Some("OutputLimit"))
+                );
+                assert_eq!(saved.as_slice(), &original.as_bytes()[..limit]);
+            });
+        }
+    });
 }
 
 #[test]
