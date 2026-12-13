@@ -1,102 +1,99 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="834" height="506" viewBox="0 0 834 506" role="img" aria-label="production lines of code for agent harnesses: runtime source plus production dependencies">
+<svg xmlns="http://www.w3.org/2000/svg" width="766" height="524" viewBox="0 0 766 524" role="img" aria-label="production lines of code for agent harnesses: runtime source plus production dependencies">
   <style>
     .bg { fill: #000000; }
-    .hero-bg { fill: #0a0a0a; }
-    .hero-accent { fill: #ffffff; }
-    .title { font: 600 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f5f5f5; letter-spacing: -0.015em; }
-    .legend { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #a3a3a3; }
-    .hdr { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #666666; }
-    .grid { stroke: #141414; stroke-width: 1; }
-    .grid-major { stroke: #1e1e1e; stroke-width: 1; }
-    .axis { stroke: #333333; stroke-width: 1; }
-    .name { font: 500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #e0e0e0; }
-    .name-lh { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
-    .ver { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #595959; }
-    .ver-lh { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #737373; }
-    .lang { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #616161; }
-    .lang-lh { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #808080; }
-    .src { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8c8c8c; text-anchor: end; }
-    .src-lh { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; text-anchor: end; }
-    .val { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #d4d4d4; }
-    .val-lh { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; }
-    .mult { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #707070; }
+    .hero-bg { fill: #090909; }
+    .hero-accent { fill: #e5e5e5; }
+    .title { font: 600 17.5px "Inter Display", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #f5f5f5; letter-spacing: -0.02em; }
+    .legend { font: 400 11.5px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #a3a3a3; }
+    .hdr { font: 400 10.5px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #666666; font-variant-numeric: tabular-nums; }
+    .rule { stroke: #1e1e1e; stroke-width: 1; }
+    .name { font: 500 13px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #e5e5e5; letter-spacing: -0.005em; }
+    .name-lh { font: 600 13px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #ffffff; letter-spacing: -0.005em; }
+    .lang { font: 400 10.5px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #616161; }
+    .lang-lh { font: 400 10.5px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #7d7d7d; }
+    .src { font: 400 12px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #8c8c8c; text-anchor: end; font-variant-numeric: tabular-nums; }
+    .src-lh { font: 600 12px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #f5f5f5; text-anchor: end; font-variant-numeric: tabular-nums; }
+    .val { font: 600 12.5px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }
+    .mult { font: 400 11px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #737373; font-variant-numeric: tabular-nums; }
+    .foot { font: 400 9px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #4a4a4a; letter-spacing: 0.005em; }
   </style>
-  <rect class="bg" width="834" height="506"/>
-  <rect class="hero-bg" x="22" y="104" width="776" height="44"/>
+  <rect class="bg" width="766" height="524"/>
+  <rect class="hero-bg" x="22" y="104" width="708" height="44"/>
   <rect class="hero-accent" x="22" y="104" width="2" height="44"/>
   <text class="title" x="36" y="50">production lines of code</text>
-  <rect x="628" y="40" width="10" height="10" fill="#c2c2c2"/>
-  <text class="legend" x="644" y="49">source</text>
-  <rect x="702" y="40" width="10" height="10" fill="#262626"/>
-  <text class="legend" x="718" y="49">dependencies</text>
-  <text class="hdr" x="280" y="92" text-anchor="end">source</text>
-  <text class="hdr" x="308" y="92" text-anchor="middle">0</text>
-  <line class="grid" x1="406.0" y1="104" x2="406.0" y2="472"/>
-  <text class="hdr" x="406.0" y="92" text-anchor="middle">5m</text>
-  <line class="grid-major" x1="504.0" y1="104" x2="504.0" y2="472"/>
-  <text class="hdr" x="504.0" y="92" text-anchor="middle">10m</text>
-  <line class="grid" x1="602.0" y1="104" x2="602.0" y2="472"/>
-  <text class="hdr" x="602.0" y="92" text-anchor="middle">15m</text>
-  <line class="grid-major" x1="700.0" y1="104" x2="700.0" y2="472"/>
-  <text class="hdr" x="700.0" y="92" text-anchor="middle">20m</text>
-  <line class="grid-major" x1="798.0" y1="104" x2="798.0" y2="472"/>
-  <text class="hdr" x="798.0" y="92" text-anchor="end">25m</text>
-  <line class="axis" x1="308" y1="104" x2="308" y2="472"/>
-  <line class="axis" x1="308" y1="472" x2="798" y2="472"/>
-  <text class="name-lh" x="36" y="124.5">lever harness<tspan class="ver-lh" dx="7">daaf5d7</tspan></text>
+  <rect x="564" y="40" width="10" height="10" fill="#d4d4d4"/>
+  <text class="legend" x="580" y="49">source</text>
+  <rect x="637" y="40" width="10" height="10" fill="#292929"/>
+  <text class="legend" x="730" y="49" text-anchor="end">dependencies</text>
+  <text class="hdr" x="204" y="92" text-anchor="end">source</text>
+  <text class="hdr" x="232" y="92" text-anchor="middle">0</text>
+  <line class="rule" x1="232" y1="104" x2="232" y2="472"/>
+  <line class="rule" x1="331.6" y1="104" x2="331.6" y2="472"/>
+  <text class="hdr" x="331.6" y="92" text-anchor="middle">5m</text>
+  <line class="rule" x1="431.2" y1="104" x2="431.2" y2="472"/>
+  <text class="hdr" x="431.2" y="92" text-anchor="middle">10m</text>
+  <line class="rule" x1="530.8" y1="104" x2="530.8" y2="472"/>
+  <text class="hdr" x="530.8" y="92" text-anchor="middle">15m</text>
+  <line class="rule" x1="630.4" y1="104" x2="630.4" y2="472"/>
+  <text class="hdr" x="630.4" y="92" text-anchor="middle">20m</text>
+  <line class="rule" x1="730.0" y1="104" x2="730.0" y2="472"/>
+  <text class="hdr" x="730.0" y="92" text-anchor="end">25m</text>
+  <line class="rule" x1="232" y1="472" x2="730" y2="472"/>
+  <text class="name-lh" x="36" y="124.5">lever harness</text>
   <text class="lang-lh" x="36" y="138.0">rust</text>
-  <text class="src-lh" x="280" y="130.0">71k</text>
-  <rect x="308.0" y="114.0" width="3.0" height="24" fill="#ffffff"/>
-  <rect x="311.0" y="114.0" width="7.4" height="24" fill="#363636"/>
-  <rect x="326.4" y="114.0" width="63.4" height="24" fill="#0a0a0a"/>
-  <text class="val-lh" x="330.4" y="130.0">531k<tspan class="mult" dx="9">1×</tspan></text>
-  <text class="name" x="36" y="170.5">deepseek harness<tspan class="ver" dx="7">v0.3.0-rc.1</tspan></text>
+  <text class="src-lh" x="204" y="130.0">71k</text>
+  <rect x="232.0" y="114.0" width="3.0" height="24" fill="#f5f5f5"/>
+  <rect x="235.0" y="114.0" width="7.6" height="24" fill="#292929"/>
+  <rect x="250.6" y="114.0" width="60.8" height="24" fill="#090909"/>
+  <text class="val" x="254.6" y="130.0" fill="#f5f5f5">531k<tspan class="mult" dx="8">1×</tspan></text>
+  <text class="name" x="36" y="170.5">deepseek harness</text>
   <text class="lang" x="36" y="184.0">typescript</text>
-  <text class="src" x="280" y="176.0">587k</text>
-  <rect x="308.0" y="160.0" width="11.5" height="24" fill="#c2c2c2"/>
-  <rect x="319.5" y="160.0" width="60.8" height="24" fill="#262626"/>
-  <rect x="388.3" y="160.0" width="77.8" height="24" fill="#000000"/>
-  <text class="val" x="392.3" y="176.0">3.7m<tspan class="mult" dx="9">7.0×</tspan></text>
-  <text class="name" x="36" y="216.5">pi<tspan class="ver" dx="7">v1.9.0</tspan></text>
+  <text class="src" x="204" y="176.0">587k</text>
+  <rect x="232.0" y="160.0" width="11.7" height="24" fill="#6b82e6"/>
+  <rect x="243.7" y="160.0" width="61.8" height="24" fill="#1d2440"/>
+  <rect x="313.5" y="160.0" width="74.4" height="24" fill="#000000"/>
+  <text class="val" x="317.5" y="176.0" fill="#6b82e6">3.7m<tspan class="mult" dx="8">7.0×</tspan></text>
+  <text class="name" x="36" y="216.5">pi</text>
   <text class="lang" x="36" y="230.0">typescript</text>
-  <text class="src" x="280" y="222.0">245k</text>
-  <rect x="308.0" y="206.0" width="4.8" height="24" fill="#c2c2c2"/>
-  <rect x="312.8" y="206.0" width="73.0" height="24" fill="#262626"/>
-  <rect x="393.8" y="206.0" width="77.8" height="24" fill="#000000"/>
-  <text class="val" x="397.8" y="222.0">4.0m<tspan class="mult" dx="9">7.5×</tspan></text>
-  <text class="name" x="36" y="262.5">hermes<tspan class="ver" dx="7">7de6470</tspan></text>
+  <text class="src" x="204" y="222.0">245k</text>
+  <rect x="232.0" y="206.0" width="4.9" height="24" fill="#5fa8a8"/>
+  <rect x="236.9" y="206.0" width="74.2" height="24" fill="#182d30"/>
+  <rect x="319.1" y="206.0" width="74.4" height="24" fill="#000000"/>
+  <text class="val" x="323.1" y="222.0" fill="#5fa8a8">4.0m<tspan class="mult" dx="8">7.5×</tspan></text>
+  <text class="name" x="36" y="262.5">hermes</text>
   <text class="lang" x="36" y="276.0">typescript / python</text>
-  <text class="src" x="280" y="268.0">1.7m</text>
-  <rect x="308.0" y="252.0" width="33.3" height="24" fill="#c2c2c2"/>
-  <rect x="341.3" y="252.0" width="61.8" height="24" fill="#262626"/>
-  <rect x="411.2" y="252.0" width="77.8" height="24" fill="#000000"/>
-  <text class="val" x="415.2" y="268.0">4.9m<tspan class="mult" dx="9">9.2×</tspan></text>
-  <text class="name" x="36" y="308.5">opencode<tspan class="ver" dx="7">v2.5.1</tspan></text>
+  <text class="src" x="204" y="268.0">1.7m</text>
+  <rect x="232.0" y="252.0" width="33.9" height="24" fill="#d1aa5c"/>
+  <rect x="265.9" y="252.0" width="62.9" height="24" fill="#332917"/>
+  <rect x="336.7" y="252.0" width="74.4" height="24" fill="#000000"/>
+  <text class="val" x="340.7" y="268.0" fill="#d1aa5c">4.9m<tspan class="mult" dx="8">9.2×</tspan></text>
+  <text class="name" x="36" y="308.5">opencode</text>
   <text class="lang" x="36" y="322.0">typescript</text>
-  <text class="src" x="280" y="314.0">1.1m</text>
-  <rect x="308.0" y="298.0" width="21.4" height="24" fill="#c2c2c2"/>
-  <rect x="329.4" y="298.0" width="83.3" height="24" fill="#262626"/>
-  <rect x="420.7" y="298.0" width="70.6" height="24" fill="#000000"/>
-  <text class="val" x="424.7" y="314.0">5.3m<tspan class="mult" dx="9">10×</tspan></text>
-  <text class="name" x="36" y="354.5">omp<tspan class="ver" dx="7">v19.6.0</tspan></text>
+  <text class="src" x="204" y="314.0">1.1m</text>
+  <rect x="232.0" y="298.0" width="21.7" height="24" fill="#9889c7"/>
+  <rect x="253.7" y="298.0" width="84.7" height="24" fill="#272338"/>
+  <rect x="346.4" y="298.0" width="67.6" height="24" fill="#000000"/>
+  <text class="val" x="350.4" y="314.0" fill="#9889c7">5.3m<tspan class="mult" dx="8">10×</tspan></text>
+  <text class="name" x="36" y="354.5">omp</text>
   <text class="lang" x="36" y="368.0">typescript / rust</text>
-  <text class="src" x="280" y="360.0">1.7m</text>
-  <rect x="308.0" y="344.0" width="33.2" height="24" fill="#c2c2c2"/>
-  <rect x="341.2" y="344.0" width="170.3" height="24" fill="#262626"/>
-  <rect x="519.4" y="344.0" width="78.6" height="24" fill="#000000"/>
-  <text class="val" x="523.4" y="360.0">10.4m<tspan class="mult" dx="9">20×</tspan></text>
-  <text class="name" x="36" y="400.5">goose<tspan class="ver" dx="7">v1.63.0</tspan></text>
+  <text class="src" x="204" y="360.0">1.7m</text>
+  <rect x="232.0" y="344.0" width="33.7" height="24" fill="#cc7874"/>
+  <rect x="265.7" y="344.0" width="173.1" height="24" fill="#361f1e"/>
+  <rect x="446.8" y="344.0" width="75.4" height="24" fill="#000000"/>
+  <text class="val" x="450.8" y="360.0" fill="#cc7874">10.4m<tspan class="mult" dx="8">20×</tspan></text>
+  <text class="name" x="36" y="400.5">goose</text>
   <text class="lang" x="36" y="414.0">rust</text>
-  <text class="src" x="280" y="406.0">232k</text>
-  <rect x="308.0" y="390.0" width="4.5" height="24" fill="#c2c2c2"/>
-  <rect x="312.5" y="390.0" width="206.7" height="24" fill="#262626"/>
-  <rect x="527.2" y="390.0" width="78.6" height="24" fill="#000000"/>
-  <text class="val" x="531.2" y="406.0">10.8m<tspan class="mult" dx="9">20×</tspan></text>
-  <text class="name" x="36" y="446.5">codex<tspan class="ver" dx="7">9596d6e</tspan></text>
+  <text class="src" x="204" y="406.0">232k</text>
+  <rect x="232.0" y="390.0" width="4.6" height="24" fill="#6e95d4"/>
+  <rect x="236.6" y="390.0" width="210.1" height="24" fill="#1d283d"/>
+  <rect x="454.7" y="390.0" width="75.4" height="24" fill="#000000"/>
+  <text class="val" x="458.7" y="406.0" fill="#6e95d4">10.8m<tspan class="mult" dx="8">20×</tspan></text>
+  <text class="name" x="36" y="446.5">codex</text>
   <text class="lang" x="36" y="460.0">rust</text>
-  <text class="src" x="280" y="452.0">994k</text>
-  <rect x="308.0" y="436.0" width="19.5" height="24" fill="#c2c2c2"/>
-  <rect x="327.5" y="436.0" width="350.9" height="24" fill="#262626"/>
-  <rect x="686.4" y="436.0" width="78.6" height="24" fill="#000000"/>
-  <text class="val" x="690.4" y="452.0">18.9m<tspan class="mult" dx="9">36×</tspan></text>
+  <text class="src" x="204" y="452.0">994k</text>
+  <rect x="232.0" y="436.0" width="19.8" height="24" fill="#60a88b"/>
+  <rect x="251.8" y="436.0" width="356.7" height="24" fill="#182e25"/>
+  <rect x="616.5" y="436.0" width="75.4" height="24" fill="#000000"/>
+  <text class="val" x="620.5" y="452.0" fill="#60a88b">18.9m<tspan class="mult" dx="8">36×</tspan></text>
+  <text class="foot" x="36" y="498">lever harness daaf5d7 · deepseek harness v0.3.0-rc.1 · pi v1.9.0 · hermes 7de6470 · opencode v2.5.1 · omp v19.6.0 · goose v1.63.0 · codex 9596d6e</text>
 </svg>
