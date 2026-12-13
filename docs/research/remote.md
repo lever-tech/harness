@@ -112,7 +112,7 @@ The native browser smoke starts a scratch daemon and a local fake provider:
 
 ```sh
 mk build-web
-node docs/kit/web/smoke.mjs target/release/lh /path/to/chromium
+node scripts/web/smoke.mjs target/release/lh /path/to/chromium
 ```
 
 Chromium 156 passed the workflow at desktop and phone widths. A newly made
@@ -128,7 +128,7 @@ qualify a soft keyboard, backgrounding or a remote carrier.
 
 The `mk build-web` module with Markdown measures 1,136,012 bytes. The bridge
 serves it uncompressed. For an interactive test against a local fake, run
-`python3 docs/kit/web/phone.py --lh target/release/lh`. Keep the keyed URL
+`python3 scripts/web/phone.py --lh target/release/lh`. Keep the keyed URL
 private. The fixture releases its held reply on Enter or after two minutes.
 
 ## What remains open?

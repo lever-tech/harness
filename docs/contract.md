@@ -2,7 +2,7 @@
 
 2026-11-13, written by the coordinator. Normative for the spine. It replaces the old shape in
 `session/machine/batch.rs`, `machine/tools.rs`, `fold/addresses.rs` and the workers' `output`,
-`mcp`, `agent`. Sources: D-21 to D-24 (`decisions.md`); the research behind it is `research/context.md`.
+`mcp`, `agent`. The research behind it is `research/context.md`.
 What is not built yet is marked (later).
 
 ## 1. Three promises

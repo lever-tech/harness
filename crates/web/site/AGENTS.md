@@ -57,7 +57,7 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      they meet), and the nodes those ranges are drawn as, a `match` span each.
      The palette and the `@`-mentions both ask, and only the rows a list paints
      are asked what of them to paint. Tested by
-     `node --test docs/kit/web/palette.test.mjs`.
+     `node --test crates/web/tests/palette.test.mjs`.
    - `icons.mjs`: 14px monochrome icons, 1.5px strokes, square caps, miter
      joins.
    - `views/sidebar.mjs`: the head, the `new session` row, the sessions as a
