@@ -8,8 +8,17 @@ use crate::{
     executor::{self, Variables},
 };
 use crate::{config::Config, error::PathLabel};
-use lh_core::error::{Error, Fact, Result};
-use std::{path::Path, process::Command, time::Duration};
+use lh_core::{
+    error::{Error, Fact, Result},
+    lock,
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// The exit code of `lh auth token` that asks for a new login.
 pub const RELOGIN: u8 = 5;
@@ -104,7 +113,7 @@ pub fn printed(
 /// hold a key inline; `lh auth token` exiting 5 asks for a new login.
 pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
     let timeout = std::time::Duration::from_secs(lh_config::settings::API_KEY_TIMEOUT_S.into());
-    let dir = cfg.path.parent().unwrap_or(Path::new("/"));
+    let dir = directory(cfg);
     command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock).map_err(
         |error| {
             let exit = Fact::Detail("exit", RELOGIN.to_string());
@@ -118,6 +127,89 @@ pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Resul
         },
     )
 }
+/// The keys key commands printed, each used for `API_KEY_HOLD_S` before its
+/// command runs again, so a request does not wait on a decrypt each time, nor
+/// do many at once each run it: one fetches and the rest wait for its key.
+/// A key the provider refused is dropped, and a failure is never held.
+/// `lh auth token` runs at every request: it holds its own token and knows
+/// when it expires, which a key held here would outlive.
+/// Held only in memory, by the command, where it runs and the variables it
+/// sees, since each may change what it prints. Deliberately not Debug.
+pub struct Keys(Mutex<BTreeMap<Name, Arc<Mutex<Option<Held>>>>>);
+type Name = (PathBuf, String, [u8; 32]);
+struct Held {
+    key: String,
+    /// When it was printed, by the wall: a clock that went back makes it stale.
+    at_ms: u64,
+}
+impl Default for Keys {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Keys {
+    pub const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    /// The key `command` prints for `cfg`, the one held while it is fresh.
+    pub fn key(&self, cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
+        if login(command) {
+            return api_key(cfg, command, flag, clock);
+        }
+        let hold = u64::from(lh_config::settings::API_KEY_HOLD_S) * 1000;
+        let now = clock.wall_ms();
+        let fresh = |held: &Held| now >= held.at_ms && now - held.at_ms < hold;
+
+        let slot = {
+            let mut slots = lock(&self.0);
+            // What went stale goes, so commands a config no longer names
+            // are not kept; a slot in use stays.
+            slots.retain(|_, slot| match slot.try_lock() {
+                Ok(held) => held.as_ref().is_some_and(fresh),
+                Err(_) => true,
+            });
+            slots.entry(name(cfg, command)).or_default().clone()
+        };
+        let mut held = lock(&slot);
+        if let Some(held) = held.as_ref().filter(|held| fresh(held)) {
+            return Ok(held.key.clone());
+        }
+
+        let key = api_key(cfg, command, flag, clock)?;
+        *held = Some(Held {
+            key: key.clone(),
+            at_ms: clock.wall_ms(),
+        });
+        Ok(key)
+    }
+
+    /// Drops the key `command` gave for `cfg`: the provider refused it.
+    pub fn refused(&self, cfg: &Config, command: &str) {
+        lock(&self.0).remove(&name(cfg, command));
+    }
+}
+
+/// What a held key is known by: the command, where it runs, and a digest of
+/// the variables it sees, which are not kept.
+fn name(cfg: &Config, command: &str) -> Name {
+    let mut seen = Vec::new();
+    for (variable, value) in cfg.variables.iter() {
+        for part in [variable, value] {
+            seen.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            seen.extend_from_slice(part.as_encoded_bytes());
+        }
+    }
+    let digest = crate::file::sha256(&seen);
+
+    (directory(cfg).to_owned(), command.to_owned(), digest)
+}
+
+/// Where a config's key commands run.
+fn directory(cfg: &Config) -> &Path {
+    cfg.path.parent().unwrap_or(Path::new("/"))
+}
+
 /// A provider's 401, located as a key command's own failure is: the
 /// profile and the field, never the command or the key it gave.
 pub fn refused_key(cfg: &Config, error: Error) -> Error {
@@ -189,6 +281,120 @@ mod tests {
             assert!(report.contains("api_key_command") && !report.contains("sk-inline"));
             assert_eq!(report.contains("run `lh auth login`"), relogin);
         }
+    }
+
+    /// A config whose key command counts its runs in `runs` and prints
+    /// `key-N`, where N is how many ran before it.
+    fn counting(tmp: &Path, command: Option<String>) -> Config {
+        let path = tmp.join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"profiles: {a: {model: {id: m, provider: {endpoint: https://provider.invalid}}}}"#,
+        )
+        .unwrap();
+        let mut cfg = Config::load(&path, None, None).unwrap();
+        let runs = tmp.join("runs");
+        let counted = format!(
+            "n=$(cat '{0}' 2>/dev/null || echo 0); echo $((n + 1)) > '{0}'; echo key-$n",
+            runs.display()
+        );
+        cfg.profile.api_key_command = Some(command.unwrap_or(counted));
+        cfg
+    }
+
+    #[test]
+    fn a_key_is_held_until_it_is_stale_or_refused() {
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        let tmp = tempdir();
+        let cfg = counting(tmp.path(), None);
+        let command = cfg.profile.api_key_command.clone().unwrap();
+        let (flag, clock) = (Flag::new(false), Clock::test(None));
+        let keys = Keys::new();
+        let key = || keys.key(&cfg, &command, &flag, &clock).unwrap();
+
+        assert_eq!(key(), "key-0");
+        assert_eq!(key(), "key-0", "held: the command does not run again");
+
+        let hold = u64::from(lh_config::settings::API_KEY_HOLD_S);
+        clock.advance(Duration::from_secs(hold - 1));
+        assert_eq!(key(), "key-0", "still fresh a second before the hold ends");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(key(), "key-1", "stale once the hold ends");
+
+        keys.refused(&cfg, &command);
+        assert_eq!(key(), "key-2", "a refused key is not sent again");
+
+        // Another directory is another command's key.
+        let other = tempdir();
+        let mut moved = counting(other.path(), None);
+        moved.profile.api_key_command = Some(command.clone());
+        assert_eq!(keys.key(&moved, &command, &flag, &clock).unwrap(), "key-3");
+        assert_eq!(key(), "key-2");
+    }
+
+    #[test]
+    fn a_failure_is_not_held_and_a_login_is_never_held() {
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        let tmp = tempdir();
+        let marker = tmp.path().join("ok");
+        let command = format!("[ -e '{}' ] && echo good", marker.display());
+        let cfg = counting(tmp.path(), Some(command.clone()));
+        let (flag, clock) = (Flag::new(false), Clock::test(None));
+        let keys = Keys::new();
+
+        let failed = keys.key(&cfg, &command, &flag, &clock).unwrap_err();
+        assert_eq!(failed.name(), "ApiKeyCommandFailed");
+        std::fs::write(&marker, "").unwrap();
+        assert_eq!(keys.key(&cfg, &command, &flag, &clock).unwrap(), "good");
+
+        // `lh auth token` keeps its own token: it runs at every request. A
+        // stand-in of that name counts its runs.
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let runs = tmp.path().join("logins");
+        let script = format!(
+            "#!/bin/sh\nn=$(cat '{0}' 2>/dev/null || echo 0); echo $((n + 1)) > '{0}'; echo token-$n\n",
+            runs.display()
+        );
+        let lh = bin.join("lh");
+        std::fs::write(&lh, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let login = format!("{} auth token", lh.display());
+        assert!(super::login(&login));
+        let cfg = counting(tmp.path(), Some(login.clone()));
+        assert_eq!(keys.key(&cfg, &login, &flag, &clock).unwrap(), "token-0");
+        assert_eq!(keys.key(&cfg, &login, &flag, &clock).unwrap(), "token-1");
+    }
+
+    #[test]
+    fn requests_at_once_share_one_run_of_the_command() {
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        let tmp = tempdir();
+        let cfg = counting(tmp.path(), None);
+        let command = cfg.profile.api_key_command.clone().unwrap();
+        let (flag, clock) = (Flag::new(false), Clock::test(None));
+        let keys = Keys::new();
+
+        let got: Vec<String> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| keys.key(&cfg, &command, &flag, &clock).unwrap()))
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+
+        assert!(got.iter().all(|key| key == "key-0"), "{got:?}");
+        let runs = std::fs::read_to_string(tmp.path().join("runs")).unwrap();
+        assert_eq!(runs.trim(), "1", "one run for all eight");
     }
 
     #[test]

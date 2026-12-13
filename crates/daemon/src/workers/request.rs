@@ -30,6 +30,11 @@ use std::{
     sync::{Arc, PoisonError},
 };
 
+/// The keys this daemon's sessions were given, shared by all of them and
+/// their children: a session does not run its profile's command again while
+/// the key it printed is fresh.
+static KEYS: auth::Keys = auth::Keys::new();
+
 /// Starts a request worker; spawn failure is also one terminal reply.
 pub(super) fn start(
     settings: Arc<Settings>,
@@ -186,7 +191,7 @@ fn perform(
         .profile
         .api_key_command
         .as_deref()
-        .map(|command| auth::api_key(config, command, flag, &settings.clock))
+        .map(|command| KEYS.key(config, command, flag, &settings.clock))
         .transpose()?;
     let dialect = request.frame.dialect;
     let headers = request_headers(
@@ -252,6 +257,9 @@ fn perform(
     };
     evidence.result = decoded.result.map_err(|error| {
         if decoded.status == 401 {
+            if let Some(command) = &config.profile.api_key_command {
+                KEYS.refused(config, command);
+            }
             auth::refused_key(config, error)
         } else {
             error

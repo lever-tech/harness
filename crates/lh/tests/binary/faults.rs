@@ -24,8 +24,10 @@ enum Fault {
     /// An HTTP status, with the provider's message or without, and the
     /// seconds it asks to wait or not: 408, 425, 429, 500, 503, and Claude's
     /// 529 are retried; 400 is not, nor is a 200 that is JSON, not a stream;
-    /// 401 is final. Every attempt fetches a key. The wait counts after 429 and 5xx: a retry waits at least that
-    /// long, and a wait longer than the longest retry delay is not retried.
+    /// 401 is final, and drops the key: the next request fetches another,
+    /// where every other one is sent the key held. The wait counts after 429
+    /// and 5xx: a retry waits at least that long, and a wait longer than the
+    /// longest retry delay is not retried.
     Status(u16, bool, Option<u64>),
     /// The connection closes before a reply, or after one that is not HTTP.
     Drop,
@@ -213,7 +215,7 @@ impl Fault {
 
 /// The retry rules, for one attempt: its HTTP status where it is certain,
 /// the error it logs where it is certain, its wait before the next attempt,
-/// and the key it was sent with.
+/// and how many keys were fetched before the one it was sent with.
 #[derive(Debug, PartialEq)]
 struct Expected<'a> {
     status: Option<u16>,
@@ -228,7 +230,8 @@ fn predict(faults: &[Fault], wire: &str) -> (Vec<Expected<'static>>, i32) {
     let mut attempt = 0;
     let mut continued = false;
     let mut attempts = Vec::new();
-    for (key, fault) in faults.iter().enumerate() {
+    let mut key = 0;
+    for fault in faults {
         // A thought with no answer is gone on from once per call, with no
         // wait and no backoff spent; the second one ends the turn.
         if matches!(fault, Empty) && wire == "chat_completions" {
@@ -280,6 +283,9 @@ fn predict(faults: &[Fault], wire: &str) -> (Vec<Expected<'static>>, i32) {
             retry_ms,
             key,
         });
+        if matches!(fault, Status(401, ..)) {
+            key += 1;
+        }
         match fault {
             Answer => return (attempts, 0),
             Call => {
@@ -444,7 +450,9 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 }
             }
         }
-        assert_eq!(key(&requests[count]), expected[count - 1].key + 1);
+        let refused = matches!(faults[count - 1], Status(401, ..));
+        let next = expected[count - 1].key + usize::from(refused);
+        assert_eq!(key(&requests[count]), next, "the next run's key: {context}");
         for (a, x) in attempts.iter().zip(requests) {
             let hash = a["body_sha256"].as_str().unwrap();
             assert!(hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()));

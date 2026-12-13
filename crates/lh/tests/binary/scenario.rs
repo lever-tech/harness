@@ -324,6 +324,7 @@ scenario!(
     "error-after-decode-keeps-usage"
 );
 scenario!(retry_then_success, "retry-then-success");
+scenario!(refused_key_fetched_again, "refused-key-fetched-again");
 
 /// The fake MCP server the MCP table starts; a plain test run does nothing.
 #[test]
