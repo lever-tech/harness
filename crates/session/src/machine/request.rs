@@ -628,9 +628,8 @@ impl Machine {
                 RequestMode::Warm if cut_warm => self.warmed(None, now),
                 RequestMode::Warm => self.warmed(Some(error), now),
                 _ if cancelled => {
-                    if self.interrupt == Interrupt::Steer && !self.state.queue().is_empty() {
-                        self.interrupt = Interrupt::None;
-                        self.step(now)
+                    if self.steered() {
+                        self.steer_on(now)
                     } else {
                         self.finish(Outcome::Cancelled, None, now)
                     }
