@@ -412,10 +412,10 @@ mod motion {
     /// The cells a light travels in a second: it moves one cell a frame, which
     /// is the same speed on a row of twenty cells and a row of two hundred.
     const FRAME_MS: u64 = 50;
-    /// The cells between two lights. A light passes a given cell once every
-    /// `SPACING * FRAME_MS`, which is one period of the mark, and a row short
-    /// enough to hold one light waits for the one behind it.
-    const SPACING: u64 = 48;
+    /// The cells a light travels past the end of a row before it comes in at
+    /// the start again. A row holds one light at a time, and its period is
+    /// its own width and this gap, a cell a frame.
+    const GAP: u64 = 24;
     /// The cells either side of a crown that take the edge.
     const EDGE: usize = 2;
 
@@ -444,11 +444,16 @@ mod motion {
     /// stands off the frame's own, so that a crown on cell `cells` goes on
     /// from there on the frame it was let go on, rather than jumping to
     /// wherever a clock shared with every other row has it.
+    ///
+    /// The offset is kept whole rather than reduced to a period: a row's
+    /// period is its own width, so `swept` reduces it on the row it paints.
     pub(crate) fn phase(cells: usize, now_ms: u64) -> u64 {
-        let cells = cells as u64 % SPACING;
-        let at = frame(now_ms) % SPACING;
+        (cells as u64).wrapping_sub(frame(now_ms))
+    }
 
-        (cells + SPACING - at) % SPACING
+    /// The frames one light takes to come round a row of `cells` cells.
+    fn period(cells: usize) -> u64 {
+        cells as u64 + GAP
     }
 
     /// `row` with the mark of work still going on it, at the frame `now_ms` is
@@ -460,7 +465,7 @@ mod motion {
             // The words are still being written: the crown stands on the last
             // of them, where the reveal's front is, and moves when they do.
             Crown::Held { cells: front, .. } => held(row, cells.min(front)),
-            // One light every SPACING cells, all of them a cell a frame.
+            // One light on the row, a cell a frame.
             Crown::LetGo => swept(row, cells, now_ms, phase),
         }
     }
@@ -471,7 +476,7 @@ mod motion {
     ///
     /// What a frame paints is the answer, rather than the arithmetic that got
     /// it there: a row too short to hold a whole light is lit for the frames
-    /// the light crosses it in, and rests for the rest of the spacing — frames
+    /// the light crosses it in, and rests for the rest of its period — frames
     /// a client has no reason to be woken for.
     pub(crate) fn turning(row: &Line, crown: Crown, now_ms: u64, phase: u64) -> Option<u64> {
         match crown {
@@ -481,11 +486,10 @@ mod motion {
                 let painted = across(row, crown, now_ms, phase);
                 let at = frame(now_ms);
 
-                // A light moves a cell a frame, so a row wide enough to hold
-                // one wears a new face on every frame. The frames of a spacing
-                // are all the faces there are, and one past them is the frame
-                // it began in.
-                for ahead in 1..=SPACING + 1 {
+                // A light moves a cell a frame, so a row wears a new face on
+                // every frame it is lit. The frames of a period are all the
+                // faces there are, and one past them is the frame it began in.
+                for ahead in 1..=period(columns(&row.text())) + 1 {
                     let then = at.saturating_add(ahead).saturating_mul(FRAME_MS);
 
                     if then > now_ms && across(row, crown, then, phase) != painted {
@@ -508,27 +512,24 @@ mod motion {
             .restyle(crown, crown + 1, Style::ShineCore)
     }
 
-    /// One light every SPACING cells, the whole train a cell a frame, on the
-    /// phase the row's light keeps: a row that has let go of a front goes on
-    /// from the cell it let go on, and a row that never held one is crossed by
-    /// the train the frame gives it. What the light leaves is the base a
-    /// header's words are left in while its work goes.
+    /// One light on the row, a cell a frame, on the phase the row's light
+    /// keeps: a row that has let go of a front goes on from the cell it let go
+    /// on, and a row that never held one is crossed where the frame puts it.
+    /// The light comes round once the row's width and the gap after it. What
+    /// it leaves is the base a header's words are left in while its work goes.
     fn swept(row: &Line, cells: usize, now_ms: u64, phase: u64) -> Line {
-        let mut line = row.restyle(0, cells, Style::ShineBase);
-        let mut crown = (frame(now_ms).wrapping_add(phase) % SPACING) as usize;
+        let line = row.restyle(0, cells, Style::ShineBase);
+        let crown = (frame(now_ms).wrapping_add(phase) % period(cells)) as usize;
 
-        while crown < cells {
-            line = line
-                .restyle(
-                    crown.saturating_sub(EDGE),
-                    crown.saturating_add(EDGE + 1),
-                    Style::ShineEdge,
-                )
-                .restyle(crown, crown + 1, Style::ShineCore);
-            crown += SPACING as usize;
+        if crown >= cells {
+            return line;
         }
-
-        line
+        line.restyle(
+            crown.saturating_sub(EDGE),
+            crown.saturating_add(EDGE + 1),
+            Style::ShineEdge,
+        )
+        .restyle(crown, crown + 1, Style::ShineCore)
     }
 }
 
@@ -799,10 +800,10 @@ mod tests {
             "a second on, twenty more"
         );
 
-        // The lights behind it are the spacing back, and the row's own.
+        // The row holds that light and no other.
         assert_eq!(
             crowned(&motion::across(&row, Crown::LetGo, 5_000, phase)),
-            [20, 68]
+            [20]
         );
     }
 
@@ -823,12 +824,12 @@ mod tests {
             );
         }
 
-        // A row too short to hold a whole light is dark for most of a spacing:
-        // its one cell is lit for three frames in forty-eight and no other.
+        // A row of one cell is dark for most of its period: the light is on
+        // it for one frame of the twenty-five and comes round on the next.
         let tiny = row(1);
 
         assert_eq!(motion::turning(&tiny, Crown::LetGo, 0, 0), Some(50));
-        assert_eq!(motion::turning(&tiny, Crown::LetGo, 150, 0), Some(2_400));
+        assert_eq!(motion::turning(&tiny, Crown::LetGo, 150, 0), Some(1_250));
 
         // A row with no words in it wears no light at all.
         assert_eq!(motion::turning(&row(0), Crown::LetGo, 0, 0), None);
