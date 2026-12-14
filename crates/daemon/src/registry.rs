@@ -116,9 +116,10 @@ pub struct Birth {
     /// start: the target of the shell it names, or of the profile's first
     /// shell when it names none. A child has none of its own.
     pub shells: Vec<(Option<String>, String)>,
-    /// The model it runs on, as the person named one with the session's
-    /// start: a model of the owner's configuration, instead of the one its
-    /// profile names. A child runs on the model its own profile names.
+    /// The model it runs on. The person's choice at the session's start, a
+    /// model of the owner's configuration, comes first. A child then takes
+    /// its parent's `agents` entry's model, when that names one; else the
+    /// model its own profile names.
     pub model: Option<String>,
 }
 

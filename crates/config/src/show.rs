@@ -86,13 +86,28 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
             .map(|path| path_value(path))
             .collect::<Vec<_>>()
     });
-    // An aliased agent is written back as the selection that shadows it.
+    // An aliased agent is written back as the selection that shadows it. An
+    // agent that names its own model is written back with it; one that takes
+    // its parent's is not, since the file does not name it.
+    let listed: BTreeMap<_, _> = tree
+        .profiles()?
+        .into_iter()
+        .map(|(name, found)| (found.id, name))
+        .collect();
+    let entry_models = read::entry_models(tree, selected.at, &listed)?;
     let agents: Vec<Value> = profile
         .agents
         .iter()
-        .map(|name| match profile.agent_targets.get(name) {
-            Some(target) => json!({"profile": target, "name": name}),
-            None => json!(name),
+        .map(|name| {
+            let target = profile.agent_targets.get(name);
+            match (entry_models.get(name), target) {
+                (Some(model), _) => {
+                    let target = target.unwrap_or(name);
+                    json!({"profile": target, "name": name, "model": model})
+                }
+                (None, Some(target)) => json!({"profile": target, "name": name}),
+                (None, None) => json!(name),
+            }
         })
         .collect();
     let values = json!({

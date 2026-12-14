@@ -1781,6 +1781,7 @@ mod tests {
             profile: profile.into(),
             effort: None,
             shells: None,
+            model: None,
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
         })

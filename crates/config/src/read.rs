@@ -157,18 +157,22 @@ pub(crate) fn model_record<'a>(
                          give `model:` here, or `default: {profile: NAME, model: MODEL}`",
                     )
                 })?;
-                let found = tree.find(&name)?.ok_or_else(|| {
-                    let reason =
-                        format!("`{name}` is neither a key of this file nor one of its inputs");
-                    p.tree.fail(p.at, "UnknownName", &reason)
-                })?;
-
-                found.at
+                // `default` is the root file's: its name is looked up there,
+                // as `--model` looks one up, whichever file the profile is in.
+                named(tree, p, &name)?
             }
         },
     };
 
     Record::read(tree, at, schema::MODEL).map_err(model_name)
+}
+
+/// The canonical id of the model `at` names as written, through any input it
+/// was given. `None` when it reaches no model's own path (`models/x`,
+/// `crew/models/x`): an input bound to a record written in place names none.
+fn named_id(tree: &Tree, at: At<'_>) -> Result<Option<String>> {
+    let id = tree.name(at)?.id;
+    Ok(id.split('/').any(|part| part == "models").then_some(id))
 }
 
 /// The model `name` of the file, as `--model` names one: the whole name it
@@ -182,6 +186,13 @@ fn named<'a>(tree: &'a Tree, p: &Record<'a>, name: &str) -> Result<At<'a>> {
     if let Some(found) = found {
         return Ok(found.at);
     }
+
+    Err(unknown_model(tree, p.at, name)?)
+}
+
+/// The refusal of a model `name` the file does not offer, at `at`, with the
+/// ones it does.
+fn unknown_model(tree: &Tree, at: At<'_>, name: &str) -> Result<Error> {
     let models = model_names(tree)?;
     let reason = match models.is_empty() {
         true => "this file holds no `models` to name: give the model its record, \
@@ -193,10 +204,151 @@ fn named<'a>(tree: &'a Tree, p: &Record<'a>, name: &str) -> Result<At<'a>> {
         ),
     };
 
-    Err(tree
-        .fail(p.at, "UnknownModel", &reason)
+    Ok(tree
+        .fail(at, "UnknownModel", &reason)
         .with(Fact::Detail("models", models.join(", ")))
         .field("model"))
+}
+
+/// The id of the model an `agents` entry names, read where the entry writes
+/// it: `models/NAME` or `NAME` of that file, so a crew's entry names the crew's.
+fn entry_model(tree: &Tree, at: At<'_>) -> Result<String> {
+    // The name as written, before any input is followed: an input the crew
+    // was given is still a name, and the binding resolves it to its id.
+    let Some(name) = scalar(at.node) else {
+        let reason = "an agent's model is named by its key, not written inline";
+        return Err(tree.fail(at, "InvalidConfig", reason).field("model"));
+    };
+    let found = match tree.find_from(at, &format!("models/{name}"))? {
+        Some(found) => Some(found),
+        None => tree.find_from(at, name)?,
+    };
+    match found {
+        Some(found) => Ok(found.id),
+        None => Err(unknown_model(tree, at, name)?),
+    }
+}
+
+/// The id of the model `name` names in the root, as `named` finds it; a name
+/// the root does not hold is kept as written, for `named` to refuse.
+pub(crate) fn root_id(tree: &Tree, name: &str) -> Result<String> {
+    let found = match tree.find(&format!("models/{name}"))? {
+        Some(found) => Some(found),
+        None => tree.find(name)?,
+    };
+
+    Ok(found.map_or_else(|| name.to_owned(), |found| found.id))
+}
+
+/// The model a profile runs on, as its file says it. A child can be given a
+/// name and takes it through its entry. An inline record cannot be named, so
+/// a child of an inline model does not take it: see `runs_on`.
+enum Model {
+    Named(String),
+    Inline,
+}
+
+/// The model a profile runs on: `passed` names one for this run, else its own
+/// `model`, else the one `default` names. `None` when it has none at all.
+fn effective(tree: &Tree, p: &Record<'_>, passed: Option<&str>) -> Result<Option<Model>> {
+    if let Some(name) = passed {
+        return Ok(Some(Model::Named(root_id(tree, name)?)));
+    }
+    if let Some(at) = p.get("model") {
+        // Classified as written: a name stays a name through an input, and
+        // resolves to the canonical id of the model it reaches. A record
+        // written in place, or an input bound to one, names no model.
+        let model = match scalar(at.node) {
+            Some(_) => match named_id(tree, at)? {
+                Some(id) => Model::Named(id),
+                None => Model::Inline,
+            },
+            None => Model::Inline,
+        };
+        return Ok(Some(model));
+    }
+    let Some(name) = default_name(tree, "model")? else {
+        return Ok(None);
+    };
+
+    Ok(Some(Model::Named(root_id(tree, &name)?)))
+}
+
+/// The model an `agents` entry runs on, where that is not the child's own
+/// resolution: the entry's `model`; else, for a child with no `model` of its
+/// own, the model its writer runs on. `None` leaves the child its own.
+///
+/// The one exception: an inline writer model has no name to pass down, so a
+/// child with no `model` of its own gets none here. It resolves on its own:
+/// `default` if that names one, else the usual "names no model" error.
+fn runs_on(child: &Record<'_>, agent: &Agent<'_>, writer: Option<&Model>) -> Option<String> {
+    if let Some(model) = &agent.model {
+        return Some(model.clone());
+    }
+    if child.get("model").is_some() {
+        return None;
+    }
+    match writer {
+        Some(Model::Named(name)) => Some(name.clone()),
+        None | Some(Model::Inline) => None,
+    }
+}
+
+/// Each `agents` entry of the profile at `at`, with the model it runs on where
+/// that is not its own resolution, given the model the profile runs on.
+pub(crate) fn entries<'a>(
+    tree: &'a Tree,
+    at: At<'a>,
+    model: Option<&str>,
+    listed: &BTreeMap<String, String>,
+) -> Vec<Result<(Agent<'a>, Option<String>)>> {
+    let p = match profile(tree, at) {
+        Ok(p) => p,
+        Err(error) => return vec![Err(error)],
+    };
+    let Some(list) = p.get("agents") else {
+        return Vec::new();
+    };
+    let items = match named_items(tree, list, "agents") {
+        Ok(items) => items,
+        Err(error) => return vec![Err(error)],
+    };
+    let writer = match effective(tree, &p, model) {
+        Ok(writer) => writer,
+        Err(error) => return vec![Err(error)],
+    };
+
+    items
+        .into_iter()
+        .map(|at| -> Result<_> {
+            let agent = agent(tree, at, listed)?;
+            let child = profile(tree, agent.found.at)?;
+            let edge = runs_on(&child, &agent, writer.as_ref());
+
+            Ok((agent, edge))
+        })
+        .collect()
+}
+
+/// The model each `agents` entry of the profile at `at` names itself, by
+/// visible name: the models written, not the ones inherited.
+pub(crate) fn entry_models<'a>(
+    tree: &'a Tree,
+    at: At<'a>,
+    listed: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let p = profile(tree, at)?;
+    let mut models = BTreeMap::new();
+    if let Some(list) = p.get("agents") {
+        for at in named_items(tree, list, "agents")? {
+            let agent = agent(tree, at, listed)?;
+            if let Some(model) = agent.model {
+                models.insert(agent.visible, model);
+            }
+        }
+    }
+
+    Ok(models)
 }
 
 /// How this model's provider charges: the model's own word, else its
@@ -327,6 +479,10 @@ pub(crate) struct Agent<'a> {
     /// The profile that runs: what the entry names, as the file lists it.
     pub(crate) target: String,
     pub(crate) found: Found<'a>,
+    /// Where the entry is written.
+    pub(crate) at: At<'a>,
+    /// The model the entry names, as its canonical id, if it names one.
+    pub(crate) model: Option<String>,
 }
 
 fn agent<'a>(tree: &'a Tree, at: At<'a>, listed: &BTreeMap<String, String>) -> Result<Agent<'a>> {
@@ -356,7 +512,17 @@ fn agent<'a>(tree: &'a Tree, at: At<'a>, listed: &BTreeMap<String, String>) -> R
         None => target.clone(),
     };
 
+    let model = match &selection {
+        Some(selection) => selection
+            .get("model")
+            .map(|at| entry_model(tree, at))
+            .transpose()?,
+        None => None,
+    };
+
     Ok(Agent {
+        at,
+        model,
         visible,
         target,
         found,
@@ -440,35 +606,37 @@ pub(crate) fn parse(
     mut prompts: impl FnMut(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let (name, selected) = select(tree, requested)?;
-    // A model named for this run is the session's own profile's: an agent
-    // runs on the model its own profile names.
-    let chosen = selected.id.clone();
     let names = Config::names(tree)?;
     let listed: BTreeMap<_, _> = tree
         .profiles()?
         .into_iter()
         .map(|(name, found)| (found.id, name))
         .collect();
-    let nodes = graph(tree, &selected, &listed, false)?;
-    let mut todo = vec![selected];
+    // Walked for its cycle check alone: a cycle is refused here.
+    graph(tree, &selected, &listed, false)?;
+    // Each profile is read on the model its edge gives it: the run's model for
+    // the selected profile; for an agent, its entry's, else none (its own).
+    let mut todo = vec![(selected, model.map(str::to_owned))];
     let mut read = BTreeSet::new();
     let mut result = None;
-    while let Some(found) = todo.pop() {
+    while let Some((found, incoming)) = todo.pop() {
         if !read.insert(found.id.clone()) {
             continue;
         }
         let profile = profile(tree, found.at)?;
-        if let Some(at) = profile.get("agents") {
-            for at in named_items(tree, at, "agents")? {
-                let child = agent(tree, at, &listed)?.found;
-                todo.push(Found {
-                    at: nodes[&child.id].at,
-                    id: child.id.clone(),
-                });
-            }
+        for child in entries(tree, found.at, incoming.as_deref(), &listed) {
+            let (agent, edge) = child?;
+            todo.push((agent.found, edge));
         }
-        let own = (found.id == chosen).then_some(model).flatten();
-        let mut cfg = resolved(path, tree, &name, &profile, &listed, own, &mut prompts)?;
+        let mut cfg = resolved(
+            path,
+            tree,
+            &name,
+            &profile,
+            &listed,
+            incoming.as_deref(),
+            &mut prompts,
+        )?;
         if result.is_none() {
             cfg.profiles = names.clone();
             result = Some(cfg);
@@ -483,11 +651,12 @@ pub(crate) fn inspect(
     name: &str,
     at: At<'_>,
     listed: &BTreeMap<String, String>,
+    model: Option<&str>,
     prompts: &impl Fn(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let profile = profile(tree, at)?;
     let mut prompts = |file: &Profile| prompts(file);
-    resolved(path, tree, name, &profile, listed, None, &mut prompts)
+    resolved(path, tree, name, &profile, listed, model, &mut prompts)
 }
 
 fn profile_description(p: &Record<'_>) -> Result<Option<String>> {
@@ -524,6 +693,12 @@ fn resolved(
     prompts: &mut impl FnMut(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let m = model_record(tree, p, model)?;
+    // The canonical id of the model this load runs on, whichever way it was
+    // named: a passed name, the profile's own, or the default's.
+    let model_id = match effective(tree, p, model)? {
+        Some(Model::Named(id)) => Some(id),
+        Some(Model::Inline) | None => None,
+    };
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
     let context_tokens: Option<Int<1, 1_000_000_000>> = m.typed("context_tokens")?;
     let compact_reserve: Int<1, 1_000_000_000> = p
@@ -537,6 +712,7 @@ fn resolved(
             .fail(at, "InvalidConfig", reason)
             .field("compact_threshold"));
     }
+    let children = entries(tree, p.at, model, listed);
     let model: String = tree.typed(m.need("id")?)?;
     let mut paths = Paths::default();
     let limits = limits(&provider, &mut paths)?;
@@ -546,23 +722,28 @@ fn resolved(
     let mut agents = Vec::new();
     let mut agent_targets = BTreeMap::new();
     let mut agent_descriptions = BTreeMap::new();
+    let mut agent_models = BTreeMap::new();
     let mut shown = BTreeSet::new();
-    if let Some(at) = p.get("agents") {
-        for at in named_items(tree, at, "agents")? {
-            let child = agent(tree, at, listed)?;
-            if !shown.insert(child.visible.clone()) {
-                let reason = "duplicate visible agent name";
-                return Err(tree.fail(at, "InvalidConfig", reason).field("agents"));
-            }
-            let child_record = profile(tree, child.found.at)?;
-            if let Some(desc) = profile_description(&child_record)? {
-                agent_descriptions.insert(child.visible.clone(), desc);
-            }
-            if child.visible != child.target {
-                agent_targets.insert(child.visible.clone(), child.target.clone());
-            }
-            agents.push(child.visible);
+    for entry in children {
+        let (child, edge) = entry?;
+        if !shown.insert(child.visible.clone()) {
+            let reason = "duplicate visible agent name";
+            return Err(tree.fail(child.at, "InvalidConfig", reason).field("agents"));
         }
+        let child_record = profile(tree, child.found.at)?;
+        if let Some(desc) = profile_description(&child_record)? {
+            agent_descriptions.insert(child.visible.clone(), desc);
+        }
+        if child.visible != child.target {
+            agent_targets.insert(child.visible.clone(), child.target.clone());
+        }
+        // An edge is the model the child must run on instead of its own: its
+        // entry's, or its writer's when it names none of its own. Without one,
+        // the child keeps the model its own profile names, so it is not listed.
+        if let Some(model) = edge {
+            agent_models.insert(child.visible.clone(), model);
+        }
+        agents.push(child.visible);
     }
     let endpoint: String = tree.typed(provider.need("endpoint")?)?;
     let wire: Wire = provider.typed("wire")?.unwrap_or_default();
@@ -621,6 +802,7 @@ fn resolved(
         agents,
         agent_targets,
         agent_descriptions,
+        agent_models,
         rules: paths.list(p, "rules")?,
         compact: paths.list(p, "compact")?,
         mounts: mounts(p, &mut paths)?,
@@ -650,6 +832,7 @@ fn resolved(
         effort: None,
         path: path.to_owned(),
         auto: false,
+        model_id,
     };
     cfg.validate().map_err(|error| {
         if provider.wrote(&error) {

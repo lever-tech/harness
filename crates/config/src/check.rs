@@ -86,16 +86,32 @@ pub fn check(
     // the order written.
     let mut visited: BTreeMap<String, CheckedProfile<'_>> = BTreeMap::new();
     let mut order = Vec::new();
-    let mut todo = Vec::new();
-    for (name, found) in profiles.iter().rev() {
-        todo.push((name.clone(), found.at, found.id.clone()));
+    // A profile some profile names as an agent is read on the model that edge
+    // gives it, so it is read from its writer. The rest are read first, each on
+    // its own model. Any still unread after them is read last, on its own.
+    let named: BTreeSet<String> = profiles
+        .iter()
+        .flat_map(|(_, found)| agents(tree, found.at))
+        .filter_map(|agent| agent.ok().map(|found| found.id))
+        .collect();
+    let mut todo: Vec<(String, At<'_>, String, Option<String>)> = Vec::new();
+    for (name, found) in profiles.iter().rev().filter(|(_, f)| named.contains(&f.id)) {
+        todo.push((name.clone(), found.at, found.id.clone(), None));
+    }
+    for (name, found) in profiles
+        .iter()
+        .rev()
+        .filter(|(_, f)| !named.contains(&f.id))
+    {
+        todo.push((name.clone(), found.at, found.id.clone(), None));
     }
 
-    while let Some((name, at, id)) = todo.pop() {
+    while let Some((name, at, id, edge)) = todo.pop() {
         if visited.contains_key(&id) {
             continue;
         }
-        let shells = match read::inspect(path, tree, &name, at, &listed, &prompts) {
+        let shells = match read::inspect(path, tree, &name, at, &listed, edge.as_deref(), &prompts)
+        {
             Ok(cfg) => Some(
                 cfg.profile
                     .shells
@@ -109,14 +125,28 @@ pub fn check(
             }
         };
 
+        // The edges come from `read::entries`, which reads the profile strictly;
+        // the walk stays on the tolerant `agents`, so a schema-broken profile
+        // still reaches the agents it lists. A child whose edge cannot be read
+        // is walked on its own model.
+        let mut edges = BTreeMap::new();
+        for entry in read::entries(tree, at, edge.as_deref(), &listed) {
+            match entry {
+                Ok((agent, edge)) => {
+                    edges.insert(agent.found.id, edge);
+                }
+                Err(error) => record(error),
+            }
+        }
         let mut children = Vec::new();
         for agent in agents(tree, at).into_iter().rev() {
             match agent {
                 Ok(found) => {
                     let child_name = listed.get(&found.id).unwrap_or(&found.id).clone();
+                    let child_edge = edges.get(&found.id).cloned().flatten();
 
                     children.push(found.id.clone());
-                    todo.push((child_name, found.at, found.id));
+                    todo.push((child_name, found.at, found.id, child_edge));
                 }
                 Err(error) => record(error),
             }

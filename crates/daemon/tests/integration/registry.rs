@@ -121,6 +121,7 @@ pub(super) fn send(
         ask: Ask::Send {
             name: name.into(),
             profile: "reviewer".into(),
+            model: None,
             prompt: prompt.into(),
             directory: "/".into(),
             dispatch: Dispatch {
