@@ -83,9 +83,22 @@ entry may also be `{profile, name}`: the profile it names, started under a name
 of this profile's own, which is all this profile's model is told, calls, and
 reads back. Another profile naming the same entry starts it by its own name.
 An entry may also name the model its child runs on: `{profile, name, model}`.
-Without one, a child with no `model` of its own runs on the model this profile
-runs on, the one exception: an inline model has no name to pass down. Such a
-child runs on its own `model`, else on `default`, and is refused without either.
+
+Which model a session runs on, in order:
+
+- A root session runs on the model a person chose for it (`--model`, or the
+  model picked in a session), else the profile's `model`, else the `default`
+  model.
+- A child runs on the model its `agents` entry gives it, else its own profile's
+  `model`, else the model its parent runs on, else `default`.
+- The one exception: an inline parent model has no name to pass down. A child
+  of one with no `model` of its own runs on its own `model`, else on `default`,
+  and is refused without either.
+
+A child keeps the model it was born on for its whole life, across every reopen.
+A root keeps its chosen model across a close and a reopen, and across a profile
+switch, which changes its profile and not its model. Choosing the empty model
+resets a session to its profile's own model.
 
 A profile may say `hidden: true`: it is left out of the listing, which is what
 `/profile` offers and what the only-listed-profile rule counts, while its name,
