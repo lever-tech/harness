@@ -119,18 +119,18 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let sessions = state.join("sessions");
     file::create_dir(&sessions)?;
     let moved = archive::migrate(&state.join("archive"), &sessions);
-    for (id, why) in &moved.left {
-        writeln!(std::io::stderr(), "archive {id}: left in archive/: {why}")?;
+    for (name, why) in &moved.left {
+        let _ = writeln!(std::io::stderr(), "archive {name}: left in archive/: {why}");
     }
     if moved.capped {
-        writeln!(
+        let _ = writeln!(
             std::io::stderr(),
             "archive: more than {} entries; the rest wait for the next start",
             archive::MIGRATE_LIMIT
-        )?;
+        );
     }
     if let Some(why) = &moved.failed {
-        writeln!(std::io::stderr(), "archive: not removed: {why}")?;
+        let _ = writeln!(std::io::stderr(), "archive: could not finish: {why}");
     }
     let host = Host::new(&config, clock.clone());
     let (registry, mailbox) = Registry::new(sessions.clone(), host, LIVE_BUDGET);

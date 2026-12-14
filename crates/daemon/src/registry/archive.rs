@@ -19,7 +19,7 @@ use std::{
 };
 
 /// The empty file in a root's directory that marks the session put away.
-pub(super) const MARKER: &str = "archived";
+pub const MARKER: &str = "archived";
 
 /// Only a session a person began is put away, brought back, or deleted:
 /// an agent goes with it.
@@ -167,16 +167,18 @@ impl<H: Host> Registry<H> {
     }
 }
 
-/// Most entries one start examines in the old `archive/`. The rest stay
-/// there, and the next start looks at them again.
-pub const MIGRATE_LIMIT: usize = 4096;
+/// Most entries one start reads in the old `archive/`, junk included. The
+/// rest stay there, and the next start looks at them again.
+pub const MIGRATE_LIMIT: usize = 10_000;
 
 /// What [`migrate`] did with the old `archive/` directory.
 #[derive(Debug, Default)]
 pub struct Migration {
     /// Roots moved into `sessions/`, each now marked as put away.
     pub moved: usize,
-    /// Roots left in `archive/`, each named with why.
+    /// Entries left in `archive/`, each named with why: a root that could
+    /// not move, and any entry that is not a root (a name that is not UTF-8,
+    /// a file, or an id that is not valid).
     pub left: Vec<(String, String)>,
     /// Whether the limit ran out before every entry was examined.
     pub capped: bool,
@@ -209,8 +211,8 @@ pub fn migrate(archive: &Path, sessions: &Path) -> Migration {
             return migration;
         }
     };
-    for (examined, entry) in entries.enumerate() {
-        if examined == MIGRATE_LIMIT {
+    for (read, entry) in entries.enumerate() {
+        if read == MIGRATE_LIMIT {
             migration.capped = true;
             break;
         }
@@ -222,9 +224,22 @@ pub fn migrate(archive: &Path, sessions: &Path) -> Migration {
             }
         };
         let Ok(name) = entry.file_name().into_string() else {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            migration
+                .left
+                .push((name, "its name is not UTF-8, so it stays".into()));
             continue;
         };
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !id::valid_id(&name) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            migration
+                .left
+                .push((name, "it is not a directory, so it stays".into()));
+            continue;
+        }
+        if !id::valid_id(&name) {
+            migration
+                .left
+                .push((name, "it is not a valid session id, so it stays".into()));
             continue;
         }
         let source = entry.path();

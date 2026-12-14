@@ -238,12 +238,17 @@ pub fn tree<'a>(
 ) -> Vec<(usize, &'a Brief)> {
     let briefs: Vec<&'a Brief> = briefs.into_iter().collect();
     let ranks = ranked(&briefs);
-    let shown = shown.map(root);
     let listed = briefs
         .into_iter()
-        .filter(|brief| brief.saved && (!brief.archived || Some(root(&brief.id)) == shown));
+        .filter(|brief| brief.saved && in_shown_tree(brief, shown));
 
     ordered(&ranks, listed)
+}
+
+/// Whether `brief` is one a client shows while `shown` is on screen: a
+/// session that is not put away, or one in the tree of the shown session.
+pub fn in_shown_tree(brief: &Brief, shown: Option<&str>) -> bool {
+    !brief.archived || shown.map(root) == Some(root(&brief.id))
 }
 
 /// How each session stands with all beneath it.

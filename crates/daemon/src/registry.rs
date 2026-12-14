@@ -975,7 +975,9 @@ impl<H: Host> Registry<H> {
         match self.marker(id) {
             Ok(archived) => brief.archived = archived,
             Err(error) => {
-                // Not "not archived": the list keeps the flag it had and says why.
+                // Not "not archived": the last flag this list had is kept, and
+                // with nothing known yet the session is shown, not archived,
+                // and marked failed with why.
                 let kept = self.known.get(id).map(|known| known.brief.archived);
                 brief.archived = kept.unwrap_or(false);
                 brief.fault = Some(format!("its archive marker cannot be read: {error}"));

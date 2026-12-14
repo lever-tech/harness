@@ -62,7 +62,7 @@ pub(crate) fn collect(
             continue;
         }
         let dir = entry.path();
-        if !include_archived && dir.join("archived").is_file() {
+        if !include_archived && dir.join(lh_daemon::registry::archive::MARKER).is_file() {
             continue;
         }
         let id = entry.file_name().to_string_lossy().into_owned();

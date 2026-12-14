@@ -16,6 +16,7 @@ use lh_session::{
 };
 use std::{
     fs,
+    os::unix::ffi::OsStrExt,
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
     thread,
@@ -589,12 +590,13 @@ fn a_root_put_away_in_the_old_archive_is_moved_into_sessions_marked() {
     assert_eq!(migrated.left[0].0, "twin");
 }
 
-/// A start examines at most the limit in the old `archive/`. The rest stay
-/// there, so `archive/` stays too.
+/// A start reads at most the limit of entries in the old `archive/`, junk
+/// included. The rest stay there, so `archive/` stays too.
 #[test]
 fn a_start_moves_no_more_than_the_limit_and_leaves_the_rest() {
     use lh_daemon::registry::archive::MIGRATE_LIMIT;
 
+    assert_eq!(MIGRATE_LIMIT, 10_000);
     let dir = Dir::new();
     let state = dir.0.path();
     let archive_dir = state.join("archive");
@@ -609,5 +611,47 @@ fn a_start_moves_no_more_than_the_limit_and_leaves_the_rest() {
     assert!(migrated.capped);
     assert_eq!(migrated.moved, MIGRATE_LIMIT);
     assert!(archive_dir.is_dir());
+    assert_eq!(migrated.failed, None);
+}
+
+/// Junk in the old `archive/` is not moved, and is named in the result the
+/// way a collision is, rather than passed over in silence.
+#[test]
+fn junk_in_the_old_archive_is_left_and_named() {
+    let dir = Dir::new();
+    let state = dir.0.path();
+    let archive_dir = state.join("archive");
+    let sessions_dir = state.join("sessions");
+    lh_host::file::create_dir(&sessions_dir).unwrap();
+    lh_host::file::create_dir(&archive_dir).unwrap();
+    lh_host::file::create_dir(&archive_dir.join("keep")).unwrap();
+    // Longer than an id may be, so it is not a valid one.
+    let too_long = "x".repeat(129);
+    lh_host::file::create_dir(&archive_dir.join(&too_long)).unwrap();
+    std::fs::write(archive_dir.join("a-file"), b"x").unwrap();
+    let not_utf8 = std::ffi::OsStr::from_bytes(b"bad\xff");
+    lh_host::file::create_dir(&archive_dir.join(not_utf8)).unwrap();
+
+    let migrated = lh_daemon::registry::archive::migrate(&archive_dir, &sessions_dir);
+
+    assert_eq!(migrated.moved, 1);
+    assert!(sessions_dir.join("keep").is_dir());
+    let named: Vec<&str> = migrated
+        .left
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(named.len(), 3, "{:?}", migrated.left);
+    assert!(named.contains(&"a-file"), "{named:?}");
+    assert!(named.contains(&too_long.as_str()), "{named:?}");
+    assert!(
+        migrated
+            .left
+            .iter()
+            .any(|(name, why)| name.starts_with("bad") && why.contains("UTF-8")),
+        "{:?}",
+        migrated.left
+    );
+    assert!(archive_dir.is_dir(), "junk keeps archive/");
     assert_eq!(migrated.failed, None);
 }

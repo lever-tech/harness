@@ -6630,3 +6630,30 @@ fn a_name_a_page_gives_is_not_an_answer_no_page_can_be_told() {
         "the log of the longest words there can be still fits one answer"
     );
 }
+
+#[test]
+fn a_put_away_session_rings_only_inside_the_selected_tree() {
+    let mut page = Page::new();
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    let with = |id: &str, phase: Phase, archived: bool| Brief {
+        phase: Some(phase),
+        archived,
+        ..brief(id)
+    };
+    page.down(&briefs(vec![
+        with("s1", Phase::Tool, false),
+        with("other/x", Phase::Tool, true),
+        with("s1/child", Phase::Tool, true),
+    ]));
+    page.act(json!({"type": "select", "session": "s1"}));
+
+    // A put-away session outside the selected tree stays silent.
+    let silent = page.down(&briefs(vec![with("other/x", Phase::Approval, true)]));
+    assert!(silent.get("notify").is_none(), "{silent}");
+
+    // One inside the selected session's tree rings.
+    let rings = page.down(&briefs(vec![with("s1/child", Phase::Approval, true)]));
+    let text = rings["notify"].as_str().expect("the shown tree rings");
+    assert!(text.contains("child"), "{text}");
+}

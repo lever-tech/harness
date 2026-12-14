@@ -47,7 +47,7 @@ use lh_session::{
     history::Called,
     protocol::{Down, Event, Offer, Up},
     record::{Entry, Seq, Source},
-    roster::{Attention, Brief},
+    roster::{Attention, Brief, in_shown_tree},
 };
 use std::{
     borrow::Cow,
@@ -275,7 +275,7 @@ pub struct App {
     usual: Zoom,
     /// Those shown before, each as it was left, by id.
     hidden: BTreeMap<String, View>,
-    /// The session on screen was put away: it is left for good.
+    /// The session on screen was deleted: it is left for good.
     orphan: bool,
     /// How many times a session was left for another: the order in which
     /// those not on screen were left.
@@ -1659,8 +1659,9 @@ impl App {
                         matches!(old.attention(), Attention::Running | Attention::Idle)
                     });
 
-                    if self.notify && !self.focused && began && needs {
-                        let brief = &self.briefs[&id];
+                    let brief = &self.briefs[&id];
+                    let shown = in_shown_tree(brief, Some(self.session()));
+                    if self.notify && !self.focused && began && needs && shown {
                         intents.push(Intent::Notify(format!(
                             "{}: {}",
                             self.label(&id),

@@ -58,7 +58,7 @@ impl App {
         // person stops in the next one.
         last.haste();
 
-        // A session that was put away is not one to come back to.
+        // A session that was deleted is not one to come back to.
         if !std::mem::take(&mut self.orphan) {
             self.leavings += 1;
             last.left = self.leavings;
@@ -160,7 +160,7 @@ impl App {
     }
 
     /// The text typed in `session` and given up: it goes to recall as one
-    /// nobody sent, before the session that held it is put away.
+    /// nobody sent, before the session that held it is deleted.
     pub(super) fn unsent(&mut self, session: &str, intents: &mut Vec<Intent>) {
         let typed = std::iter::once(&mut self.view)
             .chain(self.hidden.values_mut())
