@@ -245,6 +245,22 @@ impl RegistryHost for Host {
                 config.set_effort(effort)?;
             }
         }
+        // A child's birth may carry the efforts its `agents` entry prefers:
+        // the first its model offers wins, ahead of the one its profile
+        // resolved to. A child already made keeps the effort it has.
+        let entry = start
+            .birth
+            .and_then(|birth| birth.effort.as_deref())
+            .and_then(|efforts| {
+                let offered = config.efforts();
+                efforts
+                    .iter()
+                    .find(|effort| offered.contains(effort))
+                    .copied()
+            });
+        if let Some(effort) = entry {
+            config.set_effort(effort)?;
+        }
         // A session keeps the shells it has: one it had keeps what it had,
         // and a shell the profile has got since runs where its record says.
         let directory = match saved {

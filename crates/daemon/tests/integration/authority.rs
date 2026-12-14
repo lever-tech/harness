@@ -293,6 +293,7 @@ fn reopened_child_keeps_tree() {
         grant: Some(Arc::new(machine.grant)),
         shells: Vec::new(),
         model: None,
+        effort: None,
     };
     let child_dir = Directory::create(&root.path().join("child")).unwrap();
     let mut host = Host::new(&path, clock.clone());

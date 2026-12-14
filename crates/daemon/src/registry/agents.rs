@@ -9,6 +9,7 @@ use lh_core::{
     conversation::PROMPT_LIMIT,
     error::{Error, Result},
     grant::Grant,
+    model::Effort,
     record::{Dispatch, InputOrigin},
     text,
     time::Moment,
@@ -26,15 +27,17 @@ use std::{
 };
 
 /// An `agent` call, as far as its parent's worker could take it alone.
+#[allow(clippy::large_enum_variant)]
 pub enum Ask {
     /// Start the child `name`, or send it its next message. A new child's
     /// shells are its own profile's, resolved in `directory`, where its
-    /// parent's were; it runs under `grant`. `model` is the model its
-    /// parent's `agents` entry names, when that entry names one.
+    /// parent's were; it runs under `grant`. `model` and `effort` are what
+    /// its parent's `agents` entry names, when that entry names them.
     Send {
         name: String,
         profile: String,
         model: Option<String>,
+        effort: Option<Vec<Effort>>,
         prompt: String,
         directory: PathBuf,
         dispatch: Dispatch,
@@ -235,6 +238,7 @@ impl<H: Host> Registry<H> {
                 name,
                 profile,
                 model,
+                effort,
                 prompt,
                 directory,
                 dispatch,
@@ -254,8 +258,10 @@ impl<H: Host> Registry<H> {
                     // A child starts from its own profile, where the profile says.
                     shells: Vec::new(),
                     // A child runs on its parent's entry's model when it names
-                    // one; else on the model its own profile names.
+                    // one; else on the model its own profile names, and at the
+                    // effort its entry prefers, else its profile's.
                     model,
+                    effort,
                 };
 
                 // The key is the parent's record of this send, so a send

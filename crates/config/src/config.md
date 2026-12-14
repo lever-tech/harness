@@ -82,7 +82,8 @@ paths or listed short names, counted from the file writing them. An `agents`
 entry may also be `{profile, name}`: the profile it names, started under a name
 of this profile's own, which is all this profile's model is told, calls, and
 reads back. Another profile naming the same entry starts it by its own name.
-An entry may also name the model its child runs on: `{profile, name, model}`.
+An entry may also name the model its child runs on and the efforts it prefers:
+`{profile, name, model, effort}`.
 
 Which model a session runs on, in order:
 
@@ -94,6 +95,17 @@ Which model a session runs on, in order:
 - The one exception: an inline parent model has no name to pass down. A child
   of one with no `model` of its own runs on its own `model`, else on `default`,
   and is refused without either.
+
+Which effort a session runs on, in order:
+
+- A root session runs at the effort a person chose for it (`--effort`, or the
+  effort picked in a session), else the first its profile `effort` prefers
+  that the model offers, else the model's `default_effort`, else the wire's.
+- A child runs at the first effort its `agents` entry prefers that the model
+  offers, else the first its own profile `effort` prefers that the model
+  offers, else the model's `default_effort`, else the wire's.
+- An effort a preference names that the model does not offer is not taken, so
+  a profile or an entry is valid against every model.
 
 A child keeps the model it was born on for its whole life, across every reopen.
 A root keeps its chosen model across a close and a reopen, and across a profile

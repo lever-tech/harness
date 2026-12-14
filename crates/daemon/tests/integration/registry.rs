@@ -122,6 +122,7 @@ pub(super) fn send(
             name: name.into(),
             profile: "reviewer".into(),
             model: None,
+            effort: None,
             prompt: prompt.into(),
             directory: "/".into(),
             dispatch: Dispatch {

@@ -228,6 +228,44 @@ fn an_agent_record_takes_a_model_without_a_name() {
 }
 
 #[test]
+fn an_agent_record_takes_an_effort_in_order() {
+    let tree = two_models(
+        "  home: {model: models/m, agents: [{profile: helper, name: builder, effort: [xhigh, high]}, scout]}
+  helper: {model: models/m}
+  scout: {model: models/m}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    assert_eq!(cfg.profile.agents, ["builder", "scout"]);
+    assert_eq!(
+        cfg.profile.agent_efforts["builder"],
+        [Effort::XHigh, Effort::High]
+    );
+    assert!(!cfg.profile.agent_efforts.contains_key("scout"));
+}
+
+#[test]
+fn an_agents_entry_effort_names_one_effort_once() {
+    let error = parse(
+        &two_models(
+            "  home: {model: models/m, agents: [{profile: helper, name: builder, effort: [low, low]}]}
+  helper: {model: models/m}
+",
+        ),
+        Some("home"),
+    )
+    .err()
+    .unwrap();
+
+    assert_eq!(error.name(), "InvalidConfig", "{error}");
+    assert!(
+        error.report(false).contains("an effort is named once"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_agent_record_that_names_no_profile_is_refused() {
     let error = parse(
         &listed(
@@ -549,6 +587,24 @@ fn show_writes_an_entry_model_and_no_inherited_one() {
     );
     assert!(text.contains(r#""scout""#), "{text}");
     assert!(!text.contains("models/m"), "{text}");
+}
+
+#[test]
+fn show_writes_an_entry_effort_beside_its_model() {
+    let tree = two_models(
+        "  home: {model: models/m, agents: [{profile: helper, name: builder, model: other, effort: low}]}
+  helper: {model: models/m}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+    let text = crate::show::show(&cfg, &tree, |path| path.display().to_string()).unwrap();
+
+    assert!(
+        text.contains(
+            r#"{"effort":["low"],"model":"models/other","name":"builder","profile":"helper"}"#
+        ),
+        "{text}"
+    );
 }
 
 #[test]

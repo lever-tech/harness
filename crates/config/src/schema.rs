@@ -136,6 +136,7 @@ fields!(AGENT_SELECTION {
     profile: "PROFILE name" => "Required profile selection.",
     name: "NAME" => "Visible name, shown and started by this profile alone; default the profile's own name.",
     model: "MODEL name" => "The model this child runs on, as `models/KEY` or `KEY`; unset takes the child's own profile `model`, else the parent's model, else `default`. A child keeps the model it was born on.",
+    effort: "[EFFORT...]" => "The efforts this child runs at, in order: the first its model offers wins, ahead of the child's profile `effort`. Unset takes the child's profile `effort`.",
 });
 
 fields!(THEME {

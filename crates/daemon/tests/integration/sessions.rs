@@ -412,14 +412,10 @@ fn delegate(
     (requests.into_iter().last().unwrap(), log)
 }
 
-/// The body of the request the child made, when a parent started on `model`
-/// sends `review` through `entry` to a `reviewer` profile that names no model.
-///
-/// One endpoint serves all of it, in request order: the parent's send, the
-/// child's one request, then the parent's wait and final reply. The wait
-/// cannot answer before the child does, so the child's request is second.
-fn child_body(root: &Path, model: &str, entry: Value) -> Value {
-    let peer = Peer::start(vec![
+/// The peer a parent on its first request sends `review` to, waits on, and
+/// answers over: the send, the child's one answer, the wait, the reply.
+fn child_peer() -> Peer {
+    Peer::start(vec![
         agent(
             "send",
             json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
@@ -427,27 +423,30 @@ fn child_body(root: &Path, model: &str, entry: Value) -> Value {
         says("looked"),
         agent("wait", json!({"action": "wait", "names": ["review"]})),
         response(&chat(None)),
-    ]);
-    let config = root.join("config.json");
-    write(
-        &config,
-        json!({
-            "models": {
-                "override": {"id": "override-model", "provider": {"endpoint": &peer.url}},
-                "other": {"id": "other-model", "provider": {"endpoint": &peer.url}},
-            },
-            "profiles": {
-                "parent": lead("parent-model", &peer.url, json!([entry])),
-                "reviewer": {"shells": default_shell(sh())},
-            },
-        }),
-    );
+    ])
+}
+
+/// The body of the child's one request, when a parent started on `model`
+/// (none: its profile's own) sends `review` through its entry over the file
+/// `config` writes for `url`.
+///
+/// One endpoint serves all of it, in request order: the parent's send, the
+/// child's one request, then the parent's wait and final reply. The wait
+/// cannot answer before the child does, so the child's request is second.
+fn child_request(
+    root: &Path,
+    model: Option<&str>,
+    peer: Peer,
+    config: impl FnOnce(&str) -> Value,
+) -> Value {
+    let path = root.join("config.json");
+    write(&path, config(&peer.url));
     let options = Options {
-        model: Some(model.into()),
+        model: model.map(str::to_owned),
         auto: true,
         ..Options::default()
     };
-    let running = Running::with_options(root, &config, options);
+    let running = Running::with_options(root, &path, options);
     wait_completed(&running.prompt());
     drop(running);
 
@@ -463,6 +462,24 @@ fn child_body(root: &Path, model: &str, entry: Value) -> Value {
         .collect();
     assert_eq!(from_child.len(), 1, "the child made one request");
     from_child.into_iter().next().unwrap()
+}
+
+/// The child's request body when a parent started on `model` sends `review`
+/// through `entry` to a `reviewer` profile that names no model.
+fn child_body(root: &Path, model: &str, entry: Value) -> Value {
+    let peer = child_peer();
+    child_request(root, Some(model), peer, |url| {
+        json!({
+            "models": {
+                "override": {"id": "override-model", "provider": {"endpoint": url}},
+                "other": {"id": "other-model", "provider": {"endpoint": url}},
+            },
+            "profiles": {
+                "parent": lead("parent-model", url, json!([entry])),
+                "reviewer": {"shells": default_shell(sh())},
+            },
+        })
+    })
 }
 
 /// A child whose profile names no model runs on the model its parent runs
@@ -491,6 +508,104 @@ fn an_agents_entry_model_is_the_model_its_child_runs_on() {
     );
 
     assert_eq!(sent["model"], "other-model");
+}
+
+/// An `agents` entry naming an effort makes its child think at it, ahead of
+/// the child's own profile `effort`.
+#[test]
+fn an_agents_entry_effort_is_the_effort_its_child_runs_at() {
+    let root = tempdir();
+    let peer = child_peer();
+    let sent = child_request(root.path(), Some("override"), peer, |url| {
+        json!({
+            "models": {
+                "override": {"id": "override-model", "provider": {"endpoint": url}},
+            },
+            "profiles": {
+                "parent": lead(
+                    "parent-model",
+                    url,
+                    json!([{"profile": "reviewer", "name": "review", "effort": "high"}]),
+                ),
+                "reviewer": {"shells": default_shell(sh()), "effort": "low"},
+            },
+        })
+    });
+
+    assert_eq!(sent["reasoning_effort"], "high");
+}
+
+/// An effort an `agents` entry prefers that the child's model does not offer
+/// is skipped for the next one the model does.
+#[test]
+fn an_entry_effort_skips_the_one_its_model_does_not_offer() {
+    let root = tempdir();
+    let peer = child_peer();
+    let sent = child_request(root.path(), Some("override"), peer, |url| {
+        json!({
+            "models": {
+                "override": {"id": "override-model", "provider": {"endpoint": url}},
+                "other": {
+                    "id": "other-model",
+                    "provider": {"endpoint": url},
+                    "efforts": ["low", "medium"],
+                    "default_effort": "low",
+                },
+            },
+            "profiles": {
+                "parent": lead(
+                    "parent-model",
+                    url,
+                    json!([{
+                        "profile": "reviewer",
+                        "name": "review",
+                        "model": "other",
+                        "effort": ["max", "medium"],
+                    }]),
+                ),
+                "reviewer": {"shells": default_shell(sh())},
+            },
+        })
+    });
+
+    assert_eq!(sent["model"], "other-model");
+    assert_eq!(sent["reasoning_effort"], "medium");
+}
+
+/// An `agents` entry whose efforts the child's model offers none of leaves
+/// the child at the effort its model carries: the child's profile names none.
+#[test]
+fn an_entry_effort_its_model_offers_none_of_leaves_the_models_default() {
+    let root = tempdir();
+    let peer = child_peer();
+    let sent = child_request(root.path(), Some("override"), peer, |url| {
+        json!({
+            "models": {
+                "override": {"id": "override-model", "provider": {"endpoint": url}},
+                "other": {
+                    "id": "other-model",
+                    "provider": {"endpoint": url},
+                    "efforts": ["low", "medium"],
+                    "default_effort": "low",
+                },
+            },
+            "profiles": {
+                "parent": lead(
+                    "parent-model",
+                    url,
+                    json!([{
+                        "profile": "reviewer",
+                        "name": "review",
+                        "model": "other",
+                        "effort": "max",
+                    }]),
+                ),
+                "reviewer": {"shells": default_shell(sh())},
+            },
+        })
+    });
+
+    assert_eq!(sent["reasoning_effort"], "low");
 }
 
 /// A config with an `override` model and the `parent` profile on `model`,
@@ -956,6 +1071,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                 name: "review".into(),
                 profile: "reviewer".into(),
                 model: None,
+                effort: None,
                 prompt: "x".repeat(PROMPT_LIMIT + 1),
                 directory: "/".into(),
                 dispatch: Dispatch {

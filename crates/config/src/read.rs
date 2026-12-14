@@ -351,6 +351,27 @@ pub(crate) fn entry_models<'a>(
     Ok(models)
 }
 
+/// The efforts each `agents` entry of the profile at `at` prefers, by
+/// visible name: the ones written, not the ones inherited.
+pub(crate) fn entry_efforts<'a>(
+    tree: &'a Tree,
+    at: At<'a>,
+    listed: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<Effort>>> {
+    let p = profile(tree, at)?;
+    let mut efforts = BTreeMap::new();
+    if let Some(list) = p.get("agents") {
+        for at in named_items(tree, list, "agents")? {
+            let agent = agent(tree, at, listed)?;
+            if !agent.effort.is_empty() {
+                efforts.insert(agent.visible, agent.effort);
+            }
+        }
+    }
+
+    Ok(efforts)
+}
+
 /// How this model's provider charges: the model's own word, else its
 /// provider's, else the default, which is by the token.
 fn billing(model: &Record<'_>, provider: &Record<'_>) -> Result<Billing> {
@@ -483,6 +504,8 @@ pub(crate) struct Agent<'a> {
     pub(crate) at: At<'a>,
     /// The model the entry names, as its canonical id, if it names one.
     pub(crate) model: Option<String>,
+    /// The efforts the entry prefers, in order; empty when it names none.
+    pub(crate) effort: Vec<Effort>,
 }
 
 fn agent<'a>(tree: &'a Tree, at: At<'a>, listed: &BTreeMap<String, String>) -> Result<Agent<'a>> {
@@ -519,10 +542,15 @@ fn agent<'a>(tree: &'a Tree, at: At<'a>, listed: &BTreeMap<String, String>) -> R
             .transpose()?,
         None => None,
     };
+    let effort = match &selection {
+        Some(selection) => preferences(tree, selection)?,
+        None => Vec::new(),
+    };
 
     Ok(Agent {
         at,
         model,
+        effort,
         visible,
         target,
         found,
@@ -723,6 +751,7 @@ fn resolved(
     let mut agent_targets = BTreeMap::new();
     let mut agent_descriptions = BTreeMap::new();
     let mut agent_models = BTreeMap::new();
+    let mut agent_efforts = BTreeMap::new();
     let mut shown = BTreeSet::new();
     for entry in children {
         let (child, edge) = entry?;
@@ -742,6 +771,9 @@ fn resolved(
         // the child keeps the model its own profile names, so it is not listed.
         if let Some(model) = edge {
             agent_models.insert(child.visible.clone(), model);
+        }
+        if !child.effort.is_empty() {
+            agent_efforts.insert(child.visible.clone(), child.effort);
         }
         agents.push(child.visible);
     }
@@ -804,6 +836,7 @@ fn resolved(
         agent_targets,
         agent_descriptions,
         agent_models,
+        agent_efforts,
         rules: paths.list(p, "rules")?,
         compact: paths.list(p, "compact")?,
         mounts: mounts(p, &mut paths)?,

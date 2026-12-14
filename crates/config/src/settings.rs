@@ -100,6 +100,10 @@ pub struct Profile {
     /// The model each agent this profile starts runs on, by visible name, as a
     /// canonical model id. An agent absent here runs on the model its own profile names.
     pub agent_models: BTreeMap<String, String>,
+    /// The efforts each agent this profile starts prefers, in order, by
+    /// visible name: the first its model offers wins, ahead of the child's
+    /// profile `effort`. An agent absent here runs on its profile's.
+    pub agent_efforts: BTreeMap<String, Vec<Effort>>,
     pub max_running_agents: Int<1, MAX_RUNNING_AGENTS_LIMIT>,
     pub extra_body: Option<Map<String, Value>>,
     /// The shells in the order written, each a tool of its name.

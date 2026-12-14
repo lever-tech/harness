@@ -23,6 +23,7 @@ use agents::{Ask, Reply, Wait};
 use lh_core::{
     error::{Error, Fact, Result},
     grant::Grant,
+    model::Effort,
     time::Moment,
 };
 use lh_host::{
@@ -127,6 +128,10 @@ pub struct Birth {
     /// its parent's `agents` entry's model, when that names one; else the
     /// model its own profile names.
     pub model: Option<String>,
+    /// The efforts a child's `agents` entry prefers, in order: the first its
+    /// model offers wins, ahead of its profile's own. A root's birth names
+    /// none; its effort is the person's choice at the session's start.
+    pub effort: Option<Vec<Effort>>,
 }
 
 pub enum Post {
@@ -747,6 +752,7 @@ impl<H: Host> Registry<H> {
             directory: start.directory,
             shells: start.shells,
             model: start.model,
+            effort: None,
         };
         self.wake(&id, Some(&birth))?;
         Ok(id)

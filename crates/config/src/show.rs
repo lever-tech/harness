@@ -87,27 +87,34 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
             .collect::<Vec<_>>()
     });
     // An aliased agent is written back as the selection that shadows it. An
-    // agent that names its own model is written back with it; one that takes
-    // its parent's is not, since the file does not name it.
+    // agent that names its own model or effort is written back with them; one
+    // that takes its parent's is not, since the file does not name it.
     let listed: BTreeMap<_, _> = tree
         .profiles()?
         .into_iter()
         .map(|(name, found)| (found.id, name))
         .collect();
     let entry_models = read::entry_models(tree, selected.at, &listed)?;
+    let entry_efforts = read::entry_efforts(tree, selected.at, &listed)?;
     let agents: Vec<Value> = profile
         .agents
         .iter()
         .map(|name| {
             let target = profile.agent_targets.get(name);
-            match (entry_models.get(name), target) {
-                (Some(model), _) => {
-                    let target = target.unwrap_or(name);
-                    json!({"profile": target, "name": name, "model": model})
-                }
-                (None, Some(target)) => json!({"profile": target, "name": name}),
-                (None, None) => json!(name),
+            let model = entry_models.get(name);
+            let effort = entry_efforts.get(name);
+            if model.is_none() && effort.is_none() && target.is_none() {
+                return json!(name);
             }
+            let target = target.map_or(name.as_str(), String::as_str);
+            let mut selection = json!({"profile": target, "name": name});
+            if let Some(model) = model {
+                selection["model"] = json!(model);
+            }
+            if let Some(effort) = effort {
+                selection["effort"] = json!(effort);
+            }
+            selection
         })
         .collect();
     let values = json!({
