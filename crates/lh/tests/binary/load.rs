@@ -107,7 +107,6 @@ fn run_expands_mentioned_mount_files_and_archives_on_completion() {
         "new",
         "--prompt",
         "do as @own/fix.md says, ignoring @not/a/file",
-        "--archive",
     ]);
     let output = lh_testkit::output(&mut command);
 
@@ -125,8 +124,18 @@ fn run_expands_mentioned_mount_files_and_archives_on_completion() {
         .find_map(|line| line.strip_prefix("session "))
         .expect("session id on stderr");
 
-    assert!(!owner.state.join("sessions").join(session).exists());
-    assert!(owner.state.join("archive").join(session).exists());
+    // Put away by its marker in place: the root stays under sessions/, and
+    // nothing is moved to archive/.
+    assert!(owner.state.join("sessions").join(session).is_dir());
+    assert!(
+        owner
+            .state
+            .join("sessions")
+            .join(session)
+            .join("archived")
+            .is_file()
+    );
+    assert!(!owner.state.join("archive").join(session).exists());
 
     let requests = provider.finish();
     let [request] = &requests[..] else {

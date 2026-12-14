@@ -123,13 +123,12 @@ goes on with the command it had (see Shells).
 A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
 
-`lh sessions` prints the daemon's list. `--json` prints one session per JSON
-line; `--watch` keeps printing changes. `--archived` prints the sessions put
-away instead, one each, read from their logs while nothing of them runs, so
-what only a running session gives, the context window a summary fills, is not
-there to print; one whose log cannot be read is named with the error, up to a
-bounded number of them, the rest counted, and the command then fails. `--state-dir DIR` selects the daemon; `--config FILE` applies
-only if this command starts it.
+`lh sessions` prints the daemon's list, every session in it. A session put
+away is marked `archived`, and `--json` carries the same as its `archived`
+field. `--archived` keeps only the sessions put away; `--watch` follows them
+too. `--json` prints one session per JSON line; `--watch` keeps printing
+changes. `--state-dir DIR` selects the daemon; `--config FILE` applies only if
+this command starts it.
 
 A turn that ended wants the person until it is seen: `lh sessions seen`
 marks what `--unseen`, `--failed`, `--headless` or `--all` picks, or the ids
@@ -137,16 +136,20 @@ it names. `--headless` is a root that no attended client began or prompted,
 as `lh run` begins one; one attended prompt makes it attended for good, and
 it is headless no more. A session nobody is at ended with nobody to tell: it
 ranks idle rather than unseen, though a failure still asks.
-`lh archive` and `lh delete` take those filters too, `--idle` with them, and
-leave out any session something runs in; `lh delete` with a filter needs
-`--yes`. The list holds no session put away, so `lh sessions seen` and
-`lh archive` read only what is not; `lh delete` with a filter reaches the
-shelf as well, bringing each session back for the moment it takes to delete
-it.
+`lh archive` and `lh delete` take those filters too, `--idle` with them.
+`lh archive` and `lh delete` with a filter leave out any session something
+runs in. `lh delete` with a filter needs `--yes`. `lh sessions seen` leaves
+out a session something runs in. A session put away is treated like any
+other: it is listed, reached by its id or a beginning of it, and a filter
+takes it.
 
-A session put away is out of the list and no beginning of its id names it:
-`lh restore ID` names it whole. Until then the commands that would change it
-say `SessionArchived`, and it is not copied: bring it back first.
+`lh archive ID` puts a session away by marking its root `archived` in the
+state directory; nothing moves, so it keeps running and can be prompted. A
+session named by its id is put away while it runs; a filter does not pick it.
+`lh restore ID` clears the mark. A filter given to `lh restore` takes running
+sessions too, since restoring moves nothing. Putting away one that is already
+put away, or restoring one that is listed, changes nothing and succeeds.
+`lh run` and `lh fork` put what they make away unless `--listed` is given.
 
 `lh next` opens the first session that asks, failed, or finished unseen,
 with `--config FILE` and `--state-dir DIR`. With none it prints

@@ -291,6 +291,7 @@ fn child_running(app: &mut App, phase: Option<Phase>) {
     let child = lh_session::roster::Brief {
         id: "root/worker".into(),
         saved: true,
+        archived: false,
         attended: true,
         name: None,
         opening: None,

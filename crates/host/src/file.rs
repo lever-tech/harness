@@ -107,6 +107,30 @@ pub fn move_dir(from: &Path, to: &Path) -> Result<()> {
     }
     fs::rename(from, to).map_err(|error| Error::from(error).path(from))
 }
+/// Whether `path` exists as a file of its own: a symlink or a directory in
+/// its place is not one. Only a missing path says no; any other failure to
+/// look is an error, never "no".
+pub fn marked(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(found) => Ok(found.is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::from(error).path(path)),
+    }
+}
+/// Makes the empty file `path`, unless it is there already.
+pub fn mark(path: &Path) -> Result<()> {
+    match create_file(path, b"") {
+        Err(error) if error.name() == Error::PATH_ALREADY_EXISTS => Ok(()),
+        made => made,
+    }
+}
+/// Removes the file `path`, unless it is not there.
+pub fn unmark(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed.map_err(|error| Error::from(error).path(path)),
+    }
+}
 /// A new private file holding `bytes`. Never replaces an existing one.
 pub fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let create = || -> Result<()> {

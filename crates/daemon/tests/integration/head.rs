@@ -58,6 +58,7 @@ fn a_head_never_passes_the_prompt_its_own_connection_sent() {
             profile: "default".into(),
             shells: Vec::new(),
             model: None,
+            archived: false,
             reply: reply.into(),
         };
         inbox.send(post).ok().unwrap();

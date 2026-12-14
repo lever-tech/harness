@@ -51,12 +51,12 @@ fn usages_are_the_grammar() {
             (false, false, one("effort", Some("EFFORT"))),
             (false, true, one("shell", Some("[NAME=]VALUE"))),
             (false, false, one("timeout", Some("SECONDS"))),
-            (false, false, one("archive", None)),
+            (false, false, one("listed", None)),
             (false, false, one("json", None)),
         ]
     );
     for line in [
-        "run --session new --prompt x --profile p --auto --archive --json",
+        "run --session new --prompt x --profile p --auto --listed --json",
         "run --state-dir state --session parent/child --prompt-file -",
         "--name n --effort high --prompt x",
         "--session ab --profile p --prompt-file task",
@@ -167,23 +167,6 @@ fn a_change_waits_no_longer_than_its_bound_when_no_answer_comes() {
         "{}",
         refused.report(false)
     );
-}
-
-#[test]
-fn a_listing_of_the_shelf_is_printed_once_and_not_followed() {
-    let words = args("sessions --archived --watch");
-    let invocation = parse(&words).unwrap();
-    let mut out = Vec::new();
-    let error = sessions::run(&invocation, &mut out).unwrap_err();
-
-    // Nothing of a session put away changes, so a watch of one is refused
-    // before any connection is opened.
-    assert!(
-        error.report(false).contains("--archived"),
-        "{}",
-        error.report(false)
-    );
-    assert!(out.is_empty());
 }
 
 #[test]
@@ -380,13 +363,17 @@ fn what_a_session_is_made_with_is_refused_for_one_that_is_made() {
         );
     }
 
+    // A run puts its new session away unless --listed says otherwise, and
+    // --archive is no longer an option of run at all.
     let words = args("run --session parent/child --prompt x --archive");
-    let invocation = parse(&words).unwrap();
-    let error = (invocation.spec.3)(&invocation, &mut Vec::new())
-        .err()
-        .unwrap();
-
-    assert!(error.report(false).contains("--archive "));
+    let Err(error) = parse(&words) else {
+        panic!("run accepted --archive");
+    };
+    assert!(
+        error.report(false).contains("--archive"),
+        "{}",
+        error.report(false)
+    );
 }
 
 #[test]

@@ -36,7 +36,7 @@ use lh_session::{
     roster::Brief,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -46,7 +46,7 @@ use std::{
 };
 
 pub mod agents;
-mod archive;
+pub mod archive;
 mod beside;
 mod fork;
 mod fs;
@@ -92,6 +92,16 @@ pub struct Start<'a> {
     pub registry: Sender<Post>,
 }
 
+/// What a new session is started with, as the person asked: the fields of
+/// [`Birth`] that come from the request, before the registry sets its grant.
+pub struct Request {
+    pub profile: String,
+    pub tree: Option<(bool, bool)>,
+    pub directory: Option<PathBuf>,
+    pub shells: Vec<(Option<String>, String)>,
+    pub model: Option<String>,
+}
+
 /// What a new session begins with.
 pub struct Birth {
     pub profile: String,
@@ -134,6 +144,8 @@ pub enum Post {
         shells: Vec<(Option<String>, String)>,
         /// The model it runs on, as `Up::Create` carries it.
         model: Option<String>,
+        /// Whether the session is put away as it begins.
+        archived: bool,
         reply: Sink<Result<String>>,
     },
     /// Which profiles a new session can be of.
@@ -210,13 +222,9 @@ pub enum Post {
     /// a person began: see `fork`. The reply is the copy's id.
     Fork {
         id: String,
+        /// Whether the copy is put away as it is made.
+        archived: bool,
         reply: Sink<Result<String>>,
-    },
-    /// List the sessions put away: each one's log is read off the registry
-    /// thread, and one `Down::Archived` goes to `sink` for each, then `Done`.
-    Archived {
-        tag: u64,
-        sink: Sink<Down>,
     },
     /// A wait's time may be up.
     Tick,
@@ -281,9 +289,6 @@ pub struct Registry<H> {
     /// The parents whose turns rest for their agents, and the key each
     /// is answered under.
     rests: BTreeMap<String, u64>,
-    /// The sessions put away or deleted since this start: a word of the
-    /// first look at the directory that comes after is of nothing here.
-    away: BTreeSet<String>,
     watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
@@ -368,7 +373,6 @@ impl<H: Host> Registry<H> {
             known: BTreeMap::new(),
             waits: Vec::new(),
             rests: BTreeMap::new(),
-            away: BTreeSet::new(),
             watchers: Vec::new(),
             lives: 0,
             used: 0,
@@ -456,9 +460,18 @@ impl<H: Host> Registry<H> {
                 directory,
                 shells,
                 model,
+                archived,
                 mut reply,
             } => {
-                let _ = reply.send(self.create(id, profile, tree, directory, shells, model));
+                let start = Request {
+                    profile,
+                    tree,
+                    directory,
+                    shells,
+                    model,
+                };
+                let made = self.create(id, start, archived);
+                let _ = reply.send(made);
             }
 
             Post::Profiles(mut reply) => {
@@ -538,18 +551,21 @@ impl<H: Host> Registry<H> {
                 id,
                 back,
                 mut reply,
-            } => match back {
-                false => {
-                    let _ = reply.send(self.archive(&id));
-                }
-                true => self.restore(&id, reply),
-            },
+            } => {
+                let done = match back {
+                    false => self.archive(&id),
+                    true => self.restore(&id),
+                };
+                let _ = reply.send(done);
+            }
 
             Post::Delete { id, reply } => self.delete(&id, reply),
 
-            Post::Fork { id, reply } => self.fork(&id, reply),
-
-            Post::Archived { tag, sink } => self.archived(tag, sink),
+            Post::Fork {
+                id,
+                archived,
+                reply,
+            } => self.fork(&id, archived, reply),
 
             Post::Tick => {}
 
@@ -699,29 +715,25 @@ impl<H: Host> Registry<H> {
         Ok(self.live.get_mut(id).expect("it is live"))
     }
 
-    fn create(
-        &mut self,
-        id: Option<String>,
-        profile: String,
-        tree: Option<(bool, bool)>,
-        directory: Option<PathBuf>,
-        shells: Vec<(Option<String>, String)>,
-        model: Option<String>,
-    ) -> Result<String> {
+    fn create(&mut self, id: Option<String>, start: Request, archived: bool) -> Result<String> {
         let id = match id {
             Some(id) if id::valid_id(&id) && !id.contains('/') => id,
             Some(id) => return Err(unknown(&id)),
             None => id::new_id()?,
         };
-        file::create_dir(&self.root.join(&id))?;
+        let home = self.root.join(&id);
+        file::create_dir(&home)?;
+        if archived {
+            file::mark(&home.join(archive::MARKER))?;
+        }
 
         let birth = Birth {
-            profile,
+            profile: start.profile,
             grant: None,
-            tree,
-            directory,
-            shells,
-            model,
+            tree: start.tree,
+            directory: start.directory,
+            shells: start.shells,
+            model: start.model,
         };
         self.wake(&id, Some(&birth))?;
         Ok(id)
@@ -802,13 +814,13 @@ impl<H: Host> Registry<H> {
             return Ok(());
         }
 
-        // Nothing of a session put away is in reach, so a warm of it says
-        // so as the commands that change one do, instead of waking nothing.
+        // A session that is nowhere is refused, rather than woken, as a warm
+        // of it says so.
         if matches!(mail, Mail::Warm { .. })
             && !self.live.contains_key(id)
             && self.locate(id).is_none()
         {
-            let error = self.away_or_unknown(id);
+            let error = unknown(id);
             refuse(mail, &error);
 
             return Err(error);
@@ -867,8 +879,10 @@ impl<H: Host> Registry<H> {
     }
 
     fn report(&mut self, id: &str, life: u64, report: Report) {
-        let away = self.is_away(id);
         let mut parent_stopped = false;
+        // A first look at a session nobody owns is only heard while the disk
+        // still holds it: one deleted meanwhile is of nothing.
+        let on_disk = life == 0 && !self.live.contains_key(id) && self.locate(id).is_some();
 
         match self.live.get_mut(id) {
             Some(entry) if entry.life == life => {
@@ -927,7 +941,7 @@ impl<H: Host> Registry<H> {
                 }
             }
 
-            None if life == 0 && !away => {}
+            None if on_disk => {}
 
             // A word from an actor that is gone already, or of a session
             // that was put away or deleted.
@@ -957,7 +971,18 @@ impl<H: Host> Registry<H> {
             told = Some(ended.seq);
         }
 
-        let brief = report.brief(id, seen);
+        let mut brief = report.brief(id, seen);
+        match self.marker(id) {
+            Ok(archived) => brief.archived = archived,
+            Err(error) => {
+                // Not "not archived": the last flag this list had is kept, and
+                // with nothing known yet the session is shown, not archived,
+                // and marked failed with why.
+                let kept = self.known.get(id).map(|known| known.brief.archived);
+                brief.archived = kept.unwrap_or(false);
+                brief.fault = Some(format!("its archive marker cannot be read: {error}"));
+            }
+        }
 
         if self.known.get(id).is_none_or(|known| known.brief != brief) {
             self.publish(&brief);
@@ -1003,6 +1028,14 @@ impl<H: Host> Registry<H> {
             given,
         };
         self.known.insert(id.to_owned(), known);
+    }
+
+    /// Whether the session `id` is put away, read from the marker in its
+    /// root's directory. An error is not "not archived": it is returned.
+    fn marker(&self, id: &str) -> Result<bool> {
+        let root = id.split('/').next().unwrap_or(id);
+
+        file::marked(&self.root.join(root).join(archive::MARKER))
     }
 
     fn publish(&mut self, brief: &Brief) {

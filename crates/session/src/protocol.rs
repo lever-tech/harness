@@ -32,7 +32,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 36;
+pub const VERSION: u32 = 37;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -322,6 +322,10 @@ pub enum Up {
         /// Every call is allowed and no rule is consulted in the whole tree.
         #[serde(default)]
         auto: bool,
+        /// Whether the session is put away as it begins, so a list leaves
+        /// it out until it is brought back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        archived: bool,
     },
     /// Which profiles a new session can be of. `Profiles` or `Failed`
     /// answers by `tag`.
@@ -476,9 +480,9 @@ pub enum Up {
     Warm { tag: u64, session: String },
     /// The end of a turn, the `done` record `seq`, was looked at.
     Seen { session: String, seq: Seq },
-    /// Put a session away, with every agent beneath it: out of the list,
-    /// kept on disk beside the sessions. Only one a person began, and only
-    /// while nothing runs in it. `Gone` tells every list, and `Done` or
+    /// Put a session away, with every agent beneath it: out of the list
+    /// and marked on disk, where it stays and runs as it did. Only one a
+    /// person began. Every list is told the changed Briefs, and `Done` or
     /// `Failed` answers by `tag`.
     Archive { tag: u64, session: String },
     /// Delete a session, with every agent beneath it: out of the list, its
@@ -496,16 +500,19 @@ pub enum Up {
     /// copy is what an owner that died at that moment would have left, and
     /// opens as that does, its turn ended where it was. `Created` answers
     /// by `tag` with the copy's id, or `Failed`.
-    Fork { tag: u64, session: String },
+    Fork {
+        tag: u64,
+        session: String,
+        /// Whether the copy is put away as it is made, so a list leaves it
+        /// out until it is brought back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        archived: bool,
+    },
     /// The person did `what` in the client, with `session` on screen: a
     /// command that asks the owner for nothing, a session shown. It
     /// changes nothing and is answered by nothing: the owner keeps it
     /// with what it was asked, as how the person works.
     Did { session: String, what: String },
-    /// Which sessions are put away beside the list. Each is read from its log
-    /// alone, so nothing of it runs and nothing on disk changes: one
-    /// `Archived` each, then `Done`, or `Failed`.
-    Archived { tag: u64 },
     /// What the person has typed in `session` and not sent, kept beside the
     /// session so that nothing typed is lost when the client goes: the text,
     /// `caret` in bytes from its beginning, and `from`, the revision of the
@@ -551,10 +558,6 @@ pub enum Down {
     Asked {
         session: String,
         asked: Option<Asked>,
-    },
-    /// Sessions that left the list: they were put away.
-    Gone {
-        sessions: Vec<String>,
     },
     /// Sessions that left the list because they were deleted: the root and
     /// every session of its tree the owner knew. `Done` says the files are
@@ -617,29 +620,6 @@ pub enum Down {
         session: String,
         from: Seq,
         records: Vec<Arc<Record>>,
-    },
-    /// A session that is put away, as the list would show it. Its brief comes
-    /// from its log alone, so what only a running configuration gives — how
-    /// full the model's window is — is absent.
-    Archived {
-        tag: u64,
-        brief: Brief,
-    },
-    /// A session on the shelf whose log could not be read, named with why: a
-    /// listing says one of these for each it cannot show, so that nothing put
-    /// away is ever dropped without a word.
-    Unreadable {
-        tag: u64,
-        id: String,
-        error: WireError,
-    },
-    /// How many more sessions on the shelf could not be named: a listing names
-    /// a bounded number of them, and this says the count of those the budget
-    /// left out, so that nothing put away is dropped without a word and no
-    /// shelf however large overruns a client.
-    Unnamed {
-        tag: u64,
-        count: u64,
     },
     /// The save was written from a draft the owner does not hold: here is the
     /// one it holds, text and caret, at its revision. Nothing was replaced:

@@ -34,6 +34,9 @@ struct Stage {
 /// Which lh the owner on a stage is.
 const BUILD: &str = "this";
 
+/// The most messages a helper reads before it fails, so no wait is unbounded.
+const MESSAGES: usize = 64;
+
 fn hello(build: &str) -> Up {
     Up::Hello {
         attended: false,
@@ -107,6 +110,7 @@ impl Stage {
             directory: String::new(),
             shells: Vec::new(),
             model: None,
+            archived: false,
         });
         let Down::Created { tag: 1, session } = self.down.try_recv().unwrap() else {
             panic!("created")
@@ -160,6 +164,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
             directory: String::new(),
             shells: Vec::new(),
             model: None,
+            archived: false,
         });
         assert!(stage.registry.host().started.is_empty());
     }
@@ -685,6 +690,7 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
         directory: String::new(),
         shells: Vec::new(),
         model: None,
+        archived: false,
     });
     let Post::Create {
         id: None,
@@ -775,6 +781,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         directory: String::new(),
         shells: Vec::new(),
         model: None,
+        archived: false,
     });
     let Down::Created { session, .. } = heard(&down) else {
         panic!("created")
@@ -866,6 +873,7 @@ fn a_new_session_carries_its_directory_and_where_each_shell_runs() {
         ],
         auto: false,
         model: None,
+        archived: false,
     });
 
     let Post::Create {
@@ -912,6 +920,7 @@ fn attendance(attended: bool) {
         shells: Vec::new(),
         auto: false,
         model: None,
+        archived: false,
     });
     assert!(matches!(
         posts.try_recv().unwrap(),
@@ -1305,6 +1314,7 @@ fn fork_and_restore_deliver_briefs_strictly_before_reply() {
         shells: Vec::new(),
         auto: false,
         model: None,
+        archived: false,
     });
     let root = loop {
         if let Down::Created { tag: 1, session } = heard(&down) {
@@ -1335,6 +1345,7 @@ fn fork_and_restore_deliver_briefs_strictly_before_reply() {
     conn.take(Up::Fork {
         tag: 3,
         session: root.clone(),
+        archived: false,
     });
     let mut saw_briefs_for = Vec::new();
     let copy = loop {
@@ -1356,21 +1367,30 @@ fn fork_and_restore_deliver_briefs_strictly_before_reply() {
         tag: 4,
         session: root.clone(),
     });
-    loop {
-        if matches!(heard(&down), Down::Done { tag: 4 }) {
-            break;
+    let mut saw_put_away = false;
+    for _ in 0..MESSAGES {
+        match heard(&down) {
+            Down::Briefs { briefs } => {
+                saw_put_away |= briefs.iter().any(|b| b.id == root && b.archived);
+            }
+            Down::Done { tag: 4 } => break,
+            _ => {}
         }
     }
+    assert!(
+        saw_put_away,
+        "Down::Done arrived before Down::Briefs for put-away session {root}"
+    );
 
     conn.take(Up::Restore {
         tag: 5,
         session: root.clone(),
     });
     let mut saw_restored_brief = false;
-    loop {
+    for _ in 0..MESSAGES {
         match heard(&down) {
             Down::Briefs { briefs } => {
-                if briefs.iter().any(|b| b.id == root) {
+                if briefs.iter().any(|b| b.id == root && !b.archived) {
                     saw_restored_brief = true;
                 }
             }

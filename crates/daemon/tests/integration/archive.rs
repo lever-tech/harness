@@ -5,18 +5,19 @@ use super::{
     common::*,
     registry::{idle, reply, send, wait},
 };
-use lh_core::{error::Result, time::Moment};
+use lh_core::{error::Result, record::InputOrigin, time::Moment};
 use lh_daemon::{
     actor::Mail,
-    registry::{Post, Registry, scan::UNREADABLE_LIMIT},
+    registry::{Post, Registry},
 };
 use lh_session::{
     machine::Input,
-    protocol::{Down, Event, WireError},
-    roster::Brief,
+    protocol::{Down, Event},
 };
 use std::{
-    path::{Path, PathBuf},
+    fs,
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
     thread,
 };
@@ -56,78 +57,19 @@ fn archive(inbox: &Sender<Post>, id: &str, back: bool) -> Result<()> {
     heard(&done)
 }
 
-/// A session put on the shelf as a person's copy of a state directory leaves
-/// one: a directory of `mode`, holding `log` as its log when given.
-fn shelf_entry(shelf: &Path, id: &str, log: Option<&str>, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let path = shelf.join(id);
-    std::fs::create_dir_all(&path).unwrap();
-    if let Some(log) = log {
-        let file = path.join("log.jsonl");
-        std::fs::write(&file, log).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
-/// The sessions put away, as the owner tells a listing of them: the ones it
-/// can show, the ones it cannot with the error each gave, and how many more it
-/// could not name.
-fn put_away(inbox: &Sender<Post>, tag: u64) -> (Vec<Brief>, Vec<(String, WireError)>, u64) {
-    let (sender, downs) = channel();
-    let post = Post::Archived {
-        tag,
-        sink: sender.into(),
-    };
-    inbox.send(post).ok().unwrap();
-
-    let mut briefs = Vec::new();
-    let mut unreadable = Vec::new();
-    let mut unnamed = 0;
-    loop {
-        match heard(&downs) {
-            Down::Archived { brief, .. } => briefs.push(brief),
-            Down::Unreadable { id, error, .. } => unreadable.push((id, error)),
-            Down::Unnamed { count, .. } => unnamed = count,
-            Down::Done { .. } => return (briefs, unreadable, unnamed),
-            other => panic!("a listing said {other:?}"),
-        }
-    }
-}
-
-/// What the list says of `id` the next time it is told of it.
-fn brief_of(list: &Receiver<Down>, id: &str) -> Brief {
-    loop {
-        if let Down::Briefs { briefs } = heard(list)
-            && let Some(brief) = briefs.into_iter().find(|brief| brief.id == id)
-        {
-            return brief;
-        }
-    }
-}
-
-/// The next thing the list is told that is not a brief.
-fn gone(list: &Receiver<Down>) -> Vec<String> {
-    loop {
-        if let Down::Gone { sessions } = heard(list) {
-            return sessions;
-        }
-    }
-}
-
 /// The next delete the list is told of.
 fn deleted(list: &Receiver<Down>) -> Vec<String> {
-    loop {
+    for _ in 0..MESSAGES {
         if let Down::Deleted { sessions } = heard(list) {
             return sessions;
         }
     }
+    panic!("no delete was heard in {MESSAGES} messages");
 }
 
 /// Waits until `id` is idle in the list, with no sleep and no clock.
 fn idle_brief(list: &Receiver<Down>, id: &str) {
-    loop {
+    for _ in 0..MESSAGES {
         if let Down::Briefs { briefs } = heard(list)
             && briefs
                 .iter()
@@ -136,6 +78,7 @@ fn idle_brief(list: &Receiver<Down>, id: &str) {
             return;
         }
     }
+    panic!("{id} was not heard idle in {MESSAGES} messages");
 }
 
 fn delete(inbox: &Sender<Post>, id: &str) -> Result<()> {
@@ -153,6 +96,7 @@ fn fork(inbox: &Sender<Post>, id: &str) -> Result<String> {
     let (sender, made) = channel();
     let post = Post::Fork {
         id: id.into(),
+        archived: false,
         reply: sender.into(),
     };
     inbox.send(post).ok().unwrap();
@@ -182,6 +126,7 @@ fn created(inbox: &Sender<Post>, id: Option<&str>) -> String {
         shells: Vec::new(),
         reply: sender.into(),
         model: None,
+        archived: false,
     };
     inbox.send(create).ok().unwrap();
 
@@ -210,13 +155,19 @@ fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
 fn listed(list: &Receiver<Down>, count: usize) -> Vec<String> {
     let mut ids = Vec::new();
 
-    while ids.len() < count {
+    for _ in 0..MESSAGES {
+        if ids.len() >= count {
+            break;
+        }
         if let Down::Briefs { briefs } = heard(list) {
             ids.extend(briefs.into_iter().map(|brief| brief.id));
         }
     }
     ids
 }
+
+/// The most messages a helper reads before it fails, so no wait is unbounded.
+const MESSAGES: usize = 64;
 
 #[test]
 fn leftovers_from_a_daemon_that_died_are_gone_at_the_next_start() {
@@ -245,24 +196,51 @@ fn past_the_filesystem_limit_nothing_on_disk_moves() {
     let dir = Dir::new();
     let inbox = owner_with(&dir, 0);
     let (kept, away) = (created(&inbox, None), created(&inbox, None));
-    archive(&inbox, &away, false).unwrap();
 
     assert_eq!(delete(&inbox, &kept).unwrap_err().name(), "FsBusy");
     assert_eq!(fork(&inbox, &kept).unwrap_err().name(), "FsBusy");
-    assert_eq!(archive(&inbox, &away, true).unwrap_err().name(), "FsBusy");
+
+    // Putting away only writes a marker, so no filesystem job is needed:
+    // it works where the others are refused.
+    archive(&inbox, &away, false).unwrap();
+    assert!(sessions(&dir).join(&away).join("archived").is_file());
 
     let leftovers = std::fs::read_dir(dir.0.path()).unwrap();
-    assert_eq!(leftovers.count(), 2, "sessions and archive only");
+    assert_eq!(leftovers.count(), 1, "sessions only");
     assert!(sessions(&dir).join(&kept).is_dir());
-    assert!(dir.0.path().join("archive").join(&away).is_dir());
     inbox.send(Post::Close).ok().unwrap();
 }
 
+/// Waits until each of `ids` is told as archived `flag`: the list is told
+/// in order, so what came before is read first.
+fn told_archived(list: &Receiver<Down>, ids: &[&str], flag: bool) {
+    let mut told: Vec<String> = Vec::new();
+
+    for _ in 0..MESSAGES {
+        if told.len() == ids.len() {
+            return;
+        }
+        let said = heard(list);
+        if let Down::Briefs { briefs } = said {
+            for brief in briefs {
+                let wanted = ids.contains(&brief.id.as_str());
+                if wanted && brief.archived == flag && !told.contains(&brief.id) {
+                    told.push(brief.id);
+                }
+            }
+        }
+    }
+    panic!("the list was not told {ids:?} as {flag} in {MESSAGES} messages");
+}
+
+/// Archive writes a marker in the root's own directory and moves nothing:
+/// the session stays reachable, and its list is told of the root and its
+/// agent as archived. Restore removes the marker and is told the same way.
 #[test]
-fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
+fn a_session_is_archived_by_its_marker_and_stays_reachable() {
     let dir = Dir::new();
     let inbox = owner(&dir);
-    let (root, answer) = begun(&inbox);
+    let (root, _answer) = begun(&inbox);
     let review = format!("{root}/review");
 
     let (list, lists) = channel();
@@ -273,75 +251,62 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
 
     archive(&inbox, &root, false).unwrap();
 
-    assert_eq!(gone(&lists), [root.clone(), review.clone()]);
+    let home = sessions(&dir).join(&root);
+    assert!(home.join("archived").is_file(), "the marker is written");
+    assert!(home.is_dir(), "the session stays where it is");
+    assert!(!dir.0.path().join("archive").exists());
+    told_archived(&lists, &[&root, &review], true);
 
-    let (home, shelf) = (sessions(&dir), dir.0.path().join("archive"));
-    let log = PathBuf::from("agents/review").join(lh_daemon::log::NAME);
-    assert!(!home.join(&root).exists());
-    assert!(shelf.join(&root).join(&log).is_file());
-
-    // Nobody knows it any more: a view of it is told so, and it is not
-    // put away twice: the one way back is to restore it.
+    // Archived, the session is still reachable: a view follows it, and a
+    // prompt is taken.
     let (view, events) = channel();
     let mail = Mail::Subscribe {
         after: None,
         view: view.into(),
     };
-    let post = Post::Mail {
-        id: root.clone(),
-        mail,
+    inbox
+        .send(Post::Mail {
+            id: root.clone(),
+            mail,
+        })
+        .ok()
+        .unwrap();
+    assert!(matches!(heard(&events), Event::Head { .. }), "a head");
+
+    let (taken, said) = channel();
+    let input = Input::Prompt {
+        own: None,
+        attended: false,
+        grant: None,
+        client: CLIENT.into(),
+        key: 1,
+        text: "again".into(),
+        files: Vec::new(),
+        origin: InputOrigin::View,
     };
-    inbox.send(post).ok().unwrap();
-
-    let Event::Fault(fault) = heard(&events) else {
-        panic!("a fault");
+    let mail = Mail::Submit {
+        input,
+        load: Vec::new(),
+        attached: Vec::new(),
+        uploads: Vec::new(),
+        mark: 0,
+        taken: taken.into(),
     };
-    assert!(fault.code.starts_with("UnknownSession"), "{fault}");
-    assert_eq!(
-        archive(&inbox, &root, false).unwrap_err().name(),
-        "SessionArchived"
-    );
+    inbox
+        .send(Post::Mail {
+            id: root.clone(),
+            mail,
+        })
+        .ok()
+        .unwrap();
+    heard(&said).unwrap();
 
-    // A word of the first look at the directory that comes late is of
-    // nothing here: a new list is not told of it.
-    for id in [&root, &review] {
-        let post = Post::Report {
-            id: id.clone(),
-            life: 0,
-            report: Box::new(idle(0)),
-        };
-        inbox.send(post).ok().unwrap();
-    }
-
-    let (late, told) = channel();
-    inbox.send(Post::Watch(late.into())).ok().unwrap();
-
-    let Down::Briefs { briefs } = heard(&told) else {
-        panic!("the briefs");
-    };
-    assert!(briefs.is_empty());
-
-    // Only what was put away comes back, and only whole.
-    for id in ["nobody", review.as_str(), "../sessions"] {
-        assert!(archive(&inbox, id, true).is_err(), "{id}");
-    }
+    // Restore takes the marker away, and the list is told it is back.
     archive(&inbox, &root, true).unwrap();
 
-    assert!(home.join(&root).join(&log).is_file());
-    assert!(!shelf.join(&root).exists());
-
-    // The lists hear of both, and the agent's answer is what it was.
-    assert_eq!(listed(&lists, 2), [root.clone(), review]);
-
-    let (told, said) = reply();
-    let post = wait(&root, "w", &["review"], Some(0), told);
-    inbox.send(post).ok().unwrap();
-    assert_eq!(heard(&said).unwrap(), answer);
-
-    assert_eq!(
-        archive(&inbox, &root, true).unwrap_err().name(),
-        "UnknownSession"
-    );
+    assert!(!home.join("archived").exists(), "the marker is gone");
+    assert!(home.is_dir());
+    told_archived(&lists, &[&root, &review], false);
 
     inbox.send(Post::Close).ok().unwrap();
 }
@@ -417,7 +382,6 @@ fn a_session_is_deleted_with_its_agents_and_its_files_are_gone() {
     let outside = state.join("outside");
     std::fs::write(&outside, "kept").unwrap();
     std::os::unix::fs::symlink(&outside, home.join(&root).join("outside-link")).unwrap();
-    std::fs::create_dir(state.join("archive")).unwrap();
 
     let (sender, done) = channel();
     let post = Post::Delete {
@@ -428,11 +392,9 @@ fn a_session_is_deleted_with_its_agents_and_its_files_are_gone() {
 
     assert_eq!(deleted(&lists), [root.clone(), review.clone()]);
     assert!(!home.join(&root).exists());
-    assert!(state.join("archive").is_dir());
 
     heard(&done).unwrap();
     assert!(outside.is_file());
-    assert!(state.join("archive").is_dir());
 
     let trash: Vec<_> = std::fs::read_dir(&state)
         .unwrap()
@@ -462,7 +424,7 @@ fn a_session_is_deleted_with_its_agents_and_its_files_are_gone() {
 }
 
 #[test]
-fn a_folded_id_names_the_session_as_it_is_put_away_and_deleted() {
+fn a_folded_id_names_the_session_as_it_is_archived_and_deleted() {
     let dir = Dir::new();
     let inbox = owner(&dir);
     let (root, _) = begun_named(&inbox, "k7m2x9qd");
@@ -474,39 +436,12 @@ fn a_folded_id_names_the_session_as_it_is_put_away_and_deleted() {
     idle_brief(&lists, &root);
 
     archive(&inbox, "K7M2X9QD", false).unwrap();
-    assert_eq!(gone(&lists), [root.clone(), review.clone()]);
-    assert!(
-        dir.0
-            .path()
-            .join("archive")
-            .join(&root)
-            .join(lh_daemon::log::NAME)
-            .is_file()
-    );
+    assert!(sessions(&dir).join(&root).join("archived").is_file());
+    told_archived(&lists, &[&root, &review], true);
 
     archive(&inbox, "K7M2X9QD", true).unwrap();
-    assert_eq!(listed(&lists, 2), [root.clone(), review.clone()]);
-
-    // A report after the restore is heard: the restored name is the one
-    // the owner keeps away, not the text the person typed.
-    let mut report = idle(1);
-    report.glance.name = Some("renamed".into());
-    let post = Post::Report {
-        id: root.clone(),
-        life: 0,
-        report: Box::new(report),
-    };
-    inbox.send(post).ok().unwrap();
-
-    loop {
-        if let Down::Briefs { briefs } = heard(&lists)
-            && briefs
-                .iter()
-                .any(|brief| brief.id == root && brief.name.as_deref() == Some("renamed"))
-        {
-            break;
-        }
-    }
+    assert!(!sessions(&dir).join(&root).join("archived").exists());
+    told_archived(&lists, &[&root, &review], false);
 
     delete(&inbox, "K7M2X9QD").unwrap();
     assert_eq!(deleted(&lists), [root.clone(), review]);
@@ -553,6 +488,7 @@ fn shutdown_cancels_and_joins_in_flight_fs_worker_cleanly() {
         .send(Post::Fork {
             id,
             reply: reply_tx.into(),
+            archived: false,
         })
         .unwrap();
     inbox.send(Post::Close).unwrap();
@@ -573,216 +509,149 @@ fn shutdown_cancels_and_joins_in_flight_fs_worker_cleanly() {
 }
 
 #[test]
-fn the_shelf_says_of_a_session_what_the_list_said_while_it_ran() {
-    let dir = Dir::new();
-    let inbox = owner(&dir);
-    let (root, _) = begun(&inbox);
-    let review = format!("{root}/review");
-
-    let (list, lists) = channel();
-    inbox.send(Post::Watch(list.into())).ok().unwrap();
-    let live = brief_of(&lists, &root);
-
-    archive(&inbox, &root, false).unwrap();
-    assert_eq!(gone(&lists), [root.clone(), review.clone()]);
-
-    // One line a session, the same one the list would print, though
-    // nothing of it runs: the owner reads its logs and starts nothing.
-    let (away, unreadable, unnamed) = put_away(&inbox, 3);
-
-    assert!(unreadable.is_empty(), "{unreadable:?}");
-    assert_eq!(unnamed, 0);
-    assert_eq!(
-        away.iter()
-            .map(|brief| brief.id.as_str())
-            .collect::<Vec<_>>(),
-        [root.as_str(), review.as_str()]
-    );
-    let one = &away[0];
-    assert_eq!(one.name, live.name);
-    assert_eq!(one.profile, live.profile);
-    assert_eq!(one.model, live.model);
-    assert_eq!(one.turns, live.turns);
-    assert_eq!(one.usage, live.usage);
-    assert_eq!(one.ended, live.ended);
-
-    // What only a running configuration gives is not there to say.
-    assert!(one.phase.is_none());
-    assert_eq!(one.context_tokens, None);
-    assert_eq!(one.context_used, None);
-
-    archive(&inbox, &root, true).unwrap();
-    assert_eq!(put_away(&inbox, 4), (Vec::new(), Vec::new(), 0));
-
-    inbox.send(Post::Close).ok().unwrap();
-}
-
-#[test]
-fn a_session_put_away_is_not_copied_where_it_lies() {
+fn a_session_put_away_is_copied_as_it_lies_and_the_copy_is_put_away() {
     let dir = Dir::new();
     let inbox = owner(&dir);
     let root = created(&inbox, None);
     archive(&inbox, &root, false).unwrap();
 
-    let before = std::fs::read_dir(sessions(&dir)).unwrap().count();
-    let error = fork(&inbox, &root).unwrap_err();
-
-    assert_eq!(error.name(), "SessionArchived");
-    assert!(
-        error.report(false).contains("restore it first"),
-        "{}",
-        error.report(false)
-    );
-    assert_eq!(std::fs::read_dir(sessions(&dir)).unwrap().count(), before);
-    assert!(dir.0.path().join("archive").join(&root).is_dir());
-
-    // Brought back, it is copied as any other.
-    archive(&inbox, &root, true).unwrap();
+    // The copy is a session a person began: it is not put away, though
+    // its source is, because the copy says nothing of the source's marker.
     let copy = fork(&inbox, &root).unwrap();
 
     assert_ne!(copy, root);
     assert!(sessions(&dir).join(&copy).is_dir());
+    assert!(!sessions(&dir).join(&copy).join("archived").exists());
+    assert!(sessions(&dir).join(&root).join("archived").is_file());
 
     inbox.send(Post::Close).ok().unwrap();
 }
 
+/// Warm asks the same of an archived begun session as of an unarchived one:
+/// the archive changes where a session is listed, not what it can do.
 #[test]
-fn a_session_put_away_is_not_warmed_where_it_lies() {
+fn a_session_put_away_is_warmed_as_it_would_be_unarchived() {
     let dir = Dir::new();
     let inbox = owner(&dir);
-    let root = created(&inbox, None);
+    let (root, _answer) = begun(&inbox);
+    let (other, _other_answer) = begun(&inbox);
+
     archive(&inbox, &root, false).unwrap();
+    assert!(sessions(&dir).join(&root).join("archived").is_file());
 
-    let (sender, done) = channel();
-    let post = Post::Mail {
-        id: root.clone(),
-        mail: Mail::Warm {
-            input: Input::Warm {},
-            done: sender.into(),
-        },
+    let warm = |id: &str| {
+        let (sender, done) = channel();
+        let post = Post::Mail {
+            id: id.into(),
+            mail: Mail::Warm {
+                input: Input::Warm {},
+                done: sender.into(),
+            },
+        };
+        inbox.send(post).ok().unwrap();
+        heard(&done)
     };
-    inbox.send(post).ok().unwrap();
 
-    // The one rule of a session named and not in reach: it is put away,
-    // and the way back is to restore it.
-    let refused = heard(&done).unwrap_err();
-
-    assert_eq!(refused.code, "SessionArchived");
-    assert_eq!(
-        refused.display_detail(),
-        "SessionArchived: restore it first"
-    );
-    assert!(dir.0.path().join("archive").join(&root).is_dir());
-    assert!(!sessions(&dir).join(&root).exists());
+    // Put away, the session is reached like any other: its answer is the
+    // one an unarchived begun session gives.
+    assert_eq!(warm(&root), warm(&other));
 
     inbox.send(Post::Close).ok().unwrap();
 }
 
+/// A daemon that ran before sessions were marked left each root put away in
+/// `archive/`. The next start moves each into `sessions/`, marked, and leaves
+/// one whose id `sessions/` already holds, naming it.
 #[test]
-fn a_shelf_entry_that_cannot_be_read_is_named_and_not_dropped() {
+fn a_root_put_away_in_the_old_archive_is_moved_into_sessions_marked() {
     let dir = Dir::new();
-    let inbox = owner(&dir);
-    let good = created(&inbox, None);
-    archive(&inbox, &good, false).unwrap();
-
-    // A shelf may hold entries lh cannot read: it says so rather than
-    // nothing.
-    let shelf = dir.0.path().join("archive");
-    shelf_entry(&shelf, "bad00001", Some("not a log at all\n"), 0o700);
-    shelf_entry(&shelf, "blank001", Some(""), 0o700);
-    // A directory others may read is no session of ours, whatever it holds.
-    shelf_entry(&shelf, "unsafe01", Some("not a log at all\n"), 0o755);
-    // A session whose log went away as the walk reached it: a restore racing
-    // the listing leaves the same, and it is no failure.
-    shelf_entry(&shelf, "gone0001", None, 0o700);
-
-    let (listed, unreadable, unnamed) = put_away(&inbox, 5);
-
-    assert_eq!(unnamed, 0);
-
-    assert_eq!(
-        listed
-            .iter()
-            .map(|brief| brief.id.as_str())
-            .collect::<Vec<_>>(),
-        [good.as_str()]
-    );
-
-    let named: Vec<&str> = unreadable.iter().map(|(id, _)| id.as_str()).collect();
-
-    assert_eq!(named, ["bad00001", "blank001", "unsafe01"]);
-    for (id, error) in &unreadable {
-        assert_eq!(error.code, "SessionUnreadable", "{id}");
-        assert!(!error.display_detail().is_empty(), "{id}");
+    let state = dir.0.path();
+    let archive_dir = state.join("archive");
+    let sessions_dir = state.join("sessions");
+    lh_host::file::create_dir(&sessions_dir).unwrap();
+    for id in ["old", "twin"] {
+        lh_host::file::create_dir(&archive_dir.join(id)).unwrap();
+        fs::write(archive_dir.join(id).join("log.jsonl"), id).unwrap();
     }
-    // Each says what was wrong with it: the one nobody may read is refused
-    // for its permissions, and the two that can be read for what they hold.
-    let why = |id: &str| -> String {
-        let (_, error) = unreadable.iter().find(|(other, _)| other == id).unwrap();
+    lh_host::file::create_dir(&sessions_dir.join("twin")).unwrap();
 
-        error.display_detail().to_owned()
-    };
-    assert!(
-        why("unsafe01").contains("UnsafePermissions"),
-        "{}",
-        why("unsafe01")
-    );
-    assert!(
-        !why("bad00001").contains("UnsafePermissions"),
-        "{}",
-        why("bad00001")
-    );
-    assert_eq!(why("blank001"), "its log holds no record lh can read");
+    let migrated = lh_daemon::registry::archive::migrate(&archive_dir, &sessions_dir);
 
-    inbox.send(Post::Close).ok().unwrap();
+    assert_eq!(migrated.moved, 1);
+    assert_eq!(
+        fs::read(sessions_dir.join("old").join("log.jsonl")).unwrap(),
+        b"old"
+    );
+    assert!(sessions_dir.join("old").join("archived").is_file());
+    assert!(!archive_dir.join("old").exists());
+    assert!(archive_dir.join("twin").is_dir());
+    assert!(!sessions_dir.join("twin").join("archived").exists());
+    assert_eq!(migrated.left.len(), 1);
+    assert_eq!(migrated.left[0].0, "twin");
 }
 
+/// A start reads at most the limit of entries in the old `archive/`, junk
+/// included. The rest stay there, so `archive/` stays too.
 #[test]
-fn a_shelf_bigger_than_the_budget_names_its_share_and_counts_the_rest() {
+fn a_start_moves_no_more_than_the_limit_and_leaves_the_rest() {
+    use lh_daemon::registry::archive::MIGRATE_LIMIT;
+
+    assert_eq!(MIGRATE_LIMIT, 10_000);
     let dir = Dir::new();
-    let inbox = owner(&dir);
-    let good = created(&inbox, None);
-    archive(&inbox, &good, false).unwrap();
-
-    // A shelf larger than the listing's budget: what a whole disk of put-away
-    // sessions that no longer read as lh wrote them would cost. Logs that do
-    // not parse and logs that hold no record both cost a name.
-    let shelf = dir.0.path().join("archive");
-    let unparsed = UNREADABLE_LIMIT + 3;
-    let empty = UNREADABLE_LIMIT + 5;
-    for number in 0..unparsed {
-        let id = format!("bad{number:05}");
-
-        shelf_entry(&shelf, &id, Some("not a log at all\n"), 0o700);
-    }
-    for number in 0..empty {
-        let id = format!("blank{number:03}");
-
-        shelf_entry(&shelf, &id, Some(""), 0o700);
+    let state = dir.0.path();
+    let archive_dir = state.join("archive");
+    let sessions_dir = state.join("sessions");
+    lh_host::file::create_dir(&sessions_dir).unwrap();
+    for n in 0..=MIGRATE_LIMIT {
+        lh_host::file::create_dir(&archive_dir.join(format!("r{n}"))).unwrap();
     }
 
-    let (listed, unreadable, unnamed) = put_away(&inbox, 6);
+    let migrated = lh_daemon::registry::archive::migrate(&archive_dir, &sessions_dir);
 
-    // The one that reads is still shown, and the budget bounds the names.
-    assert_eq!(
-        listed
-            .iter()
-            .map(|brief| brief.id.as_str())
-            .collect::<Vec<_>>(),
-        [good.as_str()]
-    );
-    assert_eq!(unreadable.len(), UNREADABLE_LIMIT);
-    assert_eq!(unnamed, (unparsed + empty - UNREADABLE_LIMIT) as u64);
-    // The first by id, so two listings name the same ones.
-    assert_eq!(unreadable[0].0, "bad00000");
-    assert_eq!(unreadable[UNREADABLE_LIMIT - 1].0, {
-        format!("bad{:05}", UNREADABLE_LIMIT - 1)
-    });
+    assert!(migrated.capped);
+    assert_eq!(migrated.moved, MIGRATE_LIMIT);
+    assert!(archive_dir.is_dir());
+    assert_eq!(migrated.failed, None);
+}
+
+/// Junk in the old `archive/` is not moved, and is named in the result the
+/// way a collision is, rather than passed over in silence.
+#[test]
+fn junk_in_the_old_archive_is_left_and_named() {
+    let dir = Dir::new();
+    let state = dir.0.path();
+    let archive_dir = state.join("archive");
+    let sessions_dir = state.join("sessions");
+    lh_host::file::create_dir(&sessions_dir).unwrap();
+    lh_host::file::create_dir(&archive_dir).unwrap();
+    lh_host::file::create_dir(&archive_dir.join("keep")).unwrap();
+    // Longer than an id may be, so it is not a valid one.
+    let too_long = "x".repeat(129);
+    lh_host::file::create_dir(&archive_dir.join(&too_long)).unwrap();
+    std::fs::write(archive_dir.join("a-file"), b"x").unwrap();
+    let not_utf8 = std::ffi::OsStr::from_bytes(b"bad\xff");
+    lh_host::file::create_dir(&archive_dir.join(not_utf8)).unwrap();
+
+    let migrated = lh_daemon::registry::archive::migrate(&archive_dir, &sessions_dir);
+
+    assert_eq!(migrated.moved, 1);
+    assert!(sessions_dir.join("keep").is_dir());
+    let named: Vec<&str> = migrated
+        .left
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(named.len(), 3, "{:?}", migrated.left);
+    assert!(named.contains(&"a-file"), "{named:?}");
+    assert!(named.contains(&too_long.as_str()), "{named:?}");
     assert!(
-        unreadable
+        migrated
+            .left
             .iter()
-            .all(|(_, error)| error.code == "SessionUnreadable")
+            .any(|(name, why)| name.starts_with("bad") && why.contains("UTF-8")),
+        "{:?}",
+        migrated.left
     );
-
-    inbox.send(Post::Close).ok().unwrap();
+    assert!(archive_dir.is_dir(), "junk keeps archive/");
+    assert_eq!(migrated.failed, None);
 }

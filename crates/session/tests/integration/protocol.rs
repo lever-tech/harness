@@ -48,6 +48,7 @@ fn every_message_up_reads_back_as_it_was() {
             directory: String::new(),
             shells: Vec::new(),
             model: Some("models/big".into()),
+            archived: false,
         },
         Up::Subscribe {
             session: session(),
@@ -169,6 +170,7 @@ fn every_message_up_reads_back_as_it_was() {
         Up::Fork {
             tag: 18,
             session: session(),
+            archived: false,
         },
         Up::Delete {
             tag: 19,
@@ -185,7 +187,6 @@ fn every_message_up_reads_back_as_it_was() {
             name: "shot.png".into(),
             data: "iVBORw0KGgo=".into(),
         },
-        Up::Archived { tag: 22 },
         Up::Draft {
             tag: 23,
             session: session(),
@@ -291,15 +292,11 @@ fn every_message_up_reads_back_as_it_was() {
     );
     assert_eq!(
         to_value(&ups[29]).unwrap(),
-        json!({"type": "archived", "tag": 22})
-    );
-    assert_eq!(
-        to_value(&ups[30]).unwrap(),
         json!({"type": "draft", "tag": 23, "session": "abcd1234/review",
                "text": "half a thought", "caret": 4, "from": 7})
     );
     assert_eq!(
-        to_value(&ups[31]).unwrap(),
+        to_value(&ups[30]).unwrap(),
         json!({"type": "unsent", "session": "abcd1234/review", "text": "never sent"})
     );
 
@@ -325,6 +322,7 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         directory: "/srv".into(),
         shells: vec![(None, "/w".into()), (Some("db".into()), "/srv/db".into())],
         model: None,
+        archived: false,
     };
 
     // Each override names a shell, or with no name the profile's first,
@@ -344,6 +342,7 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         directory: "/srv".into(),
         shells: Vec::new(),
         model: None,
+        archived: false,
     };
     assert_eq!(
         to_value(&plain).unwrap(),
@@ -358,8 +357,45 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         shells: Vec::new(),
         auto: false,
         model: None,
+        archived: false,
     };
     assert_eq!(bare, expected);
+}
+
+#[test]
+fn a_session_put_away_as_it_begins_says_so_on_the_wire() {
+    let create = Up::Create {
+        auto: false,
+        tag: 1,
+        profile: "default".into(),
+        directory: "/srv".into(),
+        shells: Vec::new(),
+        model: None,
+        archived: true,
+    };
+    let fork = Up::Fork {
+        tag: 2,
+        session: "abcd1234".into(),
+        archived: true,
+    };
+
+    assert_eq!(
+        written(&create)["archived"],
+        json!(true),
+        "a create says it is put away"
+    );
+    assert_eq!(written(&fork)["archived"], json!(true));
+
+    // A fork that says nothing is not put away, as it was before the flag.
+    let bare: Up = from_value(json!({"type": "fork", "tag": 3, "session": "abcd1234"})).unwrap();
+    assert_eq!(
+        bare,
+        Up::Fork {
+            tag: 3,
+            session: "abcd1234".into(),
+            archived: false,
+        }
+    );
 }
 
 #[test]
@@ -420,6 +456,7 @@ fn every_message_down_reads_back_as_it_was() {
         id: "abcd1234".into(),
         saved: true,
         attended: true,
+        archived: false,
         name: Some("fix".into()),
         opening: None,
         profile: "default".into(),
@@ -482,9 +519,6 @@ fn every_message_down_reads_back_as_it_was() {
             Offer::named("luna"),
         ],
     });
-    downs.push(Down::Gone {
-        sessions: vec!["abcd1234".into(), "abcd1234/review".into()],
-    });
     downs.push(Down::Done { tag: 4 });
     downs.push(Down::Loadable {
         tag: 5,
@@ -528,13 +562,6 @@ fn every_message_down_reads_back_as_it_was() {
             bytes: 1024,
         },
     });
-    downs.push(Down::Archived { tag: 11, brief });
-    downs.push(Down::Unreadable {
-        tag: 11,
-        id: "abcd1234".into(),
-        error: WireError::new("SessionUnreadable", "NotALog: the first line", None),
-    });
-    downs.push(Down::Unnamed { tag: 11, count: 2 });
     downs.push(Down::DraftConflict {
         session: "abcd1234".into(),
         text: "mine".into(),
@@ -562,34 +589,12 @@ fn every_message_down_reads_back_as_it_was() {
         json!({"type": "live", "data": {"type": "delta", "data": {"type": "call", "text": "shell"}}})
     );
 
-    // One session of the shelf arrives as the list would have shown it.
-    let archived = written.len() - 4;
-    let unreadable = written.len() - 3;
-    let unnamed = written.len() - 2;
-
     // A save written from another draft is answered with the one held,
     // which is a message of its own and not a failure.
     assert_eq!(
         written[written.len() - 1],
         json!({"type": "draft_conflict", "session": "abcd1234", "text": "mine",
                "caret": 4, "revision": 7})
-    );
-
-    assert_eq!(written[archived]["type"], json!("archived"));
-    assert_eq!(written[archived]["tag"], json!(11));
-    assert_eq!(written[archived]["brief"], written[1]["briefs"][0]);
-
-    // One it could not read is named with why, so nothing is dropped.
-    assert_eq!(written[unreadable]["type"], json!("unreadable"));
-    assert_eq!(written[unreadable]["id"], json!("abcd1234"));
-    assert_eq!(
-        written[unreadable]["error"]["code"],
-        json!("SessionUnreadable")
-    );
-    // And the ones beyond the budget are said as a count, not dropped.
-    assert_eq!(
-        written[unnamed],
-        json!({"type": "unnamed", "tag": 11, "count": 2})
     );
 
     // Unnamed call delta (`Delta::Call(None)`) also round-trips cleanly on the wire.
@@ -639,30 +644,26 @@ fn every_message_down_reads_back_as_it_was() {
             {"name": "luna"},
         ]})
     );
+    assert_eq!(written[17], json!({"type": "done", "tag": 4}));
     assert_eq!(
-        written[17],
-        json!({"type": "gone", "sessions": ["abcd1234", "abcd1234/review"]})
-    );
-    assert_eq!(written[18], json!({"type": "done", "tag": 4}));
-    assert_eq!(
-        written[19],
+        written[18],
         json!({"type": "loadable", "tag": 5, "files": [
             {"name": "skill/review/SKILL.md", "about": "How a change is reviewed."}
         ]})
     );
     assert_eq!(
-        written[20],
+        written[19],
         json!({"type": "recall", "tag": 6, "prompts": [
             {"text": "go on"},
             {"text": "fix the\nlogin", "unsent": true}
         ]})
     );
     assert_eq!(
-        written[21],
+        written[20],
         json!({"type": "deleted", "sessions": ["abcd1234", "abcd1234/review"]})
     );
     assert_eq!(
-        written[24],
+        written[23],
         json!({"type": "uploaded", "tag": 4, "session": "abcd1234",
                "file": {"id": "b".repeat(64), "name": "shot.png", "kind": "media", "bytes": 1024}})
     );
@@ -900,7 +901,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 36);
+    assert_eq!(VERSION, 37);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -909,7 +910,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 36})
+        json!({"type": "hello", "version": 37})
     );
 
     let hello_some = Down::Hello {
@@ -918,7 +919,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 36, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 37, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

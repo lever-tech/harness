@@ -225,7 +225,7 @@ fn departed_and_disconnected_sessions_clear_child_approvals() {
     assert_eq!(app.focus(), Focus::Question);
 
     app.handle(
-        Occurrence::Down(Down::Gone {
+        Occurrence::Down(Down::Deleted {
             sessions: vec!["root/a".into()],
         }),
         0,

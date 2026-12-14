@@ -13,6 +13,7 @@ pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
         id: id.into(),
         saved: true,
         attended: true,
+        archived: false,
         name: None,
         opening: None,
         profile: "p".into(),
@@ -484,6 +485,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
     let fork = Up::Fork {
         tag: 3,
         session: "root".into(),
+        archived: false,
     };
     assert_eq!(enter(&mut app), [Intent::Send(fork)]);
 
@@ -518,6 +520,7 @@ fn create(tag: u64, profile: &str) -> Intent {
         shells: Vec::new(),
         auto: false,
         model: None,
+        archived: false,
     })
 }
 

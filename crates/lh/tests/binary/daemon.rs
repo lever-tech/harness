@@ -189,6 +189,7 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
             shells: Vec::new(),
             auto,
             model: None,
+            archived: false,
         })
         .unwrap();
     let session = loop {

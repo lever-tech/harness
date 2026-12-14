@@ -1,5 +1,5 @@
 //! The temporary directories beside the sessions: half a copy, a session
-//! being deleted. `archive` is permanent and has its own module.
+//! being deleted.
 use lh_core::error::{Error, Fact, Result};
 use lh_host::session::id;
 use std::{
