@@ -570,7 +570,8 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
             vec![Part::Model, Part::Profile],
             format!("{spent}{} m fake ─", rule(24)),
         ),
-        (Vec::new(), format!("{spent}{} ─", rule(31))),
+        // Nothing on the right, so no edge: the fill runs to the row's end.
+        (Vec::new(), format!("{spent}{}", rule(33))),
     ] {
         let mut origin = origin();
         origin.status.right = parts;

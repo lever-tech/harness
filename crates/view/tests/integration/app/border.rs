@@ -2,10 +2,11 @@
 //!
 //! Where one piece ends and the next begins is a space and a change of
 //! style; the rule that fills the row says the rest of it is a rule, so no
-//! mark stands between parts. At either end a rule and a space frame the row
-//! while the text fits beside them, and give way to the text when they would
-//! cost a word of it. What is left is a count of glyphs, which a test holds
-//! without locking the words.
+//! mark stands between parts. A rule and a space frame each side that says
+//! something while the text fits beside them, and give way to the text when
+//! they would cost a word of it. A side that says nothing has no rule, so
+//! the fill runs to the row's end. What is left is a count of glyphs, which
+//! a test holds without locking the words.
 use super::sessions::{at, brief, known};
 use super::*;
 use lh_core::usage::UsageTotal;
@@ -150,13 +151,16 @@ fn the_border_names_no_separator_and_spends_two_glyphs_at_most() {
 
             assert!(!touching, "{width} {phase:?}: {row}");
 
-            // The frame is a rule and a space at each end, or neither end.
+            // Both sides say something here, so each has its rule beside it or
+            // the frame gives way to the text and neither has one. A rule
+            // never sits across a space from another rule.
             let raw = app.screen(0).lines[16].text();
             assert_eq!(
                 raw.starts_with("─ "),
                 raw.ends_with(" ─"),
                 "{width} {phase:?}: {raw:?}"
             );
+            assert!(!raw.contains("─ ─"), "{width} {phase:?}: {raw:?}");
 
             // The fill is the frame, and the whole of what a row with
             // nothing cut and nothing hidden needs.
@@ -193,6 +197,34 @@ fn the_frame_is_a_rule_and_a_space_at_each_end_and_gives_way_to_the_text() {
     );
     let row = app.screen(0).lines[16].text();
     assert_eq!(row, "root $1.24 ──── fake max");
+}
+
+/// A side that says nothing has no rule beside it, so the fill runs to the
+/// row's end and no gap of a space stands between two rules. Identity is
+/// the left's words, so the right is the side that is empty here: before
+/// identity moves to the right, only the right can be.
+#[test]
+fn an_empty_side_has_no_edge_and_no_gap() {
+    for width in [12u16, 24, 40, 80] {
+        let mut origin = origin();
+        origin.status.right = Vec::new();
+        let mut app =
+            App::new("root".into(), ME.into(), origin, Env::default(), width, 18).unwrap();
+
+        app.open();
+        let raw = app.screen(0).lines[16].text();
+
+        // The frame stands at the head, beside the identity, and it fills the
+        // row exactly.
+        assert_eq!(raw.chars().count(), usize::from(width), "{width}: {raw:?}");
+        assert!(raw.starts_with("─ root"), "{width}: {raw:?}");
+
+        // The tail is the fill itself: a rule with no space before the row's
+        // end, and no gap anywhere.
+        assert!(raw.ends_with('─'), "{width}: {raw:?}");
+        assert!(!raw.ends_with(" ─"), "{width}: {raw:?}");
+        assert!(!raw.contains("─ ─"), "{width}: {raw:?}");
+    }
 }
 
 /// A notice speaks over the right of the border for its three seconds, and

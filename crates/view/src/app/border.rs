@@ -28,7 +28,9 @@ impl App {
         let width = usize::from(self.width);
 
         if self.framed(waiting) {
-            let (left, right) = self.parts(waiting, width.saturating_sub(2 * EDGE));
+            let (left, right) = self.parts(waiting, width);
+            let inner = width.saturating_sub(edges(&left, &right));
+            let (left, right) = self.parts(waiting, inner);
 
             return frame(left, right);
         }
@@ -36,19 +38,20 @@ impl App {
         self.parts(waiting, width)
     }
 
-    /// Whether the border has a rule and a space at either end. They stay
-    /// while the row says what it says without them, and give way to the
-    /// text where they would cost a word of it.
+    /// Whether the border has a rule and a space beside each side that says
+    /// something. They stay while the row says what it says without them, and
+    /// give way to the text where they would cost a word of it.
     pub(super) fn framed(&self, waiting: usize) -> bool {
         let width = usize::from(self.width);
-        let Some(inner) = width.checked_sub(2 * EDGE) else {
+        let (left, right) = self.parts(waiting, width);
+        let Some(inner) = width.checked_sub(edges(&left, &right)) else {
             return false;
         };
         let (kept_left, kept_right) = self.parts(waiting, inner);
-        let (left, right) = self.parts(waiting, width);
 
-        // The frame's right end is always drawn, so the rule between the two
-        // sides always stands: the texts and that rule fit `inner`.
+        // Each side keeps its whole text in `inner`, and a rule stands between
+        // the two. A side that says nothing has no edge, so `inner` is what
+        // the edges leave of the width.
         kept_left.text() == left.text()
             && kept_right.text() == right.text()
             && columns(&kept_left.text()) + columns(&kept_right.text()) < inner
@@ -321,11 +324,32 @@ fn badge(parts: &[(Style, String)]) -> Line {
     line
 }
 
-/// The border with its rule and space at either end: `─ ` before the left
-/// and ` ─` after the right.
+/// The columns the rules at the ends of the border take: a rule and a space
+/// beside each side that says something, and none beside one that says
+/// nothing.
+fn edges(left: &Line, right: &Line) -> usize {
+    let said = [left, right]
+        .iter()
+        .filter(|side| !side.text().is_empty())
+        .count();
+
+    EDGE * said
+}
+
+/// The border with a rule and a space beside each side that says something:
+/// `─ ` before the left and ` ─` after the right. A side that says nothing has
+/// no edge, so the fill runs to the end of the row.
 fn frame(left: Line, right: Line) -> (Line, Line) {
-    let mut head = Line::new(Style::Chrome, "─ ");
+    let mut head = match left.text().is_empty() {
+        true => Line::default(),
+        false => Line::new(Style::Chrome, "─ "),
+    };
     head.spans.extend(left.spans);
 
-    (head, right.and(Style::Chrome, " ─".into()))
+    let tail = match right.text().is_empty() {
+        true => right,
+        false => right.and(Style::Chrome, " ─".into()),
+    };
+
+    (head, tail)
 }
