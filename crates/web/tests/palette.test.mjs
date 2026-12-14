@@ -69,15 +69,15 @@ const SESSION = {
   zoom: 'story',
 };
 
-test('a state without the new facts lists what it always did', () => {
+test('a state without the new facts lists its settings, with the model among them', () => {
   const state = {
     ...SESSION,
     settings: { ...SESSION.settings, shells: [{ name: 'shell' }] },
   };
   const palette = view(state);
 
-  assert.deepEqual(names(palette.settingRows()), ['profile', 'effort', 'shell']);
-  assert.equal(palette.settingRows()[2].about, '', 'a shell with no where yet says nothing, not `undefined`');
+  assert.deepEqual(names(palette.settingRows()), ['profile', 'model', 'effort', 'shell']);
+  assert.equal(palette.settingRows()[3].about, '', 'a shell with no where yet says nothing, not `undefined`');
   assert.ok(names(palette.commandRows()).includes('profile'), 'a profile picker stands while nothing says it is inert');
   assert.ok(names(palette.commandRows()).includes('shell'));
 });
@@ -86,15 +86,15 @@ test('a command the coordinator names inert leaves both lists', () => {
   const palette = view({ ...SESSION, inert: ['profile', 'attach', 'compact'] });
 
   assert.deepEqual(names(palette.commandRows()).filter((name) => ['profile', 'attach', 'compact'].includes(name)), []);
-  assert.deepEqual(names(palette.settingRows()), ['effort']);
+  assert.deepEqual(names(palette.settingRows()), ['model', 'effort']);
 });
 
 test('a shell that cannot move is not a settings row, and one that can is', () => {
   const state = (shells) => ({ ...SESSION, settings: { ...SESSION.settings, shells } });
 
-  assert.deepEqual(names(view(state([{ name: 'box', moves: false }])).settingRows()), ['profile', 'effort']);
-  assert.deepEqual(names(view(state([{ name: 'box', moves: true }])).settingRows()), ['profile', 'effort', 'box']);
-  assert.deepEqual(names(view(state([{ name: 'box' }])).settingRows()), ['profile', 'effort', 'box'],
+  assert.deepEqual(names(view(state([{ name: 'box', moves: false }])).settingRows()), ['profile', 'model', 'effort']);
+  assert.deepEqual(names(view(state([{ name: 'box', moves: true }])).settingRows()), ['profile', 'model', 'effort', 'box']);
+  assert.deepEqual(names(view(state([{ name: 'box' }])).settingRows()), ['profile', 'model', 'effort', 'box'],
     'a shell whose owner says nothing about its moves stands as it did');
 });
 
@@ -155,13 +155,13 @@ test('a setting with one value to take is not a row', () => {
 test('the chip opens the one setting it holds, and the list where it holds more', () => {
   const calls = [];
   const handlers = { onRunCommand: (name, arg) => calls.push([name, arg]) };
-  const one = view({ ...SESSION, inert: ['profile'] }, handlers);
+  const one = view({ ...SESSION, inert: ['profile', 'model'] }, handlers);
 
   one.openSettings();
   assert.deepEqual(calls, [['effort', null]], 'one setting to change is opened by the press that asked for the list');
 
   let opened = null;
-  const many = view({ ...SESSION, inert: ['profile'], settings: { ...SESSION.settings, shells: [{ name: 'box', moves: true }] } }, handlers);
+  const many = view({ ...SESSION, inert: ['profile', 'model'], settings: { ...SESSION.settings, shells: [{ name: 'box', moves: true }] } }, handlers);
 
   many.open = (ask, mode) => {
     opened = { ask, mode };

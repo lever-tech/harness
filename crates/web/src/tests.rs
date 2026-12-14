@@ -2804,6 +2804,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             Some("fast"),
             json!({"type": "set", "profile": "fast"}),
         ),
+        ("model", Some("big"), json!({"type": "set", "model": "big"})),
         (
             "mcp",
             Some("slack"),
@@ -3385,6 +3386,104 @@ fn a_reply_finishes_what_a_command_began() {
         profiles: vec![Offer::named("fast")],
     });
     assert!(late.get("ask").is_none());
+}
+
+#[test]
+fn model_asks_the_owner_for_its_models_and_offers_the_profiles_own_first() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head(Glance::default(), None));
+
+    // The models are read anew, and the reply asks.
+    let asked = run(&mut page, "model", None);
+    assert!(asked.get("ask").is_none());
+    let tag = sent(&asked, "models")[0]["tag"].as_u64().unwrap();
+
+    let listed = page.down(&Down::Models {
+        tag,
+        models: vec!["big".into(), "small".into()],
+    });
+    let ask = json!({
+        "name": "model",
+        "text": "",
+        "choices": [["profile's own", ""], ["big", "big"], ["small", "small"]],
+    });
+    assert_eq!(listed["ask"], ask);
+}
+
+#[test]
+fn a_late_models_reply_asks_nothing() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head(Glance::default(), None));
+
+    let tag = sent(&run(&mut page, "model", None), "models")[0]["tag"]
+        .as_u64()
+        .unwrap();
+    // The person went elsewhere, and the reply finds no ask waiting for it.
+    page.act(json!({"type": "select", "session": null}));
+    let late = page.down(&Down::Models {
+        tag,
+        models: vec!["big".into()],
+    });
+    assert!(late.get("ask").is_none());
+}
+
+#[test]
+fn choosing_the_profiles_own_model_sends_an_empty_model() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head(Glance::default(), None));
+
+    let tag = sent(&run(&mut page, "model", None), "models")[0]["tag"]
+        .as_u64()
+        .unwrap();
+    page.down(&Down::Models {
+        tag,
+        models: vec!["big".into()],
+    });
+    // The page runs the row it picked with its value, which is the empty
+    // name: the owner takes that to mean the profile's own model.
+    let chosen = run(&mut page, "model", Some(""));
+    assert_eq!(sent(&chosen, "set")[0]["model"], json!(""), "{chosen}");
+}
+
+#[test]
+fn a_child_session_takes_no_model_and_is_told_so() {
+    let mut page = online();
+    let child = format!("{SESSION}/child");
+    // The page follows only what the owner has listed, so the child is listed
+    // before it is shown.
+    page.down(&briefs(vec![brief(SESSION), brief(&child)]));
+    page.act(json!({"type": "select", "session": child}));
+    page.down(&event(
+        &child,
+        Event::Head {
+            next: 0,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        },
+    ));
+
+    let answer = run(&mut page, "model", None);
+    assert!(sent(&answer, "models").is_empty(), "{answer}");
+    assert!(lines(&answer).is_empty(), "{answer}");
+    assert_eq!(
+        notice_of(&answer),
+        format!("{child}: an agent goes with the session that began it")
+    );
+    assert_eq!(severity_of(&answer), "problem");
+}
+
+#[test]
+fn model_with_no_session_open_says_so() {
+    let mut page = online();
+
+    let answer = run(&mut page, "model", None);
+    assert!(lines(&answer).is_empty());
+    assert_eq!(notice_of(&answer), "model: no session is open");
 }
 
 #[test]

@@ -64,9 +64,6 @@ fn offered(command: &Command) -> bool {
                 // The terminal's clipboard and its editor are not the page's.
                 | Action::Copy
                 | Action::Read
-                // The page does not choose a model yet: `/model` is the
-                // terminal's until it does.
-                | Action::Model
         )
 }
 
@@ -192,6 +189,24 @@ impl Coordinator {
             (Action::Profile, Some(profile)) => {
                 let change = Change {
                     profile: Some(profile),
+                    ..Change::default()
+                };
+                self.set(session, change);
+            }
+
+            // A child runs on the model its session began with, as the
+            // terminal says; the owner refuses it too, so nothing is sent.
+            (Action::Model, _) if session.contains('/') => {
+                self.tell_problem(format!(
+                    "{session}: an agent goes with the session that began it"
+                ));
+            }
+            (Action::Model, None) => {
+                self.asking = self.models().map(|tag| (tag, command));
+            }
+            (Action::Model, Some(model)) => {
+                let change = Change {
+                    model: Some(model),
                     ..Change::default()
                 };
                 self.set(session, change);
@@ -433,8 +448,7 @@ impl Coordinator {
                 | Action::Explain
                 | Action::Later
                 | Action::Review
-                | Action::Stats
-                | Action::Model,
+                | Action::Stats,
                 _,
             ) => {}
         }

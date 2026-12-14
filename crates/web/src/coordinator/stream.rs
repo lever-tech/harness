@@ -113,7 +113,19 @@ impl Coordinator {
             Down::Uploaded { tag, session, file } => self.on_uploaded(tag, session, file),
 
             Down::Context { .. } => {}
-            Down::Models { .. } => {}
+            Down::Models { tag, models } => {
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
+                    // The profile's own is the first choice: the empty name
+                    // takes the model away.
+                    let own = ("profile's own".to_owned(), String::new());
+                    let names = models.into_iter().map(|name| (name.clone(), name));
+                    self.ask(
+                        command,
+                        Some(String::new()),
+                        std::iter::once(own).chain(names).collect(),
+                    );
+                }
+            }
         }
         self.flow();
         self.encode(recorded)

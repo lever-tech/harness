@@ -13,7 +13,7 @@ import { NARROW, STATE_WORDS, setText } from './sidebar.mjs';
 const GLOBAL = new Set(['before', 'profile', 'effort', 'shell']);
 
 /** The commands reached for most, in the order the palette lists them first. */
-const FIRST = ['zoom', 'effort', 'profile', 'appearance', 'timeline', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
+const FIRST = ['zoom', 'effort', 'profile', 'model', 'appearance', 'timeline', 'compact', 'name', 'notifications', 'new session', 'fold sidebar'];
 
 /**
  * The two words one row can carry: the sidebar's fold is named by what pressing
@@ -533,6 +533,7 @@ export class PaletteView {
     const named = shells.length > 1;
     const rows = [
       item('profile', () => this.run('profile', null), { now: state?.settings?.profile?.now ?? '', about: 'the model and its tools' }),
+      item('model', () => this.run('model', null), { about: 'the model it runs on' }),
       item('effort', () => this.run('effort', null), { now: state?.settings?.effort?.now ?? '', about: 'how hard the model thinks' }),
       ...listed.map((shell) =>
         item(shell.name, () => this.run('shell', named ? `${shell.name} ` : null), {

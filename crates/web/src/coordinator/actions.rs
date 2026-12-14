@@ -109,6 +109,12 @@ impl Coordinator {
         }
     }
 
+    /// Asks the owner which models its configuration offers, and returns the
+    /// tag the reply will carry, where there is a connection to ask on.
+    pub(super) fn models(&mut self) -> Option<u64> {
+        self.tagged("read", |tag| Up::Models { tag })
+    }
+
     /// A session of the profile chosen for it, running its shells where the
     /// person said, in its home: an empty profile and directory are the
     /// owner's to fill.

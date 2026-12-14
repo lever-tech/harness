@@ -511,6 +511,39 @@ fn the_owner_offers_each_profile_with_what_a_session_of_it_starts_with() {
 }
 
 #[test]
+fn the_owner_offers_the_models_its_configuration_writes_in_order() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    // Written by hand: `json!` would sort the keys, and the test is about the
+    // order the file itself holds.
+    let endpoint = &provider.url;
+    std::fs::write(
+        root.path().join("config.json"),
+        format!(
+            r#"{{"default": "fixture",
+  "models": {{
+    "small": {{"id": "small-id", "provider": {{"endpoint": "{endpoint}"}}}},
+    "big": {{"id": "big-id", "provider": {{"endpoint": "{endpoint}"}}}}
+  }},
+  "profiles": {{"fixture": {{"model": "models/small", "shells": {shells}}}}}
+}}"#,
+            shells = default_shell(sh()),
+        ),
+    )
+    .unwrap();
+    let (_owner, mut connection) = Owner::start(root.path());
+
+    connection.send(&Up::Models { tag: 9 }).unwrap();
+    let Down::Models { tag: 9, models } = next(&connection) else {
+        panic!("no models");
+    };
+
+    // The names the file writes, in its order, as `--model` takes them.
+    assert_eq!(models, ["small", "big"]);
+    assert_eq!(provider.finish().len(), 0);
+}
+
+#[test]
 fn reopened_root_keeps_the_saved_attended_tree() {
     let root = tempdir();
     let provider = Peer::start(vec![
