@@ -608,7 +608,7 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     assert_eq!(String::from_utf8(again.stdout).unwrap(), "seen 0\n");
 
     // A turn held open: the list says so. It is headless, so a filter that
-    // takes headless sessions takes it while it runs.
+    // takes headless sessions would take it were it not running.
     let busy = daemon::create(&mut tool, false);
     daemon::prompt(&mut tool, &busy, 4);
     observed.recv_timeout(HANG).unwrap();
@@ -621,16 +621,46 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     assert!(said.contains("SessionRuns"), "{said}");
     assert!(said.contains(&busy), "{said}");
 
-    // Headless means nobody is at it: the two tools' roots, one of them at
-    // work. The one a person is at is not taken. Putting away moves no
-    // files, so the running one is put away too.
+    // Headless means nobody is at it. The one a person is at is not taken,
+    // and the one a tool began is taken only if nothing runs in it: a filter
+    // leaves out what runs, as a delete does. The running one is not marked.
     let headless = lh_at(root.path(), &["archive", "--headless"]);
     lh_testkit::succeeded(&headless);
-    let mut headed = [tool_root.clone(), busy.clone()];
-    headed.sort();
     assert_eq!(
         String::from_utf8(headless.stdout).unwrap(),
-        format!("archived 2: {} {}\n", headed[0], headed[1])
+        format!("archived 1: {tool_root}\n")
+    );
+    assert!(
+        briefs(root.path())
+            .iter()
+            .any(|brief| brief.id == tool_root && brief.archived),
+        "the headless root that nothing runs in is marked"
+    );
+    assert!(
+        briefs(root.path())
+            .iter()
+            .any(|brief| brief.id == busy && !brief.archived),
+        "the headless root at work is left out by the filter"
+    );
+
+    // Named outright, the one at work is put away: the marker is written,
+    // and nothing stops.
+    let named = lh_at(root.path(), &["archive", &busy]);
+    lh_testkit::succeeded(&named);
+    assert!(
+        owner
+            .state
+            .join("sessions")
+            .join(&busy)
+            .join("archived")
+            .is_file(),
+        "a named session at work is marked"
+    );
+    assert!(
+        briefs(root.path())
+            .iter()
+            .any(|brief| brief.id == busy && brief.archived),
+        "the named one at work is marked in the list"
     );
 
     // Put away sessions are still listed, so all four are.
@@ -1040,6 +1070,49 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
     // Invalid positional session IDs fail at parse time with exit 2.
     let bad = lh(&["fork", "../bad"]);
     assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn a_fork_is_archived_unless_it_is_listed() {
+    let provider = Peer::start(vec![
+        response(&chat(None)),
+        response(&chat(None)),
+        response(&chat(None)),
+    ]);
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    let (owner, _connection) = Owner::start(root.path());
+    let state = owner.state.join("sessions");
+    let source = run_new(root.path(), &["--listed"]).1;
+    assert!(!state.join(&source).join("archived").exists());
+
+    // Without `--listed`, the copy is put away: its root is marked, and the
+    // source is not.
+    let forked = lh_at(root.path(), &["fork", &source]);
+    lh_testkit::succeeded(&forked);
+    let copy = String::from_utf8(forked.stdout).unwrap();
+    let copy = copy.strip_suffix('\n').unwrap();
+    assert_ne!(copy, source);
+    assert!(state.join(copy).join("archived").is_file());
+    assert!(!state.join(&source).join("archived").exists());
+
+    // With `--listed`, the copy is not put away.
+    let forked = lh_at(root.path(), &["fork", &source, "--listed"]);
+    lh_testkit::succeeded(&forked);
+    let listed = String::from_utf8(forked.stdout).unwrap();
+    let listed = listed.strip_suffix('\n').unwrap();
+    assert_ne!(listed, copy);
+    assert!(!state.join(listed).join("archived").exists());
+
+    // A copy of a session put away is listed when `--listed` says so: the
+    // marker the source carries is not copied on.
+    let put_away = run_new(root.path(), &[]).1;
+    assert!(state.join(&put_away).join("archived").is_file());
+    let forked = lh_at(root.path(), &["fork", &put_away, "--listed"]);
+    lh_testkit::succeeded(&forked);
+    let copy = String::from_utf8(forked.stdout).unwrap();
+    let copy = copy.strip_suffix('\n').unwrap();
+    assert!(!state.join(copy).join("archived").exists());
 }
 
 /// `lh run` of one prompt in a new session, as a headless client, with

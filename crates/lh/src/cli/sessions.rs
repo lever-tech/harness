@@ -312,17 +312,20 @@ fn as_written(error: &Error, text: &str) -> bool {
     error.name() == "SessionNotOpened" && id::valid_id(text) && !text.contains('/')
 }
 
-/// The ids a command takes: the roots a filter picks, leaving out those
-/// anything runs in, or the ids written, each named as anywhere else.
+/// The ids a command takes: the roots a filter picks, or the ids written,
+/// each named as anywhere else. A filter leaves out the roots anything runs
+/// in when it archives or deletes; restore takes them all, since it moves no
+/// files. A named id is taken even while it runs.
 fn taken(connection: &mut Connection, how: Change, taking: Taking<'_>) -> Result<Vec<String>> {
     let briefs = resolve::watch(connection)?;
 
     match taking {
-        // Only a delete leaves out what runs: putting away and bringing back
-        // move no files, so they work while a session runs.
         Taking::Filter(filter) => Ok((briefs.iter())
             .filter(|brief| brief.parent().is_none() && filter.takes(brief))
-            .filter(|brief| !matches!(how, Change::Delete) || running(&briefs, brief).is_none())
+            .filter(|brief| {
+                !matches!(how, Change::Archive | Change::Delete)
+                    || running(&briefs, brief).is_none()
+            })
             .map(|brief| brief.id.clone())
             .collect()),
 

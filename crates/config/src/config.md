@@ -137,16 +137,19 @@ as `lh run` begins one; one attended prompt makes it attended for good, and
 it is headless no more. A session nobody is at ended with nobody to tell: it
 ranks idle rather than unseen, though a failure still asks.
 `lh archive` and `lh delete` take those filters too, `--idle` with them.
-`lh delete` leaves out any session something runs in, and with a filter needs
-`--yes`. `lh sessions seen` leaves out a session something runs in. A session
-put away is treated like any other: it is listed, reached by its id or a
-beginning of it, and a filter takes it.
+`lh archive` and `lh delete` with a filter leave out any session something
+runs in. `lh delete` with a filter needs `--yes`. `lh sessions seen` leaves
+out a session something runs in. A session put away is treated like any
+other: it is listed, reached by its id or a beginning of it, and a filter
+takes it.
 
 `lh archive ID` puts a session away by marking its root `archived` in the
-state directory; nothing moves, so it keeps running and can be prompted.
-`lh restore ID` clears the mark. Putting away one that is already put away,
-or restoring one that is listed, changes nothing and succeeds. `lh run` and
-`lh fork` put what they make away unless `--listed` is given.
+state directory; nothing moves, so it keeps running and can be prompted. A
+session named by its id is put away while it runs; a filter does not pick it.
+`lh restore ID` clears the mark. A filter given to `lh restore` takes running
+sessions too, since restoring moves nothing. Putting away one that is already
+put away, or restoring one that is listed, changes nothing and succeeds.
+`lh run` and `lh fork` put what they make away unless `--listed` is given.
 
 `lh next` opens the first session that asks, failed, or finished unseen,
 with `--config FILE` and `--state-dir DIR`. With none it prints
