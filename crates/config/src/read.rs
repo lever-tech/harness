@@ -236,7 +236,8 @@ fn root_id(tree: &Tree, name: &str) -> Result<String> {
 }
 
 /// The model a profile runs on, as its file says it. A child can be given a
-/// name; an inline record cannot be named, so a child cannot take it.
+/// name and takes it through its entry. An inline record cannot be named, so
+/// a child of an inline model does not take it: see `runs_on`.
 enum Model {
     Named(String),
     Inline,
@@ -266,26 +267,20 @@ fn effective(tree: &Tree, p: &Record<'_>, passed: Option<&str>) -> Result<Option
 /// The model an `agents` entry runs on, where that is not the child's own
 /// resolution: the entry's `model`; else, for a child with no `model` of its
 /// own, the model its writer runs on. `None` leaves the child its own.
-fn runs_on(
-    tree: &Tree,
-    child: &Record<'_>,
-    agent: &Agent<'_>,
-    writer: Option<&Model>,
-) -> Result<Option<String>> {
+///
+/// The one exception: an inline writer model has no name to pass down, so a
+/// child with no `model` of its own gets none here. It resolves on its own:
+/// `default` if that names one, else the usual "names no model" error.
+fn runs_on(child: &Record<'_>, agent: &Agent<'_>, writer: Option<&Model>) -> Option<String> {
     if let Some(model) = &agent.model {
-        return Ok(Some(model.clone()));
+        return Some(model.clone());
     }
     if child.get("model").is_some() {
-        return Ok(None);
+        return None;
     }
     match writer {
-        None => Ok(None),
-        Some(Model::Named(name)) => Ok(Some(name.clone())),
-        Some(Model::Inline) => {
-            let reason = "this agent runs on its writer's model, which is written inline: \
-                          name that model under `models`, or give this agent a `model`";
-            Err(tree.fail(agent.at, "InvalidConfig", reason).field("agents"))
-        }
+        Some(Model::Named(name)) => Some(name.clone()),
+        None | Some(Model::Inline) => None,
     }
 }
 
@@ -318,7 +313,7 @@ pub(crate) fn entries<'a>(
         .map(|at| -> Result<_> {
             let agent = agent(tree, at, listed)?;
             let child = profile(tree, agent.found.at)?;
-            let edge = runs_on(tree, &child, &agent, writer.as_ref())?;
+            let edge = runs_on(&child, &agent, writer.as_ref());
 
             Ok((agent, edge))
         })

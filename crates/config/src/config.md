@@ -82,6 +82,10 @@ paths or listed short names, counted from the file writing them. An `agents`
 entry may also be `{profile, name}`: the profile it names, started under a name
 of this profile's own, which is all this profile's model is told, calls, and
 reads back. Another profile naming the same entry starts it by its own name.
+An entry may also name the model its child runs on: `{profile, name, model}`.
+Without one, a child with no `model` of its own runs on the model this profile
+runs on, the one exception: an inline model has no name to pass down. Such a
+child runs on its own `model`, else on `default`, and is refused without either.
 
 A profile may say `hidden: true`: it is left out of the listing, which is what
 `/profile` offers and what the only-listed-profile rule counts, while its name,

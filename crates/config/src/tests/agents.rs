@@ -564,9 +564,22 @@ fn an_inline_parent_model_adds_no_entry_for_a_child_with_its_own() {
 }
 
 #[test]
-fn a_model_less_child_of_an_inline_parent_is_refused() {
-    // Decision: an inline model cannot be named, so a child with none of its
-    // own cannot take it. It is refused, not given `default`.
+fn a_model_less_child_of_an_inline_parent_takes_default_as_it_would_alone() {
+    // The one exception: an inline model has no name to pass down, so the
+    // child resolves on its own, as it would with no parent at all.
+    let tree = written(&format!(
+        "models: {{m: {INLINE}}}\ndefault: {{profile: home, model: models/m}}\nprofiles:\n  home: {{model: {{id: inline-id, provider: {{endpoint: https://provider.invalid/x}}}}, agents: [helper]}}\n  helper: {{description: Takes the default's model.}}\n"
+    ));
+    let parent = parse(&tree, Some("home")).unwrap();
+    let child = parse(&tree, Some("helper")).unwrap();
+
+    assert_eq!(parent.profile.id, "inline-id");
+    assert_eq!(child.profile.id, "m");
+    assert!(!parent.profile.agent_models.contains_key("helper"));
+}
+
+#[test]
+fn a_model_less_child_of_an_inline_parent_with_no_default_names_no_model() {
     let tree = listed(
         "  home: {model: {id: m2, provider: {endpoint: https://provider.invalid/x}}, agents: [helper]}
   helper: {description: Names no model.}
@@ -575,7 +588,7 @@ fn a_model_less_child_of_an_inline_parent_is_refused() {
     let error = parse(&tree, Some("home")).err().unwrap();
 
     assert_eq!(error.name(), "InvalidConfig", "{error}");
-    assert!(error.report(false).contains("written inline"), "{error}");
+    assert!(error.report(false).contains("names no model"), "{error}");
 }
 
 #[test]
