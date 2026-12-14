@@ -917,7 +917,7 @@ fn closing() -> App {
         0,
     );
     press(&mut app, control('s'));
-    // The cursor opens on the session shown, `root`: one row up from `other`.
+    // The cursor opens on the session shown, `root`: one `Down` reaches `other`.
     press(&mut app, Key::new(Code::Down));
 
     app
