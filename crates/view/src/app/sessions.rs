@@ -359,10 +359,38 @@ impl App {
         }));
     }
 
-    /// The list of sessions, as a stage of the menu.
+    /// The list of sessions, as a stage of the menu. The cursor opens on the
+    /// session that is shown, and the branches that hold it open first, so
+    /// that it is among the rows the list shows. A session the list does not
+    /// hold leaves the list as it was.
     pub(super) fn sessions(&self) -> Stage {
+        let items = self.listing();
+        let shown = self.view.session.as_str();
+        let session_of = |item: &Item<Choice>| match &item.value {
+            Choice::Session(id) => Some(id.clone()),
+            _ => None,
+        };
+
+        let here = items
+            .iter()
+            .position(|item| session_of(item).as_deref() == Some(shown));
+        let ancestors: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                session_of(item).is_some_and(|id| shown.starts_with(&format!("{id}/")))
+            })
+            .map(|(place, _)| place)
+            .collect();
+
+        let mut menu = Menu::new("sessions", items);
+        if let Some(place) = here {
+            menu.opening(&ancestors);
+            menu.opens_on(place);
+        }
+
         Stage {
-            menu: Menu::new("sessions", self.listing()),
+            menu,
             kind: StageKind::Sessions,
         }
     }

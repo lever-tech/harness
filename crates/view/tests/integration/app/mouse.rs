@@ -307,9 +307,9 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
     );
     press(&mut app, control('s'));
     app.screen(0);
-    // The cursor opens at the foot, on the session this one already is;
-    // the wheel up steps it to the one above.
-    point(&mut app, MouseKind::WheelUp, 0, 0);
+    // The cursor opens on the session this one already is, at the top; the
+    // wheel down steps it to the one beneath.
+    point(&mut app, MouseKind::WheelDown, 0, 0);
     assert_eq!(app.focus(), Focus::Menu);
     assert_eq!(
         enter(&mut app),
