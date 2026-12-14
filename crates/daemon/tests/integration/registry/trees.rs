@@ -59,6 +59,7 @@ fn stop_reaches_grandchildren() {
         shells: Vec::new(),
         reply: reply.into(),
         model: None,
+        archived: false,
     });
     assert_eq!(made.try_recv().unwrap().unwrap(), other);
     stage.post(Post::Mail {

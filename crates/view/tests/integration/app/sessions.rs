@@ -458,6 +458,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
     let fork = Up::Fork {
         tag: 3,
         session: "root".into(),
+        archived: false,
     };
     assert_eq!(enter(&mut app), [Intent::Send(fork)]);
 
@@ -492,6 +493,7 @@ fn create(tag: u64, profile: &str) -> Intent {
         shells: Vec::new(),
         auto: false,
         model: None,
+        archived: false,
     })
 }
 

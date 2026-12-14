@@ -170,23 +170,6 @@ fn a_change_waits_no_longer_than_its_bound_when_no_answer_comes() {
 }
 
 #[test]
-fn a_listing_of_the_shelf_is_printed_once_and_not_followed() {
-    let words = args("sessions --archived --watch");
-    let invocation = parse(&words).unwrap();
-    let mut out = Vec::new();
-    let error = sessions::run(&invocation, &mut out).unwrap_err();
-
-    // Nothing of a session put away changes, so a watch of one is refused
-    // before any connection is opened.
-    assert!(
-        error.report(false).contains("--archived"),
-        "{}",
-        error.report(false)
-    );
-    assert!(out.is_empty());
-}
-
-#[test]
 fn a_model_named_for_one_run_is_the_word_the_owner_reads() {
     // The four commands that make or change a session take it, written as
     // the file writes the model or by the key it has there.

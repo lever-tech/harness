@@ -688,7 +688,7 @@ fn what_the_command_line_asks_for_is_done_in_the_session_it_opens() {
     let mut tty = Pty::command(root.path(), &owner.state, "attach", &asked, &[]);
 
     // The session is known by its name, and the prompt needed no key.
-    tty.shown("errand ─");
+    tty.shown("errand");
     tty.shown("said on the way in");
     tty.shown("finished");
 

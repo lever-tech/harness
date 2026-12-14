@@ -1548,8 +1548,7 @@ impl App {
                 }
             }
 
-            Down::Gone { sessions } => self.departed(&sessions, false, intents),
-            Down::Deleted { sessions } => self.departed(&sessions, true, intents),
+            Down::Deleted { sessions } => self.departed(&sessions, intents),
 
             // Only the delete asked for last, answered under its own tag, is
             // known to be finished. Another client's delete is not this

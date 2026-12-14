@@ -205,12 +205,12 @@ impl Coordinator {
         self.settle();
     }
 
-    pub(super) fn on_gone(&mut self, sessions: Vec<String>, how: &str) {
+    pub(super) fn on_deleted(&mut self, sessions: Vec<String>) {
         if !sessions.is_empty() {
             self.roster_dirty = true;
         }
         for id in &sessions {
-            self.departed(id, how);
+            self.departed(id, "was deleted");
         }
     }
 

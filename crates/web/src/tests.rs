@@ -1422,7 +1422,7 @@ fn a_row_that_is_not_in_the_list_is_no_session_to_follow() {
 fn a_session_that_leaves_the_list_is_no_longer_shown() {
     let mut page = page([]);
 
-    let answer = page.down(&Down::Gone {
+    let answer = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
 
@@ -1531,7 +1531,7 @@ fn a_watch_snapshot_that_forgets_the_prompt_session_keeps_its_text() {
 fn one_kept_prompt_waits_for_its_slot_and_loses_no_words() {
     let mut page = among(&["second", "third"]);
     page.act(json!({"type": "send", "session": SESSION, "text": "first words"}));
-    let answer = page.down(&Down::Gone {
+    let answer = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
     assert_eq!(answer["state"]["recovered"]["text"], "first words");
@@ -2543,8 +2543,8 @@ fn gone_and_deleted_on_background_hot_mirror_leaves_and_strands_pending() {
     page.act(json!({"type": "select", "session": "other"}));
     page.down(&head_of("other", 0));
 
-    // SESSION departs via Gone while "other" is selected.
-    let gone = page.down(&Down::Gone {
+    // SESSION is deleted while "other" is selected.
+    let gone = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
     assert_eq!(gone["state"]["selected"], "other", "selected stays intact");
@@ -5136,7 +5136,7 @@ fn a_session_that_leaves_takes_its_files_with_it() {
         .as_u64()
         .expect("a tag to upload under");
 
-    let gone = page.down(&Down::Gone {
+    let gone = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
     assert_eq!(notice_of(&gone), "not sent: the session is gone");
@@ -5164,7 +5164,7 @@ fn a_session_that_leaves_takes_its_files_with_it() {
     });
     assert_eq!(attached["state"]["attachments"][0]["name"], "shot.png");
 
-    let gone = page.down(&Down::Gone {
+    let gone = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
     assert_eq!(notice_of(&gone), "not sent: the session is gone");

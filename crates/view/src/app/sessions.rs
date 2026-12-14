@@ -209,28 +209,17 @@ impl App {
         ));
     }
 
-    /// Sessions left the list: put away, or deleted. When the one on
-    /// screen went, the person is where they were before it, or at the
-    /// first of the list, or in a new session when none is left.
-    pub(super) fn departed(
-        &mut self,
-        sessions: &[String],
-        deleted: bool,
-        intents: &mut Vec<Intent>,
-    ) {
+    /// Sessions were deleted: they leave the list. When the one on screen
+    /// went, the person is where they were before it, or at the first of
+    /// the list, or in a new session when none is left.
+    pub(super) fn departed(&mut self, sessions: &[String], intents: &mut Vec<Intent>) {
         // An agent goes with its session, which is the one to name, while
-        // its name is still known.
-        let told = sessions.iter().find(|id| !id.contains('/')).map(|id| {
-            let label = self.label(id);
-
-            // Leaving the list is all the owner said: what became of the
-            // files is its own word to give, under the tag it was asked by.
-            if deleted {
-                format!("{label} removed from the list")
-            } else {
-                format!("archived {label}: \"lh restore {id}\" brings it back")
-            }
-        });
+        // its name is still known. What became of the files is the owner's
+        // own word, under the tag it was asked by.
+        let told = sessions
+            .iter()
+            .find(|id| !id.contains('/'))
+            .map(|id| format!("{} removed from the list", self.label(id)));
 
         for session in sessions {
             self.briefs.remove(session);
@@ -344,6 +333,7 @@ impl App {
             shells: self.origin.shells.clone(),
             auto: self.origin.auto,
             model: None,
+            archived: false,
         }));
     }
 
@@ -356,6 +346,7 @@ impl App {
         intents.push(Intent::Send(Up::Fork {
             tag: self.tag,
             session: self.view.session.clone(),
+            archived: false,
         }));
     }
 

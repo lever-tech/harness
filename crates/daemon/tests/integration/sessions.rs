@@ -104,6 +104,7 @@ impl Running {
                 shells: Vec::new(),
                 reply: reply.into(),
                 model: None,
+                archived: false,
             })
             .unwrap();
         assert_eq!(made.recv_timeout(lh_testkit::HANG).unwrap().unwrap(), id);
@@ -197,6 +198,7 @@ impl Running {
                 shells,
                 reply: reply.into(),
                 model: None,
+                archived: false,
             })
             .unwrap();
         assert_eq!(
@@ -318,7 +320,7 @@ fn wait_completed(events: &Receiver<Event>) {
 
 /// Puts the session `id` away, or brings it back, as a person does, and says
 /// what came of it.
-fn shelf(running: &Running, id: &str, back: bool) -> lh_core::error::Result<()> {
+fn archive_as(running: &Running, id: &str, back: bool) -> lh_core::error::Result<()> {
     let (reply, done) = mpsc::channel();
     running
         .inbox
@@ -363,8 +365,8 @@ fn an_archive_asked_on_the_done_record_finds_the_session_at_rest() {
             brief.is_some_and(|brief| brief.phase.is_none()),
             "turn {turn}: the registry still says the session runs"
         );
-        assert_eq!(shelf(&running, "parent", false), Ok(()), "turn {turn}");
-        assert_eq!(shelf(&running, "parent", true), Ok(()), "turn {turn}");
+        assert_eq!(archive_as(&running, "parent", false), Ok(()), "turn {turn}");
+        assert_eq!(archive_as(&running, "parent", true), Ok(()), "turn {turn}");
 
         events = running.events("parent");
     }

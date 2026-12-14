@@ -199,6 +199,20 @@ pub fn list<'a>(
     briefs: impl IntoIterator<Item = &'a Brief>,
     near: Option<&str>,
 ) -> Vec<(usize, &'a Brief)> {
+    listed(briefs, near, false)
+}
+
+/// Every session `list` would give, put away ones included, in the same
+/// order: what `lh sessions` lists.
+pub fn all<'a>(briefs: impl IntoIterator<Item = &'a Brief>) -> Vec<(usize, &'a Brief)> {
+    listed(briefs, None, true)
+}
+
+fn listed<'a>(
+    briefs: impl IntoIterator<Item = &'a Brief>,
+    near: Option<&str>,
+    archived: bool,
+) -> Vec<(usize, &'a Brief)> {
     let briefs: Vec<&'a Brief> = briefs.into_iter().collect();
     let ranks = ranked(&briefs);
     let near = near.map(root);
@@ -206,8 +220,9 @@ pub fn list<'a>(
     let listed = briefs.into_iter().filter(|brief| {
         let quiet = ranks[brief.id.as_str()].0 == Attention::Idle;
         let shown = Some(root(&brief.id)) == near;
+        let put_away = brief.archived && !archived && !shown;
 
-        brief.saved && (!brief.archived || shown) && (brief.parent().is_none() || shown || !quiet)
+        brief.saved && !put_away && (brief.parent().is_none() || shown || !quiet)
     });
 
     ordered(&ranks, listed)
@@ -481,6 +496,26 @@ mod tests {
                 (0, "old")
             ]
         );
+    }
+
+    #[test]
+    fn all_lists_the_archived_sessions_too() {
+        let live = brief("live", 1);
+
+        let mut gone = brief("gone", 2);
+        gone.archived = true;
+
+        let mut asking = brief("gone/asking", 3);
+        asking.archived = true;
+        asking.phase = Some(Phase::Approval);
+
+        let briefs = [live, gone, asking];
+        let ids: Vec<String> = all(&briefs)
+            .into_iter()
+            .map(|(_, brief)| brief.id.clone())
+            .collect();
+
+        assert_eq!(ids, ["gone", "gone/asking", "live"]);
     }
 
     #[test]

@@ -320,7 +320,6 @@ impl Connection {
 
             // The journal has it already, and nothing else is to be done.
             Up::Did { .. } => {}
-            Up::Archived { tag } => self.archived(tag),
             Up::Recall { tag } => {
                 let prompts = self.house.journal.prompts();
 
@@ -342,8 +341,13 @@ impl Connection {
             Up::Archive { tag, session } => self.archive(tag, session, false),
             Up::Delete { tag, session } => self.delete(tag, session),
             Up::Restore { tag, session } => self.archive(tag, session, true),
-            Up::Fork { tag, session } => self.post(Post::Fork {
+            Up::Fork {
+                tag,
+                session,
+                archived,
+            } => self.post(Post::Fork {
                 id: session,
+                archived,
                 reply: self.answer(tag, move |session| Down::Created { tag, session }),
             }),
             Up::Create {
@@ -353,6 +357,7 @@ impl Connection {
                 shells,
                 model,
                 auto,
+                archived,
             } => self.post(Post::Create {
                 id: None,
                 tree: Some((auto, attended)),
@@ -360,6 +365,7 @@ impl Connection {
                 directory: Some(directory.into()),
                 shells,
                 model,
+                archived,
                 reply: self.answer(tag, move |session| Down::Created { tag, session }),
             }),
             Up::Profiles { tag } => {
@@ -836,15 +842,6 @@ impl Connection {
                 done,
             },
         );
-    }
-
-    /// Has the owner list the sessions put away beside the list, one message
-    /// each: what their logs say, with nothing of them running.
-    fn archived(&self, tag: u64) {
-        let output = self.output.clone();
-        let sink = Sink::new(move |down| output.send(down));
-
-        self.post(Post::Archived { tag, sink });
     }
 
     /// Asks for the session `id` to be put away, or brought `back`.

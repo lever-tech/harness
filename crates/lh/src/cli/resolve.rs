@@ -109,6 +109,7 @@ pub(super) fn create(
         shells: super::shells(invocation)?,
         model: invocation.get("model").map(str::to_owned),
         auto: invocation.has("auto"),
+        archived: false,
     };
 
     ask(

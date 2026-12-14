@@ -316,7 +316,7 @@ fn a_session_is_put_away_and_brought_back_from_the_command_line() {
     };
     let said = |output: &Output| String::from_utf8(output.stderr.clone()).unwrap();
 
-    // Whoever follows the list is told which row to drop.
+    // Whoever follows the list is told what changed: the session, marked.
     let mut command = crate::lh(root.path());
     command.args(["sessions", "--state-dir", "daemon", "--watch", "--json"]);
     let mut watch = Script::spawn(root.path(), &mut command, "watch", owner);
@@ -334,25 +334,30 @@ fn a_session_is_put_away_and_brought_back_from_the_command_line() {
     let away = lh(&["archive", "bet"]);
     lh_testkit::succeeded(&away);
     assert!(away.stdout.is_empty());
-    watch.until_text("{\"gone\":true,\"id\":\"beta0001\"}\n");
+    watch.until_text("\"id\":\"beta0001\",\"saved\":true");
+    watch.until_text("\"archived\":true");
 
+    // Put away is a marker: the session stays where it was, and is marked.
     let state = watch.owner.state.clone();
-    assert!(!state.join("sessions/beta0001").exists());
-    assert!(state.join("archive/beta0001/log.jsonl").is_file());
+    assert!(state.join("sessions/beta0001/archived").is_file());
+    assert!(state.join("sessions/beta0001/log.jsonl").is_file());
+    assert!(!state.join("archive").exists());
 
+    // The list keeps every session, the put away one marked.
     let listed = lh(&["sessions"]);
+    lh_testkit::succeeded(&listed);
     assert_eq!(
         String::from_utf8(listed.stdout).unwrap(),
-        "alpha001  idle  now\nalpha002  idle  now\n"
+        "alpha001  idle             now\nalpha002  idle             now\nbeta00    idle · archived  now\n"
     );
 
-    // The shelf says what is on it, one line a session by the list's own
-    // rules, and the list does not.
     let live = lh(&["sessions", "--json"]);
     lh_testkit::succeeded(&live);
     let live = String::from_utf8(live.stdout).unwrap();
-    assert!(!live.contains("beta0001"), "{live}");
+    assert!(live.contains("\"id\":\"beta0001\""), "{live}");
+    assert!(live.contains("\"archived\":true"), "{live}");
 
+    // --archived keeps only those put away, and is followed like any list.
     let shelf = lh(&["sessions", "--archived", "--json"]);
     lh_testkit::succeeded(&shelf);
     let shelf = String::from_utf8(shelf.stdout).unwrap();
@@ -363,19 +368,14 @@ fn a_session_is_put_away_and_brought_back_from_the_command_line() {
     lh_testkit::succeeded(&rows);
     assert_eq!(
         String::from_utf8(rows.stdout).unwrap(),
-        "beta00  idle  now\n"
+        "beta00  idle · archived  now\n"
     );
 
-    // Nothing of it changes, so nothing follows it.
-    let followed = lh(&["sessions", "--archived", "--watch"]);
-    assert_eq!(followed.status.code(), Some(2), "{}", said(&followed));
-    assert!(
-        said(&followed).contains("--archived"),
-        "{}",
-        said(&followed)
-    );
+    // Putting away what is put away already changes nothing and says so.
+    lh_testkit::succeeded(&lh(&["archive", "bet"]));
+    assert!(state.join("sessions/beta0001/archived").is_file());
 
-    // One put away has no name but its id.
+    // One put away has no name but its id, as every session has.
     let unknown = lh(&["restore", "bet"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(
@@ -385,10 +385,10 @@ fn a_session_is_put_away_and_brought_back_from_the_command_line() {
     );
 
     lh_testkit::succeeded(&lh(&["restore", "beta0001"]));
+    assert!(!state.join("sessions/beta0001/archived").exists());
     assert!(state.join("sessions/beta0001/log.jsonl").is_file());
-    assert!(!state.join("archive/beta0001").exists());
 
-    // Nothing is left on the shelf, so the listing of it says nothing.
+    // Nothing is put away now, so the listing of them says nothing.
     let shelf = lh(&["sessions", "--archived", "--json"]);
     lh_testkit::succeeded(&shelf);
     assert!(shelf.stdout.is_empty());
@@ -561,28 +561,46 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     assert!(said.contains("2 sessions stand so"), "{said}");
     assert_eq!(listed(root.path()).len(), 2, "nothing was deleted");
 
-    // Putting away what is unseen says what it did, and leaves the rest.
+    // Putting away what is unseen says what it did, and leaves the rest. A
+    // session put away stays in the list, marked, as it was.
     let archived = lh_at(root.path(), &["archive", "--unseen"]);
     lh_testkit::succeeded(&archived);
     assert_eq!(
         String::from_utf8(archived.stdout).unwrap(),
         format!("archived 1: {away}\n")
     );
-    assert_eq!(
-        listed(root.path()),
-        [tool_root.as_str()].as_slice(),
-        "the one nobody watched stays"
+    let mut kept_in_list = [away.clone(), tool_root.clone()];
+    kept_in_list.sort();
+    let mut now_listed = listed(root.path());
+    now_listed.sort();
+    assert_eq!(now_listed, kept_in_list, "put away is still listed");
+    let put_away = briefs(root.path());
+    assert!(
+        put_away
+            .iter()
+            .any(|brief| brief.id == away && brief.archived),
+        "the one put away is marked"
+    );
+    assert!(
+        put_away
+            .iter()
+            .any(|brief| brief.id == tool_root && !brief.archived),
+        "the one nobody watched is not"
     );
 
     // A turn that ended is marked seen once, and says so.
     let kept = daemon::create(&mut person, false);
     lh_testkit::succeeded(&run(root.path(), &kept));
 
+    // The put-away one is unseen too, and is marked with the rest: a put away
+    // session is still in the list the filter reads.
     let marked = lh_at(root.path(), &["sessions", "seen", "--unseen"]);
     lh_testkit::succeeded(&marked);
+    let mut both = [away.clone(), kept.clone()];
+    both.sort();
     assert_eq!(
         String::from_utf8(marked.stdout).unwrap(),
-        format!("seen 1: {kept}\n")
+        format!("seen 2: {} {}\n", both[0], both[1])
     );
 
     let again = lh_at(root.path(), &["sessions", "seen", "--unseen"]);
@@ -610,7 +628,8 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
         format!("archived 1: {tool_root}\n")
     );
 
-    let mut stays = [kept.clone(), busy.clone()];
+    // Put away sessions are still listed, so all four are.
+    let mut stays = [away.clone(), tool_root.clone(), kept.clone(), busy.clone()];
     stays.sort();
     let mut left = listed(root.path());
     left.sort();
@@ -620,8 +639,8 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     release.send(()).unwrap();
     daemon::brief(&mut tool, |brief| brief.id == busy && brief.phase.is_none());
 
-    // Everything, the shelf included: the two put away above come back for
-    // the moment it takes to delete them.
+    // Everything, put away ones included: a delete of what is put away is an
+    // ordinary delete.
     let deleted = lh_at(root.path(), &["delete", "--all", "--yes"]);
     lh_testkit::succeeded(&deleted);
     let mut all = [away.clone(), tool_root.clone(), kept.clone(), busy.clone()];
@@ -800,21 +819,22 @@ fn a_change_of_many_goes_on_past_a_refusal_and_names_what_it_left() {
     let provider = Peer::start(vec![]);
     let (root, mut owner, connection) = inventory(&provider, &["alpha001", "alpha002"]);
 
-    // One is put away, and then named again beside one that is still here.
+    // One is put away, and then named again beside one that is still here:
+    // putting away what is put away already is no refusal, and both are put
+    // away after it.
     lh_testkit::succeeded(&lh_at(root.path(), &["archive", "alpha001"]));
 
     let mixed = lh_at(root.path(), &["archive", "alpha001", "alpha002"]);
-    let said = String::from_utf8(mixed.stderr).unwrap();
-    assert_eq!(mixed.status.code(), Some(1));
-    assert!(said.contains("SessionArchived"), "{said}");
-    assert!(said.contains("not done: alpha001"), "{said}");
+    lh_testkit::succeeded(&mixed);
     assert_eq!(
         String::from_utf8(mixed.stdout).unwrap(),
-        "archived 1: alpha002\n"
+        "archived 2: alpha001 alpha002\n"
     );
 
-    // The one that refused is where it was, and the other is away.
-    assert!(listed(root.path()).is_empty());
+    // Both stay where they were, marked as put away.
+    let mut ids = listed(root.path());
+    ids.sort();
+    assert_eq!(ids, ["alpha001", "alpha002"]);
     let shelf = lh_at(root.path(), &["sessions", "--archived", "--json"]);
     lh_testkit::succeeded(&shelf);
     let shelf = String::from_utf8(shelf.stdout).unwrap();
@@ -884,38 +904,23 @@ fn a_session_is_deleted_with_its_agents_from_the_command_line() {
         said(&child)
     );
 
+    // A session put away is deleted as any other: the marker goes with it.
     lh_testkit::succeeded(&lh(&["archive", "alpha001"]));
-    let archived = lh(&["delete", "alpha001"]);
-    assert_eq!(archived.status.code(), Some(1));
-    assert!(
-        said(&archived).starts_with("lh: SessionNotDeleted: SessionArchived"),
-        "{}",
-        said(&archived)
-    );
-    assert!(state.join("archive/alpha001/log.jsonl").is_file());
+    assert!(state.join("sessions/alpha001/archived").is_file());
 
-    // Nor is one put away copied where it lies: the way back is to
-    // restore it, and then it is copied as any other.
-    let copied = lh(&["fork", "alpha001"]);
-    assert_eq!(copied.status.code(), Some(1));
-    assert!(
-        said(&copied).starts_with("lh: SessionNotForked: SessionArchived: restore it first"),
-        "{}",
-        said(&copied)
-    );
-    assert!(state.join("archive/alpha001/log.jsonl").is_file());
-    assert!(!state.join("sessions/alpha001").exists());
-
+    // Put away, it is still copied as any session is. Warm is not refused for
+    // being put away; this session has no turn to warm, so the command says
+    // NothingToWarm, and the warm success path is not reached here.
+    lh_testkit::succeeded(&lh(&["fork", "alpha001"]));
     let warmed = lh(&["warm", "alpha001"]);
-    assert_eq!(warmed.status.code(), Some(1));
     assert!(
-        said(&warmed).starts_with("lh: SessionNotWarmed: SessionArchived: restore it first"),
+        !said(&warmed).contains("SessionArchived"),
         "{}",
         said(&warmed)
     );
-
+    assert!(said(&warmed).contains("NothingToWarm"), "{}", said(&warmed));
     lh_testkit::succeeded(&lh(&["restore", "alpha001"]));
-    lh_testkit::succeeded(&lh(&["fork", "alpha001"]));
+    assert!(!state.join("sessions/alpha001/archived").exists());
 
     watch.lose();
     drop(connection);
@@ -1030,167 +1035,4 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
     // Invalid positional session IDs fail at parse time with exit 2.
     let bad = lh(&["fork", "../bad"]);
     assert_eq!(bad.status.code(), Some(2));
-}
-
-/// A session put on the shelf by hand: a directory of `mode` holding `log` as
-/// its log when given.
-fn shelf_entry(shelf: &Path, id: &str, log: Option<&str>, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let path = shelf.join(id);
-    fs::create_dir_all(&path).unwrap();
-    if let Some(log) = log {
-        let file = path.join("log.jsonl");
-        fs::write(&file, log).unwrap();
-        fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
-#[test]
-fn a_shelf_entry_the_listing_cannot_read_is_named_and_fails_the_command() {
-    let provider = Peer::start(vec![]);
-    let (root, mut owner, connection) = inventory(&provider, &["alpha001", "alpha002"]);
-    let lh = |words: &[&str]| {
-        let mut command = crate::lh(root.path());
-        command.args(words).args(["--state-dir", "daemon"]);
-
-        super::command::output(&mut command)
-    };
-    let said = |output: &Output| String::from_utf8(output.stderr.clone()).unwrap();
-
-    lh_testkit::succeeded(&lh(&["archive", "alpha001"]));
-
-    // Entries of the shelf whose logs lh cannot read, as a restore that
-    // half-finished or a person's own copy leaves them.
-    let shelf = owner.state.join("archive");
-    for (id, log, mode) in [
-        ("bad00001", Some("not a log at all\n"), 0o700),
-        ("blank001", Some(""), 0o700),
-        ("unsafe01", Some("not a log at all\n"), 0o755),
-    ] {
-        shelf_entry(&shelf, id, log, mode);
-    }
-
-    // What it can show is printed, what it cannot is named, and the command
-    // says it did not print the whole shelf.
-    let listed = lh(&["sessions", "--archived"]);
-    assert_eq!(listed.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8(listed.stdout.clone()).unwrap(),
-        "alpha0  idle  now\n"
-    );
-    let named = said(&listed);
-    for id in ["bad00001", "blank001", "unsafe01"] {
-        assert!(named.contains(id), "{named}");
-    }
-    assert!(named.contains("SessionUnreadable"), "{named}");
-
-    let json = lh(&["sessions", "--archived", "--json"]);
-    assert_eq!(json.status.code(), Some(1));
-    assert_eq!(said(&json), "");
-    let lines: Vec<String> = String::from_utf8(json.stdout)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    for line in &lines {
-        let line: serde_json::Value = serde_json::from_str(line).unwrap();
-        let unreadable = line["type"] == "unreadable";
-        let brief = line["type"].is_null() && line["id"] == "alpha001";
-
-        assert!(unreadable || brief, "{line}");
-        if unreadable {
-            assert_eq!(line["error"]["code"], "SessionUnreadable");
-        }
-    }
-    assert_eq!(
-        lines
-            .iter()
-            .filter(|line| line.contains("\"type\":\"unreadable\""))
-            .count(),
-        3,
-        "{lines:?}"
-    );
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
-    assert!(provider.finish().is_empty());
-}
-
-#[test]
-fn a_shelf_bigger_than_the_budget_names_its_share_and_counts_the_rest() {
-    let provider = Peer::start(vec![]);
-    let (root, mut owner, connection) = inventory(&provider, &["alpha001", "alpha002"]);
-    let lh = |words: &[&str]| {
-        let mut command = crate::lh(root.path());
-        command.args(words).args(["--state-dir", "daemon"]);
-
-        super::command::output(&mut command)
-    };
-    let said = |output: &Output| String::from_utf8(output.stderr.clone()).unwrap();
-
-    lh_testkit::succeeded(&lh(&["archive", "alpha001"]));
-
-    // More unreadable entries than a listing names: the bound is the budget,
-    // not the size of the shelf.
-    let shelf = owner.state.join("archive");
-    let over = 2;
-    let held = lh_daemon::registry::scan::UNREADABLE_LIMIT + over;
-    for number in 0..held {
-        shelf_entry(
-            &shelf,
-            &format!("bad{number:05}"),
-            Some("not a log at all\n"),
-            0o700,
-        );
-    }
-
-    let listed = lh(&["sessions", "--archived"]);
-    assert_eq!(listed.status.code(), Some(1));
-    // What it can show is still printed, and the ones beyond the budget are
-    // said as a count rather than dropped in silence.
-    assert_eq!(
-        String::from_utf8(listed.stdout.clone()).unwrap(),
-        "alpha0  idle  now\n"
-    );
-    let named = said(&listed);
-    assert_eq!(
-        named.matches("lh: SessionUnreadable: bad").count(),
-        lh_daemon::registry::scan::UNREADABLE_LIMIT,
-        "{named}"
-    );
-    assert!(
-        named.contains(&format!("{over} more could not be named")),
-        "{named}"
-    );
-
-    let json = lh(&["sessions", "--archived", "--json"]);
-    assert_eq!(json.status.code(), Some(1));
-    assert_eq!(said(&json), "");
-    let lines: Vec<String> = String::from_utf8(json.stdout)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        lines.len(),
-        lh_daemon::registry::scan::UNREADABLE_LIMIT + 1 + 1,
-        "{lines:?}"
-    );
-    let counted: Vec<serde_json::Value> = lines
-        .iter()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .filter(|line: &serde_json::Value| line["type"] == "unnamed")
-        .collect();
-
-    assert_eq!(
-        counted,
-        [serde_json::json!({"type": "unnamed", "count": over})]
-    );
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
-    assert!(provider.finish().is_empty());
 }

@@ -3,7 +3,7 @@ use super::{Invocation, config_path};
 use lh_core::error::{Error, Result};
 use lh_daemon::{
     journal::Journal,
-    registry::{Post, Registry, scan},
+    registry::{Post, Registry, archive, scan},
     sessions::{Host, LIVE_BUDGET},
     socket::Server,
 };
@@ -118,6 +118,20 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     server.set_config(config.display().to_string());
     let sessions = state.join("sessions");
     file::create_dir(&sessions)?;
+    let moved = archive::migrate(&state.join("archive"), &sessions);
+    for (id, why) in &moved.left {
+        writeln!(std::io::stderr(), "archive {id}: left in archive/: {why}")?;
+    }
+    if moved.capped {
+        writeln!(
+            std::io::stderr(),
+            "archive: more than {} entries; the rest wait for the next start",
+            archive::MIGRATE_LIMIT
+        )?;
+    }
+    if let Some(why) = &moved.failed {
+        writeln!(std::io::stderr(), "archive: not removed: {why}")?;
+    }
     let host = Host::new(&config, clock.clone());
     let (registry, mailbox) = Registry::new(sessions.clone(), host, LIVE_BUDGET);
     let inbox = registry.inbox();

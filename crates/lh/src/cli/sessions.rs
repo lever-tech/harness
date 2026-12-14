@@ -10,7 +10,7 @@ use lh_daemon::client::{self, Connection};
 use lh_front::{line::safe, width::columns};
 use lh_host::{clock::Clock, output, session::id};
 use lh_session::{
-    protocol::{Down, Up, WireError},
+    protocol::{Down, Up},
     record::Seq,
     roster::{self, Attention, Brief},
 };
@@ -145,7 +145,11 @@ impl Change {
             Self::Archive => Up::Archive { tag, session },
             Self::Delete => Up::Delete { tag, session },
             Self::Restore => Up::Restore { tag, session },
-            Self::Fork => Up::Fork { tag, session },
+            Self::Fork => Up::Fork {
+                tag,
+                session,
+                archived: false,
+            },
             Self::Warm => Up::Warm { tag, session },
         }
     }
@@ -389,33 +393,7 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
     let taking = Taking::read(invocation)?;
     let picked = matches!(taking, Taking::Filter(_));
     let mut connection = connect(invocation)?;
-    let mut ids = taken(&mut connection, taking)?;
-    let mut put_away: Vec<String> = Vec::new();
-
-    // A session put away is out of the list, and `delete` is the one command
-    // that takes it from there: a filter reaches the shelf too.
-    if let (Change::Delete, Taking::Filter(filter)) = (how, taking) {
-        let shelf = shelf(&mut connection)?;
-
-        // A sweep that cannot see every session on the shelf does not start:
-        // the one it cannot read may be the one the filter picks.
-        if !shelf.unreadable.is_empty() || shelf.unnamed > 0 {
-            unreadable(&shelf)?;
-            let left = shelf.unreadable.len() as u64 + shelf.unnamed;
-            let why = format!("{left} sessions put away could not be read: nothing was deleted");
-
-            return Err(Error::new("SessionsNotListed").with(Fact::Reason(why)));
-        }
-
-        put_away = (shelf.briefs.values())
-            .filter(|brief| brief.parent().is_none() && filter.takes(brief))
-            .map(|brief| brief.id.clone())
-            .collect();
-
-        ids.extend(put_away.iter().cloned());
-        ids.sort();
-        ids.dedup();
-    }
+    let ids = taken(&mut connection, taking)?;
 
     // A filter deletes every session it picks, so it is said with --yes, and
     // a refusal says how many it would take. One named outright is explicit
@@ -435,17 +413,7 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
     let mut first = None;
 
     for session in &ids {
-        let from_shelf = put_away.iter().any(|id| id == session);
-
-        // The owner deletes what is in the list: one put away comes back for
-        // the moment it takes to delete it.
-        let changed = match from_shelf {
-            true => apply_on(&mut connection, Change::Restore, session)
-                .and_then(|_| apply_on(&mut connection, how, session)),
-            false => apply_on(&mut connection, how, session),
-        };
-
-        match changed {
+        match apply_on(&mut connection, how, session) {
             Ok(_) => done.push(session),
             Err(error) => {
                 undone.push(session);
@@ -535,11 +503,10 @@ pub(super) fn changed(
     answer.map_err(|error| resolve::slow(error, &what, limit))
 }
 
-/// The id the owner knows `text` by. `restore` names a session no list holds
-/// and takes the word as written. So does every other command when the word is
-/// a whole root id the list does not hold: a session put away has no short
-/// name, and the owner says whether it is `SessionArchived` — with the way
-/// back — or unknown.
+/// The id the owner knows `text` by. `restore` takes the word as written, so
+/// it works on a root id the list does not hold. Every other command does the
+/// same for a whole root id the list does not hold, and the owner says whether
+/// it knows the session at all.
 fn named(connection: &mut Connection, how: Change, text: &str) -> Result<String> {
     if let Change::Restore = how {
         return Ok(text.to_owned());
@@ -558,19 +525,9 @@ fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
     super::connect(invocation, false, None)
 }
 
-/// `lh sessions`: the owner's list once, or followed with `--watch`, and
-/// with `--archived`, the sessions put away instead of those running.
+/// `lh sessions`: the owner's list once, or followed with `--watch`. Every
+/// session is listed, put away ones marked; `--archived` keeps only those.
 fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    if invocation.has("archived") {
-        if invocation.has("watch") {
-            return Err(super::invalid(
-                "--archived cannot be watched: nothing of a session put away changes",
-                None,
-            ));
-        }
-        return archived(invocation, out);
-    }
-
     let mut connection = connect(invocation)?;
     // Keeps one current brief per id; updates never accumulate a history.
     let mut briefs: BTreeMap<_, _> = resolve::watch(&mut connection)?
@@ -579,7 +536,8 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         .collect();
     let clock = Clock::from_env();
     let json = invocation.has("json");
-    print(out, &briefs, None, json, clock.wall_ms())?;
+    let only = Only::read(invocation);
+    print(out, &briefs, None, json, only, clock.wall_ms())?;
 
     if !invocation.has("watch") {
         return Ok(0);
@@ -595,21 +553,20 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                 for brief in changed {
                     let id = brief.id.clone();
                     briefs.insert(id.clone(), brief);
-                    print(out, &briefs, Some(&briefs[&id]), json, clock.wall_ms())?;
+                    print(
+                        out,
+                        &briefs,
+                        Some(&briefs[&id]),
+                        json,
+                        only,
+                        clock.wall_ms(),
+                    )?;
                 }
-            }
-
-            Down::Gone { sessions } => {
-                for id in sessions {
-                    left(out, &briefs, &id, false, json)?;
-                    briefs.remove(&id);
-                }
-                out.flush()?;
             }
 
             Down::Deleted { sessions } => {
                 for id in sessions {
-                    left(out, &briefs, &id, true, json)?;
+                    left(out, &briefs, &id, json)?;
                     briefs.remove(&id);
                 }
                 out.flush()?;
@@ -620,133 +577,42 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     }
 }
 
-/// What the owner has put away: the sessions it read, the ones it could not,
-/// and how many more it could not name.
-struct Shelf {
-    briefs: BTreeMap<String, Brief>,
-    unreadable: Vec<(String, WireError)>,
-    unnamed: u64,
-}
-
-/// Asks the owner what it has put away. Nothing of a session on the shelf
-/// runs, so the owner reads its log and says what the log says.
-fn shelf(connection: &mut Connection) -> Result<Shelf> {
-    let mut shelf = Shelf {
-        briefs: BTreeMap::new(),
-        unreadable: Vec::new(),
-        unnamed: 0,
-    };
-    let mut keep = |down: &Down| {
-        match down {
-            Down::Archived { brief, .. } => {
-                shelf.briefs.insert(brief.id.clone(), brief.clone());
-            }
-            Down::Unreadable { id, error, .. } => {
-                shelf.unreadable.push((id.clone(), error.clone()));
-            }
-            Down::Unnamed { count, .. } => shelf.unnamed = *count,
-            _ => {}
-        }
-        Ok(())
-    };
-
-    resolve::ask(
-        connection,
-        &Up::Archived { tag: ASKED },
-        Some(SLOW),
-        &mut keep,
-        |down| match down {
-            Down::Done { tag: ASKED } => Some(Ok(())),
-
-            Down::Failed { tag: ASKED, error } => {
-                Some(Err(Error::new("SessionsNotListed")
-                    .with(Fact::Told(error.display_detail().to_owned()))))
-            }
-
-            _ => None,
-        },
-    )
-    .map_err(|error| resolve::slow(error, "the listing of the archive", SLOW))?;
-
-    Ok(shelf)
-}
-
-/// Names the sessions on the shelf the owner could not read, and why, so that
-/// nothing is dropped without a word.
-fn unreadable(shelf: &Shelf) -> Result<()> {
-    for (id, error) in &shelf.unreadable {
-        let why = error.display_detail();
-
-        writeln!(std::io::stderr(), "lh: {}: {id}: {why}", error.code)?;
-    }
-    if shelf.unnamed > 0 {
-        writeln!(
-            std::io::stderr(),
-            "lh: SessionUnreadable: {} more could not be named",
-            shelf.unnamed
-        )?;
-    }
-
-    Ok(())
-}
-
-/// `--archived`: the sessions put away, each printed once by the list's own
-/// rules. Nothing of them runs, so the owner reads their logs, and what only a
-/// running configuration gives — the context window a summary fills — is not
-/// there to print.
-fn archived(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let mut connection = connect(invocation)?;
-    let shelf = shelf(&mut connection)?;
-    let json = invocation.has("json");
-
-    print(out, &shelf.briefs, None, json, Clock::from_env().wall_ms())?;
-
-    // Nothing on the shelf is dropped without a word: each one the owner could
-    // not read is named, and the command says it did not print the whole shelf.
+/// Says that the session `id` was deleted: whoever follows the list keeps
+/// one row a session, and this is the row to drop.
+fn left(out: &mut dyn Write, briefs: &BTreeMap<String, Brief>, id: &str, json: bool) -> Result<()> {
     if json {
-        for (id, error) in &shelf.unreadable {
-            output::json(
-                out,
-                &json!({"type": "unreadable", "id": id, "error": error}),
-            )?;
-        }
-        if shelf.unnamed > 0 {
-            output::json(out, &json!({"type": "unnamed", "count": shelf.unnamed}))?;
-        }
-    } else {
-        unreadable(&shelf)?;
-    }
-
-    if shelf.unreadable.is_empty() && shelf.unnamed == 0 {
-        return Ok(0);
-    }
-
-    Ok(1)
-}
-
-/// Says that the session `id` left the list: whoever follows the list
-/// keeps one row a session, and this is the row to drop.
-fn left(
-    out: &mut dyn Write,
-    briefs: &BTreeMap<String, Brief>,
-    id: &str,
-    deleted: bool,
-    json: bool,
-) -> Result<()> {
-    if json {
-        if deleted {
-            return output::json(out, &json!({"id": id, "gone": true, "deleted": true}));
-        }
-        return output::json(out, &json!({"id": id, "gone": true}));
+        return output::json(out, &json!({"id": id, "gone": true, "deleted": true}));
     }
 
     let depth = id.matches('/').count();
     let name = lh_view::roster::label(briefs, id);
 
-    let how = if deleted { "deleted" } else { "archived" };
-
-    writeln!(out, "{}{}  {how}", "  ".repeat(depth), safe(&name))?;
+    writeln!(out, "{}{}  deleted", "  ".repeat(depth), safe(&name))?;
     Ok(())
+}
+
+/// Which sessions `lh sessions` prints: every one, or only those put away.
+#[derive(Clone, Copy)]
+enum Only {
+    Every,
+    Archived,
+}
+
+impl Only {
+    fn read(invocation: &Invocation<'_>) -> Self {
+        match invocation.has("archived") {
+            true => Self::Archived,
+            false => Self::Every,
+        }
+    }
+
+    /// Whether `brief` is printed.
+    fn takes(self, brief: &Brief) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Archived => brief.archived,
+        }
+    }
 }
 
 /// Prints shared rows, padding by display columns rather than UTF-8 bytes.
@@ -755,6 +621,7 @@ fn print(
     briefs: &BTreeMap<String, Brief>,
     changed: Option<&Brief>,
     json: bool,
+    only: Only,
     now: u64,
 ) -> Result<()> {
     // A session nothing was sent to is not in the list until its first
@@ -766,20 +633,26 @@ fn print(
     if json {
         let listed = match changed {
             Some(brief) => vec![brief],
-            None => roster::list(briefs.values(), None)
+            None => roster::all(briefs.values())
                 .into_iter()
                 .map(|(_, brief)| brief)
                 .collect(),
         };
-        for brief in listed {
+        for brief in listed.into_iter().filter(|brief| only.takes(brief)) {
             output::json(out, brief)?;
         }
         return Ok(());
     }
 
     let rows = match changed {
-        Some(brief) => vec![lh_view::roster::row(briefs, brief, None, now, None)],
-        None => lh_view::roster::rows(briefs, None, now, None),
+        Some(brief) if only.takes(brief) => {
+            vec![lh_view::roster::row(briefs, brief, None, now, None)]
+        }
+        Some(_) => Vec::new(),
+        None => lh_view::roster::all_rows(briefs, now, None)
+            .into_iter()
+            .filter(|row| only.takes(&briefs[&row.id]))
+            .collect(),
     };
 
     let name = rows

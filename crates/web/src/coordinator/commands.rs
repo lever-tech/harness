@@ -369,7 +369,11 @@ impl Coordinator {
                     self.tell_problem("a session is already being made");
                     return;
                 }
-                self.creating = self.tagged("forked", |tag| Up::Fork { tag, session });
+                self.creating = self.tagged("forked", |tag| Up::Fork {
+                    tag,
+                    session,
+                    archived: false,
+                });
             }
             (Action::Before, _) => self.before(),
             (Action::Archive { .. }, _) => {

@@ -41,6 +41,19 @@ pub fn rows(
         .collect()
 }
 
+/// The rows of every session, put away ones included, in the order of
+/// `roster::all`: what `lh sessions` prints.
+pub fn all_rows(
+    briefs: &BTreeMap<String, Brief>,
+    now_unix_ms: u64,
+    profiles: Option<usize>,
+) -> Vec<Row> {
+    roster::all(briefs.values())
+        .into_iter()
+        .map(|(_, brief)| row(briefs, brief, None, now_unix_ms, profiles))
+        .collect()
+}
+
 /// The whole tree at `now_unix_ms`, in the order of `roster::tree`: every
 /// saved session, each with how far beneath its root it stands and the
 /// name it is called. Where a list sets a name in by that depth is the
@@ -99,6 +112,7 @@ fn worded(
         here,
         Some(state(brief)),
         unseen.then_some("unseen"),
+        brief.archived.then_some("archived"),
         profile,
     ]
     .into_iter()

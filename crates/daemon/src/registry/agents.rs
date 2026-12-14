@@ -571,11 +571,7 @@ impl<H: Host> Registry<H> {
         let mut cold = Vec::new();
         for name in names {
             let id = child(parent, name);
-            if self.known.contains_key(&id)
-                || self.live.contains_key(&id)
-                || self.is_away(&id)
-                || !id::valid_id(&id)
-            {
+            if self.known.contains_key(&id) || self.live.contains_key(&id) || !id::valid_id(&id) {
                 continue;
             }
             let dir = agents_dir.get_or_insert_with(|| {
@@ -649,7 +645,7 @@ impl<H: Host> Registry<H> {
                 reply(Err(Error::new(Error::CANCELLED).report(false)), Ack::noop());
                 return;
             }
-            if self.known.contains_key(&id) || self.live.contains_key(&id) || self.is_away(&id) {
+            if self.known.contains_key(&id) || self.live.contains_key(&id) {
                 continue;
             }
             match result {

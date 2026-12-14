@@ -5,7 +5,7 @@
 //! one it was given to keeps it. It is made beside the sessions and moved
 //! among them whole, so nothing ever finds half of one; and as a filesystem
 //! job off the registry thread, so a long copy holds nobody's mail.
-use super::{Host, Post, Registry, beside, scan};
+use super::{Host, Post, Registry, archive, beside, scan};
 use crate::actor::{Mail, Sink};
 use lh_core::error::Result;
 use lh_host::{
@@ -20,7 +20,7 @@ impl<H: Host> Registry<H> {
     /// Copies the session `id`, with all beneath it, as it is now: see
     /// `copy`. The reply is the copy's id, after its brief went to the
     /// lists.
-    pub(super) fn fork(&mut self, id: &str, mut reply: Sink<Result<String>>) {
+    pub(super) fn fork(&mut self, id: &str, archived: bool, mut reply: Sink<Result<String>>) {
         let named = (|| -> Result<_> {
             let from = self.placed(id)?;
             let new = id::new_id()?;
@@ -38,7 +38,7 @@ impl<H: Host> Registry<H> {
 
         let (root, inbox) = (self.root.clone(), self.inbox.clone());
         let _ = slot.send(Box::new(move |cancel| {
-            let made = copied(&root, &from, &new, &inbox, cancel);
+            let made = copied(&root, &from, &new, archived, &inbox, cancel);
             super::respond(&inbox, move || {
                 let _ = reply.send(made.map(|()| new));
             });
@@ -47,17 +47,21 @@ impl<H: Host> Registry<H> {
 }
 
 /// Copies the directory `from` as the session `new` under `root`, reads
-/// it for the lists, and has it lose the name it was copied with.
+/// it for the lists, and has it lose the name it was copied with. The copy
+/// is put away when `archived`, and otherwise is not, whatever `from` was:
+/// the marker is set or removed before it is moved among the sessions.
 pub(super) fn copied(
     root: &Path,
     from: &Path,
     new: &str,
+    archived: bool,
     inbox: &Sender<Post>,
     cancel: &Flag,
 ) -> Result<()> {
     let part = beside::fork(root, new);
-    let made =
-        copy::copy(from, &part, cancel).and_then(|()| file::move_dir(&part, &root.join(new)));
+    let made = copy::copy(from, &part, cancel)
+        .and_then(|()| set_marker(&part, archived))
+        .and_then(|()| file::move_dir(&part, &root.join(new)));
 
     if let Err(error) = made {
         let _ = beside::remove(&part);
@@ -69,6 +73,17 @@ pub(super) fn copied(
     unname(new, inbox);
 
     Ok(())
+}
+
+/// Sets the marker of the copy at `home` to `archived`, so the copy is
+/// put away or not as the person asked, not as what it was copied from.
+fn set_marker(home: &Path, archived: bool) -> Result<()> {
+    let marker = home.join(archive::MARKER);
+    if archived {
+        file::mark(&marker)
+    } else {
+        file::unmark(&marker)
+    }
 }
 
 /// Tells the session `id` that it has no name, as a person would: its own
