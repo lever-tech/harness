@@ -1,11 +1,12 @@
 //! What a press on the screen begins: a click, or a drag that selects.
 //!
 //! A press arms; nothing happens until the button comes up. A release where
-//! it went down is a click, and a click on the head of a block that folds
-//! folds it — once, because the press folded nothing of its own — while a
-//! click on the draft's border goes where its badge says. A release anywhere
-//! else copies what the drag crossed, which is why the fold waits: a drag
-//! that begins on a head row selects from it instead.
+//! it went down, with the pointer never moved off that cell and the press its
+//! first click, is a click: a click on the head of a block that folds folds
+//! it — once, because the press folded nothing of its own — and a click on the
+//! draft's badge goes where the badge says. Any other release copies what the
+//! drag crossed, badge or not, which is why the fold waits: a drag that begins
+//! on a head row selects from it instead.
 //!
 //! A selection is anchored to text, never to the screen (see [`selection`]),
 //! so a streamed delta, a rewrap or an auto-scrolled page under the pointer
@@ -46,10 +47,10 @@ pub(super) enum Target {
     /// and a drag from it selects nothing.
     Block { key: page::Key, head: bool },
     /// The draft's left badge: a click goes to the named row, or lists the
-    /// sessions where it names none. Which control it is, and how wide the
-    /// badge was, are read where the press lands, so a border that redraws
-    /// under the button still acts on the badge that was pressed.
-    Badge { of: Badge, width: usize },
+    /// sessions where it names none. Which control it is is read where the
+    /// press lands, so a border that redraws under the button still acts on
+    /// the badge that was pressed.
+    Badge { of: Badge },
     /// A row a click does nothing on: a fact under the history, the draft's
     /// own rows, the border past its badge.
     Nothing,
@@ -59,8 +60,7 @@ pub(super) enum Target {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Press {
     pub target: Target,
-    /// The surface cell it went down on: a second click counts only here, and
-    /// a release inside the badge counts while it is still inside it.
+    /// The surface cell it went down on: a second click counts only here.
     pub cell: (usize, usize),
     pub at: u64,
     /// How many clicks this one is, from one. A fourth begins again.
@@ -229,7 +229,6 @@ impl App {
                         Some(parent) => Badge::Parent(parent),
                         None => Badge::Sessions,
                     },
-                    width: self.badge,
                 },
                 false => Target::Nothing,
             };
@@ -342,13 +341,14 @@ impl App {
         let moved = self.pointer.drag.is_some_and(|drag| drag.moved);
         self.pointer.due = None;
 
-        // A press on the border's badge that comes up in the cells it was
-        // pressed in is still its click, however far into them the pointer
-        // drifted: the control was resolved where the button went down, so a
-        // border redrawn under it still opens the row the badge named. A
-        // drag that leaves the badge's cells selects instead.
-        if let Target::Badge { of: badge, width } = &press.target
-            && (!moved || row == press.cell.1 && column < *width)
+        // A press on the border's badge is its click only if the pointer never
+        // moved and the press is a single click. The control was resolved
+        // where the button went down, so a border redrawn under it still opens
+        // the row the badge named. Any movement, even back inside the badge,
+        // and a double or triple click, select and copy instead.
+        if let Target::Badge { of: badge } = &press.target
+            && !moved
+            && press.count == 1
         {
             self.pointer.drag = None;
             match badge {

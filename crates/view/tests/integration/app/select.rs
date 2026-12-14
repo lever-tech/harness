@@ -1261,7 +1261,7 @@ fn a_drag_over_the_open_review_copies_its_rows() {
 }
 
 #[test]
-fn a_slide_within_the_badge_is_still_its_click() {
+fn a_slide_within_the_badge_copies_and_opens_no_menu() {
     let mut app = App::new(
         "top/middle/leaf".into(),
         ME.into(),
@@ -1273,24 +1273,22 @@ fn a_slide_within_the_badge_is_still_its_click() {
     .unwrap();
     let border = only(&mut app, "… › middle › leaf").1;
 
-    // Eight columns of drift under the button, inside the badge it went down
-    // in: a control's press with a hand that is not quite still.
+    // Eight columns of drift under the button, even inside the badge it went
+    // down in: the pointer moved, so what it crossed is copied, not named.
     down(&mut app, (6, border), 0);
     moved(&mut app, (14, border), 0);
     let up = up(&mut app, (14, border), 0);
 
-    assert!(
-        up.contains(&Intent::Send(Up::Subscribe {
-            session: "top/middle".into(),
-            after: None,
-        })),
-        "{up:?}"
-    );
-    assert!(copy_of(up).is_none(), "a click copies nothing");
+    let subscribed = up
+        .iter()
+        .any(|intent| matches!(intent, Intent::Send(Up::Subscribe { .. })));
+    assert!(!subscribed, "{up:?}");
+    assert_eq!(copy_of(up).as_deref(), Some("middle ›"));
+    assert_eq!(app.focus(), Focus::Composer, "no menu was opened");
 }
 
 #[test]
-fn a_drag_away_from_the_badge_and_back_is_still_its_click() {
+fn a_drag_away_from_the_badge_and_back_copies_and_opens_no_menu() {
     let mut app = App::new(
         "top/middle/leaf".into(),
         ME.into(),
@@ -1302,21 +1300,20 @@ fn a_drag_away_from_the_badge_and_back_is_still_its_click() {
     .unwrap();
     let border = only(&mut app, "… › middle › leaf").1;
 
-    // Out of the badge and back into it before the button comes up: the
-    // control it went down in is still the one it acts on.
+    // Out of the badge and back into it before the button comes up, on a
+    // column past where it went down: the pointer moved, so the drag copies
+    // the word it crossed and opens no menu.
     down(&mut app, (6, border), 0);
     moved(&mut app, (40, border), 0);
-    moved(&mut app, (6, border), 0);
-    let up = up(&mut app, (6, border), 0);
+    moved(&mut app, (12, border), 0);
+    let up = up(&mut app, (12, border), 0);
 
-    assert!(
-        up.contains(&Intent::Send(Up::Subscribe {
-            session: "top/middle".into(),
-            after: None,
-        })),
-        "{up:?}"
-    );
-    assert!(copy_of(up).is_none(), "a click copies nothing");
+    let subscribed = up
+        .iter()
+        .any(|intent| matches!(intent, Intent::Send(Up::Subscribe { .. })));
+    assert!(!subscribed, "{up:?}");
+    assert_eq!(copy_of(up).as_deref(), Some("middle"));
+    assert_eq!(app.focus(), Focus::Composer, "no menu was opened");
 }
 
 #[test]
