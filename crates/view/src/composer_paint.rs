@@ -91,6 +91,24 @@ pub(crate) fn left_room(width: usize, right: &Line) -> usize {
     width.saturating_sub(right_width + usize::from(right_width > 0))
 }
 
+/// What a left says cut to `room` columns: its head and a mark where it is
+/// cut. Cut down to a letter or two it says nothing, and the rule has its
+/// place.
+fn cut(line: Line, room: usize) -> Line {
+    if columns(&line.text()) <= room {
+        return line;
+    }
+
+    let head = line.clip(room.saturating_sub(1));
+    let mut letters = head.text();
+    letters.retain(char::is_alphanumeric);
+
+    match columns(&letters) >= KEPT {
+        true => head.and(Style::Muted, "…".into()),
+        false => Line::default(),
+    }
+}
+
 /// What the draft's border says of the rows it keeps out of sight, above
 /// and below: what was lost, and nothing where all of them show. The count
 /// stands against the fill that frames it, and each number against its mark.
@@ -114,21 +132,7 @@ fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Li
     let right = right.clone().clip(width);
     let right_width = columns(&right.text());
     let room = left_room(width, &right);
-    let mut left = left.clone();
-
-    if columns(&left.text()) > room {
-        left = left.clip(room.saturating_sub(1));
-
-        // Cut down to a letter or two, it says nothing: the rule has its
-        // place.
-        let mut letters = left.text();
-        letters.retain(char::is_alphanumeric);
-
-        left = match columns(&letters) >= KEPT {
-            true => left.and(Style::Muted, "…".into()),
-            false => Line::default(),
-        };
-    }
+    let mut left = cut(left.clone(), room);
 
     let badge = columns(&left.text());
     let gap = width.saturating_sub(badge + right_width);
