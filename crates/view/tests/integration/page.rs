@@ -56,7 +56,7 @@ fn zoomed(mirror: &Mirror, zoom: Zoom) -> Vec<String> {
 }
 
 #[test]
-fn a_lone_call_stands_for_itself_and_several_are_a_list() {
+fn a_lone_call_is_a_list_of_one_and_so_are_several() {
     let mut mirror = mirror(vec![
         started(1),
         user("go"),
@@ -73,7 +73,8 @@ fn a_lone_call_stands_for_itself_and_several_are_a_list() {
         outline(&mirror),
         [
             "plain: prompt",
-            "leaf: call 0 of 2",
+            "group: work",
+            "  leaf: call 0 of 2",
             "plain: text",
             "group: work",
             "  leaf: call 0 of 5",
@@ -82,8 +83,10 @@ fn a_lone_call_stands_for_itself_and_several_are_a_list() {
         ]
     );
 
-    // A block's stamp moves when its lines would: here, the call's result.
-    let stamp = |mirror: &Mirror| page::blocks(mirror, Zoom::Steps)[3].stamp;
+    // A block's stamp moves when its lines would: here, the call's result,
+    // which lands in the list that holds the call, found by its key.
+    let list = node(5, Part::Work(1));
+    let stamp = |mirror: &Mirror| stamp_at(mirror, list, 0);
     let before = stamp(&mirror);
 
     let result: Record = serde_json::from_value(result("d")).unwrap();
@@ -183,13 +186,15 @@ fn every_message_stands_in_the_story_and_the_rest_is_one_closed_list_each() {
             "  leaf: call 0 of 3",
             "  leaf: call 1 of 3",
             "plain: text",
-            "leaf: call 0 of 7",
+            "group closed: work",
+            "  leaf: call 0 of 7",
             "plain: text",
             "leaf: footer",
             // A turn that still runs has said what it said: each message of
             // its is a message here too.
             "plain: prompt",
-            "leaf: call 0 of 13",
+            "group closed: work",
+            "  leaf: call 0 of 13",
             "plain: text",
         ]
     );
@@ -220,7 +225,8 @@ fn a_turn_stopped_short_keeps_every_message_it_showed() {
         [
             "plain: prompt",
             "plain: text",
-            "leaf: call 0 of 3",
+            "group closed: work",
+            "  leaf: call 0 of 3",
             "plain: text",
             "group closed: work",
             "  leaf: call 0 of 6",
@@ -235,7 +241,8 @@ fn a_turn_stopped_short_keeps_every_message_it_showed() {
         [
             "plain: prompt",
             "plain: text",
-            "leaf: call 0 of 3",
+            "group: work",
+            "  leaf: call 0 of 3",
             "plain: text",
             "group: work",
             "  leaf: call 0 of 6",
@@ -245,8 +252,102 @@ fn a_turn_stopped_short_keeps_every_message_it_showed() {
     );
 }
 
+/// A lone call of a turn is a group like any other, with its head `1 call`:
+/// closed in the Story, and opened by the Steps, where its leaf shows.
 #[test]
-fn in_the_story_one_thing_done_stands_for_itself() {
+fn a_recorded_lone_call_is_a_group_of_one_that_folds() {
+    let mirror = mirror(vec![
+        started(1),
+        user("go"),
+        calls(&["a"]),
+        tool_result(json!({"status": "exited", "exit_code": 0})),
+        answer("done"),
+        done(1),
+    ]);
+
+    assert_eq!(
+        zoomed(&mirror, Zoom::Story),
+        [
+            "plain: prompt",
+            "group closed: work",
+            "  leaf: call 0 of 2",
+            "plain: text",
+            "leaf: footer",
+        ]
+    );
+    assert_eq!(
+        outline(&mirror),
+        [
+            "plain: prompt",
+            "group: work",
+            "  leaf: call 0 of 2",
+            "plain: text",
+            "leaf: footer",
+        ]
+    );
+
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    assert_eq!(
+        words(lines.head(&node(2, Part::Work(1)), 40, true)),
+        ["1 call"]
+    );
+}
+
+/// A call that is arriving with nothing recorded before it is no group: it is
+/// a call of the reply being written, and stands as it did.
+#[test]
+fn an_arriving_call_with_nothing_recorded_stands_for_itself() {
+    let mut mirror = mirror(vec![started(1), user("go")]);
+    mirror.apply(phase_status(Phase::Generating), None, 0, 0);
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Call(Some("shell".into())))),
+        None,
+        0,
+        0,
+    );
+
+    assert_eq!(
+        zoomed(&mirror, Zoom::Story),
+        ["plain: prompt", "plain: calling"]
+    );
+    assert_eq!(outline(&mirror), ["plain: prompt", "plain: calling"]);
+}
+
+/// A lone thought of a turn is no call, so it stands for itself, as it did,
+/// with no group over it in any zoom.
+#[test]
+fn a_lone_thought_stands_for_itself_and_is_no_group() {
+    let mirror = mirror(vec![
+        started(1),
+        user("go"),
+        message(json!({"role": "assistant", "reasoning": "hm"})),
+        answer("done"),
+        done(1),
+    ]);
+
+    assert_eq!(
+        zoomed(&mirror, Zoom::Story),
+        [
+            "plain: prompt",
+            "leaf: thought",
+            "plain: text",
+            "leaf: footer"
+        ]
+    );
+    assert_eq!(
+        outline(&mirror),
+        [
+            "plain: prompt",
+            "leaf: thought",
+            "plain: text",
+            "leaf: footer"
+        ]
+    );
+}
+
+#[test]
+fn in_the_story_a_lone_call_is_a_closed_list_of_one() {
     let mirror = mirror(vec![
         started(1),
         user("go"),
@@ -267,7 +368,8 @@ fn in_the_story_one_thing_done_stands_for_itself() {
         zoomed(&mirror, Zoom::Story),
         [
             "plain: prompt",
-            "leaf: call 0 of 2",
+            "group closed: work",
+            "  leaf: call 0 of 2",
             "plain: text",
             "leaf: footer",
             "plain: prompt",

@@ -1420,29 +1420,49 @@ fn a_turn_shows_rates_when_known_and_falls_back_to_observed_first_output() {
         seq: 0,
         part: Part::Turn,
     });
-    let show = |details| head(vec![started(1), attempt(details), done(1)], key).join(" ");
-    let speeds = show(json!({
+    let records = |details| vec![started(1), attempt(details), done(1)];
+    let line = |details| head(records(details), key).join(" ");
+    let ledger = |details| {
+        let mirror = mirror(records(details));
+        let env = Env::default();
+        Lines::new(&mirror, &env).detail(&key)
+    };
+
+    // The footer line is the turn's end in one row: no rate in it, and the
+    // rates in the ledger the person opens below it.
+    let speeds = json!({
         "http_status": 200, "output_ms": [300, 1850],
         "timings": {"encode": {"tokens": 100, "ms": 250, "measured": false},
                     "decode": {"tokens": 60, "ms": 1000, "measured": false}},
-    }));
+    });
+    let footer = line(speeds.clone());
+    assert!(!footer.contains("tok/s"), "{footer}");
+    assert!(!footer.contains("TTFT"), "{footer}");
+    let facts = ledger(speeds);
     assert!(
-        speeds.contains("enc 400.0 tok/s · dec 60.0 tok/s"),
-        "{speeds}"
+        facts.contains("enc 400.0 tok/s · dec 60.0 tok/s"),
+        "{facts}"
     );
-    assert!(!speeds.contains("TTFT"));
 
-    let measured = show(json!({
+    let measured = json!({
         "http_status": 200, "answer_ms": [300, 1300], "output_ms": [250, 1300],
         "usage": {"prompt_tokens": 100, "completion_tokens": 61, "reasoning_tokens": 0},
-    }));
-    assert!(measured.contains("dec 60.0 tok/s"), "{measured}");
-    assert!(!measured.contains("TTFT"));
+    });
+    let footer = line(measured.clone());
+    assert!(!footer.contains("tok/s"), "{footer}");
+    assert!(!footer.contains("TTFT"), "{footer}");
+    let facts = ledger(measured);
+    assert!(facts.contains("dec 60.0 tok/s"), "{facts}");
+    assert!(!facts.contains("enc "), "{facts}");
 
-    let buffered = show(json!({"http_status": 200, "output_ms": [237, 238]}));
-    assert!(buffered.contains("TTFT 237ms"), "{buffered}");
-    assert!(!buffered.contains("tok/s"));
-    assert!(!show(json!({"http_status": 200})).contains("TTFT"));
+    // With no decode rate the first output stands in the footer, as it did,
+    // and no speed is written anywhere.
+    let buffered = json!({"http_status": 200, "output_ms": [237, 238]});
+    let footer = line(buffered.clone());
+    assert!(footer.contains("TTFT 237ms"), "{footer}");
+    assert!(!footer.contains("tok/s"), "{footer}");
+    assert!(!ledger(buffered).contains("tok/s"));
+    assert!(!line(json!({"http_status": 200})).contains("TTFT"));
 }
 
 /// What is still arriving carries a mark of work still going, and it turns.

@@ -37,11 +37,11 @@ fn policy_content_invalidates_lines() {
     outline.toggle(key);
     let mut previous = None;
 
-    for (decision, why, expected) in [
-        ("ask", "first reason", "needs approval"),
-        ("ask", "second reason", "needs approval"),
-        ("allow", "allowed", ""),
-        ("deny", "refused", "denied"),
+    for (decision, why, expected, group) in [
+        ("ask", "first reason", "needs approval", "▾ 1 call"),
+        ("ask", "second reason", "needs approval", "▾ 1 call"),
+        ("allow", "allowed", "", "▾ 1 call"),
+        ("deny", "refused", "denied", "▾ 1 call · 1 denied"),
     ] {
         policy(&mut mirror, decision, why);
         let blocks = page::blocks(&mirror, page::Zoom::Steps);
@@ -52,12 +52,16 @@ fn policy_content_invalidates_lines() {
         outline.lay(&blocks, &lines, 40, 4);
         let screen = paint(&outline, 4, &[]);
 
-        assert!(screen[0].text().ends_with(expected));
+        // The lone call sits in its group's list: the group head is row 0 and
+        // says how the call stands, and the call's own head and open detail
+        // are the rows that follow it.
+        assert!(screen[0].text().ends_with(group));
+        assert!(screen[1].text().ends_with(expected));
         if decision == "allow" {
-            assert_eq!(screen[0].text(), "▾ ls");
-            assert_eq!(screen[1].text(), "");
+            assert_eq!(screen[1].text(), "  ▾ ls");
+            assert_eq!(screen[2].text(), "");
         } else {
-            assert_eq!(screen[1].text(), format!("│ {why}"));
+            assert_eq!(screen[2].text(), format!("  │ {why}"));
         }
     }
 }
