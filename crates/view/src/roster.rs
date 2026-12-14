@@ -51,7 +51,7 @@ pub fn tree(
     now_unix_ms: u64,
     profiles: Option<usize>,
 ) -> Vec<Row> {
-    let listed = roster::tree(briefs.values());
+    let listed = roster::tree(briefs.values(), shown);
 
     listed
         .into_iter()

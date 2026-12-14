@@ -395,6 +395,7 @@ mod tests {
         Brief {
             id: id.to_owned(),
             saved: true,
+            archived: false,
             attended: true,
             name: None,
             opening: None,

@@ -472,6 +472,8 @@ impl Report {
             id: id.to_owned(),
             saved: self.saved,
             attended: self.attended,
+            // The registry sets it: it is the one place that knows the markers.
+            archived: false,
             name: glance.name.clone(),
             opening: glance.opening.clone(),
             profile: glance.profile.clone(),

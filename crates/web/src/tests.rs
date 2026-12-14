@@ -127,6 +127,7 @@ fn brief(id: &str) -> Brief {
         id: id.into(),
         saved: true,
         attended: true,
+        archived: false,
         name: None,
         opening: None,
         profile: "default".into(),
