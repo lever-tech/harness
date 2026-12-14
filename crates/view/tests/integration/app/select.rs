@@ -351,6 +351,7 @@ fn command(id: &str, argv: &str) -> serde_json::Value {
 #[test]
 fn a_drag_from_a_head_row_selects_and_folds_nothing() {
     let mut app = following();
+    app.set_zoom(Zoom::Steps);
     let records = [
         started(1),
         user("begin"),

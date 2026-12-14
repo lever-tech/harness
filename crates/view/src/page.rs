@@ -6,8 +6,8 @@
 //! - a turn is no block: its children stand at the left edge, and its end
 //!   is a footer after them;
 //! - every message a turn showed stands as itself, and what it did between
-//!   two of them is a group: a list of calls folds to one line and a lone
-//!   call stands for itself;
+//!   two of them is a group: a list of calls folds to one line, and so does
+//!   a lone call, which is a list of one;
 //! - the reply that is no record yet stands where its record will put it,
 //!   and the prompts that wait come after the turn.
 //!
@@ -442,7 +442,7 @@ fn turn_blocks(
         Zoom::Story => {
             for run in runs(&units) {
                 match run {
-                    // One thing done stands for itself, as a lone call does.
+                    // One thing done is a list of one, as a lone call is.
                     [only] => walk(std::slice::from_ref(only), depth, zoom, fresh, blocks),
                     _ if run[0].told() => walk(run, depth, zoom, fresh, blocks),
                     _ => between(run, depth, zoom, fresh, blocks),
@@ -526,8 +526,8 @@ fn walk(units: &[Unit], depth: usize, zoom: Zoom, fresh: &Fresh, blocks: &mut Ve
     }
 }
 
-/// What the turn did in one stretch: one step stands for itself, as a lone
-/// call does, and several are a list whose summary counts them.
+/// What the turn did in one stretch: a list whose summary counts its steps,
+/// a lone call among them. Only a lone step that is no call stands for itself.
 fn work(
     node: &Node,
     steps: &[Node],
@@ -541,9 +541,16 @@ fn work(
         // Nothing came of this stretch.
         ([], []) => {}
 
-        // A step that stands alone keeps the place the list would have.
-        ([only], []) => nodes(std::slice::from_ref(only), depth, zoom, &[], fresh, blocks),
-        ([], [only]) => blocks.push(arrival(*only, depth, zoom, fresh)),
+        // A lone step that is no call stands for itself, where the list would
+        // have put it. A lone call is a list of one, so it folds as one does.
+        ([only], []) if !matches!(only.kind, Kind::Call(_)) => {
+            nodes(std::slice::from_ref(only), depth, zoom, &[], fresh, blocks)
+        }
+        // A lone thought still arriving stands for itself. An arriving call
+        // joins a work that is already recorded, and a lone one has none here.
+        ([], [only]) if !matches!(only, Arriving::Call) => {
+            blocks.push(arrival(*only, depth, zoom, fresh))
+        }
 
         _ => {
             let mut within = Vec::new();

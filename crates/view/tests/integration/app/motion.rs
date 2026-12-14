@@ -242,12 +242,22 @@ fn the_end_of_the_clock_names_no_time() {
 /// light as any other, and is woken for on the frames it paints.
 #[test]
 fn a_header_that_waits_on_a_child_shines_like_any_other() {
+    // Opened, the leaf names the child the call waits on: `review` stays shown.
+    let mut opened = waiting();
+
+    opened.set_zoom(Zoom::Steps);
+    assert!(
+        rows(&mut opened, 0)
+            .iter()
+            .any(|row| row.text().contains("review"))
+    );
+
     let mut app = waiting();
 
     assert!(
         rows(&mut app, 0)
             .iter()
-            .any(|row| row.text().contains("review"))
+            .any(|row| row.text().contains("1 call"))
     );
     assert_eq!(app.due(0), Some(50), "the next frame of the light");
 
@@ -255,8 +265,8 @@ fn a_header_that_waits_on_a_child_shines_like_any_other() {
 
     assert_eq!(wakes, painted, "every wake paints something else");
     assert_eq!(
-        wakes, 15,
-        "one a frame while the light is on its fifteen cells"
+        wakes, 6,
+        "one a frame while the light is on its eight cells, `▸ 1 call`"
     );
 }
 
@@ -264,20 +274,21 @@ fn a_header_that_waits_on_a_child_shines_like_any_other() {
 /// every frame, and a row too short for that only for the frames it is lit.
 #[test]
 fn a_light_wakes_only_the_frames_it_is_on_the_row_for() {
-    // Two words: lit for the frames the light is on them, and no wake for the
-    // rest of a period that is the row's cells and 24 more, so the light comes
-    // round twice in 2.4 s.
+    // A lone call is its group's head, `▸ 1 call`, eight cells, closed. Only
+    // the frames the light is on that head wake it: 13 in 2.4 s.
     let mut short = going("ls");
     let (wakes, painted) = waking(&mut short, 0, 2_400);
 
     assert_eq!(wakes, painted, "every wake paints something else");
     assert_eq!(
-        wakes, 5,
-        "the crown on either word and the frame it leaves them, twice"
+        wakes, 13,
+        "the crown on the eight cells of `▸ 1 call` and the frames it crosses them"
     );
 
-    // A row long enough to hold a whole light is crossed on every frame.
+    // A row long enough to hold a whole light is crossed on every frame. The
+    // group is opened so the 48-cell command is a leaf row on the screen.
     let mut long = going(&"x".repeat(48));
+    long.set_zoom(Zoom::Steps);
     let (wakes, painted) = waking(&mut long, 0, 2_400);
 
     assert_eq!(wakes, painted);
