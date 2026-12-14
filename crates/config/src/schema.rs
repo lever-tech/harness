@@ -54,7 +54,7 @@ fields!(MODEL {
 });
 fields!(DEFAULT {
     profile: "PROFILE name" => "The profile a command starts when it names none.",
-    model: "MODEL name" => "The model `default` names: the one a profile runs on when it names none of its own, and a root session runs on when no model was chosen for it.",
+    model: "MODEL name" => "The model a profile runs on when it names none of its own, and no model was chosen for the session.",
 });
 fields!(PROVIDER {
     endpoint: "URL" => "Required endpoint; plain HTTP requires loopback or allow_http.",
