@@ -1,9 +1,16 @@
-//! Best-effort local OS clipboard writer and reader, complementing OSC 52 for
+//! Best-effort OS clipboard writer and reader, complementing OSC 52 for
 //! terminals and multiplexers that ignore or block terminal clipboard sequences.
+//!
+//! Inside tmux, writes go through `tmux load-buffer -w -` first. With tmux's
+//! `set-clipboard external` (the default) tmux drops the OSC 52 that
+//! applications send, and `load-buffer -w` is the path tmux still honors. tmux
+//! runs on this host, so that path is valid even when SSH variables are set.
+//! Local helpers run only outside SSH.
 use lh_host::{cancel::Flag, clock::Clock};
 use lh_session::protocol::UPLOAD_LIMIT;
 use std::{
     env,
+    ffi::OsString,
     io::{Read as _, Write},
     path::PathBuf,
     process::{Command, Stdio},
@@ -41,14 +48,11 @@ pub(super) enum Clip {
     Empty,
 }
 
-/// Writes `text` to the local OS clipboard when not in an SSH session.
-/// Returns `true` if a local clipboard helper accepted the bytes.
+/// Writes `text` to the OS clipboard through the first helper that accepts it.
+/// Returns `true` if a helper accepted the bytes. After its stdin is written,
+/// each helper has `WAIT` to exit; one that misses it is killed and skipped.
 pub(super) fn copy(text: &str) -> bool {
-    if in_ssh() {
-        return false;
-    }
-
-    for (program, args) in candidates() {
+    for (program, args) in copy_helpers(|name| env::var_os(name)) {
         if run(program, args, text, WAIT) {
             return true;
         }
@@ -62,33 +66,58 @@ pub(super) fn copy(text: &str) -> bool {
 ///
 /// Always bounded by `UPLOAD_LIMIT` bytes and `READ_WAIT` wall time.
 pub(super) fn read() -> Result<Clip, String> {
-    if in_ssh() {
+    if in_ssh(|name| non_empty(env::var_os(name))) {
         return Err("local clipboard is unavailable over SSH".into());
     }
 
     read_local(UPLOAD_LIMIT, READ_WAIT)
 }
 
-fn in_ssh() -> bool {
-    ["SSH_TTY", "SSH_CONNECTION"]
-        .into_iter()
-        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+/// A helper program and the fixed arguments it runs with.
+type Helper = (&'static str, &'static [&'static str]);
+
+/// Sends stdin to the attached client's clipboard through tmux itself.
+const TMUX_LOAD_BUFFER: Helper = ("tmux", &["load-buffer", "-w", "-"]);
+
+/// The helpers `copy` tries, in order, for the environment `var` reads.
+///
+/// Inside tmux the tmux helper comes first. Over SSH the local helpers would
+/// write to the remote host's clipboard, so none is offered.
+fn copy_helpers(var: impl Fn(&str) -> Option<OsString>) -> Vec<Helper> {
+    let set = |name: &str| non_empty(var(name));
+
+    let mut list: Vec<Helper> = Vec::new();
+    if set("TMUX") {
+        list.push(TMUX_LOAD_BUFFER);
+    }
+    if !in_ssh(set) {
+        list.extend(local_helpers(set));
+    }
+
+    list
+}
+
+fn non_empty(value: Option<OsString>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
+}
+
+fn in_ssh(set: impl Fn(&str) -> bool) -> bool {
+    ["SSH_TTY", "SSH_CONNECTION"].into_iter().any(set)
 }
 
 #[cfg(target_os = "macos")]
-fn candidates() -> Vec<(&'static str, &'static [&'static str])> {
+fn local_helpers(_set: impl Fn(&str) -> bool) -> Vec<Helper> {
     vec![("pbcopy", &[])]
 }
 
 #[cfg(not(target_os = "macos"))]
-fn candidates() -> Vec<(&'static str, &'static [&'static str])> {
-    let mut list: Vec<(&'static str, &'static [&'static str])> = Vec::new();
-    let has = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
+fn local_helpers(set: impl Fn(&str) -> bool) -> Vec<Helper> {
+    let mut list: Vec<Helper> = Vec::new();
 
-    if has("WAYLAND_DISPLAY") {
+    if set("WAYLAND_DISPLAY") {
         list.push(("wl-copy", &[]));
     }
-    if has("DISPLAY") {
+    if set("DISPLAY") {
         list.push(("xclip", &["-selection", "clipboard"]));
         list.push(("xsel", &["--clipboard", "--input"]));
     }
@@ -734,5 +763,82 @@ mod tests {
             None
         );
         assert_eq!(parse_single_file_uri("https://example.com/a.png"), None);
+    }
+
+    /// The environment `copy_helpers` reads: exactly `pairs` are set.
+    fn vars(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(*value))
+        }
+    }
+
+    #[test]
+    fn over_ssh_without_tmux_offers_no_helper() {
+        let var = vars(&[
+            ("SSH_CONNECTION", "10.0.0.2 40022 10.0.0.1 22"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0"),
+        ]);
+
+        assert_eq!(copy_helpers(var), Vec::<Helper>::new());
+    }
+
+    #[test]
+    fn inside_tmux_over_ssh_tries_tmux_and_no_local_helper() {
+        let var = vars(&[
+            ("TMUX", "/tmp/tmux-1000/default,4242,0"),
+            ("SSH_CONNECTION", "10.0.0.2 40022 10.0.0.1 22"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0"),
+        ]);
+
+        let helpers = copy_helpers(var);
+
+        let expected: Vec<Helper> = vec![("tmux", &["load-buffer", "-w", "-"])];
+        assert_eq!(helpers, expected);
+        assert!(helpers.iter().all(|(program, _)| *program != "wl-copy"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn inside_tmux_locally_tries_tmux_before_local_helpers() {
+        let var = vars(&[
+            ("TMUX", "/tmp/tmux-1000/default,4242,0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+        ]);
+
+        let expected: Vec<Helper> = vec![("tmux", &["load-buffer", "-w", "-"]), ("wl-copy", &[])];
+        assert_eq!(copy_helpers(var), expected);
+    }
+
+    #[test]
+    fn empty_tmux_variable_is_unset() {
+        let var = vars(&[
+            ("TMUX", ""),
+            ("SSH_CONNECTION", "10.0.0.2 40022 10.0.0.1 22"),
+        ]);
+
+        assert_eq!(copy_helpers(var), Vec::<Helper>::new());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn empty_ssh_variables_are_unset_and_local_helpers_keep_their_order() {
+        let var = vars(&[
+            ("SSH_CONNECTION", ""),
+            ("SSH_TTY", ""),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0"),
+        ]);
+
+        let expected: Vec<Helper> = vec![
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        assert_eq!(copy_helpers(var), expected);
     }
 }
