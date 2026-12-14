@@ -238,7 +238,7 @@ impl Tray {
         restored
     }
 
-    /// Drops all state for a session that departed (`Gone` or `Deleted`).
+    /// Drops all state for a session that was deleted.
     /// Returns `true` if any staged or arriving upload was lost.
     pub fn clear_session(&mut self, session: &str) -> bool {
         let arriving = self.uploading(session);

@@ -1,16 +1,11 @@
 //! Cold inventory, suitable for a helper thread. Discovery never starts an actor.
-use super::{Post, SEEN};
+use super::Post;
 use crate::{actor::Report, log};
 use lh_core::{
     error::{Error, Fact, Result},
     text,
 };
-use lh_host::{
-    cancel::Flag,
-    file::{self, Directory},
-    session::id,
-};
-use lh_session::{record::Seq, roster::Brief};
+use lh_host::{cancel::Flag, file::Directory, session::id};
 use std::{
     fs,
     io::ErrorKind,
@@ -21,9 +16,6 @@ use std::{
 /// Retained diagnostics, not a limit on the number of logs inspected.
 pub const UNREADABLE_LIMIT: usize = 64;
 const ERROR_LIMIT: usize = 512;
-
-/// Why a session on the shelf that holds no record is named, not printed.
-const EMPTY_LOG: &str = "its log holds no record lh can read";
 
 #[derive(Debug, Default)]
 pub struct Scan {
@@ -76,85 +68,6 @@ pub fn scan(root: &Path, inbox: &Sender<Post>) -> Scan {
     let mut take = posting(inbox);
     walk(root, "", None, &mut scan, &mut take);
     scan
-}
-
-/// What a listing of the shelf found: the sessions it can show, and the ones
-/// it cannot, each named with the reason, so that nothing put away is dropped
-/// without a word.
-pub struct Shelf {
-    /// The sessions that could be read, sorted by id.
-    pub briefs: Vec<Brief>,
-    /// The ids that could not, and why. A session whose log went away as the
-    /// walk reached it is in neither: a restore racing the listing is not a
-    /// failure.
-    pub unreadable: Vec<(String, String)>,
-    /// How many further entries could not be named: a listing names at most
-    /// [`UNREADABLE_LIMIT`] of them and says the rest as a count, so a shelf
-    /// however large costs a bounded listing.
-    pub unnamed: usize,
-}
-
-/// Every session put away on the `shelf`, each as the list would show it: no
-/// actor is started and nothing is written, so a listing says only what the
-/// logs say. Sorted by id, so two listings say the same thing.
-pub fn shelf(shelf: &Path, cancel: &Flag) -> Result<Shelf> {
-    match fs::symlink_metadata(shelf) {
-        // Nothing was ever put away, or what is there is no shelf of ours.
-        Ok(meta) if meta.is_dir() => {}
-        _ => {
-            return Ok(Shelf {
-                briefs: Vec::new(),
-                unreadable: Vec::new(),
-                unnamed: 0,
-            });
-        }
-    }
-
-    let mut scan = Scan::default();
-    let mut briefs = Vec::new();
-    let mut empty = Vec::new();
-    let mut empty_count = 0;
-    let mut take = |id: &str, path: &Path, report: Report| {
-        if report.saved {
-            briefs.push(report.brief(id, seen(path)));
-        } else {
-            // A log with no record lh can read says nothing of its session,
-            // and the list would print nothing true of it.
-            empty_count += 1;
-            keep_smallest(&mut empty, (id.to_owned(), EMPTY_LOG.to_owned()));
-        }
-        true
-    };
-    walk(shelf, "", Some(cancel), &mut scan, &mut take);
-
-    if scan.cancelled {
-        return Err(Error::new("Cancelled"));
-    }
-    scan.unreadable.extend(empty);
-    // A shelf that cannot be read at all is no listing, and no id names it.
-    if let Some((_, why)) = scan.unreadable.iter().find(|(id, _)| id.is_empty()) {
-        return Err(Error::new("SessionsNotListed").with(Fact::Reason(why.clone())));
-    }
-    briefs.sort_by(|one, other| one.id.cmp(&other.id));
-    scan.unreadable.sort();
-
-    // The names a listing says are bounded; the rest it counts.
-    let total = scan.unreadable_count + empty_count;
-    let named = scan.unreadable.len().min(UNREADABLE_LIMIT);
-    scan.unreadable.truncate(named);
-
-    Ok(Shelf {
-        briefs,
-        unreadable: scan.unreadable,
-        unnamed: total - named,
-    })
-}
-
-/// The last `done` somebody saw, from the file beside the log in `directory`.
-pub(super) fn seen(directory: &Path) -> Option<Seq> {
-    let text = file::read(&directory.join(SEEN), 32).ok()?;
-
-    text.trim().parse().ok()
 }
 
 /// Sends a cold report to the registry: `false` when it has closed.

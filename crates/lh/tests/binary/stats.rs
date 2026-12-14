@@ -388,6 +388,30 @@ fn the_json_keeps_the_classes_apart() {
 }
 
 #[test]
+fn a_put_away_root_is_left_out_only_when_active_only_says_so() {
+    let root = tempdir();
+    let state = state(root.path());
+    // The plan's session is put away: its root carries the marker.
+    fs::write(state.join("sessions/plan/archived"), "").unwrap();
+
+    // Put away, it is counted by default, as any session is.
+    let (out, err, code) = run(root.path(), &["--json"]);
+    assert_eq!(code, 0, "{err}");
+    let summary: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(summary["summary"]["plan_attempts"], 1, "{out}");
+    assert_eq!(summary["summary"]["plan_tokens"], 151_000_000, "{out}");
+
+    // `--active-only` leaves it out, and keeps the sessions not put away.
+    let (out, err, code) = run(root.path(), &["--json", "--active-only"]);
+    assert_eq!(code, 0, "{err}");
+    let summary: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(summary["summary"]["plan_attempts"], 0, "{out}");
+    assert_eq!(summary["summary"]["plan_tokens"], 0, "{out}");
+    assert_eq!(summary["summary"]["reported"], 2, "{out}");
+    assert_eq!(summary["summary"]["unmapped"], 1, "{out}");
+}
+
+#[test]
 fn jsonl_writes_a_line_an_attempt_in_the_class_it_came_in() {
     let root = tempdir();
     state(root.path());

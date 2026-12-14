@@ -9,7 +9,7 @@ use crate::state::Recovered;
 use lh_session::{
     client::Pending,
     protocol::{Up, Uploaded, VERSION, WireError, valid_client},
-    roster::{Attention, Brief},
+    roster::{Attention, Brief, in_shown_tree},
 };
 use lh_view::{
     error_words,
@@ -196,8 +196,9 @@ impl Coordinator {
             let began = old
                 .is_some_and(|old| matches!(old.attention(), Attention::Running | Attention::Idle));
 
-            if began && needs {
-                let brief = &self.briefs[&id];
+            let brief = &self.briefs[&id];
+            let shown = in_shown_tree(brief, self.selected.as_deref());
+            if began && needs && shown {
                 self.notify = Some(format!("{}: {}", label(&self.briefs, &id), news(brief)));
             }
         }
@@ -205,12 +206,12 @@ impl Coordinator {
         self.settle();
     }
 
-    pub(super) fn on_gone(&mut self, sessions: Vec<String>, how: &str) {
+    pub(super) fn on_deleted(&mut self, sessions: Vec<String>) {
         if !sessions.is_empty() {
             self.roster_dirty = true;
         }
         for id in &sessions {
-            self.departed(id, how);
+            self.departed(id, "was deleted");
         }
     }
 

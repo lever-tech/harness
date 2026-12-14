@@ -48,6 +48,10 @@ pub struct Brief {
     /// draft, and is in no list, until its first record.
     #[serde(default = "saved")]
     pub saved: bool,
+    /// Put away: true for a root a person archived and every session beneath
+    /// it. Such a session is in no list, except the tree of the one shown.
+    #[serde(default)]
+    pub archived: bool,
     /// A person is at its client, as its tree's `attended` says. A headless
     /// client, as `lh run` is, begins one with nobody there: its turn
     /// ending is no news, though a failure still is. A prompt from an
@@ -195,14 +199,30 @@ pub fn list<'a>(
     briefs: impl IntoIterator<Item = &'a Brief>,
     near: Option<&str>,
 ) -> Vec<(usize, &'a Brief)> {
+    listed(briefs, near, false)
+}
+
+/// Every session `list` would give, put away ones included, in the same
+/// order: what `lh sessions` lists.
+pub fn all<'a>(briefs: impl IntoIterator<Item = &'a Brief>) -> Vec<(usize, &'a Brief)> {
+    listed(briefs, None, true)
+}
+
+fn listed<'a>(
+    briefs: impl IntoIterator<Item = &'a Brief>,
+    near: Option<&str>,
+    archived: bool,
+) -> Vec<(usize, &'a Brief)> {
     let briefs: Vec<&'a Brief> = briefs.into_iter().collect();
     let ranks = ranked(&briefs);
     let near = near.map(root);
 
     let listed = briefs.into_iter().filter(|brief| {
         let quiet = ranks[brief.id.as_str()].0 == Attention::Idle;
+        let shown = Some(root(&brief.id)) == near;
+        let put_away = brief.archived && !archived && !shown;
 
-        brief.saved && (brief.parent().is_none() || Some(root(&brief.id)) == near || !quiet)
+        brief.saved && !put_away && (brief.parent().is_none() || shown || !quiet)
     });
 
     ordered(&ranks, listed)
@@ -210,13 +230,25 @@ pub fn list<'a>(
 
 /// Every saved session in the order of the list, each with how far beneath
 /// its root it is: the whole tree, of which [`list`] leaves out the agents
-/// that need nobody and stand in another tree.
-pub fn tree<'a>(briefs: impl IntoIterator<Item = &'a Brief>) -> Vec<(usize, &'a Brief)> {
+/// that need nobody and stand in another tree. Archived sessions are left
+/// out, except the tree `shown` is in.
+pub fn tree<'a>(
+    briefs: impl IntoIterator<Item = &'a Brief>,
+    shown: Option<&str>,
+) -> Vec<(usize, &'a Brief)> {
     let briefs: Vec<&'a Brief> = briefs.into_iter().collect();
     let ranks = ranked(&briefs);
-    let listed = briefs.into_iter().filter(|brief| brief.saved);
+    let listed = briefs
+        .into_iter()
+        .filter(|brief| brief.saved && in_shown_tree(brief, shown));
 
     ordered(&ranks, listed)
+}
+
+/// Whether `brief` is one a client shows while `shown` is on screen: a
+/// session that is not put away, or one in the tree of the shown session.
+pub fn in_shown_tree(brief: &Brief, shown: Option<&str>) -> bool {
+    !brief.archived || shown.map(root) == Some(root(&brief.id))
 }
 
 /// How each session stands with all beneath it.
@@ -285,6 +317,7 @@ mod tests {
             id: id.into(),
             saved: true,
             attended: true,
+            archived: false,
             name: None,
             opening: None,
             profile: "default".into(),
@@ -452,7 +485,7 @@ mod tests {
         // The whole tree holds every saved session: an agent that needs
         // nobody stands under its parent, in the order it would be found
         // in from there.
-        let whole: Vec<(usize, &str)> = tree(&briefs)
+        let whole: Vec<(usize, &str)> = tree(&briefs, None)
             .into_iter()
             .map(|(depth, brief)| (depth, brief.id.as_str()))
             .collect();
@@ -467,6 +500,60 @@ mod tests {
                 (1, "new/resting"),
                 (0, "old")
             ]
+        );
+    }
+
+    #[test]
+    fn all_lists_the_archived_sessions_too() {
+        let live = brief("live", 1);
+
+        let mut gone = brief("gone", 2);
+        gone.archived = true;
+
+        let mut asking = brief("gone/asking", 3);
+        asking.archived = true;
+        asking.phase = Some(Phase::Approval);
+
+        let briefs = [live, gone, asking];
+        let ids: Vec<String> = all(&briefs)
+            .into_iter()
+            .map(|(_, brief)| brief.id.clone())
+            .collect();
+
+        assert_eq!(ids, ["gone", "gone/asking", "live"]);
+    }
+
+    #[test]
+    fn an_archived_session_is_in_no_list_but_the_one_shown() {
+        let live = brief("live", 1);
+
+        let mut gone = brief("gone", 2);
+        gone.archived = true;
+
+        let mut asking = brief("gone/asking", 3);
+        asking.archived = true;
+        asking.phase = Some(Phase::Approval);
+
+        let briefs = [live, gone, asking];
+        let ids = |listed: Vec<(usize, &Brief)>| -> Vec<String> {
+            listed
+                .into_iter()
+                .map(|(_, brief)| brief.id.clone())
+                .collect()
+        };
+
+        assert_eq!(ids(list(&briefs, None)), ["live"]);
+        assert_eq!(ids(tree(&briefs, None)), ["live"]);
+
+        // The tree of the session shown is listed whole, archived or not. Its
+        // root holds an agent that asks, so it ranks first.
+        assert_eq!(
+            ids(list(&briefs, Some("gone/asking"))),
+            ["gone", "gone/asking", "live"]
+        );
+        assert_eq!(
+            ids(tree(&briefs, Some("gone/asking"))),
+            ["gone", "gone/asking", "live"]
         );
     }
 }

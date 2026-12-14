@@ -108,6 +108,7 @@ impl Owner {
             profile: "default".into(),
             shells: Vec::new(),
             model: None,
+            archived: false,
             reply: reply.into(),
         };
         self.inbox.send(post).ok().unwrap();
@@ -339,15 +340,19 @@ fn a_session_put_away_keeps_its_draft_and_a_deleted_one_loses_it() {
     owner.inbox.send(post).ok().unwrap();
     done.recv_timeout(WAIT).expect("an archive").unwrap();
 
-    // The draft travelled with the session's directory.
-    let shelf = owner
-        .dir
-        .0
-        .path()
-        .join("archive")
-        .join(&away)
-        .join(lh_daemon::draft::NAME);
-    assert!(shelf.exists(), "{}", shelf.display());
+    // Putting it away moves nothing: the draft stays in the session's own
+    // directory, where the session is still reached.
+    assert!(draft_of(&owner, &away).exists());
+    assert!(
+        owner
+            .dir
+            .0
+            .path()
+            .join("sessions")
+            .join(&away)
+            .join("archived")
+            .is_file()
+    );
 
     // Back it comes, with the draft it was put away with.
     let (reply, done) = channel();

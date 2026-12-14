@@ -194,6 +194,24 @@ impl Coordinator {
                 self.set(session, change);
             }
 
+            // A child runs on the model its session began with, as the
+            // terminal says; the owner refuses it too, so nothing is sent.
+            (Action::Model, _) if session.contains('/') => {
+                self.tell_problem(format!(
+                    "{session}: an agent goes with the session that began it"
+                ));
+            }
+            (Action::Model, None) => {
+                self.asking = self.models().map(|tag| (tag, command));
+            }
+            (Action::Model, Some(model)) => {
+                let change = Change {
+                    model: Some(model),
+                    ..Change::default()
+                };
+                self.set(session, change);
+            }
+
             (Action::Effort, None) => {
                 let mirror = self.current_mirror();
                 let now = mirror.glance.effort.unwrap_or(Effort::Default);
@@ -369,7 +387,11 @@ impl Coordinator {
                     self.tell_problem("a session is already being made");
                     return;
                 }
-                self.creating = self.tagged("forked", |tag| Up::Fork { tag, session });
+                self.creating = self.tagged("forked", |tag| Up::Fork {
+                    tag,
+                    session,
+                    archived: false,
+                });
             }
             (Action::Before, _) => self.before(),
             (Action::Archive { .. }, _) => {

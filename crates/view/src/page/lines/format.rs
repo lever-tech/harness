@@ -448,10 +448,11 @@ pub(super) fn footer_line(turn: &Turn, billing: Billing, env: &Env) -> Option<(S
         ));
     }
 
-    parts.extend(speed("enc", usage.encode));
-    if let Some(decode) = speed("dec", usage.decode) {
-        parts.push(decode);
-    } else if let Some(first) = turn.first_output_ms {
+    // The first output stands in for the decode rate, where no rate says how
+    // fast the reply streamed.
+    if per_second(usage.decode).is_none()
+        && let Some(first) = turn.first_output_ms
+    {
         let elapsed = if first < 1000 {
             format!("{first}ms")
         } else {
@@ -484,13 +485,9 @@ pub(super) fn footer(
     }
 }
 
-fn speed(label: &str, rate: Rate) -> Option<String> {
-    if rate.tokens == 0 || rate.ms == 0 {
-        return None;
-    }
-
-    let per_second = rate.tokens as f64 * 1000.0 / rate.ms as f64;
-    Some(format!("{label} {per_second:.1} tok/s"))
+/// Tokens a second over the time they took, where both are known.
+fn per_second(rate: Rate) -> Option<f64> {
+    (rate.tokens != 0 && rate.ms != 0).then(|| rate.tokens as f64 * 1000.0 / rate.ms as f64)
 }
 
 /// Show each recorded phase in phase order, usage counts, then failure detail.
@@ -546,6 +543,16 @@ fn ledger_facts(turn: &Turn, done: &Done, env: &Env) -> Vec<String> {
         tokens(usage.completion),
         tokens(usage.cached),
     ));
+
+    let speeds: Vec<String> = [("enc", usage.encode), ("dec", usage.decode)]
+        .into_iter()
+        .filter_map(|(label, rate)| {
+            per_second(rate).map(|speed| format!("{label} {speed:.1} tok/s"))
+        })
+        .collect();
+    if !speeds.is_empty() {
+        facts.push(speeds.join(" · "));
+    }
     facts
 }
 

@@ -29,6 +29,7 @@ impl App {
         // The question's keys are the question's, and the mouse's press with
         // them — but its own rows are text like the rest: a press on one of
         // them is the selection's, so what it says can be copied whole.
+        // By design, as on main: a press on the border's name does nothing while a question waits.
         if kind == MouseKind::Press && self.focus() == Focus::Question && !self.on_panel(row.into())
         {
             return;
@@ -51,7 +52,7 @@ impl App {
             }
             MouseKind::Press => self.press(column, row, now_ms),
             MouseKind::Drag => self.drag(column, row, now_ms),
-            MouseKind::Release => self.release(column, row, intents),
+            MouseKind::Release => self.release(intents),
         }
     }
 

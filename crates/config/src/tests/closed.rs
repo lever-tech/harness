@@ -1169,3 +1169,12 @@ profiles:
     );
     assert!(!checked.errors.is_empty());
 }
+
+#[test]
+fn model_names_are_the_root_models_in_written_order() {
+    let body = format!(
+        "models: {{small: {INLINE}, big: {INLINE}}}\nprofiles: {{a: {{model: models/big}}}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    assert_eq!(Config::model_names(&tree).unwrap(), ["small", "big"]);
+}

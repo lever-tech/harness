@@ -19,7 +19,7 @@ macro_rules! fields {
 }
 
 fields!(PROFILE {
-    model: "MODEL name or record" => "The model this profile runs on; unset takes the one `default` names.",
+    model: "MODEL name or record" => "The model this profile runs on, unless a person chose another for the session; unset takes the one `default` names.",
     description: "text" => "One-line summary shown to a parent profile that may start this one; at most 1024 characters.",
     effort: "[EFFORT...]" => "The efforts this role prefers, in order: the first the model offers wins, and one effort is one preference. Unset takes the model's own.",
     rules: "[PATH...]" => "System prompt files joined byte for byte; unset uses the built-in prompt.",
@@ -27,7 +27,7 @@ fields!(PROFILE {
     hidden: "boolean" => "Default false: leaves the profile out of the listing; by name, and as an agent, it is still reachable.",
     tool_descriptions: "name or {mcp, agent}" => "Files replacing the tools' descriptions; a shell's is its record's `description`.",
     mcp: "[SERVER or {server, tools, name}...]" => "Selected servers and optional tool patterns; absent servers grant nothing.",
-    agents: "[PROFILE or {profile, name}...]" => "Profiles this model may start, each by name or under a name of this profile's own; cycles are refused.",
+    agents: "[PROFILE or {profile, name, model}...]" => "Profiles this model may start, each by name or under a name of this profile's own, and optionally on a model of the entry's own, else the child's own profile `model`, else this profile's model; cycles are refused.",
     policy: "POLICY name or record" => "Ordered whole-call rules per tool; default allows agent calls.",
     shells: "[SHELL or {shell, name, target}...]" => "The shells, at most 16, each a tool of its name, in the order written. Default: one, `shell`; `[]` for none.",
     meter: "{template, command, timeout_s, max_bytes}" => "Opt-in footer appended to tool results (off by default).",
@@ -54,7 +54,7 @@ fields!(MODEL {
 });
 fields!(DEFAULT {
     profile: "PROFILE name" => "The profile a command starts when it names none.",
-    model: "MODEL name" => "The model that profile runs on, for one that names none of its own.",
+    model: "MODEL name" => "The model a profile runs on when it names none of its own, and no model was chosen for the session.",
 });
 fields!(PROVIDER {
     endpoint: "URL" => "Required endpoint; plain HTTP requires loopback or allow_http.",
@@ -135,6 +135,7 @@ fields!(SELECTION {
 fields!(AGENT_SELECTION {
     profile: "PROFILE name" => "Required profile selection.",
     name: "NAME" => "Visible name, shown and started by this profile alone; default the profile's own name.",
+    model: "MODEL name" => "The model this child runs on, as `models/KEY` or `KEY`; unset takes the child's own profile `model`, else the parent's model, else `default`. A child keeps the model it was born on.",
 });
 
 fields!(THEME {

@@ -121,6 +121,7 @@ pub(super) fn send(
         ask: Ask::Send {
             name: name.into(),
             profile: "reviewer".into(),
+            model: None,
             prompt: prompt.into(),
             directory: "/".into(),
             dispatch: Dispatch {
@@ -233,6 +234,7 @@ impl Stage {
             shells: Vec::new(),
             reply: sender.into(),
             model: None,
+            archived: false,
         });
 
         stage.root = made.recv().unwrap().unwrap();
@@ -358,6 +360,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
             shells: Vec::new(),
             reply: sender.into(),
             model: None,
+            archived: false,
         });
         assert_eq!(made.recv().unwrap().unwrap(), "named");
     }
@@ -372,6 +375,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
         shells: Vec::new(),
         reply: sender.into(),
         model: None,
+        archived: false,
     });
     assert!(made.recv().unwrap().is_err());
 }
@@ -931,11 +935,20 @@ fn a_session_stays_where_it_is_while_anything_runs_in_it() {
     let mut stage = Stage::new(8);
     let (root, review) = (stage.root.clone(), stage.child("review"));
 
-    let away = |stage: &mut Stage, id: &str| {
+    let archive = |stage: &mut Stage, id: &str, back: bool| {
         let (sender, done) = channel();
         stage.post(Post::Archive {
             id: id.into(),
-            back: false,
+            back,
+            reply: sender.into(),
+        });
+
+        done.recv().unwrap().map_err(|error| error.report(false))
+    };
+    let delete = |stage: &mut Stage, id: &str| {
+        let (sender, done) = channel();
+        stage.post(Post::Delete {
+            id: id.into(),
             reply: sender.into(),
         });
 
@@ -947,15 +960,28 @@ fn a_session_stays_where_it_is_while_anything_runs_in_it() {
     let (told, _said) = reply();
     stage.post(send(&root, "review", "look", 7, 4, told));
 
+    // Putting it away and bringing it back are asked of a running session
+    // too: each writes or removes the marker and moves nothing.
+    assert_eq!(archive(&mut stage, &root, false), Ok(()));
+    assert!(stage.dir.0.path().join(&root).join("archived").is_file());
+    assert_eq!(archive(&mut stage, &root, true), Ok(()));
+    assert!(!stage.dir.0.path().join(&root).join("archived").exists());
+    assert!(stage.dir.0.path().join(&root).is_dir());
+
+    // Delete still refuses what runs, and names the first thing that does.
     assert_eq!(
-        away(&mut stage, &root),
+        delete(&mut stage, &root),
         format!("SessionRuns: {review} is running; stop it first")
     );
     assert_eq!(
-        away(&mut stage, &review),
+        archive(&mut stage, &review, false).unwrap_err(),
         "NotARootSession: an agent goes with the session that began it"
     );
-    assert!(away(&mut stage, "nobody").starts_with("UnknownSession"));
+    assert!(
+        archive(&mut stage, "nobody", false)
+            .unwrap_err()
+            .starts_with("UnknownSession")
+    );
 
     assert!(stage.dir.0.path().join(&root).is_dir());
     assert!(stage.mailed(&root).is_empty());
@@ -980,6 +1006,7 @@ fn a_parent_sends_and_waits_while_every_idle_session_retires() {
             shells: Vec::new(),
             reply: sender.into(),
             model: None,
+            archived: false,
         })
         .ok()
         .unwrap();
@@ -1146,16 +1173,31 @@ fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
         ..idle(1)
     };
 
+    // The children are on disk under the stage's root, as a child is before
+    // it reports: each is `ROOT/agents/NAME`. A report of a session nobody
+    // owns and nothing holds is of nothing.
+    let (b, a) = (stage.child("b"), stage.child("a"));
+    for name in ["a", "b"] {
+        let agent = stage
+            .dir
+            .0
+            .path()
+            .join(&stage.root)
+            .join("agents")
+            .join(name);
+        std::fs::create_dir_all(&agent).unwrap();
+    }
+
     // Child b asks first, then child a asks second.
     let asked_b = make_asked("cb", "echo b");
     let asked_a = make_asked("ca", "echo a");
     stage.post(Post::Report {
-        id: "root/b".into(),
+        id: b.clone(),
         life: 0,
         report: Box::new(asking_report(asked_b)),
     });
     stage.post(Post::Report {
-        id: "root/a".into(),
+        id: a.clone(),
         life: 0,
         report: Box::new(asking_report(asked_a)),
     });
@@ -1169,8 +1211,8 @@ fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
     assert_eq!(
         live,
         vec![
-            ("root/b".into(), Some("cb".into())),
-            ("root/a".into(), Some("ca".into())),
+            (b.clone(), Some("cb".into())),
+            (a.clone(), Some("ca".into())),
         ]
     );
 
@@ -1187,14 +1229,14 @@ fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
     assert_eq!(
         snapshot,
         vec![
-            ("root/b".into(), Some("cb".into())),
-            ("root/a".into(), Some("ca".into())),
+            (b.clone(), Some("cb".into())),
+            (a.clone(), Some("ca".into())),
         ]
     );
 
-    // Clearing root/b emits Down::Asked { asked: None }.
+    // Clearing b emits Down::Asked { asked: None }.
     stage.post(Post::Report {
-        id: "root/b".into(),
+        id: b.clone(),
         life: 0,
         report: Box::new(idle(2)),
     });
@@ -1204,7 +1246,7 @@ fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
             cleared.push((session, asked));
         }
     }
-    assert_eq!(cleared, vec![("root/b".into(), None)]);
+    assert_eq!(cleared, vec![(b.clone(), None)]);
 
     // An oversized approval over LINE_LIMIT is omitted rather than poisoning watchers.
     let huge = Asked {
@@ -1212,15 +1254,24 @@ fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
         why: "huge".into(),
         loads: Vec::new(),
     };
+    let huge_id = stage.child("huge");
+    let agent = stage
+        .dir
+        .0
+        .path()
+        .join(&stage.root)
+        .join("agents")
+        .join("huge");
+    std::fs::create_dir_all(&agent).unwrap();
     stage.post(Post::Report {
-        id: "root/huge".into(),
+        id: huge_id.clone(),
         life: 0,
         report: Box::new(asking_report(huge)),
     });
     let mut saw_huge = false;
     while let Ok(down) = rx.try_recv() {
         if let Down::Asked { session, .. } = down
-            && session == "root/huge"
+            && session == huge_id
         {
             saw_huge = true;
         }
@@ -1277,6 +1328,7 @@ fn waiting_on_wrong_case_cold_child_reports_not_started_without_learning_duplica
                 shells: Vec::new(),
                 reply: sender.into(),
                 model: None,
+                archived: false,
             })
             .ok()
             .unwrap();

@@ -87,8 +87,14 @@ pub(super) fn start(
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let started = settings.clock.moment();
+            let model = match &call.arguments.action {
+                AgentAction::Send { name, .. } => {
+                    settings.config.profile.agent_models.get(name).cloned()
+                }
+                _ => None,
+            };
             let ask = loaded(&settings, &mut call, &loads)
-                .and_then(|attachment| ask(&call, grant, attachment));
+                .and_then(|attachment| ask(&call, grant, model, attachment));
             let work_flag = flag.clone();
             let reply: crate::registry::agents::Reply = Box::new(move |given, ack| {
                 let needs_io = cancel::check(&work_flag).is_ok()
@@ -210,6 +216,7 @@ pub(super) fn start(
 fn ask(
     call: &AgentCall,
     grant: Arc<Grant>,
+    model: Option<String>,
     attachment: Option<(String, Vec<u8>)>,
 ) -> std::result::Result<Ask, String> {
     match &call.arguments.action {
@@ -226,6 +233,7 @@ fn ask(
             Ok(Ask::Send {
                 name: name.clone(),
                 profile,
+                model,
                 prompt: prompt.clone(),
                 directory: call.directory.clone(),
                 dispatch: call.dispatch.clone().ok_or("MissingDispatch")?,
@@ -384,7 +392,7 @@ mod tests {
     #[test]
     fn a_child_runs_the_profile_the_parents_name_shadows() {
         let Ask::Send { profile, name, .. } =
-            ask(&send_call("c1", Some("builder")), shadowing(), None).unwrap()
+            ask(&send_call("c1", Some("builder")), shadowing(), None, None).unwrap()
         else {
             panic!("a send stays a send");
         };
@@ -400,9 +408,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        let Ask::Send { profile, .. } =
-            ask(&send_call("c2", Some("reviewer")), Arc::new(plain), None).unwrap()
-        else {
+        let Ask::Send { profile, .. } = ask(
+            &send_call("c2", Some("reviewer")),
+            Arc::new(plain),
+            None,
+            None,
+        )
+        .unwrap() else {
             panic!("a send stays a send");
         };
         assert_eq!(profile, "reviewer");

@@ -105,6 +105,16 @@ impl App {
     pub(super) fn invoke(&mut self, command: &'static Command, intents: &mut Vec<Intent>) {
         self.did(command, intents);
 
+        // A child runs on the model its session began with: a model is the
+        // session's to choose, not an agent's.
+        if command.action == Action::Model && self.view.session.contains('/') {
+            self.tell(format!(
+                "{}: an agent goes with the session that began it",
+                self.view.session
+            ));
+            return;
+        }
+
         // One listed profile is no question: a session of it is the owner's
         // default, and begins at once.
         if command.action == Action::New && self.listed_profiles() == Some(1) {
@@ -121,6 +131,12 @@ impl App {
             if matches!(command.action, Action::New | Action::Profile) {
                 self.tag += 1;
                 intents.push(Intent::Send(Up::Profiles { tag: self.tag }));
+            }
+
+            // The models the owner's configuration offers, for the same reason.
+            if command.action == Action::Model {
+                self.tag += 1;
+                intents.push(Intent::Send(Up::Models { tag: self.tag }));
             }
             return;
         }
@@ -379,6 +395,7 @@ impl App {
             | Action::Name
             | Action::Effort
             | Action::Profile
+            | Action::Model
             | Action::Shell
             | Action::Attach
             | Action::New => debug_assert!(false, "handled by argument(): {action:?}"),

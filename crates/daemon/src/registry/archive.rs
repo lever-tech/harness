@@ -1,21 +1,25 @@
 //! Putting a session away, bringing it back, and deleting it.
 //!
-//! The sessions are the directories under one root, and the list is what
-//! is there. So a session is put away by moving its directory, with every
-//! agent in it, to `archive` beside that root, and brought back by moving
-//! it home. Deletion also moves the directory out of the list first, then
-//! removes it. Nothing of a session is changed on the way out, and lh keeps
-//! no other record of it: a person may move the directories themselves, and
-//! an lh that starts later finds what they left.
-use super::{Host, Registry, beside, fs::FsJob, scan, unknown};
+//! Every session is a directory under the one root. A session put away is
+//! one whose root directory holds an empty file, `archived`: nothing moves,
+//! so it stays reachable and runs as it did. Putting it away writes that
+//! file and bringing it back removes it, and the lists are told of every
+//! session beneath it. Deletion moves the directory out of the list first,
+//! then removes it.
+use super::{Host, Registry, beside, unknown};
 use crate::actor::{Mail, Sink};
 use lh_core::error::{Error, Fact, Result};
-use lh_host::{file, session::id};
-use lh_session::protocol::{Down, WireError};
-use std::{ffi::OsStr, path::PathBuf, sync::mpsc::Sender};
+use lh_host::file;
+use lh_host::session::id;
+use lh_session::protocol::Down;
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+};
 
-/// The directory beside the sessions that holds those put away.
-const ARCHIVE: &str = "archive";
+/// The empty file in a root's directory that marks the session put away.
+pub const MARKER: &str = "archived";
 
 /// Only a session a person began is put away, brought back, or deleted:
 /// an agent goes with it.
@@ -29,27 +33,9 @@ fn root(id: &str) -> Result<()> {
 }
 
 impl<H: Host> Registry<H> {
-    fn shelf(&self) -> PathBuf {
-        self.root.with_file_name(ARCHIVE)
-    }
-
     /// Where the session `id` is, or why it is not in reach.
     pub(super) fn placed(&self, id: &str) -> Result<PathBuf> {
-        self.locate(id).ok_or_else(|| self.away_or_unknown(id))
-    }
-
-    /// The error for a session `id` that is not in reach: one put away is
-    /// named, with the way back, so that nothing acts on it until its
-    /// directory is back; one that is nowhere is unknown. This is the one
-    /// rule of every command that names a session.
-    pub(super) fn away_or_unknown(&self, id: &str) -> Error {
-        if id::find(&self.shelf(), id).is_some() {
-            let why = "restore it first";
-
-            return Error::new("SessionArchived").with(Fact::Reason(why.into()));
-        }
-
-        unknown(id)
+        self.locate(id).ok_or_else(|| unknown(id))
     }
 
     /// The session `root` and every session beneath it that the owner
@@ -71,10 +57,9 @@ impl<H: Host> Registry<H> {
         tree
     }
 
-    /// Takes a session out of the list: its actors are closed, what the
-    /// owner knows of it is dropped, and it is kept out of later reports
-    /// from a first look at the disk.
-    fn forget(&mut self, root: &str, tree: &[String]) {
+    /// Takes a session out of the list: its actors are closed, and what the
+    /// owner knows of it is dropped.
+    fn forget(&mut self, tree: &[String]) {
         for id in tree {
             if let Some(entry) = self.live.remove(id) {
                 let _ = entry.handle.mail(Mail::Close);
@@ -82,31 +67,47 @@ impl<H: Host> Registry<H> {
             self.known.remove(id);
             self.rests.remove(id);
         }
-
-        self.away.insert(root.to_owned());
     }
 
-    /// Puts away the session `id`, with all beneath it. One in which
-    /// anything runs stays: it is stopped first.
+    /// Puts away the session `id`, with all beneath it. Only the marker is
+    /// written: nothing moves, and nothing stops, so a session in which
+    /// something runs goes on as it did.
     pub(super) fn archive(&mut self, id: &str) -> Result<()> {
+        self.mark_root(id, true)
+    }
+
+    /// Brings back the session `id` that was put away: the marker is
+    /// removed, and the lists are told the sessions are back.
+    pub(super) fn restore(&mut self, id: &str) -> Result<()> {
+        self.mark_root(id, false)
+    }
+
+    /// Writes or removes the marker of the root `id`, then tells every list
+    /// the briefs of its tree that the owner knows, each with its new flag.
+    fn mark_root(&mut self, id: &str, archived: bool) -> Result<()> {
         root(id)?;
         let path = self.placed(id)?;
         let name = path
             .file_name()
             .and_then(OsStr::to_str)
-            .ok_or_else(|| unknown(id))?;
-        let tree = self.tree(name);
+            .ok_or_else(|| unknown(id))?
+            .to_owned();
 
-        if let Some(error) = self.still_running(&tree) {
-            return Err(error);
+        let marker = path.join(MARKER);
+        if archived {
+            file::mark(&marker)?;
+        } else {
+            file::unmark(&marker)?;
         }
 
-        let shelf = self.shelf();
-        file::create_dir(&shelf)?;
-        file::move_dir(&path, &shelf.join(name))?;
-
-        self.forget(name, &tree);
-        self.tell(&Down::Gone { sessions: tree });
+        for session in self.tree(&name) {
+            let Some(known) = self.known.get_mut(&session) else {
+                continue;
+            };
+            known.brief.archived = archived;
+            let brief = known.brief.clone();
+            self.publish(&brief);
+        }
         Ok(())
     }
 
@@ -151,7 +152,7 @@ impl<H: Host> Registry<H> {
         let trash = beside::delete(&self.root)?;
         file::move_dir(&path, &trash)?;
 
-        self.forget(name, &tree);
+        self.forget(&tree);
         self.tell(&Down::Deleted { sessions: tree });
         Ok(trash)
     }
@@ -164,106 +165,101 @@ impl<H: Host> Registry<H> {
 
         Some(Error::new("SessionRuns").with(Fact::Reason(why)))
     }
+}
 
-    /// Whether `id` is a session put away or deleted since this start, or
-    /// beneath one.
-    pub(super) fn is_away(&self, id: &str) -> bool {
-        let root = id.split('/').next().unwrap_or(id);
+/// Most entries one start reads in the old `archive/`, junk included. The
+/// rest stay there, and the next start looks at them again.
+pub const MIGRATE_LIMIT: usize = 10_000;
 
-        self.away.contains(root)
+/// What [`migrate`] did with the old `archive/` directory.
+#[derive(Debug, Default)]
+pub struct Migration {
+    /// Roots moved into `sessions/`, each now marked as put away.
+    pub moved: usize,
+    /// Entries left in `archive/`, each named with why: a root that could
+    /// not move, and any entry that is not a root (a name that is not UTF-8,
+    /// a file, or an id that is not valid).
+    pub left: Vec<(String, String)>,
+    /// Whether the limit ran out before every entry was examined.
+    pub capped: bool,
+    /// Why `archive/` could not be read or removed, if it could not.
+    pub failed: Option<String>,
+}
+
+/// Moves each root an older daemon put away in `archive/` into `sessions/`,
+/// marked as put away. A root whose id `sessions/` already holds stays where
+/// it is, named in the result. Running it again is safe: a root already
+/// marked is marked again without harm.
+pub fn migrate(archive: &Path, sessions: &Path) -> Migration {
+    let mut migration = Migration::default();
+    match fs::symlink_metadata(archive) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return migration,
+        Ok(_) => {
+            migration.failed = Some("it is not a directory".into());
+            return migration;
+        }
+        Err(error) => {
+            migration.failed = Some(error.to_string());
+            return migration;
+        }
     }
-
-    /// Lists the sessions put away: one `Down::Archived` for each, then
-    /// `Done`. The shelf is read off the registry thread and nothing of a
-    /// session is started, so a listing says what its logs say and no more.
-    pub(super) fn archived(&mut self, tag: u64, mut sink: Sink<Down>) {
-        let shelf = self.shelf();
-
-        let slot = match self.fs.reserve() {
-            Ok(slot) => slot,
+    let entries = match fs::read_dir(archive) {
+        Ok(entries) => entries,
+        Err(error) => {
+            migration.failed = Some(error.to_string());
+            return migration;
+        }
+    };
+    for (read, entry) in entries.enumerate() {
+        if read == MIGRATE_LIMIT {
+            migration.capped = true;
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
             Err(error) => {
-                let error = WireError::from(&error);
-                let _ = sink.send(Down::Failed { tag, error });
-                return;
+                migration.failed.get_or_insert(error.to_string());
+                continue;
             }
         };
-
-        let _ = slot.send(Box::new(move |cancel| {
-            let listed = match scan::shelf(&shelf, cancel) {
-                Ok(listed) => listed,
-                Err(error) => {
-                    let error = WireError::from(&error);
-                    let _ = sink.send(Down::Failed { tag, error });
-                    return;
-                }
-            };
-
-            // A client that went away mid-list is told nothing more.
-            let sent = listed
-                .briefs
-                .into_iter()
-                .all(|brief| sink.send(Down::Archived { tag, brief }));
-            if !sent {
-                return;
-            }
-            // Each one it could not read is named, so that a listing never
-            // says less than the shelf holds.
-            for (id, why) in listed.unreadable {
-                let error = WireError::new("SessionUnreadable", &why, None);
-                if !sink.send(Down::Unreadable { tag, id, error }) {
-                    return;
-                }
-            }
-            // The names are bounded; the count says how many were left out.
-            if listed.unnamed > 0
-                && !sink.send(Down::Unnamed {
-                    tag,
-                    count: listed.unnamed as u64,
-                })
-            {
-                return;
-            }
-
-            let _ = sink.send(Down::Done { tag });
-        }));
-    }
-
-    /// Brings back the session `id` that was put away. The rename runs here;
-    /// scanning the restored session is a filesystem job so it never blocks
-    /// the registry thread.
-    pub(super) fn restore(&mut self, id: &str, mut reply: Sink<Result<()>>) {
-        let moved = (|| -> Result<(Sender<FsJob>, String)> {
-            root(id)?;
-            if !id::valid_id(id) {
-                return Err(unknown(id));
-            }
-            let path = id::find(&self.shelf(), id).ok_or_else(|| unknown(id))?;
-            let name = path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .ok_or_else(|| unknown(id))?
-                .to_owned();
-
-            let slot = self.fs.reserve()?;
-            file::move_dir(&path, &self.root.join(&name))?;
-            self.away.remove(&name);
-            Ok((slot, name))
-        })();
-
-        let (slot, name) = match moved {
-            Ok(moved) => moved,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        let Ok(name) = entry.file_name().into_string() else {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            migration
+                .left
+                .push((name, "its name is not UTF-8, so it stays".into()));
+            continue;
         };
-
-        let (root, inbox) = (self.root.clone(), self.inbox.clone());
-        let _ = slot.send(Box::new(move |cancel| {
-            let done = scan::session_until(&root, &name, &inbox, cancel).readable();
-            super::respond(&inbox, move || {
-                let _ = reply.send(done);
-            });
-        }));
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            migration
+                .left
+                .push((name, "it is not a directory, so it stays".into()));
+            continue;
+        }
+        if !id::valid_id(&name) {
+            migration
+                .left
+                .push((name, "it is not a valid session id, so it stays".into()));
+            continue;
+        }
+        let source = entry.path();
+        let target = sessions.join(&name);
+        if fs::symlink_metadata(&target).is_ok() {
+            let why = "sessions/ already holds an entry of this name";
+            migration.left.push((name, why.into()));
+            continue;
+        }
+        let moved =
+            file::mark(&source.join(MARKER)).and_then(|()| file::move_dir(&source, &target));
+        match moved {
+            Ok(()) => migration.moved += 1,
+            Err(error) => migration.left.push((name, error.to_string())),
+        }
     }
+
+    let empty = fs::read_dir(archive).is_ok_and(|mut rest| rest.next().is_none());
+    if empty && let Err(error) = fs::remove_dir(archive) {
+        migration.failed = Some(error.to_string());
+    }
+    migration
 }

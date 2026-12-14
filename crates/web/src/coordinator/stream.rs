@@ -38,8 +38,7 @@ impl Coordinator {
             Down::Hello { version, .. } => self.on_hello(version),
             Down::Briefs { briefs } => self.on_briefs(briefs),
             Down::Asked { session, asked } => self.approvals.set(session, asked),
-            Down::Gone { sessions } => self.on_gone(sessions, "was put away"),
-            Down::Deleted { sessions } => self.on_gone(sessions, "was deleted"),
+            Down::Deleted { sessions } => self.on_deleted(sessions),
             Down::Created { tag, session } => self.on_created(tag, session),
             Down::Profiles { tag, profiles } => {
                 if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
@@ -113,13 +112,20 @@ impl Coordinator {
             } => self.on_page(tag, session, from, records, wire_bytes),
             Down::Uploaded { tag, session, file } => self.on_uploaded(tag, session, file),
 
-            // The shelf is listed for the command line alone: this page asks
-            // for none of it, and an owner that says it anyway changes nothing
-            // here.
-            Down::Archived { .. }
-            | Down::Unreadable { .. }
-            | Down::Unnamed { .. }
-            | Down::Context { .. } => {}
+            Down::Context { .. } => {}
+            Down::Models { tag, models } => {
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
+                    // The profile's own is the first choice: the empty name
+                    // takes the model away.
+                    let own = ("profile's own".to_owned(), String::new());
+                    let names = models.into_iter().map(|name| (name.clone(), name));
+                    self.ask(
+                        command,
+                        Some(String::new()),
+                        std::iter::once(own).chain(names).collect(),
+                    );
+                }
+            }
         }
         self.flow();
         self.encode(recorded)

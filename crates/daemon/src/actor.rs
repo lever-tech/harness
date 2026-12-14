@@ -472,6 +472,8 @@ impl Report {
             id: id.to_owned(),
             saved: self.saved,
             attended: self.attended,
+            // The registry sets it: it is the one place that knows the markers.
+            archived: false,
             name: glance.name.clone(),
             opening: glance.opening.clone(),
             profile: glance.profile.clone(),
@@ -627,6 +629,9 @@ pub struct ResumedProfile {
     pub shells: Vec<Shell>,
     pub agent_descriptions: BTreeMap<String, String>,
     pub default_effort: Option<Effort>,
+    /// A model the reopen names that the session does not run on: switched
+    /// to as a settings change, so the chosen model is kept.
+    pub model: Option<String>,
 }
 
 impl<W: Workers> Actor<W> {
@@ -702,15 +707,43 @@ impl<W: Workers> Actor<W> {
         let (mut machine, first) = Machine::new(config, state)?;
 
         // What the profile asks for now, when the owner read it again.
+        let mut switch = None;
         if let Some(profile) = profile {
             machine.reframe(profile.frame, profile.default_effort)?;
             machine.reshell(profile.shells)?;
             machine.redescribe(profile.agent_descriptions)?;
+            switch = profile.model;
         }
 
         let (mut actor, mailbox) = Self::around(machine, log, workers);
 
         actor.perform(first, now)?;
+
+        // The model named for this reopen: the in-session switch takes it, so
+        // its record is the one a switch writes. A refusal ends the reopen.
+        if let Some(model) = switch {
+            // The effort the session keeps: `reframe` has already moved it to
+            // the profile's default if the new model does not offer it.
+            let effort = actor
+                .machine
+                .state()
+                .settings()
+                .and_then(|settings| settings.effort);
+            let change = SettingsChange {
+                model: Some(model),
+                effort: Some(effort),
+                ..SettingsChange::default()
+            };
+            let effects = actor.switch(Box::new(change), now);
+            let refused = effects.iter().find_map(|effect| match effect {
+                Effect::Refused(error) | Effect::Fault(error) => Some(error.clone()),
+                _ => None,
+            });
+            if let Some(error) = refused {
+                return Err(error);
+            }
+            actor.perform(effects, now)?;
+        }
 
         let effects = actor.machine.recover(now);
         actor.perform(effects, now)?;
@@ -1303,13 +1336,10 @@ impl<W: Workers> Actor<W> {
         let state = self.machine.state();
 
         if change.profile.is_some() || change.model.is_some() {
-            // A profile switch that names no model is back to that profile's
-            // own: a model named for one run does not stay.
-            let model = match (&change.model, change.profile.is_some()) {
-                (Some(model), _) => Some(model.as_str()),
-                (None, true) => Some(""),
-                (None, false) => None,
-            };
+            // A change that names no model keeps the one the session has:
+            // a profile switch does not reset a chosen model. Only an empty
+            // name (`Some("")`) returns the session to its profile's model.
+            let model = change.model.as_deref();
             // No profile named is the one the session is of now.
             let profile = change
                 .profile

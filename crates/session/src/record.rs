@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 
 /// A record's ordinal in its log. The `session` record is 0.
 pub type Seq = u64;

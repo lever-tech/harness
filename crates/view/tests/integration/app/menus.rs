@@ -151,7 +151,7 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
     assert_eq!(app.focus(), Focus::Composer);
 
     // The border says the effort that is in force.
-    assert!(border(&mut app).ends_with("p m low ─"));
+    assert!(border(&mut app).ends_with("p m low review ─"));
 
     // During an active turn, `/name` applies immediately without claiming deferral,
     // while deferred settings like `/effort` announce that they wait for the next request.
@@ -702,6 +702,145 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
     });
     app.handle(refused, 0);
     assert!(text(&mut app).contains("UnknownProfile · profiles: sol, luna"));
+}
+
+/// A change of model: its name, or the empty string for the profile's own.
+fn model_change(key: u64, model: &str) -> Vec<Intent> {
+    vec![Intent::Send(Up::Set {
+        tag: key + 2,
+        session: "root".into(),
+        name: None,
+        effort: None,
+        profile: None,
+        shell: None,
+        switch: None,
+        model: Some(model.to_owned()),
+    })]
+}
+
+#[test]
+fn the_session_goes_on_with_a_model_the_owner_lists_or_the_profiles_own() {
+    let mut app = settled(Glance {
+        profile: "sol".into(),
+        model: "m".into(),
+        ..Glance::default()
+    });
+
+    kind(&mut app, "/model");
+    let asks = [Intent::Send(Up::Models { tag: 3 })];
+    assert_eq!(press(&mut app, char(' ')), asks);
+
+    let offered = Down::Models {
+        tag: 3,
+        models: vec!["big".into(), "small".into()],
+    };
+    app.handle(Occurrence::Down(offered), 0);
+
+    // The profile's own is the first item, then each name the owner lists.
+    let rows = listed(&mut app);
+    assert_eq!(rows[0], "profile's own", "{rows:?}");
+    assert_eq!(rows[1], "big", "{rows:?}");
+    assert_eq!(rows[2], "small", "{rows:?}");
+
+    // Choosing a name sends it, and nothing else changes.
+    kind(&mut app, "bi");
+    assert_eq!(enter(&mut app), model_change(2, "big"));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    // Choosing the profile's own sends the empty string: the model taken
+    // away, and the profile's own in force. The second list is asked for
+    // and answered like the first.
+    kind(&mut app, "/model");
+    assert_eq!(
+        press(&mut app, char(' ')),
+        [Intent::Send(Up::Models { tag: 5 })]
+    );
+    app.handle(
+        Occurrence::Down(Down::Models {
+            tag: 5,
+            models: vec!["big".into(), "small".into()],
+        }),
+        0,
+    );
+    kind(&mut app, "profile's");
+    assert_eq!(enter(&mut app), model_change(4, ""));
+}
+
+#[test]
+fn typing_a_model_name_after_the_command_sends_it_without_a_list() {
+    let mut app = settled(Glance {
+        profile: "sol".into(),
+        model: "m".into(),
+        ..Glance::default()
+    });
+
+    // The space after the command opens its stage, which asks the owner for
+    // the models; the word typed after it is what Enter chooses.
+    kind(&mut app, "/model");
+    assert_eq!(
+        press(&mut app, char(' ')),
+        [Intent::Send(Up::Models { tag: 3 })]
+    );
+    app.handle(
+        Occurrence::Down(Down::Models {
+            tag: 3,
+            models: vec!["big".into(), "small".into()],
+        }),
+        0,
+    );
+    kind(&mut app, "big");
+    assert_eq!(enter(&mut app), model_change(2, "big"));
+    assert_eq!(app.focus(), Focus::Composer);
+}
+
+#[test]
+fn model_is_in_the_palette_after_profile() {
+    let mut app = settled(Glance {
+        profile: "sol".into(),
+        model: "m".into(),
+        ..Glance::default()
+    });
+
+    press(&mut app, control('p'));
+    kind(&mut app, "model");
+    let rows = listed(&mut app);
+    assert!(rows.iter().any(|row| row.starts_with("model")), "{rows:?}");
+    press(&mut app, Key::new(Code::Esc));
+}
+
+#[test]
+fn a_child_session_takes_no_model_and_is_told_so() {
+    // A child is shown: its id has a slash, and the view follows it so.
+    let mut app = App::new(
+        "root/child".into(),
+        ME.into(),
+        origin(),
+        Env::default(),
+        60,
+        18,
+    )
+    .unwrap();
+    app.open();
+    let head = Occurrence::Down(Down::Event {
+        session: "root/child".into(),
+        event: Event::Head {
+            next: 0,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        },
+    });
+    app.handle(head, 0);
+
+    kind(&mut app, "/model");
+    assert!(enter(&mut app).is_empty());
+    // The border holds the notice to its width, so the names are what shows.
+    assert!(
+        text(&mut app).contains("root/child: an agent goes with"),
+        "{}",
+        text(&mut app)
+    );
 }
 
 #[test]

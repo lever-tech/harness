@@ -2,7 +2,6 @@ use super::resume::{Class, KEY, LOOK, SLICE, STOP_LIMIT, SUBMIT, TAIL_PAGES};
 use super::*;
 use lh_core::{
     conversation::{Message, Role},
-    error::Class as ErrorClass,
     record::{Failure, InputOrigin},
     status::Timing,
 };
@@ -779,33 +778,6 @@ fn an_interrupted_turn_says_how_to_go_on() {
         ..done
     };
     assert_eq!(finish(&completed, SESSION).unwrap(), 0);
-}
-
-#[test]
-fn a_completed_turn_the_owner_would_not_archive_says_so() {
-    // The owner's own error, as its refusal comes over the wire: the name at
-    // its head is the class the run ends with.
-    let refusal = WireError::new(
-        "RuntimeStopping",
-        "RuntimeStopping · session ab",
-        Some("RuntimeStopping: ab is stopping; wait for it"),
-    );
-    let (saying, code) = refused("ab", &refusal);
-
-    assert!(
-        saying.starts_with("lh: ab completed; not archived: RuntimeStopping: ab is stopping"),
-        "{saying}"
-    );
-    assert_eq!(code, ErrorClass::of("RuntimeStopping").exit_code());
-
-    // A refusal whose class is not the wrapper's: the code is the owner's,
-    // never this run's guess at one.
-    let cancelled = WireError::code(Error::CANCELLED);
-    let (saying, code) = refused("ab", &cancelled);
-
-    assert!(saying.ends_with(Error::CANCELLED), "{saying}");
-    assert_eq!(code, 130, "the owner's own code");
-    assert_ne!(code, ErrorClass::of("SessionNotArchived").exit_code());
 }
 
 #[test]

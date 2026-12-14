@@ -95,11 +95,12 @@ pub(super) fn wait_for<T>(
     }
 }
 
-/// Makes a new session for `invocation`, with `seen` hearing every message
-/// that arrives meanwhile.
+/// Makes a new session for `invocation`, put away when `archived` is set, with
+/// `seen` hearing every message that arrives meanwhile.
 pub(super) fn create(
     connection: &mut Connection,
     invocation: &Invocation<'_>,
+    archived: bool,
     seen: impl FnMut(&Down) -> Result<()>,
 ) -> Result<String> {
     let up = Up::Create {
@@ -109,6 +110,7 @@ pub(super) fn create(
         shells: super::shells(invocation)?,
         model: invocation.get("model").map(str::to_owned),
         auto: invocation.has("auto"),
+        archived,
     };
 
     ask(
@@ -288,8 +290,9 @@ fn prefix(briefs: &[Brief], query: &str) -> Result<Option<Brief>> {
         [one] => Ok(Some((*one).clone())),
         [] => Ok(None),
         _ => {
-            // Include quiet children of the named tree as well as its visible rows.
-            let ids = roster::list(briefs, Some(query))
+            // Include quiet children of the named tree as well as its visible rows,
+            // and the sessions put away, which a prefix may name as well.
+            let ids = roster::all(briefs)
                 .into_iter()
                 .filter(|(_, brief)| {
                     brief.id.starts_with(query) && brief.id.matches('/').count() == depth
@@ -395,6 +398,7 @@ mod tests {
         Brief {
             id: id.to_owned(),
             saved: true,
+            archived: false,
             attended: true,
             name: None,
             opening: None,

@@ -111,6 +111,7 @@ fn child_authority() {
             shells: Vec::new(),
             reply: reply.into(),
             model: None,
+            archived: false,
         })
         .unwrap();
     assert_eq!(

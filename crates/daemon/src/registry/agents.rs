@@ -29,10 +29,12 @@ use std::{
 pub enum Ask {
     /// Start the child `name`, or send it its next message. A new child's
     /// shells are its own profile's, resolved in `directory`, where its
-    /// parent's were; it runs under `grant`.
+    /// parent's were; it runs under `grant`. `model` is the model its
+    /// parent's `agents` entry names, when that entry names one.
     Send {
         name: String,
         profile: String,
+        model: Option<String>,
         prompt: String,
         directory: PathBuf,
         dispatch: Dispatch,
@@ -232,6 +234,7 @@ impl<H: Host> Registry<H> {
             Ask::Send {
                 name,
                 profile,
+                model,
                 prompt,
                 directory,
                 dispatch,
@@ -250,8 +253,9 @@ impl<H: Host> Registry<H> {
                     grant: Some(grant.clone()),
                     // A child starts from its own profile, where the profile says.
                     shells: Vec::new(),
-                    // A child runs on the model its own profile names.
-                    model: None,
+                    // A child runs on its parent's entry's model when it names
+                    // one; else on the model its own profile names.
+                    model,
                 };
 
                 // The key is the parent's record of this send, so a send
@@ -571,11 +575,7 @@ impl<H: Host> Registry<H> {
         let mut cold = Vec::new();
         for name in names {
             let id = child(parent, name);
-            if self.known.contains_key(&id)
-                || self.live.contains_key(&id)
-                || self.is_away(&id)
-                || !id::valid_id(&id)
-            {
+            if self.known.contains_key(&id) || self.live.contains_key(&id) || !id::valid_id(&id) {
                 continue;
             }
             let dir = agents_dir.get_or_insert_with(|| {
@@ -649,7 +649,7 @@ impl<H: Host> Registry<H> {
                 reply(Err(Error::new(Error::CANCELLED).report(false)), Ack::noop());
                 return;
             }
-            if self.known.contains_key(&id) || self.live.contains_key(&id) || self.is_away(&id) {
+            if self.known.contains_key(&id) || self.live.contains_key(&id) {
                 continue;
             }
             match result {

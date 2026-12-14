@@ -215,6 +215,19 @@ fn an_agent_record_takes_only_profile_and_name() {
 }
 
 #[test]
+fn an_agent_record_takes_a_model_without_a_name() {
+    let tree = two_models(
+        "  home: {model: models/m, agents: [{profile: helper, model: other}]}
+  helper: {description: Takes the model its entry names.}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    assert_eq!(cfg.profile.agents, ["helper"]);
+    assert_eq!(cfg.profile.agent_models["helper"], "models/other");
+}
+
+#[test]
 fn an_agent_record_that_names_no_profile_is_refused() {
     let error = parse(
         &listed(
@@ -334,4 +347,257 @@ fn check_says_what_is_wrong_with_an_aliased_agent_once() {
         1,
         "the same unknown profile, reported once\n{report}"
     );
+}
+
+/// Two models, `m` and `other`, and the `profiles` given.
+fn two_models(profiles: &str) -> Tree {
+    written(&format!(
+        "models: {{m: {INLINE}, other: {{id: o, provider: {{endpoint: https://provider.invalid/x}}}}}}\nprofiles:\n{profiles}"
+    ))
+}
+
+#[test]
+fn a_child_with_no_model_takes_its_parents() {
+    let tree = listed(
+        "  home: {model: models/m, agents: [helper]}
+  helper: {description: Takes the parent's model.}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    assert_eq!(cfg.profile.agents, ["helper"]);
+    assert_eq!(cfg.profile.agent_models["helper"], "models/m");
+}
+
+#[test]
+fn a_child_inherits_through_a_child_with_no_model() {
+    let tree = listed(
+        "  home: {model: models/m, agents: [mid]}
+  mid: {agents: [leaf]}
+  leaf: {description: Two edges down.}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    assert_eq!(cfg.profile.agent_models["mid"], "models/m");
+
+    // `mid` has no model of its own, so `leaf` is given the one `mid` runs
+    // on: the model `mid` is started on, here chosen for this run.
+    let mid = Config::parse(
+        Path::new("/home/config.yaml"),
+        &tree,
+        Some("mid"),
+        Some("models/m"),
+        |_| {
+            Ok(Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
+        },
+    )
+    .unwrap();
+
+    assert_eq!(mid.profile.agent_models["leaf"], "models/m");
+}
+
+#[test]
+fn an_agents_entry_model_overrides_the_childs_own() {
+    let tree = two_models(
+        "  home: {model: models/m, agents: [{profile: helper, name: builder, model: other}]}
+  helper: {model: models/m}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    assert_eq!(cfg.profile.agent_models["builder"], "models/other");
+}
+
+#[test]
+fn an_agents_entry_model_is_resolved_in_the_root_that_writes_it() {
+    let root = format!(
+        "models: {{m: {INLINE}, big: {{id: root-big, provider: {{endpoint: https://provider.invalid/x}}}}}}\nprofiles: {{home: {{model: models/m, agents: [{{profile: crew/lead, name: boss, model: big}}]}}}}\ncrew: {{include: crew.yaml, with: {{m: {INLINE}}}}}\n"
+    );
+    let crew = "inputs: [m]\nmodels: {big: {id: crew-big, provider: {endpoint: https://provider.invalid/x}}}\nprofiles: {lead: {model: m}}\n";
+    let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", crew)]).unwrap();
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    // The root writes `big`, so it is the root's `big`, not the crew's.
+    assert_eq!(cfg.profile.agent_models["boss"], "models/big");
+}
+
+#[test]
+fn an_agents_entry_model_is_resolved_in_the_crew_that_writes_it() {
+    let root = format!(
+        "models: {{m: {INLINE}, big: {{id: root-big, provider: {{endpoint: https://provider.invalid/x}}}}}}\nprofiles: {{home: {{model: models/m, agents: [crew/lead]}}}}\ncrew: {{include: crew.yaml, with: {{m: {INLINE}}}}}\n"
+    );
+    let crew = "inputs: [m]\nmodels: {big: {id: crew-big, provider: {endpoint: https://provider.invalid/x}}}\nprofiles: {lead: {model: m, agents: [{profile: helper, name: boss, model: big}]}, helper: {model: m}}\n";
+    let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", crew)]).unwrap();
+    let cfg = parse(&tree, Some("crew/lead")).unwrap();
+
+    // The crew writes `big`, so it names the crew's own model, not the root's.
+    assert_eq!(cfg.profile.agent_models["boss"], "crew/models/big");
+}
+
+#[test]
+fn a_childs_own_model_beats_the_inherited_one() {
+    let tree = two_models(
+        "  home: {model: models/m, agents: [helper]}
+  helper: {model: models/other}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    assert!(!cfg.profile.agent_models.contains_key("helper"));
+}
+
+#[test]
+fn a_root_with_no_model_and_no_default_still_fails() {
+    let error = parse(
+        &listed("  home: {description: Names no model.}\n"),
+        Some("home"),
+    )
+    .err()
+    .unwrap();
+
+    assert_eq!(error.name(), "InvalidConfig", "{error}");
+    assert!(error.report(false).contains("names no model"), "{error}");
+}
+
+#[test]
+fn a_model_less_child_under_a_parent_with_one_parses() {
+    // On base this is refused: the child is read as a root with no model.
+    let tree = listed("  home: {model: models/m, agents: [helper]}\n  helper: {}\n");
+
+    assert!(parse(&tree, Some("home")).is_ok());
+}
+
+#[test]
+fn check_does_not_report_a_hidden_worker_reached_only_as_an_agent() {
+    let (report, names) = checked(
+        "  home: {model: models/m, agents: [worker]}
+  worker: {hidden: true}
+",
+    );
+
+    assert_eq!(names, Vec::<String>::new(), "{report}");
+}
+
+#[test]
+fn check_still_reports_a_model_less_offered_profile() {
+    let (report, names) = checked(
+        "  home: {model: models/m}
+  orphan: {description: Offered and names no model.}
+",
+    );
+
+    assert_eq!(names, ["InvalidConfig"], "{report}");
+    assert!(report.contains("names no model"), "{report}");
+}
+
+#[test]
+fn a_child_with_no_model_takes_the_default_model() {
+    let tree = written(&format!(
+        "models: {{m: {INLINE}}}\ndefault: {{profile: home, model: models/m}}\nprofiles:\n  home: {{agents: [helper]}}\n  helper: {{description: Takes the default's model.}}\n"
+    ));
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    assert_eq!(cfg.profile.agent_models["helper"], "models/m");
+}
+
+#[test]
+fn an_agents_entry_naming_an_unknown_model_is_refused_at_the_entry() {
+    let tree = listed(
+        "  home: {model: models/m, agents: [{profile: helper, name: builder, model: nope}]}
+  helper: {model: models/m}
+",
+    );
+    let error = parse(&tree, Some("home")).err().unwrap();
+
+    assert_eq!(error.name(), "UnknownModel", "{error}");
+    assert!(
+        error.report(false).contains("`nope` names no model"),
+        "{error}"
+    );
+    assert!(error.report(false).contains("line: 3"), "{error}");
+}
+
+#[test]
+fn check_reports_an_unknown_entry_model_once() {
+    let (report, names) = checked(
+        "  home: {model: models/m, agents: [{profile: helper, name: builder, model: nope}]}
+  helper: {model: models/m}
+",
+    );
+
+    assert_eq!(names, ["UnknownModel"], "{report}");
+}
+
+#[test]
+fn show_writes_an_entry_model_and_no_inherited_one() {
+    let tree = two_models(
+        "  home: {model: models/m, agents: [{profile: helper, name: builder, model: other}, scout]}
+  helper: {model: models/m}
+  scout: {}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+    let text = crate::show::show(&cfg, &tree, |path| path.display().to_string()).unwrap();
+
+    assert!(
+        text.contains(r#"{"model":"models/other","name":"builder","profile":"helper"}"#),
+        "{text}"
+    );
+    assert!(text.contains(r#""scout""#), "{text}");
+    assert!(!text.contains("models/m"), "{text}");
+}
+
+#[test]
+fn an_inline_parent_model_adds_no_entry_for_a_child_with_its_own() {
+    let tree = listed(
+        "  home: {model: {id: m2, provider: {endpoint: https://provider.invalid/x}}, agents: [helper]}
+  helper: {model: models/m}
+",
+    );
+    let cfg = parse(&tree, Some("home")).unwrap();
+
+    assert!(cfg.profile.agent_models.is_empty());
+}
+
+#[test]
+fn a_model_less_child_of_an_inline_parent_takes_default_as_it_would_alone() {
+    // The one exception: an inline model has no name to pass down, so the
+    // child resolves on its own, as it would with no parent at all.
+    let tree = written(&format!(
+        "models: {{m: {INLINE}}}\ndefault: {{profile: home, model: models/m}}\nprofiles:\n  home: {{model: {{id: inline-id, provider: {{endpoint: https://provider.invalid/x}}}}, agents: [helper]}}\n  helper: {{description: Takes the default's model.}}\n"
+    ));
+    let parent = parse(&tree, Some("home")).unwrap();
+    let child = parse(&tree, Some("helper")).unwrap();
+
+    assert_eq!(parent.profile.id, "inline-id");
+    assert_eq!(child.profile.id, "m");
+    assert!(!parent.profile.agent_models.contains_key("helper"));
+}
+
+#[test]
+fn a_model_less_child_of_an_inline_parent_with_no_default_names_no_model() {
+    let tree = listed(
+        "  home: {model: {id: m2, provider: {endpoint: https://provider.invalid/x}}, agents: [helper]}
+  helper: {description: Names no model.}
+",
+    );
+    let error = parse(&tree, Some("home")).err().unwrap();
+
+    assert_eq!(error.name(), "InvalidConfig", "{error}");
+    assert!(error.report(false).contains("names no model"), "{error}");
+}
+
+#[test]
+fn check_does_not_report_a_model_less_worker_written_before_its_parent() {
+    let (report, names) = checked(
+        "  worker: {hidden: true}
+  home: {model: models/m, agents: [worker]}
+",
+    );
+
+    assert_eq!(names, Vec::<String>::new(), "{report}");
 }

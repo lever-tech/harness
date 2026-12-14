@@ -610,6 +610,7 @@ mod tests {
             profile: String::new(),
             effort: None,
             shells: None,
+            model: None,
             off: std::collections::BTreeMap::new(),
             agent_descriptions: std::collections::BTreeMap::new(),
         };

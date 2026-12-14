@@ -7,6 +7,16 @@ use super::*;
 const NOTICE_MS: u64 = 3_000;
 
 #[test]
+fn alt_g_j_opens_the_model_choice_and_asks_the_owner_for_the_models() {
+    let mut app = following();
+    assert!(press_at(&mut app, key("alt+g"), 1_000).is_empty());
+
+    let sent = press_at(&mut app, char('j'), 1_100);
+    assert_eq!(sent, [Intent::Send(Up::Models { tag: 3 })]);
+    assert!(border_at(&mut app, 1_100).starts_with("─ model ·"));
+}
+
+#[test]
 fn the_letter_after_the_prefix_runs_its_command() {
     // `help`, from the two keys, once the first has waited on the border.
     let mut app = following();

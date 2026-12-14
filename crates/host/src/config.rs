@@ -197,10 +197,22 @@ impl Config {
             .collect()
     }
 
+    /// The canonical id of the model `name` names in the file at `path`.
+    pub fn canonical_model_id(path: &Path, name: &str) -> Result<String> {
+        let path = absolute(path)?;
+        settings::Config::canonical_model_id(&tree(&path)?.0, name)
+    }
+
     /// The listed profiles, the default first.
     pub fn offered(path: &Path) -> Result<Vec<String>> {
         let path = absolute(path)?;
         settings::Config::offered(&tree(&path)?.0)
+    }
+
+    /// The models the file's root `models` map holds, in written order.
+    pub fn models(path: &Path) -> Result<Vec<String>> {
+        let path = absolute(path)?;
+        settings::Config::model_names(&tree(&path)?.0)
     }
 
     /// How the file at `path` says a client looks, how much of a session it

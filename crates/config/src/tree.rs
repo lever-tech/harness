@@ -370,6 +370,12 @@ impl Tree {
         self.walk(0, path, 0)
     }
 
+    /// What `path` points at, read from the file `at` is written in: the scope
+    /// a name there is looked up in, not the person's root.
+    pub(crate) fn find_from(&self, at: At<'_>, path: &str) -> Result<Option<Found<'_>>> {
+        self.walk(at.scope, path, 0)
+    }
+
     fn walk(&self, scope: usize, path: &str, hops: usize) -> Result<Option<Found<'_>>> {
         if hops > 4 * DEPTH {
             return Err(Error::new("NameCycle"));

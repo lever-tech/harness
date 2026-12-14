@@ -119,6 +119,10 @@ impl RegistryHost for Host {
         Ok(names.into_iter().map(|name| self.offer(name)).collect())
     }
 
+    fn models(&self) -> Result<Vec<String>> {
+        Config::models(&self.path)
+    }
+
     fn loadable(&self, profile: &str) -> Result<Vec<Loadable>> {
         let profile = Some(profile).filter(|profile| !profile.is_empty());
         let config = Config::load(&self.path, profile, None)?;
@@ -172,11 +176,19 @@ impl RegistryHost for Host {
             .or_else(|| start.birth.map(|birth| birth.profile.as_str()))
             // A client that names none means the configuration's default.
             .filter(|profile| !profile.is_empty());
-        // The model a client named for this session, else the one its
-        // profile names: the whole record, so the provider, the window and
-        // the rates are the paired model's.
-        let model = options
+        // The model the session runs on, else its profile's own: a client
+        // naming one now, then the one the session kept, then its birth's.
+        // Empty is none. The whole record is the model's, so the provider,
+        // the window and the rates are the paired model's. A child's model is
+        // fixed for life: a client's is never its source, and one it names
+        // differently is refused below.
+        let child = start.id.contains('/');
+        let named = options
+            .filter(|_| !child)
             .and_then(|options| options.model.as_deref())
+            .filter(|model| !model.is_empty());
+        let model = named
+            .or_else(|| saved_settings.and_then(|settings| settings.model.as_deref()))
             .or_else(|| start.birth.and_then(|birth| birth.model.as_deref()))
             .filter(|model| !model.is_empty());
         let mut config = Config::load(&self.path, profile, model)?;
@@ -196,7 +208,37 @@ impl RegistryHost for Host {
             {
                 return Err(Error::new("SettingsChanged"));
             }
+            // A child's model is fixed: a different model named for it is
+            // refused. `config` runs on what the child keeps, or its birth's,
+            // or its profile's own, and both sides are canonical ids, since a
+            // client may name the same model another way.
+            if child
+                && let Some(asked) = options
+                    .and_then(|options| options.model.as_deref())
+                    .filter(|model| !model.is_empty())
+                && config.model_id.as_deref()
+                    != Some(Config::canonical_model_id(&self.path, asked)?.as_str())
+            {
+                return Err(Error::new("SettingsChanged"));
+            }
         }
+        // A root that names a model other than the one it runs on is switched
+        // to it, through the same settings change as the in-session switch.
+        // A reopen naming the same model, or none, switches nothing.
+        let switch = match named {
+            Some(name) if saved_settings.is_some() => {
+                let kept = match saved_settings
+                    .and_then(|settings| settings.model.as_deref())
+                    .filter(|model| !model.is_empty())
+                {
+                    Some(kept) => Some(Config::canonical_model_id(&self.path, kept)?),
+                    None => Config::load(&self.path, profile, None)?.model_id.clone(),
+                };
+                let asked = Config::canonical_model_id(&self.path, name)?;
+                (kept.as_deref() != Some(asked.as_str())).then(|| name.to_owned())
+            }
+            _ => None,
+        };
         if let Some(options) = options {
             config.auto = options.auto;
             if let Some(effort) = options.effort {
@@ -254,6 +296,7 @@ impl RegistryHost for Host {
             opened.name = saved_settings
                 .and_then(|settings| settings.name.clone())
                 .or_else(|| options.and_then(|options| options.name.clone()));
+            opened.model = model.map(str::to_owned);
         }
         let born = match &existing {
             Some((_, born, _)) => born,
@@ -287,6 +330,7 @@ impl RegistryHost for Host {
                     shells,
                     agent_descriptions,
                     default_effort,
+                    model: switch,
                 });
 
                 Actor::resume(log, replayed, machine, profile, workers, now)?

@@ -2,10 +2,11 @@
 //!
 //! Where one piece ends and the next begins is a space and a change of
 //! style; the rule that fills the row says the rest of it is a rule, so no
-//! mark stands between parts. At either end a rule and a space frame the row
-//! while the text fits beside them, and give way to the text when they would
-//! cost a word of it. What is left is a count of glyphs, which a test holds
-//! without locking the words.
+//! mark stands between parts. A rule and a space frame each side that says
+//! something while the text fits beside them, and give way to the text when
+//! they would cost a word of it. A side that says nothing has no rule, so
+//! the fill runs to the row's end. What is left is a count of glyphs, which
+//! a test holds without locking the words.
 use super::sessions::{at, brief, known};
 use super::*;
 use lh_core::usage::UsageTotal;
@@ -22,6 +23,11 @@ fn glyphs(row: &str) -> BTreeSet<char> {
     row.chars()
         .filter(|ch| !ch.is_alphanumeric() && !ch.is_whitespace() && !"$./".contains(*ch))
         .collect()
+}
+
+/// Whether `ch` is a word of the border: neither a space nor a rule.
+fn is_word(ch: char) -> bool {
+    !ch.is_whitespace() && ch != '─'
 }
 
 /// Whether `row` holds a frame of the animation the transcript spends.
@@ -43,10 +49,17 @@ fn edge(app: &mut App) -> String {
 }
 
 /// The level the border's right names, where it names one. Its word is the
-/// last on the row, ahead of the rule that closes it.
+/// last before the session's name, which closes the row ahead of its rule.
 fn named(app: &mut App) -> Option<Zoom> {
-    let row = border(app);
+    zoom_before_name(&border(app))
+}
+
+/// The level a row names just before the session's name, if it names one.
+/// The name is the row's last word before its rule, the one the fixture's
+/// session has, so the word before it is the zoom.
+fn zoom_before_name(row: &str) -> Option<Zoom> {
     let row = row.trim_end_matches(['─', ' ']);
+    let row = row.rsplit_once(' ').map_or(row, |(before, _)| before);
 
     [Zoom::Story, Zoom::Steps, Zoom::All]
         .into_iter()
@@ -59,11 +72,8 @@ fn named(app: &mut App) -> Option<Zoom> {
 /// once the notice has gone.
 fn named_at(app: &mut App, now_ms: u64) -> Option<Zoom> {
     let rows: Vec<String> = app.screen(now_ms).lines.iter().map(Line::text).collect();
-    let row = rows[rows.len() - 2].trim_end_matches(['─', ' ']);
 
-    [Zoom::Story, Zoom::Steps, Zoom::All]
-        .into_iter()
-        .find(|level| row.ends_with(level.name()))
+    zoom_before_name(&rows[rows.len() - 2])
 }
 
 /// A brief that spent `usd` on responses the provider priced.
@@ -150,13 +160,18 @@ fn the_border_names_no_separator_and_spends_two_glyphs_at_most() {
 
             assert!(!touching, "{width} {phase:?}: {row}");
 
-            // The frame is a rule and a space at each end, or neither end.
+            // Each end is judged on its own. Where the head opens on a rule and
+            // its space, a word stands after that space: a frame around nothing
+            // is no frame. The tail is the same at the other end. A rule never
+            // sits across a space from another rule.
             let raw = app.screen(0).lines[16].text();
-            assert_eq!(
-                raw.starts_with("─ "),
-                raw.ends_with(" ─"),
-                "{width} {phase:?}: {raw:?}"
-            );
+            if let Some(after) = raw.strip_prefix("─ ") {
+                assert!(after.starts_with(is_word), "{width} {phase:?}: {raw:?}");
+            }
+            if let Some(before) = raw.strip_suffix(" ─") {
+                assert!(before.ends_with(is_word), "{width} {phase:?}: {raw:?}");
+            }
+            assert!(!raw.contains("─ ─"), "{width} {phase:?}: {raw:?}");
 
             // The fill is the frame, and the whole of what a row with
             // nothing cut and nothing hidden needs.
@@ -179,8 +194,8 @@ fn the_frame_is_a_rule_and_a_space_at_each_end_and_gives_way_to_the_text() {
         0,
     );
     let row = app.screen(0).lines[16].text();
-    assert!(row.starts_with("─ root $1.24 "), "{row:?}");
-    assert!(row.ends_with(" fake max ─"), "{row:?}");
+    assert!(row.starts_with("─ $1.24 "), "{row:?}");
+    assert!(row.ends_with(" fake max root ─"), "{row:?}");
 
     // Where the frame would cost a word, the words take its columns: the
     // whole text stands at the edges and the rule fills what is left.
@@ -192,7 +207,35 @@ fn the_frame_is_a_rule_and_a_space_at_each_end_and_gives_way_to_the_text() {
         0,
     );
     let row = app.screen(0).lines[16].text();
-    assert_eq!(row, "root $1.24 ──── fake max");
+    assert_eq!(row, "$1.24 ──── fake max root");
+}
+
+/// A side that says nothing has no rule beside it, so the fill runs to the
+/// row's end and no gap of a space stands between two rules. The identity
+/// stands at the right end, so the left is the side that is empty here: the
+/// row is the fill, then the name and its frame.
+#[test]
+fn an_empty_side_has_no_edge_and_no_gap() {
+    for width in [12u16, 24, 40, 80] {
+        let mut origin = origin();
+        origin.status.left = Vec::new();
+        let mut app =
+            App::new("root".into(), ME.into(), origin, Env::default(), width, 18).unwrap();
+
+        app.open();
+        let raw = app.screen(0).lines[16].text();
+
+        // The frame stands at the tail, beside the identity, and it fills the
+        // row exactly.
+        assert_eq!(raw.chars().count(), usize::from(width), "{width}: {raw:?}");
+        assert!(raw.ends_with(" root ─"), "{width}: {raw:?}");
+
+        // The head is the fill itself: a rule with no space after the row's
+        // start, and no gap anywhere.
+        assert!(raw.starts_with('─'), "{width}: {raw:?}");
+        assert!(!raw.starts_with("─ "), "{width}: {raw:?}");
+        assert!(!raw.contains("─ ─"), "{width}: {raw:?}");
+    }
 }
 
 /// A notice speaks over the right of the border for its three seconds, and
@@ -211,8 +254,8 @@ fn a_notice_takes_the_right_of_the_border_and_no_piece_of_the_left() {
     let piece = "24%";
     let at = at_rest.find(piece).expect(&at_rest);
 
-    assert!(at_rest.starts_with("─ root $1.24 "), "{at_rest:?}");
-    assert!(at_rest.ends_with(" fake max ─"), "{at_rest:?}");
+    assert!(at_rest.starts_with("─ $1.24 "), "{at_rest:?}");
+    assert!(at_rest.ends_with(" fake max root ─"), "{at_rest:?}");
 
     app.handle(
         Occurrence::Down(Down::Failed {
@@ -229,10 +272,12 @@ fn a_notice_takes_the_right_of_the_border_and_no_piece_of_the_left() {
 
     // The right says the notice where it said what the session runs on.
     assert!(notice.contains("cannot do that"), "{notice:?}");
-    assert!(!notice.ends_with(" fake max ─"), "{notice:?}");
+    assert!(!notice.ends_with(" fake max root ─"), "{notice:?}");
 
-    // The left says what it said, where it said it.
-    assert!(notice.starts_with("─ root $1.24 "), "{notice:?}");
+    // The name stays at the end, and the left says what it said, where it said
+    // it.
+    assert!(notice.ends_with(" root ─"), "{notice:?}");
+    assert!(notice.starts_with("─ $1.24 "), "{notice:?}");
     assert!(notice[at..].starts_with(piece), "{notice:?}");
 }
 
@@ -371,19 +416,19 @@ fn window(used: f64, reset_ms: Option<u64>) -> lh_core::limits::Window {
 #[test]
 fn a_border_with_no_reading_is_the_border_it_was() {
     for (width, row) in [
-        (24, "root $1.24 ──── fake max"),
-        (40, "─ root $1.24 24% ──────────── fake max ─"),
+        (24, "$1.24 ──── fake max root"),
+        (40, "─ $1.24 24% ──────────── fake max root ─"),
         (
             60,
-            "root $1.24 24% 1 agent at work 1 asks 1 running ─── fake max",
+            "$1.24 24% 1 agent at work 1 asks 1 running ─── fake max root",
         ),
         (
             80,
-            "─ root $1.24 24% 1 agent at work 1 asks 1 running ─────────────────── fake max ─",
+            "─ $1.24 24% 1 agent at work 1 asks 1 running ─────────────────── fake max root ─",
         ),
         (
             120,
-            "─ root $1.24 24% 1 agent at work 1 asks 1 running ─────────────────────────────────────────────────────────── fake max ─",
+            "─ $1.24 24% 1 agent at work 1 asks 1 running ─────────────────────────────────────────────────────────── fake max root ─",
         ),
     ] {
         let mut app = spent();
@@ -427,28 +472,28 @@ fn a_reading_costs_no_count_and_flips_no_frame() {
     for (width, without, with) in [
         (
             40,
-            "─ root $1.24 24% ──────────── fake max ─",
-            "─ root $1.24 24% ──────────── fake max ─",
+            "─ $1.24 24% ──────────── fake max root ─",
+            "─ $1.24 24% ──────────── fake max root ─",
         ),
         (
             48,
-            "root $1.24 24% 1 agent at work 1 asks ─ fake max",
-            "root $1.24 24% 1 agent at work 1 asks ─ fake max",
+            "$1.24 24% 1 agent at work 1 asks ─ fake max root",
+            "$1.24 24% 1 agent at work 1 asks ─ fake max root",
         ),
         (
             52,
-            "─ root $1.24 24% 1 agent at work 1 asks ─ fake max ─",
-            "─ root $1.24 24% 1 agent at work 1 asks ─ fake max ─",
+            "─ $1.24 24% 1 agent at work 1 asks ─ fake max root ─",
+            "─ $1.24 24% 1 agent at work 1 asks ─ fake max root ─",
         ),
         (
             60,
-            "root $1.24 24% 1 agent at work 1 asks 1 running ─── fake max",
-            "root $1.24 24% 1 agent at work 1 asks 1 running ─── fake max",
+            "$1.24 24% 1 agent at work 1 asks 1 running ─── fake max root",
+            "$1.24 24% 1 agent at work 1 asks 1 running ─── fake max root",
         ),
         (
             80,
-            "─ root $1.24 24% 1 agent at work 1 asks 1 running ─────────────────── fake max ─",
-            "─ root $1.24 24% 1 agent at work 1 asks 1 running 5h 37% ──────────── fake max ─",
+            "─ $1.24 24% 1 agent at work 1 asks 1 running ─────────────────── fake max root ─",
+            "─ $1.24 24% 1 agent at work 1 asks 1 running 5h 37% ──────────── fake max root ─",
         ),
     ] {
         assert_eq!(row_at(width, None), without, "at {width}");
@@ -478,7 +523,7 @@ fn a_plan_reading_stands_after_the_counts_and_never_stale() {
     // Room for everything, so the reading stands after the counts.
     assert_eq!(
         row_at(80, Some(0.37)),
-        "─ root $1.24 24% 1 agent at work 1 asks 1 running 5h 37% ──────────── fake max ─"
+        "─ $1.24 24% 1 agent at work 1 asks 1 running 5h 37% ──────────── fake max root ─"
     );
     // A window that reset is gone, and what is left of a reading still
     // stands: the second window has no reset to pass.
@@ -504,7 +549,7 @@ fn a_plan_reading_stands_after_the_counts_and_never_stale() {
 
     assert_eq!(
         edge(&mut app),
-        "─ root $1.24 24% 1 agent at work 1 asks 1 running 7d 12% ──────────── fake max ─"
+        "─ $1.24 24% 1 agent at work 1 asks 1 running 7d 12% ──────────── fake max root ─"
     );
 
     // Four fifths used is said in the voice of a question, and nineteen

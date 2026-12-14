@@ -58,7 +58,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "run",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--model NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--timeout SECONDS] [--archive] [--json]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--model NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--timeout SECONDS] [--listed] [--json]",
         "print one reply, stopping at approval; --session new creates a session",
         run::run,
     ),
@@ -130,7 +130,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "fork",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--profile NAME] [--model NAME] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE] SESSION",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--profile NAME] [--model NAME] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE] [--listed] SESSION",
         "copy a session and its agents as a new session, and print its id",
         sessions::fork,
     ),

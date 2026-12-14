@@ -3,6 +3,7 @@ use super::navigation::{begins, many_prompts};
 use super::sessions::{brief, known};
 use super::*;
 use lh_front::keys::MouseKind;
+use lh_front::width::columns;
 
 /// Sends a pointer occurrence on the test surface's clock.
 fn point(app: &mut App, kind: MouseKind, column: u16, row: u16) -> Vec<Intent> {
@@ -38,6 +39,11 @@ fn row(app: &mut App, contains: &str) -> u16 {
         .iter()
         .position(|line| line.text().contains(contains))
         .unwrap() as u16
+}
+
+/// The display column where `word` first stands on `row`.
+fn column_of(row: &str, word: &str) -> usize {
+    columns(&row[..row.find(word).expect("the word is on the row")])
 }
 
 #[test]
@@ -260,9 +266,9 @@ fn pressing_a_multiline_draft_row_places_the_caret_on_that_row() {
     assert!(screen.contains("alpha\nbeXta\ngamma"), "{screen}");
 }
 
-/// The parent's name on the left badge goes to the parent, and every
-/// other part of the badge lists the sessions. The press only arms it: a
-/// drag across the border copies what it says instead.
+/// The parent's name in the badge goes to the parent, and every other part
+/// of the badge lists the sessions. The press only arms it: a drag across the
+/// border copies what it says instead.
 #[test]
 fn a_click_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
     let leaf = || {
@@ -271,11 +277,14 @@ fn a_click_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
         App::new(session, ME.into(), origin(), Env::default(), 60, 18).unwrap()
     };
 
-    // `─ … › middle › leaf`: the name begins after the rule, the space and the mark, at column 6.
+    // The identity ends the border: `… › middle › leaf ─`. The parent's name
+    // is where `middle` stands on that row.
     let mut app = leaf();
     let border = row(&mut app, "… › middle › leaf");
+    let line = app.screen(0).lines[usize::from(border)].text();
+    let middle = u16::try_from(column_of(&line, "middle")).unwrap();
 
-    let asked = point_at(&mut app, 6, border, 0);
+    let asked = point_at(&mut app, middle, border, 0);
     let parent = Intent::Send(Up::Subscribe {
         session: "top/middle".into(),
         after: None,
@@ -285,12 +294,20 @@ fn a_click_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
     assert_eq!(app.focus(), Focus::Composer);
     assert!(text(&mut app).contains("top › middle "));
 
-    // The rule, the mark, the spaces about the name, and the session's own name list them all.
-    for column in [0, 2, 5, 12, 16] {
+    // The rest of the badge: the mark, the spaces about the name, the mark
+    // after it, and the session's own name. Each lists the sessions.
+    let cells = [
+        column_of(&line, "…"),
+        column_of(&line, "middle") - 1,
+        column_of(&line, "middle") + "middle".len(),
+        column_of(&line, "› leaf"),
+        column_of(&line, "leaf"),
+    ];
+    for column in cells {
         let mut app = leaf();
         let border = row(&mut app, "… › middle › leaf");
 
-        point_at(&mut app, column, border, 0);
+        point_at(&mut app, u16::try_from(column).unwrap(), border, 0);
         assert_eq!(app.focus(), Focus::Menu, "column {column}");
     }
 }
@@ -307,9 +324,9 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
     );
     press(&mut app, control('s'));
     app.screen(0);
-    // The cursor opens at the foot, on the session this one already is;
-    // the wheel up steps it to the one above.
-    point(&mut app, MouseKind::WheelUp, 0, 0);
+    // The cursor opens on the session this one already is, at the top; the
+    // wheel down steps it to the one beneath.
+    point(&mut app, MouseKind::WheelDown, 0, 0);
     assert_eq!(app.focus(), Focus::Menu);
     assert_eq!(
         enter(&mut app),

@@ -189,3 +189,39 @@ fn notification_can_be_turned_off_and_on() {
         [Intent::Notify("other: asks you".into())]
     );
 }
+
+/// A session put away makes no sound from outside the tree the person is
+/// shown: a run that is not listed does not ring the screen, but one in the
+/// shown session's tree does.
+#[test]
+fn a_put_away_session_rings_only_inside_the_shown_tree() {
+    let put_away = |id: &str, at_ms: u64| Brief {
+        archived: true,
+        ..brief(id, at_ms)
+    };
+    let asking_later = |id: &str| Brief {
+        archived: true,
+        ..at(brief(id, 1), Phase::Approval)
+    };
+
+    // `following()` shows `root`: its children are in its tree, `other/` is not.
+    let mut app = following();
+    app.handle(Occurrence::Focused(false), 0);
+    assert!(known(&mut app, vec![put_away("other", 1)], 0).is_empty());
+    assert!(known(&mut app, vec![asking_later("other")], 1).is_empty());
+
+    let mut app = following();
+    app.handle(Occurrence::Focused(false), 0);
+    assert!(known(&mut app, vec![put_away("root/child", 1)], 0).is_empty());
+    assert_eq!(
+        known(
+            &mut app,
+            vec![Brief {
+                archived: true,
+                ..at(brief("root/child", 1), Phase::Approval)
+            }],
+            1
+        ),
+        [Intent::Notify("child: asks you".into())]
+    );
+}

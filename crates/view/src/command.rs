@@ -72,6 +72,9 @@ pub enum Action {
     Effort,
     /// Go on as another profile of the owner's.
     Profile,
+    /// Go on with another model of the owner's configuration, or the
+    /// profile's own.
+    Model,
     /// Put what commands run through in the draft, to change and send.
     Shell,
     /// Turn off for this conversation, or on again, one thing its grant
@@ -290,6 +293,13 @@ pub static COMMANDS: &[Command] = &[
         Action::Profile,
         Argument::Text,
         &[(C, "alt+g p")],
+    ),
+    named(
+        "model",
+        "go on with another model, or the profile's own",
+        Action::Model,
+        Argument::Text,
+        &[(C, "alt+g j")],
     ),
     named(
         "shell",

@@ -127,6 +127,7 @@ fn brief(id: &str) -> Brief {
         id: id.into(),
         saved: true,
         attended: true,
+        archived: false,
         name: None,
         opening: None,
         profile: "default".into(),
@@ -199,6 +200,7 @@ fn opening() -> Vec<Record> {
             profile: "fixture".into(),
             effort: None,
             shells: None,
+            model: None,
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
         }),
@@ -1421,7 +1423,7 @@ fn a_row_that_is_not_in_the_list_is_no_session_to_follow() {
 fn a_session_that_leaves_the_list_is_no_longer_shown() {
     let mut page = page([]);
 
-    let answer = page.down(&Down::Gone {
+    let answer = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
 
@@ -1530,7 +1532,7 @@ fn a_watch_snapshot_that_forgets_the_prompt_session_keeps_its_text() {
 fn one_kept_prompt_waits_for_its_slot_and_loses_no_words() {
     let mut page = among(&["second", "third"]);
     page.act(json!({"type": "send", "session": SESSION, "text": "first words"}));
-    let answer = page.down(&Down::Gone {
+    let answer = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
     assert_eq!(answer["state"]["recovered"]["text"], "first words");
@@ -2542,8 +2544,8 @@ fn gone_and_deleted_on_background_hot_mirror_leaves_and_strands_pending() {
     page.act(json!({"type": "select", "session": "other"}));
     page.down(&head_of("other", 0));
 
-    // SESSION departs via Gone while "other" is selected.
-    let gone = page.down(&Down::Gone {
+    // SESSION is deleted while "other" is selected.
+    let gone = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
     assert_eq!(gone["state"]["selected"], "other", "selected stays intact");
@@ -2802,6 +2804,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             Some("fast"),
             json!({"type": "set", "profile": "fast"}),
         ),
+        ("model", Some("big"), json!({"type": "set", "model": "big"})),
         (
             "mcp",
             Some("slack"),
@@ -3383,6 +3386,104 @@ fn a_reply_finishes_what_a_command_began() {
         profiles: vec![Offer::named("fast")],
     });
     assert!(late.get("ask").is_none());
+}
+
+#[test]
+fn model_asks_the_owner_for_its_models_and_offers_the_profiles_own_first() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head(Glance::default(), None));
+
+    // The models are read anew, and the reply asks.
+    let asked = run(&mut page, "model", None);
+    assert!(asked.get("ask").is_none());
+    let tag = sent(&asked, "models")[0]["tag"].as_u64().unwrap();
+
+    let listed = page.down(&Down::Models {
+        tag,
+        models: vec!["big".into(), "small".into()],
+    });
+    let ask = json!({
+        "name": "model",
+        "text": "",
+        "choices": [["profile's own", ""], ["big", "big"], ["small", "small"]],
+    });
+    assert_eq!(listed["ask"], ask);
+}
+
+#[test]
+fn a_late_models_reply_asks_nothing() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head(Glance::default(), None));
+
+    let tag = sent(&run(&mut page, "model", None), "models")[0]["tag"]
+        .as_u64()
+        .unwrap();
+    // The person went elsewhere, and the reply finds no ask waiting for it.
+    page.act(json!({"type": "select", "session": null}));
+    let late = page.down(&Down::Models {
+        tag,
+        models: vec!["big".into()],
+    });
+    assert!(late.get("ask").is_none());
+}
+
+#[test]
+fn choosing_the_profiles_own_model_sends_an_empty_model() {
+    let mut page = online();
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head(Glance::default(), None));
+
+    let tag = sent(&run(&mut page, "model", None), "models")[0]["tag"]
+        .as_u64()
+        .unwrap();
+    page.down(&Down::Models {
+        tag,
+        models: vec!["big".into()],
+    });
+    // The page runs the row it picked with its value, which is the empty
+    // name: the owner takes that to mean the profile's own model.
+    let chosen = run(&mut page, "model", Some(""));
+    assert_eq!(sent(&chosen, "set")[0]["model"], json!(""), "{chosen}");
+}
+
+#[test]
+fn a_child_session_takes_no_model_and_is_told_so() {
+    let mut page = online();
+    let child = format!("{SESSION}/child");
+    // The page follows only what the owner has listed, so the child is listed
+    // before it is shown.
+    page.down(&briefs(vec![brief(SESSION), brief(&child)]));
+    page.act(json!({"type": "select", "session": child}));
+    page.down(&event(
+        &child,
+        Event::Head {
+            next: 0,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        },
+    ));
+
+    let answer = run(&mut page, "model", None);
+    assert!(sent(&answer, "models").is_empty(), "{answer}");
+    assert!(lines(&answer).is_empty(), "{answer}");
+    assert_eq!(
+        notice_of(&answer),
+        format!("{child}: an agent goes with the session that began it")
+    );
+    assert_eq!(severity_of(&answer), "problem");
+}
+
+#[test]
+fn model_with_no_session_open_says_so() {
+    let mut page = online();
+
+    let answer = run(&mut page, "model", None);
+    assert!(lines(&answer).is_empty());
+    assert_eq!(notice_of(&answer), "model: no session is open");
 }
 
 #[test]
@@ -5135,7 +5236,7 @@ fn a_session_that_leaves_takes_its_files_with_it() {
         .as_u64()
         .expect("a tag to upload under");
 
-    let gone = page.down(&Down::Gone {
+    let gone = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
     assert_eq!(notice_of(&gone), "not sent: the session is gone");
@@ -5163,7 +5264,7 @@ fn a_session_that_leaves_takes_its_files_with_it() {
     });
     assert_eq!(attached["state"]["attachments"][0]["name"], "shot.png");
 
-    let gone = page.down(&Down::Gone {
+    let gone = page.down(&Down::Deleted {
         sessions: vec![SESSION.into()],
     });
     assert_eq!(notice_of(&gone), "not sent: the session is gone");
@@ -6628,4 +6729,31 @@ fn a_name_a_page_gives_is_not_an_answer_no_page_can_be_told() {
         serde_json::to_string(&last).expect("JSON").len() <= crate::abi::ANSWER_MOST,
         "the log of the longest words there can be still fits one answer"
     );
+}
+
+#[test]
+fn a_put_away_session_rings_only_inside_the_selected_tree() {
+    let mut page = Page::new();
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    let with = |id: &str, phase: Phase, archived: bool| Brief {
+        phase: Some(phase),
+        archived,
+        ..brief(id)
+    };
+    page.down(&briefs(vec![
+        with("s1", Phase::Tool, false),
+        with("other/x", Phase::Tool, true),
+        with("s1/child", Phase::Tool, true),
+    ]));
+    page.act(json!({"type": "select", "session": "s1"}));
+
+    // A put-away session outside the selected tree stays silent.
+    let silent = page.down(&briefs(vec![with("other/x", Phase::Approval, true)]));
+    assert!(silent.get("notify").is_none(), "{silent}");
+
+    // One inside the selected session's tree rings.
+    let rings = page.down(&briefs(vec![with("s1/child", Phase::Approval, true)]));
+    let text = rings["notify"].as_str().expect("the shown tree rings");
+    assert!(text.contains("child"), "{text}");
 }

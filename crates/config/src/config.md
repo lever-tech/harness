@@ -82,6 +82,28 @@ paths or listed short names, counted from the file writing them. An `agents`
 entry may also be `{profile, name}`: the profile it names, started under a name
 of this profile's own, which is all this profile's model is told, calls, and
 reads back. Another profile naming the same entry starts it by its own name.
+An entry may also name the model its child runs on: `{profile, name, model}`.
+
+Which model a session runs on, in order:
+
+- A root session runs on the model a person chose for it (`--model`, or the
+  model picked in a session), else the profile's `model`, else the `default`
+  model.
+- A child runs on the model its `agents` entry gives it, else its own profile's
+  `model`, else the model its parent runs on, else `default`.
+- The one exception: an inline parent model has no name to pass down. A child
+  of one with no `model` of its own runs on its own `model`, else on `default`,
+  and is refused without either.
+
+A child keeps the model it was born on for its whole life, across every reopen.
+A root keeps its chosen model across a close and a reopen, and across a profile
+switch, which changes its profile and not its model. Choosing the empty model
+resets a session to its profile's own model.
+
+The client's `/model` chooses one of the names this file's `models` holds, or
+the profile's own, for the root session shown; a child refuses it. The change
+waits for the session's next request, as `/profile` does. The list is what the
+file writes, in its order, with the profile's own first.
 
 A profile may say `hidden: true`: it is left out of the listing, which is what
 `/profile` offers and what the only-listed-profile rule counts, while its name,
@@ -123,13 +145,12 @@ goes on with the command it had (see Shells).
 A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
 
-`lh sessions` prints the daemon's list. `--json` prints one session per JSON
-line; `--watch` keeps printing changes. `--archived` prints the sessions put
-away instead, one each, read from their logs while nothing of them runs, so
-what only a running session gives, the context window a summary fills, is not
-there to print; one whose log cannot be read is named with the error, up to a
-bounded number of them, the rest counted, and the command then fails. `--state-dir DIR` selects the daemon; `--config FILE` applies
-only if this command starts it.
+`lh sessions` prints the daemon's list, every session in it. A session put
+away is marked `archived`, and `--json` carries the same as its `archived`
+field. `--archived` keeps only the sessions put away; `--watch` follows them
+too. `--json` prints one session per JSON line; `--watch` keeps printing
+changes. `--state-dir DIR` selects the daemon; `--config FILE` applies only if
+this command starts it.
 
 A turn that ended wants the person until it is seen: `lh sessions seen`
 marks what `--unseen`, `--failed`, `--headless` or `--all` picks, or the ids
@@ -137,16 +158,20 @@ it names. `--headless` is a root that no attended client began or prompted,
 as `lh run` begins one; one attended prompt makes it attended for good, and
 it is headless no more. A session nobody is at ended with nobody to tell: it
 ranks idle rather than unseen, though a failure still asks.
-`lh archive` and `lh delete` take those filters too, `--idle` with them, and
-leave out any session something runs in; `lh delete` with a filter needs
-`--yes`. The list holds no session put away, so `lh sessions seen` and
-`lh archive` read only what is not; `lh delete` with a filter reaches the
-shelf as well, bringing each session back for the moment it takes to delete
-it.
+`lh archive` and `lh delete` take those filters too, `--idle` with them.
+`lh archive` and `lh delete` with a filter leave out any session something
+runs in. `lh delete` with a filter needs `--yes`. `lh sessions seen` leaves
+out a session something runs in. A session put away is treated like any
+other: it is listed, reached by its id or a beginning of it, and a filter
+takes it.
 
-A session put away is out of the list and no beginning of its id names it:
-`lh restore ID` names it whole. Until then the commands that would change it
-say `SessionArchived`, and it is not copied: bring it back first.
+`lh archive ID` puts a session away by marking its root `archived` in the
+state directory; nothing moves, so it keeps running and can be prompted. A
+session named by its id is put away while it runs; a filter does not pick it.
+`lh restore ID` clears the mark. A filter given to `lh restore` takes running
+sessions too, since restoring moves nothing. Putting away one that is already
+put away, or restoring one that is listed, changes nothing and succeeds.
+`lh run` and `lh fork` put what they make away unless `--listed` is given.
 
 `lh next` opens the first session that asks, failed, or finished unseen,
 with `--config FILE` and `--state-dir DIR`. With none it prints
@@ -309,10 +334,10 @@ and showing a configuration run no command.
 The status bar of the terminal client and the header of the web page say
 what the last reading was. In the terminal it is the `plan` part, which the
 default `status` puts at the right after the other sessions waiting and
-running:
+running, before the session's name at the right end:
 
 ```text
-─ root thinking claude max 12% $1.50 ───── 1 asks 2 running 5h 37% 7d 12% ─
+─ $1.24 24% 1 agent at work 1 asks 1 running 5h 37% ──────────── fake max root ─
 ```
 
 A window at four fifths of its limit or more is said in the color of a
@@ -443,6 +468,12 @@ says from then on, a directory, a host or a container, as far as its
 `command` lets its words say. Without a name it is the first shell; with
 nothing typed, the shell goes on where it already runs. Only this session
 moves, and no other conversation of the profile.
+
+`/model [NAME]` goes on with another model of the file's `models`. Its list
+begins with the profile's own, which is the row that takes the model away; a
+typed name that is no row is sent as the name typed. `/profile` and `/model`
+are the two commands that change what a session runs on; a model change is
+said once the next request is made, not on the border.
 
 ## MCP servers
 
@@ -689,16 +720,18 @@ theme:
 
 ## Border
 
-The border of the draft has two ends. At its left it always says the session,
-then what the session and every agent beneath it has cost, then how much of
-the model's window the provider last counted as used:
+The border of the draft has two ends. At its left it says what the session
+and every agent beneath it has cost, then how much of the model's window the
+provider last counted as used. At its right it always says the session's
+name, after the right's parts and the answers the next key takes:
 
 ```text
-─ root · $1.50 · 124k/1M ───── claude · max ─
+─ $1.50 4% 1 agent at work ──────────── fake max y allow n deny esc later root ─
 ```
 
 The rule and the space at either end of the border are given up where the
-columns run short and they would cost a word of what it says.
+columns run short and they would cost a word of what it says. Where the
+columns run shortest the name is cut, and the first answer stays whole.
 
 The cost is said once any response has a price, and it is the known sum,
 plainly, with no mark for what a failed call or an unpriced response may have

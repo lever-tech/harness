@@ -166,6 +166,12 @@ impl PendingSettings {
             settings.profile.clone_from(profile);
         }
 
+        // The model the session runs on, by the name the configuration gives
+        // it: empty is the profile's own. The daemon read the record already.
+        if let Some(model) = &self.change.model {
+            settings.model = (!model.is_empty()).then(|| model.clone());
+        }
+
         if let Some(effort) = self.change.effort {
             settings.effort = effort;
         }
@@ -289,6 +295,7 @@ impl Machine {
             profile: self.config.grant.own().profile.clone(),
             effort: self.config.default_effort,
             shells: None,
+            model: None,
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
         });
