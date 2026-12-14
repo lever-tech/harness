@@ -214,7 +214,9 @@ fn reach(
 
     let (session, made, profile) = match flags.named {
         "new" => {
-            let session = resolve::create(connection, invocation, &mut seen)?;
+            // A run puts its session away unless --listed says otherwise.
+            let archived = !invocation.has("listed");
+            let session = resolve::create(connection, invocation, archived, &mut seen)?;
             let profile = invocation.get("profile").unwrap_or_default().to_owned();
             (session, true, profile)
         }

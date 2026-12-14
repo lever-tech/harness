@@ -1165,3 +1165,41 @@ fn next_rejects_invalid_keys_before_connecting() {
 }
 
 include!("sessions_tty.rs");
+
+/// Attach is the screen a person is shown, so the session it makes is listed:
+/// no marker, and no mark in `lh sessions`. A session nothing was sent to is
+/// not listed yet, so the test sends a prompt and waits for its answer.
+#[test]
+fn a_session_attach_makes_is_listed_not_archived() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = fixture(&provider);
+    let (owner, _connection) = Owner::start(root.path());
+    let mut tty = Pty::attach(root.path(), &owner.state, None);
+    let session = tty.session(&owner.state);
+    tty.send(b"a prompt\r");
+    tty.shown("finished");
+    tty.finished(&owner.state, &session, 1);
+    tty.quit();
+
+    assert!(
+        !owner
+            .state
+            .join("sessions")
+            .join(&session)
+            .join("archived")
+            .exists(),
+        "attach put its session away"
+    );
+    let state = owner.state.display().to_string();
+    let mut command = crate::lh(root.path());
+    command.args(["sessions", "--state-dir", state.as_str()]);
+    let output = super::command::output(&mut command);
+    lh_testkit::succeeded(&output);
+    let said = String::from_utf8(output.stdout).unwrap();
+    // The list shows an id's first six characters.
+    let row = said
+        .lines()
+        .find(|line| line.contains(&session[..6]))
+        .unwrap_or_else(|| panic!("{session} is not listed: {said}"));
+    assert!(!row.contains("archived"), "{row}");
+}

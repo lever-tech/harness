@@ -124,7 +124,8 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let (session, made) = match invocation.get("session") {
         Some(id) => (resolve::session(&mut connection, id)?, false),
         None => (
-            resolve::create(&mut connection, invocation, |_| Ok(()))?,
+            // Attach shows the session it makes, so that session is listed.
+            resolve::create(&mut connection, invocation, false, |_| Ok(()))?,
             true,
         ),
     };

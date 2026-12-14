@@ -95,11 +95,12 @@ pub(super) fn wait_for<T>(
     }
 }
 
-/// Makes a new session for `invocation`, with `seen` hearing every message
-/// that arrives meanwhile.
+/// Makes a new session for `invocation`, put away when `archived` is set, with
+/// `seen` hearing every message that arrives meanwhile.
 pub(super) fn create(
     connection: &mut Connection,
     invocation: &Invocation<'_>,
+    archived: bool,
     seen: impl FnMut(&Down) -> Result<()>,
 ) -> Result<String> {
     let up = Up::Create {
@@ -109,7 +110,7 @@ pub(super) fn create(
         shells: super::shells(invocation)?,
         model: invocation.get("model").map(str::to_owned),
         auto: invocation.has("auto"),
-        archived: !invocation.has("listed"),
+        archived,
     };
 
     ask(
