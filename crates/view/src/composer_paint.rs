@@ -46,7 +46,8 @@ pub fn bottom(
 }
 
 /// Paint exactly one border plus rows prompt lines, using the geometry passed to Composer::lay.
-/// The right badge has priority; shorten the left with an ellipsis before clipping the right.
+/// The right badge has priority: it is clipped to the width first, and the left is cut with an
+/// ellipsis to the room the right leaves.
 pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> Painted {
     let mut lines = Vec::with_capacity(usize::from(rows) + 1);
     let counts = counts(laid, rows);

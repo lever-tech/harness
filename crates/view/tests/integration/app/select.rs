@@ -5,8 +5,10 @@
 //! two occurrences in one place, and what it does waits for the release, so
 //! nothing folds under a drag that begins on a head row.
 use super::*;
+use lh_core::conversation::Call;
 use lh_front::{keys::MouseKind, line::Style, width::columns};
 use lh_session::machine::{Delta, Live};
+use lh_session::protocol::Asked;
 use lh_view::page::Zoom;
 
 /// An app whose one answer is `markdown`, drawn at `width` by `height`.
@@ -1424,4 +1426,187 @@ fn a_border_that_reflows_under_the_button_still_acts_on_the_pressed_name() {
         })),
         "{up:?}"
     );
+}
+
+/// The app whose one session is `top/middle/leaf`, drawn `width` columns wide
+/// with no history, so its border says only the name.
+fn leaf_at(width: u16) -> App {
+    let mut app = App::new(
+        "top/middle/leaf".into(),
+        ME.into(),
+        origin(),
+        Env::default(),
+        width,
+        18,
+    )
+    .unwrap();
+    app.screen(0);
+
+    app
+}
+
+/// A child session asks whether a shell call may run: the question takes the keys.
+fn child_asks(app: &mut App) {
+    let asked = Asked {
+        call: Call::shell(
+            "c1".into(),
+            serde_json::json!({"command": "echo one"}).to_string(),
+        ),
+        why: "first".into(),
+        loads: Vec::new(),
+    };
+    app.handle(
+        Occurrence::Down(Down::Asked {
+            session: "top/middle/leaf/a".into(),
+            asked: Some(asked),
+        }),
+        0,
+    );
+}
+
+/// The question is put off from the draft: its approval waits, the border
+/// names it deferred, and the keys are the draft's again.
+fn put_off(app: &mut App) {
+    child_asks(app);
+    assert_eq!(app.focus(), Focus::Question);
+    press(app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(text(app).contains("approval deferred"));
+}
+
+/// Whether an intent opens a session above: a press on the parent's name.
+fn subscribes(intents: &[Intent]) -> bool {
+    intents
+        .iter()
+        .any(|intent| matches!(intent, Intent::Send(Up::Subscribe { .. })))
+}
+
+#[test]
+fn the_border_name_cut_beside_an_answer_opens_nothing() {
+    // At thirty columns `approval deferred` stands whole and the name is cut
+    // beside it. No column of the border's row opens anything: not the answer,
+    // and not the cut name.
+    let mut probe = leaf_at(30);
+    put_off(&mut probe);
+    let (_, border) = only(&mut probe, "approval");
+
+    for column in 0..30u16 {
+        let mut app = leaf_at(30);
+        put_off(&mut app);
+        let up = click(&mut app, (column, border), 0);
+
+        assert!(!subscribes(&up), "column {column}: {up:?}");
+        assert_eq!(app.focus(), Focus::Composer, "column {column}");
+    }
+}
+
+#[test]
+fn the_border_answer_under_a_question_at_a_cut_width_opens_nothing() {
+    // At twenty columns the answer `y allow` stands and the name is cut beside
+    // it. While the question waits, no press on the border opens anything, so
+    // no column of its row does: not the answer, not the cut name.
+    let mut probe = leaf_at(20);
+    child_asks(&mut probe);
+    let (_, border) = only(&mut probe, "middle");
+    let row = probe.screen(0).lines[usize::from(border)].text();
+    assert!(row.contains("allow"), "{row:?}");
+
+    for column in 0..20u16 {
+        let mut app = leaf_at(20);
+        child_asks(&mut app);
+        let up = click(&mut app, (column, border), 0);
+
+        assert!(!subscribes(&up), "column {column}: {up:?}");
+        assert_eq!(app.focus(), Focus::Question, "column {column}");
+    }
+}
+
+#[test]
+fn the_border_name_under_a_question_opens_nothing() {
+    // A question takes the presses off the border, as it takes the rest of
+    // the screen's: the parent's name is no control while the question waits.
+    let mut app = leaf_at(60);
+    child_asks(&mut app);
+    assert_eq!(app.focus(), Focus::Question);
+    let (middle, border) = only(&mut app, "middle");
+
+    let up = click(&mut app, (middle, border), 0);
+
+    assert!(!subscribes(&up), "{up:?}");
+    assert_eq!(app.focus(), Focus::Question);
+}
+
+#[test]
+fn the_border_name_beside_an_answer_that_fits_opens_the_parent() {
+    // The question is put off, so the presses are the border's again. The
+    // parent opens, and the child's approval, still waiting, is shown in the
+    // parent's view: the question takes the keys there.
+    let mut app = leaf_at(60);
+    put_off(&mut app);
+    let (middle, border) = only(&mut app, "middle");
+
+    let up = click(&mut app, (middle, border), 0);
+
+    assert!(subscribes(&up), "{up:?}");
+    let screen = text(&mut app);
+    assert!(screen.contains("top › middle "), "{screen}");
+    assert!(screen.contains("allow?"), "{screen}");
+    assert_eq!(app.focus(), Focus::Question);
+}
+
+#[test]
+fn the_cut_name_beside_a_deferred_approval_opens_no_menu_from_any_row() {
+    // At thirty columns, with no question waiting, `approval deferred` stands
+    // whole and the name is cut beside it. No cell of the screen opens the
+    // sessions, the border's row included.
+    let width = 30;
+    let mut probe = leaf_at(width);
+    put_off(&mut probe);
+    let border = probe
+        .screen(0)
+        .lines
+        .iter()
+        .map(Line::text)
+        .find(|line| line.contains("approval deferred"))
+        .expect("the deferred approval");
+    assert!(
+        border.contains('…') && !border.contains("leaf"),
+        "{border:?}"
+    );
+
+    for row in 0..18u16 {
+        for column in 0..width {
+            let mut app = leaf_at(width);
+            put_off(&mut app);
+            let up = click(&mut app, (column, row), 0);
+
+            assert_eq!(app.focus(), Focus::Composer, "cell {column}, {row}: {up:?}");
+        }
+    }
+}
+
+#[test]
+fn the_cut_name_with_no_answer_opens_no_menu_from_any_cell() {
+    // Fourteen columns cut the name, and nothing stands beside it. A guard:
+    // this one holds before the fix too, since a name cut with no answer
+    // always gave no control.
+    let width = 14;
+    let mut probe = leaf_at(width);
+    let border = probe
+        .screen(0)
+        .lines
+        .iter()
+        .map(Line::text)
+        .find(|line| line.contains('…'))
+        .expect("the cut name");
+    assert!(!border.contains("leaf"), "{border:?}");
+
+    for row in 0..18u16 {
+        for column in 0..width {
+            let mut app = leaf_at(width);
+            let up = click(&mut app, (column, row), 0);
+
+            assert_eq!(app.focus(), Focus::Composer, "cell {column}, {row}: {up:?}");
+        }
+    }
 }

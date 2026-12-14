@@ -46,8 +46,8 @@ pub(super) enum Target {
     /// A block row that draws no text of its own: a click acts on the block
     /// and a drag from it selects nothing.
     Block { key: page::Key, head: bool },
-    /// The draft's left badge: a click goes to the named row, or lists the
-    /// sessions where it names none. Which control it is is read where the
+    /// The border's name at its right end: a click goes to the named row, or
+    /// lists the sessions where it names none. Which control it is is read where the
     /// press lands, so a border that redraws under the button still acts on
     /// the badge that was pressed.
     Badge { of: Badge },
@@ -142,7 +142,7 @@ impl App {
     /// name lists the sessions. A cell of a row with no word is no control,
     /// and neither is a name the border has cut.
     fn badge_at(&self, column: usize, row: usize) -> Option<Badge> {
-        let words = self.identity_words(self.waiting_count())?;
+        let words = self.identity_words()?;
         let on_border = row + 1 == self.editor_top;
 
         if !on_border || !words.contains(&column) || self.place_at(column, row).is_none() {

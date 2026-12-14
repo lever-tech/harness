@@ -13,6 +13,7 @@ use lh_front::{
     line::{Style, safe_borrowed},
     width::columns,
 };
+use std::ops::Range;
 
 /// The columns one side of a framed border takes: its rule and its space.
 pub(super) const EDGE: usize = 2;
@@ -22,13 +23,29 @@ impl App {
     /// session's name, the other answers, the right's parts, and the left's
     /// parts last. The name is cut only where it does not stand whole beside
     /// the first answer. Every other part is said whole or not at all.
-    pub(super) fn badges(&self, waiting: usize) -> (Line, Line) {
+    ///
+    /// Also the columns of the name's words on the row, where it stands whole:
+    /// the same columns the border paints them in, so a press lands on them.
+    pub(super) fn badges(&self, waiting: usize) -> (Line, Line, Option<Range<usize>>) {
         let (inner, framed) = self.frame_width(waiting);
-        let (left, right) = self.parts(waiting, inner);
+        let (left, right, words) = self.parts(waiting, inner);
+        // The row's content ends before the frame's rule, where the frame stands.
+        let edge = match framed {
+            true => EDGE,
+            false => 0,
+        };
+        let end = usize::from(self.width).saturating_sub(edge);
+        let words = words
+            .and_then(|words| end.checked_sub(words))
+            .map(|start| start..end);
 
         match framed {
-            true => frame(left, right),
-            false => (left, right),
+            true => {
+                let (left, right) = frame(left, right);
+
+                (left, right, words)
+            }
+            false => (left, right, words),
         }
     }
 
@@ -40,7 +57,7 @@ impl App {
         if !self.framed(waiting) {
             return (width, false);
         }
-        let (left, right) = self.parts(waiting, width);
+        let (left, right, _) = self.parts(waiting, width);
 
         (width.saturating_sub(edges(&left, &right)), true)
     }
@@ -50,11 +67,11 @@ impl App {
     /// give way to the text where they would cost a word of it.
     pub(super) fn framed(&self, waiting: usize) -> bool {
         let width = usize::from(self.width);
-        let (left, right) = self.parts(waiting, width);
+        let (left, right, _) = self.parts(waiting, width);
         let Some(inner) = width.checked_sub(edges(&left, &right)) else {
             return false;
         };
-        let (kept_left, kept_right) = self.parts(waiting, inner);
+        let (kept_left, kept_right, _) = self.parts(waiting, inner);
 
         // Each side keeps its whole text in `inner`, and a rule stands between
         // the two. A side that says nothing has no edge, so `inner` is what
@@ -68,12 +85,16 @@ impl App {
     /// name at the right end beside the answers, the right's parts before
     /// them, and the left's parts where the right leaves them room. A notice
     /// takes the slot of the answers, so the name stands beside none of them.
-    fn parts(&self, waiting: usize, width: usize) -> (Line, Line) {
+    /// The name's words, counted from the right end, where it stands whole.
+    fn parts(&self, waiting: usize, width: usize) -> (Line, Line, Option<usize>) {
         let answers = match self.saying() {
             Some(_) => Vec::new(),
             None => self.answers(),
         };
-        let (identity, action) = self.name_and_answers(width, &answers);
+        let (identity, action, name_whole) = self.name_and_answers(width, &answers);
+        // The name's words, the columns of it without its leading space, where
+        // it stands whole: the columns the border paints them in.
+        let words = name_whole.then(|| columns(&identity.text()).saturating_sub(1));
         let room = width.saturating_sub(columns(&identity.text()));
         let right = self.right(room, action, waiting);
         let left = whole(
@@ -93,7 +114,7 @@ impl App {
             None => right,
         };
 
-        (left, joined(right, identity))
+        (left, joined(right, identity), words)
     }
 
     /// The answers the next key or the draft asks for, in the order they are
@@ -104,26 +125,29 @@ impl App {
         words.into_iter().map(|word| (style, word)).collect()
     }
 
-    /// The session's name and the answers beside it, in `width` columns. The
-    /// first answer comes whole where it fits at all, then the name, cut with
-    /// a mark where it does not stand whole, then the answers after the first
-    /// that fit beside the name.
+    /// The session's name and the answers beside it, in `width` columns, and
+    /// whether the name stands whole. The first answer comes whole where it
+    /// fits at all, then the name, cut with a mark where it does not stand
+    /// whole, then the answers after the first that fit beside the name.
     fn name_and_answers(
         &self,
         width: usize,
         answers: &[(Style, String)],
-    ) -> (Line, Vec<(Style, String)>) {
+    ) -> (Line, Vec<(Style, String)>, bool) {
         let first = answers
             .get(..1)
             .map_or(0, |first| columns(&badge(first).text()));
-        let identity = cut_to(self.identity(), width.saturating_sub(first));
+        let name = self.identity();
+        let room = width.saturating_sub(first);
+        let whole = columns(&name.text()) <= room;
+        let identity = cut_to(name, room);
         let room = width.saturating_sub(columns(&identity.text()));
         let kept = match answers.is_empty() {
             true => 0,
             false => fitting(answers, room).max(1),
         };
 
-        (identity, answers[..kept].to_vec())
+        (identity, answers[..kept].to_vec(), whole)
     }
 
     /// What the border says at its right, before the name: the right's parts

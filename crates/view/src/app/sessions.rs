@@ -8,7 +8,6 @@ use std::ops::Range;
 
 use super::{
     App, Intent,
-    border::EDGE,
     menus::{Choice, Stage, StageKind, confirm, item},
     view::View,
 };
@@ -542,9 +541,9 @@ impl App {
     pub(super) fn parent_at(&self, column: usize) -> Option<String> {
         let (further, parent) = self.above();
         let (id, name) = parent?;
-        let words = self.identity_words(self.waiting_count())?;
+        let words = self.identity_words()?;
 
-        let from = words.start + columns(further);
+        let from = words.start.saturating_add(columns(further));
         let named = from..from + columns(&name);
 
         named.contains(&column).then(|| id.to_owned())
@@ -568,29 +567,11 @@ impl App {
         Line::new(Style::Muted, &crumbs)
     }
 
-    /// The columns the identity's words take on the border's row, where the
-    /// identity says whole and the border is on the screen. The words end at
-    /// the row's end, or before the frame's rule where the frame stands.
-    pub(super) fn identity_words(&self, waiting: usize) -> Option<Range<usize>> {
-        if self.height < 2 {
-            return None;
-        }
-
-        let identity = self.identity();
-        let (inner, framed) = self.frame_width(waiting);
-        let shown = columns(&identity.text());
-        if shown > inner {
-            return None;
-        }
-
-        let edge = match framed {
-            true => EDGE,
-            false => 0,
-        };
-        let end = usize::from(self.width) - edge;
-        let words = shown.saturating_sub(1);
-
-        Some(end - words..end)
+    /// The columns the identity's words take on the border's row, as the last
+    /// screen painted them: where the name stands whole. A name the border
+    /// cut is no control, so there is none.
+    pub(super) fn identity_words(&self) -> Option<Range<usize>> {
+        self.name_words.clone()
     }
 
     /// What the session and the agents beneath it have cost once any of them
