@@ -95,6 +95,9 @@ pub struct Profile {
     pub agent_targets: BTreeMap<String, String>,
     /// One-line descriptions of profiles this profile may start, by name.
     pub agent_descriptions: BTreeMap<String, String>,
+    /// The model each agent this profile starts runs on, by visible name, as a
+    /// canonical model id. An agent absent here runs on the model its own profile names.
+    pub agent_models: BTreeMap<String, String>,
     pub max_running_agents: Int<1, MAX_RUNNING_AGENTS_LIMIT>,
     pub extra_body: Option<Map<String, Value>>,
     /// The shells in the order written, each a tool of its name.
