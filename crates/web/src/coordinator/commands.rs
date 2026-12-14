@@ -64,6 +64,9 @@ fn offered(command: &Command) -> bool {
                 // The terminal's clipboard and its editor are not the page's.
                 | Action::Copy
                 | Action::Read
+                // The page does not choose a model yet: `/model` is the
+                // terminal's until it does.
+                | Action::Model
         )
 }
 
@@ -430,7 +433,8 @@ impl Coordinator {
                 | Action::Explain
                 | Action::Later
                 | Action::Review
-                | Action::Stats,
+                | Action::Stats
+                | Action::Model,
                 _,
             ) => {}
         }

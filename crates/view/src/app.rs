@@ -1483,6 +1483,8 @@ impl App {
                 self.offer(names)
             }
 
+            Down::Models { models, .. } => self.offer_models(models),
+
             Down::Uploaded { tag, session, file } => {
                 self.uploaded(tag, &session, file);
             }

@@ -67,6 +67,8 @@ pub(super) enum Choice {
     /// This profile, for what the stage asks one for: a new session, or
     /// the session shown.
     Profile(String),
+    /// This model of the owner's configuration, or the profile's own (empty).
+    Model(String),
     /// This shell of the session, to run where what is typed says.
     Shell(String),
     /// This server or profile, turned the other way.
@@ -507,6 +509,15 @@ impl App {
                 stage(Menu::new(&default_title(), Vec::new()).multiline())
             }
 
+            // The models read down, the profile's own first, as the
+            // configuration writes them.
+            (Argument::Text, Action::Model) => Stage {
+                menu: Menu::new(&default_title(), Vec::new())
+                    .typed("")
+                    .reads(Reading::Down),
+                kind: StageKind::Text(Action::Model),
+            },
+
             // The words typed say where the shell runs: the session's
             // shells are listed, each with where it runs now, in the words
             // the banner says it, and any staged move waiting for the next
@@ -891,6 +902,11 @@ impl App {
                 self.say(action, profile, intents);
             }
 
+            Some(Choice::Model(model)) => {
+                self.menus.clear();
+                self.say(Action::Model, model, intents);
+            }
+
             Some(Choice::Shell(shell)) => {
                 self.menus.clear();
                 self.say(Action::Shell, shell, intents);
@@ -1038,6 +1054,35 @@ impl App {
         );
     }
 
+    /// The owner's models have come: the stage that asks for one lists the
+    /// profile's own first, then each name the configuration writes, under
+    /// what was typed meanwhile. The view does not know which model the
+    /// session runs on, so the list opens on the first item.
+    pub(super) fn offer_models(&mut self, models: Vec<String>) {
+        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Text(Action::Model));
+        let Some(stage) = self.menus.iter_mut().find(asks) else {
+            return;
+        };
+
+        let own = item(
+            "profile's own",
+            "",
+            String::new(),
+            Choice::Model(String::new()),
+        );
+        let items = std::iter::once(own)
+            .chain(models.into_iter().map(|name| {
+                let value = Choice::Model(name.clone());
+                item(&name, "", String::new(), value)
+            }))
+            .collect();
+
+        stage.menu.relist(
+            items,
+            |a, b| matches!((a, b), (Choice::Model(a), Choice::Model(b)) if a == b),
+        );
+    }
+
     /// What was typed for `action`.
     fn say(&mut self, action: Action, text: String, intents: &mut Vec<Intent>) {
         let text = Some(text).filter(|text| !text.is_empty());
@@ -1072,6 +1117,15 @@ impl App {
             Action::Profile => {
                 let change = Change {
                     profile: Some(text.unwrap_or_default()),
+                    ..Change::default()
+                };
+                self.set(change, intents);
+            }
+
+            // No model is the profile's own.
+            Action::Model => {
+                let change = Change {
+                    model: Some(text.unwrap_or_default()),
                     ..Change::default()
                 };
                 self.set(change, intents);
@@ -1135,6 +1189,10 @@ impl App {
     /// Whether no part of the border carries `change`: a profile and an
     /// effort it says have a part, and a shell and a switch have none.
     fn change_unshown(&self, change: &Change) -> bool {
+        // The border has no part for the model, so it never says one.
+        if change.model.is_some() {
+            return true;
+        }
         if change.profile.is_some() {
             return !self.shows_profile();
         }

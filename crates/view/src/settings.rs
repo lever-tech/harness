@@ -32,6 +32,9 @@ pub struct Change {
     pub name: Option<String>,
     pub effort: Option<Effort>,
     pub profile: Option<String>,
+    /// A model of the owner's configuration by name, or the empty string for
+    /// the profile's own.
+    pub model: Option<String>,
     /// One of the session's shells, and the words it runs with from now on.
     pub shell: Option<Launch>,
     pub switch: Option<Switch>,
@@ -44,6 +47,7 @@ impl Change {
     pub fn deferred(&self) -> bool {
         self.effort.is_some()
             || self.profile.is_some()
+            || self.model.is_some()
             || self.shell.is_some()
             || self.switch.is_some()
     }
@@ -58,7 +62,7 @@ impl Change {
             profile: self.profile,
             shell: self.shell,
             switch: self.switch.map(Box::new),
-            model: None,
+            model: self.model,
         }
     }
 }

@@ -100,6 +100,11 @@ A root keeps its chosen model across a close and a reopen, and across a profile
 switch, which changes its profile and not its model. Choosing the empty model
 resets a session to its profile's own model.
 
+The client's `/model` chooses one of the names this file's `models` holds, or
+the profile's own, for the root session shown; a child refuses it. The change
+waits for the session's next request, as `/profile` does. The list is what the
+file writes, in its order, with the profile's own first.
+
 A profile may say `hidden: true`: it is left out of the listing, which is what
 `/profile` offers and what the only-listed-profile rule counts, while its name,
 short or as a path, and another profile's `agents` still reach it, and `lh
@@ -463,6 +468,12 @@ says from then on, a directory, a host or a container, as far as its
 `command` lets its words say. Without a name it is the first shell; with
 nothing typed, the shell goes on where it already runs. Only this session
 moves, and no other conversation of the profile.
+
+`/model [NAME]` goes on with another model of the file's `models`. Its list
+begins with the profile's own, which is the row that takes the model away; a
+typed name that is no row is sent as the name typed. `/profile` and `/model`
+are the two commands that change what a session runs on; a model change is
+said once the next request is made, not on the border.
 
 ## MCP servers
 
