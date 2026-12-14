@@ -21,6 +21,14 @@ fn root(extra: &str) -> String {
     )
 }
 
+/// The prompts `parse` gives: a real `compact`, so the load reads them.
+fn prompts() -> Prompts {
+    Prompts {
+        compact: "Summarize.".into(),
+        ..Default::default()
+    }
+}
+
 /// The profiles of `tree`, with the built-in prompts.
 fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
     Config::parse(
@@ -133,4 +141,59 @@ fn an_input_bound_to_an_inline_model_gives_the_child_no_name_to_take() {
         parse(&tree, Some("crew/helper")).unwrap().profile.id,
         "other-id"
     );
+}
+
+#[test]
+fn a_name_and_its_canonical_id_resolve_to_one_model_id() {
+    // The daemon compares a client's name with a kept model by this id, so the
+    // short name and the canonical `models/` form must agree, and a name the
+    // file lacks must be refused as the load refuses it.
+    let plain = format!(
+        "models: {{big: {big}}}\nprofiles: {{home: {{model: models/big}}}}\n",
+        big = model("big-id"),
+    );
+    let tree = files(&[("/home/config.yaml", &plain)]).unwrap();
+    let by_name = parse(&tree, Some("home")).unwrap();
+    assert_eq!(
+        by_name.model_id.as_deref(),
+        Some("models/big"),
+        "the profile's own model has its canonical id"
+    );
+    let inline = format!(
+        "models: {{big: {big}}}\nprofiles: {{home: {{model: {inline}}}}}\n",
+        big = model("big-id"),
+        inline = model("inline-id"),
+    );
+    let tree = files(&[("/home/config.yaml", &inline)]).unwrap();
+    assert_eq!(
+        parse(&tree, Some("home")).unwrap().model_id,
+        None,
+        "a model written in place has no id"
+    );
+    let short = Config::parse(
+        Path::new("/home/config.yaml"),
+        &tree,
+        Some("home"),
+        Some("big"),
+        |_| Ok(prompts()),
+    )
+    .unwrap();
+    let canonical = Config::parse(
+        Path::new("/home/config.yaml"),
+        &tree,
+        Some("home"),
+        Some("models/big"),
+        |_| Ok(prompts()),
+    )
+    .unwrap();
+    assert_eq!(short.model_id.as_deref(), Some("models/big"));
+    assert_eq!(short.model_id, canonical.model_id);
+    let missing = Config::parse(
+        Path::new("/home/config.yaml"),
+        &tree,
+        Some("home"),
+        Some("nope"),
+        |_| Ok(prompts()),
+    );
+    assert!(missing.is_err(), "an unknown name is refused");
 }

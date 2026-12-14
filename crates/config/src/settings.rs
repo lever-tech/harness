@@ -285,6 +285,10 @@ pub struct Config {
     /// kept by its log, so a resume or a fork keeps it. Never a field of the
     /// configuration file.
     pub auto: bool,
+    /// The canonical id of the model this load runs on: the one a passed name
+    /// names, else the profile's own or the default's. `None` for a model
+    /// written in place, which has no id. A session compares ids, not names.
+    pub model_id: Option<String>,
 }
 impl Config {
     /// Read the selected profile and its reachable agents from the closed tree.
@@ -297,6 +301,13 @@ impl Config {
         prompts: impl FnMut(&Profile) -> Result<Prompts>,
     ) -> Result<Self> {
         crate::read::parse(path, tree, profile, model, prompts)
+    }
+
+    /// The canonical id of the model `name` names in the root of `tree`, as a
+    /// client writes it: `models/NAME` or `NAME`. A name the root does not
+    /// hold comes back as written. Pure: it reads only the tree it is given.
+    pub fn canonical_model_id(tree: &Tree, name: &str) -> Result<String> {
+        crate::read::root_id(tree, name)
     }
 
     /// Listed profile short names, in written order: those that do not say

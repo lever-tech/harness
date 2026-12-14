@@ -231,7 +231,7 @@ fn entry_model(tree: &Tree, at: At<'_>) -> Result<String> {
 
 /// The id of the model `name` names in the root, as `named` finds it; a name
 /// the root does not hold is kept as written, for `named` to refuse.
-fn root_id(tree: &Tree, name: &str) -> Result<String> {
+pub(crate) fn root_id(tree: &Tree, name: &str) -> Result<String> {
     let found = match tree.find(&format!("models/{name}"))? {
         Some(found) => Some(found),
         None => tree.find(name)?,
@@ -693,6 +693,12 @@ fn resolved(
     prompts: &mut impl FnMut(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let m = model_record(tree, p, model)?;
+    // The canonical id of the model this load runs on, whichever way it was
+    // named: a passed name, the profile's own, or the default's.
+    let model_id = match effective(tree, p, model)? {
+        Some(Model::Named(id)) => Some(id),
+        Some(Model::Inline) | None => None,
+    };
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
     let context_tokens: Option<Int<1, 1_000_000_000>> = m.typed("context_tokens")?;
     let compact_reserve: Int<1, 1_000_000_000> = p
@@ -826,6 +832,7 @@ fn resolved(
         effort: None,
         path: path.to_owned(),
         auto: false,
+        model_id,
     };
     cfg.validate().map_err(|error| {
         if provider.wrote(&error) {

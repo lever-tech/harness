@@ -1661,6 +1661,20 @@ fn invalid_edited_config_refuses_turn_cleanly_and_recovers_after_fix() {
 }
 
 impl Running {
+    /// As `with_options`, with the headless `options` attached to `id` rather
+    /// than to the parent, so a reopen of that child names its model.
+    fn with_root_at(id: &str, config: &Path, root: &Path, options: Options) -> Self {
+        let clock = Clock::test(None);
+        let host = Host::new(config, clock.clone()).with_root(id.into(), options);
+        let (registry, mailbox) = Registry::new(root.into(), host, LIVE_BUDGET);
+        let inbox = registry.inbox();
+        let thread = std::thread::spawn(move || registry.run(mailbox, || clock.moment()));
+        Self {
+            inbox,
+            thread: Some(thread),
+        }
+    }
+
     fn with_options(root: &Path, config: &Path, options: Options) -> Self {
         let clock = Clock::test(None);
         let host = Host::new(config, clock.clone()).with_root("parent".into(), options);
@@ -2122,4 +2136,226 @@ fn agent_send_forwards_attached_media_to_vision_child_and_refuses_text_only_chil
     let parent_reqs = parent.finish();
     let refused = tool_result(&parent_reqs[1], "send_no");
     assert!(refused.contains("is not text"), "{refused}");
+}
+
+/// A child's model is fixed for life. The fixture: a root `parent` on `override`
+/// whose agent `review` is born on `override` through its entry, and a second
+/// model `other` the reopens name.
+fn fixed_child_config(root: &Path, url: &str) -> PathBuf {
+    let config = root.join("config.json");
+    write(
+        &config,
+        json!({
+            "models": {
+                "override": {"id": "override-model", "provider": {"endpoint": url}},
+                "other": {"id": "other-model", "provider": {"endpoint": url}},
+            },
+            "profiles": {
+                "parent": lead("base-model", url, json!([{"profile": "reviewer", "name": "review"}])),
+                "reviewer": {"shells": default_shell(sh())},
+            },
+        }),
+    );
+    config
+}
+
+/// Starts the parent on `override` and runs its child `review` to idle, so the
+/// child exists with `override` as its kept model.
+fn born_child(root: &Path, config: &Path) {
+    let options = Options {
+        model: Some("override".into()),
+        auto: true,
+        ..Options::default()
+    };
+    let running = Running::with_options(root, config, options);
+    wait_completed(&running.prompt());
+    drop(running);
+}
+
+/// A reopen of child `parent/review` that names `model` for it.
+fn reopen_child(root: &Path, config: &Path, model: &str) -> Running {
+    let options = Options {
+        model: Some(model.into()),
+        auto: true,
+        ..Options::default()
+    };
+    Running::with_root_at("parent/review", config, root, options)
+}
+
+/// A child reopened by a client that names the model it already runs on, in
+/// the spelling the client writes, is accepted: the same canonical model, so
+/// no refusal, and the child keeps running on `override-model`.
+#[test]
+fn a_child_reopen_naming_its_own_model_is_accepted() {
+    let root = tempdir();
+    let peer = Peer::start(vec![
+        agent(
+            "send",
+            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
+        ),
+        says("looked"),
+        agent("wait", json!({"action": "wait", "names": ["review"]})),
+        says("unused"),
+        says("again"),
+    ]);
+    let config = fixed_child_config(root.path(), &peer.url);
+    born_child(root.path(), &config);
+
+    let reopened = reopen_child(root.path(), &config, "override");
+    let events = reopened.events("parent/review");
+    assert!(
+        !matches!(events.recv_timeout(lh_testkit::HANG), Ok(Event::Fault(_))),
+        "the same model is no change, so no refusal"
+    );
+    drop(reopened);
+}
+
+/// A child reopened naming a different model is refused with `SettingsChanged`,
+/// as a changed name or effort is, and nothing runs on the refused model.
+#[test]
+fn a_child_refuses_a_reopen_that_names_another_model() {
+    let root = tempdir();
+    let peer = Peer::start(vec![
+        agent(
+            "send",
+            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
+        ),
+        says("looked"),
+        agent("wait", json!({"action": "wait", "names": ["review"]})),
+        says("unused"),
+    ]);
+    let config = fixed_child_config(root.path(), &peer.url);
+    born_child(root.path(), &config);
+
+    let reopened = reopen_child(root.path(), &config, "other");
+    let Ok(Event::Fault(fault)) = reopened
+        .events("parent/review")
+        .recv_timeout(lh_testkit::HANG)
+    else {
+        panic!("a child reopen naming another model must fault");
+    };
+    assert!(fault.code.contains("SettingsChanged"), "{fault}");
+    drop(reopened);
+
+    // The birth ran on `override-model`; nothing ran on the refused model.
+    let requests = peer.finish();
+    assert!(
+        requests
+            .iter()
+            .all(|request| body(request)["model"] != "other-model"),
+        "no request may run on the refused model"
+    );
+}
+
+/// A root reopened naming a different model runs on it, and that model becomes
+/// the chosen one: a later reopen with no name keeps it.
+#[test]
+fn a_root_reopen_naming_another_model_switches_it() {
+    let root = tempdir();
+    let peer = Peer::start(vec![says("one"), says("two"), says("three")]);
+    let config = keeps_config(root.path(), &peer.url, json!({}));
+    let first = Options {
+        model: Some("override".into()),
+        auto: true,
+        ..Options::default()
+    };
+    let running = Running::with_options(root.path(), &config, first);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "first"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let switched = Options {
+        model: Some("base".into()),
+        auto: true,
+        ..Options::default()
+    };
+    let reopened = Running::with_options(root.path(), &config, switched);
+    let events = reopened.begin(Vec::new(), None);
+    assert_eq!(reopened.submit_prompt(2, "second"), Ok(()));
+    wait_completed(&events);
+    drop(reopened);
+
+    let kept = Running::new(root.path(), &config);
+    let events = kept.begin(Vec::new(), None);
+    assert_eq!(kept.submit_prompt(3, "third"), Ok(()));
+    wait_completed(&events);
+    drop(kept);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(body(&requests[0])["model"], "override-model");
+    assert_eq!(
+        body(&requests[1])["model"],
+        "base-model",
+        "the named model runs"
+    );
+    assert_eq!(
+        body(&requests[2])["model"],
+        "base-model",
+        "and becomes the chosen one"
+    );
+}
+
+/// The settings records the root's log holds now.
+fn settings_records(root: &Path) -> usize {
+    lh_testkit::records(&root.join("parent/log.jsonl"))
+        .iter()
+        .filter(|record| record["type"] == "settings")
+        .count()
+}
+
+/// A root reopened naming the model it already runs on, or naming none, writes
+/// no settings record: the same model is no change, and no name keeps it.
+#[test]
+fn a_root_reopen_naming_the_same_or_no_model_appends_no_settings_record() {
+    let root = tempdir();
+    let peer = Peer::start(vec![says("one"), says("two"), says("three")]);
+    let config = keeps_config(root.path(), &peer.url, json!({}));
+
+    let first = Options {
+        model: Some("override".into()),
+        auto: true,
+        ..Options::default()
+    };
+    let running = Running::with_options(root.path(), &config, first);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "first"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+    let before = settings_records(root.path());
+
+    let same = Options {
+        model: Some("override".into()),
+        auto: true,
+        ..Options::default()
+    };
+    let reopened = Running::with_options(root.path(), &config, same);
+    let events = reopened.begin(Vec::new(), None);
+    assert_eq!(reopened.submit_prompt(2, "second"), Ok(()));
+    wait_completed(&events);
+    drop(reopened);
+    assert!(before > 0, "the baseline must count the opening record");
+    assert_eq!(
+        settings_records(root.path()),
+        before,
+        "a reopen naming the model it runs on appends no settings record"
+    );
+
+    let kept = Running::new(root.path(), &config);
+    let events = kept.begin(Vec::new(), None);
+    assert_eq!(kept.submit_prompt(3, "third"), Ok(()));
+    wait_completed(&events);
+    drop(kept);
+    assert_eq!(
+        settings_records(root.path()),
+        before,
+        "a reopen naming no model appends no settings record"
+    );
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(body(request)["model"], "override-model");
+    }
 }

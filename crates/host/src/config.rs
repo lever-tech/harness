@@ -197,6 +197,12 @@ impl Config {
             .collect()
     }
 
+    /// The canonical id of the model `name` names in the file at `path`.
+    pub fn canonical_model_id(path: &Path, name: &str) -> Result<String> {
+        let path = absolute(path)?;
+        settings::Config::canonical_model_id(&tree(&path)?.0, name)
+    }
+
     /// The listed profiles, the default first.
     pub fn offered(path: &Path) -> Result<Vec<String>> {
         let path = absolute(path)?;
