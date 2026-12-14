@@ -1303,13 +1303,10 @@ impl<W: Workers> Actor<W> {
         let state = self.machine.state();
 
         if change.profile.is_some() || change.model.is_some() {
-            // A profile switch that names no model is back to that profile's
-            // own: a model named for one run does not stay.
-            let model = match (&change.model, change.profile.is_some()) {
-                (Some(model), _) => Some(model.as_str()),
-                (None, true) => Some(""),
-                (None, false) => None,
-            };
+            // A change that names no model keeps the one the session has:
+            // a profile switch does not reset a chosen model. Only an empty
+            // name (`Some("")`) returns the session to its profile's model.
+            let model = change.model.as_deref();
             // No profile named is the one the session is of now.
             let profile = change
                 .profile

@@ -256,6 +256,7 @@ impl Host for Threads {
                     profile: birth.profile.clone(),
                     effort: None,
                     shells: None,
+                    model: birth.model.clone(),
                     off: std::collections::BTreeMap::new(),
                     agent_descriptions: std::collections::BTreeMap::new(),
                 }));

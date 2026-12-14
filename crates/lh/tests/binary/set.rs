@@ -298,8 +298,8 @@ fn a_model_named_on_the_command_line_is_the_one_the_session_runs_on() {
     let changed = run(&session, &["--model", "models/big"]);
     lh_testkit::succeeded(&changed);
 
-    // A model named for one run does not outlast another profile: the same
-    // profile again is back to the model it names.
+    // A profile switch keeps the model the session was given: the switch
+    // names no model, so the session stays on `big` and not `own`.
     let back = run(&session, &["--profile", "fixture"]);
     lh_testkit::succeeded(&back);
 
@@ -309,7 +309,7 @@ fn a_model_named_on_the_command_line_is_the_one_the_session_runs_on() {
         .iter()
         .map(|request| request["model"].as_str().unwrap())
         .collect();
-    assert_eq!(models, ["big-id", "own-id", "big-id", "own-id"]);
+    assert_eq!(models, ["big-id", "own-id", "big-id", "big-id"]);
 }
 
 #[test]

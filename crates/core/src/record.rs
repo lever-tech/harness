@@ -121,6 +121,10 @@ pub struct Settings {
     pub profile: String,
     pub effort: Option<Effort>,
     pub shells: Option<Vec<Shell>>,
+    /// The model the session runs on instead of its profile's, as a name of
+    /// the owner's configuration. None means the profile's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// What the person turned off for this conversation of what its grant
     /// holds, by the tool it is of: MCP servers under `mcp`, the profiles
     /// a child may run with under `agent`. The grant is as it was, and so
@@ -517,6 +521,7 @@ mod tests {
             profile: "lead".into(),
             effort: None,
             shells: None,
+            model: None,
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
         };

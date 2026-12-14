@@ -172,11 +172,13 @@ impl RegistryHost for Host {
             .or_else(|| start.birth.map(|birth| birth.profile.as_str()))
             // A client that names none means the configuration's default.
             .filter(|profile| !profile.is_empty());
-        // The model a client named for this session, else the one its
-        // profile names: the whole record, so the provider, the window and
-        // the rates are the paired model's.
+        // The model the session runs on, else its profile's own: a client
+        // naming one now, then the one the session kept, then its birth's.
+        // Empty is none. The whole record is the model's, so the provider,
+        // the window and the rates are the paired model's.
         let model = options
             .and_then(|options| options.model.as_deref())
+            .or_else(|| saved_settings.and_then(|settings| settings.model.as_deref()))
             .or_else(|| start.birth.and_then(|birth| birth.model.as_deref()))
             .filter(|model| !model.is_empty());
         let mut config = Config::load(&self.path, profile, model)?;
@@ -254,6 +256,7 @@ impl RegistryHost for Host {
             opened.name = saved_settings
                 .and_then(|settings| settings.name.clone())
                 .or_else(|| options.and_then(|options| options.name.clone()));
+            opened.model = model.map(str::to_owned);
         }
         let born = match &existing {
             Some((_, born, _)) => born,

@@ -37,6 +37,7 @@ pub fn configured(
             shells: None,
             off: BTreeMap::new(),
             agent_descriptions: config.profile.agent_descriptions.clone(),
+            model: None,
         }),
     ];
 
