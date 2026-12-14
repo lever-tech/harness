@@ -4,9 +4,10 @@
 //! One screen shows one session. Going to another leaves the first as it
 //! was, and nothing here tells the owner that a session was looked at
 //! unless its end stayed in sight: passing through marks nothing.
+use std::ops::Range;
+
 use super::{
     App, Intent,
-    border::EDGE,
     menus::{Choice, Stage, StageKind, confirm, item},
     view::View,
 };
@@ -359,10 +360,38 @@ impl App {
         }));
     }
 
-    /// The list of sessions, as a stage of the menu.
+    /// The list of sessions, as a stage of the menu. The cursor opens on the
+    /// session that is shown, and the branches that hold it open first, so
+    /// that it is among the rows the list shows. A session the list does not
+    /// hold leaves the list as it was.
     pub(super) fn sessions(&self) -> Stage {
+        let items = self.listing();
+        let shown = self.view.session.as_str();
+        let session_of = |item: &Item<Choice>| match &item.value {
+            Choice::Session(id) => Some(id.clone()),
+            _ => None,
+        };
+
+        let here = items
+            .iter()
+            .position(|item| session_of(item).as_deref() == Some(shown));
+        let ancestors: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                session_of(item).is_some_and(|id| shown.starts_with(&format!("{id}/")))
+            })
+            .map(|(place, _)| place)
+            .collect();
+
+        let mut menu = Menu::new("sessions", items);
+        if let Some(place) = here {
+            menu.opening(&ancestors);
+            menu.opens_on(place);
+        }
+
         Stage {
-            menu: Menu::new("sessions", self.listing()),
+            menu,
             kind: StageKind::Sessions,
         }
     }
@@ -507,54 +536,42 @@ impl App {
     }
 
     /// The session above the one shown, where the border names it at
-    /// `column`.
+    /// `column`: its name stands after the mark for what is further up, at
+    /// the start of the identity's words.
     pub(super) fn parent_at(&self, column: usize) -> Option<String> {
         let (further, parent) = self.above();
         let (id, name) = parent?;
+        let words = self.identity_words()?;
 
-        let frame = match self.framed(self.waiting_count()) {
-            true => EDGE,
-            false => 0,
-        };
-        let from = frame + columns(further);
+        let from = words.start.saturating_add(columns(further));
         let named = from..from + columns(&name);
 
         named.contains(&column).then(|| id.to_owned())
     }
 
-    /// Where the person is, as the border begins after its frame, if it has
-    /// one: the mark for what is further up than the session's parent, the
-    /// parent's name and then the session's own.
+    /// Where the person is, as the border's last words say it: the mark for
+    /// what is further up than the session's parent, then the parent's name
+    /// and the session's own. It begins after a space, which the parts before
+    /// it end on, and the frame's rule comes after it.
     pub(super) fn identity(&self) -> Line {
         let (further, parent) = self.above();
 
-        let mut crumbs = String::from(further);
+        let mut crumbs = String::from(" ");
+        crumbs.push_str(further);
         if let Some((_, name)) = &parent {
             crumbs.push_str(name);
             crumbs.push_str(" › ");
         }
         crumbs.push_str(&self.border_label(&self.view.session));
 
-        Line::new(Style::Muted, &format!("{crumbs} "))
+        Line::new(Style::Muted, &crumbs)
     }
 
-    /// The left badge: `identity`, then what `pieces` holds that `room`
-    /// columns take whole, in order, up to the first that does not fit.
-    pub(super) fn left(&self, identity: Line, pieces: Vec<(Style, String)>, room: usize) -> Line {
-        let mut line = identity;
-        let mut room = room.saturating_sub(columns(&line.text()));
-
-        for (style, text) in pieces {
-            let width = columns(&text);
-
-            if width > room {
-                break;
-            }
-            room -= width;
-            line = line.and(style, text);
-        }
-
-        line
+    /// The columns the identity's words take on the border's row, as the last
+    /// screen painted them: where the name stands whole. A name the border
+    /// cut is no control, so there is none.
+    pub(super) fn identity_words(&self) -> Option<Range<usize>> {
+        self.name_words.clone()
     }
 
     /// What the session and the agents beneath it have cost once any of them

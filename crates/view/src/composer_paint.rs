@@ -12,8 +12,6 @@ use std::sync::Arc;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Painted {
     pub lines: Vec<Line>,
-    /// The display columns taken by the visible left badge.
-    pub badge: usize,
     pub cursor: Option<(u16, u16)>,
 }
 
@@ -42,18 +40,18 @@ pub fn bottom(
             .cursor
             .filter(|_| height == 1)
             .map(|(_, col)| (0, col));
-        block.badge = 0;
     }
 
     block
 }
 
 /// Paint exactly one border plus rows prompt lines, using the geometry passed to Composer::lay.
-/// The right badge has priority; shorten the left with an ellipsis before clipping the right.
+/// The right badge has priority: it is clipped to the width first, and the left is cut with an
+/// ellipsis to the room the right leaves.
 pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> Painted {
     let mut lines = Vec::with_capacity(usize::from(rows) + 1);
     let counts = counts(laid, rows);
-    let (border, badge) = border(usize::from(width), left, right, counts.as_ref());
+    let border = border(usize::from(width), left, right, counts.as_ref());
     lines.push(border);
     lines.extend(
         laid.lines
@@ -73,11 +71,7 @@ pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> P
         .filter(|&(row, column)| row < rows && column < width)
         .map(|(row, column)| (row + 1, column));
 
-    Painted {
-        lines,
-        cursor,
-        badge,
-    }
+    Painted { lines, cursor }
 }
 
 /// The columns of letters a badge that is cut keeps at least.
@@ -89,6 +83,24 @@ pub(crate) fn left_room(width: usize, right: &Line) -> usize {
     let right_width = columns(&right.text());
 
     width.saturating_sub(right_width + usize::from(right_width > 0))
+}
+
+/// What a left says cut to `room` columns: its head and a mark where it is
+/// cut. Cut down to a letter or two it says nothing, and the rule has its
+/// place.
+fn cut(line: Line, room: usize) -> Line {
+    if columns(&line.text()) <= room {
+        return line;
+    }
+
+    let head = line.clip(room.saturating_sub(1));
+    let mut letters = head.text();
+    letters.retain(char::is_alphanumeric);
+
+    match columns(&letters) >= KEPT {
+        true => head.and(Style::Muted, "…".into()),
+        false => Line::default(),
+    }
 }
 
 /// What the draft's border says of the rows it keeps out of sight, above
@@ -110,28 +122,14 @@ fn counts(laid: &Laid, rows: u16) -> Option<Line> {
 }
 
 /// Fill the border between styled badges, never splitting a badge's display cluster.
-fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Line, usize) {
+fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> Line {
     let right = right.clone().clip(width);
     let right_width = columns(&right.text());
     let room = left_room(width, &right);
-    let mut left = left.clone();
+    let mut left = cut(left.clone(), room);
 
-    if columns(&left.text()) > room {
-        left = left.clip(room.saturating_sub(1));
-
-        // Cut down to a letter or two, it says nothing: the rule has its
-        // place.
-        let mut letters = left.text();
-        letters.retain(char::is_alphanumeric);
-
-        left = match columns(&letters) >= KEPT {
-            true => left.and(Style::Muted, "…".into()),
-            false => Line::default(),
-        };
-    }
-
-    let badge = columns(&left.text());
-    let gap = width.saturating_sub(badge + right_width);
+    let said = columns(&left.text());
+    let gap = width.saturating_sub(said + right_width);
     // A count the row cannot hold whole is not drawn, and neither is one
     // that would leave no rule around it: a rule on each side is two cells
     // beside the count itself, and the fill is already the frame.
@@ -147,7 +145,7 @@ fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Li
     left = left.and(Style::Chrome, "─".repeat(after));
     left.spans.extend(right.spans);
 
-    (named(left), badge)
+    named(left)
 }
 
 /// Name the border's text for a copy: every span that is not a rule, a frame

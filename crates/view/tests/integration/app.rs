@@ -596,7 +596,7 @@ fn a_prompt_given_back_returns_to_the_draft_after_what_is_typed_now() {
         .expect("the word stands on the border");
     assert!(
         said.trim_end()
-            .ends_with("not sent, the turn did not end well: back in the dra…"),
+            .ends_with("not sent, the turn did not end well: back in the dra… root"),
         "{shown}"
     );
 
@@ -911,7 +911,11 @@ fn the_border_counts_the_agents_at_work_and_the_history_names_none_of_them() {
     // The border counts those at work; nothing of them is a block of the
     // history.
     let shown = text(&mut app);
-    assert!(border(&mut app).starts_with("─ root 1 agent at work "));
+    let row = border(&mut app);
+    assert!(
+        row.starts_with("─ 1 agent at work ") && row.ends_with(" root ─"),
+        "{row}"
+    );
     assert!(!shown.contains("agents:"));
     assert!(!shown.contains("dev"));
     assert!(!shown.contains("other"));

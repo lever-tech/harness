@@ -445,7 +445,7 @@ fn a_replaced_draft_is_taken_with_a_word_and_a_continuation_without_one() {
         .expect("the word stands on the border");
     assert!(
         said.trim_end()
-            .ends_with("draft changed elsewhere; the previous one is in reca…"),
+            .ends_with("draft changed elsewhere; the previous one is in reca… root"),
         "SCREEN {shown:?}"
     );
 

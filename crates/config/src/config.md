@@ -309,10 +309,10 @@ and showing a configuration run no command.
 The status bar of the terminal client and the header of the web page say
 what the last reading was. In the terminal it is the `plan` part, which the
 default `status` puts at the right after the other sessions waiting and
-running:
+running, before the session's name at the right end:
 
 ```text
-─ root thinking claude max 12% $1.50 ───── 1 asks 2 running 5h 37% 7d 12% ─
+─ $1.24 24% 1 agent at work 1 asks 1 running 5h 37% ──────────── fake max root ─
 ```
 
 A window at four fifths of its limit or more is said in the color of a
@@ -689,16 +689,18 @@ theme:
 
 ## Border
 
-The border of the draft has two ends. At its left it always says the session,
-then what the session and every agent beneath it has cost, then how much of
-the model's window the provider last counted as used:
+The border of the draft has two ends. At its left it says what the session
+and every agent beneath it has cost, then how much of the model's window the
+provider last counted as used. At its right it always says the session's
+name, after the right's parts and the answers the next key takes:
 
 ```text
-─ root · $1.50 · 124k/1M ───── claude · max ─
+─ $1.50 4% 1 agent at work ──────────── fake max y allow n deny esc later root ─
 ```
 
 The rule and the space at either end of the border are given up where the
-columns run short and they would cost a word of what it says.
+columns run short and they would cost a word of what it says. Where the
+columns run shortest the name is cut, and the first answer stays whole.
 
 The cost is said once any response has a price, and it is the known sum,
 plainly, with no mark for what a failed call or an unpriced response may have

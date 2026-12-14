@@ -52,6 +52,7 @@ use lh_session::{
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
+    ops::Range,
 };
 use view::View;
 
@@ -350,10 +351,11 @@ pub struct App {
     below: selection::Below,
     /// The screen row the rows under the history begin at.
     below_top: usize,
+    /// The columns of the session's name on the border's row, as the last
+    /// screen painted it: none where the name is cut, or no border is shown.
+    name_words: Option<Range<usize>>,
     /// The rows of an open review on the last screen.
     review_rows: usize,
-    /// The left badge's visible display columns on the last screen.
-    badge: usize,
     /// The last thing said, while the status slot says it.
     notice: Option<notice::Notice>,
     /// When that leaves the status slot.
@@ -438,8 +440,8 @@ impl App {
             editor_top: 0,
             below: selection::Below::default(),
             below_top: 0,
+            name_words: None,
             review_rows: 0,
-            badge: 0,
             notice: None,
             notice_until: None,
             notices: notice::Log::default(),
@@ -861,7 +863,8 @@ impl App {
         let (width, height) = (usize::from(self.width), usize::from(self.height));
 
         // The draft takes what it needs, up to a third of the screen.
-        let (left, right) = self.badges(waiting);
+        let (left, right, name_words) = self.badges(waiting);
+        self.name_words = name_words.filter(|_| height >= 2);
         let draft = composer_paint::bottom(
             &mut self.view.composer,
             self.width,
@@ -933,7 +936,6 @@ impl App {
 
         let draft_top = above + strip_rows;
         self.editor_top = draft_top + usize::from(draft.lines.len() > 1);
-        self.badge = draft.badge;
 
         // What the rows under the history say is kept as this screen says it,
         // so a drag that reaches them copies the text it crossed: a fact, the

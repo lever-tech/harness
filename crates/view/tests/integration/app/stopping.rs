@@ -1,10 +1,16 @@
 //! Stop and leave are driven through the same keys a terminal sends.
 use super::*;
+use lh_front::width::columns;
 
 /// Give the app the owner's live-turn status without a question.
 fn running(app: &mut App) {
     let [status, _] = asking("pending");
     app.handle(status, 0);
+}
+
+/// The display column where `word` first stands on `row`.
+fn column_of(row: &str, word: &str) -> usize {
+    columns(&row[..row.find(word).expect("the word is on the row")])
 }
 
 /// Ctrl+C clears a non-empty typed draft first (undoable via Ctrl+Z), and a
@@ -523,17 +529,19 @@ fn ctrl_c_closes_menu_even_after_a_partial_chord_and_a_mouse_click() {
     app.set_keymap(overridden("alt+x s", "stop"));
     press(&mut app, alt('x'));
 
-    // Click the border badge to open the Sessions menu.
+    // Click the id on the border's badge to open the Sessions menu.
     let screen = app.screen(0);
-    let border_y = screen
+    let border = screen
         .lines
         .iter()
         .position(|line| line.text().contains("root"))
-        .expect("border row") as u16;
+        .expect("border row");
+    let column = u16::try_from(column_of(&screen.lines[border].text(), "root")).unwrap();
+    let border_y = border as u16;
     app.handle(
         Occurrence::Mouse {
             kind: MouseKind::Press,
-            column: 2,
+            column,
             row: border_y,
         },
         0,
@@ -541,7 +549,7 @@ fn ctrl_c_closes_menu_even_after_a_partial_chord_and_a_mouse_click() {
     app.handle(
         Occurrence::Mouse {
             kind: MouseKind::Release,
-            column: 2,
+            column,
             row: border_y,
         },
         0,

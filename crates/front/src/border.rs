@@ -1,7 +1,7 @@
 //! What the status bar under the draft says of a session, part by part. The
-//! session's name always opens the left; a file lists what follows it there
-//! and what stands at the right, before the slot that says what the next key
-//! does.
+//! session's name always stands at the right end: after the right's parts
+//! and the action slot, which says what the next key does. A file lists
+//! what stands at the left, and what stands at the right before the action.
 
 /// One thing the status bar says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +64,7 @@ pub struct Status {
 }
 
 impl Default for Status {
-    /// This session on the left, the others and the plan on the right.
+    /// Left: phase, model, effort, context, cost, agents. Right: asks, running, plan.
     fn default() -> Self {
         use Part::*;
 

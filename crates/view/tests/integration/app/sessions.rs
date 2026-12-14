@@ -207,13 +207,31 @@ fn the_list_is_a_tree_read_upward_from_the_branch_that_comes_first() {
         press(&mut app, control('s'));
         let screen = text(&mut app);
 
-        // Every branch opens closed: the roots alone show, the first of them
-        // on the row against the query and the cursor on it. A fork listed
-        // under one of them changes nothing of that.
+        // Every branch opens closed: the roots alone show, and the list reads
+        // up to the row against the query. A fork listed under one of them
+        // changes nothing of that.
         assert!(
             climbing.map(|name| row(&screen, name)).is_sorted(),
             "forked {forked}:\n{screen}"
         );
+        // The cursor opens on the session shown, which is `root`, wherever
+        // that stands in the list: not on the row against the query.
+        let cursor = chosen(&mut app);
+        let on_root = match forked {
+            true => "▸ root",
+            false => "root",
+        };
+        assert!(cursor.starts_with(on_root), "forked {forked}: {cursor:?}");
+
+        // Down from `root` walks the list to `build`, the row against the
+        // query, where the branch the rest of this test opens stands. Six
+        // roots bound the walk.
+        for _ in 0..6 {
+            if chosen(&mut app).contains("build") {
+                break;
+            }
+            press(&mut app, Key::new(Code::Down));
+        }
         let cursor = chosen(&mut app);
         let mark = match forked {
             true => "▸ build",
@@ -366,8 +384,9 @@ fn the_cursor_stays_on_its_session_when_the_list_changes_under_it() {
         0,
     );
 
+    // The cursor opens on the shown session, `root`; one row down is `older`.
     press(&mut app, control('s'));
-    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Down));
 
     // The one under the cursor begins to ask, and so moves to the top.
     known(&mut app, vec![at(brief("older", 5), Phase::Approval)], 0);
@@ -400,9 +419,17 @@ fn the_next_session_that_needs_the_person_is_one_key_away() {
 
     // Around the end of the list, and back the other way.
     assert!(press(&mut app, waiting(Way::On)).is_empty());
-    assert!(text(&mut app).contains("asks 1 asks"));
+    let shown = border(&mut app);
+    assert!(
+        shown.contains("1 asks") && shown.ends_with(" asks ─"),
+        "{shown}"
+    );
     assert!(press(&mut app, waiting(Way::Back)).is_empty());
-    assert!(text(&mut app).contains("ended 1 asks"));
+    let shown = border(&mut app);
+    assert!(
+        shown.contains("1 asks") && shown.ends_with(" ended ─"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -444,7 +471,7 @@ fn a_new_session_is_made_where_the_client_stands_and_shown_once_made() {
     };
     let sent = asked(app.handle(Occurrence::Down(made), 0));
     assert_eq!(sent, [subscribe("fresh")]);
-    assert!(border(&mut app).starts_with("─ fresh "));
+    assert!(border(&mut app).ends_with(" fresh ─"));
 }
 
 #[test]
@@ -461,7 +488,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
     assert_eq!(enter(&mut app), [Intent::Send(fork)]);
 
     // Nothing changes until the owner says it is made.
-    assert!(border(&mut app).starts_with("─ root "));
+    assert!(border(&mut app).ends_with(" root ─"));
 
     let made = Down::Created {
         tag: 3,
@@ -477,7 +504,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
     });
     let sent = asked(app.handle(Occurrence::Down(made), 0));
     assert_eq!(sent, [saved, subscribe("copy")]);
-    assert!(border(&mut app).starts_with("─ copy "));
+    assert!(border(&mut app).ends_with(" copy ─"));
 
     // The draft stays with the session it was written in.
     assert!(!text(&mut app).contains("kept"));
@@ -562,7 +589,7 @@ fn a_session_that_cannot_be_made_says_why_and_nothing_changes() {
     };
     assert!(app.handle(Occurrence::Down(failed), 0).is_empty());
     assert!(text(&mut app).contains("no new session: UnknownProfile"));
-    assert!(border(&mut app).starts_with("─ root "));
+    assert!(border(&mut app).ends_with(" root ─"));
 }
 
 #[test]
@@ -659,7 +686,7 @@ fn the_border_names_the_parent_and_only_says_there_are_more_above() {
     let session = "top/middle/leaf".to_owned();
     let mut app = App::new(session, ME.into(), origin(), Env::default(), 60, 18).unwrap();
 
-    assert!(border(&mut app).starts_with("─ … › middle › leaf "));
+    assert!(border(&mut app).ends_with(" … › middle › leaf ─"));
 
     // A parent is called by the part of its id that tells it apart, never by
     // the opening of its first prompt.
@@ -667,14 +694,14 @@ fn the_border_names_the_parent_and_only_says_there_are_more_above() {
     spoke.opening = Some("read the whole tree".into());
     known(&mut app, vec![spoke], 0);
 
-    assert!(border(&mut app).starts_with("─ … › middle › leaf "));
+    assert!(border(&mut app).ends_with(" … › middle › leaf ─"));
     assert!(!text(&mut app).contains("read the whole tree"));
 
     let mut named = brief("top/middle", 1);
     named.name = Some("the reviewer".into());
     known(&mut app, vec![named], 0);
 
-    assert!(border(&mut app).starts_with("─ … › the reviewer › leaf "));
+    assert!(border(&mut app).ends_with(" … › the reviewer › leaf ─"));
 }
 
 #[test]
@@ -701,7 +728,7 @@ fn the_border_calls_an_unnamed_session_by_its_short_id_and_not_by_its_first_prom
     let rows: Vec<&str> = screen.lines().collect();
     let border = rows[closes(&rows)].trim_end();
 
-    assert!(border.starts_with("─ abcdef "), "{border}");
+    assert!(border.ends_with(" abcdef ─"), "{border}");
     assert!(!border.contains(&opening), "{border}");
 
     // A name it was given is what the border says.
@@ -715,7 +742,7 @@ fn the_border_calls_an_unnamed_session_by_its_short_id_and_not_by_its_first_prom
     let rows: Vec<&str> = screen.lines().collect();
     let border = rows[closes(&rows)].trim_end();
 
-    assert!(border.starts_with("─ fix-login "), "{border}");
+    assert!(border.ends_with(" fix-login ─"), "{border}");
 }
 
 #[test]
@@ -898,6 +925,8 @@ fn closing() -> App {
         0,
     );
     press(&mut app, control('s'));
+    // The cursor opens on the session shown, `root`: one `Down` reaches `other`.
+    press(&mut app, Key::new(Code::Down));
 
     app
 }
@@ -982,6 +1011,7 @@ fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
         0,
     );
     press(&mut app, control('s'));
+    press(&mut app, Key::new(Code::Down));
 
     // `other` opens, and in under the agent it holds to the agent's own
     // agent; then out of it to the branch it is in, not to the root above
@@ -1006,6 +1036,7 @@ fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
         0,
     );
     press(&mut app, control('s'));
+    press(&mut app, Key::new(Code::Down));
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
     press(&mut app, Key::new(Code::Down));
     assert!(press(&mut app, Key::new(Code::Right)).is_empty());
@@ -1185,4 +1216,69 @@ fn a_session_row_names_its_profile_only_where_the_owner_lists_another() {
         2,
         "{rows:?}"
     );
+}
+
+#[test]
+fn the_sessions_menu_opens_on_the_shown_session_and_opens_its_branches() {
+    let chosen = |app: &mut App| {
+        app.screen(0)
+            .lines
+            .into_iter()
+            .find(|line| line.paper == Some(Style::Selection))
+            .map(|line| line.text())
+            .expect("a row is chosen")
+    };
+
+    // The shown session is a root: the cursor opens on it, not at the foot.
+    let mut app = following();
+    known(
+        &mut app,
+        vec![
+            brief("root", 1),
+            brief("other", 2),
+            brief("other/helper", 3),
+        ],
+        0,
+    );
+    press(&mut app, control('s'));
+    assert!(chosen(&mut app).contains("root"), "{:?}", chosen(&mut app));
+
+    // The shown session is a child under closed branches: they open so the
+    // child is among the rows, and the cursor opens on it.
+    let mut app = App::new(
+        "top/middle/leaf".into(),
+        ME.into(),
+        origin(),
+        Env::default(),
+        60,
+        18,
+    )
+    .unwrap();
+    app.open();
+    app.handle(head(0), 0);
+    known(
+        &mut app,
+        vec![
+            brief("top", 1),
+            brief("top/middle", 2),
+            brief("top/middle/leaf", 3),
+            brief("other", 4),
+        ],
+        0,
+    );
+    press(&mut app, control('s'));
+
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▾ top") && screen.contains("▾ middle"),
+        "{screen}"
+    );
+    assert!(chosen(&mut app).contains("leaf"), "{}", chosen(&mut app));
+
+    // A shown session the list does not hold changes nothing: the cursor is
+    // where it was left, on the row against the query.
+    let mut app = following();
+    known(&mut app, vec![brief("aaa", 1), brief("bbb", 2)], 0);
+    press(&mut app, control('s'));
+    assert!(chosen(&mut app).contains("bbb"), "{}", chosen(&mut app));
 }

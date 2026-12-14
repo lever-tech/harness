@@ -1,6 +1,6 @@
-//! The draft's border, the status bar: at its left the session's name and
-//! what the file lists for it, at its right what the file lists there, and in
-//! the last slot what the next key does.
+//! The draft's border, the status bar: at its left what the file lists for the
+//! session, at its right what the file lists there and what the next key does,
+//! and at the very end the session's name.
 use super::App;
 use crate::{
     command::{Action, Focus},
@@ -13,92 +13,146 @@ use lh_front::{
     line::{Style, safe_borrowed},
     width::columns,
 };
+use std::ops::Range;
 
 /// The columns one side of a framed border takes: its rule and its space.
 pub(super) const EDGE: usize = 2;
 
 impl App {
-    /// What stands on the border, in the order the columns go: the session's
-    /// name and the left's parts, then the right's parts before the one slot
-    /// that says what the next key does. Every part is said whole or not at
-    /// all, the right first, so the left gives way to what the right keeps;
-    /// the first answer stands even cut, and an identity too long for the
-    /// width keeps its mark.
-    pub(super) fn badges(&self, waiting: usize) -> (Line, Line) {
-        let width = usize::from(self.width);
+    /// What stands on the border, most kept first: the first answer, the
+    /// session's name, the other answers, the right's parts, and the left's
+    /// parts last. The name is cut only where it does not stand whole beside
+    /// the first answer. Every other part is said whole or not at all.
+    ///
+    /// Also the columns of the name's words on the row, where it stands whole:
+    /// the same columns the border paints them in, so a press lands on them.
+    pub(super) fn badges(&self, waiting: usize) -> (Line, Line, Option<Range<usize>>) {
+        let (inner, framed) = self.frame_width(waiting);
+        let (left, right, words) = self.parts(waiting, inner);
+        // The row's content ends before the frame's rule, where the frame stands.
+        let edge = match framed {
+            true => EDGE,
+            false => 0,
+        };
+        let end = usize::from(self.width).saturating_sub(edge);
+        let words = words
+            .and_then(|words| end.checked_sub(words))
+            .map(|start| start..end);
 
-        if self.framed(waiting) {
-            let (left, right) = self.parts(waiting, width.saturating_sub(2 * EDGE));
+        match framed {
+            true => {
+                let (left, right) = frame(left, right);
 
-            return frame(left, right);
+                (left, right, words)
+            }
+            false => (left, right, words),
         }
-
-        self.parts(waiting, width)
     }
 
-    /// Whether the border has a rule and a space at either end. They stay
-    /// while the row says what it says without them, and give way to the
-    /// text where they would cost a word of it.
+    /// The width the border's parts fill, and whether the rules stand at its
+    /// ends: the row's width less the rules, where the frame stands.
+    pub(super) fn frame_width(&self, waiting: usize) -> (usize, bool) {
+        let width = usize::from(self.width);
+
+        if !self.framed(waiting) {
+            return (width, false);
+        }
+        let (left, right, _) = self.parts(waiting, width);
+
+        (width.saturating_sub(edges(&left, &right)), true)
+    }
+
+    /// Whether the border has a rule and a space beside each side that says
+    /// something. They stay while the row says what it says without them, and
+    /// give way to the text where they would cost a word of it.
     pub(super) fn framed(&self, waiting: usize) -> bool {
         let width = usize::from(self.width);
-        let Some(inner) = width.checked_sub(2 * EDGE) else {
+        let (left, right, _) = self.parts(waiting, width);
+        let Some(inner) = width.checked_sub(edges(&left, &right)) else {
             return false;
         };
-        let (kept_left, kept_right) = self.parts(waiting, inner);
-        let (left, right) = self.parts(waiting, width);
+        let (kept_left, kept_right, _) = self.parts(waiting, inner);
 
-        // The frame's right end is always drawn, so the rule between the two
-        // sides always stands: the texts and that rule fit `inner`.
+        // Each side keeps its whole text in `inner`, and a rule stands between
+        // the two. A side that says nothing has no edge, so `inner` is what
+        // the edges leave of the width.
         kept_left.text() == left.text()
             && kept_right.text() == right.text()
             && columns(&kept_left.text()) + columns(&kept_right.text()) < inner
     }
 
-    /// What stands on the border in `width` columns, without its ends. The
-    /// right is placed first, the action slot before anything of it, and the
-    /// left takes what the right leaves.
-    fn parts(&self, waiting: usize, width: usize) -> (Line, Line) {
-        let identity = self.identity();
-        let room = width.saturating_sub(columns(&identity.text()) + 1);
-        let right = self.right(room, self.action(width), waiting);
-        let left = self.left(
-            identity,
+    /// What stands on the border in `width` columns, without its ends: the
+    /// name at the right end beside the answers, the right's parts before
+    /// them, and the left's parts where the right leaves them room. A notice
+    /// takes the slot of the answers, so the name stands beside none of them.
+    /// The name's words, counted from the right end, where it stands whole.
+    fn parts(&self, waiting: usize, width: usize) -> (Line, Line, Option<usize>) {
+        let answers = match self.saying() {
+            Some(_) => Vec::new(),
+            None => self.answers(),
+        };
+        let (identity, action, name_whole) = self.name_and_answers(width, &answers);
+        // The name's words, the columns of it without its leading space, where
+        // it stands whole: the columns the border paints them in.
+        let words = name_whole.then(|| columns(&identity.text()).saturating_sub(1));
+        let room = width.saturating_sub(columns(&identity.text()));
+        let right = self.right(room, action, waiting);
+        let left = whole(
             self.side(&self.origin.status.left, waiting, true),
-            left_room(width, &right),
+            left_room(width, &joined(right.clone(), identity.clone())),
         );
 
         // The status slot speaks over the right, in the room the right had
-        // and the left gave up: nothing of the left changes for it, and no
-        // row of the history is spent on it.
+        // and the left gave up, and the name stays where it is: nothing of the
+        // left changes for it, and no row of the history is spent on it.
         let right = match self.saying() {
-            Some((severity, text)) => severity.line(&text, self.slot_room(width, &left)),
+            Some((severity, text)) => {
+                let beside = columns(&left.text()) + 1 + columns(&identity.text());
+
+                severity.line(&text, width.saturating_sub(beside))
+            }
             None => right,
         };
 
-        (left, right)
+        (left, joined(right, identity), words)
     }
 
-    /// The columns the status slot has beside `left`: one of them is the
-    /// rule that stands between the two sides where both are said.
-    fn slot_room(&self, width: usize, left: &Line) -> usize {
-        width.saturating_sub(columns(&left.text()) + 1)
-    }
-
-    /// The answers or the draft state, which hold the rightmost slot so that
-    /// their place never moves: placed before anything beside them gives
-    /// way, and the first of them kept even when it is cut.
-    fn action(&self, width: usize) -> Vec<(Style, String)> {
+    /// The answers the next key or the draft asks for, in the order they are
+    /// said: the first is the one the person needs most.
+    fn answers(&self) -> Vec<(Style, String)> {
         let (style, words) = self.does().unwrap_or((Style::Muted, Vec::new()));
-        let mut action: Vec<(Style, String)> =
-            words.into_iter().map(|word| (style, word)).collect();
-        let kept = fitting(&action, width).max(1);
 
-        action.truncate(kept);
-        action
+        words.into_iter().map(|word| (style, word)).collect()
     }
 
-    /// What the border says at its right: the right's parts that fit `room`
-    /// beside the identity, then the action.
+    /// The session's name and the answers beside it, in `width` columns, and
+    /// whether the name stands whole. The first answer comes whole where it
+    /// fits at all, then the name, cut with a mark where it does not stand
+    /// whole, then the answers after the first that fit beside the name.
+    fn name_and_answers(
+        &self,
+        width: usize,
+        answers: &[(Style, String)],
+    ) -> (Line, Vec<(Style, String)>, bool) {
+        let first = answers
+            .get(..1)
+            .map_or(0, |first| columns(&badge(first).text()));
+        let name = self.identity();
+        let room = width.saturating_sub(first);
+        let whole = columns(&name.text()) <= room;
+        let identity = cut_to(name, room);
+        let room = width.saturating_sub(columns(&identity.text()));
+        let kept = match answers.is_empty() {
+            true => 0,
+            false => fitting(answers, room).max(1),
+        };
+
+        (identity, answers[..kept].to_vec(), whole)
+    }
+
+    /// What the border says at its right, before the name: the right's parts
+    /// that fit `room` beside the action, then the action, and that cut to
+    /// `room` where its first answer is wider than all of it.
     fn right(&self, room: usize, action: Vec<(Style, String)>, waiting: usize) -> Line {
         let held = columns(&badge(&action).text());
         let mut head: Vec<(Style, String)> = Vec::new();
@@ -112,7 +166,7 @@ impl App {
         }
 
         head.extend(action);
-        badge(&head)
+        cut_to(badge(&head), room)
     }
 
     /// What `parts` say, each that has something to say, as pieces that end
@@ -298,7 +352,47 @@ impl App {
     }
 }
 
-/// How many of `parts`, from the first, `width` columns hold as a badge.
+/// The name beside the right's parts: the right with the name after it.
+fn joined(mut right: Line, identity: Line) -> Line {
+    right.spans.extend(identity.spans);
+
+    right
+}
+
+/// What `pieces` say whole in `room` columns, in order, up to the first that
+/// does not fit.
+fn whole(pieces: Vec<(Style, String)>, mut room: usize) -> Line {
+    let mut line = Line::default();
+
+    for (style, text) in pieces {
+        let width = columns(&text);
+
+        if width > room {
+            break;
+        }
+        room -= width;
+        line = line.and(style, text);
+    }
+
+    line
+}
+
+/// What a part says cut to `room` columns: its head and a mark where it is
+/// cut, and nothing where there is no room for the mark. A name is kept by its
+/// head however few letters that leaves, since it is kept over every part but
+/// the first answer.
+fn cut_to(line: Line, room: usize) -> Line {
+    if columns(&line.text()) <= room {
+        return line;
+    }
+    if room == 0 {
+        return Line::default();
+    }
+
+    line.clip(room - 1).and(Style::Muted, "…".into())
+}
+
+/// How many of `parts`, `width` columns hold as a badge.
 fn fitting(parts: &[(Style, String)], width: usize) -> usize {
     (1..=parts.len())
         .take_while(|count| columns(&badge(&parts[..*count]).text()) <= width)
@@ -321,11 +415,32 @@ fn badge(parts: &[(Style, String)]) -> Line {
     line
 }
 
-/// The border with its rule and space at either end: `─ ` before the left
-/// and ` ─` after the right.
+/// The columns the rules at the ends of the border take: a rule and a space
+/// beside each side that says something, and none beside one that says
+/// nothing.
+fn edges(left: &Line, right: &Line) -> usize {
+    let said = [left, right]
+        .iter()
+        .filter(|side| !side.text().is_empty())
+        .count();
+
+    EDGE * said
+}
+
+/// The border with a rule and a space beside each side that says something:
+/// `─ ` before the left and ` ─` after the right. A side that says nothing has
+/// no edge, so the fill runs to the end of the row.
 fn frame(left: Line, right: Line) -> (Line, Line) {
-    let mut head = Line::new(Style::Chrome, "─ ");
+    let mut head = match left.text().is_empty() {
+        true => Line::default(),
+        false => Line::new(Style::Chrome, "─ "),
+    };
     head.spans.extend(left.spans);
 
-    (head, right.and(Style::Chrome, " ─".into()))
+    let tail = match right.text().is_empty() {
+        true => right,
+        false => right.and(Style::Chrome, " ─".into()),
+    };
+
+    (head, tail)
 }
