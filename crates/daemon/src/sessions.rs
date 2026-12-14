@@ -119,6 +119,10 @@ impl RegistryHost for Host {
         Ok(names.into_iter().map(|name| self.offer(name)).collect())
     }
 
+    fn models(&self) -> Result<Vec<String>> {
+        Config::models(&self.path)
+    }
+
     fn loadable(&self, profile: &str) -> Result<Vec<Loadable>> {
         let profile = Some(profile).filter(|profile| !profile.is_empty());
         let config = Config::load(&self.path, profile, None)?;

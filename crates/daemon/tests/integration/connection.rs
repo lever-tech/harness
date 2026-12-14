@@ -1406,3 +1406,51 @@ fn fork_and_restore_deliver_briefs_strictly_before_reply() {
     inbox.send(Post::Close).unwrap();
     lh_testkit::joined(thread);
 }
+
+/// A client asks which models the owner's configuration offers, and gets
+/// the names as the file writes them, not sorted.
+#[test]
+fn models_answers_the_names_the_configuration_writes_in_order() {
+    let dir = Dir::new();
+    let root = dir.0.path().join("sessions");
+    lh_host::file::create_dir(&root).unwrap();
+
+    // Written by hand: `serde_json` would sort the keys, and the test is
+    // about the order the file itself holds.
+    let config = dir.0.path().join("config.yaml");
+    let endpoint = "https://provider.invalid/x";
+    std::fs::write(
+        &config,
+        format!(
+            "models:\n  small: {{id: small-model, provider: {{endpoint: {endpoint}}}}}\n  big: {{id: big-model, provider: {{endpoint: {endpoint}}}}}\n\
+             profiles:\n  parent: {{model: {{id: big-model, provider: {{endpoint: {endpoint}}}}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let clock = lh_host::clock::Clock::test(None);
+    let host = lh_daemon::sessions::Host::new(&config, clock.clone());
+    let (registry, posts) = Registry::new(root, host, 8);
+    let inbox = registry.inbox();
+    let thread = std::thread::spawn(move || registry.run(posts, || clock.moment()));
+
+    let house = House::new(String::new(), Journal::default());
+    let (send, down) = channel();
+    let mut conn = Connection::new(inbox.clone(), house, send.into());
+    conn.take(Up::Hello {
+        attended: false,
+        version: VERSION,
+        client: CLIENT.into(),
+        build: String::new(),
+    });
+    assert!(matches!(heard(&down), Down::Hello { .. }));
+
+    conn.take(Up::Models { tag: 9 });
+    let Down::Models { tag: 9, models } = heard(&down) else {
+        panic!("no models answer for the tag asked");
+    };
+    assert_eq!(models, vec!["small".to_owned(), "big".to_owned()]);
+
+    inbox.send(Post::Close).unwrap();
+    lh_testkit::joined(thread);
+}

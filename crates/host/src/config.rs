@@ -209,6 +209,12 @@ impl Config {
         settings::Config::offered(&tree(&path)?.0)
     }
 
+    /// The models the file's root `models` map holds, in written order.
+    pub fn models(path: &Path) -> Result<Vec<String>> {
+        let path = absolute(path)?;
+        settings::Config::model_names(&tree(&path)?.0)
+    }
+
     /// How the file at `path` says a client looks, how much of a session it
     /// shows and whether it notifies, the keys it binds, and what the
     /// status bar says of a session.

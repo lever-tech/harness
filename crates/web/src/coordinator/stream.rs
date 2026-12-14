@@ -113,6 +113,7 @@ impl Coordinator {
             Down::Uploaded { tag, session, file } => self.on_uploaded(tag, session, file),
 
             Down::Context { .. } => {}
+            Down::Models { .. } => {}
         }
         self.flow();
         self.encode(recorded)

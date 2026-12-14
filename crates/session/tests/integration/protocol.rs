@@ -198,6 +198,7 @@ fn every_message_up_reads_back_as_it_was() {
             session: session(),
             text: "never sent".into(),
         },
+        Up::Models { tag: 22 },
     ];
 
     for up in &ups {
@@ -298,6 +299,10 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[30]).unwrap(),
         json!({"type": "unsent", "session": "abcd1234/review", "text": "never sent"})
+    );
+    assert_eq!(
+        to_value(&ups[31]).unwrap(),
+        json!({"type": "models", "tag": 22})
     );
 
     // What a client leaves out is absent.
@@ -568,6 +573,10 @@ fn every_message_down_reads_back_as_it_was() {
         caret: 4,
         revision: 7,
     });
+    downs.push(Down::Models {
+        tag: 7,
+        models: vec!["big".into(), "small".into()],
+    });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -592,9 +601,13 @@ fn every_message_down_reads_back_as_it_was() {
     // A save written from another draft is answered with the one held,
     // which is a message of its own and not a failure.
     assert_eq!(
-        written[written.len() - 1],
+        written[written.len() - 2],
         json!({"type": "draft_conflict", "session": "abcd1234", "text": "mine",
                "caret": 4, "revision": 7})
+    );
+    assert_eq!(
+        written[written.len() - 1],
+        json!({"type": "models", "tag": 7, "models": ["big", "small"]})
     );
 
     // Unnamed call delta (`Delta::Call(None)`) also round-trips cleanly on the wire.
@@ -901,7 +914,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 37);
+    assert_eq!(VERSION, 38);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -910,7 +923,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 37})
+        json!({"type": "hello", "version": 38})
     );
 
     let hello_some = Down::Hello {
@@ -919,7 +932,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 37, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 38, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

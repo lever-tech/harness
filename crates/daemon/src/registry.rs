@@ -78,6 +78,12 @@ pub trait Host {
     fn loadable(&self, _profile: &str) -> Result<Vec<Loadable>> {
         Ok(Vec::new())
     }
+
+    /// The models a session can be switched to, by the names `--model`
+    /// accepts, in the order the configuration writes them.
+    fn models(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 /// A session to start.
@@ -151,6 +157,8 @@ pub enum Post {
     },
     /// Which profiles a new session can be of.
     Profiles(Sink<Result<Vec<Offer>>>),
+    /// Which models a session can be switched to.
+    Models(Sink<Result<Vec<String>>>),
     /// The files a prompt can be sent with in a session of `profile`.
     Loadable {
         profile: String,
@@ -477,6 +485,10 @@ impl<H: Host> Registry<H> {
 
             Post::Profiles(mut reply) => {
                 let _ = reply.send(self.host.profiles());
+            }
+
+            Post::Models(mut reply) => {
+                let _ = reply.send(self.host.models());
             }
 
             Post::Loadable { profile, mut reply } => {

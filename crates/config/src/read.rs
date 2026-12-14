@@ -416,7 +416,7 @@ fn add_model(tree: &Tree, billings: &mut Billings, model: &Record<'_>) -> Result
 }
 
 /// The models the file's root `models` map offers, in written order.
-fn model_names(tree: &Tree) -> Result<Vec<String>> {
+pub(crate) fn model_names(tree: &Tree) -> Result<Vec<String>> {
     let Some(found) = tree.find("models")? else {
         return Ok(Vec::new());
     };

@@ -32,7 +32,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 37;
+pub const VERSION: u32 = 38;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -330,6 +330,10 @@ pub enum Up {
     /// Which profiles a new session can be of. `Profiles` or `Failed`
     /// answers by `tag`.
     Profiles { tag: u64 },
+    /// Which models the owner's configuration offers a session to run on:
+    /// the names `--model` accepts, in the order the file writes them.
+    /// `Models` or `Failed` answers by `tag`.
+    Models { tag: u64 },
     /// Follow a session from its head on. When `after` is within the
     /// bounded catch-up window of the log head, `Event::Head` carries the
     /// missed records so a reconnecting client keeps its cache.
@@ -575,6 +579,12 @@ pub enum Down {
     Profiles {
         tag: u64,
         profiles: Vec<Offer>,
+    },
+    /// The models the owner's configuration offers, by the names `--model`
+    /// accepts, in the order the file writes them.
+    Models {
+        tag: u64,
+        models: Vec<String>,
     },
     /// The files of the profile's mounts, by mount and then by name.
     Loadable {

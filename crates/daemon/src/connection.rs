@@ -373,6 +373,11 @@ impl Connection {
 
                 self.post(Post::Profiles(reply));
             }
+            Up::Models { tag } => {
+                let reply = self.answer(tag, move |models| Down::Models { tag, models });
+
+                self.post(Post::Models(reply));
+            }
             Up::Loadable { tag, profile } => {
                 let reply = self.answer(tag, move |files| Down::Loadable { tag, files });
 

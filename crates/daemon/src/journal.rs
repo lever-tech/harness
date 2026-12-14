@@ -307,6 +307,7 @@ fn looks(up: &Up) -> bool {
             | Up::Leave { .. }
             | Up::Read { .. }
             | Up::Profiles { .. }
+            | Up::Models { .. }
             | Up::Loadable { .. }
             | Up::Recall { .. }
             // What is typed and not sent is kept beside its session, whole:

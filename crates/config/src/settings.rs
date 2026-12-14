@@ -310,6 +310,12 @@ impl Config {
         crate::read::root_id(tree, name)
     }
 
+    /// The names of the models the root `models` map holds, in written order:
+    /// the names `--model` accepts. Pure: it reads only the tree it is given.
+    pub fn model_names(tree: &Tree) -> Result<Vec<String>> {
+        crate::read::model_names(tree)
+    }
+
     /// Listed profile short names, in written order: those that do not say
     /// `hidden: true`.
     pub fn names(tree: &Tree) -> Result<Vec<String>> {
