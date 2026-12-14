@@ -39,7 +39,7 @@ fn fixture(provider: &Peer) -> TempDir {
     root
 }
 
-/// The session the border means: the border begins with what the session
+/// The session the border means: the border ends with what the session
 /// is called, as every client calls it (`roster::label`), and the owner
 /// knows a session before its first message, when it has only a draft.
 fn whole(state: &Path, border: &str) -> Option<String> {
@@ -57,12 +57,10 @@ fn whole(state: &Path, border: &str) -> Option<String> {
 
         let called = |id: &&String| {
             let label = lh_view::roster::label(&briefs, id);
-            // The border's frame, a rule and a space, stands before the name.
-            let after = border
-                .trim_start_matches(['─', ' '])
-                .strip_prefix(label.as_str());
+            // The name ends the border, before its frame's space and rule.
+            let before = border.strip_suffix(label.as_str());
 
-            after.is_some_and(|after| after.is_empty() || after.starts_with(' '))
+            before.is_some_and(|before| before.is_empty() || before.ends_with([' ', '─']))
         };
         let mut ids = briefs.keys().filter(called);
 
@@ -411,14 +409,13 @@ impl Pty {
     fn session(&mut self, state: &Path) -> String {
         let mut session = None;
         self.until("session border", |pty| {
-            // The border begins, past its rule and space, with where the
-            // person is, and the fill that runs to its right says the rest of
-            // the row is a rule.
+            // The border ends, before its space and rule, with where the
+            // person is.
             session = pty
                 .screen
                 .rows
                 .iter()
-                .filter_map(|line| line.trim_start_matches(['─', ' ']).split('─').next())
+                .map(|line| line.trim_end_matches(['─', ' ']))
                 .find_map(|border| whole(state, border));
             session.is_some()
         });

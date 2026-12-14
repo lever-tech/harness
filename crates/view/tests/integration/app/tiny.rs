@@ -48,7 +48,7 @@ fn a_question_is_whole_over_the_draft_and_what_else_stands() {
             "",
             "allow? rm -rf",
             "/tmp/lh-nothing-here",
-            "roo…─ y allow n deny",
+            " y allow n deny root",
             "",
         ]
     );
@@ -174,7 +174,7 @@ fn the_banner_aligns_three_lines_with_the_mark_and_clips_on_narrow_screens() {
         styled.lines[1].spans
     );
     // The draft stays at the bottom, with its border one row above it.
-    assert!(screen[16].starts_with("─ root ─"), "{screen:#?}");
+    assert!(screen[16].ends_with(" m root ─"), "{screen:#?}");
 
     // Short screens still show the banner in the scrollable history (no height cap).
     let short = rows(&mut app, 80, 8);
@@ -411,16 +411,17 @@ fn feedback_is_cut_on_the_border_and_the_phase_takes_its_side_back() {
     status(&mut app, Phase::Thinking, None);
     app.handle(Occurrence::Down(Down::Failed { tag: 99, error }), 0);
 
-    // A notice takes the right of the border for its three seconds, and one
-    // too long for the room ends in a mark. It costs the history no row, and
-    // the space that keeps the rule off its first word costs it a column.
+    // A notice takes the left of the border, before the name, for its three
+    // seconds, and one too long for the room ends in a mark. It costs the
+    // history no row, and the space that keeps the rule off its first word
+    // costs it a column.
     let lines = rows(&mut app, 20, 9);
-    assert_eq!(lines[7], "root ─ cannot do th…", "{lines:?}");
+    assert_eq!(lines[7], "─ cannot do th… root", "{lines:?}");
 
     // The phase is the word alone: the frames are the transcript's. A space
     // keeps the rule that fills the row off it.
     let later = rows_at(&mut app, 20, 9, 3_000);
-    assert_eq!(later[7], "─ root ── thinking ─", "{later:?}");
+    assert_eq!(later[7], "──── thinking root ─", "{later:?}");
 }
 
 #[test]
@@ -449,30 +450,24 @@ fn the_border_says_a_part_whole_or_not_at_all() {
 
     assert_eq!(
         border(&mut app, 30),
-        format!("─ root {} fake fake-model ─", rule(5))
+        format!("{} fake fake-model root ─", rule(7))
     );
 
-    // Where the person is comes before what the session runs on, which is
+    // The name stands at the right end. The profile and the model are each
     // said whole or not at all.
-    assert_eq!(border(&mut app, 20), format!("─ root {} fake ─", rule(6)));
-    assert_eq!(border(&mut app, 13), format!("root {} fake", rule(3)));
+    assert_eq!(border(&mut app, 20), format!("{} fake root ─", rule(8)));
+    assert_eq!(border(&mut app, 13), "─ fake root ─");
 
-    // The keys that answer hold the last slot, after both.
+    // The keys that answer sit before the name, and the profile gives way to them.
     ask_to_run(&mut app, "ls");
-    assert_eq!(
-        border(&mut app, 33),
-        format!("root {} y allow n deny esc later", rule(3))
-    );
-    // The identity keeps its mark where the answers leave it four columns.
-    assert_eq!(
-        border(&mut app, 30),
-        format!("roo…{} y allow n deny esc later", rule(1))
-    );
+    assert_eq!(border(&mut app, 33), "─ y allow n deny esc later root ─");
+    // At 30 the answers leave the name whole, with no rule before them.
+    assert_eq!(border(&mut app, 30), " y allow n deny esc later root");
 
-    // What no width holds whole is cut to what names it.
-    assert_eq!(border(&mut app, 13), format!("roo…{} y allow", rule(1)));
-    // Too narrow even for that, the answers hold the row alone.
-    assert_eq!(border(&mut app, 12), format!("{} y allow", rule(4)));
+    // At 13 the name stands whole beside the first answer.
+    assert_eq!(border(&mut app, 13), " y allow root");
+    // At 12 the name is cut, and the first answer stays whole.
+    assert_eq!(border(&mut app, 12), " y allow ro…");
 }
 
 #[test]
@@ -519,12 +514,12 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     // What the session spent and how full its context is stand after where
     // the person is, and for how long the provider still has the context
     // after what it runs on: the minute's end is when it changes.
-    let spent = "─ root $1.50 42k ";
+    let spent = "─ $1.50 42k ";
     let rule = |columns: usize| "─".repeat(columns);
 
     assert_eq!(
         border(&mut app, 0),
-        format!("{spent}{} fake m warm 43m ─", rule(15))
+        format!("{spent}{} fake m warm 43m root ─", rule(15))
     );
     assert_eq!(app.due(0), Some(60_000));
 
@@ -537,7 +532,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     // request that finds none says: the row says which clock ran out.
     assert_eq!(
         border(&mut app, 43 * minute),
-        format!("{spent}{} fake m stale $0.34 ─", rule(12))
+        format!("{spent}{} fake m stale $0.34 root ─", rule(12))
     );
     assert_eq!(app.due(43 * minute), None);
 
@@ -555,23 +550,26 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
         ..glance.clone()
     };
     app.handle(head(&unstated), 0);
-    assert!(border(&mut app, 0).ends_with("fake m ─"));
+    assert!(border(&mut app, 0).ends_with(" fake m root ─"));
 
     // A turn at work keeps the context there: nothing is said of it.
     app.handle(head(&glance), 0);
     status(&mut app, Phase::Thinking, None);
-    assert!(border(&mut app, 0).ends_with("thinking fake m ─"));
+    assert!(border(&mut app, 0).ends_with("thinking fake m root ─"));
 
     // A file lists the parts of the right and their order, and may list
     // none: the cost and the context stand at the left either way.
     for (parts, said) in [
-        (vec![Part::Profile], format!("{spent}{} fake ─", rule(26))),
+        (
+            vec![Part::Profile],
+            format!("{spent}{} fake root ─", rule(26)),
+        ),
         (
             vec![Part::Model, Part::Profile],
-            format!("{spent}{} m fake ─", rule(24)),
+            format!("{spent}{} m fake root ─", rule(24)),
         ),
-        // Nothing on the right, so no edge: the fill runs to the row's end.
-        (Vec::new(), format!("{spent}{}", rule(33))),
+        // Nothing on the right but the name, so the fill runs up to it.
+        (Vec::new(), format!("{spent}{} root ─", rule(31))),
     ] {
         let mut origin = origin();
         origin.status.right = parts;
@@ -639,17 +637,23 @@ fn the_default_border_says_the_effort_the_profile_chose() {
     app.handle(head(Some(Effort::Max)), 0);
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.starts_with("─ root m max "), "{border}");
+    assert!(
+        border.starts_with("─ m max ") && border.ends_with(" root ─"),
+        "{border}"
+    );
 
     // No effort was chosen: the border says no more than the profile.
     app.handle(head(None), 0);
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.starts_with("─ root m "), "{border}");
+    assert!(
+        border.starts_with("─ m ") && border.ends_with(" root ─"),
+        "{border}"
+    );
     assert!(!border.contains(" max"), "{border}");
 
-    // What the session spent stands after its name, whatever the right
-    // lists.
+    // What the session spent stands after the model, on the left, whatever the
+    // right lists.
     known(
         &mut app,
         vec![Brief {
@@ -664,7 +668,10 @@ fn the_default_border_says_the_effort_the_profile_chose() {
     );
 
     let border = rows(&mut app, 50, 6)[4].clone();
-    assert!(border.starts_with("─ root m $1.50 "), "{border}");
+    assert!(
+        border.starts_with("─ m $1.50 ") && border.ends_with(" root ─"),
+        "{border}"
+    );
 }
 
 #[test]
@@ -903,7 +910,7 @@ fn the_border_says_why_the_cache_is_cold() {
         app.handle(Occurrence::Resize { width, height: 6 }, now_ms);
         app.screen(now_ms).lines[4].text().trim_end().to_owned()
     };
-    let spent = "─ root $1.50 42k ";
+    let spent = "─ $1.50 42k ";
     let rule = |columns: usize| "─".repeat(columns);
 
     app.open();
@@ -919,7 +926,7 @@ fn the_border_says_why_the_cache_is_cold() {
         CacheOutcome::Unknown,
     ] {
         let row = at(&mut app, &glance(Some(found)), 50, 0);
-        assert_eq!(row, format!("{spent}{} fake m warm 43m ─", rule(15)));
+        assert_eq!(row, format!("{spent}{} fake m warm 43m root ─", rule(15)));
         assert_eq!(app.due(0), Some(60_000));
     }
 
@@ -934,14 +941,14 @@ fn the_border_says_why_the_cache_is_cold() {
         let row = at(&mut app, &glance(Some(miss)), 50, 0);
         assert_eq!(
             row,
-            format!("{spent}{} fake m {said} ─", rule(23 - columns(said)))
+            format!("{spent}{} fake m {said} root ─", rule(23 - columns(said)))
         );
         // lh's countdown for that request was 17 minutes old, of the hour it
         // counted: the part turns when the rest of it is out.
         assert_eq!(app.due(0), Some(43 * 60_000));
         assert_eq!(
             at(&mut app, &glance(Some(miss)), 50, 60_000),
-            format!("{spent}{} fake m {said} ─", rule(23 - columns(said)))
+            format!("{spent}{} fake m {said} root ─", rule(23 - columns(said)))
         );
         assert_eq!(app.due(60_000), Some(43 * 60_000));
 
@@ -949,14 +956,14 @@ fn the_border_says_why_the_cache_is_cold() {
         // the part says what the countdown says.
         assert_eq!(
             at(&mut app, &glance(Some(miss)), 50, 43 * 60_000),
-            format!("{spent}{} fake m stale $0.34 ─", rule(12))
+            format!("{spent}{} fake m stale $0.34 root ─", rule(12))
         );
         assert_eq!(app.due(43 * 60_000), None);
     }
 
-    // A column the words cost, where the columns run short: the count beside
-    // the identity is the first thing the row gives up, and the part itself
-    // always goes whole. Each row here is one app's, laid once, so nothing
+    // A column the words cost, where the columns run short: the count goes
+    // first, the identity stays at the right end and goes last, and a part
+    // itself always goes whole. Each row here is one app's, laid once, so nothing
     // but the width and the words decides it.
     let row = |outcome, width, now_ms| {
         let mut fresh = super::app();
@@ -964,29 +971,29 @@ fn the_border_says_why_the_cache_is_cold() {
         at(&mut fresh, &glance(outcome), width, now_ms)
     };
     let timer = Some(CacheOutcome::Lapsed);
-    assert_eq!(row(timer, 34, 0), "root $1.50 42k ─ fake m miss:timer");
-    assert_eq!(row(timer, 33, 0), "root $1.50 ──── fake m miss:timer");
+    assert_eq!(row(timer, 34, 0), "$1.50 42k ─ fake m miss:timer root");
+    assert_eq!(row(timer, 33, 0), "$1.50 ──── fake m miss:timer root");
     let stale_at = 43 * 60_000;
     assert_eq!(
         row(None, 35, stale_at),
-        "root $1.50 42k ─ fake m stale $0.34"
+        "$1.50 42k ─ fake m stale $0.34 root"
     );
     assert_eq!(
         row(None, 34, stale_at),
-        "root $1.50 ──── fake m stale $0.34"
+        "$1.50 ──── fake m stale $0.34 root"
     );
-    // The shorter words keep the count two columns further down.
+    // The shorter reason keeps the count at these narrower widths.
     assert_eq!(
         row(Some(CacheOutcome::Unexplained), 32, 0),
-        "─ root $1.50 42k ─ fake m miss ─"
+        "─ $1.50 42k ─ fake m miss root ─"
     );
     assert_eq!(
         row(Some(CacheOutcome::Unexplained), 31, 0),
-        "root $1.50 42k ──── fake m miss"
+        "$1.50 42k ──── fake m miss root"
     );
     assert_eq!(
         row(Some(CacheOutcome::Unexplained), 30, 0),
-        "root $1.50 42k ─── fake m miss"
+        "$1.50 42k ─── fake m miss root"
     );
 
     // A reason is a part of the right like any other: whole or not at all, and
@@ -994,34 +1001,34 @@ fn the_border_says_why_the_cache_is_cold() {
     let miss = glance(Some(CacheOutcome::Unexplained));
     assert_eq!(
         at(&mut app, &miss, 44, 0),
-        format!("{spent}{} fake m miss ─", rule(13))
+        format!("{spent}{} fake m miss root ─", rule(13))
     );
-    assert_eq!(at(&mut app, &miss, 30, 0), "root $1.50 42k ─── fake m miss");
-    assert_eq!(at(&mut app, &miss, 18, 0), "root ─ fake m miss");
+    assert_eq!(at(&mut app, &miss, 30, 0), "$1.50 42k ─── fake m miss root");
+    assert_eq!(at(&mut app, &miss, 18, 0), "─ fake m miss root");
 
     let rebuilt = glance(Some(CacheOutcome::Rebuilt));
     assert_eq!(
         at(&mut app, &rebuilt, 36, 0),
-        format!("{spent}{} fake m miss:new ─", rule(1))
+        format!("{spent}{} fake m miss:new root ─", rule(1))
     );
     assert_eq!(
         at(&mut app, &rebuilt, 32, 0),
-        "root $1.50 42k ─ fake m miss:new"
+        "$1.50 42k ─ fake m miss:new root"
     );
-    // Narrow enough for the count alone: what is left whole says that, and the
-    // reason goes rather than a part of it standing for the whole.
-    assert_eq!(at(&mut app, &rebuilt, 18, 0), "─ root ── fake m ─");
+    // Narrow enough to lose the cost and the reason: the name and the model stay
+    // whole, and the reason goes rather than a part of it standing for the whole.
+    assert_eq!(at(&mut app, &rebuilt, 18, 0), "──── fake m root ─");
 
     // With nothing measured of the cache, the row is the one it always was.
     let unstated = glance(None);
     assert_eq!(
         at(&mut app, &unstated, 50, 0),
-        format!("{spent}{} fake m warm 43m ─", rule(15))
+        format!("{spent}{} fake m warm 43m root ─", rule(15))
     );
     let stale = 43 * 60_000;
     assert_eq!(
         at(&mut app, &unstated, 50, stale),
-        format!("{spent}{} fake m stale $0.34 ─", rule(12))
+        format!("{spent}{} fake m stale $0.34 root ─", rule(12))
     );
 }
 
@@ -1084,7 +1091,7 @@ fn a_sessions_first_request_says_what_the_countdown_says() {
         );
         app.screen(0).lines[4].text().trim_end().to_owned()
     };
-    let spent = "─ root $1.50 42k ";
+    let spent = "─ $1.50 42k ";
     let rule = |columns: usize| "─".repeat(columns);
 
     app.open();
@@ -1094,7 +1101,7 @@ fn a_sessions_first_request_says_what_the_countdown_says() {
     assert_eq!(first.cache_outcome, Some(CacheOutcome::Unknown));
     assert_eq!(
         row(&mut app, &first),
-        format!("{spent}{} fake gpt warm 43m ─", rule(13))
+        format!("{spent}{} fake gpt warm 43m root ─", rule(13))
     );
     assert_eq!(app.due(0), Some(60_000));
 
@@ -1103,6 +1110,6 @@ fn a_sessions_first_request_says_what_the_countdown_says() {
     assert_eq!(found.cache_outcome, Some(CacheOutcome::Hit));
     assert_eq!(
         row(&mut app, &found),
-        format!("{spent}{} fake gpt warm 43m ─", rule(13))
+        format!("{spent}{} fake gpt warm 43m root ─", rule(13))
     );
 }

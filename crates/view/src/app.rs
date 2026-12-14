@@ -352,8 +352,6 @@ pub struct App {
     below_top: usize,
     /// The rows of an open review on the last screen.
     review_rows: usize,
-    /// The left badge's visible display columns on the last screen.
-    badge: usize,
     /// The last thing said, while the status slot says it.
     notice: Option<notice::Notice>,
     /// When that leaves the status slot.
@@ -439,7 +437,6 @@ impl App {
             below: selection::Below::default(),
             below_top: 0,
             review_rows: 0,
-            badge: 0,
             notice: None,
             notice_until: None,
             notices: notice::Log::default(),
@@ -933,7 +930,6 @@ impl App {
 
         let draft_top = above + strip_rows;
         self.editor_top = draft_top + usize::from(draft.lines.len() > 1);
-        self.badge = draft.badge;
 
         // What the rows under the history say is kept as this screen says it,
         // so a drag that reaches them copies the text it crossed: a fact, the

@@ -757,9 +757,9 @@ fn only(app: &mut App, needle: &str) -> (u16, u16) {
 fn a_drag_from_the_border_out_of_its_badge_copies_the_id_it_crossed() {
     let mut app = following();
     let start = only(&mut app, "root");
-    // The left badge is a control: a press on it is its click until the drag
-    // leaves it, so the drag that copies the id ends past the badge.
-    let end = (40, start.1);
+    // The id's badge is a control: a press on it is its click until the drag
+    // leaves it, so the drag that copies the id ends on the cell just past it.
+    let end = after(&mut app, "root");
 
     assert_eq!(
         copy_of(drag(&mut app, start, end, 0)).as_deref(),
@@ -773,19 +773,20 @@ fn a_drag_across_the_border_copies_no_rule_it_crossed() {
     let mut app = following();
     let row = only(&mut app, "root").1;
 
-    // From the frame at the left of the border to the fill at its right: the
-    // drag crosses both, and neither is text of the border.
-    let copied = copy_of(drag(&mut app, (0, row), (40, row), 0)).expect("a copy");
+    // From the rule at the left of the border across the id: the drag crosses
+    // the rule, which is no text of the copy, and ends just past the id.
+    let end = after(&mut app, "root");
+    let copied = copy_of(drag(&mut app, (0, row), end, 0)).expect("a copy");
 
     assert_eq!(copied, "root", "the id, whole, and no pad of its space");
     assert!(!copied.contains('─'), "{copied:?}");
 }
 
 #[test]
-fn a_drag_across_a_border_of_two_items_copies_them_a_space_apart() {
+fn a_drag_across_the_rule_between_two_items_copies_them_and_no_rule() {
     let mut app = said("alpha beta gamma", 60, 18);
-    // What the context holds stands beside the session's name: two items of
-    // the border, and the one space that holds them apart.
+    // What the context holds stands at the border's left end, the session's
+    // name at its right, and the rule runs between them.
     app.handle(
         event(Event::Status {
             status: None,
@@ -798,16 +799,22 @@ fn a_drag_across_a_border_of_two_items_copies_them_a_space_apart() {
         0,
     );
     let row = only(&mut app, "root").1;
+    let line = app.screen(0).lines[usize::from(row)].text();
     assert!(
-        app.screen(0).lines[usize::from(row)]
-            .text()
-            .contains("root 24%"),
-        "the border says both"
+        line.find("24%") < line.find("root"),
+        "the border says both, the context first: {line:?}"
     );
 
-    let copied = copy_of(drag(&mut app, (0, row), (40, row), 0)).expect("a copy");
+    // From the context to just past the name: the rule between them copies as
+    // nothing, so the two items are all that is copied.
+    let start = only(&mut app, "24%");
+    let end = after(&mut app, "root");
+    let copied = copy_of(drag(&mut app, start, end, 0)).expect("a copy");
 
-    assert_eq!(copied, "root 24%", "the two items, one space apart");
+    assert_eq!(
+        copied, "24% root",
+        "the two items, and the one space between"
+    );
     assert!(!copied.contains('─'), "{copied:?}");
 }
 
@@ -1271,13 +1278,13 @@ fn a_slide_within_the_badge_copies_and_opens_no_menu() {
         18,
     )
     .unwrap();
-    let border = only(&mut app, "… › middle › leaf").1;
+    let (middle, border) = only(&mut app, "middle");
 
     // Eight columns of drift under the button, even inside the badge it went
     // down in: the pointer moved, so what it crossed is copied, not named.
-    down(&mut app, (6, border), 0);
-    moved(&mut app, (14, border), 0);
-    let up = up(&mut app, (14, border), 0);
+    down(&mut app, (middle, border), 0);
+    moved(&mut app, (middle + 8, border), 0);
+    let up = up(&mut app, (middle + 8, border), 0);
 
     let subscribed = up
         .iter()
@@ -1298,15 +1305,15 @@ fn a_drag_away_from_the_badge_and_back_copies_and_opens_no_menu() {
         18,
     )
     .unwrap();
-    let border = only(&mut app, "… › middle › leaf").1;
+    let (middle, border) = only(&mut app, "middle");
 
-    // Out of the badge and back into it before the button comes up, on a
-    // column past where it went down: the pointer moved, so the drag copies
-    // the word it crossed and opens no menu.
-    down(&mut app, (6, border), 0);
-    moved(&mut app, (40, border), 0);
-    moved(&mut app, (12, border), 0);
-    let up = up(&mut app, (12, border), 0);
+    // Out of the badge by the rule at the border's left end, and back into it
+    // on the space after the name, six columns right of where it went down:
+    // the pointer moved, so the drag copies the word it crossed and opens no menu.
+    down(&mut app, (middle, border), 0);
+    moved(&mut app, (0, border), 0);
+    moved(&mut app, (middle + 6, border), 0);
+    let up = up(&mut app, (middle + 6, border), 0);
 
     let subscribed = up
         .iter()
@@ -1391,9 +1398,9 @@ fn a_border_that_reflows_under_the_button_still_acts_on_the_pressed_name() {
         18,
     )
     .unwrap();
-    let border = only(&mut app, "… › middle › leaf").1;
+    let (middle, border) = only(&mut app, "middle");
 
-    down(&mut app, (6, border), 0);
+    down(&mut app, (middle, border), 0);
     // A refusal this client never asked for puts a notice on the border
     // while the button is down: the row is said again, and the press is not.
     app.handle(
@@ -1409,7 +1416,7 @@ fn a_border_that_reflows_under_the_button_still_acts_on_the_pressed_name() {
     );
     app.screen(0);
 
-    let up = up(&mut app, (6, border), 0);
+    let up = up(&mut app, (middle, border), 0);
     assert!(
         up.contains(&Intent::Send(Up::Subscribe {
             session: "top/middle".into(),

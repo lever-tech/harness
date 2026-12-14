@@ -12,8 +12,6 @@ use std::sync::Arc;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Painted {
     pub lines: Vec<Line>,
-    /// The display columns taken by the visible left badge.
-    pub badge: usize,
     pub cursor: Option<(u16, u16)>,
 }
 
@@ -42,7 +40,6 @@ pub fn bottom(
             .cursor
             .filter(|_| height == 1)
             .map(|(_, col)| (0, col));
-        block.badge = 0;
     }
 
     block
@@ -53,7 +50,7 @@ pub fn bottom(
 pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> Painted {
     let mut lines = Vec::with_capacity(usize::from(rows) + 1);
     let counts = counts(laid, rows);
-    let (border, badge) = border(usize::from(width), left, right, counts.as_ref());
+    let border = border(usize::from(width), left, right, counts.as_ref());
     lines.push(border);
     lines.extend(
         laid.lines
@@ -73,11 +70,7 @@ pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> P
         .filter(|&(row, column)| row < rows && column < width)
         .map(|(row, column)| (row + 1, column));
 
-    Painted {
-        lines,
-        cursor,
-        badge,
-    }
+    Painted { lines, cursor }
 }
 
 /// The columns of letters a badge that is cut keeps at least.
@@ -128,14 +121,14 @@ fn counts(laid: &Laid, rows: u16) -> Option<Line> {
 }
 
 /// Fill the border between styled badges, never splitting a badge's display cluster.
-fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Line, usize) {
+fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> Line {
     let right = right.clone().clip(width);
     let right_width = columns(&right.text());
     let room = left_room(width, &right);
     let mut left = cut(left.clone(), room);
 
-    let badge = columns(&left.text());
-    let gap = width.saturating_sub(badge + right_width);
+    let said = columns(&left.text());
+    let gap = width.saturating_sub(said + right_width);
     // A count the row cannot hold whole is not drawn, and neither is one
     // that would leave no rule around it: a rule on each side is two cells
     // beside the count itself, and the fill is already the frame.
@@ -151,7 +144,7 @@ fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Li
     left = left.and(Style::Chrome, "─".repeat(after));
     left.spans.extend(right.spans);
 
-    (named(left), badge)
+    named(left)
 }
 
 /// Name the border's text for a copy: every span that is not a rule, a frame

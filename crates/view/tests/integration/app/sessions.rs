@@ -419,9 +419,17 @@ fn the_next_session_that_needs_the_person_is_one_key_away() {
 
     // Around the end of the list, and back the other way.
     assert!(press(&mut app, waiting(Way::On)).is_empty());
-    assert!(text(&mut app).contains("asks 1 asks"));
+    let shown = border(&mut app);
+    assert!(
+        shown.contains("1 asks") && shown.ends_with(" asks ─"),
+        "{shown}"
+    );
     assert!(press(&mut app, waiting(Way::Back)).is_empty());
-    assert!(text(&mut app).contains("ended 1 asks"));
+    let shown = border(&mut app);
+    assert!(
+        shown.contains("1 asks") && shown.ends_with(" ended ─"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -463,7 +471,7 @@ fn a_new_session_is_made_where_the_client_stands_and_shown_once_made() {
     };
     let sent = asked(app.handle(Occurrence::Down(made), 0));
     assert_eq!(sent, [subscribe("fresh")]);
-    assert!(border(&mut app).starts_with("─ fresh "));
+    assert!(border(&mut app).ends_with(" fresh ─"));
 }
 
 #[test]
@@ -480,7 +488,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
     assert_eq!(enter(&mut app), [Intent::Send(fork)]);
 
     // Nothing changes until the owner says it is made.
-    assert!(border(&mut app).starts_with("─ root "));
+    assert!(border(&mut app).ends_with(" root ─"));
 
     let made = Down::Created {
         tag: 3,
@@ -496,7 +504,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
     });
     let sent = asked(app.handle(Occurrence::Down(made), 0));
     assert_eq!(sent, [saved, subscribe("copy")]);
-    assert!(border(&mut app).starts_with("─ copy "));
+    assert!(border(&mut app).ends_with(" copy ─"));
 
     // The draft stays with the session it was written in.
     assert!(!text(&mut app).contains("kept"));
@@ -581,7 +589,7 @@ fn a_session_that_cannot_be_made_says_why_and_nothing_changes() {
     };
     assert!(app.handle(Occurrence::Down(failed), 0).is_empty());
     assert!(text(&mut app).contains("no new session: UnknownProfile"));
-    assert!(border(&mut app).starts_with("─ root "));
+    assert!(border(&mut app).ends_with(" root ─"));
 }
 
 #[test]
@@ -678,7 +686,7 @@ fn the_border_names_the_parent_and_only_says_there_are_more_above() {
     let session = "top/middle/leaf".to_owned();
     let mut app = App::new(session, ME.into(), origin(), Env::default(), 60, 18).unwrap();
 
-    assert!(border(&mut app).starts_with("─ … › middle › leaf "));
+    assert!(border(&mut app).ends_with(" … › middle › leaf ─"));
 
     // A parent is called by the part of its id that tells it apart, never by
     // the opening of its first prompt.
@@ -686,14 +694,14 @@ fn the_border_names_the_parent_and_only_says_there_are_more_above() {
     spoke.opening = Some("read the whole tree".into());
     known(&mut app, vec![spoke], 0);
 
-    assert!(border(&mut app).starts_with("─ … › middle › leaf "));
+    assert!(border(&mut app).ends_with(" … › middle › leaf ─"));
     assert!(!text(&mut app).contains("read the whole tree"));
 
     let mut named = brief("top/middle", 1);
     named.name = Some("the reviewer".into());
     known(&mut app, vec![named], 0);
 
-    assert!(border(&mut app).starts_with("─ … › the reviewer › leaf "));
+    assert!(border(&mut app).ends_with(" … › the reviewer › leaf ─"));
 }
 
 #[test]
@@ -720,7 +728,7 @@ fn the_border_calls_an_unnamed_session_by_its_short_id_and_not_by_its_first_prom
     let rows: Vec<&str> = screen.lines().collect();
     let border = rows[closes(&rows)].trim_end();
 
-    assert!(border.starts_with("─ abcdef "), "{border}");
+    assert!(border.ends_with(" abcdef ─"), "{border}");
     assert!(!border.contains(&opening), "{border}");
 
     // A name it was given is what the border says.
@@ -734,7 +742,7 @@ fn the_border_calls_an_unnamed_session_by_its_short_id_and_not_by_its_first_prom
     let rows: Vec<&str> = screen.lines().collect();
     let border = rows[closes(&rows)].trim_end();
 
-    assert!(border.starts_with("─ fix-login "), "{border}");
+    assert!(border.ends_with(" fix-login ─"), "{border}");
 }
 
 #[test]

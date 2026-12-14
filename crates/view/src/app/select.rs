@@ -137,6 +137,24 @@ impl App {
         (row, None)
     }
 
+    /// The control a press at `column` of `row` is: where the border names
+    /// the session, the parent's name opens that session and the rest of the
+    /// name lists the sessions. A cell of a row with no word is no control,
+    /// and neither is a name the border has cut.
+    fn badge_at(&self, column: usize, row: usize) -> Option<Badge> {
+        let words = self.identity_words(self.waiting_count())?;
+        let on_border = row + 1 == self.editor_top;
+
+        if !on_border || !words.contains(&column) || self.place_at(column, row).is_none() {
+            return None;
+        }
+
+        Some(match self.parent_at(column) {
+            Some(parent) => Badge::Parent(parent),
+            None => Badge::Sessions,
+        })
+    }
+
     /// The point of text at a surface cell, and the source it names.
     ///
     /// A row under the history names its own text — the question, the fault
@@ -220,17 +238,9 @@ impl App {
             // to press: a cell of a row with no word of its own is no
             // control, so a drag across it goes where it was going and opens
             // no menu.
-            let target = match row + 1 == self.editor_top
-                && column < self.badge
-                && self.place_at(column, row).is_some()
-            {
-                true => Target::Badge {
-                    of: match self.parent_at(column) {
-                        Some(parent) => Badge::Parent(parent),
-                        None => Badge::Sessions,
-                    },
-                },
-                false => Target::Nothing,
+            let target = match self.badge_at(column, row) {
+                Some(of) => Target::Badge { of },
+                None => Target::Nothing,
             };
             self.pointer.press = Some(Press {
                 target,
