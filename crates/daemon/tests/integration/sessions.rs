@@ -410,6 +410,87 @@ fn delegate(
     (requests.into_iter().last().unwrap(), log)
 }
 
+/// The body of the request the child made, when a parent started on `model`
+/// sends `review` through `entry` to a `reviewer` profile that names no model.
+///
+/// One endpoint serves all of it, in request order: the parent's send, the
+/// child's one request, then the parent's wait and final reply. The wait
+/// cannot answer before the child does, so the child's request is second.
+fn child_body(root: &Path, model: &str, entry: Value) -> Value {
+    let peer = Peer::start(vec![
+        agent(
+            "send",
+            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
+        ),
+        says("looked"),
+        agent("wait", json!({"action": "wait", "names": ["review"]})),
+        response(&chat(None)),
+    ]);
+    let config = root.join("config.json");
+    write(
+        &config,
+        json!({
+            "models": {
+                "override": {"id": "override-model", "provider": {"endpoint": &peer.url}},
+                "other": {"id": "other-model", "provider": {"endpoint": &peer.url}},
+            },
+            "profiles": {
+                "parent": lead("parent-model", &peer.url, json!([entry])),
+                "reviewer": {"shells": default_shell(sh())},
+            },
+        }),
+    );
+    let options = Options {
+        model: Some(model.into()),
+        auto: true,
+        ..Options::default()
+    };
+    let running = Running::with_options(root, &config, options);
+    wait_completed(&running.prompt());
+    drop(running);
+
+    // Only the child's request carries the prompt as a user message: the
+    // parent's own prompt is `delegate`, and its send is a tool call.
+    let sent: Vec<Value> = peer.finish().iter().map(body).collect();
+    let from_child: Vec<Value> = (sent.iter())
+        .filter(|body| {
+            (body["messages"].as_array().unwrap().iter())
+                .any(|m| m["role"] == "user" && m["content"] == "review it")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(from_child.len(), 1, "the child made one request");
+    from_child.into_iter().next().unwrap()
+}
+
+/// A child whose profile names no model runs on the model its parent runs
+/// on: the parent's own choice, here `override`, is its record's id.
+#[test]
+fn a_child_with_no_model_runs_on_its_parents_model() {
+    let root = tempdir();
+    let sent = child_body(
+        root.path(),
+        "override",
+        json!({"profile": "reviewer", "name": "review"}),
+    );
+
+    assert_eq!(sent["model"], "override-model");
+}
+
+/// An `agents` entry naming `other` makes its child run on `other`'s id,
+/// whatever the parent runs on.
+#[test]
+fn an_agents_entry_model_is_the_model_its_child_runs_on() {
+    let root = tempdir();
+    let sent = child_body(
+        root.path(),
+        "override",
+        json!({"profile": "reviewer", "name": "review", "model": "other"}),
+    );
+
+    assert_eq!(sent["model"], "other-model");
+}
+
 /// The text of the object `value` names in the parent's `objects/`.
 fn object(root: &Path, value: &Value) -> String {
     let value: lh_core::value::Ref = serde_json::from_value(value.clone()).unwrap();
@@ -682,6 +763,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
             ask: Ask::Send {
                 name: "review".into(),
                 profile: "reviewer".into(),
+                model: None,
                 prompt: "x".repeat(PROMPT_LIMIT + 1),
                 directory: "/".into(),
                 dispatch: Dispatch {
