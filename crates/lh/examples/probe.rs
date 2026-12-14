@@ -125,6 +125,7 @@ fn run() -> Result<()> {
         secret.as_deref(),
         "lh-canary-probe",
         None,
+        &cfg.profile.headers,
     );
     let client = http::Client::new(
         cfg.profile.ca_file.as_deref(),

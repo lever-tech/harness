@@ -239,7 +239,42 @@ pub fn mcp_header_name(name: &str) -> bool {
 /// Static headers cannot override HTTP framing or MCP routing.
 /// The byte budget includes each header's colon, space and CRLF.
 pub fn mcp_headers(headers: &BTreeMap<String, String>) -> Result<()> {
-    let invalid = || Error::new("InvalidMcpHeaders");
+    static_headers(
+        headers,
+        "InvalidMcpHeaders",
+        &[
+            "mcp-protocol-version",
+            "mcp-method",
+            "mcp-name",
+            "mcp-session-id",
+        ],
+    )
+}
+/// Static provider headers cannot replace HTTP framing or the headers the wire
+/// sets itself: authentication, wire version, dialect routing and ChatGPT's own.
+pub fn provider_headers(headers: &BTreeMap<String, String>) -> Result<()> {
+    static_headers(
+        headers,
+        "InvalidProviderHeaders",
+        &[
+            "authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "anthropic-version",
+            "x-opencode-session",
+            "session-id",
+            "x-codex-turn-state",
+            "originator",
+            "chatgpt-account-id",
+        ],
+    )
+}
+fn static_headers(
+    headers: &BTreeMap<String, String>,
+    error: &'static str,
+    reserved: &[&str],
+) -> Result<()> {
+    let invalid = || Error::new(error);
     if headers.len() > 32 {
         return Err(invalid());
     }
@@ -286,11 +321,8 @@ pub fn mcp_headers(headers: &BTreeMap<String, String>) -> Result<()> {
                 | "x-http-method-override"
                 | "x-http-method"
                 | "x-method-override"
-                | "mcp-protocol-version"
-                | "mcp-method"
-                | "mcp-name"
-                | "mcp-session-id"
         ) || lower.starts_with("x-forwarded-")
+            || reserved.contains(&lower.as_str())
             || !names.insert(lower)
         {
             return Err(invalid());

@@ -457,7 +457,7 @@ fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
 #[test]
 fn show_uses_effective_values_keeps_policy_order_and_redacts_remote_credentials() {
     let body = format!(
-        "models: {{m: {INLINE}}}\nprofiles:\n  a:\n    model: models/m\n    policy: {{shell: {{'z.*': deny, 'a.*|z.*': allow}}}}\n    mcp: [{{name: remote, server: {{url: https://mcp.invalid, headers: {{Authorization: Bearer-private}}, credential_command: [vault]}}}}]\n"
+        "models: {{m: {{id: m, provider: {{endpoint: https://provider.invalid/x, headers: {{x-cmd-zdr: synthetic-zdr}}}}}}}}\nprofiles:\n  a:\n    model: models/m\n    policy: {{shell: {{'z.*': deny, 'a.*|z.*': allow}}}}\n    mcp: [{{name: remote, server: {{url: https://mcp.invalid, headers: {{Authorization: Bearer-private}}, credential_command: [vault]}}}}]\n"
     );
     // The credential modes deliberately conflict: first verify that validation
     // survives the schema, then inspect a single valid credential mode.
@@ -468,7 +468,10 @@ fn show_uses_effective_values_keeps_policy_order_and_redacts_remote_credentials(
     let cfg = parse(&tree, None).unwrap();
     let shown = crate::show::show(&cfg, &tree, |path| path.display().to_string()).unwrap();
     assert!(
-        shown.contains("<redacted>") && !shown.contains("Bearer-private"),
+        shown.contains("<redacted>")
+            && !shown.contains("Bearer-private")
+            && !shown.contains("synthetic-zdr")
+            && shown.contains("x-cmd-zdr"),
         "{shown}"
     );
     assert!(

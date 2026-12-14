@@ -155,6 +155,9 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "wire": profile.wire,
         "dialect": dialect,
         "api_key_command": profile.api_key_command,
+        "headers": (profile.headers.keys())
+            .map(|name| (name, "<redacted>"))
+            .collect::<BTreeMap<_, _>>(),
         "ca_file": profile.ca_file.as_ref().map(|path| path_value(path)),
         "allow_http": profile.allow_http,
         "proxy_env": profile.proxy_env,

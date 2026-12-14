@@ -819,6 +819,37 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
 }
 
 #[test]
+fn provider_static_headers_are_bounded_and_cannot_replace_wire_headers() {
+    let cfg = ok(json!({"headers": {"x-cmd-zdr": "1"}}));
+    assert_eq!(
+        cfg.profile.headers.get("x-cmd-zdr").map(String::as_str),
+        Some("1")
+    );
+    for headers in [
+        json!({"Host": "elsewhere.invalid"}),
+        json!({"content-type": "text/plain"}),
+        json!({"Authorization": "Bearer synthetic"}),
+        json!({"x-api-key": "synthetic"}),
+        json!({"originator": "other"}),
+        json!({"x-cmd-zdr": "1", "X-Cmd-Zdr": "1"}),
+        json!({"x-cmd-zdr": "bad\r\nheader"}),
+        json!({"x-cmd-zdr": "x".repeat(8193)}),
+    ] {
+        refused(
+            profile(json!({"headers": headers})),
+            "InvalidProviderHeaders",
+            "headers",
+        );
+    }
+    let many: serde_json::Map<_, _> = (0..33).map(|n| (format!("X-{n}"), json!("x"))).collect();
+    refused(
+        profile(json!({"headers": many})),
+        "InvalidProviderHeaders",
+        "headers",
+    );
+}
+
+#[test]
 fn schema_docs_and_limits_agree_with_shared_constants() {
     use crate::settings::{
         API_KEY_COMMAND_LIMIT, COMPACT_RESERVE_DEFAULT, EXTRA_BODY_LIMIT,

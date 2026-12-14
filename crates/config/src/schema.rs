@@ -61,6 +61,7 @@ fields!(PROVIDER {
     wire: "chat_completions | openai_responses | anthropic_messages | gemini_interactions" => "Request format; default chat_completions.",
     dialect: "standard | gemini | opencode | chatgpt" => "Provider dialect layered over wire; unset infers from known HTTPS endpoints.",
     api_key_command: "text" => "Command printing a key, at most 4096 bytes; runs at a request, and its key is used for an hour unless the provider refuses it; `lh auth token` runs at every request.",
+    headers: "text map" => "Bounded static HTTP headers sent with every request; values are redacted in show.",
     ca_file: "PATH" => "CA roots replacing the system roots.",
     allow_http: "boolean" => "Allow plaintext to non-loopback hosts; default false.",
     proxy_env: "boolean" => "Use proxy environment variables; default false.",

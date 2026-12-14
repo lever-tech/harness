@@ -1,16 +1,18 @@
 //! Provider authentication and backend-specific routing headers.
 use crate::{auth, http};
 use lh_core::model::{Dialect, Wire};
+use std::collections::BTreeMap;
 
 /// What a request of `wire` and `dialect` carries besides its body: the stream
-/// it accepts, `key`, and that dialect's own headers for `session` and the
-/// run's routing token.
+/// it accepts, `key`, that dialect's own headers for `session` and the run's
+/// routing token, and the provider's static headers.
 pub fn headers(
     wire: Wire,
     dialect: Dialect,
     key: Option<&str>,
     session: &str,
     affinity: Option<&str>,
+    extra: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut headers = vec![("accept".into(), "text/event-stream".into())];
     if wire == Wire::AnthropicMessages {
@@ -26,6 +28,11 @@ pub fn headers(
         });
     }
     headers.extend(dialect_headers(dialect, key, session, affinity));
+    headers.extend(
+        extra
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone())),
+    );
     headers
 }
 
@@ -134,15 +141,18 @@ mod tests {
 
     #[test]
     fn headers_match_every_wire_and_dialect() {
+        let extra = BTreeMap::from([("x-cmd-zdr".to_string(), "1".to_string())]);
         let chat = headers(
             Wire::ChatCompletions,
             Dialect::Standard,
             Some("k"),
             "s",
             None,
+            &extra,
         );
         assert!(chat.contains(&("accept".into(), "text/event-stream".into())));
         assert!(chat.contains(&("authorization".into(), "Bearer k".into())));
+        assert!(chat.contains(&("x-cmd-zdr".into(), "1".into())));
         assert!(
             !chat
                 .iter()
@@ -155,6 +165,7 @@ mod tests {
             Some("k"),
             "s",
             None,
+            &BTreeMap::new(),
         );
         assert!(opencode.contains(&("x-opencode-session".into(), "s".into())));
 
@@ -164,6 +175,7 @@ mod tests {
             Some("k"),
             "s",
             None,
+            &BTreeMap::new(),
         );
         assert!(claude.contains(&("anthropic-version".into(), "2023-06-01".into())));
         assert!(claude.contains(&("x-api-key".into(), "k".into())));
@@ -175,6 +187,7 @@ mod tests {
             Some("k"),
             "s",
             None,
+            &BTreeMap::new(),
         );
         assert!(gemini.contains(&("x-goog-api-key".into(), "k".into())));
         assert!(
@@ -189,6 +202,7 @@ mod tests {
             Some("k"),
             "s",
             Some("turn-1"),
+            &BTreeMap::new(),
         );
         assert!(chatgpt.contains(&("authorization".into(), "Bearer k".into())));
         assert!(chatgpt.contains(&("session-id".into(), "s".into())));

@@ -73,6 +73,8 @@ pub struct Profile {
     pub wire: Wire,
     pub dialect: Dialect,
     pub api_key_command: Option<String>,
+    /// Static HTTP headers sent with every request to the provider.
+    pub headers: BTreeMap<String, String>,
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
     pub cache_ttl: Option<CacheTtl>,
     pub effort: Option<Effort>,
@@ -241,6 +243,7 @@ impl Profile {
         if !command.is_none_or(|command| text::valid(command, API_KEY_COMMAND_LIMIT)) {
             return Err(Error::new("InvalidCredentialSource").field("api_key_command"));
         }
+        crate::layer::provider_headers(&self.headers).map_err(|e| e.field("headers"))?;
         Ok(())
     }
 }

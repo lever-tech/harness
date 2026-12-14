@@ -339,7 +339,14 @@ fn request_headers(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    inference::headers(wire, dialect, secret, key, affinity.as_deref())
+    inference::headers(
+        wire,
+        dialect,
+        secret,
+        key,
+        affinity.as_deref(),
+        &settings.config.profile.headers,
+    )
 }
 
 /// Keeps the latest ChatGPT turn-state affinity in memory only after a 200 OK
@@ -622,6 +629,31 @@ mod tests {
         );
 
         assert_eq!(estimate, Some(1_000.0 * 3.0 / 1_000_000.0));
+    }
+
+    #[test]
+    fn provider_static_headers_are_sent_with_the_request() {
+        let dir = lh_testkit::tempdir();
+        let path = dir.path().join("config.json");
+        let endpoint = "https://provider.invalid/v1/chat/completions";
+        let mut profile = lh_testkit::profile("m", endpoint);
+        profile["model"]["provider"]["headers"] = json!({"x-cmd-zdr": "1"});
+        lh_testkit::write(&path, lh_testkit::single(profile));
+        let config = lh_host::config::Config::load(&path, None, None).unwrap();
+        let clock = Clock::test(None);
+        let born: Record = serde_json::from_value(json!({"type": "session", "version": VERSION,
+            "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+            "directory": dir.path(), "created_ms": 1}))
+        .unwrap();
+        let host = super::super::Host::new(config, dir.path(), &born, clock);
+        let headers = request_headers(
+            &host.settings,
+            Wire::ChatCompletions,
+            Dialect::Standard,
+            None,
+            "sess",
+        );
+        assert!(headers.contains(&("x-cmd-zdr".into(), "1".into())));
     }
 
     #[test]

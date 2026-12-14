@@ -597,6 +597,7 @@ fn resolved(
         wire,
         dialect,
         api_key_command: provider.typed("api_key_command")?,
+        headers: provider.typed("headers")?.unwrap_or_default(),
         context_tokens,
         max_tokens: m.typed("max_tokens")?,
         cost: m.typed("cost")?,
