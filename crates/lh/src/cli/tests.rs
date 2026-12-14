@@ -51,12 +51,12 @@ fn usages_are_the_grammar() {
             (false, false, one("effort", Some("EFFORT"))),
             (false, true, one("shell", Some("[NAME=]VALUE"))),
             (false, false, one("timeout", Some("SECONDS"))),
-            (false, false, one("archive", None)),
+            (false, false, one("listed", None)),
             (false, false, one("json", None)),
         ]
     );
     for line in [
-        "run --session new --prompt x --profile p --auto --archive --json",
+        "run --session new --prompt x --profile p --auto --listed --json",
         "run --state-dir state --session parent/child --prompt-file -",
         "--name n --effort high --prompt x",
         "--session ab --profile p --prompt-file task",
@@ -363,13 +363,17 @@ fn what_a_session_is_made_with_is_refused_for_one_that_is_made() {
         );
     }
 
+    // A run puts its new session away unless --listed says otherwise, and
+    // --archive is no longer an option of run at all.
     let words = args("run --session parent/child --prompt x --archive");
-    let invocation = parse(&words).unwrap();
-    let error = (invocation.spec.3)(&invocation, &mut Vec::new())
-        .err()
-        .unwrap();
-
-    assert!(error.report(false).contains("--archive "));
+    let Err(error) = parse(&words) else {
+        panic!("run accepted --archive");
+    };
+    assert!(
+        error.report(false).contains("--archive"),
+        "{}",
+        error.report(false)
+    );
 }
 
 #[test]

@@ -107,7 +107,6 @@ fn run_expands_mentioned_mount_files_and_archives_on_completion() {
         "new",
         "--prompt",
         "do as @own/fix.md says, ignoring @not/a/file",
-        "--archive",
     ]);
     let output = lh_testkit::output(&mut command);
 

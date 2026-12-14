@@ -104,11 +104,17 @@ pub(super) fn restore(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Resu
 pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let wanted = Wanted::read(invocation)?;
     let mut connection = connect(invocation)?;
-    let made = change_on(&mut connection, Change::Fork, invocation.values[0])?
-        .ok_or_else(|| Error::new("DaemonProtocol"))?;
+    let archived = !invocation.has("listed");
+    let made = change_on(
+        &mut connection,
+        Change::Fork,
+        invocation.values[0],
+        archived,
+    )?
+    .ok_or_else(|| Error::new("DaemonProtocol"))?;
 
     if let Err(error) = wanted.settle(&mut connection, &made, false, &mut |_| Ok(())) {
-        let _ = apply_on(&mut connection, Change::Delete, &made);
+        let _ = apply_on(&mut connection, Change::Delete, &made, false);
         return Err(error);
     }
 
@@ -137,8 +143,9 @@ pub(super) enum Change {
 }
 
 impl Change {
-    /// What the owner is asked to do with `session`.
-    fn up(self, session: String) -> Up {
+    /// What the owner is asked to do with `session`. `archived` is whether a
+    /// copy is put away as it is made, which only `fork` asks for.
+    fn up(self, session: String, archived: bool) -> Up {
         let tag = ASKED;
 
         match self {
@@ -148,7 +155,7 @@ impl Change {
             Self::Fork => Up::Fork {
                 tag,
                 session,
-                archived: false,
+                archived,
             },
             Self::Warm => Up::Warm { tag, session },
         }
@@ -307,13 +314,15 @@ fn as_written(error: &Error, text: &str) -> bool {
 
 /// The ids a command takes: the roots a filter picks, leaving out those
 /// anything runs in, or the ids written, each named as anywhere else.
-fn taken(connection: &mut Connection, taking: Taking<'_>) -> Result<Vec<String>> {
+fn taken(connection: &mut Connection, how: Change, taking: Taking<'_>) -> Result<Vec<String>> {
     let briefs = resolve::watch(connection)?;
 
     match taking {
+        // Only a delete leaves out what runs: putting away and bringing back
+        // move no files, so they work while a session runs.
         Taking::Filter(filter) => Ok((briefs.iter())
             .filter(|brief| brief.parent().is_none() && filter.takes(brief))
-            .filter(|brief| running(&briefs, brief).is_none())
+            .filter(|brief| !matches!(how, Change::Delete) || running(&briefs, brief).is_none())
             .map(|brief| brief.id.clone())
             .collect()),
 
@@ -393,7 +402,7 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
     let taking = Taking::read(invocation)?;
     let picked = matches!(taking, Taking::Filter(_));
     let mut connection = connect(invocation)?;
-    let ids = taken(&mut connection, taking)?;
+    let ids = taken(&mut connection, how, taking)?;
 
     // A filter deletes every session it picks, so it is said with --yes, and
     // a refusal says how many it would take. One named outright is explicit
@@ -413,7 +422,7 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
     let mut first = None;
 
     for session in &ids {
-        match apply_on(&mut connection, how, session) {
+        match apply_on(&mut connection, how, session, false) {
             Ok(_) => done.push(session),
             Err(error) => {
                 undone.push(session);
@@ -441,21 +450,31 @@ fn change_many(invocation: &Invocation<'_>, how: Change, out: &mut dyn Write) ->
 fn change(invocation: &Invocation<'_>, how: Change, text: &str) -> Result<Option<String>> {
     let mut connection = connect(invocation)?;
 
-    change_on(&mut connection, how, text)
+    change_on(&mut connection, how, text, false)
 }
 
 /// Asks the owner on `connection` to `change` the session `text` names, and
 /// reads its answer: the session a `fork` made, when one was.
-fn change_on(connection: &mut Connection, how: Change, text: &str) -> Result<Option<String>> {
+fn change_on(
+    connection: &mut Connection,
+    how: Change,
+    text: &str,
+    archived: bool,
+) -> Result<Option<String>> {
     let session = named(connection, how, text)?;
 
-    apply_on(connection, how, &session)
+    apply_on(connection, how, &session, archived)
 }
 
 /// Asks the owner on `connection` to `change` the exact `session` id without
 /// re-resolving it through the session list.
-fn apply_on(connection: &mut Connection, how: Change, session: &str) -> Result<Option<String>> {
-    connection.send(&how.up(session.to_owned()))?;
+fn apply_on(
+    connection: &mut Connection,
+    how: Change,
+    session: &str,
+    archived: bool,
+) -> Result<Option<String>> {
+    connection.send(&how.up(session.to_owned(), archived))?;
 
     changed(&connection.events, &Clock::from_env(), how, session)
 }

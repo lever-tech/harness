@@ -34,9 +34,10 @@ pub(crate) fn parse_purpose(text: &str) -> std::result::Result<Purpose, String> 
     }
 }
 
-/// Scans session logs under `state_dir` (active and optionally archived,
-/// including nested child agents) and produces one `StatsReport`, its ages
-/// counted back from `now_ms`.
+/// Scans the session logs under `state_dir`, nested child agents included,
+/// and produces one `StatsReport`, its ages counted back from `now_ms`. Every
+/// session is under `sessions/`; a put-away root is marked, and is left out
+/// when `include_archived` is false.
 pub(crate) fn collect(
     state_dir: &Path,
     filter: StatsFilter,
@@ -46,27 +47,26 @@ pub(crate) fn collect(
     emit_row: &mut dyn FnMut(&AttemptRow),
 ) -> Result<StatsReport> {
     let mut agg = Aggregator::new(filter, billings.clone());
-    let mut roots = vec![state_dir.join("sessions")];
-    if include_archived {
-        roots.push(state_dir.join("archive"));
+    let root = state_dir.join("sessions");
+    if !root.is_dir() {
+        return Ok(agg.finish(now_ms));
     }
-    for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&root) else {
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Ok(agg.finish(now_ms));
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
             continue;
         };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_dir() {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().into_owned();
-            scan_session(&entry.path(), &id, 0, &mut agg, emit_row);
+        if !kind.is_dir() {
+            continue;
         }
+        let dir = entry.path();
+        if !include_archived && dir.join("archived").is_file() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        scan_session(&dir, &id, 0, &mut agg, emit_row);
     }
     Ok(agg.finish(now_ms))
 }

@@ -23,7 +23,7 @@ use lh_host::{
     output,
 };
 use lh_session::{
-    protocol::{Down, Loadable, Up, WireError},
+    protocol::{Down, Loadable, Up},
     record::{Done, Outcome},
 };
 use resume::{Halt, Mine, Step};
@@ -35,9 +35,6 @@ use std::{
 
 /// The tag of the request for the profile's loadable mount files.
 const LOADABLE: u64 = 1;
-
-/// The tag of the request to put a finished session away.
-const ARCHIVE: u64 = 2;
 
 /// How many times one run makes its connection again.
 const RESUME_ATTEMPTS: usize = 8;
@@ -103,10 +100,6 @@ impl<'a> Flags<'a> {
                 None,
             ));
         }
-        if invocation.has("archive") && named.contains('/') {
-            return Err(invalid("--archive needs a root session", None));
-        }
-
         Ok(Self {
             named,
             json: invocation.has("json"),
@@ -411,9 +404,7 @@ fn message(
             Err(error) => Err(error),
         },
 
-        Step::Done(code) => mine
-            .settle(code, out, flags.json, invocation, link, session)
-            .map(Keep::End),
+        Step::Done(code) => mine.settle(code, out, flags.json).map(Keep::End),
     }
 }
 
@@ -586,60 +577,6 @@ fn loadable(connection: &mut Connection, profile: &str) -> Result<Vec<Loadable>>
 
             _ => None,
         },
-    )
-}
-
-/// Puts `session` away once its turn has completed cleanly, and answers with
-/// the owner's own refusal when it will not: `None` is away, `Some` is the
-/// error the owner gave, whose name is what the exit code is read from.
-fn archive(connection: &mut Connection, session: &str) -> Result<Option<WireError>> {
-    let up = Up::Archive {
-        tag: ARCHIVE,
-        session: session.to_owned(),
-    };
-
-    resolve::ask(
-        connection,
-        &up,
-        Some(client::WAIT),
-        |_| Ok(()),
-        |down| match down {
-            Down::Done { tag: ARCHIVE } => Some(Ok(None)),
-
-            Down::Failed {
-                tag: ARCHIVE,
-                error,
-            } => Some(Ok(Some(error))),
-
-            _ => None,
-        },
-    )
-}
-
-/// Puts the session away once its turn completed, and says when the owner
-/// would not: the turn is what this run came for, and what became of the
-/// archive is the code.
-fn archived(connection: &mut Connection, session: &str) -> Result<u8> {
-    let Some(error) = archive(connection, session)? else {
-        return Ok(0);
-    };
-    let (saying, code) = refused(session, &error);
-    writeln!(std::io::stderr(), "{saying}")?;
-
-    Ok(code)
-}
-
-/// What a run says when the owner would not put a completed session away, and
-/// the code it ends with: the reply was this run's, and the archive is a
-/// separate answer, in the class of the error the owner gave. The owner's
-/// error names itself at the head of its detail, so the code is not repeated.
-fn refused(session: &str, error: &WireError) -> (String, u8) {
-    (
-        format!(
-            "lh: {session} completed; not archived: {}",
-            error.display_detail()
-        ),
-        exit_code(&error.code),
     )
 }
 

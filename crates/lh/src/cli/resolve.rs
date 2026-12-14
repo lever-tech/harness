@@ -109,7 +109,7 @@ pub(super) fn create(
         shells: super::shells(invocation)?,
         model: invocation.get("model").map(str::to_owned),
         auto: invocation.has("auto"),
-        archived: false,
+        archived: !invocation.has("listed"),
     };
 
     ask(
@@ -289,8 +289,9 @@ fn prefix(briefs: &[Brief], query: &str) -> Result<Option<Brief>> {
         [one] => Ok(Some((*one).clone())),
         [] => Ok(None),
         _ => {
-            // Include quiet children of the named tree as well as its visible rows.
-            let ids = roster::list(briefs, Some(query))
+            // Include quiet children of the named tree as well as its visible rows,
+            // and the sessions put away, which a prefix may name as well.
+            let ids = roster::all(briefs)
                 .into_iter()
                 .filter(|(_, brief)| {
                     brief.id.starts_with(query) && brief.id.matches('/').count() == depth

@@ -10,7 +10,7 @@
 //! whichever client asked for the turn. So a turn's end is this run's only
 //! when the log also holds the record that took this run's prompt, in the
 //! order the log keeps them.
-use super::{Invocation, Link, archived, exit_code, finish, printed, uncertain};
+use super::{Invocation, Link, exit_code, finish, printed, uncertain};
 use lh_core::{
     conversation::Role,
     error::{Error, Fact, Result},
@@ -750,26 +750,14 @@ impl Mine {
     }
 
     /// The end of a run whose turn has ended: the reply, and the code.
-    pub(super) fn settle(
-        &mut self,
-        code: u8,
-        out: &mut dyn Write,
-        json: bool,
-        invocation: &Invocation<'_>,
-        link: &mut Link,
-        session: &str,
-    ) -> Result<u8> {
+    pub(super) fn settle(&mut self, code: u8, out: &mut dyn Write, json: bool) -> Result<u8> {
         if !json && !self.stopping && !self.answer.is_empty() {
             printed(writeln!(out, "{}", self.answer))?;
         }
         if !self.stopping {
             printed(out.flush())?;
         }
-        if code != 0 || self.stopping || !invocation.has("archive") {
-            return Ok(code);
-        }
-
-        archived(&mut link.connection, session)
+        Ok(code)
     }
 
     /// Ends the run when its time is up: the session is told to stop, as a

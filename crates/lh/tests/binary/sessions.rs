@@ -607,7 +607,8 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     lh_testkit::succeeded(&again);
     assert_eq!(String::from_utf8(again.stdout).unwrap(), "seen 0\n");
 
-    // A turn held open: the list says so, and nothing is put away in it.
+    // A turn held open: the list says so. It is headless, so a filter that
+    // takes headless sessions takes it while it runs.
     let busy = daemon::create(&mut tool, false);
     daemon::prompt(&mut tool, &busy, 4);
     observed.recv_timeout(HANG).unwrap();
@@ -620,12 +621,16 @@ fn a_filter_takes_what_it_picks_and_leaves_what_runs() {
     assert!(said.contains("SessionRuns"), "{said}");
     assert!(said.contains(&busy), "{said}");
 
-    // Two roots are headless, and only the one nothing runs in goes.
+    // Headless means nobody is at it: the two tools' roots, one of them at
+    // work. The one a person is at is not taken. Putting away moves no
+    // files, so the running one is put away too.
     let headless = lh_at(root.path(), &["archive", "--headless"]);
     lh_testkit::succeeded(&headless);
+    let mut headed = [tool_root.clone(), busy.clone()];
+    headed.sort();
     assert_eq!(
         String::from_utf8(headless.stdout).unwrap(),
-        format!("archived 1: {tool_root}\n")
+        format!("archived 2: {} {}\n", headed[0], headed[1])
     );
 
     // Put away sessions are still listed, so all four are.
@@ -1035,4 +1040,79 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
     // Invalid positional session IDs fail at parse time with exit 2.
     let bad = lh(&["fork", "../bad"]);
     assert_eq!(bad.status.code(), Some(2));
+}
+
+/// `lh run` of one prompt in a new session, as a headless client, with
+/// `extra` words before the prompt. Returns the output and the new id.
+fn run_new(root: &Path, extra: &[&str]) -> (Output, String) {
+    let mut command = crate::lh(root);
+    command
+        .args(["run", "--state-dir", "daemon", "--session", "new"])
+        .args(extra)
+        .args(["--prompt", "go", "--auto"]);
+    let output = super::command::output(&mut command);
+    lh_testkit::succeeded(&output);
+    let said = String::from_utf8(output.stderr.clone()).unwrap();
+    let id = said.trim().strip_prefix("session ").unwrap().to_owned();
+
+    (output, id)
+}
+
+#[test]
+fn a_new_run_is_archived_unless_it_is_listed() {
+    let provider = Peer::start(vec![
+        response(&chat(None)),
+        response(&chat(None)),
+        response(&chat(None)),
+    ]);
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    let (owner, _connection) = Owner::start(root.path());
+    let state = owner.state.join("sessions");
+
+    // Without `--listed`, the run's session is put away: its root is marked,
+    // and the session is still listed, with the word.
+    let (_, archived) = run_new(root.path(), &[]);
+    assert!(state.join(&archived).join("archived").is_file());
+    let all = lh_at(root.path(), &["sessions"]);
+    lh_testkit::succeeded(&all);
+    let said = String::from_utf8(all.stdout).unwrap();
+    // The list shows an id's first six characters.
+    let row = said
+        .lines()
+        .find(|line| line.contains(&archived[..6]))
+        .unwrap_or_else(|| panic!("{archived} is not listed: {said}"));
+    assert!(row.contains("archived"), "{row}");
+
+    // A prefix of its id resolves to it, and runs in it.
+    let prefix = &archived[..6];
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--state-dir",
+        "daemon",
+        "--session",
+        prefix,
+        "--prompt",
+        "again",
+    ]);
+    let resumed = super::command::output(&mut command);
+    lh_testkit::succeeded(&resumed);
+    // A resumed run names no new session: its prompt lands in the one the
+    // prefix named, which is therefore the one it resolved to.
+    let log = fs::read_to_string(state.join(&archived).join("log.jsonl")).unwrap();
+    assert!(
+        log.contains("again"),
+        "the prompt did not land in {archived}"
+    );
+
+    // With `--listed`, the run's session is not put away.
+    let (_, listed) = run_new(root.path(), &["--listed"]);
+    assert_ne!(listed, archived);
+    assert!(!state.join(&listed).join("archived").exists());
+    let shown = lh_at(root.path(), &["sessions", "--archived"]);
+    lh_testkit::succeeded(&shown);
+    let shelf = String::from_utf8(shown.stdout).unwrap();
+    assert!(shelf.contains(&archived[..6]), "{shelf}");
+    assert!(!shelf.contains(&listed[..6]), "{shelf}");
 }
