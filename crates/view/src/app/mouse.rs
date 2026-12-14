@@ -51,7 +51,7 @@ impl App {
             }
             MouseKind::Press => self.press(column, row, now_ms),
             MouseKind::Drag => self.drag(column, row, now_ms),
-            MouseKind::Release => self.release(column, row, intents),
+            MouseKind::Release => self.release(intents),
         }
     }
 

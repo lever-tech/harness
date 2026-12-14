@@ -330,7 +330,7 @@ impl App {
     }
 
     /// The button came up at a surface cell: what the gesture turned out to be.
-    pub(super) fn release(&mut self, column: usize, row: usize, intents: &mut Vec<Intent>) {
+    pub(super) fn release(&mut self, intents: &mut Vec<Intent>) {
         let Some(press) = self.pointer.press.clone() else {
             self.pointer.drag = None;
             self.pointer.due = None;
