@@ -456,9 +456,8 @@ fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
 
 #[test]
 fn show_uses_effective_values_keeps_policy_order_and_redacts_remote_credentials() {
-    let body = format!(
-        "models: {{m: {{id: m, provider: {{endpoint: https://provider.invalid/x, headers: {{x-cmd-zdr: synthetic-zdr}}}}}}}}\nprofiles:\n  a:\n    model: models/m\n    policy: {{shell: {{'z.*': deny, 'a.*|z.*': allow}}}}\n    mcp: [{{name: remote, server: {{url: https://mcp.invalid, headers: {{Authorization: Bearer-private}}, credential_command: [vault]}}}}]\n"
-    );
+    let body = "models: {m: {id: m, provider: {endpoint: https://provider.invalid/x, headers: {x-cmd-zdr: synthetic-zdr}}}}\nprofiles:\n  a:\n    model: models/m\n    policy: {shell: {'z.*': deny, 'a.*|z.*': allow}}\n    mcp: [{name: remote, server: {url: https://mcp.invalid, headers: {Authorization: Bearer-private}, credential_command: [vault]}}]\n"
+        .to_string();
     // The credential modes deliberately conflict: first verify that validation
     // survives the schema, then inspect a single valid credential mode.
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
