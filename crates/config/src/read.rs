@@ -157,18 +157,22 @@ pub(crate) fn model_record<'a>(
                          give `model:` here, or `default: {profile: NAME, model: MODEL}`",
                     )
                 })?;
-                let found = tree.find(&name)?.ok_or_else(|| {
-                    let reason =
-                        format!("`{name}` is neither a key of this file nor one of its inputs");
-                    p.tree.fail(p.at, "UnknownName", &reason)
-                })?;
-
-                found.at
+                // `default` is the root file's: its name is looked up there,
+                // as `--model` looks one up, whichever file the profile is in.
+                named(tree, p, &name)?
             }
         },
     };
 
     Record::read(tree, at, schema::MODEL).map_err(model_name)
+}
+
+/// The canonical id of the model `at` names as written, through any input it
+/// was given. `None` when it reaches no model's own path (`models/x`,
+/// `crew/models/x`): an input bound to a record written in place names none.
+fn named_id(tree: &Tree, at: At<'_>) -> Result<Option<String>> {
+    let id = tree.name(at)?.id;
+    Ok(id.split('/').any(|part| part == "models").then_some(id))
 }
 
 /// The model `name` of the file, as `--model` names one: the whole name it
@@ -209,7 +213,8 @@ fn unknown_model(tree: &Tree, at: At<'_>, name: &str) -> Result<Error> {
 /// The id of the model an `agents` entry names, read where the entry writes
 /// it: `models/NAME` or `NAME` of that file, so a crew's entry names the crew's.
 fn entry_model(tree: &Tree, at: At<'_>) -> Result<String> {
-    let at = tree.input(at)?;
+    // The name as written, before any input is followed: an input the crew
+    // was given is still a name, and the binding resolves it to its id.
     let Some(name) = scalar(at.node) else {
         let reason = "an agent's model is named by its key, not written inline";
         return Err(tree.fail(at, "InvalidConfig", reason).field("model"));
@@ -250,9 +255,14 @@ fn effective(tree: &Tree, p: &Record<'_>, passed: Option<&str>) -> Result<Option
         return Ok(Some(Model::Named(root_id(tree, name)?)));
     }
     if let Some(at) = p.get("model") {
-        let at = tree.input(at)?;
+        // Classified as written: a name stays a name through an input, and
+        // resolves to the canonical id of the model it reaches. A record
+        // written in place, or an input bound to one, names no model.
         let model = match scalar(at.node) {
-            Some(_) => Model::Named(tree.name(at)?.id),
+            Some(_) => match named_id(tree, at)? {
+                Some(id) => Model::Named(id),
+                None => Model::Inline,
+            },
             None => Model::Inline,
         };
         return Ok(Some(model));

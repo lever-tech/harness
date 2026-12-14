@@ -1190,6 +1190,7 @@ mod billing;
 mod border;
 #[path = "tests/closed.rs"]
 mod closed;
+mod inputs;
 #[path = "tests/keys.rs"]
 mod keys;
 #[path = "tests/limits.rs"]
