@@ -205,6 +205,20 @@
               python3 -B ${src}/scripts/test-audit-sessions.py
               touch $out
             '';
+          orchestration =
+            let
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = ./examples/orchestration;
+              };
+            in
+            pkgs.runCommand "lh-orchestration-check" {
+              nativeBuildInputs = [ pkgs.python3 ];
+            } ''
+              cd ${src}/examples/orchestration
+              timeout 60s python3 -B -m unittest discover -s . -p 'test_*.py'
+              touch $out
+            '';
           web-js =
             let
               src = pkgs.lib.fileset.toSource {

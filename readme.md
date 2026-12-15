@@ -16,6 +16,13 @@ _A lean, fast, customizable agent harness_
 
 <img src="assets/trust-surface.svg" alt="Production lines of code" width="100%">
 
+## Orchestration
+
+Drive sessions from ordinary code with the `lh run`, `sessions` and `fork`
+commands. Teams, org charts, routing and review loops stay in user-space code:
+see [external sessions](docs/external-sessions.md) and the
+[Python patterns](examples/orchestration/README.md).
+
 ## License
 
 MIT OR Apache-2.0. See [LICENSE-MIT](./LICENSE-MIT) and [LICENSE-APACHE](./LICENSE-APACHE).
