@@ -9,6 +9,7 @@ from typing import Callable
 from lever_harness import Outcome, RunResult
 from patterns import (
     Task,
+    approved_marker,
     concurrent_workers,
     fan_out_join,
     pipeline,
@@ -44,6 +45,8 @@ class FakeRun:
         self.cancelled = False
 
     def wait(self) -> RunResult:
+        if self.result.session in self.client.wait_error_sessions:
+            raise RuntimeError("wait failed")
         if not self.waited:
             self.waited = True
             self.client.finish(self.result)
@@ -66,6 +69,8 @@ class FakeClient:
         self.responder = responder
         self.calls: list[Call] = []
         self.events: list[tuple[str, str | None]] = []
+        self.runs: list[FakeRun] = []
+        self.wait_error_sessions: set[str] = set()
         self.active = 0
         self.max_active = 0
 
@@ -78,17 +83,23 @@ class FakeClient:
         self.active += 1
         self.max_active = max(self.max_active, self.active)
 
-        if self.responder is None:
-            result = RunResult(
-                session=assigned,
-                outcome=Outcome.COMPLETED,
-                exit_code=0,
-                reply=f"reply: {prompt}",
-                error=None,
-            )
-        else:
-            result = self.responder(call)
-        return FakeRun(self, result)
+        try:
+            if self.responder is None:
+                result = RunResult(
+                    session=assigned,
+                    outcome=Outcome.COMPLETED,
+                    exit_code=0,
+                    reply=f"reply: {prompt}",
+                    error=None,
+                )
+            else:
+                result = self.responder(call)
+        except BaseException:
+            self.active -= 1
+            raise
+        run = FakeRun(self, result)
+        self.runs.append(run)
+        return run
 
     def finish(self, result: RunResult | None) -> None:
         self.active -= 1
@@ -144,6 +155,14 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(results[-1].outcome, Outcome.FAILED)
         self.assertEqual(len(client.calls), 2)
 
+    def test_non_callable_stages_are_refused_before_the_first_turn(self) -> None:
+        client = FakeClient()
+        with self.assertRaises(ValueError):
+            pipeline(client, None, "first", [lambda _reply: "next", 7])  # type: ignore[list-item]
+        with self.assertRaises(ValueError):
+            pipeline(client, None, "first", 7)  # type: ignore[arg-type]
+        self.assertEqual(client.calls, [])
+
 
 class FanOutTests(unittest.TestCase):
     def test_every_worker_starts_before_any_wait_and_each_gets_its_workspace(self) -> None:
@@ -179,6 +198,44 @@ class FanOutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fan_out_join(FakeClient(), [("a", "pa"), ("a", "pb")])
 
+    def test_invalid_jobs_and_workspaces_are_refused_before_starting(self) -> None:
+        for jobs, workspaces in [
+            ([("a", "pa"), ("a", "pb")], None),
+            ([("a", "pa"), ("a", "pb", "extra")], None),
+            ([{"a": "b"}], None),
+            ("ab", None),
+            ({"a": "pa"}, {"other": "/w"}),
+            ({"a": "pa"}, {"a": ""}),
+        ]:
+            with self.subTest(jobs=jobs, workspaces=workspaces):
+                client = FakeClient()
+                with self.assertRaises(ValueError):
+                    fan_out_join(client, jobs, workspaces=workspaces)  # type: ignore[arg-type]
+                self.assertEqual(client.calls, [])
+
+    def test_a_send_failure_cancels_and_waits_started_workers(self) -> None:
+        def responder(call: Call) -> RunResult:
+            if call.index == 1:
+                raise RuntimeError("cannot start")
+            return completed(call, "ok")
+
+        client = FakeClient(responder)
+        with self.assertRaises(RuntimeError):
+            fan_out_join(client, {"a": "pa", "b": "pb", "c": "pc"})
+        self.assertEqual(len(client.runs), 1)
+        self.assertTrue(client.runs[0].cancelled)
+        self.assertTrue(client.runs[0].waited)
+        self.assertEqual(client.active, 0)
+
+    def test_a_wait_failure_cancels_and_waits_every_started_worker(self) -> None:
+        client = FakeClient()
+        client.wait_error_sessions.add("session-0")
+        with self.assertRaises(RuntimeError):
+            fan_out_join(client, {"a": "pa", "b": "pb", "c": "pc"})
+        self.assertEqual(len(client.runs), 3)
+        self.assertTrue(all(run.cancelled and run.waited for run in client.runs))
+        self.assertEqual(client.active, 0)
+
 
 class ConcurrentWorkersTests(unittest.TestCase):
     def test_concurrency_bounds_the_active_sessions(self) -> None:
@@ -192,8 +249,27 @@ class ConcurrentWorkersTests(unittest.TestCase):
         self.assertEqual(len(client.calls), 5)
 
     def test_concurrency_must_be_positive(self) -> None:
+        for value in (0, -1, True):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    concurrent_workers(FakeClient(), {"a": "pa"}, concurrency=value)
+
+    def test_batch_wait_failure_cancels_the_batch_and_starts_no_more(self) -> None:
+        client = FakeClient()
+        client.wait_error_sessions.add("session-1")
+        jobs = [(f"job-{number}", f"p-{number}") for number in range(3)]
+        with self.assertRaises(RuntimeError):
+            concurrent_workers(client, jobs, concurrency=2)
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(len(client.runs), 2)
+        self.assertTrue(client.runs[1].cancelled)
+        self.assertEqual(client.active, 0)
+
+    def test_unknown_workspace_is_refused_before_starting(self) -> None:
+        client = FakeClient()
         with self.assertRaises(ValueError):
-            concurrent_workers(FakeClient(), {"a": "pa"}, concurrency=0)
+            concurrent_workers(client, {"a": "pa"}, workspaces={"missing": "/w"})
+        self.assertEqual(client.calls, [])
 
 
 class ReviewLoopTests(unittest.TestCase):
@@ -265,6 +341,28 @@ class ReviewLoopTests(unittest.TestCase):
         self.assertEqual(outcome.rounds, 1)
         self.assertEqual(outcome.review_reply, "")
 
+    def test_invalid_arguments_are_refused_before_the_author_runs(self) -> None:
+        client = FakeClient()
+        for kwargs in [
+            {"max_rounds": 0},
+            {"max_rounds": True},
+            {"make_review": 7},
+            {"make_revision": 7},
+            {"is_approved": 7},
+        ]:
+            reviewed = kwargs.pop("make_review", lambda _draft: "review")
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    review_loop(client, "write", reviewed, **kwargs)  # type: ignore[arg-type]
+        self.assertEqual(client.calls, [])
+
+    def test_approved_marker_requires_the_word_not_a_prefix(self) -> None:
+        self.assertTrue(approved_marker("APPROVED"))
+        self.assertTrue(approved_marker("  approved: good"))
+        self.assertTrue(approved_marker("APPROVED. done"))
+        self.assertFalse(approved_marker("APPROVEDLY no"))
+        self.assertFalse(approved_marker("not approved"))
+
 
 class SupervisorTests(unittest.TestCase):
     def test_roles_are_data_and_failures_retry_in_fresh_sessions(self) -> None:
@@ -327,6 +425,20 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(outcomes["t1"].attempts, 1)
         self.assertEqual(outcomes["t1"].result.outcome, Outcome.CANCELLED)
 
+    def test_approval_required_tasks_are_not_retried(self) -> None:
+        def responder(call: Call) -> RunResult:
+            return RunResult(call.assigned, Outcome.APPROVAL_REQUIRED, 4, "", "approve")
+
+        client = FakeClient(responder)
+        outcomes = supervisor(
+            client,
+            {"writer": "p"},
+            [Task("t1", "writer", "work")],
+            attempts=3,
+        )
+        self.assertEqual(outcomes["t1"].attempts, 1)
+        self.assertEqual(outcomes["t1"].result.outcome, Outcome.APPROVAL_REQUIRED)
+
     def test_unknown_role_and_duplicate_task_ids_are_refused(self) -> None:
         with self.assertRaises(ValueError):
             supervisor(FakeClient(), {"writer": "p"}, [Task("t1", "missing", "work")])
@@ -336,6 +448,54 @@ class SupervisorTests(unittest.TestCase):
                 {"writer": "p"},
                 [Task("t1", "writer", "a"), Task("t1", "writer", "b")],
             )
+
+    def test_the_whole_plan_is_validated_before_any_task_starts(self) -> None:
+        client = FakeClient()
+        with self.assertRaises(ValueError):
+            supervisor(
+                client,
+                {"writer": "p"},
+                [Task("good", "writer", "a"), Task("bad", "missing", "b")],
+            )
+        self.assertEqual(client.calls, [])
+
+        client = FakeClient()
+        with self.assertRaises(ValueError):
+            supervisor(
+                client,
+                {"writer": "p"},
+                [Task("t1", "writer", "a")],
+                workspaces={"other": "/w"},
+            )
+        self.assertEqual(client.calls, [])
+
+    def test_invalid_team_attempts_and_task_fields_are_refused(self) -> None:
+        cases = [
+            lambda: Task("", "writer", "work"),
+            lambda: Task("t1", "", "work"),
+            lambda: Task("t1", "writer", "  "),
+        ]
+        for build in cases:
+            with self.subTest(build=build):
+                with self.assertRaises(ValueError):
+                    build()
+        client = FakeClient()
+        for kwargs in [
+            {"attempts": 0},
+            {"attempts": True},
+            {"team": {"writer": ""}},
+        ]:
+            team = kwargs.get("team", {"writer": "p"})
+            attempts = kwargs.get("attempts", 2)
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    supervisor(
+                        client,
+                        team,  # type: ignore[arg-type]
+                        [Task("t1", "writer", "work")],
+                        attempts=attempts,  # type: ignore[arg-type]
+                    )
+        self.assertEqual(client.calls, [])
 
 
 if __name__ == "__main__":

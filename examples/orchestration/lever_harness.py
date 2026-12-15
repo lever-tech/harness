@@ -24,6 +24,8 @@ MAX_TIMEOUT_SECONDS = 86_400
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 CLI_TIMEOUT_SECONDS = 3_600
 READ_CHUNK = 64 * 1024
+# Give a run that was asked to stop this long to leave before it is killed.
+CANCEL_GRACE_SECONDS = 15
 
 
 class Outcome(str, Enum):
@@ -104,48 +106,95 @@ def _validate_timeout(timeout: int) -> int:
     return timeout
 
 
-def _reader(stream: Any, limit: int, on_exceed: Any) -> tuple[bytes, HarnessError | None]:
+def _absolute_path(name: str, value: str | os.PathLike[str]) -> Path:
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"{name} must be a non-empty path")
+    return Path(os.path.abspath(raw))
+
+
+def _optional_text(name: str, value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _session_id(value: object, *, what: str = "session") -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{what} must be a non-empty string id")
+    if value == "new":
+        raise ValueError(f"new is not an existing {what}")
+    return value
+
+
+def _shell_values(value: object) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes)) or value is None:
+        raise ValueError("shells must be a sequence of non-empty shell values")
+    try:
+        shells = tuple(value)  # type: ignore[arg-type]
+    except TypeError as error:
+        raise ValueError("shells must be a sequence of non-empty shell values") from error
+    for shell in shells:
+        if not isinstance(shell, str) or not shell:
+            raise ValueError("each shell must be a non-empty string")
+    return shells
+
+
+def _reader(
+    stream: Any,
+    limit: int,
+    label: str,
+    on_exceed: Any,
+) -> tuple[bytes, HarnessError | None]:
     chunks: list[bytes] = []
     total = 0
     error: HarnessError | None = None
 
-    while True:
-        try:
-            chunk = stream.read(READ_CHUNK)
-        except OSError as caught:
-            error = HarnessError(f"could not read lh output: {caught}")
-            break
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            error = HarnessError(f"lh output exceeded {limit} bytes")
-            on_exceed()
-            break
-        chunks.append(chunk)
-
+    read = getattr(stream, "read1", stream.read)
     try:
-        stream.close()
-    except OSError:
-        pass
-
-    return b"".join(chunks), error
-
-
-def _writer(stream: Any, data: bytes) -> None:
-    try:
-        if data:
-            stream.write(data)
-            stream.flush()
-    except (BrokenPipeError, OSError):
-        # The child may have refused the command before reading the prompt.
-        # Its exit status and stderr are the report, not this broken pipe.
-        pass
+        while True:
+            try:
+                chunk = read(READ_CHUNK)
+            except OSError as caught:
+                error = HarnessError(f"could not read lh {label}: {caught}")
+                break
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                error = HarnessError(f"lh {label} exceeded {limit} bytes")
+                on_exceed()
+                break
+            chunks.append(chunk)
     finally:
         try:
             stream.close()
         except OSError:
             pass
+
+    return b"".join(chunks), error
+
+
+def _writer(stream: Any, data: bytes) -> OSError | None:
+    error: OSError | None = None
+    try:
+        if data:
+            stream.write(data)
+            stream.flush()
+    except BrokenPipeError:
+        # The child may have refused the command before reading the prompt.
+        # Its exit status and stderr are the report, not this broken pipe.
+        pass
+    except OSError as caught:
+        error = caught
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    return error
 
 
 def _decode(data: bytes, what: str) -> str:
@@ -202,17 +251,36 @@ class Run:
         self._requested_session = requested_session
         self._limit = limit
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._result: RunResult | None = None
-        self._reader_error: HarnessError | None = None
+        self._reader_errors: dict[str, HarnessError] = {}
+        self._writer_errors: list[OSError] = []
         self._stdout = b""
         self._stderr = b""
         self._threads: list[threading.Thread] = []
+        self._limit_cancelled = False
+        self._kill_timer: threading.Timer | None = None
 
         self._start_readers()
 
-    def _attach_writer(self, writer: threading.Thread | None) -> None:
-        if writer is not None:
-            self._threads.append(writer)
+    def _begin_write(self, data: bytes) -> None:
+        stdin = self._process.stdin
+        if stdin is None:
+            raise HarnessError("lh process has no stdin pipe for its prompt")
+        writer = threading.Thread(
+            target=self._write_prompt,
+            args=(stdin, data),
+            name="lh-stdin",
+            daemon=True,
+        )
+        self._threads.append(writer)
+        writer.start()
+
+    def _write_prompt(self, stream: Any, data: bytes) -> None:
+        error = _writer(stream, data)
+        if error is not None:
+            with self._state_lock:
+                self._writer_errors.append(error)
 
     def _start_readers(self) -> None:
         stdout_thread = threading.Thread(
@@ -232,13 +300,27 @@ class Run:
             thread.start()
 
     def _read_stream(self, stream: Any, which: str) -> None:
-        data, error = _reader(stream, self._limit, self._kill)
-        if which == "stdout":
-            self._stdout = data
-        else:
-            self._stderr = data
-        if error is not None and self._reader_error is None:
-            self._reader_error = error
+        data, error = _reader(stream, self._limit, which, self._output_limit)
+        with self._state_lock:
+            if which == "stdout":
+                self._stdout = data
+            else:
+                self._stderr = data
+            if error is not None:
+                self._reader_errors[which] = error
+
+    def _output_limit(self) -> None:
+        with self._state_lock:
+            first = not self._limit_cancelled
+            self._limit_cancelled = True
+        if not first:
+            return
+        self._signal_cancel()
+        if self._process.poll() is None:
+            timer = threading.Timer(CANCEL_GRACE_SECONDS, self._kill)
+            timer.daemon = True
+            self._kill_timer = timer
+            timer.start()
 
     def _kill(self) -> None:
         try:
@@ -246,15 +328,21 @@ class Run:
         except OSError:
             pass
 
-    def cancel(self) -> None:
-        """Ask the owned run to withdraw its prompt or stop its turn."""
-
+    def _signal_cancel(self) -> None:
         if self._process.poll() is not None:
             return
         try:
             self._process.send_signal(signal.SIGINT)
-        except ProcessLookupError:
+        except OSError:
             pass
+
+    def cancel(self) -> None:
+        """Ask the owned run to withdraw its prompt or stop its turn.
+
+        This only sends the request. Call `wait()` to observe its end.
+        """
+
+        self._signal_cancel()
 
     def wait(self) -> RunResult:
         """Wait for the process and return its one result."""
@@ -266,12 +354,28 @@ class Run:
             exit_code = self._process.wait()
             for thread in self._threads:
                 thread.join()
+            with self._state_lock:
+                timer = self._kill_timer
+                reader_errors = [
+                    self._reader_errors[which]
+                    for which in ("stdout", "stderr")
+                    if which in self._reader_errors
+                ]
+                writer_errors = list(self._writer_errors)
+            if timer is not None:
+                timer.cancel()
 
-            if self._reader_error is not None:
-                raise self._reader_error
+            if reader_errors:
+                raise reader_errors[0]
 
             stdout = _decode(self._stdout, "stdout")
             stderr = _decode(self._stderr, "stderr")
+            if writer_errors:
+                raise HarnessError(
+                    f"could not write lh prompt: {writer_errors[0]}",
+                    exit_code=exit_code,
+                    stderr=stderr.strip() or None,
+                )
 
             session = self._requested_session
             error_text = stderr
@@ -359,29 +463,54 @@ class Harness:
 
     def __init__(
         self,
-        binary: str = "lh",
+        binary: str | os.PathLike[str] = "lh",
         *,
         state_dir: str | os.PathLike[str] | None = None,
         config: str | os.PathLike[str] | None = None,
         host: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> None:
+        """Build a client. Paths are absolute so a call's cwd cannot move them.
+
+        When `env` is given it is the child's entire environment, not an
+        overlay on the current one.
+        """
+
+        binary = os.fspath(binary)
+        if not isinstance(binary, str) or not binary:
+            raise ValueError("binary must be a non-empty string")
+        if "/" in binary:
+            binary = os.path.abspath(binary)
         if state_dir is not None and host is not None:
             raise ValueError("state_dir and host are mutually exclusive")
+        if config is not None and host is not None:
+            raise ValueError(
+                "config and host are mutually exclusive: --host uses the remote configuration"
+            )
+        if host is not None and (not isinstance(host, str) or not host):
+            raise ValueError("host must be a non-empty command string")
         self.binary = binary
-        self.state_dir = Path(state_dir) if state_dir is not None else None
-        self.config = Path(config) if config is not None else None
+        self.state_dir = _absolute_path("state_dir", state_dir) if state_dir is not None else None
+        self.config = _absolute_path("config", config) if config is not None else None
         self.host = host
-        self.env = dict(env) if env is not None else None
+        if env is not None:
+            self.env = dict(env)
+            if not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in self.env.items()
+            ):
+                raise ValueError("env keys and values must be strings")
+        else:
+            self.env = None
 
     def _connection_args(self) -> list[str]:
         args: list[str] = []
         if self.config is not None:
-            args.extend(["--config", str(self.config)])
+            args.append(f"--config={self.config}")
         if self.state_dir is not None:
-            args.extend(["--state-dir", str(self.state_dir)])
+            args.append(f"--state-dir={self.state_dir}")
         elif self.host is not None:
-            args.extend(["--host", self.host])
+            args.append(f"--host={self.host}")
         return args
 
     def _metadata(
@@ -393,28 +522,86 @@ class Harness:
     ) -> subprocess.CompletedProcess[bytes]:
         argv = [self.binary, command, *self._connection_args(), *args]
         try:
-            completed = subprocess.run(
+            process = subprocess.Popen(
                 argv,
                 cwd=cwd,
                 env=self.env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=CLI_TIMEOUT_SECONDS,
-                check=False,
             )
-        except subprocess.TimeoutExpired as error:
-            raise HarnessError(f"lh {command} took longer than {CLI_TIMEOUT_SECONDS} s") from error
         except OSError as error:
             raise HarnessError(f"could not start {self.binary}: {error}") from error
-        if completed.returncode != 0:
-            stderr = _decode(completed.stderr, f"{command} stderr").strip()
+
+        captured: dict[str, bytes] = {}
+        errors: dict[str, HarnessError] = {}
+        lock = threading.Lock()
+
+        def stop() -> None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+        def drain(stream: Any, which: str) -> None:
+            data, error = _reader(stream, MAX_OUTPUT_BYTES, f"{command} {which}", stop)
+            with lock:
+                captured[which] = data
+                if error is not None:
+                    errors[which] = error
+
+        assert process.stdout is not None and process.stderr is not None
+        threads = [
+            threading.Thread(
+                target=drain,
+                args=(process.stdout, "stdout"),
+                name=f"lh-{command}-stdout",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=drain,
+                args=(process.stderr, "stderr"),
+                name=f"lh-{command}-stderr",
+                daemon=True,
+            ),
+        ]
+        for thread in threads:
+            thread.start()
+
+        timed_out = False
+        try:
+            returncode = process.wait(timeout=CLI_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            stop()
+            process.wait()
+        except BaseException:
+            stop()
+            process.wait()
+            for thread in threads:
+                thread.join()
+            raise
+
+        for thread in threads:
+            thread.join()
+        if timed_out:
+            raise HarnessError(f"lh {command} took longer than {CLI_TIMEOUT_SECONDS} s")
+        for which in ("stdout", "stderr"):
+            if which in errors:
+                raise errors[which]
+        if returncode != 0:
+            stderr = _decode(captured.get("stderr", b""), f"{command} stderr").strip()
             raise HarnessError(
-                f"lh {command} exited {completed.returncode}: {stderr or '<no diagnostic>'}",
-                exit_code=completed.returncode,
+                f"lh {command} exited {returncode}: {stderr or '<no diagnostic>'}",
+                exit_code=returncode,
                 stderr=stderr or None,
             )
-        return completed
+        return subprocess.CompletedProcess(
+            argv,
+            returncode,
+            captured.get("stdout", b""),
+            captured.get("stderr", b""),
+        )
 
     @staticmethod
     def _settle_args(
@@ -427,15 +614,15 @@ class Harness:
     ) -> list[str]:
         args: list[str] = []
         if profile is not None:
-            args.extend(["--profile", profile])
+            args.append(f"--profile={profile}")
         if model is not None:
-            args.extend(["--model", model])
+            args.append(f"--model={model}")
         if name is not None:
-            args.extend(["--name", name])
+            args.append(f"--name={name}")
         if effort is not None:
-            args.extend(["--effort", effort])
+            args.append(f"--effort={effort}")
         for shell in shells:
-            args.extend(["--shell", shell])
+            args.append(f"--shell={shell}")
         return args
 
     def _spawn_run(
@@ -455,16 +642,17 @@ class Harness:
         cwd: str | os.PathLike[str] | None,
     ) -> Run:
         timeout = _validate_timeout(timeout)
-        if session == "new":
-            raise ValueError("use session=None to create a new session")
-        if session is not None and not isinstance(session, str):
-            raise ValueError("session must be None or a string id")
-        if session == "":
-            raise ValueError("session must be None or a non-empty id")
+        if session is not None:
+            if session == "new":
+                raise ValueError("use session=None to create a new session")
+            session = _session_id(session)
         if prompt is not None and not isinstance(prompt, str):
             raise ValueError("prompt must be a string")
-        if isinstance(shells, str):
-            raise ValueError("shells must be a sequence of shell values, not a string")
+        profile = _optional_text("profile", profile)
+        model = _optional_text("model", model)
+        name = _optional_text("name", name)
+        effort = _optional_text("effort", effort)
+        shells = _shell_values(shells)
         if auto and session is not None:
             raise ValueError("auto is accepted only for a new session")
         if listed and session is not None:
@@ -479,7 +667,7 @@ class Harness:
             raise ValueError("continue_turn needs an existing session")
 
         named = "new" if session is None else session
-        args = [self.binary, "run", *self._connection_args(), "--session", named]
+        args = [self.binary, "run", *self._connection_args(), f"--session={named}"]
         args.extend(
             self._settle_args(
                 profile=profile,
@@ -489,7 +677,7 @@ class Harness:
                 shells=shells,
             )
         )
-        args.extend(["--timeout", str(timeout)])
+        args.append(f"--timeout={timeout}")
         if auto:
             args.append("--auto")
         if listed:
@@ -500,8 +688,11 @@ class Harness:
             args.append("--continue")
             stdin_data = None
         else:
-            args.extend(["--prompt-file", "-"])
-            stdin_data = prompt.encode("utf-8")
+            args.append("--prompt-file=-")
+            try:
+                stdin_data = prompt.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError(f"prompt cannot be encoded as UTF-8: {error}") from error
 
         return self._start(
             args,
@@ -532,22 +723,22 @@ class Harness:
         except OSError as error:
             raise HarnessError(f"could not start {self.binary}: {error}") from error
 
-        writer = None
-        if stdin_data is not None and process.stdin is not None:
-            writer = threading.Thread(
-                target=_writer,
-                args=(process.stdin, stdin_data),
-                name="lh-stdin",
-                daemon=True,
+        try:
+            run = Run(
+                process,
+                expected_new=expected_new,
+                requested_session=requested_session,
+                limit=MAX_OUTPUT_BYTES,
             )
-            writer.start()
-
-        run = Run(
-            process,
-            expected_new=expected_new,
-            requested_session=requested_session,
-        )
-        run._attach_writer(writer)
+            if stdin_data is not None:
+                run._begin_write(stdin_data)
+        except BaseException:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            process.wait()
+            raise
         return run
 
     def send(
@@ -634,6 +825,7 @@ class Harness:
     def status(self, session: str) -> SessionStatus | None:
         """Return a snapshot of one exact session id, or None if it is not saved."""
 
+        session = _session_id(session)
         for status in self.sessions():
             if status.id == session:
                 return status
@@ -653,6 +845,12 @@ class Harness:
     ) -> str:
         """Copy a session and its descendants as a new independent root."""
 
+        session = _session_id(session)
+        profile = _optional_text("profile", profile)
+        model = _optional_text("model", model)
+        name = _optional_text("name", name)
+        effort = _optional_text("effort", effort)
+        shell_value = _optional_text("shell", shell)
         args: list[str] = []
         args.extend(
             self._settle_args(
@@ -660,12 +858,12 @@ class Harness:
                 model=model,
                 name=name,
                 effort=effort,
-                shells=[] if shell is None else [shell],
+                shells=[] if shell_value is None else [shell_value],
             )
         )
         if listed:
             args.append("--listed")
-        args.append(session)
+        args.extend(["--", session])
         completed = self._metadata("fork", args, cwd=cwd)
         text = _decode(completed.stdout, "fork stdout").strip()
         lines = [line for line in text.splitlines() if line.strip()]
@@ -679,9 +877,10 @@ class Harness:
         *,
         cwd: str | os.PathLike[str] | None = None,
     ) -> None:
-        """Put one session and its descendants out of the list, keeping them."""
+        """Put one session and its descendants away, keeping them."""
 
-        self._metadata("archive", [session], cwd=cwd)
+        session = _session_id(session)
+        self._metadata("archive", ["--", session], cwd=cwd)
 
     def delete(
         self,
@@ -691,7 +890,8 @@ class Harness:
     ) -> None:
         """Delete one idle session and its descendants; its files are gone."""
 
-        self._metadata("delete", [session], cwd=cwd)
+        session = _session_id(session)
+        self._metadata("delete", ["--", session], cwd=cwd)
 
     def restore(
         self,
@@ -701,7 +901,8 @@ class Harness:
     ) -> None:
         """Bring an archived root back into the list."""
 
-        self._metadata("restore", [session], cwd=cwd)
+        session = _session_id(session)
+        self._metadata("restore", ["--", session], cwd=cwd)
 
 
 __all__ = [
@@ -709,6 +910,7 @@ __all__ = [
     "Harness",
     "HarnessError",
     "MAX_OUTPUT_BYTES",
+    "MAX_TIMEOUT_SECONDS",
     "Outcome",
     "Run",
     "RunResult",

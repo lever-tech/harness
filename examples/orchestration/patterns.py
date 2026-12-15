@@ -7,6 +7,7 @@ crash-safe: they keep their state in the running process.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol, Sequence
 
@@ -23,34 +24,78 @@ class Client(Protocol):
     def send(self, session: str | None, prompt: str, **options: object) -> Runnable: ...
 
 
+def _positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive whole number")
+    return value
+
+
 def _items(
     prompts: Mapping[str, str] | Sequence[tuple[str, str]],
 ) -> list[tuple[str, str]]:
     if isinstance(prompts, Mapping):
         items = list(prompts.items())
     else:
-        items = list(prompts)
-    names = [name for name, _ in items]
+        try:
+            items = list(prompts)
+        except TypeError as error:
+            raise ValueError("prompts must be a mapping or a sequence of pairs") from error
+
+    normalized: list[tuple[str, str]] = []
+    for item in items:
+        if isinstance(item, (str, bytes, Mapping)):
+            raise ValueError("each prompt must be a (name, text) pair")
+        try:
+            name, prompt = item
+        except (TypeError, ValueError) as error:
+            raise ValueError("each prompt must be a (name, text) pair") from error
+        if not isinstance(name, str) or not name:
+            raise ValueError("prompt names must be non-empty strings")
+        if not isinstance(prompt, str):
+            raise ValueError(f"prompt for {name!r} must be a string")
+        normalized.append((name, prompt))
+
+    names = [name for name, _ in normalized]
     if len(set(names)) != len(names):
         raise ValueError("prompt names must be unique")
-    return items
+    return normalized
 
 
-def _workspace(
+def _workspaces(
     workspaces: Mapping[str, str] | None,
-    name: str,
-) -> str | None:
+    names: Sequence[str],
+) -> dict[str, str]:
     if workspaces is None:
-        return None
+        return {}
+    if not isinstance(workspaces, Mapping):
+        raise ValueError("workspaces must be a mapping from name to directory")
+    known = set(names)
+    result: dict[str, str] = {}
+    for name, directory in workspaces.items():
+        if not isinstance(name, str) or name not in known:
+            raise ValueError(f"unknown workspace name {name!r}")
+        if not isinstance(directory, str) or not directory:
+            raise ValueError(f"workspace for {name!r} must be a non-empty string")
+        result[name] = directory
+    return result
+
+
+def _workspace(workspaces: Mapping[str, str], name: str) -> str | None:
     return workspaces.get(name)
 
 
-def _cancel_all(runs: Sequence[Runnable]) -> None:
+def _cancel_and_wait(runs: Sequence[Runnable]) -> None:
     for run in runs:
         try:
             run.cancel()
         except Exception:
-            # Cancelling is best effort while another start already failed.
+            # Cancelling is best effort while another operation already failed.
+            pass
+    for run in runs:
+        try:
+            run.wait()
+        except Exception:
+            # The original failure is the one the caller must see.
             pass
 
 
@@ -70,11 +115,19 @@ def pipeline(
     result and returns every result in order.
     """
 
+    try:
+        stage_list = list(stages)
+    except TypeError as error:
+        raise ValueError("stages must be a sequence of callables") from error
+    for stage in stage_list:
+        if not callable(stage):
+            raise ValueError("each pipeline stage must be callable")
+
     first = client.send(session, prompt, timeout=timeout, cwd=cwd).wait()
     results = [first]
 
     current = first
-    for build_prompt in stages:
+    for build_prompt in stage_list:
         if not current.ok or current.session is None:
             break
         next_prompt = build_prompt(current.reply)
@@ -104,6 +157,7 @@ def fan_out_join(
     """
 
     items = _items(prompts)
+    spaces = _workspaces(workspaces, [name for name, _ in items])
     runs: list[tuple[str, Runnable]] = []
     started: list[Runnable] = []
     try:
@@ -112,15 +166,18 @@ def fan_out_join(
                 None,
                 prompt,
                 timeout=timeout,
-                cwd=_workspace(workspaces, name),
+                cwd=_workspace(spaces, name),
             )
             runs.append((name, run))
             started.append(run)
-    except Exception:
-        _cancel_all(started)
-        raise
 
-    return {name: run.wait() for name, run in runs}
+        results: dict[str, RunResult] = {}
+        for name, run in runs:
+            results[name] = run.wait()
+        return results
+    except BaseException:
+        _cancel_and_wait(started)
+        raise
 
 
 def concurrent_workers(
@@ -134,14 +191,14 @@ def concurrent_workers(
     """Run independent jobs in fresh sessions with a bounded worker count.
 
     Jobs run in batches: every worker in a batch starts before any in that
-    batch is awaited, and the next batch starts only after the batch is done.
-    This keeps the active session count at most `concurrency`.
+    batch is awaited, and the next batch starts only after every run in the
+    batch has been waited on. This keeps the active session count at most
+    `concurrency`.
     """
 
-    if concurrency < 1:
-        raise ValueError("concurrency must be at least 1")
-
+    concurrency = _positive_int("concurrency", concurrency)
     items = _items(jobs)
+    spaces = _workspaces(workspaces, [name for name, _ in items])
     results: dict[str, RunResult] = {}
     for start in range(0, len(items), concurrency):
         batch = items[start : start + concurrency]
@@ -153,16 +210,16 @@ def concurrent_workers(
                     None,
                     prompt,
                     timeout=timeout,
-                    cwd=_workspace(workspaces, name),
+                    cwd=_workspace(spaces, name),
                 )
                 runs.append((name, run))
                 started.append(run)
-        except Exception:
-            _cancel_all(started)
-            raise
 
-        for name, run in runs:
-            results[name] = run.wait()
+            for name, run in runs:
+                results[name] = run.wait()
+        except BaseException:
+            _cancel_and_wait(started)
+            raise
 
     return results
 
@@ -181,9 +238,9 @@ class ReviewOutcome:
 
 
 def approved_marker(reply: str) -> bool:
-    """The default review convention: a reply that begins with APPROVED."""
+    """The default review convention: a reply that begins with the word APPROVED."""
 
-    return reply.strip().upper().startswith("APPROVED")
+    return re.match(r"APPROVED\b", reply.strip(), re.IGNORECASE) is not None
 
 
 def _default_revision(_draft: str, review: str) -> str:
@@ -210,8 +267,13 @@ def review_loop(
     `max_rounds` reviews.
     """
 
-    if max_rounds < 1:
-        raise ValueError("max_rounds must be at least 1")
+    max_rounds = _positive_int("max_rounds", max_rounds)
+    if not callable(make_review):
+        raise ValueError("make_review must be callable")
+    if not callable(make_revision):
+        raise ValueError("make_revision must be callable")
+    if not callable(is_approved):
+        raise ValueError("is_approved must be callable")
 
     results: list[RunResult] = []
     author = client.send(
@@ -310,6 +372,14 @@ class Task:
     role: str
     prompt: str
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id:
+            raise ValueError("task id must be a non-empty string")
+        if not isinstance(self.role, str) or not self.role:
+            raise ValueError("task role must be a non-empty string")
+        if not isinstance(self.prompt, str) or not self.prompt.strip():
+            raise ValueError("task prompt must be a non-empty string")
+
 
 @dataclass(frozen=True)
 class TaskOutcome:
@@ -330,23 +400,41 @@ def supervisor(
 ) -> dict[str, TaskOutcome]:
     """Route tasks to roles, run each in a fresh session, and retry failures.
 
-    `team` is ordinary data mapping a role name to a harness profile. A
-    failed attempt (outcome `failed`) is retried in a fresh session with the
-    previous error in the prompt; an approval-required, cancelled or other
-    non-failed attempt is terminal. The mapping stays in the caller's code,
-    not in harness configuration.
+    `team` is ordinary data mapping a role name to a harness profile. Every
+    attempt is a fresh session, so tasks share work through files or text
+    carried in prompts, not conversation context. A failed attempt (outcome
+    `failed`) is retried in a fresh session with the previous error in the
+    prompt; an approval-required, cancelled or other non-failed attempt is
+    terminal. The mapping stays in the caller's code, not in harness
+    configuration.
     """
 
-    if attempts < 1:
-        raise ValueError("attempts must be at least 1")
-    task_ids = [task.id for task in tasks]
+    attempts = _positive_int("attempts", attempts)
+    if not isinstance(team, Mapping):
+        raise ValueError("team must be a mapping from role to profile")
+    for role, profile in team.items():
+        if not isinstance(role, str) or not role:
+            raise ValueError("team role names must be non-empty strings")
+        if not isinstance(profile, str) or not profile:
+            raise ValueError(f"profile for role {role!r} must be a non-empty string")
+
+    try:
+        task_list = list(tasks)
+    except TypeError as error:
+        raise ValueError("tasks must be a sequence of Task values") from error
+    for task in task_list:
+        if not isinstance(task, Task):
+            raise ValueError("tasks must contain Task values")
+    task_ids = [task.id for task in task_list]
     if len(set(task_ids)) != len(task_ids):
         raise ValueError("task ids must be unique")
-
-    outcomes: dict[str, TaskOutcome] = {}
-    for task in tasks:
+    for task in task_list:
         if task.role not in team:
             raise ValueError(f"task {task.id!r} names unknown role {task.role!r}")
+    spaces = _workspaces(workspaces, task_ids)
+
+    outcomes: dict[str, TaskOutcome] = {}
+    for task in task_list:
         profile = team[task.role]
         prompt = task.prompt
         last: RunResult | None = None
@@ -358,7 +446,7 @@ def supervisor(
                 prompt,
                 timeout=timeout,
                 profile=profile,
-                cwd=_workspace(workspaces, task.id),
+                cwd=_workspace(spaces, task.id),
             ).wait()
             if last.outcome is not Outcome.FAILED:
                 break

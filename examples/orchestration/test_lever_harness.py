@@ -7,14 +7,17 @@ not by these unit tests.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from lever_harness import Harness, HarnessError, Outcome, RunResult
+from lever_harness import Harness, HarnessError, Outcome, Run, RunResult, _writer
 
 
 FAKE_LH = '''import json
@@ -25,20 +28,29 @@ from pathlib import Path
 
 argv = sys.argv[1:]
 command = argv[0]
-data = sys.stdin.buffer.read().decode("utf-8")
-record = {"argv": argv, "stdin": data, "cwd": os.getcwd()}
+cancel_mode = os.environ.get("FAKE_CANCEL") == "1"
+stdout_then_cancel = os.environ.get("FAKE_STDOUT_THEN_CANCEL") == "1"
+if cancel_mode or stdout_then_cancel:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+
+if os.environ.get("FAKE_SKIP_STDIN") == "1":
+    data = ""
+else:
+    data = sys.stdin.buffer.read().decode("utf-8")
+record = {"program": sys.argv[0], "argv": argv, "stdin": data, "cwd": os.getcwd()}
 log = Path(os.environ["FAKE_LOG"])
 with log.open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(record) + "\\n")
 
-if os.environ.get("FAKE_CANCEL") == "1":
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+if cancel_mode:
     Path(os.environ["FAKE_READY"]).write_text("ready", encoding="utf-8")
     signal.sigwait({signal.SIGINT})
     Path(os.environ["FAKE_SIGNAL_LOG"]).write_text("sigint", encoding="utf-8")
     raise SystemExit(130)
 
 if command == "run":
+    if os.environ.get("FAKE_RAW_STDOUT") == "1":
+        os.write(1, b"\\xff")
     sys.stdout.write(os.environ.get("FAKE_STDOUT", ""))
     session_id = os.environ.get("FAKE_SESSION_ID")
     if session_id:
@@ -51,18 +63,26 @@ elif command == "fork":
 stderr = os.environ.get("FAKE_STDERR")
 if stderr:
     sys.stderr.write(stderr)
+sys.stdout.flush()
+sys.stderr.flush()
+
+if stdout_then_cancel:
+    Path(os.environ["FAKE_READY"]).write_text("ready", encoding="utf-8")
+    signal.sigwait({signal.SIGINT})
+    Path(os.environ["FAKE_SIGNAL_LOG"]).write_text("sigint", encoding="utf-8")
+    raise SystemExit(130)
 
 raise SystemExit(int(os.environ.get("FAKE_EXIT", "0")))
 '''
 
-
 def option(argv: list[str], name: str) -> str | None:
-    if name not in argv:
-        return None
-    index = argv.index(name)
-    if index + 1 >= len(argv):
-        return None
-    return argv[index + 1]
+    prefix = name + "="
+    for index, arg in enumerate(argv):
+        if arg == name:
+            return argv[index + 1] if index + 1 < len(argv) else None
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+    return None
 
 
 class AdapterCase(unittest.TestCase):
@@ -144,7 +164,7 @@ class RunTests(AdapterCase):
         self.assertEqual(option(argv, "--model"), "fast")
         self.assertEqual(option(argv, "--name"), "worker-1")
         self.assertEqual(option(argv, "--effort"), "high")
-        self.assertEqual(argv.count("--shell"), 2)
+        self.assertEqual(sum(arg == "--shell" or arg.startswith("--shell=") for arg in argv), 2)
         self.assertIn("--auto", argv)
         self.assertIn("--listed", argv)
         self.assertEqual(option(argv, "--prompt-file"), "-")
@@ -215,7 +235,9 @@ class RunTests(AdapterCase):
         self.assertEqual(option(argv, "--timeout"), "9")
         self.assertEqual(option(argv, "--effort"), "low")
         self.assertIn("--continue", argv)
-        self.assertNotIn("--prompt-file", argv)
+        self.assertFalse(
+            any(arg == "--prompt-file" or arg.startswith("--prompt-file=") for arg in argv)
+        )
         self.assertEqual(self.calls()[0]["stdin"], "")
 
     def test_invalid_options_fail_before_spawning(self) -> None:
@@ -263,6 +285,145 @@ class RunTests(AdapterCase):
         self.assertEqual(result.exit_code, 130)
         self.assertEqual(self.signal_log.read_text(encoding="utf-8"), "sigint")
         run.cancel()
+
+
+    def test_relative_connection_paths_are_absolute_despite_cwd(self) -> None:
+        old = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, old)
+        work = self.root / "work"
+        work.mkdir()
+        harness = Harness(
+            "./fake-lh",
+            state_dir="state",
+            config="config.yaml",
+            env=self.env(FAKE_SESSION_ID="abc12345"),
+        )
+        result = harness.send(None, "go", cwd=work).wait()
+
+        self.assertEqual(result.session, "abc12345")
+        call = self.calls()[0]
+        self.assertEqual(call["program"], str(self.root / "fake-lh"))
+        argv = call["argv"]
+        self.assertEqual(option(argv, "--state-dir"), str(self.root / "state"))
+        self.assertEqual(option(argv, "--config"), str(self.root / "config.yaml"))
+
+    def test_config_and_host_are_exclusive(self) -> None:
+        with self.assertRaises(ValueError):
+            Harness(config="config.yaml", host="ssh box lh pipe")
+        with self.assertRaises(ValueError):
+            Harness(binary="")
+        with self.assertRaises(ValueError):
+            Harness(env={"X": 1})  # type: ignore[dict-item]
+        with self.assertRaises(ValueError):
+            Harness(state_dir="")
+        with self.assertRaises(ValueError):
+            Harness(config="")
+
+    def test_writer_broken_pipe_is_not_a_failure(self) -> None:
+        harness = self.harness(FAKE_SKIP_STDIN="1")
+        result = harness.send("existing", "x" * 300_000).wait()
+        self.assertIs(result.outcome, Outcome.COMPLETED)
+        self.assertEqual(result.session, "existing")
+
+    def test_unexpected_writer_error_is_reported(self) -> None:
+        def fail_write(stream: object, _data: bytes) -> OSError:
+            stream.close()  # type: ignore[attr-defined]
+            return OSError(errno.EIO, "input/output error")
+
+        harness = self.harness(FAKE_EXIT="1", FAKE_STDERR="lh: child stopped\n")
+        with mock.patch("lever_harness._writer", side_effect=fail_write):
+            with self.assertRaises(HarnessError) as caught:
+                harness.send("existing", "go").wait()
+        self.assertIn("could not write lh prompt", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 1)
+        self.assertEqual(caught.exception.stderr, "lh: child stopped")
+
+    def test_output_limit_cancels_the_run_and_raises(self) -> None:
+        env = self.env(
+            FAKE_STDOUT_THEN_CANCEL="1",
+            FAKE_STDOUT="x" * 100,
+        )
+        process = subprocess.Popen(
+            [str(self.binary), "run", "--session", "existing"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        run = Run(
+            process,
+            expected_new=False,
+            requested_session="existing",
+            limit=10,
+        )
+        with self.assertRaises(HarnessError) as caught:
+            run.wait()
+        self.assertIn("stdout exceeded 10 bytes", str(caught.exception))
+        self.assertEqual(self.signal_log.read_text(encoding="utf-8"), "sigint")
+
+    def test_non_utf8_output_raises(self) -> None:
+        harness = self.harness(FAKE_RAW_STDOUT="1")
+        with self.assertRaises(HarnessError) as caught:
+            harness.send("existing", "go").wait()
+        self.assertIn("not valid UTF-8", str(caught.exception))
+
+    def test_writer_helper_distinguishes_broken_pipe_and_other_os_error(self) -> None:
+        class Broken:
+            def write(self, _data: bytes) -> None:
+                raise BrokenPipeError()
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class Failing:
+            def write(self, _data: bytes) -> None:
+                raise OSError(errno.EIO, "io")
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        self.assertIsNone(_writer(Broken(), b"x"))
+        error = _writer(Failing(), b"x")
+        self.assertIsInstance(error, OSError)
+
+    def test_option_values_beginning_with_double_dash_are_encoded_inline(self) -> None:
+        harness = self.harness()
+        result = harness.send("--all", "go", name="--odd", shells=["--target"]).wait()
+        self.assertEqual(result.session, "--all")
+        self.assertEqual(result.outcome, Outcome.COMPLETED)
+        argv = self.calls()[0]["argv"]
+        self.assertEqual(option(argv, "--session"), "--all")
+        self.assertEqual(option(argv, "--name"), "--odd")
+        self.assertEqual(option(argv, "--shell"), "--target")
+        self.assertIn("--shell=--target", argv)
+
+    def test_more_invalid_options_fail_before_spawning(self) -> None:
+        harness = self.harness()
+        cases = [
+            lambda: harness.send(None, "go", profile=""),
+            lambda: harness.send(None, "go", model=7),
+            lambda: harness.send(None, "go", shells=[""]),
+            lambda: harness.send(None, "go", shells=["ok", 7]),
+            lambda: harness.send(7, "go"),
+            lambda: harness.status(""),
+            lambda: harness.status("new"),
+            lambda: harness.fork(None),
+            lambda: harness.archive(7),
+            lambda: harness.continue_turn("new"),
+            lambda: harness.send(None, "\ud800"),
+        ]
+        for call in cases:
+            with self.subTest(call=call):
+                with self.assertRaises(ValueError):
+                    call()
+        self.assertEqual(self.calls(), [])
 
 
 class MetadataTests(AdapterCase):
@@ -385,6 +546,40 @@ class MetadataTests(AdapterCase):
         RunResult("s", Outcome.COMPLETED, 0, "ok", None).raise_for_status()
         with self.assertRaises(HarnessError):
             RunResult("s", Outcome.FAILED, 1, "", "bad").raise_for_status()
+
+
+    def test_session_commands_put_positionals_after_double_dash(self) -> None:
+        harness = self.harness(FAKE_FORK="copy9999\n")
+        harness.archive("--all")
+        harness.delete("--all")
+        harness.restore("--all")
+        self.assertEqual(harness.fork("--all"), "copy9999")
+        calls = self.calls()
+        self.assertEqual(len(calls), 4)
+        for call in calls:
+            argv = call["argv"]
+            self.assertEqual(argv[-2:], ["--", "--all"])
+
+    def test_sessions_output_is_bounded(self) -> None:
+        harness = self.harness(FAKE_SESSIONS=self.brief("abc12345"))
+        with mock.patch("lever_harness.MAX_OUTPUT_BYTES", 20):
+            with self.assertRaises(HarnessError) as caught:
+                harness.sessions()
+        self.assertIn("sessions stdout exceeded 20 bytes", str(caught.exception))
+
+    def test_malformed_brief_fields_raise(self) -> None:
+        cases = [
+            json.dumps({"id": "a"}),
+            self.brief("a", archived="yes"),
+            self.brief("a", turns=True),
+            self.brief("a", ended=[]),
+            self.brief("a", ended={"outcome": 1}),
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                harness = self.harness(FAKE_SESSIONS=payload + "\n")
+                with self.assertRaises(HarnessError):
+                    harness.sessions()
 
 
 if __name__ == "__main__":
