@@ -317,7 +317,7 @@ pub static COMMANDS: &[Command] = &[
     ),
     named(
         "agent",
-        "turn a profile for agents off for this conversation, or on again",
+        "change sub-agents: model, effort, max running, or turn a profile off",
         Action::Switch("agent"),
         Argument::Held,
         &[(C, "alt+g a")],

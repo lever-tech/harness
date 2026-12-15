@@ -203,6 +203,9 @@ fn opening() -> Vec<Record> {
             model: None,
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         }),
     ]
 }
@@ -5618,13 +5621,14 @@ fn a_session_that_cannot_act_says_which_commands_are_inert() {
     let names = inert(&answer);
 
     for name in [
-        "stop", "warm", "withdraw", "compact", "timeline", "shell", "mcp", "agent", "before",
+        "stop", "warm", "withdraw", "compact", "timeline", "shell", "mcp", "before",
     ] {
         assert!(names.contains(&name), "{name} is not inert: {names:?}");
     }
 
-    // A command no fact speaks of is always offered.
-    for name in ["edit", "name", "new", "zoom", "recall"] {
+    // A command no fact speaks of is always offered; the sub-agent settings
+    // can always change, even with no agent profile held.
+    for name in ["edit", "name", "new", "zoom", "recall", "agent"] {
         assert!(!names.contains(&name), "{name} is inert: {names:?}");
     }
 }

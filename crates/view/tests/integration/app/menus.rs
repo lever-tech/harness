@@ -16,6 +16,9 @@ fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
         shell: None,
         switch: None,
         model: None,
+    agent_model: None,
+    agent_effort: None,
+    agent_max: None,
     })]
 }
 
@@ -650,6 +653,9 @@ fn change(key: u64, profile: Option<&str>, shell: Option<(&str, &str)>) -> Vec<I
         shell: shell.map(launch),
         switch: None,
         model: None,
+    agent_model: None,
+    agent_effort: None,
+    agent_max: None,
     })]
 }
 
@@ -715,6 +721,9 @@ fn model_change(key: u64, model: &str) -> Vec<Intent> {
         shell: None,
         switch: None,
         model: Some(model.to_owned()),
+    agent_model: None,
+    agent_effort: None,
+    agent_max: None,
     })]
 }
 
@@ -971,6 +980,9 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
                 on,
             })),
             model: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
         })]
     };
     let asked = |app: &mut App| {
@@ -1029,17 +1041,22 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
     assert!(press(&mut app, Key::new(Code::Esc)).is_empty());
     assert_eq!(app.focus(), Focus::Composer);
 
-    // With nothing held there is nothing to ask for: the command is not in
-    // the palette, so there is no row and no refusal either.
+    // The sub-agent settings are always offered; with nothing held the menu
+    // still opens on model, effort and max, and asks nothing of the owner.
     assert!(press(&mut app, Key::new(Code::Esc)).is_empty());
     press(&mut app, control('p'));
     kind(&mut app, "agent");
     assert!(
-        listed(&mut app).iter().all(|row| !row.starts_with("agent")),
+        listed(&mut app).iter().any(|row| row.starts_with("agent")),
         "{}",
         text(&mut app)
     );
     assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    let screen = text(&mut app);
+    assert!(screen.contains("model"), "{screen}");
+    assert!(screen.contains("effort"), "{screen}");
+    assert!(screen.contains("max"), "{screen}");
 }
 
 /// Whether the palette offers `name`, asked by the query that leaves only
@@ -1112,13 +1129,14 @@ fn a_command_that_cannot_act_is_not_offered() {
     // effort: each of these could only refuse or do nothing.
     for name in [
         "stop", "continue", "warm", "withdraw", "compact", "timeline", "context", "shell", "mcp",
-        "agent", "detach",
+        "detach",
     ] {
         assert!(!offered(&mut app, name), "{name} is offered");
     }
 
-    // What it can act on stays, so the palette is not simply empty.
-    for name in ["edit", "name", "recall", "new", "zoom"] {
+    // What it can act on stays, so the palette is not simply empty. The
+    // sub-agent settings can always change, even with no agent profile held.
+    for name in ["edit", "name", "recall", "new", "zoom", "agent"] {
         assert!(offered(&mut app, name), "{name} is not offered");
     }
 }
@@ -1160,7 +1178,7 @@ fn a_command_is_offered_once_the_session_states_what_it_acts_on() {
 }
 
 #[test]
-fn the_border_leaves_out_a_profile_or_an_effort_that_cannot_change() {
+fn the_border_leaves_out_an_effort_that_cannot_change() {
     let mut app = settled(Glance {
         profile: "p".into(),
         model: "m".into(),
@@ -1176,14 +1194,15 @@ fn the_border_leaves_out_a_profile_or_an_effort_that_cannot_change() {
         },
     );
 
-    // One profile and one effort are no change: neither part stands. The
-    // model still does.
+    // One effort is no change: it does not stand. The profile and model
+    // always stand, whatever the offers are.
     let line = border(&mut app);
-    assert!(!line.contains(" p "), "{line}");
+    assert!(line.contains(" p "), "{line}");
     assert!(!line.contains("high"), "{line}");
     assert!(line.contains(" m "), "{line}");
 
-    // Another of each, and both stand again.
+    // Another effort, and it stands again. The profile still stands for the
+    // whole time: the bar names both the profile and the model.
     profiles(&mut app, vec![Offer::named("p"), Offer::named("work")]);
     states(
         &mut app,
@@ -1386,6 +1405,7 @@ fn stats_rows_are_short_enough_to_keep_their_aside() {
         completion_tokens: 109_750_000,
         cache_hit_pct: 98.4,
         estimated_cost: Some("$160.72".into()),
+        estimated_usd: 160.72,
         estimated: 104_255,
         unknown: 7_432,
         ttft_p50_ms: Some(1_664),
@@ -1420,13 +1440,15 @@ fn stats_rows_are_short_enough_to_keep_their_aside() {
     assert!(attempts.contains("108.8K"), "{attempts}");
     assert!(attempts.contains("106,041 requests"), "{attempts}");
     assert!(!attempts.contains("108844"), "{attempts}");
-    // A price says which class it is in: nobody gave one here, so the money
-    // is the estimate, named as one, with what is known of the rest beside
-    // it. No `≥` stands in for a total that is not one.
+    // The exact sum and the local estimate are one total; the aside says how
+    // much of it was priced locally. No `≥` stands in for a total that is
+    // not one, and no mark says the sum is less whole than it is.
     let cost = row("cost");
-    assert!(cost.contains("est. $160.72"), "{cost}");
-    assert!(cost.contains("104.3K est"), "{cost}");
+    assert!(cost.contains("$160.72"), "{cost}");
+    assert!(cost.contains("104.3K local"), "{cost}");
     assert!(cost.contains("7.4K unknown"), "{cost}");
+    assert!(!cost.contains("est."), "{cost}");
+    assert!(!cost.contains('~'), "{cost}");
     assert!(!text(&mut app).contains('≥'), "{}", text(&mut app));
     // A latency is seconds, not milliseconds.
     assert!(row("latency").contains("1.66s"), "{:?}", row("latency"));
@@ -1479,10 +1501,12 @@ fn a_provider_the_file_no_longer_names_is_a_row_and_a_saving_says_its_class() {
     let billing = row("billing");
     assert!(billing.contains("3 attempts"), "{billing}");
     assert!(billing.contains("provider not in the file"), "{billing}");
-    // A saving nobody priced against is said to be an estimate, and is never
-    // added to the one beside it.
+    // An exact saving and one priced locally add to one total, with no mark
+    // beside it saying which part was guessed.
     let cache = row("cache");
-    assert!(cache.contains("$1.00 · est. $0.50"), "{cache}");
+    assert!(cache.contains("$1.50 saved"), "{cache}");
+    assert!(!cache.contains("est."), "{cache}");
+    assert!(!cache.contains('~'), "{cache}");
 }
 
 #[test]
@@ -1704,6 +1728,9 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
                 on: true,
             },
         ],
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
         compact: true,
     };
 

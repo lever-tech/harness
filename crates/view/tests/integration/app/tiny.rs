@@ -329,13 +329,14 @@ fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
         ]
     );
 
-    // First message arrives: the banner is NOT replaced; it stays above a blank gap.
+    // First message arrives: the banner is NOT replaced; it stays above a
+    // blank gap, and the short conversation sits at the bottom of the screen.
     app.handle(recorded(0, started(1)), 0);
     app.handle(recorded(1, user("hello there")), 0);
     let after_first = rows(&mut app, 80, 12);
     assert_eq!(after_first[1], "      ▄█    ▄█  lever harness v1");
     assert_eq!(after_first[3], "  ▄█████▄█████  no mcp");
-    assert_eq!(after_first[5], "hello there");
+    assert_eq!(after_first[8], "hello there");
 
     // Conversation grows past the viewport: the banner scrolls off the top.
     let mut seq = 2;
@@ -411,12 +412,11 @@ fn feedback_is_cut_on_the_border_and_the_phase_takes_its_side_back() {
     status(&mut app, Phase::Thinking, None);
     app.handle(Occurrence::Down(Down::Failed { tag: 99, error }), 0);
 
-    // A notice takes the left of the border, before the name, for its three
-    // seconds, and one too long for the room ends in a mark. It costs the
-    // history no row, and the space that keeps the rule off its first word
-    // costs it a column.
+    // A notice replaces everything on the right of the border for its three
+    // seconds. At this width it leaves no room for a rule or the name, and
+    // one too long for the row ends in a mark. It costs the history no row.
     let lines = rows(&mut app, 20, 9);
-    assert_eq!(lines[7], "─ cannot do th… root", "{lines:?}");
+    assert_eq!(lines[7], " cannot do that her…", "{lines:?}");
 
     // The phase is the word alone: the frames are the transcript's. A space
     // keeps the rule that fills the row off it.
@@ -638,7 +638,7 @@ fn the_default_border_says_the_effort_the_profile_chose() {
 
     let border = rows(&mut app, 50, 6)[4].clone();
     assert!(
-        border.starts_with("─ m max ") && border.ends_with(" root ─"),
+        border.starts_with("─ fake m max ") && border.ends_with(" root ─"),
         "{border}"
     );
 
@@ -647,7 +647,7 @@ fn the_default_border_says_the_effort_the_profile_chose() {
 
     let border = rows(&mut app, 50, 6)[4].clone();
     assert!(
-        border.starts_with("─ m ") && border.ends_with(" root ─"),
+        border.starts_with("─ fake m ") && border.ends_with(" root ─"),
         "{border}"
     );
     assert!(!border.contains(" max"), "{border}");
@@ -669,7 +669,7 @@ fn the_default_border_says_the_effort_the_profile_chose() {
 
     let border = rows(&mut app, 50, 6)[4].clone();
     assert!(
-        border.starts_with("─ m $1.50 ") && border.ends_with(" root ─"),
+        border.starts_with("─ fake m $1.50 ") && border.ends_with(" root ─"),
         "{border}"
     );
 }
@@ -737,7 +737,7 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
         .iter()
         .position(|line| line.contains("hello there"))
         .unwrap();
-    assert_eq!(said, 5, "{screen:#?}");
+    assert_eq!(said, 14, "{screen:#?}");
 
     app.handle(
         Occurrence::Mouse {

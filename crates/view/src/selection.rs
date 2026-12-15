@@ -225,9 +225,11 @@ impl Frame<'_> {
                 }
             }
             Scope::Layout => {
-                let top = self.outline.top();
                 for (index, row) in self.outline.rows().iter().enumerate() {
-                    let at = index.checked_sub(top).filter(|at| *at < self.history);
+                    let at = self
+                        .outline
+                        .screen_row(index)
+                        .filter(|at| *at < self.history);
 
                     rows.push(Row {
                         band: band(row.key, row.part),

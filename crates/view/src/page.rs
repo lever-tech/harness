@@ -290,6 +290,9 @@ struct Fresh {
     reasoning: u64,
     text: u64,
     calls: u64,
+    /// How long the reasoning arriving now has taken, where it is being timed:
+    /// its time is part of its lines and changes with the clock.
+    thought: Option<u64>,
 }
 
 /// The blocks of everything `mirror` holds, as `zoom` folds them. What is
@@ -307,13 +310,25 @@ pub fn blocks_at(mirror: &Mirror, zoom: Zoom, now_ms: u64, shown: &Shown) -> Vec
     let mut calls = DefaultHasher::new();
     stream.calls.hash(&mut calls);
 
+    let thinking = thought_active(mirror);
+    let thought = thinking
+        .then(|| {
+            let status = mirror.status.as_ref()?;
+            Some(
+                status
+                    .phase_elapsed_ms
+                    .saturating_add(now_ms.saturating_sub(mirror.status_ms())),
+            )
+        })
+        .flatten();
     let fresh = Fresh {
         running: actions_active(mirror),
-        thinking: thought_active(mirror),
+        thinking,
         frame: motion::frame(now_ms),
         reasoning: shown.reasoning as u64,
         text: shown.text as u64,
         calls: calls.finish(),
+        thought,
     };
     let mut blocks = Vec::new();
 
@@ -624,11 +639,14 @@ fn arrival(arriving: Arriving, depth: usize, zoom: Zoom, fresh: &Fresh) -> Block
             Shape::Leaf {
                 open: zoom == Zoom::All,
             },
-            mark(fresh.reasoning, fresh.frame, fresh.thinking),
+            mark(fresh.reasoning, fresh.frame, fresh.thinking, fresh.thought),
         ),
         // Its text stands as a message of its own, with nothing to fold.
         Arriving::Text => (Shape::Plain, fresh.text),
-        Arriving::Call => (Shape::Plain, mark(fresh.calls, fresh.frame, fresh.running)),
+        Arriving::Call => (
+            Shape::Plain,
+            mark(fresh.calls, fresh.frame, fresh.running, None),
+        ),
     };
 
     Block {
@@ -640,13 +658,14 @@ fn arrival(arriving: Arriving, depth: usize, zoom: Zoom, fresh: &Fresh) -> Block
 }
 
 /// A stamp that moves as what is arriving grows, changes active state, or turns.
-fn mark(size: u64, frame: u64, active: bool) -> u64 {
+fn mark(size: u64, frame: u64, active: bool, time: Option<u64>) -> u64 {
     let mut revision = DefaultHasher::new();
     (size, active).hash(&mut revision);
 
     if active {
         frame.hash(&mut revision);
     }
+    time.hash(&mut revision);
     revision.finish()
 }
 

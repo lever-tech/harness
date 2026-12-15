@@ -524,6 +524,9 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         shell: None,
         switch: None,
         model: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
     });
     stage.take(Up::Set {
         tag: 11,
@@ -534,6 +537,9 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         shell: None,
         switch: None,
         model: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
     });
     let inputs: Vec<_> = stage.registry.host().mail[&session]
         .try_iter()
@@ -587,6 +593,9 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         }),
         switch: Some(Box::new(off.clone())),
         model: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
     };
     stage.take(moved(12, &["/srv"]));
     stage.take(moved(13, &["a\0b"]));

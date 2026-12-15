@@ -7,7 +7,12 @@ use std::collections::BTreeMap;
 
 use super::{CHOICES_MOST, Connection, Coordinator, notice::Severity};
 use crate::state::Ask;
-use lh_core::{conversation::PROMPT_LIMIT, model::Effort, record::Switch, text::prefix};
+use lh_core::{
+    conversation::PROMPT_LIMIT,
+    model::Effort,
+    record::{AGENT_MAX_LIMIT, Switch},
+    text::prefix,
+};
 use lh_session::{
     history::Timeline,
     protocol::{Offer, Recalled, Up},
@@ -342,6 +347,150 @@ impl Coordinator {
                 self.tell(GOING_BACK);
             }
 
+            (Action::Switch("agent"), None) => {
+                let (model, effort, max) = {
+                    let runtime = &self.current_mirror().runtime;
+                    (
+                        runtime
+                            .agent_model
+                            .clone()
+                            .unwrap_or_else(|| "profile's own".into()),
+                        runtime
+                            .agent_effort
+                            .map(|effort| effort.label().to_owned())
+                            .unwrap_or_else(|| "profile's own".into()),
+                        runtime
+                            .agent_max
+                            .unwrap_or_else(|| runtime.agent_max_default.unwrap_or(32)),
+                    )
+                };
+                let mut choices = vec![
+                    (format!("model · {model}"), "model".to_owned()),
+                    (format!("effort · {effort}"), "effort".to_owned()),
+                    (format!("max · {max}"), "max".to_owned()),
+                ];
+                let mirror = self.current_mirror();
+                if let Some(held) = glance.held.get("agent") {
+                    for name in held {
+                        let (_, now) = lh_view::switch_state(mirror, "agent", name);
+                        choices.push((format!("{name} · {now}"), format!("toggle {name}")));
+                    }
+                }
+                self.ask(command, None, choices);
+            }
+            (Action::Switch("agent"), Some(arg)) => {
+                if arg == "model" {
+                    self.asking = self.models().map(|tag| (tag, command));
+                } else if arg == "effort" {
+                    let (now, pending) = {
+                        let runtime = &self.current_mirror().runtime;
+                        (
+                            runtime.agent_effort,
+                            runtime
+                                .pending
+                                .agent_effort
+                                .filter(|pending| *pending != runtime.agent_effort),
+                        )
+                    };
+                    let aside = |choice: Option<Effort>| {
+                        if choice == now {
+                            "now"
+                        } else if pending == Some(choice) {
+                            "next"
+                        } else {
+                            ""
+                        }
+                    };
+                    let mut choices = vec![(
+                        format!("profile's own{}", aside(None))
+                            .trim_end()
+                            .to_owned(),
+                        "effort ".to_owned(),
+                    )];
+                    for effort in Effort::ALL {
+                        let label = match aside(Some(effort)) {
+                            "" => effort.label().to_owned(),
+                            now => format!("{} · {now}", effort.label()),
+                        };
+                        choices.push((label, format!("effort {}", effort.label())));
+                    }
+                    self.ask(command, None, choices);
+                } else if arg == "max" {
+                    self.ask(
+                        command,
+                        Some("max ".to_owned()),
+                        vec![("profile's own".to_owned(), "max ".to_owned())],
+                    );
+                    if let Some(ask) = self.ask.as_mut() {
+                        ask.hint = Some("1 to 1024; empty for the profile's own");
+                    }
+                } else if let Some(rest) = arg.strip_prefix("model ") {
+                    let change = Change {
+                        agent_model: Some(rest.trim().to_owned()),
+                        ..Change::default()
+                    };
+                    self.set(session, change);
+                } else if let Some(rest) = arg.strip_prefix("effort ") {
+                    let rest = rest.trim();
+                    let effort = if rest.is_empty() || rest == "profile" {
+                        Some(None)
+                    } else if let Some(effort) = Effort::parse(rest) {
+                        Some(Some(effort))
+                    } else {
+                        self.tell_problem(format!("there is no effort {rest}"));
+                        None
+                    };
+                    if let Some(effort) = effort {
+                        let change = Change {
+                            agent_effort: Some(effort),
+                            ..Change::default()
+                        };
+                        self.set(session, change);
+                    }
+                } else if let Some(rest) = arg.strip_prefix("max ") {
+                    let rest = rest.trim();
+                    let max = if rest.is_empty() {
+                        Some(None)
+                    } else {
+                        match rest.parse::<u32>() {
+                            Ok(max) if (1..=AGENT_MAX_LIMIT).contains(&max) => Some(Some(max)),
+                            _ => {
+                                self.tell_problem(format!(
+                                    "not set: max must be 1 to {AGENT_MAX_LIMIT}, or empty for the profile's own"
+                                ));
+                                None
+                            }
+                        }
+                    };
+                    if let Some(max) = max {
+                        let change = Change {
+                            agent_max: Some(max),
+                            ..Change::default()
+                        };
+                        self.set(session, change);
+                    }
+                } else if let Some(name) = arg.strip_prefix("toggle ") {
+                    self.toggle_switch(session, "agent", name.to_owned());
+                } else if let Ok(max) = arg.trim().parse::<u32>()
+                    && (1..=AGENT_MAX_LIMIT).contains(&max)
+                {
+                    let change = Change {
+                        agent_max: Some(Some(max)),
+                        ..Change::default()
+                    };
+                    self.set(session, change);
+                } else if arg.trim().is_empty() {
+                    self.tell_problem(format!(
+                        "not set: max must be 1 to {AGENT_MAX_LIMIT}, or empty for the profile's own"
+                    ));
+                } else {
+                    let change = Change {
+                        agent_model: Some(arg.trim().to_owned()),
+                        ..Change::default()
+                    };
+                    self.set(session, change);
+                }
+            }
             (Action::Switch(tool), None) => {
                 let mirror = self.current_mirror();
                 let held = glance
@@ -357,17 +506,7 @@ impl Coordinator {
                 self.ask(command, None, held);
             }
             (Action::Switch(tool), Some(name)) => {
-                let (effective_on, _) = lh_view::switch_state(self.current_mirror(), tool, &name);
-                let switch = Switch {
-                    tool: tool.into(),
-                    name,
-                    on: !effective_on,
-                };
-                let change = Change {
-                    switch: Some(switch),
-                    ..Change::default()
-                };
-                self.set(session, change);
+                self.toggle_switch(session, tool, name);
             }
 
             (Action::Shell, None) => self.ask_shell(command),
@@ -627,6 +766,21 @@ impl Coordinator {
         let choices = choices.map(|(at, prompt)| (recalled_row(prompt), at.to_string()));
         self.ask(command, None, choices.collect());
         self.recall = prompts;
+    }
+
+    /// Turns `name` of `tool` the other way for `session`.
+    fn toggle_switch(&mut self, session: String, tool: &str, name: String) {
+        let (effective_on, _) = lh_view::switch_state(self.current_mirror(), tool, &name);
+        let switch = Switch {
+            tool: tool.into(),
+            name,
+            on: !effective_on,
+        };
+        let change = Change {
+            switch: Some(switch),
+            ..Change::default()
+        };
+        self.set(session, change);
     }
 
     /// Changes what `session` is set to, and says where a change has to wait

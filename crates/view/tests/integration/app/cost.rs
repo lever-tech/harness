@@ -227,7 +227,7 @@ fn the_cost_is_said_once_a_response_had_a_price() {
 }
 
 #[test]
-fn an_estimate_stands_beside_the_exact_sum_and_says_so() {
+fn an_estimate_and_the_exact_sum_are_one_total_without_a_mark() {
     let mut app = app();
     let guessed = Brief {
         usage: UsageTotal {
@@ -239,10 +239,12 @@ fn an_estimate_stands_beside_the_exact_sum_and_says_so() {
     };
     known(&mut app, vec![paid("root", 0.25), guessed], 0);
 
-    // The provider's own sum first, and the estimate never folded into it
-    // without the word that it is one.
+    // The exact sum and the local estimate add to one total, with no mark
+    // beside it saying which part was guessed.
     let line = border(&mut app, 100);
-    assert!(line.contains(" ~$0.67 "), "{line}");
+    assert!(line.contains(" $0.67 "), "{line}");
+    assert!(!line.contains('~'), "{line}");
+    assert!(!line.contains("est."), "{line}");
 }
 
 #[test]

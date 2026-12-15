@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 # The log format this auditor reads: `VERSION` in
 # `crates/session/src/record.rs`, which a format change bumps.
-VERSION = 34
+VERSION = 35
 
 # Every record a v30 log may hold, as `Record` names them. One of another type
 # is no record this auditor knows, and is counted rather than read.

@@ -74,7 +74,12 @@ fn the_session_on_screen_is_deleted_after_a_confirmation() {
     assert!(screen.contains("root removed from the list"), "{screen}");
     assert!(!screen.contains("files are gone"), "{screen}");
     assert!(!screen.contains("lh restore"), "{screen}");
-    assert!(screen.contains("other"), "{screen}");
+
+    // The notice replaces everything on the right of the border while it
+    // stands, so the session it switched to comes back when it has gone.
+    let later = app.screen(3_000);
+    let later: String = later.lines.iter().map(Line::text).collect::<Vec<_>>().join("\n");
+    assert!(later.contains("other"), "{later}");
 
     // This client's own delete, answered under its own tag, is done.
     app.handle(

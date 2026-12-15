@@ -35,6 +35,12 @@ pub struct Change {
     /// A model of the owner's configuration by name, or the empty string for
     /// the profile's own.
     pub model: Option<String>,
+    /// The sub-agents' model override, by name; empty for the profile's own.
+    pub agent_model: Option<String>,
+    /// The sub-agents' effort override; `Some(None)` clears it.
+    pub agent_effort: Option<Option<Effort>>,
+    /// The sub-agents' running cap override; `Some(None)` clears it.
+    pub agent_max: Option<Option<u32>>,
     /// One of the session's shells, and the words it runs with from now on.
     pub shell: Option<Launch>,
     pub switch: Option<Switch>,
@@ -48,6 +54,9 @@ impl Change {
         self.effort.is_some()
             || self.profile.is_some()
             || self.model.is_some()
+            || self.agent_model.is_some()
+            || self.agent_effort.is_some()
+            || self.agent_max.is_some()
             || self.shell.is_some()
             || self.switch.is_some()
     }
@@ -63,6 +72,9 @@ impl Change {
             shell: self.shell,
             switch: self.switch.map(Box::new),
             model: self.model,
+            agent_model: self.agent_model,
+            agent_effort: self.agent_effort,
+            agent_max: self.agent_max,
         }
     }
 }

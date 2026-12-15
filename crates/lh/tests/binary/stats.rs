@@ -335,7 +335,7 @@ fn each_price_is_said_in_the_class_it_came_in() {
     // provider is one of those: it says it charges by the token and then
     // charges nothing, which is not a price anyone can add up.
     assert!(
-        page.contains("cost $10.24 reported · est. $0.01 · 2 unknown"),
+        page.contains("cost $10.25 · 2 unknown"),
         "{out}"
     );
     // A plan is counted in tokens and never in dollars. The reported sum is
@@ -346,7 +346,8 @@ fn each_price_is_said_in_the_class_it_came_in() {
         "{out}"
     );
     assert!(page.contains("$9.99"), "{out}");
-    assert!(!page.contains("$10.25"), "{out}");
+    assert!(!page.contains("est."), "{out}");
+    assert!(!out.contains('~'), "{out}");
     // The endpoint the file no longer names is said, rather than silently
     // read as a metered one.
     assert!(
@@ -563,5 +564,10 @@ fn a_narrow_page_breaks_its_rows_rather_than_its_columns() {
     for line in out.lines() {
         assert!(line.chars().count() <= 40, "{line:?} in\n{out}");
     }
-    assert!(out.lines().any(|line| line.starts_with("mod…")), "{out}");
+    let row = out
+        .lines()
+        .find(|line| line.contains("$9.99"))
+        .expect("the model row is on the page");
+    assert!(row.starts_with("some-…"), "{out}");
+    assert!(!row.contains("some-model"), "{out}");
 }

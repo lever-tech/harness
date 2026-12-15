@@ -118,6 +118,8 @@ fn a_press_on_a_head_folds_a_call_and_its_group_independently() {
     assert!(text(&mut app).contains("▾ shell"));
     assert!(text(&mut app).contains("▾ 2 calls") || text(&mut app).contains("├"));
 
+    // The opened call moved the short list down, so find its head again.
+    let call = head(&mut app, "shell");
     press_head(&mut app, call, 1_000);
     assert!(!text(&mut app).contains("ok"));
 
@@ -128,6 +130,7 @@ fn a_press_on_a_head_folds_a_call_and_its_group_independently() {
     assert!(text(&mut app).contains("▸ 2 calls"));
     assert!(!text(&mut app).contains("shell"));
 
+    let group = head(&mut app, "2 calls");
     press_head(&mut app, group, 3_000);
     assert!(text(&mut app).contains("▾ 2 calls"));
     assert!(text(&mut app).contains("shell"));

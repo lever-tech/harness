@@ -372,6 +372,9 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
             shell: None,
             switch: None,
             model: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
         })]
     );
 }

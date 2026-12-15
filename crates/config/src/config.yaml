@@ -74,10 +74,10 @@ profiles:
 #   profiles: {base: &base {model: models/claude, rules: [instructions.md], policy: {shell: {'rm .*': ask}}}, claude: {<<: *base}}
 # What the status bar under the draft says, each side in its order. The
 # session's name stands at the right end, after the right's parts and the
-# answers: phase, model, effort, profile, context, cost, agents, asks,
+# answers: phase, profile, model, effort, context, cost, agents, asks,
 # running, plan, cache, zoom. A part with nothing to say is left out.
 status:
-  left: [phase, model, effort, context, cost, agents]
+  left: [phase, profile, model, effort, context, cost, agents]
   right: [asks, running, plan]
 # How the terminal client looks: a look per role. A look is a color, or
 # {fg, bg, bold, dim, italic, underline, reverse}; a color is `default`, a

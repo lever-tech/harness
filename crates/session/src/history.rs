@@ -105,10 +105,50 @@ macro_rules! held {
     };
 }
 
-held!(
-    /// A `message` record's message.
-    Said, Message, Record::Message { message, .. } => message
-);
+/// A `message` record's message, and how long the thought it carries took
+/// where the attempt that wrote it measured one.
+#[derive(Clone)]
+pub struct Said {
+    record: Arc<Record>,
+    thought_ms: Option<u64>,
+}
+
+impl Said {
+    fn get(record: &Record) -> Option<&Message> {
+        match record {
+            Record::Message { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+
+    fn of(record: &Arc<Record>) -> Option<Self> {
+        Self::get(record).map(|_| Self {
+            record: record.clone(),
+            thought_ms: None,
+        })
+    }
+
+    /// The same message, recording how long its reasoning took.
+    fn thinking(mut self, ms: u64) -> Self {
+        self.thought_ms = Some(ms);
+        self
+    }
+
+    /// How long the reasoning of this message took, where an attempt measured
+    /// it: from its first output to the first answer, or to its end where it
+    /// never answered.
+    pub fn thought_ms(&self) -> Option<u64> {
+        self.thought_ms
+    }
+}
+
+impl Deref for Said {
+    type Target = Message;
+
+    fn deref(&self) -> &Message {
+        Self::get(&self.record).expect("checked when it was made")
+    }
+}
 /// An attempt with no visible reply, plus whether a later attempt of the
 /// same model call actually followed it (a scheduled retry alone is not enough).
 #[derive(Clone)]
@@ -720,6 +760,23 @@ impl Edited {
     }
 }
 
+/// How long a successful reply's reasoning took, where it was timed: from
+/// the first output to the first answer, or to the last output where the
+/// reply never answered apart from its reasoning.
+fn thought_duration(attempt: &Attempt) -> Option<u64> {
+    if attempt.error.is_some() || attempt.purpose != Purpose::Reply {
+        return None;
+    }
+
+    let [first, last] = attempt.output_ms?;
+    let end = match attempt.answer_ms {
+        Some([first_answer, _]) => first_answer,
+        None => last,
+    };
+
+    Some(end.saturating_sub(first))
+}
+
 pub struct History {
     first: Seq,
     next: Seq,
@@ -739,6 +796,9 @@ pub struct History {
     last_withheld: Option<Id>,
     /// Success is not visibly empty until another attempt or Done confirms it.
     unreplied: Option<(Seq, Arc<Record>)>,
+    /// How long the successful attempt still waiting for its message thought:
+    /// taken by the message that carries its reasoning.
+    thought_ms: Option<u64>,
     /// Where the conversation can be taken back to.
     timeline: Timeline,
 }
@@ -758,6 +818,7 @@ impl History {
             last_attempt: None,
             last_withheld: None,
             unreplied: None,
+            thought_ms: None,
             timeline: Timeline::new(first),
         }
     }
@@ -814,6 +875,7 @@ impl History {
             self.last_attempt = None;
             self.last_withheld = None;
             self.unreplied = None;
+            self.thought_ms = None;
             self.nodes.push(Node {
                 id: Id {
                     seq,
@@ -896,6 +958,7 @@ impl History {
 
                 self.flush_unreplied();
                 self.last_attempt = None;
+                self.thought_ms = None;
 
                 let ended = match self.turn() {
                     Some((turn, children)) => {
@@ -952,6 +1015,7 @@ impl History {
     }
 
     fn message(&mut self, seq: Seq, record: &Arc<Record>, message: &Message) {
+        let thought_ms = self.thought_ms.take();
         let Some(said) = Said::of(record) else {
             return;
         };
@@ -990,7 +1054,11 @@ impl History {
                 if some(&message.reasoning)
                     && let Some(work) = self.work(id(Part::Thought))
                 {
-                    work.push(leaf(Part::Thought, Kind::Thought(said.clone())));
+                    let thought = match thought_ms {
+                        Some(ms) => said.clone().thinking(ms),
+                        None => said.clone(),
+                    };
+                    work.push(leaf(Part::Thought, Kind::Thought(thought)));
                 }
 
                 if some(&message.content)
@@ -1027,6 +1095,8 @@ impl History {
     }
 
     fn attempt(&mut self, seq: Seq, record: &Arc<Record>, attempt: &Attempt) {
+        self.thought_ms = thought_duration(attempt);
+
         // The attempt that answered a withholding is what says whether the
         // files were the cause of the refusal before it.
         if let Some(id) = self.last_withheld.take()
@@ -1142,9 +1212,13 @@ impl History {
             children: Vec::new(),
         };
 
-        match self.turn() {
-            Some((_, children)) => children.push(node),
-            None => self.nodes.push(node),
+        // A compaction belongs to the work it interrupts, beside the calls
+        // and thoughts of that stretch: it is an item of the list, never a
+        // list of its own.
+        if let Some(work) = self.work(id) {
+            work.push(node);
+        } else {
+            self.nodes.push(node);
         }
         self.unmeasured = Some(id);
     }
@@ -1152,6 +1226,7 @@ impl History {
     /// The conversation goes back to record `to`: the tree keeps what stands
     /// before it, and the timeline says where the branch that was left ended.
     fn rewind(&mut self, seq: Seq, to: Seq) {
+        self.thought_ms = None;
         self.timeline.rewound(seq, to);
         self.cut(to);
         self.last_withheld = None;

@@ -234,7 +234,11 @@ impl<'a> Lines<'a> {
     /// (a prompt, an answer, a note) says nothing here.
     pub fn statement(&self, key: &Key) -> String {
         let text = match key {
-            Key::Thinking => title(self.thinking_label(), &self.mirror.stream.reasoning),
+            Key::Thinking => thought_title(
+                self.thinking_label(),
+                &self.mirror.stream.reasoning,
+                self.live_thought_ms(),
+            ),
             Key::Calling => calling(&self.mirror.stream.calls),
             Key::Saying => String::new(),
             Key::Queued(id) => self
@@ -319,7 +323,11 @@ impl<'a> Lines<'a> {
     /// The node's one row, where its words are not its own.
     fn statement_of(&self, entry: &index::Entry<'_>) -> String {
         match &entry.node.kind {
-            Kind::Thought(said) => title("thought", said.reasoning.as_deref().unwrap_or_default()),
+            Kind::Thought(said) => thought_title(
+                "thought",
+                said.reasoning.as_deref().unwrap_or_default(),
+                said.thought_ms(),
+            ),
             Kind::Call(called) => calls::statement(called),
             Kind::Failure(tried) => failure(tried, entry.retried),
             Kind::Edit(edited) => format::edit(edited),
@@ -360,6 +368,56 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// How long the reasoning arriving now has taken, where its phase is
+    /// thinking and the owner's snapshot has a time to count on from.
+    fn live_thought_ms(&self) -> Option<u64> {
+        self.live_thought_ms_at(self.now_ms)
+    }
+
+    /// The same at `now_ms`.
+    fn live_thought_ms_at(&self, now_ms: u64) -> Option<u64> {
+        if !thought_active(self.mirror) {
+            return None;
+        }
+
+        let status = self.mirror.status.as_ref()?;
+        let elapsed = status
+            .phase_elapsed_ms
+            .saturating_add(now_ms.saturating_sub(self.mirror.status_ms()));
+
+        Some(elapsed)
+    }
+
+    /// When the time shown on the live thought next reads differently, or
+    /// where its clock can name no later time. The formatter writes whole
+    /// seconds as `1s` and a tenth after them as `1.0s`, so the turn of a
+    /// second changes at the next millisecond as well as at each tenth.
+    fn thought_time_due(&self) -> Option<u64> {
+        let elapsed = self.live_thought_ms_at(self.now_ms)?;
+        let wait = if elapsed < 100 {
+            100 - elapsed
+        } else if elapsed < 60_000 {
+            let rem = elapsed % 1000;
+            if rem == 0 {
+                1
+            } else {
+                let within = elapsed % 100;
+                if within == 0 {
+                    100
+                } else {
+                    100 - within
+                }
+            }
+        } else if elapsed % 1000 == 0 {
+            1000
+        } else {
+            1000 - elapsed % 1000
+        };
+        let now = self.now_ms.checked_add(wait)?;
+
+        (self.live_thought_ms_at(now) != Some(elapsed)).then_some(now)
+    }
+
     /// The turn a footer ends, where `id` names one.
     fn turn(&self, id: &Id) -> Option<&Turn> {
         match &self.nodes.get(id)?.node.kind {
@@ -395,7 +453,12 @@ impl<'a> Lines<'a> {
                 ),
                 None => Vec::new(),
             },
-            Key::Thinking => row_of(&self.thinking(), width, &mut next),
+            Key::Thinking => timed_row(
+                self.thinking(),
+                measured_time(self.live_thought_ms()),
+                width,
+                &mut next,
+            ),
             Key::Calling => {
                 let line = Line::new(Style::Muted, &calling(&self.mirror.stream.calls)).clip(width);
                 vec![line.own(format::take(&mut next))]
@@ -446,8 +509,13 @@ impl<'a> Lines<'a> {
         }
 
         let cells = columns(&self.thinking());
+        let slot = time_slot(measured_time(self.live_thought_ms()).as_deref());
+        let width = match key {
+            Key::Thinking => timed_room(room, slot),
+            _ => room,
+        };
 
-        (cells < room).then_some(cells)
+        (cells < width).then_some(cells)
     }
 
     /// Where the mark of work still going stands on `key`'s row: held at the
@@ -570,6 +638,7 @@ impl<'a> Lines<'a> {
             Kind::Thought(said) => thought(
                 "thought",
                 trimmed(said.reasoning.as_deref().unwrap_or_default()),
+                said.thought_ms(),
                 width,
                 next,
             ),
@@ -679,16 +748,92 @@ fn bounded(text: &str) -> String {
     Line::new(Style::Muted, first).clip(STATEMENT_MOST).text()
 }
 
-/// A disclosure says what it is and shows one line of the work itself.
-fn thought(label: &str, text: &str, width: usize, next: &mut u32) -> Vec<Line> {
-    row_of(&title(label, text), width, next)
+/// A time that measured nothing worth showing: an instant appears as no time
+/// at all, with only its reserved column left behind.
+fn measured_time(ms: Option<u64>) -> Option<String> {
+    ms.filter(|ms| *ms >= 100)
+        .map(|ms| format::duration(ms, false))
 }
 
-/// One row of a block's own words, clipped to the width the surface gives it.
-fn row_of(text: &str, width: usize, next: &mut u32) -> Vec<Line> {
-    let line = Line::new(Style::Muted, text).clip(width);
+/// What a thought says in one row, with its time when one was measured.
+fn thought_title(label: &str, text: &str, ms: Option<u64>) -> String {
+    let title = title(label, text);
 
-    vec![line.own(format::take(next))]
+    match measured_time(ms) {
+        Some(time) => format!("{title} · {time}"),
+        None => title,
+    }
+}
+
+/// A disclosure says what it is and shows one line of the work itself.
+fn thought(
+    label: &str,
+    text: &str,
+    ms: Option<u64>,
+    width: usize,
+    next: &mut u32,
+) -> Vec<Line> {
+    timed_row(title(label, text), measured_time(ms), width, next)
+}
+
+
+/// The columns a time needs: the reserved slot at the least, wider where
+/// the measured time itself needs it.
+fn time_slot(time: Option<&str>) -> usize {
+    time.map_or(calls::TIME_SLOT, |time| {
+        columns(time).max(calls::TIME_SLOT)
+    })
+}
+
+/// The room the words of a thought leave its time column, as a call's leave
+/// its facts: at most half the row for the time, and the rest for the words.
+fn timed_room(width: usize, time_width: usize) -> usize {
+    if width < 6 {
+        return width;
+    }
+
+    width.saturating_sub((width / 2).min(time_width) + 1)
+}
+
+/// A row's words clipped to leave its time column, and the right-hand part
+/// holding the time when one was measured. The time column is reserved even
+/// where no time was measured, so an instant is no reason to widen the words.
+fn timed_parts(text: String, time: Option<String>, width: usize) -> (Line, Line) {
+    let slot = time_slot(time.as_deref());
+    let words = Line::new(Style::Muted, &text).clip(timed_room(width, slot));
+    let Some(time) = time else {
+        return (words, Line::default());
+    };
+
+    let time = format!("{time:>slot$}");
+    let used = columns(&words.text());
+    let remaining = width.saturating_sub(used);
+    let tail = if used == 0 {
+        Line::new(Style::Muted, &time).clip(width)
+    } else if slot < remaining {
+        Line::new(Style::Muted, &" ".repeat(remaining - slot)).and(Style::Muted, time)
+    } else if remaining >= 2 {
+        let fact = Line::new(Style::Muted, &time).clip(remaining - 1);
+
+        match fact.spans.is_empty() {
+            true => Line::default(),
+            false => Line::new(Style::Muted, " ").and(Style::Muted, fact.text()),
+        }
+    } else {
+        Line::default()
+    };
+
+    (words, tail)
+}
+
+/// One row of words with its measured time right-aligned, in the same column
+/// a call's time takes.
+fn timed_row(text: String, time: Option<String>, width: usize, next: &mut u32) -> Vec<Line> {
+    let (mut words, tail) = timed_parts(text, time, width);
+
+    words.spans.extend(tail.spans);
+
+    vec![words.own(format::take(next))]
 }
 
 /// Streamed tool call names, or `call` alone before any name arrives.
@@ -753,6 +898,21 @@ impl Content<Key> for Lines<'_> {
     /// A block's visible text, clipped or wrapped to the outline's content
     /// width, with the mark of work still going where the block shows it.
     fn head(&self, key: &Key, width: usize, mover: bool) -> Vec<Line> {
+        if *key == Key::Thinking {
+            let time = measured_time(self.live_thought_ms());
+            let (mut words, tail) = timed_parts(self.thinking(), time, width);
+
+            if mover
+                && let Some(crown) = self.crown(key, width)
+            {
+                words = motion::across(&words, crown, self.now_ms, self.phase(key));
+            }
+            words.spans.extend(tail.spans);
+
+            let mut next = 0;
+            return vec![words.own(format::take(&mut next))];
+        }
+
         let mut lines = self.words(key, width);
 
         // The mark of work still going is a motion across the block's first
@@ -768,12 +928,29 @@ impl Content<Key> for Lines<'_> {
     }
 
     /// When the row its mark is on next paints something else: the words of
-    /// that row are what the light crosses and what it is held at.
-    fn turning(&self, key: &Key, width: usize) -> Option<u64> {
-        let crown = self.crown(key, width)?;
-        let row = self.words(key, width).into_iter().next()?;
+    /// that row are what the light crosses and what it is held at, and a
+    /// live thought wakes again when its time reads differently.
+    fn turning(&self, key: &Key, width: usize, mover: bool) -> Option<u64> {
+        let motion = match mover.then(|| self.crown(key, width)).flatten() {
+            None => None,
+            Some(crown) => {
+                let row = if *key == Key::Thinking {
+                    let time = measured_time(self.live_thought_ms());
+                    timed_parts(self.thinking(), time, width).0
+                } else {
+                    self.words(key, width).into_iter().next()?
+                };
+                motion::turning(&row, crown, self.now_ms, self.phase(key))
+            }
+        };
+        let time = (*key == Key::Thinking)
+            .then(|| self.thought_time_due())
+            .flatten();
 
-        motion::turning(&row, crown, self.now_ms, self.phase(key))
+        match (motion, time) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, None) | (None, a) => a,
+        }
     }
 
     /// An unfolded block's detail, retaining the same source and width bound.

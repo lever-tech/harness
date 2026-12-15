@@ -573,10 +573,9 @@ impl UsageTotal {
         self.encode.add(speed.encode.unwrap_or_default());
         self.decode.add(speed.decode.unwrap_or_default());
     }
-    /// The money so far in parts: the exact sum the provider gave, the
-    /// estimate beside it named as one, and how much spending nobody pinned
-    /// down. Nothing on a plan, which is not billed per token, and nothing
-    /// before a response has a price.
+    /// The money so far: every priced response summed, and how much spending
+    /// nobody pinned down. Nothing on a plan, which is not billed per token,
+    /// and nothing before a response has a price.
     pub fn money(&self) -> Option<String> {
         if self.billing == Billing::Plan {
             return None;
@@ -591,8 +590,7 @@ impl UsageTotal {
             self.unknown,
         )
     }
-    /// The money so far as one figure, `~` where any of it is estimated:
-    /// what a status bar says, where `money` says it in parts.
+    /// The money so far as one figure: what a status bar says.
     pub fn money_short(&self) -> Option<String> {
         if self.billing == Billing::Plan {
             return None;
@@ -615,9 +613,9 @@ impl UsageTotal {
         }
     }
 }
-/// A spend in parts: the exact sum the provider gave, the estimate beside it
-/// named as one, and how much spending nobody pinned down. Nothing when there
-/// is no dollar and no unknown in it at all.
+/// A spend in parts: every priced response summed, and how much spending
+/// nobody pinned down. Nothing when there is no dollar and no unknown in it
+/// at all.
 pub fn money_parts(
     cost_usd: f64,
     estimated_usd: f64,
@@ -627,46 +625,35 @@ pub fn money_parts(
 ) -> Option<String> {
     let mut parts = Vec::new();
 
-    if exact > 0 {
-        parts.push(dollars(cost_usd));
-    }
-    if estimated > 0 {
-        parts.push(format!("est. {}", dollars(estimated_usd)));
+    if exact + estimated > 0 {
+        let total = match exact > 0 { true => cost_usd, false => 0.0 }
+            + match estimated > 0 { true => estimated_usd, false => 0.0 };
+        parts.push(dollars(total));
     }
     if unknown > 0 {
         parts.push(format!("{unknown} unknown"));
     }
     match parts.is_empty() {
         true => None,
-        // Parts of one spend, not a sum: the classes never add up.
         false => Some(parts.join(" · ")),
     }
 }
 
-/// A spend as one figure: the exact sum and the estimate together, `~`
-/// before it where any of it is estimated or unpriced. Nothing when nothing
-/// had a price.
+/// A spend as one figure. Nothing when nothing had a price.
 pub fn money_short(
     cost_usd: f64,
     estimated_usd: f64,
     exact: u64,
     estimated: u64,
-    unknown: u64,
+    _unknown: u64,
 ) -> Option<String> {
     if exact + estimated == 0 {
         return None;
     }
-    let mut total = 0.0;
+    let total = match exact > 0 { true => cost_usd, false => 0.0 }
+        + match estimated > 0 { true => estimated_usd, false => 0.0 };
 
-    if exact > 0 {
-        total += cost_usd;
-    }
-    if estimated > 0 {
-        total += estimated_usd;
-    }
-    let rough = if estimated + unknown > 0 { "~" } else { "" };
-
-    Some(format!("{rough}{}", dollars(total)))
+    Some(dollars(total))
 }
 
 /// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`), and below
@@ -1135,11 +1122,11 @@ mod tests {
         assert_eq!(money(&both[..1]).as_deref(), Some("$0.50"));
         // An estimate is named as one: never folded into the price the
         // provider gave.
-        assert_eq!(money(&both).as_deref(), Some("$0.50 · est. $0.25"));
+        assert_eq!(money(&both).as_deref(), Some("$0.75"));
         let mixed = [&both[..], &[unpriced]].concat();
         assert_eq!(
             money(&mixed).as_deref(),
-            Some("$0.50 · est. $0.25 · 1 unknown")
+            Some("$0.75 · 1 unknown")
         );
         let split = total(&mixed);
         assert_eq!(

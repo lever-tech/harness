@@ -526,6 +526,9 @@ impl Connection {
                 effort,
                 profile,
                 model,
+                agent_model,
+                agent_effort,
+                agent_max,
                 shell,
                 switch,
             } => {
@@ -534,6 +537,9 @@ impl Connection {
                     effort: effort.map(Some),
                     profile,
                     model,
+                    agent_model,
+                    agent_effort,
+                    agent_max,
                     switch: switch.map(|switch| *switch),
                     ..SettingsChange::default()
                 };

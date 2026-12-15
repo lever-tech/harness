@@ -63,10 +63,12 @@ pub trait Content<K> {
     /// What an open leaf shows under its header.
     fn body(&self, key: &K, width: usize) -> Vec<Self::Line>;
 
-    /// When the mark of work still going, on the block's first row laid out at
-    /// `width`, next paints something else; `None` where it paints one thing
-    /// for as long as the work goes. A client wakes for these and no oftener.
-    fn turning(&self, _key: &K, _width: usize) -> Option<u64> {
+    /// When the block's first row laid out at `width` next paints something
+    /// else; `None` where it paints one thing for as long as the work goes.
+    /// A client wakes for these and no oftener. `mover` is whether this block
+    /// wears the mark of work still going: a row that does not still has its
+    /// own time to keep, where it keeps one.
+    fn turning(&self, _key: &K, _width: usize, _mover: bool) -> Option<u64> {
         None
     }
 }
@@ -194,17 +196,49 @@ impl<K, L> Row<K, L> {
     pub fn turning(&self) -> Option<u64> {
         self.turning
     }
+
+    /// A blank row before a sheet too short for its viewport.
+    fn blank() -> Self {
+        Self {
+            key: None,
+            part: Part::Gap,
+            glyph: Glyph::None,
+            gutter: 0,
+            parent: None,
+            lines: None,
+            turning: None,
+        }
+    }
+}
+
+impl<K: Copy, L> Clone for Row<K, L> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key,
+            part: self.part,
+            glyph: self.glyph,
+            gutter: self.gutter,
+            parent: self.parent,
+            lines: self.lines.clone(),
+            turning: self.turning,
+        }
+    }
 }
 
 /// The cells a block's own words have on a surface `width` wide: the screen
-/// less the column its depth and its mark stand in, which is what a caller
-/// outside the layout needs to know where a row's words end.
+/// less the column its depth and its mark stand in, and less the two columns
+/// an unfolded list keeps clear at the right. A caller outside the layout
+/// needs the same bound to know where a row's words end.
 pub(crate) fn room<K>(width: usize, block: &Block<K>) -> usize {
     let marked = block.depth > 0 || block.shape != Shape::Plain;
     // A narrow screen still keeps a column for the text.
     let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
+    let padding = if block.depth > 0 { 2 } else { 0 };
 
-    width.saturating_sub(gutter)
+    width
+        .saturating_sub(gutter)
+        .saturating_sub(padding)
+        .max(usize::from(width > 0))
 }
 
 fn gutter(depth: usize, marked: bool) -> usize {
@@ -225,6 +259,15 @@ enum Scroll<K> {
     Top(usize),
 }
 
+/// Where a screen's rows come from.
+#[derive(Clone, Copy)]
+struct Window {
+    top: usize,
+    lead: usize,
+    split: usize,
+    end: usize,
+}
+
 struct Lines<L> {
     stamp: u64,
     width: usize,
@@ -241,6 +284,17 @@ pub struct Outline<K, L> {
     scroll: Scroll<K>,
     lines: BTreeMap<K, Lines<L>>,
     rows: Vec<Row<K, L>>,
+    /// The rows on screen, including the blank rows above a short sheet that
+    /// is kept at the bottom, computed once from `rows`, `height` and `scroll`.
+    screen: Vec<Row<K, L>>,
+    /// For each screen slot, the index in `rows` it shows, or `None` for a
+    /// blank row above a short sheet. Built with `screen`, so a selection
+    /// reads the same placement the painter does.
+    screen_of: Vec<Option<usize>>,
+    /// How many banner rows `rows` begins with. A short sheet keeps them at
+    /// the top and sets its blocks at the bottom beneath them; an overflowing
+    /// sheet scrolls the banner off like any other row.
+    header: usize,
     height: usize,
     tail_space: bool,
 }
@@ -252,6 +306,9 @@ impl<K: Copy + Ord, L> Default for Outline<K, L> {
             scroll: Scroll::Follow,
             lines: BTreeMap::new(),
             rows: Vec::new(),
+            screen: Vec::new(),
+            screen_of: Vec::new(),
+            header: 0,
             height: 0,
             tail_space: false,
         }
@@ -285,6 +342,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         {
             self.scroll = to.map_or(Scroll::Follow, |key| Scroll::Pin { key, part, at });
         }
+        self.refresh_screen();
     }
 
     /// Lays the tree out for a screen of `width` by `height`. Everything
@@ -319,6 +377,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         let mut kept = BTreeMap::new();
         let mut rows = Vec::new();
 
+        self.header = header.len();
         if !header.is_empty() {
             let header: Rc<[L]> = header.into();
             for line in 0..header.len() {
@@ -367,7 +426,8 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
             let room = room(width, block);
             // The column the block's own words stand clear of.
-            let gutter = width - room;
+            let marked = block.depth > 0 || block.shape != Shape::Plain;
+            let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
 
             let fresh = |lines: &Lines<L>| {
                 lines.stamp == block.stamp && lines.width == room && lines.mover == mover[index]
@@ -385,9 +445,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
             // When the row this block moves on next paints something else: a
             // block the person does not see moving is asked nothing.
-            let turning = mover[index]
-                .then(|| content.turning(&block.key, room))
-                .flatten();
+            let turning = content.turning(&block.key, room, mover[index]);
 
             let shows_body = matches!(block.shape, Shape::Leaf { .. }) && open;
             if shows_body && lines.body.is_none() {
@@ -456,6 +514,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         self.lines = kept;
         self.rows = rows;
         self.settle(held);
+        self.refresh_screen();
     }
 
     /// Reports the block's own fold state, regardless of its parent's glyph.
@@ -531,38 +590,127 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// Leave one unselectable row after the last content row, when there is room.
     pub fn with_tail_space(mut self) -> Self {
         self.tail_space = true;
+        self.refresh_screen();
         self
     }
 
+    /// Whether any block is laid out, past any banner rows.
+    fn has_blocks(&self) -> bool {
+        self.rows.iter().any(|row| row.key.is_some())
+    }
+
+    /// The empty row the end of the history keeps clear of what is under it.
+    fn gap(&self) -> usize {
+        usize::from(self.tail_space && self.height > 1 && self.has_blocks())
+    }
+
+    /// The furthest a window can stand down the content rows: at the end it
+    /// keeps the tail row clear, and a sheet shorter than the screen cannot
+    /// move at all.
     fn last_top(&self) -> usize {
-        let has_blocks = self.rows.iter().any(|row| row.key.is_some());
-        let gap = usize::from(self.tail_space && self.height > 1 && has_blocks);
         self.rows
             .len()
-            .saturating_add(gap)
+            .saturating_add(self.gap())
             .saturating_sub(self.height)
     }
 
-    /// The first row on screen.
-    pub fn top(&self) -> usize {
-        let most = self.last_top();
-
-        match self.scroll {
+    /// The content row a scroll intent asks for, clamped to the rows there
+    /// are and to the end of the scrollable history.
+    fn intended_top(&self, most: usize) -> usize {
+        let top = match self.scroll {
             Scroll::Follow => most,
             Scroll::Top(row) => row.min(most),
             Scroll::Pin { key, part, at } => {
                 let row = self.index(key, part).unwrap_or(most);
                 row.saturating_sub(at).min(most)
             }
+        };
+
+        top.min(self.rows.len())
+    }
+
+    /// What a screen shows: the first row of `rows` on screen, the blank rows
+    /// above the block section of a short sheet, where those blanks are
+    /// inserted (after the banner rows), and the end row.
+    ///
+    /// A short sheet is kept at its bottom with its tail row clear: its banner
+    /// rows stay at the top and its blocks stand at the bottom beneath the
+    /// blank rows between them, so no history ends with blank space under its
+    /// last message and no scroll has anywhere to go. A sheet too tall for
+    /// the screen has no blanks above it and scrolls normally, banner and all.
+    fn window(&self) -> Window {
+        let gap = self.gap();
+        let total = self.rows.len().saturating_add(gap);
+        let most = total.saturating_sub(self.height);
+
+        if self.tail_space && self.has_blocks() && total <= self.height {
+            let split = self.header.min(self.rows.len());
+
+            return Window {
+                top: 0,
+                lead: self.height - total,
+                split,
+                end: self.rows.len(),
+            };
+        }
+
+        let top = self.intended_top(most);
+        let end = top.saturating_add(self.height).min(self.rows.len());
+
+        Window {
+            top,
+            lead: 0,
+            split: 0,
+            end,
         }
     }
 
-    /// The rows on screen.
-    pub fn screen(&self) -> &[Row<K, L>] {
-        let top = self.top();
-        let end = (top + self.height).min(self.rows.len());
+    /// Rebuilds the screen rows and their row indices from the one canonical
+    /// window. Rows below the screen are left to the painter's own fill.
+    fn refresh_screen(&mut self) {
+        let window = self.window();
+        let mut screen = Vec::new();
+        let mut screen_of = Vec::new();
 
-        &self.rows[top..end]
+        if window.lead > 0 {
+            for index in 0..window.split {
+                screen.push(self.rows[index].clone());
+                screen_of.push(Some(index));
+            }
+            for _ in 0..window.lead {
+                screen.push(Row::blank());
+                screen_of.push(None);
+            }
+            for index in window.split..window.end {
+                screen.push(self.rows[index].clone());
+                screen_of.push(Some(index));
+            }
+        } else {
+            for index in window.top..window.end {
+                screen.push(self.rows[index].clone());
+                screen_of.push(Some(index));
+            }
+        }
+
+        self.screen = screen;
+        self.screen_of = screen_of;
+    }
+
+    /// The first content row on screen.
+    pub fn top(&self) -> usize {
+        self.window().top
+    }
+
+    /// The screen slot `index` in `rows` stands on, where it is on screen.
+    pub(crate) fn screen_row(&self, index: usize) -> Option<usize> {
+        self.screen_of
+            .iter()
+            .position(|slot| *slot == Some(index))
+    }
+
+    /// The rows on screen, blank rows above a short sheet included.
+    pub fn screen(&self) -> &[Row<K, L>] {
+        &self.screen
     }
 
     /// When a row on the screen next paints something else, if one does: the
@@ -578,19 +726,29 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     }
 
     /// Moves the rows by `lines`, down the tree when positive. At the end
-    /// it follows again.
+    /// it follows again. A sheet that fits has nowhere to scroll and keeps
+    /// its state, so no scroll can create blank rows under the history.
     pub fn scroll(&mut self, lines: isize) {
         let most = self.last_top();
+        if most == 0 {
+            return;
+        }
+
         let top = self.top().saturating_add_signed(lines).min(most);
+        if top == self.top() {
+            return;
+        }
 
         self.pin(top, 0);
         if top == most {
             self.scroll = Scroll::Follow;
         }
+        self.refresh_screen();
     }
 
     pub fn follow(&mut self) {
         self.scroll = Scroll::Follow;
+        self.refresh_screen();
     }
 
     /// Keeps row `index` on screen row `at`.
@@ -638,11 +796,14 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         })
     }
 
-    /// Puts the head of `key` at the top of the screen: that block is what
-    /// the person is reading from now on. An unknown key does nothing.
+    /// Puts the head of `key` at the top of the screen where the screen can
+    /// scroll: that block is what the person is reading from now on. A sheet
+    /// that fits keeps all of it visible and still names the block read. An
+    /// unknown key does nothing.
     pub fn show(&mut self, key: K) {
         if let Some(index) = self.index(key, Part::Head(0)) {
             self.pin(index, 0);
+            self.refresh_screen();
         }
     }
 
@@ -651,6 +812,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// would stand on the row it named; an index is what walking back needs.
     pub fn start(&mut self) {
         self.scroll = Scroll::Top(0);
+        self.refresh_screen();
     }
 
     /// The block the screen begins with: the first row on screen that

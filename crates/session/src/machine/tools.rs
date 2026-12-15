@@ -333,11 +333,14 @@ impl Machine {
 
                 let directory = self.state.directory().expect("a session has a header");
 
+                let settings = self.state.settings();
                 Ok(ToolRequest::Agent(AgentCall {
                     tool_call_id: call.id.clone(),
                     arguments,
                     dispatch: None,
                     directory: directory.into(),
+                    agent_model: settings.and_then(|settings| settings.agent_model.clone()),
+                    agent_effort: settings.and_then(|settings| settings.agent_effort),
                 }))
             }
         }

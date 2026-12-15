@@ -1249,18 +1249,15 @@ impl Table {
     }
 }
 
-/// What a bucket's money is, in its own cell: the price the provider gave,
-/// the estimate beside it named as one, or `plan` where nothing bills by the
-/// token.
+/// What a bucket's money is, in its own cell: every priced response summed,
+/// or `plan` where nothing bills by the token.
 fn cost_cell(bucket: &StatsBucket) -> String {
-    match (&bucket.cost, &bucket.estimated_cost) {
-        (Some(cost), Some(estimated)) => format!("{cost} · est. {estimated}"),
-        (Some(cost), None) => cost.clone(),
-        (None, Some(estimated)) => format!("est. {estimated}"),
-        (None, None) => match bucket.plan_attempts > 0 {
-            true => "plan".into(),
-            false => "-".into(),
-        },
+    if bucket.cost.is_some() || bucket.estimated_cost.is_some() {
+        return lh_core::usage::dollars(bucket.cost_usd + bucket.estimated_usd);
+    }
+    match bucket.plan_attempts > 0 {
+        true => "plan".into(),
+        false => "-".into(),
     }
 }
 
@@ -1397,13 +1394,11 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
         _ => format!("{:.0}%", s.cache_hit_pct),
     };
     cache.push(format!("{read} read"));
-    if let Some(saved) = &s.cache_saved {
-        cache.push(format!("~{saved} saved"));
-    }
-    // A saving nobody priced against is an estimate through and through, and
-    // says so: it is never added to the one above.
-    if let Some(estimated) = &s.estimated_cache_saved {
-        cache.push(format!("est. ~{estimated} saved"));
+    if s.cache_saved.is_some() || s.estimated_cache_saved.is_some() {
+        cache.push(format!(
+            "{} saved",
+            lh_core::usage::dollars(s.cache_saved_usd + s.estimated_cache_saved_usd)
+        ));
     }
     let misses = plural(s.cache_misses, "miss", "misses");
     cache.push(match s.last_miss_age_ms {
@@ -1489,7 +1484,7 @@ pub fn render_text(report: &StatsReport, width: usize) -> String {
 fn title(report: &StatsReport, width: usize) -> String {
     let scope = report.scope();
     let whole = match report.summary.estimated > 0 {
-        true => format!("usage · {scope} · est. from local rates"),
+        true => format!("usage · {scope} · local rates"),
         false => format!("usage · {scope}"),
     };
     if whole.chars().count() <= width {
@@ -1602,19 +1597,19 @@ fn no_past(text: &str, width: usize) -> String {
     format!("{}…", lh_core::text::prefix(text, width.saturating_sub(1)))
 }
 
-/// The money of a bucket in parts: what the provider priced, the estimate
-/// beside it named as one, and how many attempts nobody priced.
+/// The money of a bucket in parts: every priced response summed, and how
+/// many attempts nobody priced.
 fn money_parts(bucket: &StatsBucket) -> Vec<String> {
     let mut parts = Vec::new();
-    match &bucket.cost {
-        Some(cost) => parts.push(format!("{cost} reported")),
-        None => match bucket.plan_attempts > 0 {
+    if bucket.cost.is_some() || bucket.estimated_cost.is_some() {
+        parts.push(lh_core::usage::dollars(
+            bucket.cost_usd + bucket.estimated_usd,
+        ));
+    } else {
+        match bucket.plan_attempts > 0 {
             true => parts.push("plan".into()),
             false => parts.push("-".into()),
-        },
-    }
-    if let Some(estimated) = &bucket.estimated_cost {
-        parts.push(format!("est. {estimated}"));
+        }
     }
     if bucket.unknown > 0 {
         parts.push(format!("{} unknown", fmt_number(bucket.unknown)));
@@ -1784,6 +1779,9 @@ mod tests {
             model: None,
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         })
     }
 
@@ -1929,7 +1927,7 @@ mod tests {
         let page = render_text(&report, 80);
         assert!(page.contains("claude-opus"), "{page}");
         assert!(page.contains("usage · 2026-04-01"), "{page}");
-        assert!(page.contains("$0.05 reported"), "{page}");
+        assert!(page.contains("$0.05"), "{page}");
     }
 
     #[test]
@@ -2044,9 +2042,8 @@ mod tests {
         assert_eq!(s.estimated_cost.as_deref(), Some("$0.13"));
 
         let page = render_text(&report, 100);
-        // The estimate is named, and the sum nobody pinned down is counted.
-        assert!(page.contains("$0.50 reported"), "{page}");
-        assert!(page.contains("est. $0.13"), "{page}");
+        // The priced responses are summed, and the sum nobody pinned down is counted.
+        assert!(page.contains("$0.63"), "{page}");
         assert!(page.contains("1 unknown"), "{page}");
         assert!(!page.contains('≥'), "{page}");
     }
@@ -2484,7 +2481,9 @@ mod tests {
         // The page names the estimate as one and never adds it to the sum.
         let page = render_text(&report, 80);
 
-        assert!(page.contains("~$0.40 saved · est. ~$0.30 saved"), "{page}");
+        assert!(page.contains("$0.70 saved"), "{page}");
+        assert!(!page.contains("~"), "{page}");
+        assert!(!page.contains("est."), "{page}");
     }
 
     #[test]
@@ -2548,7 +2547,7 @@ mod tests {
         let report = agg.finish(NOW);
 
         assert_eq!(report.summary.estimated, 1);
-        let whole = "usage · until 2026-04-01 · est. from local rates";
+        let whole = "usage · until 2026-04-01 · local rates";
         assert_eq!(title(&report, whole.chars().count()), whole);
 
         // One column short, and the note goes: the range stands whole.

@@ -90,8 +90,12 @@ pub(super) fn start(
             let started = settings.clock.moment();
             let (model, effort) = match &call.arguments.action {
                 AgentAction::Send { name, .. } => (
-                    settings.config.profile.agent_models.get(name).cloned(),
-                    settings.config.profile.agent_efforts.get(name).cloned(),
+                    call.agent_model
+                        .clone()
+                        .or_else(|| settings.config.profile.agent_models.get(name).cloned()),
+                    call.agent_effort
+                        .map(|effort| vec![effort])
+                        .or_else(|| settings.config.profile.agent_efforts.get(name).cloned()),
                 ),
                 _ => (None, None),
             };
@@ -353,6 +357,8 @@ mod tests {
             },
             dispatch: None,
             directory: std::path::PathBuf::new(),
+            agent_model: None,
+            agent_effort: None,
         }
     }
 
@@ -390,6 +396,8 @@ mod tests {
                 parent_bytes: 12,
             }),
             directory: std::path::PathBuf::new(),
+            agent_model: None,
+            agent_effort: None,
         }
     }
 

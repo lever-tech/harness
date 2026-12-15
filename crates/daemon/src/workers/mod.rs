@@ -287,6 +287,21 @@ fn available<K>(slot: &mut Option<Job<K>>) -> bool {
 }
 
 impl Workers for Host {
+    fn is_child_session(&self) -> bool {
+        self.is_child()
+    }
+
+    fn resolve_agent_model(&self, name: &str) -> Result<String> {
+        let models = Config::models(&self.settings.config.path)?;
+        let short = name.strip_prefix("models/").unwrap_or(name);
+        if models.iter().any(|model| model == short) {
+            return Ok(short.to_owned());
+        }
+        Err(Error::new("UnknownModel")
+            .with(Fact::Detail("models", models.join(", ")))
+            .field("model"))
+    }
+
     /// Starts exactly one exchange, or reports the exhausted request slot.
     fn request(&mut self, id: u64, request: Request, back: Handle) {
         if !available(&mut self.request) {

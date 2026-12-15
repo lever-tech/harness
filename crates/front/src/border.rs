@@ -11,12 +11,11 @@ pub enum Part {
     Model,
     /// The effort, when the session offers another to run at.
     Effort,
-    /// The profile, when the owner lists another to choose.
+    /// The profile the session runs as.
     Profile,
     /// How full the context is, as a share of where it compacts.
     Context,
-    /// What the session and its agents have cost, `~` where any of it is an
-    /// estimate.
+    /// What the session and its agents have cost, 
     Cost,
     /// How many agents of this session are at work.
     Agents,
@@ -64,12 +63,12 @@ pub struct Status {
 }
 
 impl Default for Status {
-    /// Left: phase, model, effort, context, cost, agents. Right: asks, running, plan.
+    /// Left: phase, profile, model, effort, context, cost, agents. Right: asks, running, plan.
     fn default() -> Self {
         use Part::*;
 
         Self {
-            left: vec![Phase, Model, Effort, Context, Cost, Agents],
+            left: vec![Phase, Profile, Model, Effort, Context, Cost, Agents],
             right: vec![Asks, Running, Plan],
         }
     }

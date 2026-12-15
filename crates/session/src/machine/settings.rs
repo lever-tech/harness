@@ -29,6 +29,9 @@ pub struct SettingsChange {
     pub shells: Option<Vec<Shell>>,
     pub switch: Option<Switch>,
     pub agent_descriptions: Option<BTreeMap<String, String>>,
+    pub agent_model: Option<String>,
+    pub agent_effort: Option<Option<Effort>>,
+    pub agent_max: Option<Option<u32>>,
     pub frame: Option<Frame>,
     pub config: Option<Config>,
 }
@@ -60,6 +63,9 @@ impl PendingSettings {
             && self.change.switch.is_none()
             && self.switches.is_empty()
             && self.change.agent_descriptions.is_none()
+            && self.change.agent_model.is_none()
+            && self.change.agent_effort.is_none()
+            && self.change.agent_max.is_none()
             && self.change.frame.is_none()
             && self.change.config.is_none()
     }
@@ -109,6 +115,18 @@ impl PendingSettings {
             self.change.agent_descriptions = next.agent_descriptions;
         }
 
+        if next.agent_model.is_some() {
+            self.change.agent_model = next.agent_model;
+        }
+
+        if next.agent_effort.is_some() {
+            self.change.agent_effort = next.agent_effort;
+        }
+
+        if next.agent_max.is_some() {
+            self.change.agent_max = next.agent_max;
+        }
+
         if next.frame.is_some() {
             self.change.frame = next.frame;
         }
@@ -153,6 +171,9 @@ impl PendingSettings {
             effort: self.change.effort,
             shells: self.change.shells.clone(),
             switches: self.all_switches().cloned().collect(),
+            agent_model: self.change.agent_model.clone(),
+            agent_effort: self.change.agent_effort,
+            agent_max: self.change.agent_max,
             compact,
         }
     }
@@ -186,6 +207,18 @@ impl PendingSettings {
 
         if let Some(agent_descriptions) = &self.change.agent_descriptions {
             settings.agent_descriptions.clone_from(agent_descriptions);
+        }
+
+        if let Some(model) = &self.change.agent_model {
+            settings.agent_model = (!model.is_empty()).then(|| model.clone());
+        }
+
+        if let Some(effort) = self.change.agent_effort {
+            settings.agent_effort = effort;
+        }
+
+        if let Some(max) = self.change.agent_max {
+            settings.agent_max = max;
         }
     }
 }
@@ -298,6 +331,9 @@ impl Machine {
             model: None,
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         });
         pending.apply(&mut settings);
 
@@ -477,6 +513,7 @@ impl Machine {
         }
 
         let (settings, frame) = self.settings_plan(&pending)?;
+        let agent_max = pending.change.agent_max;
 
         if self.state.settings() != Some(&settings) {
             self.append(Record::Settings(settings))?;
@@ -492,6 +529,18 @@ impl Machine {
         if let Some(config) = pending.change.config {
             self.adopt(config.grant.clone())?;
             self.config = config;
+        }
+
+        // Only an explicit sub-agent cap changes the tree's running limit;
+        // a profile reload keeps the tree it already has, and a child never
+        // replaces its parent's tree with its own profile's cap.
+        if let Some(max) = agent_max {
+            let cap = max.unwrap_or_else(|| self.config.max_running_agents.unwrap_or(32));
+            if self.grant().tree.running != cap {
+                let mut grant = self.grant().as_ref().clone();
+                grant.tree.running = cap;
+                self.adopt(grant)?;
+            }
         }
 
         self.effects.push(Effect::Sync);

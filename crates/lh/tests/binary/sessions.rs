@@ -42,6 +42,9 @@ fn inventory_with(
             shell: None,
             switch: None,
             model: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
         })
         .unwrap();
     daemon::brief(&mut connection, |brief| {
@@ -116,6 +119,9 @@ fn name(connection: &mut Connection, id: &str, name: &str) {
             shell: None,
             switch: None,
             model: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
         })
         .unwrap();
     daemon::brief(connection, |brief| {

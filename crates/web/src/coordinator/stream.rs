@@ -117,8 +117,19 @@ impl Coordinator {
                 if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
                     // The profile's own is the first choice: the empty name
                     // takes the model away.
-                    let own = ("profile's own".to_owned(), String::new());
-                    let names = models.into_iter().map(|name| (name.clone(), name));
+                    let agent = command.action == lh_view::command::Action::Switch("agent");
+                    let own = (
+                        "profile's own".to_owned(),
+                        if agent { "model ".to_owned() } else { String::new() },
+                    );
+                    let names = models.into_iter().map(|name| {
+                        let value = if agent {
+                            format!("model {name}")
+                        } else {
+                            name.clone()
+                        };
+                        (name, value)
+                    });
                     self.ask(
                         command,
                         Some(String::new()),

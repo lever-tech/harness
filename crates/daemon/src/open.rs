@@ -38,6 +38,9 @@ pub fn configured(
             off: BTreeMap::new(),
             agent_descriptions: config.profile.agent_descriptions.clone(),
             model: None,
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         }),
     ];
 
@@ -77,6 +80,8 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
         billing: config.profile.billing,
         efforts: config.profile.efforts.clone(),
         default_effort: config.profile.effort,
+        model_name: config.model_name.clone(),
+        max_running_agents: Some(config.profile.max_running_agents.0),
     };
 
     (frame, machine)

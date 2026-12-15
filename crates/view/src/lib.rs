@@ -277,6 +277,17 @@ pub fn profile_status(mirror: &Mirror) -> Option<String> {
     }
 }
 
+/// The session's model as shown in a status line: the model's configuration
+/// name where the owner gives one, else the provider id from the frame.
+pub fn model_status(mirror: &Mirror) -> Option<String> {
+    mirror
+        .runtime
+        .model_name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| (!mirror.glance.model.is_empty()).then(|| mirror.glance.model.clone()))
+}
+
 /// The session's effort as shown in a status line, including any staged
 /// mid-turn change (`now → next` or `→ next`).
 pub fn effort_status(mirror: &Mirror) -> Option<String> {

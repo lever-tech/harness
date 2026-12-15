@@ -296,6 +296,10 @@ pub struct Config {
     /// names, else the profile's own or the default's. `None` for a model
     /// written in place, which has no id. A session compares ids, not names.
     pub model_id: Option<String>,
+    /// The model's own key in the configuration, for display: the last part
+    /// of the canonical id, such as `qwen4_35b_a3b`. `None` for an inline
+    /// model, where the provider id is all there is to show.
+    pub model_name: Option<String>,
 }
 impl Config {
     /// Read the selected profile and its reachable agents from the closed tree.

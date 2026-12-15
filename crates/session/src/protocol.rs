@@ -32,7 +32,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 38;
+pub const VERSION: u32 = 39;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -195,6 +195,20 @@ pub struct PendingGlance {
     pub shells: Option<Vec<Shell>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub switches: Vec<Switch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub agent_effort: Option<Option<Effort>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub agent_max: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact: bool,
 }
@@ -205,6 +219,9 @@ impl PendingGlance {
             && self.effort.is_none()
             && self.shells.is_none()
             && self.switches.is_empty()
+            && self.agent_model.is_none()
+            && self.agent_effort.is_none()
+            && self.agent_max.is_none()
             && !self.compact
     }
 }
@@ -248,6 +265,21 @@ pub struct Runtime {
     /// which is not the same as "none moves".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moving_shells: Option<Vec<String>>,
+    /// The model's configuration key, for display, when the owner has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    /// The sub-agent model override in force, by configuration name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// The sub-agent effort override in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_effort: Option<Effort>,
+    /// The sub-agent running cap override in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_max: Option<u32>,
+    /// The profile's own running cap for sub-agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_max_default: Option<u32>,
 }
 
 /// What every version reads of a first message, up or down, whatever else
@@ -462,6 +494,20 @@ pub enum Up {
         /// configuration: empty goes back to the one its profile names.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_model: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        agent_effort: Option<Option<Effort>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        agent_max: Option<Option<u32>>,
         shell: Option<Launch>,
         /// Boxed, so that this message is no larger than its names: what
         /// the wire carries is unchanged.

@@ -613,6 +613,9 @@ mod tests {
             model: None,
             off: std::collections::BTreeMap::new(),
             agent_descriptions: std::collections::BTreeMap::new(),
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         };
         let overhead = serde_json::to_vec(&Record::Settings(settings.clone()))
             .unwrap()

@@ -24,6 +24,8 @@ pub const WHY_LIMIT: usize = 8192;
 pub const AGENT_DESCRIPTIONS_LIMIT: usize = 256;
 /// Most total bytes of agent profile descriptions (names and values).
 pub const AGENT_DESCRIPTIONS_BYTES_LIMIT: usize = 64 * 1024;
+/// The most running agents a session may allow at once.
+pub const AGENT_MAX_LIMIT: u32 = 1024;
 
 /// Parent dispatch identity. The session tree identifies the parent; the
 /// durable policy-batch boundary disambiguates call IDs reused after an edit.
@@ -134,6 +136,20 @@ pub struct Settings {
     /// One-line descriptions of agent profiles this session may start, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_descriptions: BTreeMap<String, String>,
+    /// The model this session's sub-agents run on instead of their profile's
+    /// own, as a name of the owner's configuration. None means the profile's
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// The effort this session's sub-agents run at instead of their entry's
+    /// and profile's own. None means the profile's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_effort: Option<Effort>,
+    /// How many agents of this session's whole tree may run at once,
+    /// overriding the profile's `max_running_agents`. None means the
+    /// profile's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_max: Option<u32>,
 }
 
 /// One thing a conversation has of a tool, turned `on` or off: the MCP
@@ -171,6 +187,11 @@ impl Settings {
             && self.agent_descriptions.len() <= AGENT_DESCRIPTIONS_LIMIT
             && description_bytes <= AGENT_DESCRIPTIONS_BYTES_LIMIT
             && self.agent_descriptions.iter().all(described)
+            && self
+                .agent_model
+                .as_deref()
+                .is_none_or(|model| text::valid(model, 256))
+            && self.agent_max.is_none_or(|max| (1..=AGENT_MAX_LIMIT).contains(&max))
     }
 
     /// Whether the person turned `name` of `tool` off.
@@ -524,6 +545,9 @@ mod tests {
             model: None,
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         };
 
         let mut at_count = base();

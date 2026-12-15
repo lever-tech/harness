@@ -343,15 +343,23 @@ fn a_thought_whose_first_line_ends_lets_the_light_go_from_where_it_stood() {
 }
 
 /// A pause of a third of a second is not the end of the words: the light stays
-/// at the front it has reached, and asks for no frame of its own.
+/// at the front it has reached, and only the clock that names the thought's
+/// time asks for another frame.
 #[test]
 fn a_pause_of_a_third_of_a_second_leaves_the_light_where_it_stands() {
     let mut app = thinking("first line", 0);
     let front = crowned_at(&mut app, 0, "thinking").expect("a crown");
 
-    for at in [0, 50, 150, 300, 350] {
+    for (at, due) in [
+        (0, 100),
+        (50, 100),
+        (100, 200),
+        (150, 200),
+        (300, 400),
+        (350, 400),
+    ] {
         assert_eq!(crowned_at(&mut app, at, "thinking"), Some(front), "{at}");
-        assert_eq!(app.due(at), None, "nothing paints, nothing to wake for");
+        assert_eq!(app.due(at), Some(due), "{at}: the next tenth of a second");
     }
 
     // The words come again, and the same front takes them: no latch, no
@@ -361,9 +369,12 @@ fn a_pause_of_a_third_of_a_second_leaves_the_light_where_it_stands() {
         350,
     );
 
+    let row = said(&mut app, 400, "thinking");
+    let text = row.text();
+    let time = text.rfind("0.4s").expect("the live thought's time");
     assert_eq!(
         crowned_at(&mut app, 400, "thinking"),
-        Some(columns(&said(&mut app, 400, "thinking").text()) - 1),
+        Some(columns(text[..time].trim_end()) - 1),
         "the last cell the words reach"
     );
 }
@@ -375,11 +386,15 @@ fn the_end_of_the_clock_names_no_time_at_a_held_front() {
     // The front is paced — the words came in two lumps — and they are still
     // being written: the one shape where a frame could be named at all.
     let mut app = paced();
-    let cells = columns(&said(&mut app, u64::MAX, "thinking").text());
+    let row = said(&mut app, u64::MAX, "thinking");
+    let text = row.text();
+    let prefix = columns(&text[..text.find("thinking").expect("the thinking word")]);
+    let words = "thinking · first line";
+    assert!(text.contains(words), "{text:?}");
 
     assert_eq!(
         crowned_at(&mut app, u64::MAX, "thinking"),
-        Some(cells - 1),
+        Some(prefix + columns(words) - 1),
         "held on the last cell the words reach"
     );
     assert_eq!(app.due(u64::MAX), None);

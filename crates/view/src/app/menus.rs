@@ -11,7 +11,12 @@ use crate::{
     page,
     settings::Change,
 };
-use lh_core::{argv::Shell, model::Effort, policy::Approval, record::Switch};
+use lh_core::{
+    argv::Shell,
+    model::Effort,
+    policy::Approval,
+    record::{AGENT_MAX_LIMIT, Switch},
+};
 use lh_front::keys::{Code, Key};
 use lh_session::stats::{fmt_age, fmt_count, fmt_ms, fmt_number, fmt_rate};
 use lh_session::{
@@ -48,8 +53,23 @@ pub(super) enum StageKind {
     /// It lists what the session holds of this tool, each as it is now,
     /// and stays open for the next one to turn.
     Held(&'static str),
+    /// The sub-agent settings and profiles held for this conversation.
+    Agent,
+    /// The models sub-agents may run on.
+    AgentModel,
+    /// The efforts sub-agents may run at.
+    AgentEffort,
+    /// A free-text running cap for sub-agents.
+    AgentMax,
     /// It lists staged attachments of the shown session to remove.
     Detach,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AgentSetting {
+    Model,
+    Effort,
+    Max,
 }
 
 #[derive(Clone)]
@@ -73,6 +93,10 @@ pub(super) enum Choice {
     Shell(String),
     /// This server or profile, turned the other way.
     Switch(Switch),
+    /// One of the sub-agent settings to change.
+    AgentSetting(AgentSetting),
+    /// A sub-agent effort override, or the profile's own (none).
+    AgentEffort(Option<Effort>),
     /// This file of a mount, to send along.
     File(String),
     /// A staged attachment name to insert as plain text into the draft.
@@ -306,13 +330,9 @@ impl App {
             );
         }
 
-        let saved = s.cache_saved.clone().unwrap_or_else(|| "-".into());
-        // A saving on an attempt nobody priced is a local rate's through and
-        // through: it is said to be an estimate and never added to the line
-        // beside it.
-        let saved = match &s.estimated_cache_saved {
-            Some(estimated) => format!("{saved} · est. {estimated}"),
-            None => saved,
+        let saved = match s.cache_saved.is_some() || s.estimated_cache_saved.is_some() {
+            true => lh_core::usage::dollars(s.cache_saved_usd + s.estimated_cache_saved_usd),
+            false => "-".into(),
         };
         let mut items = vec![
             item(
@@ -441,18 +461,15 @@ impl App {
         listed(&title, items)
     }
 
-    /// What the money of a report is, in its row's own words: the exact sum
-    /// the provider gave, an estimate named as one beside it, or `plan` where
-    /// nothing bills by the token.
+    /// What the money of a report is, in its row's own words: every priced
+    /// response summed, or `plan` where nothing bills by the token.
     fn money_about(&self, s: &lh_session::stats::StatsBucket) -> String {
-        match (&s.cost, &s.estimated_cost) {
-            (Some(cost), Some(estimated)) => format!("{cost} · est. {estimated}"),
-            (Some(cost), None) => cost.clone(),
-            (None, Some(estimated)) => format!("est. {estimated}"),
-            (None, None) => match s.plan_attempts > 0 {
-                true => "plan".into(),
-                false => "-".into(),
-            },
+        if s.cost.is_some() || s.estimated_cost.is_some() {
+            return lh_core::usage::dollars(s.cost_usd + s.estimated_usd);
+        }
+        match s.plan_attempts > 0 {
+            true => "plan".into(),
+            false => "-".into(),
         }
     }
 
@@ -466,7 +483,7 @@ impl App {
             parts.push(format!("{} priced", fmt_count(priced)));
         }
         if s.estimated > 0 {
-            parts.push(format!("{} est", fmt_count(s.estimated)));
+            parts.push(format!("{} local", fmt_count(s.estimated)));
         }
         if s.unknown > 0 {
             parts.push(format!("{} unknown", fmt_count(s.unknown)));
@@ -584,6 +601,10 @@ impl App {
 
                 stage
             }
+
+            // The sub-agent settings come first, then what the grant holds
+            // of the tool, each as it is now.
+            (Argument::Held, Action::Switch("agent")) => self.agent_stage(),
 
             // What the grant holds of the tool, each as it is now. With
             // nothing held there is nothing to ask.
@@ -705,23 +726,144 @@ impl App {
         Some(items.collect())
     }
 
+    /// The sub-agent settings rows: model, effort and running cap, each
+    /// with what it is now, then the profiles the grant holds.
+    fn agent_items(&self) -> Vec<Item<Choice>> {
+        let runtime = &self.view.mirror.runtime;
+        let model = runtime
+            .agent_model
+            .clone()
+            .unwrap_or_else(|| "profile's own".into());
+        let effort = runtime
+            .agent_effort
+            .map(|effort| effort.label().to_owned())
+            .unwrap_or_else(|| "profile's own".into());
+        let max = runtime
+            .agent_max
+            .unwrap_or_else(|| runtime.agent_max_default.unwrap_or(32))
+            .to_string();
+        let mut items = vec![
+            item(
+                "model",
+                "what sub-agents run on",
+                model,
+                Choice::AgentSetting(AgentSetting::Model),
+            ),
+            item(
+                "effort",
+                "what effort sub-agents run at",
+                effort,
+                Choice::AgentSetting(AgentSetting::Effort),
+            ),
+            item(
+                "max",
+                "how many sub-agents may run at once",
+                max,
+                Choice::AgentSetting(AgentSetting::Max),
+            ),
+        ];
+        if let Some(mut held) = self.held("agent") {
+            items.append(&mut held);
+        }
+        items
+    }
+
+    fn agent_stage(&self) -> Stage {
+        Stage {
+            menu: Menu::new(
+                "agent · model, effort, max, or a profile off for this conversation",
+                self.agent_items(),
+            ),
+            kind: StageKind::Agent,
+        }
+    }
+
+    fn open_agent_models(&mut self, intents: &mut Vec<Intent>) {
+        self.tag += 1;
+        intents.push(Intent::Send(Up::Models { tag: self.tag }));
+        let stage = Stage {
+            menu: Menu::new("agent model", Vec::new())
+                .typed("")
+                .reads(Reading::Down),
+            kind: StageKind::AgentModel,
+        };
+        self.menus.clear();
+        self.menus.push(stage);
+    }
+
+    fn open_agent_effort(&mut self) {
+        let runtime = &self.view.mirror.runtime;
+        let now = runtime.agent_effort;
+        let pending = runtime
+            .pending
+            .agent_effort
+            .filter(|pending| *pending != now);
+        let aside = |choice: Option<Effort>| {
+            if choice == now {
+                "now"
+            } else if pending == Some(choice) {
+                "next"
+            } else {
+                ""
+            }
+        };
+        let own = item(
+            "profile's own",
+            "",
+            aside(None).into(),
+            Choice::AgentEffort(None),
+        );
+        let items = std::iter::once(own)
+            .chain(Effort::ALL.into_iter().map(|effort| {
+                item(
+                    effort.label(),
+                    "",
+                    aside(Some(effort)).into(),
+                    Choice::AgentEffort(Some(effort)),
+                )
+            }))
+            .collect();
+        let mut stage = listed("agent effort", items);
+        stage.kind = StageKind::AgentEffort;
+        self.menus.clear();
+        self.menus.push(stage);
+    }
+
+    fn open_agent_max(&mut self) {
+        let title = format!(
+            "agent max · 1 to {AGENT_MAX_LIMIT}, empty for the profile's own"
+        );
+        let stage = Stage {
+            menu: Menu::new(&title, Vec::new()).typed(""),
+            kind: StageKind::AgentMax,
+        };
+        self.menus.clear();
+        self.menus.push(stage);
+    }
+
     /// The session said something: an open list of what it holds says how
     /// each is now. The cursor stays on the one it was on.
     pub(super) fn reheld(&mut self) {
-        let tool = self.menus.last().and_then(|stage| match stage.kind {
-            StageKind::Held(tool) => Some(tool),
+        let which = self.menus.last().and_then(|stage| match stage.kind {
+            StageKind::Held(tool) => Some((Some(tool), false)),
+            StageKind::Agent => Some((None, true)),
             _ => None,
         });
-        let items = tool.and_then(|tool| self.held(tool));
+        let items = match which {
+            Some((Some(tool), _)) => self.held(tool),
+            Some((None, true)) => Some(self.agent_items()),
+            _ => None,
+        };
 
         let (Some(stage), Some(items)) = (self.menus.last_mut(), items) else {
             return;
         };
 
-        stage.menu.relist(
-            items,
-            |a, b| matches!((a, b), (Choice::Switch(a), Choice::Switch(b)) if a.name == b.name),
-        );
+        stage.menu.relist(items, |a, b| match (a, b) {
+            (Choice::Switch(a), Choice::Switch(b)) => a.name == b.name,
+            (Choice::AgentSetting(a), Choice::AgentSetting(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
+            _ => false,
+        });
     }
 
     /// A key no binding took, in the menu: it is typed.
@@ -826,6 +968,14 @@ impl App {
             return;
         }
 
+        if matches!(stage.kind, StageKind::AgentMax) {
+            let text = stage.menu.query().trim().to_owned();
+
+            self.menus.clear();
+            self.say_agent_max(&text, intents);
+            return;
+        }
+
         let text_action = match stage.kind {
             StageKind::Text(action) => Some(action),
             StageKind::Load
@@ -835,6 +985,10 @@ impl App {
             | StageKind::Sessions
             | StageKind::Search { .. }
             | StageKind::Held(_)
+            | StageKind::Agent
+            | StageKind::AgentModel
+            | StageKind::AgentEffort
+            | StageKind::AgentMax
             | StageKind::Detach => None,
         };
         if let (Some(action), None) = (text_action, &chosen) {
@@ -903,8 +1057,39 @@ impl App {
             }
 
             Some(Choice::Model(model)) => {
+                let agent = matches!(
+                    self.menus.last().map(|stage| &stage.kind),
+                    Some(StageKind::AgentModel)
+                );
+
                 self.menus.clear();
-                self.say(Action::Model, model, intents);
+                if agent {
+                    let change = Change {
+                        agent_model: Some(model),
+                        ..Change::default()
+                    };
+                    self.set(change, intents);
+                } else {
+                    self.say(Action::Model, model, intents);
+                }
+            }
+
+            Some(Choice::AgentSetting(setting)) => {
+                self.menus.clear();
+                match setting {
+                    AgentSetting::Model => self.open_agent_models(intents),
+                    AgentSetting::Effort => self.open_agent_effort(),
+                    AgentSetting::Max => self.open_agent_max(),
+                }
+            }
+
+            Some(Choice::AgentEffort(effort)) => {
+                self.menus.clear();
+                let change = Change {
+                    agent_effort: Some(effort),
+                    ..Change::default()
+                };
+                self.set(change, intents);
             }
 
             Some(Choice::Shell(shell)) => {
@@ -1059,7 +1244,12 @@ impl App {
     /// what was typed meanwhile. The view does not know which model the
     /// session runs on, so the list opens on the first item.
     pub(super) fn offer_models(&mut self, models: Vec<String>) {
-        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Text(Action::Model));
+        let asks = |stage: &&mut Stage| {
+            matches!(
+                stage.kind,
+                StageKind::Text(Action::Model) | StageKind::AgentModel
+            )
+        };
         let Some(stage) = self.menus.iter_mut().find(asks) else {
             return;
         };
@@ -1144,6 +1334,28 @@ impl App {
         }
     }
 
+    fn say_agent_max(&mut self, text: &str, intents: &mut Vec<Intent>) {
+        let trimmed = text.trim();
+        let max = if trimmed.is_empty() {
+            None
+        } else {
+            match trimmed.parse::<u32>() {
+                Ok(max) if (1..=AGENT_MAX_LIMIT).contains(&max) => Some(max),
+                _ => {
+                    self.tell(format!(
+                        "not set: max must be 1 to {AGENT_MAX_LIMIT}, or empty for the profile's own"
+                    ));
+                    return;
+                }
+            }
+        };
+        let change = Change {
+            agent_max: Some(max),
+            ..Change::default()
+        };
+        self.set(change, intents);
+    }
+
     /// Sends what `up` makes under the next tag, and says which it was.
     pub(super) fn tagged(
         &mut self,
@@ -1190,7 +1402,11 @@ impl App {
     /// effort it says have a part, and a shell and a switch have none.
     fn change_unshown(&self, change: &Change) -> bool {
         // The border has no part for the model, so it never says one.
-        if change.model.is_some() {
+        if change.model.is_some()
+            || change.agent_model.is_some()
+            || change.agent_effort.is_some()
+            || change.agent_max.is_some()
+        {
             return true;
         }
         if change.profile.is_some() {

@@ -228,6 +228,9 @@ fn save(connection: &mut Connection, session: &str) {
             shell: None,
             switch: None,
             model: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
         })
         .unwrap();
     loop {

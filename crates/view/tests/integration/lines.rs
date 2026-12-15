@@ -476,23 +476,25 @@ fn shell() {
 #[test]
 fn call_states() {
     let cases = [
-        (json!({"status": "exited", "exit_code": 1}), "exit 1"),
-        (json!({"status": "signaled", "signal": 9}), "signal 9"),
-        (json!({"status": "timeout"}), "timeout"),
-        (json!({"status": "cancelled"}), "cancelled"),
-        (json!({"status": "skipped", "reason": "denied"}), "denied"),
-        (json!({"status": "skipped", "reason": "not_run"}), "not run"),
+        (json!({"status": "exited", "exit_code": 1}), "exit 1", 31),
+        (json!({"status": "signaled", "signal": 9}), "signal 9", 31),
+        (json!({"status": "timeout"}), "timeout", 31),
+        (json!({"status": "cancelled"}), "cancelled", 31),
+        (json!({"status": "skipped", "reason": "denied"}), "denied", 31),
+        (json!({"status": "skipped", "reason": "not_run"}), "not run", 31),
         (
             json!({"status": "interrupted"}),
             "interrupted, may have run",
+            31,
         ),
         (
             json!({"status": "exited", "exit_code": 0, "elapsed_ms": 62000}),
             "1m02s",
+            38,
         ),
     ];
 
-    for (facts, expected) in cases {
+    for (facts, expected, pad) in cases {
         let rows = head(
             vec![
                 started(1),
@@ -501,7 +503,7 @@ fn call_states() {
             ],
             node(1, Part::Call(0)),
         );
-        assert_eq!(rows[0], format!("ls{:>38}", expected));
+        assert_eq!(rows[0], format!("ls{:>pad$}", expected));
     }
 }
 
@@ -520,7 +522,7 @@ fn policy() {
 
         assert_eq!(
             words(lines.head(&key, 40, true)),
-            [format!("ls{:>38}", expected)]
+            [format!("ls{:>31}", expected)]
         );
         assert_eq!(words(lines.body(&key, 40)), ["outside workspace"]);
     }
@@ -1165,11 +1167,11 @@ mod calls {
                 ),
                 tool_result(json!({"status": "skipped", "reason": "not_run"})),
             ],
-            40,
+            50,
         );
 
         // What the log says of the child stands under what it was told to do.
-        assert_eq!(head, ["review: check this < \"notes.md\"  not run"]);
+        assert_eq!(head, ["review: check this < \"notes.md\"     not run"]);
         assert_eq!(source, "review: check this < \"notes.md\"\nmodel saw this");
     }
 
@@ -1202,7 +1204,7 @@ mod calls {
 
         assert_eq!(
             words(lines.head(&key, 40, true)),
-            ["shell                            not run"]
+            [format!("shell{:>28}", "not run")]
         );
         assert_eq!(
             words(lines.body(&key, 40)),
@@ -1257,7 +1259,7 @@ mod calls {
 
         assert_eq!(
             words(lines.head(&key, 24, true)),
-            ["a-server-whose-name-runs"]
+            ["a-server-whose-name"]
         );
         assert_eq!(
             unwrapped(&words(lines.body(&key, 24))),
@@ -1281,7 +1283,7 @@ mod calls {
 
         assert_eq!(
             words(lines.head(&key, 24, true)),
-            ["wait for alpha-whose-nam"]
+            ["wait for alpha-whos"]
         );
         assert_eq!(
             unwrapped(&words(lines.body(&key, 24))),
@@ -1306,9 +1308,9 @@ mod calls {
         let lines = Lines::new(&mirror, &env);
         let key = node(1, Part::Call(0));
 
-        // `db ` takes three of the row's twenty columns, so the command is
-        // cut in it where the bare command would have ended at its edge.
-        assert_eq!(words(lines.head(&key, 20, true)), ["db xxxxxxxxxxxxxxxxx"]);
+        // `db ` takes three of the twenty columns and the time slot keeps
+        // four more plus its gap, so the command is cut before either edge.
+        assert_eq!(words(lines.head(&key, 20, true)), ["db xxxxxxxxxxxx"]);
         assert_eq!(
             unwrapped(&words(lines.body(&key, 20))),
             unwrapped(&[format!("request · {command} model saw this")])
@@ -1327,10 +1329,11 @@ mod calls {
         let env = Env::default();
         let lines = Lines::new(&mirror, &env);
         let key = node(1, Part::Call(0));
+        let width = 16;
 
-        assert_eq!(words(lines.head(&key, 12, true)), ["printf    xy"]);
+        assert_eq!(words(lines.head(&key, width, true)), ["printf    x"]);
         assert_eq!(
-            unwrapped(&words(lines.body(&key, 12))),
+            unwrapped(&words(lines.body(&key, width))),
             unwrapped(&["request · printf\txyz model saw this".to_owned()])
         );
     }
@@ -1339,7 +1342,7 @@ mod calls {
     /// under the head says it again.
     #[test]
     fn a_request_that_fills_its_row_exactly_is_not_said_again() {
-        let command = "x".repeat(20);
+        let command = "x".repeat(15);
         let mirror = mirror(vec![
             started(1),
             call("shell", json!({ "command": command })),
@@ -1661,7 +1664,7 @@ fn an_ask_turns_only_once_the_person_allows_it() {
     });
 
     let held = Lines::new(&waiting, &env).at(0).head(&key, 40, true);
-    assert_eq!(words(held.clone()), [format!("ls{:>38}", "needs approval")]);
+    assert_eq!(words(held.clone()), [format!("ls{:>31}", "needs approval")]);
     assert!(!shines(&held[0]));
 
     // Allowed once, it runs: the row stops asking, and its words shine.
@@ -1696,10 +1699,10 @@ fn a_closed_list_says_what_did_not_run_and_what_was_compacted() {
 
     assert_eq!(
         words(lines.head(&work, 80, true)),
-        ["3 calls · 1 failed · 1 denied · 1 not run"]
+        ["3 calls · 1 failed · 1 denied · 1 not run · 1 compaction"]
     );
-    // The stretch between two things the turn told holds the work and the
-    // edit that kept it out of the model's view.
+    // The stretch between two things the turn told holds the same work: the
+    // compaction is a child of the action list, not a list of its own.
     assert_eq!(
         words(lines.head(
             &Key::Between(Id {
@@ -2141,9 +2144,11 @@ fn a_header_whose_work_goes_shines_and_the_light_moves() {
     let row = &start[0];
 
     // The words of a shining header are the words of a settled one: the mark
-    // costs no cell, and no frame of an animation stands beside them.
+    // costs no cell, and no frame of an animation stands beside them. The
+    // live thought's time stands at the right, past the words.
     assert_eq!(words(start.clone()), ["thinking · hm"]);
-    assert_eq!(words(half.clone()), ["thinking · hm"]);
+    assert!(half[0].text().starts_with("thinking · hm"), "{:?}", half[0].text());
+    assert!(half[0].text().ends_with("0.5s"), "{:?}", half[0].text());
     assert_eq!(columns(&row.text()), 13);
 
     // The light moves a cell a frame: ten cells in half a second, whatever
@@ -2157,7 +2162,8 @@ fn a_header_whose_work_goes_shines_and_the_light_moves() {
     // the light leaves is the base the words keep while the work goes.
     assert_eq!(styled_at(row, Style::ShineEdge), edges(0, 13));
     assert_eq!(styled_at(&half[0], Style::ShineEdge), edges(10, 13));
-    assert!(shines(row) && shines(&half[0]));
+    assert!(shines(row));
+    assert_eq!(columns(&half[0].text()), 40);
 
     // What a block says under its header is its own: the shine is no mark of
     // a body.
@@ -2191,22 +2197,24 @@ fn a_header_still_being_written_holds_the_light_at_the_front_of_its_words() {
     assert_eq!(styled_at(&held, Style::ShineEdge), [10, 11]);
 
     for at in [150, 300, 599] {
-        assert_eq!(
-            row(&mirror, at, Some(600), 40),
-            held,
-            "the words move, the light waits for them"
-        );
+        let later = row(&mirror, at, Some(600), 40);
+        assert_eq!(styled_at(&later, Style::ShineCore), [12], "{at}");
+        assert_eq!(styled_at(&later, Style::ShineEdge), [10, 11], "{at}");
     }
 
-    // A reveal with nothing left to show paints the same frame: the words are
-    // what the light waits for, and there is nothing to wake a client for.
-    assert_eq!(row(&mirror, 5_000, None, 40), held);
+    // A reveal with nothing left to show leaves the crown where it was held,
+    // though the thought's clock still names later tenths.
+    let settled = row(&mirror, 5_000, None, 40);
+    assert_eq!(styled_at(&settled, Style::ShineCore), [12]);
+    assert_eq!(styled_at(&settled, Style::ShineEdge), [10, 11]);
+    assert!(settled.text().ends_with("5s"), "{:?}", settled.text());
 
-    // Words that have filled the row are crossed again, one cell a frame.
-    let full = row(&mirror, 0, Some(600), 13);
+    // Words that fill the room left for them (the words, a gap and the time
+    // slot) are crossed again, one cell a frame.
+    let full = row(&mirror, 0, Some(600), 18);
     assert_eq!(styled_at(&full, Style::ShineCore), [0]);
     assert_eq!(
-        styled_at(&row(&mirror, 350, Some(600), 13), Style::ShineCore),
+        styled_at(&row(&mirror, 350, Some(600), 18), Style::ShineCore),
         [7]
     );
 
@@ -2218,13 +2226,12 @@ fn a_header_still_being_written_holds_the_light_at_the_front_of_its_words() {
         0,
         0,
     );
+    let ended = row(&mirror, 350, Some(600), 40);
+    assert!(ended.text().starts_with("thinking · hm"), "{:?}", ended.text());
+    assert!(ended.text().ends_with("0.3s"), "{:?}", ended.text());
+    assert!(!ended.text().contains("and a second"), "{:?}", ended.text());
     assert_eq!(
-        words(vec![row(&mirror, 350, Some(600), 40)]),
-        ["thinking · hm"],
-        "the head says the first line and no more"
-    );
-    assert_eq!(
-        styled_at(&row(&mirror, 350, Some(600), 40), Style::ShineCore),
+        styled_at(&ended, Style::ShineCore),
         [7],
         "not the front it was held at"
     );

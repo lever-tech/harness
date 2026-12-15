@@ -123,7 +123,9 @@ impl Facts {
             // A shell whose record takes no target runs where it says: there
             // is nothing about it to change.
             Action::Shell => self.shell_moves(),
-            // Nothing held of a tool is nothing to turn off or on.
+            // Sub-agent settings act wherever a session is; a tool's
+            // switches need something held.
+            Action::Switch("agent") => true,
             Action::Switch(tool) => self
                 .held
                 .as_ref()
@@ -241,7 +243,7 @@ mod tests {
         let mcp = command(Action::Switch("mcp"));
         let agent = command(Action::Switch("agent"));
         assert!(!acts(mcp, &facts));
-        assert!(!acts(agent, &facts));
+        assert!(acts(agent, &facts), "sub-agent settings always act");
 
         let mut held = BTreeMap::new();
         held.insert("agent".to_owned(), vec!["review".to_owned()]);

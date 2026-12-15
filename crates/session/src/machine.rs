@@ -90,6 +90,10 @@ pub struct Config {
     pub efforts: Option<Vec<Effort>>,
     /// The profile's default effort, when settings carry none.
     pub default_effort: Option<Effort>,
+    /// The model's configuration key, for display, when it has one.
+    pub model_name: Option<String>,
+    /// The profile's cap on agents running at once, when set.
+    pub max_running_agents: Option<u32>,
 }
 
 /// What a profile says of one of its shells besides where and how it runs:
@@ -372,6 +376,10 @@ pub struct AgentCall {
     /// Where the session's profile looked for its shells: a child it
     /// starts looks there for its own.
     pub directory: PathBuf,
+    /// The session's sub-agent model override, by configuration name.
+    pub agent_model: Option<String>,
+    /// The session's sub-agent effort override.
+    pub agent_effort: Option<Effort>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -559,6 +567,17 @@ impl Machine {
             efforts,
             moving_shells: Some(moving_shells),
             limits: None,
+            model_name: config.model_name.clone(),
+            agent_model: self
+                .state
+                .settings()
+                .and_then(|settings| settings.agent_model.clone()),
+            agent_effort: self
+                .state
+                .settings()
+                .and_then(|settings| settings.agent_effort),
+            agent_max: self.state.settings().and_then(|settings| settings.agent_max),
+            agent_max_default: config.max_running_agents,
         }
     }
 

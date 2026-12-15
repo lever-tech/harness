@@ -314,7 +314,7 @@ fn asked_line(called: &Called) -> (Line, Option<usize>) {
 /// The call in one line, with no width: what it ran, and how it ended.
 pub(super) fn statement(called: &Called) -> String {
     let said = asked_line(called).0.text();
-    let facts = facts(called);
+    let facts = Facts::of(called).shown();
 
     match (said.is_empty(), facts.is_empty()) {
         (_, true) => said,
@@ -328,6 +328,10 @@ pub(super) fn head(called: &Called, width: usize, next: &mut u32) -> Vec<Line> {
     vec![row(called, width, Some(next))]
 }
 
+/// The columns a time always has on a call's right, even when the call was
+/// instant and has no time to show: enough for a tenth of a second.
+pub(super) const TIME_SLOT: usize = 4;
+
 /// The room the one row leaves the request, its facts standing to the right
 /// of it: at most half the row for the facts, and the rest for the request.
 fn room(width: usize, fact_width: usize) -> usize {
@@ -338,6 +342,64 @@ fn room(width: usize, fact_width: usize) -> usize {
     width.saturating_sub((width / 2).min(fact_width) + 1)
 }
 
+/// A call's right-hand facts as two parts: what became of it, and when it was
+/// measured, with the time column always there and blank when there was no
+/// time to measure.
+struct Facts {
+    state: String,
+    time: Option<String>,
+}
+
+impl Facts {
+    fn of(called: &Called) -> Self {
+        let state = state(called);
+        let time = called
+            .result
+            .as_ref()
+            .and_then(|said| said.result.as_ref())
+            .and_then(|result| result.elapsed_ms)
+            .filter(|ms| *ms >= 100)
+            .map(|ms| format::duration(ms, false));
+
+        Self { state, time }
+    }
+
+    /// The time column's width: a quarter of a row, four columns at the
+    /// least, and wider when the measured time itself needs it.
+    fn slot(&self) -> usize {
+        self.time
+            .as_deref()
+            .map_or(TIME_SLOT, |time| columns(time).max(TIME_SLOT))
+    }
+
+    /// The columns the right-hand facts reserve, including the separator and
+    /// time column when there is a state but no time to show yet.
+    fn reserved(&self) -> usize {
+        let state = columns(&self.state);
+        let slot = self.slot();
+
+        match state {
+            0 => slot,
+            state => state + 3 + slot,
+        }
+    }
+
+    /// What the right-hand side visibly says: the state, the time, or both.
+    fn shown(&self) -> String {
+        let time = self.time.as_deref().map(|time| {
+            let slot = self.slot();
+            format!("{time:>slot$}")
+        });
+
+        match (self.state.is_empty(), time) {
+            (true, None) => String::new(),
+            (true, Some(time)) => time,
+            (false, None) => self.state.clone(),
+            (false, Some(time)) => format!("{} · {time}", self.state),
+        }
+    }
+}
+
 /// Clip the call and its recorded facts into a single row, the request in it
 /// named when a caller asks for one.
 fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
@@ -346,25 +408,36 @@ fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
         (Some(next), Some(index)) => format::named_span(said, index, next),
         _ => said,
     };
-    let facts = facts(called);
-    let fact_line = Line::new(Style::Muted, &facts);
-    let fact_width = columns(&fact_line.text());
-    let line = said.clip(room(width, fact_width));
+    let facts = Facts::of(called);
+    let reserved = facts.reserved();
+    let facts_text = facts.shown();
+    let fact_line = Line::new(Style::Muted, &facts_text);
+    let fact_width = columns(&facts_text);
+    let line = said.clip(room(width, reserved));
     let used = columns(&line.text());
 
     if fact_width == 0 {
+        // The time column stays empty but is still kept clear of the request.
         return line;
-    }
-
-    if used == 0 {
-        return fact_line.clip(width);
     }
 
     let remaining = width.saturating_sub(used);
 
-    if fact_width < remaining {
+    if used == 0 {
+        let start = width.saturating_sub(reserved);
+
+        return Line::default()
+            .and(Style::Muted, " ".repeat(start))
+            .and(Style::Muted, fact_line.text())
+            .clip(width);
+    }
+
+    if reserved < remaining {
+        let start = width.saturating_sub(reserved);
+        let before = start.saturating_sub(used);
+
         return line
-            .and(Style::Muted, " ".repeat(remaining - fact_width))
+            .and(Style::Muted, " ".repeat(before))
             .and(Style::Muted, fact_line.text());
     }
 
@@ -424,26 +497,6 @@ fn state(called: &Called) -> String {
     }
 }
 
-/// A state needing attention, followed by execution time when it was measured.
-fn facts(called: &Called) -> String {
-    let mut parts = Vec::new();
-    let state = state(called);
-    if !state.is_empty() {
-        parts.push(state);
-    }
-
-    let elapsed = called
-        .result
-        .as_ref()
-        .and_then(|said| said.result.as_ref())
-        .and_then(|result| result.elapsed_ms)
-        .filter(|ms| *ms >= 100);
-    if let Some(ms) = elapsed {
-        parts.push(format::duration(ms, false));
-    }
-    parts.join(" · ")
-}
-
 /// How a call that did not run is said in one word.
 fn unrun(reason: Option<Skip>) -> &'static str {
     match reason {
@@ -460,9 +513,8 @@ fn unrun(reason: Option<Skip>) -> &'static str {
 /// under its head already.
 fn clipped(called: &Called, width: usize) -> bool {
     let (said, _) = asked_line(called);
-    let facts = Line::new(Style::Muted, &facts(called));
 
-    columns(&said.text()) > room(width, columns(&facts.text()))
+    columns(&said.text()) > room(width, Facts::of(called).reserved())
 }
 
 /// What a call holds below its head — why policy asked, the request whole

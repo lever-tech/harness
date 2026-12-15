@@ -259,6 +259,9 @@ impl Host for Threads {
                     model: birth.model.clone(),
                     off: std::collections::BTreeMap::new(),
                     agent_descriptions: std::collections::BTreeMap::new(),
+                    agent_model: None,
+                    agent_effort: None,
+                    agent_max: None,
                 }));
 
                 let mut config = config();

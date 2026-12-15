@@ -84,13 +84,21 @@ impl App {
     /// What stands on the border in `width` columns, without its ends: the
     /// name at the right end beside the answers, the right's parts before
     /// them, and the left's parts where the right leaves them room. A notice
-    /// takes the slot of the answers, so the name stands beside none of them.
+    /// replaces everything on the right — the answers, the right's parts and
+    /// the session's name — leaving the left only where it fits.
     /// The name's words, counted from the right end, where it stands whole.
     fn parts(&self, waiting: usize, width: usize) -> (Line, Line, Option<usize>) {
-        let answers = match self.saying() {
-            Some(_) => Vec::new(),
-            None => self.answers(),
-        };
+        if let Some((severity, text)) = self.saying() {
+            let right = severity.line(&text, width);
+            let left = whole(
+                self.side(&self.origin.status.left, waiting, true),
+                left_room(width, &right),
+            );
+
+            return (left, right, None);
+        }
+
+        let answers = self.answers();
         let (identity, action, name_whole) = self.name_and_answers(width, &answers);
         // The name's words, the columns of it without its leading space, where
         // it stands whole: the columns the border paints them in.
@@ -101,18 +109,6 @@ impl App {
             self.side(&self.origin.status.left, waiting, true),
             left_room(width, &joined(right.clone(), identity.clone())),
         );
-
-        // The status slot speaks over the right, in the room the right had
-        // and the left gave up, and the name stays where it is: nothing of the
-        // left changes for it, and no row of the history is spent on it.
-        let right = match self.saying() {
-            Some((severity, text)) => {
-                let beside = columns(&left.text()) + 1 + columns(&identity.text());
-
-                severity.line(&text, width.saturating_sub(beside))
-            }
-            None => right,
-        };
 
         (left, joined(right, identity), words)
     }
@@ -227,9 +223,7 @@ impl App {
 
                 muted(live.phase(self.now_ms))
             }
-            Part::Model => {
-                muted((!mirror.glance.model.is_empty()).then(|| mirror.glance.model.clone()))
-            }
+            Part::Model => muted(crate::model_status(mirror)),
             Part::Effort => muted(
                 self.shows_effort()
                     .then(|| crate::effort_status(mirror))
@@ -314,14 +308,10 @@ impl App {
         })
     }
 
-    /// Whether the border says the profile: only where it lists another to
-    /// choose. One profile is what every session of this owner runs, and the
-    /// part would say the same thing on the thousandth day.
+    /// Whether the border says the profile: wherever the file lists the
+    /// part, showing both the profile and the model is always worth a word.
     pub(super) fn shows_profile(&self) -> bool {
-        let listed = self.origin.status.has(Part::Profile);
-        let many = self.listed_profiles().is_none_or(|profiles| profiles > 1);
-
-        listed && many
+        self.origin.status.has(Part::Profile)
     }
 
     /// Whether the border says the effort: only where the session offers

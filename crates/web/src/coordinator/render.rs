@@ -499,7 +499,7 @@ impl Coordinator {
 
         let parts = [
             lh_view::profile_status(mirror),
-            Some(glance.model.clone()).filter(|model| !model.is_empty()),
+            lh_view::model_status(mirror),
             lh_view::effort_status(mirror),
             glance.usage.money_short(),
             lh_view::context(mirror),

@@ -723,8 +723,13 @@ fn resolved(
     let m = model_record(tree, p, model)?;
     // The canonical id of the model this load runs on, whichever way it was
     // named: a passed name, the profile's own, or the default's.
-    let model_id = match effective(tree, p, model)? {
-        Some(Model::Named(id)) => Some(id),
+    let effective_model = effective(tree, p, model)?;
+    let model_id = match &effective_model {
+        Some(Model::Named(id)) => Some(id.clone()),
+        Some(Model::Inline) | None => None,
+    };
+    let model_name = match &effective_model {
+        Some(Model::Named(id)) => id.rsplit('/').next().map(str::to_owned),
         Some(Model::Inline) | None => None,
     };
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
@@ -867,6 +872,7 @@ fn resolved(
         path: path.to_owned(),
         auto: false,
         model_id,
+        model_name,
     };
     cfg.validate().map_err(|error| {
         if provider.wrote(&error) {

@@ -52,16 +52,26 @@ function fmtRate(r) {
   return r == null ? '-' : `${r.toFixed(1)}`;
 }
 
+/** Two displayed prices added into the one figure every surface shows. */
+function moneySum(...values) {
+  const present = values.filter(Boolean);
+
+  if (present.length === 0) return null;
+  if (present.length === 1) return present[0];
+
+  const total = present.reduce((sum, value) => sum + Number(String(value).replace(/[^0-9.]/g, '')), 0);
+
+  return `$${total.toFixed(2)}`;
+}
+
 /**
- * What a bucket's money is, in its own cell: the price the provider gave, the
- * estimate beside it named as one, or `plan` where nothing bills by the token.
+ * What a bucket's money is, in its own cell: every priced response summed,
+ * or `plan` where nothing bills by the token.
  */
 function costCell(b) {
-  const parts = [];
-  if (b.cost) parts.push(b.cost);
-  if (b.estimated_cost) parts.push(`est. ${b.estimated_cost}`);
+  const total = moneySum(b.cost, b.estimated_cost);
 
-  if (parts.length) return parts.join(' · ');
+  if (total) return total;
 
   return b.plan_attempts > 0 ? 'plan' : '-';
 }
@@ -247,7 +257,6 @@ export class StatsView {
 
     // A price, and a spend saved, are written where they were counted: the
     // page shows the one form every surface shows and rounds nothing itself.
-    // The four classes stand apart, so an estimate is never read as a price.
     const plan = s.plan_attempts > 0
       ? card(
           'plan',
@@ -260,16 +269,15 @@ export class StatsView {
       { class: 'stats-cards' },
       card(
         'cost',
-        [s.cost, s.estimated_cost ? `est. ${s.estimated_cost}` : null].filter(Boolean).join(' + ') || '-',
-        `${fmtNumber(s.reported + s.included)} priced · ${fmtNumber(s.estimated)} est · ${fmtNumber(s.unknown)} unknown`,
+        moneySum(s.cost, s.estimated_cost) || '-',
+        `${fmtNumber(s.reported + s.included)} priced · ${fmtNumber(s.estimated)} local · ${fmtNumber(s.unknown)} unknown`,
       ),
       plan,
       card('tokens', fmtCount(s.total_tokens), `${fmtCount(s.prompt_tokens)} in · ${fmtCount(s.completion_tokens)} out`),
       card('cache hit rate', `${s.cache_hit_pct.toFixed(0)}%`, `${fmtCount(s.cached_tokens)} read · ${fmtCount(s.cache_write_1h_tokens)} 1h · ${fmtCount(s.cache_write_5m_tokens)} 5m write`),
       card(
         'cache saved',
-        // An estimate is named as one: the two are never added together.
-        [s.cache_saved, s.estimated_cache_saved ? `est. ${s.estimated_cache_saved}` : null].filter(Boolean).join(' · ') || '-',
+        moneySum(s.cache_saved, s.estimated_cache_saved) || '-',
         `${plural(s.cache_misses, 'miss', 'misses')} · ${fmtCount(s.recached_tokens)} re-cached`,
       ),
       card('ttft p50 / p95', `${fmtMs(s.ttft_p50_ms)} / ${fmtMs(s.ttft_p95_ms)}`, `answer p50 ${fmtMs(s.answer_ttft_p50_ms)}`),

@@ -84,6 +84,18 @@ pub trait Workers {
     /// them under `key` comes back, or `Rested`.
     fn rest(&mut self, key: u64, back: Handle);
 
+    /// Whether this worker serves a child of an agent call, which may not
+    /// change the tree's agent settings.
+    fn is_child_session(&self) -> bool {
+        false
+    }
+
+    /// Resolves a model name for the session's sub-agents, refusing one the
+    /// owner's configuration does not offer.
+    fn resolve_agent_model(&self, name: &str) -> Result<String> {
+        Ok(name.to_owned())
+    }
+
     /// The session is to go on as `profile`, or as the default with none
     /// named, on the model `model` names: a name is the model of this file
     /// that it runs on, the empty name is the profile's own again, and none
@@ -1334,6 +1346,30 @@ impl<W: Workers> Actor<W> {
     /// profile it names, and the shell it names, resolved where it runs.
     fn resolve(&mut self, change: &mut SettingsChange) -> Result<()> {
         let state = self.machine.state();
+
+        if change.agent_model.is_some()
+            || change.agent_effort.is_some()
+            || change.agent_max.is_some()
+        {
+            if self.workers.is_child_session() {
+                let why = "only a session a person began changes its sub-agents";
+                return Err(Error::new("NotARootSession")
+                    .with(Fact::Reason(why.into())));
+            }
+            if let Some(model) = &mut change.agent_model {
+                let name = model.trim();
+                if name.is_empty() {
+                    model.clear();
+                } else {
+                    *model = self.workers.resolve_agent_model(name)?;
+                }
+            }
+            if let Some(Some(max)) = change.agent_max
+                && !(1..=lh_core::record::AGENT_MAX_LIMIT).contains(&max)
+            {
+                return Err(Error::new("InvalidSettings"));
+            }
+        }
 
         if change.profile.is_some() || change.model.is_some() {
             // A change that names no model keeps the one the session has:

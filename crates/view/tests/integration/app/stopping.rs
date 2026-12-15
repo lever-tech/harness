@@ -526,10 +526,6 @@ fn ctrl_c_closes_menu_even_after_a_partial_chord_and_a_mouse_click() {
     running(&mut app);
     let _ = app.screen(0);
 
-    // Half of a sequence the person bound themselves waits for its second key.
-    app.set_keymap(overridden("alt+x s", "stop"));
-    press(&mut app, alt('x'));
-
     // Click the id on the border's badge to open the Sessions menu.
     let screen = app.screen(0);
     let border = screen
@@ -556,6 +552,11 @@ fn ctrl_c_closes_menu_even_after_a_partial_chord_and_a_mouse_click() {
         0,
     );
     assert_eq!(app.focus(), Focus::Menu);
+
+    // Half of a sequence the person bound themselves waits for its second key
+    // while the menu stands.
+    app.set_keymap(overridden("alt+x s", "stop"));
+    press(&mut app, alt('x'));
 
     // Ctrl+C must close the menu immediately instead of missing on stale pending chord.
     assert!(press(&mut app, control('c')).is_empty());

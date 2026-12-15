@@ -888,8 +888,9 @@ fn arriving_steps_fold_counts_and_shine_after_work_and_edit() {
     let lines = Lines::new(&after_work, &env);
     assert_eq!(words(lines.head(&work, 40, true)), ["3 calls"]);
 
-    // After an Edit (compaction), Zoom::Story groups [Edit, Calling] into Key::Between(edit)
-    // with the arriving count and shine, while Edit itself stays still in Zoom::Steps.
+    // After an Edit (compaction), it is a regular child of the action list:
+    // Zoom::Story keeps one Work group with the edit and the arriving call,
+    // never a nested list of its own. The group shines and counts both.
     let compaction = json!({
         "type": "edit",
         "kind": "compaction",
@@ -908,21 +909,27 @@ fn arriving_steps_fold_counts_and_shine_after_work_and_edit() {
         zoomed(&after_edit, Zoom::Story),
         [
             "plain: prompt",
-            "group closed: between, from 2",
+            "group closed: work",
             "  leaf: edit",
             "  plain: calling",
         ]
+    );
+    assert!(
+        !page::blocks(&after_edit, Zoom::Story)
+            .iter()
+            .any(|block| matches!(block.key, Key::Between(_))),
+        "a compaction never makes a nested action list"
     );
     let edit_id = lh_session::history::Id {
         seq: 2,
         part: Part::Edit,
     };
-    let between = Key::Between(edit_id);
+    let work = node(2, Part::Work(0));
     let lines = Lines::new(&after_edit, &env);
     assert!(!lines.active(&Key::Node(edit_id)));
-    assert!(lines.active(&between));
+    assert!(lines.active(&work));
     assert_eq!(
-        words(lines.head(&between, 40, true)),
+        words(lines.head(&work, 40, true)),
         ["1 call · 1 compaction"]
     );
 
@@ -931,7 +938,7 @@ fn arriving_steps_fold_counts_and_shine_after_work_and_edit() {
 
         page::blocks_at(&after_edit, Zoom::Story, now_ms, &whole)
             .into_iter()
-            .find(|block| block.key == between)
+            .find(|block| block.key == work)
             .map(|block| block.stamp)
     };
     assert_ne!(story_stamp(0), story_stamp(125));

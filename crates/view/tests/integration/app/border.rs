@@ -270,13 +270,16 @@ fn a_notice_takes_the_right_of_the_border_and_no_piece_of_the_left() {
     );
     let notice = edge(&mut app);
 
-    // The right says the notice where it said what the session runs on.
+    // The right says the notice where it said what the session runs on, and
+    // replaces every other part of the right with it.
     assert!(notice.contains("cannot do that"), "{notice:?}");
     assert!(!notice.ends_with(" fake max root ─"), "{notice:?}");
 
-    // The name stays at the end, and the left says what it said, where it said
-    // it.
-    assert!(notice.ends_with(" root ─"), "{notice:?}");
+    // The left says what it said, where it said it; the name and the right's
+    // parts are gone.
+    assert!(notice.ends_with(" cannot do that ─"), "{notice:?}");
+    assert!(!notice.contains("fake"), "{notice:?}");
+    assert!(!notice.contains("root"), "{notice:?}");
     assert!(notice.starts_with("─ $1.24 "), "{notice:?}");
     assert!(notice[at..].starts_with(piece), "{notice:?}");
 }

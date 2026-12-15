@@ -186,9 +186,9 @@ test('a spend with no price reads as none, not as zero', () => {
   assert.ok(words(view.body).includes('3 unknown'), words(view.body));
 });
 
-test('an estimate is named as one, and a plan is no dollar at all', () => {
-  // Nobody priced this: the money is a local rate's, and says so wherever it
-  // stands. What is left over is counted, not guessed at.
+test('an estimate and the exact sum are one total, and a plan is no dollar at all', () => {
+  // Nobody priced this: the money is a local rate's and adds to the exact
+  // sum without a mark beside it. What is left over is counted, not guessed at.
   const guessed = drawn(
     report({
       summary: attempt({
@@ -201,8 +201,8 @@ test('an estimate is named as one, and a plan is no dollar at all', () => {
     }),
   );
 
-  assert.ok(words(guessed.body).includes('est. $160.72'), words(guessed.body));
-  assert.ok(words(guessed.body).includes('104,255 est'), words(guessed.body));
+  assert.ok(words(guessed.body).includes('$160.72'), words(guessed.body));
+  assert.ok(words(guessed.body).includes('104,255 local'), words(guessed.body));
   assert.ok(words(guessed.body).includes('7,432 unknown'), words(guessed.body));
 
   // A subscription bills by the month: the page says what it used, and no
@@ -224,14 +224,14 @@ test('an estimate is named as one, and a plan is no dollar at all', () => {
   assert.ok(words(plan.body).includes('not billed per token'), words(plan.body));
 });
 
-test('a saving only a local rate priced is said to be an estimate', () => {
+test('a saving only a local rate priced adds to the exact saving without a mark', () => {
   const view = drawn(
     report({
       summary: attempt({ cache_saved: '$1.00', estimated_cache_saved: '$0.50' }),
     }),
   );
 
-  assert.ok(words(view.body).includes('$1.00 · est. $0.50'), words(view.body));
+  assert.ok(words(view.body).includes('$1.50'), words(view.body));
 });
 
 test('a provider the configuration no longer names is said, not billed', () => {

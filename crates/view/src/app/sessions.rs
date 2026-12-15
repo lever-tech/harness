@@ -630,7 +630,7 @@ impl Spend {
         self.unknown += usage.unknown;
     }
 
-    /// The money as one figure, `~` where any of it is estimated, or nothing
+    /// The money as one figure, or nothing
     /// when nothing in the tree had a price.
     fn said(&self) -> Option<String> {
         money_short(

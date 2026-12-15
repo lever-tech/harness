@@ -106,6 +106,9 @@ fn every_message_up_reads_back_as_it_was() {
             shell: None,
             switch: None,
             model: None,
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         },
         Up::Profiles { tag: 10 },
         Up::Archive {
@@ -132,6 +135,9 @@ fn every_message_up_reads_back_as_it_was() {
             }),
             switch: None,
             model: Some("big".into()),
+            agent_model: Some("small".into()),
+            agent_effort: Some(Some(Effort::Low)),
+            agent_max: Some(Some(4)),
         },
         Up::Prompt {
             tag: 15,
@@ -166,6 +172,9 @@ fn every_message_up_reads_back_as_it_was() {
                 on: false,
             })),
             model: None,
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         },
         Up::Fork {
             tag: 18,
@@ -225,6 +234,7 @@ fn every_message_up_reads_back_as_it_was() {
         to_value(&ups[18]).unwrap(),
         json!({"type": "set", "tag": 14, "session": "abcd1234/review", "name": null,
                "effort": null, "profile": "review", "model": "big",
+               "agent_model": "small", "agent_effort": "low", "agent_max": 4,
                "shell": {"name": "shell", "words": ["/srv/a b"]}, "switch": null})
     );
     assert_eq!(
@@ -914,7 +924,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 38);
+    assert_eq!(VERSION, 39);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -923,7 +933,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 38})
+        json!({"type": "hello", "version": 39})
     );
 
     let hello_some = Down::Hello {
@@ -932,7 +942,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 38, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 39, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).
@@ -963,6 +973,9 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
             name: "jira".into(),
             on: false,
         }],
+        agent_model: Some("fast".into()),
+        agent_effort: Some(Some(Effort::Low)),
+        agent_max: Some(None),
         compact: true,
     };
     assert!(!full.is_empty());
