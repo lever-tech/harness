@@ -676,28 +676,24 @@ impl Machine {
             return self.calls(calls, replaced, now);
         }
 
-        // An answer ends the turn, unless the user said more meanwhile, or
-        // an agent this session started may have more to say.
-        if !self.state.queue().is_empty() {
+        // An answer ends the turn, unless the user said more meanwhile, or a
+        // child completion is waiting to be delivered at this boundary.
+        if !self.state.queue().is_empty() || !self.state.unread_completions().is_empty() {
             return self.step(now);
         }
-        if self.state.children().is_empty() {
-            if let Some(focus) = self.pending_compact.take() {
-                self.settle_settings()?;
+        if let Some(focus) = self.pending_compact.take() {
+            self.settle_settings()?;
 
-                if self.has_new_work() {
-                    return self.start_compact(
-                        focus,
-                        CompactMode::Manual(AfterCompact::Finish),
-                        now,
-                    );
-                }
+            if self.has_new_work() {
+                return self.start_compact(
+                    focus,
+                    CompactMode::Manual(AfterCompact::Finish),
+                    now,
+                );
             }
-
-            return self.finish(Outcome::Completed, None, now);
         }
 
-        self.rest(now)
+        self.finish(Outcome::Completed, None, now)
     }
 
     /// Where the reply came from and what came before it: its provider state

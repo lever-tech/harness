@@ -25,9 +25,7 @@ impl Workers for RecordingWorkers {
     ) {
     }
     fn run(&mut self, _call: Job, _back: Handle) {}
-    fn kill(&mut self, _call: &str) {}
-    fn rest(&mut self, _key: u64, _back: Handle) {}
-    fn reachable(&mut self) -> bool {
+    fn kill(&mut self, _call: &str) {}    fn reachable(&mut self) -> bool {
         self.online
     }
 }

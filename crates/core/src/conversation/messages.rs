@@ -317,10 +317,10 @@ impl ToolResult {
 pub struct Arguments {
     pub command: Option<String>,
     pub timeout: Option<u32>,
-    /// What this call reads: a stored output, an attachment or a mounted
-    /// file. With `command` it is that command's stdin; alone it is the
-    /// call's result.
-    pub read: Option<String>,
+    /// What this call reads: one or more stored outputs, attachments or
+    /// mounted files, in order. With `command` they are concatenated into
+    /// its stdin; alone they are the call's result.
+    pub read: Vec<String>,
     /// The name the whole output is stored under, instead of being read.
     pub store: Option<String>,
     /// Stdout is a file to look at.
@@ -382,12 +382,10 @@ const MCP_ARGUMENTS: [&str; 8] = [
     "timeout",
     "store",
 ];
-/// The `agent` call's arguments: what it does, and as other calls, the name
-/// its result is stored under.
+/// The `agent` call's arguments: what it does.
 #[derive(Clone, Debug)]
 pub struct AgentArguments {
     pub action: AgentAction,
-    pub store: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentAction {
@@ -399,16 +397,8 @@ pub enum AgentAction {
         prompt: String,
         attach: Option<String>,
     },
-    /// Wait until these children are idle, all of them when none are named,
-    /// for at most `timeout`.
-    Wait {
-        names: Vec<String>,
-        timeout: Option<u32>,
-    },
     /// Stop the child's current turn.
     Stop { name: String },
-    /// Say how the children stand now, all of them when none are named.
-    Status { names: Vec<String> },
 }
 /// An `agent` call in one line, for people.
 pub fn agent_text(action: &AgentAction) -> String {
@@ -424,24 +414,16 @@ pub fn agent_text(action: &AgentAction) -> String {
                 .map_or(String::new(), |p| format!(" ({p})"));
             format!("{name}{profile}: {}", text::prefix(prompt, 200))
         }
-        AgentAction::Wait { names, .. } if names.is_empty() => "wait for all".into(),
-        AgentAction::Wait { names, .. } => format!("wait for {}", names.join(", ")),
         AgentAction::Stop { name } => format!("stop {name}"),
-        AgentAction::Status { names } if names.is_empty() => "status of all".into(),
-        AgentAction::Status { names } => format!("status of {}", names.join(", ")),
     }
 }
 /// What `agent` does, and what each action takes besides its `action`.
-const ACTIONS: [&str; 4] = ["send", "wait", "stop", "status"];
-const ACTIONS_FIELDS: [(&str, &[&str]); 4] = [
+const ACTIONS: [&str; 2] = ["send", "stop"];
+const ACTIONS_FIELDS: [(&str, &[&str]); 2] = [
     ("send", &["name", "profile", "prompt", "attach"]),
-    ("wait", &["names", "timeout", "store"]),
     ("stop", &["name"]),
-    ("status", &["names", "store"]),
 ];
-const AGENT_ARGUMENTS: [&str; 9] = [
-    "action", "name", "names", "profile", "prompt", "attach", "load", "timeout", "store",
-];
+const AGENT_ARGUMENTS: [&str; 6] = ["action", "name", "profile", "prompt", "attach", "load"];
 /// A call's arguments, by its tool.
 #[derive(Debug)]
 pub enum Tool {
@@ -622,21 +604,23 @@ pub fn shell_schema(
 
     let read = match input {
         crate::argv::InputMode::Arg => {
-            "A stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
+            "One stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
              a directory is its list, `/log` this session's full JSONL log (including pre-compaction history), and `/` the list of all of these. \
+             Or an array of 1 to 16 of these: they are concatenated in order with a name header before each, so one command can filter several at once. \
              With command: that command's stdin; without command: the call's result. \
              An earlier call in the reply may store it."
         }
         crate::argv::InputMode::Stdin => {
-            "A stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
+            "One stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
              a directory is its list, `/log` this session's full JSONL log (including pre-compaction history), and `/` the list of all of these. \
+             Or an array of 1 to 16 of these: they are concatenated in order with a name header before each, so one command can filter several at once. \
              Without command only: the call's result (commands use stdin). \
              An earlier call in the reply may store it."
         }
     };
     let mut properties = json!({
         "command":{"type":"string","description":"Shell code for one step."},
-        "read":{"type":"string","description":read},
+        "read":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"maxItems":crate::value::LOADS_LIMIT}],"description":read},
     });
     shared(&mut properties, None);
     properties["timeout"] = if max_timeout == 0 {
@@ -771,18 +755,15 @@ pub fn agent_schema(text: &str, cap: u32, shell: Option<&str>) -> Value {
         Some(shell) => format!("Appended to the prompt; as {shell}'s `read`."),
         None => "Appended to the prompt: a stored output or a mount's file, as `notes/plan.md` for plan.md in the mount notes.".into(),
     };
-    let action = "send: start or continue a child. wait: block until one is idle. \
-                  stop: end its turn. status: report now.";
-    let mut properties = json!({
-        "action":{"type":"string","enum":["send","wait","stop","status"],"description":action},
+    let action = "send: start or continue a child. \
+                  stop: end its turn. A child's answer arrives on its own when its turn ends.";
+    let properties = json!({
+        "action":{"type":"string","enum":["send","stop"],"description":action},
         "name":{"type":"string","maxLength":64,"description":"For send and stop: the child. A new name starts one."},
         "profile":{"type":"string","description":"For send: a profile this session may start; needed for a new name."},
         "prompt":{"type":"string","description":"For send: the message, complete enough to need no questions."},
         "attach":{"type":"string","description":format!("For send: {attach}")},
-        "names":{"type":"array","items":{"type":"string"},"description":"For wait and status: the children; [] for all of them."},
     });
-    shared(&mut properties, None);
-    properties["timeout"] = json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":"For wait: seconds; default until a child is idle."});
 
     json!({"name":"agent","description":description,"parameters":{
         "type":"object","properties":properties,"required":["action"],"additionalProperties":false

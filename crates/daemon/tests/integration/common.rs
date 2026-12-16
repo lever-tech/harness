@@ -79,6 +79,42 @@ pub fn opening() -> Vec<Record> {
     serde_json::from_value(records).unwrap()
 }
 
+/// Writes a root session's log on disk as a started session with a grant,
+/// optionally knowing one child it had already been issued an agent call for.
+pub fn seed_root(state: &std::path::Path, id: &str, child: Option<(&str, &str)>) -> PathBuf {
+    let home = state.join(id);
+    lh_host::file::create_dir(&home).unwrap();
+    let directory = Directory::open(&home).unwrap();
+    let mut log = lh_daemon::log::Log::create(&directory).unwrap();
+
+    let mut records = opening();
+    records.push(Record::Settings(Settings {
+        name: None,
+        profile: "default".into(),
+        effort: None,
+        shells: None,
+        model: None,
+        off: BTreeMap::new(),
+        agent_descriptions: BTreeMap::new(),
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
+    }));
+    records.push(Record::Grant(Box::new(config().grant)));
+    if let Some((name, profile)) = child {
+        records.push(Record::Child {
+            name: name.into(),
+            profile: profile.into(),
+            dispatch: None,
+        });
+    }
+    for record in &records {
+        log.append(record).unwrap();
+    }
+    log.sync().unwrap();
+    home
+}
+
 pub fn grant(auto: bool) -> lh_core::grant::Grant {
     lh_core::grant::Grant::root(
         lh_core::grant::Tree {
@@ -221,10 +257,6 @@ impl Workers for Echo {
 
     fn run(&mut self, _request: Job, _back: Handle) {}
     fn kill(&mut self, _call: &str) {}
-
-    fn rest(&mut self, key: u64, back: Handle) {
-        back.send(Input::Rested { key });
-    }
 }
 
 /// The one shell of a session that runs its commands on this machine, and

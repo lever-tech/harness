@@ -1267,30 +1267,27 @@ mod calls {
         );
     }
 
-    /// A child's wait names what it waits for, and the row that clips the
-    /// names is read whole under it as a command's is.
+    /// A stop names the child, and the row that clips the name is read whole
+    /// under it as a command's is.
     #[test]
-    fn a_wait_the_head_clips_names_every_child_under_it() {
-        let names = ["alpha-whose-name-runs-past", "beta-whose-name-runs-past"];
+    fn a_stop_the_head_clips_names_the_child_under_it() {
+        let name = "alpha-whose-name-runs-past";
         let mirror = mirror(vec![
             started(1),
-            call("agent", json!({ "action": "wait", "names": names })),
+            call("agent", json!({ "action": "stop", "name": name })),
             tool_result(json!({"status": "exited", "exit_code": 0})),
         ]);
         let env = Env::default();
         let lines = Lines::new(&mirror, &env);
         let key = node(1, Part::Call(0));
 
-        assert_eq!(
-            words(lines.head(&key, 24, true)),
-            ["wait for alpha-whos"]
-        );
+        let head = words(lines.head(&key, 24, true));
+        assert_eq!(head.len(), 1, "{head:?}");
+        assert!(head[0].starts_with("stop alpha"), "{head:?}");
+        assert!(!head[0].contains(name), "{head:?}");
         assert_eq!(
             unwrapped(&words(lines.body(&key, 24))),
-            unwrapped(&[format!(
-                "request · wait for {} model saw this",
-                names.join(", ")
-            )])
+            unwrapped(&[format!("request · stop {name} model saw this")])
         );
     }
 
@@ -2363,14 +2360,14 @@ fn a_fold_the_person_makes_moves_the_mark_to_the_block_that_shows_it() {
     assert_eq!(moving(&outline), [list]);
 }
 
-/// Work paused while it waits on a child is work still going: it shines like
-/// any other, and a list that holds one shines for it.
+/// Work sent to a child is work still going: it shines like any other, and a
+/// list that holds one shines for it.
 #[test]
-fn work_paused_on_a_child_shines_like_any_other() {
+fn work_sent_to_a_child_shines_like_any_other() {
     let mut patient = mirror(vec![
         started(1),
         user("go"),
-        call("agent", json!({"action": "wait", "names": ["review"]})),
+        call("agent", json!({"action": "send", "name": "review", "prompt": "waiting"})),
         ruled("a", "allow", None),
     ]);
     patient.status = Some(working());
@@ -2378,8 +2375,7 @@ fn work_paused_on_a_child_shines_like_any_other() {
     let key = node(2, Part::Call(0));
     let lines = Lines::new(&patient, &env).at(0);
 
-    // The log states the pause in the call itself: an agent call that waits
-    // until a child is idle, which the gate let run.
+    // The log states the call itself: a child send the gate let run.
     assert!(lines.active(&key));
 
     let at = |now_ms: u64| {
@@ -2393,7 +2389,7 @@ fn work_paused_on_a_child_shines_like_any_other() {
 
     // The words are the block's own on every frame, and the row wears the
     // light the one speed every row is crossed at.
-    assert_eq!(words(vec![start.clone()]), ["wait for review"]);
+    assert_eq!(words(vec![start.clone()]), ["review: waiting"]);
     assert_eq!(columns(&later.text()), cells);
     assert_eq!(styled_at(&start, Style::ShineCore), [0]);
     assert_eq!(styled_at(&later, Style::ShineCore), [10]);
@@ -2406,7 +2402,7 @@ fn work_paused_on_a_child_shines_like_any_other() {
     let mut going = mirror(vec![
         started(1),
         user("go"),
-        call("agent", json!({"action": "status", "names": ["review"]})),
+        call("agent", json!({"action": "send", "name": "review", "prompt": "working"})),
         ruled("a", "allow", None),
     ]);
     going.status = Some(working());
@@ -2428,7 +2424,7 @@ fn work_paused_on_a_child_shines_like_any_other() {
 }
 
 /// A list stands for what it holds: it shines while any call in it is going,
-/// and a call that waits is a call that goes.
+/// and a call that sends is a call that goes.
 #[test]
 fn a_list_shines_for_the_work_it_holds() {
     let mut patiently = mirror(vec![
@@ -2437,8 +2433,8 @@ fn a_list_shines_for_the_work_it_holds() {
         message(json!({
             "role": "assistant",
             "tool_calls": [
-                {"id": "a", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "wait"}).to_string()}},
-                {"id": "b", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "wait", "names": ["x"]}).to_string()}},
+                {"id": "a", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "send", "name": "a", "prompt": "look"}).to_string()}},
+                {"id": "b", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "send", "name": "b", "prompt": "look too"}).to_string()}},
             ],
         })),
         ruled("a", "allow", None),
@@ -2456,7 +2452,7 @@ fn a_list_shines_for_the_work_it_holds() {
         message(json!({
             "role": "assistant",
             "tool_calls": [
-                {"id": "a", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "wait"}).to_string()}},
+                {"id": "a", "type": "function", "function": {"name": "agent", "arguments": json!({"action": "send", "name": "a", "prompt": "look"}).to_string()}},
                 {"id": "b", "type": "function", "function": {"name": "shell", "arguments": json!({"command": "ls"}).to_string()}},
             ],
         })),
@@ -2481,7 +2477,7 @@ fn a_call_that_waits_on_the_person_does_not_move() {
     let mut asked = mirror(vec![
         started(1),
         user("go"),
-        call("agent", json!({"action": "wait"})),
+        call("agent", json!({"action": "send", "name": "review", "prompt": "look"})),
         ruled("a", "allow", None),
     ]);
     asked.status = Some(working());
@@ -2498,14 +2494,14 @@ fn a_call_that_waits_on_the_person_does_not_move() {
     assert!(!held.iter().any(shines));
 
     // The words are the call's own, and no frame of a motion is among them.
-    assert_eq!(words(held), ["wait for all"]);
+    assert_eq!(words(held), ["review: look"]);
 
     // A call the log asks the person about, with no answer yet, is not one
     // that runs: nothing of it is coming to move.
     let mut asking = mirror(vec![
         started(1),
         user("go"),
-        call("agent", json!({"action": "wait"})),
+        call("agent", json!({"action": "send", "name": "review", "prompt": "look"})),
         ruled("a", "ask", None),
     ]);
     asking.status = Some(working());

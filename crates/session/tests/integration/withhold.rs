@@ -319,6 +319,7 @@ fn withheld_and_taken(file: &Media) -> Vec<Record> {
                 ..Message::text(Role::User, "look".into())
             }),
             input: None,
+            completions: Vec::new(),
         },
         Record::Withheld(Withheld {
             files: vec![file.clone()],
@@ -413,10 +414,12 @@ fn a_session_a_refusal_bricked_goes_on_after_one_more_refusal() {
         Record::Message {
             message: Box::new(Message::text(Role::User, "make a picture".into())),
             input: None,
+            completions: Vec::new(),
         },
         Record::Message {
             message: Box::new(reply),
             input: None,
+            completions: Vec::new(),
         },
         Record::Policy(PolicyRecord {
             tool_call_id: "c1".into(),
@@ -433,6 +436,7 @@ fn a_session_a_refusal_bricked_goes_on_after_one_more_refusal() {
         Record::Message {
             message: Box::new(shown),
             input: None,
+            completions: Vec::new(),
         },
         Record::Attempt(Attempt {
             attempt: 1,
@@ -483,6 +487,7 @@ fn another_endpoint_or_model_proves_nothing() {
         Record::Message {
             message: Box::new(Message::text(Role::User, "look".into())),
             input: None,
+            completions: Vec::new(),
         },
         // The file, carried by a request this model took.
         Record::Message {
@@ -491,6 +496,7 @@ fn another_endpoint_or_model_proves_nothing() {
                 ..Message::text(Role::User, "and this".into())
             }),
             input: None,
+            completions: Vec::new(),
         },
         Record::Attempt(Attempt {
             attempt: 1,
@@ -536,6 +542,7 @@ fn a_turn_a_crash_left_between_the_record_and_the_retry_lets_the_file_go() {
                 ..Message::text(Role::User, "look".into())
             }),
             input: None,
+            completions: Vec::new(),
         },
         Record::Withheld(Withheld {
             files: vec![file.clone()],
@@ -576,6 +583,7 @@ fn a_request_that_failed_after_the_provider_took_it_proves_no_file() {
                 ..Message::text(Role::User, "look".into())
             }),
             input: None,
+            completions: Vec::new(),
         },
         // A 2xx whose reply broke after the body was read: whatever the
         // status says, there is no answer the provider gave of this request.
@@ -645,6 +653,7 @@ fn history_keeps_a_row_with_no_turn_open_and_says_the_file_went_again() {
             Record::Message {
                 message: Box::new(Message::text(Role::User, "look".into())),
                 input: None,
+                completions: Vec::new(),
             },
             Record::Done(Done {
                 turn: 1,

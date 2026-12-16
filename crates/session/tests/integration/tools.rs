@@ -88,7 +88,6 @@ fn stored(config: Config, name: &str) -> Session {
         ran: Ok(Box::new(message)),
     });
     session.reply(answer("ready"));
-    session.rested();
 
     let mut resumed = Session::resumed(config, session.log);
     resumed.keys = session.keys;
@@ -266,7 +265,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
         (
             offered(json!({})),
             "agent",
-            json!({"action": "wait", "timeout": 3601}),
+            json!({"action": "wait"}),
         ),
         (
             offered(json!({})),
@@ -326,8 +325,6 @@ fn a_send_records_its_child_and_dispatch_before_running() {
         panic!("agent request")
     };
     assert_eq!(request.dispatch.as_ref(), Some(dispatch));
-    // A send has no value to store; only a wait on one child does (contract 3.1).
-    assert_eq!(request.arguments.store, None);
     assert!(matches!(&request.arguments.action,
         AgentAction::Send { profile: Some(profile), attach: Some(load), .. }
             if profile == "coder" && load == "notes"
@@ -506,33 +503,31 @@ fn later_sends_resolve_profiles_only_after_the_earlier_send_returns() {
 }
 
 #[test]
-fn waits_and_stops_bypass_rules_and_stopping_a_wait_only_kills_the_wait() {
+fn stops_bypass_rules_and_stopping_a_stop_only_kills_the_stop() {
     let mut session = parent(offered(json!({"agent": {".*": "deny"}})));
-    session.prompt("wait");
+    session.prompt("stop");
     batch(
         &mut session,
-        vec![call("wait", "agent", json!({"action": "status"}))],
+        vec![call("stop", "agent", json!({"action": "stop", "name": "worker"}))],
     );
     assert_eq!(session.phase(), Some(Phase::Agents));
-    let ToolRequest::Agent(request) = running(&session, "wait") else {
+    let ToolRequest::Agent(request) = running(&session, "stop") else {
         panic!("agent request")
     };
     assert!(request.dispatch.is_none());
-    assert!(
-        matches!(&request.arguments.action, AgentAction::Status { names } if names == &["worker"])
-    );
+    assert!(matches!(&request.arguments.action, AgentAction::Stop { name } if name == "worker"));
     assert!(
         session
             .machine
             .state()
-            .decision("wait")
+            .decision("stop")
             .unwrap()
             .rule
             .is_none()
     );
 
     session.feed(Input::Stop);
-    assert!(session.has(|effect| matches!(effect, Effect::Kill { call } if call == "wait")));
+    assert!(session.has(|effect| matches!(effect, Effect::Kill { call } if call == "stop")));
     assert_eq!(session.phase(), Some(Phase::Stopping));
     assert_eq!(
         session
@@ -542,43 +537,31 @@ fn waits_and_stops_bypass_rules_and_stopping_a_wait_only_kills_the_wait() {
             .count(),
         1
     );
-    session.ran("wait", Status::Cancelled);
+    session.ran("stop", Status::Cancelled);
     assert_eq!(outcome(&session), Outcome::Cancelled);
-
-    let mut stopped = parent(offered(json!({"agent": {".*": "deny"}})));
-    stopped.prompt("stop child");
-    batch(
-        &mut stopped,
-        vec![call(
-            "stop",
-            "agent",
-            json!({"action": "stop", "name": "worker"}),
-        )],
-    );
-    assert!(stopped.runs("stop"));
 }
 
 #[test]
 fn mixed_batches_stay_in_tool_until_the_last_non_agent_result() {
     for agent_first in [false, true] {
         let mut session = parent(unasked(offered(json!({}))));
-        session.prompt("work and wait");
+        session.prompt("work and stop");
         let shell = call("shell", "shell", json!({"command": "true"}));
-        let wait = call(
-            "wait",
+        let stop = call(
+            "stop",
             "agent",
-            json!({"action": "wait", "names": ["worker"]}),
+            json!({"action": "stop", "name": "worker"}),
         );
         let calls = if agent_first {
-            vec![wait, shell]
+            vec![stop, shell]
         } else {
-            vec![shell, wait]
+            vec![shell, stop]
         };
         batch(&mut session, calls);
         assert_eq!(session.phase(), Some(Phase::Tool));
 
         if agent_first {
-            session.ran("wait", Status::Exited);
+            session.ran("stop", Status::Exited);
             assert_eq!(session.phase(), Some(Phase::Tool));
         } else {
             session.ran("shell", Status::Exited);
@@ -1026,7 +1009,7 @@ fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
     assert_eq!(
         said.content.as_deref().unwrap_or_default(),
         "not run: the tool \"raw\" reads its command on its stdin: \
-         give the command as it is, without `load`"
+         give the command as it is, without `read`"
     );
 
     // The command alone runs, on the stdin of the shell, with what its
@@ -1062,10 +1045,11 @@ fn invalid_sends_and_unknown_child_actions_never_schedule_a_worker() {
     for args in [
         json!({"action": "send", "name": "worker", "profile": "other", "prompt": "go"}),
         json!({"action": "send", "name": "new", "prompt": "go"}),
-        // A send has no value to keep: `store` is a wait's alone.
+        // A send has no value to keep, and wait/status are no longer actions.
         json!({"action": "send", "name": "worker", "profile": "coder", "prompt": "go", "store": "answer"}),
         json!({"action": "send", "name": "WORKER", "profile": "coder", "prompt": "go"}),
-        json!({"action": "wait", "names": ["missing"]}),
+        json!({"action": "wait", "names": ["worker"]}),
+        json!({"action": "status"}),
         json!({"action": "stop", "name": "missing"}),
     ] {
         let mut session = parent(unasked(offered(json!({}))));
@@ -1151,9 +1135,9 @@ fn auto_keeps_denies_and_promotes_asks_for_all_tools_with_view_offered() {
 }
 
 #[test]
-fn a_wait_in_the_same_batch_sees_the_child_created_by_its_send() {
+fn a_stop_in_the_same_batch_sees_the_child_created_by_its_send() {
     let mut session = Session::new(unasked(offered(json!({}))));
-    session.prompt("delegate then wait");
+    session.prompt("delegate then stop");
     batch(
         &mut session,
         vec![
@@ -1162,35 +1146,13 @@ fn a_wait_in_the_same_batch_sees_the_child_created_by_its_send() {
                 "agent",
                 json!({"action": "send", "name": "worker", "profile": "coder", "prompt": "go"}),
             ),
-            call("wait", "agent", json!({"action": "wait"})),
+            call("stop", "agent", json!({"action": "stop", "name": "worker"})),
         ],
     );
-    assert!(!session.runs("wait"));
+    assert!(!session.runs("stop"));
     session.ran("send", Status::Exited);
-    let ToolRequest::Agent(request) = running(&session, "wait") else {
-        panic!("agent wait")
+    let ToolRequest::Agent(request) = running(&session, "stop") else {
+        panic!("agent stop")
     };
-    assert!(
-        matches!(&request.arguments.action, AgentAction::Wait { names, .. } if names == &["worker"])
-    );
-}
-
-#[test]
-fn duplicate_wait_names_are_deduplicated_in_order() {
-    let mut session = parent(offered(json!({})));
-    session.prompt("wait");
-    batch(
-        &mut session,
-        vec![call(
-            "wait",
-            "agent",
-            json!({"action": "wait", "names": ["worker", "worker"]}),
-        )],
-    );
-    let ToolRequest::Agent(request) = running(&session, "wait") else {
-        panic!("agent request")
-    };
-    assert!(
-        matches!(&request.arguments.action, AgentAction::Wait { names, .. } if names == &["worker"])
-    );
+    assert!(matches!(&request.arguments.action, AgentAction::Stop { name } if name == "worker"));
 }

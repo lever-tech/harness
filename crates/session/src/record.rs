@@ -3,7 +3,7 @@
 //! fact about a session is derived from the records before it.
 use lh_core::{
     argv::Shell,
-    conversation::Message,
+    conversation::{Message, child_named, store_named},
     error::Error,
     grant::Grant,
     media::Media,
@@ -12,12 +12,18 @@ use lh_core::{
     },
     status::Timing,
     text,
+    value::Ref,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 35;
+pub const VERSION: u32 = 36;
+
+/// The most of a child answer a completion digest previews.
+pub const PREVIEW_LIMIT: usize = 512;
+/// The most of a completion header or storage problem a record carries.
+pub const COMPLETION_TEXT_LIMIT: usize = 512;
 
 /// A record's ordinal in its log. The `session` record is 0.
 pub type Seq = u64;
@@ -86,11 +92,14 @@ pub enum Record {
     /// A turn begins.
     Started { turn: u64, at_ms: u64 },
     /// A message enters the context. `input` names the queued prompt a user
-    /// message consumes.
+    /// message consumes; `completions` names the completion records a digest
+    /// message delivers.
     Message {
         message: Box<Message>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        completions: Vec<Seq>,
     },
     /// One exchange with the model, as facts: never content or a credential.
     /// A warm request writes one in no turn: it changed nothing.
@@ -115,6 +124,10 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch: Option<Dispatch>,
     },
+    /// A child of this session ended a turn. Its full answer is stored as a
+    /// value under `load` (or could not be, as `problem` says); the parent is
+    /// told in one bounded digest at its next boundary, or woken if idle.
+    Completion(Completion),
     /// A turn ended.
     Done(Done),
 }
@@ -125,6 +138,47 @@ impl fmt::Debug for Record {
             Ok(line) => f.write_str(&line),
             Err(_) => f.write_str("<unprintable record>"),
         }
+    }
+}
+
+
+/// What a child's finished turn tells its parent, bounded: the full answer
+/// lives in the parent's object store, when it could be stored.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Completion {
+    /// The child's name under its parent.
+    pub child: String,
+    /// One line saying which child and how its turn ended.
+    pub header: String,
+    /// The stored name the full answer is bound to, when `value` is present.
+    pub load: String,
+    /// Bytes of the full answer.
+    pub bytes: u64,
+    /// A bounded, escaped start of the answer.
+    pub preview: String,
+    /// The stored answer in the parent's objects/ directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Ref>,
+    /// Why the full answer could not be stored, instead of `value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+impl Completion {
+    pub fn valid(&self) -> bool {
+        let stored = match (&self.value, &self.problem) {
+            (Some(value), None) => {
+                value.valid() && value.bytes == self.bytes && self.bytes <= lh_core::value::VALUE_LIMIT
+            }
+            (None, Some(problem)) => text::valid(problem, COMPLETION_TEXT_LIMIT),
+            _ => false,
+        };
+
+        stored
+            && child_named(&self.child)
+            && text::valid(&self.header, COMPLETION_TEXT_LIMIT)
+            && store_named(&self.load)
+            && text::valid(&self.preview, PREVIEW_LIMIT)
     }
 }
 

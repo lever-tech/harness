@@ -175,7 +175,7 @@ fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
         timeout,
         max_timeout: 86_400,
         view: false,
-        load: None,
+        load: Vec::new(),
         store: None,
         output_bytes: 1024,
     }
@@ -251,7 +251,7 @@ fn feed(steps: &[&str], timeout: u32, input: &[u8]) -> (ToolResult, String) {
     let path = dir.path().join("tool-3.bin");
     std::fs::write(&path, input).unwrap();
     let call = ShellCall {
-        load: Some("3".into()),
+        load: vec!["3".into()],
         ..shell_call(&environment(steps), command, timeout)
     };
     let stdin = File::open(&path).unwrap();

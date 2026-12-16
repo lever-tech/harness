@@ -3,7 +3,7 @@
 //! whole, and the lists are told.
 use super::{
     common::*,
-    registry::{idle, reply, send, wait},
+    registry::{idle, reply, send},
 };
 use lh_core::{error::Result, record::InputOrigin, time::Moment};
 use lh_daemon::{
@@ -104,17 +104,6 @@ fn fork(inbox: &Sender<Post>, id: &str) -> Result<String> {
     heard(&made)
 }
 
-/// A session with an agent, `review`, that has answered: the session's
-/// id, and the answer.
-fn begun(inbox: &Sender<Post>) -> (String, String) {
-    begun_with(inbox, None)
-}
-
-/// `begun` at a name of the caller's.
-fn begun_named(inbox: &Sender<Post>, id: &str) -> (String, String) {
-    begun_with(inbox, Some(id))
-}
-
 /// A session with no turn yet.
 fn created(inbox: &Sender<Post>, id: Option<&str>) -> String {
     let (sender, made) = channel();
@@ -133,20 +122,50 @@ fn created(inbox: &Sender<Post>, id: Option<&str>) -> String {
     heard(&made).unwrap()
 }
 
-fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
-    let root = created(inbox, id);
+/// A session with an agent, `review`, that has answered: the session's
+/// id, and the answer.
+fn begun(dir: &Dir, inbox: &Sender<Post>) -> (String, String) {
+    begun_with(dir, inbox, None)
+}
 
-    // An agent of it, which has answered.
+/// `begun` at a name of the caller's.
+fn begun_named(dir: &Dir, inbox: &Sender<Post>, id: &str) -> (String, String) {
+    begun_with(dir, inbox, Some(id))
+}
+
+fn begun_with(dir: &Dir, inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
+    let root = id
+        .map(str::to_owned)
+        .unwrap_or_else(|| lh_host::session::id::new_id().unwrap());
+    seed_root(&sessions(dir), &root, Some(("review", "reviewer")));
+
+    // An agent of it, which has answered and whose completion woke the parent.
     let (told, said) = reply();
     let post = send(&root, "review", "look", 7, 4, told);
     inbox.send(post).ok().unwrap();
-    heard(&said).unwrap();
-
-    let (told, said) = reply();
-    let post = wait(&root, "w", &["review"], None, told);
-    inbox.send(post).ok().unwrap();
     let answer = heard(&said).unwrap();
-    assert_eq!(answer, "review (reviewer): done · 1 turn\nheard: look\n");
+
+    let review = format!("{root}/review");
+    let (watch, briefs) = channel();
+    inbox.send(Post::Watch(watch.into())).ok().unwrap();
+    let (mut child_idle, mut root_done) = (false, false);
+    for _ in 0..MESSAGES {
+        if child_idle && root_done {
+            break;
+        }
+        let Down::Briefs { briefs } = heard(&briefs) else {
+            continue;
+        };
+        for brief in briefs {
+            if brief.id == review && brief.phase.is_none() {
+                child_idle = true;
+            }
+            if brief.id == root && brief.turns >= 1 && brief.phase.is_none() {
+                root_done = true;
+            }
+        }
+    }
+    assert!(child_idle && root_done, "the child answered and the parent woke");
 
     (root, answer)
 }
@@ -240,7 +259,7 @@ fn told_archived(list: &Receiver<Down>, ids: &[&str], flag: bool) {
 fn a_session_is_archived_by_its_marker_and_stays_reachable() {
     let dir = Dir::new();
     let inbox = owner(&dir);
-    let (root, _answer) = begun(&inbox);
+    let (root, _answer) = begun(&dir, &inbox);
     let review = format!("{root}/review");
 
     let (list, lists) = channel();
@@ -315,7 +334,7 @@ fn a_session_is_archived_by_its_marker_and_stays_reachable() {
 fn a_session_is_made_again_with_its_agents_and_is_nobodys_but_its_own() {
     let dir = Dir::new();
     let inbox = owner(&dir);
-    let (root, answer) = begun(&inbox);
+    let (root, _answer) = begun(&dir, &inbox);
     let review = format!("{root}/review");
 
     let (list, lists) = channel();
@@ -341,13 +360,15 @@ fn a_session_is_made_again_with_its_agents_and_is_nobodys_but_its_own() {
         );
     }
 
-    // The agent's answer is what it was, and the first session's is still.
+    // The agent's answer is in both copies, and the first session's is still.
     for parent in [&copy, &root] {
-        let (told, said) = reply();
-        let post = wait(parent, "w", &["review"], Some(0), told);
-        inbox.send(post).ok().unwrap();
-
-        assert_eq!(heard(&said).unwrap(), answer);
+        let child_log = home
+            .join(parent)
+            .join("agents")
+            .join("review")
+            .join(&log);
+        let written = std::fs::read_to_string(child_log).unwrap();
+        assert!(written.contains("heard: look"), "{parent} kept its answer");
     }
 
     // An agent is made again as a session a person began.
@@ -370,7 +391,7 @@ fn a_session_is_made_again_with_its_agents_and_is_nobodys_but_its_own() {
 fn a_session_is_deleted_with_its_agents_and_its_files_are_gone() {
     let dir = Dir::new();
     let inbox = owner(&dir);
-    let (root, _) = begun(&inbox);
+    let (root, _) = begun(&dir, &inbox);
     let review = format!("{root}/review");
     let (home, state) = (sessions(&dir), dir.0.path().to_owned());
 
@@ -427,7 +448,7 @@ fn a_session_is_deleted_with_its_agents_and_its_files_are_gone() {
 fn a_folded_id_names_the_session_as_it_is_archived_and_deleted() {
     let dir = Dir::new();
     let inbox = owner(&dir);
-    let (root, _) = begun_named(&inbox, "k7m2x9qd");
+    let (root, _) = begun_named(&dir, &inbox, "k7m2x9qd");
     assert_eq!(root, "k7m2x9qd");
     let review = format!("{root}/review");
 
@@ -482,7 +503,7 @@ fn shutdown_cancels_and_joins_in_flight_fs_worker_cleanly() {
     let inbox = registry.inbox();
     let thread = thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
 
-    let (id, _) = begun(&inbox);
+    let (id, _) = begun(&dir, &inbox);
     let (reply_tx, reply_rx) = channel();
     inbox
         .send(Post::Fork {
@@ -533,8 +554,8 @@ fn a_session_put_away_is_copied_as_it_lies_and_the_copy_is_put_away() {
 fn a_session_put_away_is_warmed_as_it_would_be_unarchived() {
     let dir = Dir::new();
     let inbox = owner(&dir);
-    let (root, _answer) = begun(&inbox);
-    let (other, _other_answer) = begun(&inbox);
+    let (root, _answer) = begun(&dir, &inbox);
+    let (other, _other_answer) = begun(&dir, &inbox);
 
     archive(&inbox, &root, false).unwrap();
     assert!(sessions(&dir).join(&root).join("archived").is_file());

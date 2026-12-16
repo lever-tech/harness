@@ -65,7 +65,6 @@ impl<H: Host> Registry<H> {
                 let _ = entry.handle.mail(Mail::Close);
             }
             self.known.remove(id);
-            self.rests.remove(id);
         }
     }
 

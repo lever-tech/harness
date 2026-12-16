@@ -177,7 +177,7 @@ fn stored_structured_value_is_the_exact_input_of_a_later_shell() {
                 timeout: 10,
                 max_timeout: 86_400,
                 view: false,
-                load: Some("json".into()),
+                load: vec!["json".into()],
                 store: None,
                 output_bytes: 32768,
             }),

@@ -657,14 +657,14 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
         (
             call(
                 "agent",
-                json!({"action": "wait", "names": ["review"], "timeout": 30}),
+                json!({"action": "stop", "name": "review"}),
             ),
             Some(tool_result(
                 json!({"status": "exited", "exit_code": 0, "elapsed_ms": 400}),
             )),
         ),
         (
-            call("agent", json!({"stop": "review"})),
+            call("agent", json!({"action": "stop", "name": "review"})),
             Some(tool_result(
                 json!({"status": "skipped", "reason": "denied"}),
             )),
@@ -729,17 +729,16 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
             .contains(&"x".repeat(260))
     );
 
-    // AgentAction::Wait includes its timeout in the single-row head.
-    let wait_mirror = mirror(vec![
+    // An agent stop uses the core's wording in the single-row head.
+    let stop_mirror = mirror(vec![
         started(1),
-        call(
-            "agent",
-            json!({"action": "wait", "names": ["review"], "timeout": 30}),
-        ),
+        call("agent", json!({"action": "stop", "name": "review"})),
         tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
     ]);
-    let wait_head = words(Lines::new(&wait_mirror, &env).head(&key, 40, true));
-    assert_eq!(wait_head, ["wait for review · timeout 30s       0.2s"]);
+    let stop_head = words(Lines::new(&stop_mirror, &env).head(&key, 40, true));
+    assert_eq!(stop_head.len(), 1);
+    assert!(stop_head[0].starts_with("stop review"), "{stop_head:?}");
+    assert!(stop_head[0].ends_with("0.2s"), "{stop_head:?}");
 
     // Narrow terminals clip facts onto the same row instead of spilling onto a second row.
     let narrow_mirror = mirror(vec![

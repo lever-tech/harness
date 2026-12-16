@@ -148,23 +148,21 @@ fn another_view_explicitly_cancels_the_same_provider_request() {
 }
 
 #[test]
-fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishes() {
+fn direct_multiline_child_input_is_delivered_once_while_the_child_works() {
     let prompt = "initial delegated child prompt";
-    let calls = json!([
-        lh_testkit::tool_call(
-            0,
-            "send",
-            "agent",
-            json!({"action": "send", "name": "w", "profile": "worker", "prompt": prompt})
-        ),
-        lh_testkit::tool_call(
-            1,
-            "wait",
-            "agent",
-            json!({"action": "wait", "names": ["w"]})
-        ),
-    ]);
-    let lead = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let calls = json!([lh_testkit::tool_call(
+        0,
+        "send",
+        "agent",
+        json!({"action": "send", "name": "w", "profile": "worker", "prompt": prompt})
+    )]);
+    let lead = Peer::serve_open(move |n, _, stream| {
+        let reply = match n {
+            0 => response(&chat(Some(calls.clone()))),
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
     let (started, arrived) = mpsc::channel();
     let (release, waiting) = mpsc::channel();
     let worker = Peer::serve(2, move |n, stream| {
@@ -191,8 +189,11 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
     drop(connection);
     let mut a = Pty::attach(root.path(), &owner.state, None);
     let session = a.session(&owner.state);
-    a.send(b"delegate and wait\r");
+    a.send(b"delegate\r");
     a.until("first child request", |_| arrived.try_recv() == Ok(0));
+    a.until("the parent turn ended", |_| {
+        turns(&owner.state, &session) == 1
+    });
     let child = format!("{session}/w");
     let mut b = Pty::attach(root.path(), &owner.state, Some(&child));
     b.shown("initial delegated child prompt");
@@ -210,17 +211,42 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
         users(&journal(&owner.state, &child)),
         ["initial delegated child prompt", queued]
     );
-    assert_eq!(turns(&owner.state, &session), 0);
     release.send(()).unwrap();
-    a.finished(&owner.state, &session, 1);
+    a.until("the child completion", |_| {
+        let records = journal(&owner.state, &session);
+        let done: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Done(done) => Some(done),
+                _ => None,
+            })
+            .collect();
+        records
+            .iter()
+            .filter(|r| matches!(r, Record::Completion(_)))
+            .count()
+            == 1
+            && done.len() == 2
+            && done.iter().all(|done| done.outcome == Outcome::Completed)
+    });
+    let records = journal(&owner.state, &session);
+    let previews: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Completion(completion) => Some(completion.preview.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        previews
+            .iter()
+            .any(|preview| preview.contains("child handled the complete multiline intervention")),
+        "{previews:?}"
+    );
     a.quit();
     assert_eq!(turns(&owner.state, &child), 1);
-    let requests = lead.finish();
-    let waited = lh_testkit::body(&requests[1]).to_string();
-    assert!(
-        waited.contains("child handled the complete multiline intervention"),
-        "{waited}"
-    );
+    let requests = lead.stop();
+    assert_eq!(requests.len(), 3);
     let requests = worker.finish();
     assert_eq!(requests.len(), 2);
     assert_eq!(
@@ -248,20 +274,14 @@ fn child_approvals_are_queued_and_answered_from_the_root_session() {
             "agent",
             json!({"action": "send", "name": "b", "profile": "worker-b", "prompt": "run b"})
         ),
-        lh_testkit::tool_call(
-            2,
-            "wait-a",
-            "agent",
-            json!({"action": "wait", "names": ["a"]})
-        ),
-        lh_testkit::tool_call(
-            3,
-            "wait-b",
-            "agent",
-            json!({"action": "wait", "names": ["b"]})
-        ),
     ]);
-    let lead = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let lead = Peer::serve_open(move |n, _, stream| {
+        let reply = match n {
+            0 => response(&chat(Some(calls.clone()))),
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
     let worker_a = Peer::start(vec![
         response(&chat(Some(json!([call(0, "call-a", "echo from-child-a")])))),
         response(&chat(None).replace("finished", "alpha-done")),
@@ -301,16 +321,41 @@ fn child_approvals_are_queued_and_answered_from_the_root_session() {
 
     // Approve the second child directly from the root session.
     term.send(b"y");
-    term.finished(&owner.state, &session, 1);
+    term.until("both child completions", |_| {
+        let records = journal(&owner.state, &session);
+        let completions = records
+            .iter()
+            .filter(|r| matches!(r, Record::Completion(_)))
+            .count();
+        let done = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Done(done) => Some(done),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        completions == 2
+            && !done.is_empty()
+            && done
+                .iter()
+                .all(|done| done.outcome == Outcome::Completed)
+            && matches!(records.last(), Some(Record::Done(_)))
+    });
+    let records = journal(&owner.state, &session);
+    let previews: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Completion(completion) => Some(completion.preview.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(previews.iter().any(|p| p.contains("alpha-done")), "{previews:?}");
+    assert!(previews.iter().any(|p| p.contains("beta-done")), "{previews:?}");
     term.quit();
 
     assert_eq!(turns(&owner.state, &format!("{session}/a")), 1);
     assert_eq!(turns(&owner.state, &format!("{session}/b")), 1);
-
-    let requests = lead.finish();
-    let waited = lh_testkit::body(&requests[1]).to_string();
-    assert!(waited.contains("alpha-done"), "{waited}");
-    assert!(waited.contains("beta-done"), "{waited}");
+    lead.stop();
     assert_eq!(worker_a.finish().len(), 2);
     assert_eq!(worker_b.finish().len(), 2);
 }

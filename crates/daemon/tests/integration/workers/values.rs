@@ -25,7 +25,7 @@ fn start(session: &mut Session, command: &str) {
                 timeout: 1,
                 max_timeout: 86_400,
                 view: false,
-                load: None,
+                load: Vec::new(),
                 store: None,
                 output_bytes: 32768,
             }),

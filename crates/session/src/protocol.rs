@@ -513,9 +513,9 @@ pub enum Up {
         /// the wire carries is unchanged.
         switch: Option<Box<Switch>>,
     },
-    /// Summarize the context now when idle, resting, or in reply backoff, and
-    /// otherwise stage compaction for the next step boundary. `Done` or
-    /// `Failed` answers by `tag`.
+    /// Summarize the context now when idle or in reply backoff, and otherwise
+    /// stage compaction for the next step boundary. `Done` or `Failed` answers
+    /// by `tag`.
     Compact {
         tag: u64,
         session: String,

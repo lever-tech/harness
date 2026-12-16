@@ -26,9 +26,10 @@ pub struct ShellCall {
     pub max_timeout: u32,
     /// Stdout is a file for the model to look at, and stderr the text.
     pub view: bool,
-    /// What stdin reads: a stored output, an attachment or a mounted file;
-    /// without one, stdin is empty. The host opens it when the call runs.
-    pub load: Option<String>,
+    /// What stdin reads: stored outputs, attachments or mounted files, in
+    /// order; without any, stdin is empty. The host opens them when the call
+    /// runs.
+    pub load: Vec<String>,
     /// The name the output is stored under; the model then reads only its size.
     pub store: Option<String>,
     /// Bytes of the call's output the model reads at most.

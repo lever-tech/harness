@@ -5,13 +5,15 @@ use lh_core::{
     model::ModelResult,
     record::InputOrigin,
     status::Phase,
+    text,
     time::{Moment, Wall},
     usage::Speed,
+    value::{Id, Kind, Ref},
 };
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Exchange, Input, Machine, Now, Sent, ShellLimits},
-    record::{Outcome, Record, VERSION},
+    record::{Completion, Outcome, PREVIEW_LIMIT, Record, VERSION},
     retry::Budget,
 };
 use serde_json::{Value, json};
@@ -56,6 +58,34 @@ pub fn grant(policy: Value, auto: bool) -> Grant {
 
 /// What the profile says of the shell `name`: how long its commands may
 /// take, and how much of their output the model reads.
+
+/// A child completion record with its answer stored under `load`, for the
+/// machine tests that do not run a real daemon object store.
+pub fn completion(child: &str, load: &str, answer: &str) -> Completion {
+    let bytes = answer.len() as u64;
+    let seed = answer.bytes().fold(1u64, |sum, byte| {
+        sum.wrapping_mul(131).wrapping_add(byte as u64)
+    });
+    let id = Id::try_from(format!("{seed:064x}")).unwrap();
+
+    Completion {
+        child: child.into(),
+        header: format!("{child} finished"),
+        load: load.into(),
+        bytes,
+        preview: text::prefix(answer, PREVIEW_LIMIT).to_owned(),
+        value: Some(Ref {
+            id,
+            kind: Kind::Bytes,
+            bytes,
+            media: None,
+            partial: false,
+            lines: None,
+        }),
+        problem: None,
+    }
+}
+
 pub fn limits(name: &str, timeout_s: u32, output_bytes: usize) -> ShellLimits {
     ShellLimits {
         name: name.into(),
@@ -220,29 +250,6 @@ impl Session {
             call: call.into(),
             ran: Ok(Box::new(message)),
         });
-    }
-
-    /// The key of the rest asked for since the last look, which must be
-    /// the only one.
-    pub fn rest(&mut self) -> u64 {
-        let mut keys = Vec::new();
-
-        self.effects.retain(|effect| match effect {
-            Effect::Rest { key } => {
-                keys.push(*key);
-                false
-            }
-            _ => true,
-        });
-
-        assert_eq!(keys.len(), 1, "one rest is asked");
-        keys[0]
-    }
-
-    /// No agent runs, and none has anything to say.
-    pub fn rested(&mut self) {
-        let key = self.rest();
-        self.feed(Input::Rested { key });
     }
 
     pub fn phase(&self) -> Option<Phase> {

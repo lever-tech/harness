@@ -76,12 +76,15 @@ fn shell(args: &Arguments) -> (String, String) {
     let what = args.command.clone().unwrap_or_else(|| READ.into());
     let mut asks = String::new();
 
-    // With a command the named value is its stdin; alone, the call is that
-    // read, so the name follows the word instead of a redirect.
-    match (&args.command, &args.read) {
-        (Some(_), Some(read)) => asks = format!(" < {read:?}"),
-        (None, Some(read)) => asks = format!(" {read:?}"),
-        (Some(_), None) | (None, None) => {}
+    // With a command the named values are its stdin; alone, the call is that
+    // read, so the names follow the word instead of a redirect.
+    let reads: Vec<_> = args.read.iter().map(|read| format!("{read:?}")).collect();
+    match (&args.command, reads.is_empty()) {
+        (Some(_), false) => {
+            asks = reads.iter().map(|read| format!(" < {read}")).collect();
+        }
+        (None, false) => asks = format!(" {}", reads.join(" ")),
+        (Some(_), true) | (None, true) => {}
     }
     asks += &output(args.store.as_deref(), args.view, args.timeout);
 
@@ -114,26 +117,19 @@ fn mcp(args: &McpArguments) -> (String, String) {
     (what, mcp_extra(args))
 }
 
-/// The input, output, and timeout suffix of an agent call.
+/// The input suffix of an agent call.
 fn agent_extra(args: &AgentArguments) -> String {
-    let mut asks = String::new();
-    let timeout = match &args.action {
-        AgentAction::Send { attach, .. } => {
-            if let Some(attach) = attach {
-                asks = format!(" < {attach:?}");
-            }
-            None
-        }
-        AgentAction::Wait { timeout, .. } => *timeout,
-        AgentAction::Stop { .. } | AgentAction::Status { .. } => None,
-    };
-
-    asks += &output(args.store.as_deref(), false, timeout);
-    asks
+    match &args.action {
+        AgentAction::Send {
+            attach: Some(attach),
+            ..
+        } => format!(" < {attach:?}"),
+        _ => String::new(),
+    }
 }
 
 /// A child is told what to do in the core's own words; a send also reads one
-/// value into its prompt, and a wait carries its timeout.
+/// value into its prompt.
 fn agent(args: &AgentArguments) -> (String, String) {
     (conversation::agent_text(&args.action), agent_extra(args))
 }
@@ -677,17 +673,11 @@ pub(super) fn review_call(call: &Call) -> String {
                 if let Some(attach) = attach {
                     head += &format!(" < {attach:?}");
                 }
-                head += &output(args.store.as_deref(), false, None);
 
                 format!("{head}\n{prompt}")
             }
-            action @ (AgentAction::Wait { .. }
-            | AgentAction::Stop { .. }
-            | AgentAction::Status { .. }) => {
-                let (what, asks) = agent(&AgentArguments {
-                    action,
-                    store: args.store,
-                });
+            AgentAction::Stop { .. } => {
+                let (what, asks) = agent(&args);
 
                 what + &asks
             }

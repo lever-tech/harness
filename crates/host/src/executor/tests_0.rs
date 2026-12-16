@@ -100,7 +100,7 @@ fn shell_call(program: &str) -> ShellCall {
         timeout: 1,
         max_timeout: 86_400,
         view: false,
-        load: None,
+        load: Vec::new(),
         store: None,
         output_bytes: 1024,
     }

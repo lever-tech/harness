@@ -171,10 +171,6 @@ impl Workers for Notes {
         self.asked.push(Asked::Kill(call.to_owned()));
     }
 
-    fn rest(&mut self, key: u64, back: Handle) {
-        back.send(Input::Rested { key });
-    }
-
     /// A profile is its name as the model, but for `nosuch`, which there
     /// is not, and `broken`, whose frame no session can take. A model named
     /// is the frame's model, and `nosuch` is not one either.
@@ -1181,6 +1177,7 @@ fn reads_keep_to_their_byte_budget_record_limit_and_line_limit() {
     // pass it together, though far fewer than `PAGE_RECORDS`.
     let text = |fill: &str, bytes: usize| Record::Message {
         input: None,
+        completions: Vec::new(),
         message: Box::new(Message::text(Role::User, fill.repeat(bytes))),
     };
     log.append(&text("a", lh_daemon::log::RECORD_LIMIT - (1 << 20)))

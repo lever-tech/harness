@@ -117,8 +117,8 @@ impl Call {
             }
         };
         let timeout = shell_timeout(take("timeout"))?;
-        let read = read.map(|read| load(Some(read))).transpose()?.flatten();
-        if command.is_none() && read.is_none() {
+        let read = reads(read)?;
+        if command.is_none() && read.is_empty() {
             return Err("give command to run, or read to return a value".into());
         }
         // A read of a large value is bounded as a command is: a `timeout`
@@ -240,12 +240,9 @@ impl Call {
             })?;
         let given = [
             ("name", take("name")),
-            ("names", take("names")),
             ("profile", take("profile")),
             ("prompt", take("prompt")),
             ("attach", attach.clone()),
-            ("timeout", take("timeout")),
-            ("store", take("store")),
         ];
         if let Some((field, _)) = given
             .iter()
@@ -278,19 +275,12 @@ impl Call {
                     attach,
                 }
             }
-            "wait" => AgentAction::Wait {
-                names: names(field("names"))?,
-                timeout: timeout(field("timeout"))?,
-            },
             "stop" => AgentAction::Stop {
                 name: child(field("name"))?,
             },
-            _ => AgentAction::Status {
-                names: names(field("names"))?,
-            },
+            _ => unreachable!("only listed actions survive"),
         };
-        let store = store(field("store"))?;
-        Ok(AgentArguments { action, store })
+        Ok(AgentArguments { action })
     }
     fn fields(&self, known: &[&str]) -> std::result::Result<Map<String, Value>, String> {
         let value = json::strict(self.function.arguments.as_bytes())
@@ -435,27 +425,6 @@ fn child(value: Option<Value>) -> std::result::Result<String, String> {
         )),
     }
 }
-/// A list of children's names, empty for all of them.
-fn names(value: Option<Value>) -> std::result::Result<Vec<String>, String> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    let Value::Array(items) = value else {
-        return Err(format!(
-            "names must be an array of children's names, [] for all, not {}",
-            kind(&value)
-        ));
-    };
-    let mut names = Vec::new();
-    for item in items {
-        let name = child(Some(item))?;
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-
-    Ok(names)
-}
 /// A profile a new child runs, by a name this session may start.
 fn profile(value: Option<Value>) -> std::result::Result<Option<String>, String> {
     match value {
@@ -479,13 +448,53 @@ fn prompt(value: Option<Value>) -> std::result::Result<String, String> {
         Some(other) => Err(format!("prompt must be a string, not {}", kind(&other))),
     }
 }
+/// One or more values to read, in order: a string, or an array of 1 to
+/// `LOADS_LIMIT` strings.
+fn reads(value: Option<Value>) -> std::result::Result<Vec<String>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let one = |name: &str| -> std::result::Result<String, String> {
+        match load(Some(Value::String(name.to_owned())))? {
+            Some(name) => Ok(name),
+            None => unreachable!("a string is a load"),
+        }
+    };
+    match value {
+        Value::String(name) => Ok(vec![one(&name)?]),
+        Value::Array(items) => {
+            if items.is_empty() || items.len() > crate::value::LOADS_LIMIT {
+                return Err(format!(
+                    "read must name 1 to {} values, not {}",
+                    crate::value::LOADS_LIMIT,
+                    items.len()
+                ));
+            }
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::String(name) => one(name),
+                    other => Err(format!(
+                        "read must be a name or an array of names, not {}",
+                        kind(other)
+                    )),
+                })
+                .collect()
+        }
+        other => Err(format!(
+            "read must be a stored output's name or number, an attachment's name, \
+             MOUNT/PATH, or / for a list of them, or an array of these, not {}",
+            text::prefix(&other.to_string(), 80)
+        )),
+    }
+}
 fn load(value: Option<Value>) -> std::result::Result<Option<String>, String> {
     match value {
         None => Ok(None),
         Some(Value::String(name)) if loadable(&name) => Ok(Some(name)),
         Some(other) => Err(format!(
-            "load must be a stored output's name or number, an attachment's name, \
-             MOUNT/PATH, or / for a list of them, not {}",
+            "read must be a stored output's name or number, an attachment's name, \
+             MOUNT/PATH, or / for a list of them, or an array of these, not {}",
             text::prefix(&other.to_string(), 80)
         )),
     }

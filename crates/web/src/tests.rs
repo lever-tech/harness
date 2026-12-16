@@ -2149,16 +2149,16 @@ fn a_call_waiting_on_its_tool_claims_no_spawn_and_says_what_the_gate_allowed() {
     assert_eq!(call["active"], true);
 }
 
-/// A call whose work is paused until a child agent is idle is work still
-/// going: a page draws the same light across it as across any other.
+/// A call sending work to a child is work still going: a page draws the same
+/// light across it as across any other.
 #[test]
-fn a_call_that_waits_on_a_child_moves_like_any_other() {
+fn a_call_on_a_child_moves_like_any_other() {
     let mut waiting = page([]);
     waiting.down(&status(Phase::Tool));
     waiting.down(&record(1, started(1)));
     waiting.down(&record(
         2,
-        called_with("a", "agent", r#"{"action":"wait"}"#),
+        called_with("a", "agent", r#"{"action":"send","name":"review","prompt":"look"}"#),
     ));
     let answer = waiting.down(&record(
         3,
@@ -2166,7 +2166,7 @@ fn a_call_that_waits_on_a_child_moves_like_any_other() {
     ));
 
     let call = block(&answer, "2:call0");
-    assert_eq!(call["head"], "wait for all");
+    assert_eq!(call["head"], "review: look");
     assert_eq!(call["active"], true);
 
     // Its result is here: nothing of it is still coming, and the page is told
@@ -2312,6 +2312,7 @@ fn web_blocks_include_attached_media_labels() {
         Record::Message {
             message: Box::new(user),
             input: None,
+            completions: Vec::new(),
         },
     ));
     let blocks = answer["state"]["blocks"].as_array().expect("blocks array");

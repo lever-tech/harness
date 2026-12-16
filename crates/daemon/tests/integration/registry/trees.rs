@@ -23,7 +23,7 @@ fn grandchildren_count() {
     assert_eq!(
         said.try_recv().unwrap().unwrap_err(),
         format!(
-            "2 agents already running under {root}, the most its profile allows: wait for one first"
+            "2 agents already running under {root}, the most its profile allows"
         )
     );
     assert_eq!(stage.starts(&format!("{root}/other")), 0);
@@ -88,13 +88,11 @@ fn stopping_blocks_sends_until_idle() {
 
     stage.post(Post::Agent {
         parent: root.clone(),
-        call: "stop".into(),
         ask: Ask::Stop {
             name: "child".into(),
         },
-        reply: Box::new(|answer, ack| {
-            assert!(answer.unwrap().text().contains("is stopping"));
-            ack.confirm();
+        reply: Box::new(|answer| {
+            assert!(answer.unwrap().contains("is stopping"));
         }),
     });
     assert_eq!(stage.mailed(&child), ["stop", "mark 2"]);
@@ -274,7 +272,6 @@ fn live_only_control_signals_do_not_cold_wake_retired_or_idle_sessions() {
     let (told, stopped) = reply();
     stage.post(Post::Agent {
         parent: root.clone(),
-        call: "stop-retired-child".into(),
         ask: Ask::Stop {
             name: "child".into(),
         },

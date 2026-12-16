@@ -339,6 +339,7 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
         .apply(&Record::Message {
             message: Box::new(message),
             input: None,
+            completions: Vec::new(),
         })
         .unwrap();
 
@@ -372,6 +373,7 @@ fn oversized_attachments_are_omitted_from_listing() {
         .apply(&Record::Message {
             message: Box::new(message),
             input: None,
+            completions: Vec::new(),
         })
         .unwrap();
 
@@ -414,6 +416,7 @@ fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
         .apply(&Record::Message {
             message: Box::new(message),
             input: None,
+            completions: Vec::new(),
         })
         .unwrap();
     let after_attach = state.next() - 1;
@@ -421,6 +424,7 @@ fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
         .apply(&Record::Message {
             message: Box::new(Message::text(Role::Assistant, "seen".into())),
             input: None,
+            completions: Vec::new(),
         })
         .unwrap();
     state.apply(&record(done(2))).unwrap();
@@ -509,6 +513,7 @@ fn media_only_input_is_accepted_and_gives_opening_fallback() {
         .apply(&Record::Message {
             message: Box::new(msg),
             input: Some(1),
+            completions: Vec::new(),
         })
         .unwrap();
     assert_eq!(state.glance().opening.as_deref(), Some("diagram.png"));

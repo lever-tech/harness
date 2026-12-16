@@ -1,0 +1,39 @@
+{
+  "config": {
+    "policy": {
+      "agent": "allow",
+      "shell": "allow"
+    }
+  },
+  "profile": {
+    "agents": [
+      "worker"
+    ]
+  },
+  "profiles": {
+    "worker": {
+      "model": {
+        "id": "worker-model"
+      },
+      "hidden": true,
+      "agents": []
+    }
+  },
+  "replies": [
+    {
+      "raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"send-1\",\"type\":\"function\",\"function\":{\"name\":\"agent\",\"arguments\":\"{\\\"action\\\":\\\"send\\\",\\\"name\\\":\\\"w\\\",\\\"profile\\\":\\\"worker\\\",\\\"prompt\\\":\\\"do the part\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    },
+    {},
+    {},
+    {}
+  ],
+  "steps": [
+    {
+      "run": "delegate",
+      "exit": 0
+    }
+  ],
+  "results": [
+    "is on it"
+  ]
+}

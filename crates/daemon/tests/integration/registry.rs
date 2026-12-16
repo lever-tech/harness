@@ -16,7 +16,7 @@ use lh_daemon::{
 use lh_session::{
     machine::Input,
     protocol::{Down, Event, Glance, PARENT_CLIENT},
-    record::Outcome,
+    record::{Outcome, PREVIEW_LIMIT},
     roster::{Attention, Brief, Ended},
 };
 use std::{
@@ -41,65 +41,11 @@ fn listed(list: &Receiver<Down>) -> Vec<Brief> {
     }
 }
 
-/// Test-only inspection helpers for `agents::Answer`.
-pub(super) trait AnswerExt {
-    fn text(&self) -> String;
-    fn value(&self) -> Option<&str>;
-    fn parts(&self) -> Vec<(&str, &str)>;
-}
-
-impl AnswerExt for lh_daemon::registry::agents::Answer {
-    fn text(&self) -> String {
-        use lh_daemon::registry::agents::Answer;
-        match self {
-            Answer::Plain(text) => text.clone(),
-            Answer::Wait { sections } => {
-                lh_daemon::registry::agents::format_wait(sections, |_, answer| {
-                    Ok::<_, std::convert::Infallible>(answer.to_owned())
-                })
-                .unwrap()
-            }
-        }
-    }
-
-    fn value(&self) -> Option<&str> {
-        use lh_daemon::registry::agents::{Answer, Body};
-        let Answer::Wait { sections, .. } = self else {
-            return None;
-        };
-        let [section] = sections.as_slice() else {
-            return None;
-        };
-        match &section.body {
-            Some(Body::Answer(answer)) => Some(answer),
-            _ => None,
-        }
-    }
-
-    fn parts(&self) -> Vec<(&str, &str)> {
-        use lh_daemon::registry::agents::{Answer, Body};
-        let Answer::Wait { sections, .. } = self else {
-            return Vec::new();
-        };
-        if sections.len() <= 1 {
-            return Vec::new();
-        }
-        sections
-            .iter()
-            .filter_map(|section| match &section.body {
-                Some(Body::Answer(answer)) => Some((section.name.as_str(), answer.as_ref())),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
 /// A reply that lands in a channel.
 pub(super) fn reply() -> (Reply, Receiver<std::result::Result<String, String>>) {
     let (sender, receiver) = channel();
-    let reply: Reply = Box::new(move |text, ack| {
-        let _ = sender.send(text.map(|answer| answer.text()));
-        ack.confirm();
+    let reply: Reply = Box::new(move |text| {
+        let _ = sender.send(text);
     });
 
     (reply, receiver)
@@ -117,7 +63,6 @@ pub(super) fn send(
 
     Post::Agent {
         parent: parent.into(),
-        call: call.clone(),
         ask: Ask::Send {
             name: name.into(),
             profile: "reviewer".into(),
@@ -144,20 +89,10 @@ pub(super) fn send(
     }
 }
 
-pub(super) fn wait(
-    parent: &str,
-    call: &str,
-    names: &[&str],
-    timeout_s: Option<u32>,
-    reply: Reply,
-) -> Post {
+pub(super) fn stop(parent: &str, name: &str, reply: Reply) -> Post {
     Post::Agent {
         parent: parent.into(),
-        call: call.into(),
-        ask: Ask::Wait {
-            names: names.iter().map(|name| (*name).into()).collect(),
-            timeout_s,
-        },
+        ask: Ask::Stop { name: name.into() },
         reply,
     }
 }
@@ -255,6 +190,29 @@ impl Stage {
         }
     }
 
+    /// Holds completion answers before storage, so a test can assert the parent
+    /// sees nothing until the filesystem slot is given.
+    fn defer_storage(&mut self) {
+        self.registry.fs_most(0);
+    }
+
+    /// Starts the next completion answer's storage job and delivers its result.
+    fn store_one(&mut self) {
+        self.registry.fs_most(1);
+        assert!(self.registry.deliver(Post::Tick, at(0)));
+        loop {
+            let post = self.posts.recv().unwrap();
+            if matches!(post, Post::CompletionStored { .. }) {
+                self.registry.fs_most(0);
+                assert!(self.registry.deliver(post, at(0)));
+                self.pump(0);
+                return;
+            }
+            assert!(self.registry.deliver(post, at(0)));
+            self.pump(0);
+        }
+    }
+
     fn child(&self, name: &str) -> String {
         format!("{}/{name}", self.root)
     }
@@ -289,7 +247,9 @@ impl Stage {
                 "continue".into()
             }
             Mail::Input(Input::Stop) => "stop".into(),
-            Mail::Input(Input::Rested { key }) => format!("rested {key}"),
+            Mail::Input(Input::Completed(completion)) => {
+                format!("completed {} {}\\n{}", completion.child, completion.load, completion.preview)
+            }
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
             Mail::Warm { .. } => "warm".into(),
             Mail::Draft { text, .. } => format!("draft {text}"),
@@ -481,12 +441,28 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
         "review (reviewer) is on it\n"
     );
 
-    // Until the child says it is done with that, it takes no other.
+    // While a child is in a turn, another send queues behind it rather than
+    // being refused with a busy answer.
     let (told, said) = reply();
     stage.post(send(&root, "review", "and this", 9, 4, told));
+    let mut mail: Vec<_> = stage.registry.host().mail[&review].try_iter().collect();
+    let [
+        Mail::Submit {
+            input: Input::Prompt { text, .. },
+            taken,
+            ..
+        },
+        Mail::Mark(2),
+    ] = &mut mail[..]
+    else {
+        panic!("the second prompt and its mark");
+    };
+    assert_eq!(text, "and this");
+    assert!(said.try_recv().is_err());
+    taken.send(Ok(()));
     assert_eq!(
-        said.try_recv().unwrap().unwrap_err(),
-        "review is still on its last message: wait for it, or stop it"
+        said.try_recv().unwrap().unwrap(),
+        "review (reviewer) is on it\n"
     );
 
     // Only so many children run at once.
@@ -495,7 +471,7 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
     assert_eq!(
         said.try_recv().unwrap().unwrap_err(),
         format!(
-            "1 agents already running under {}, the most its profile allows: wait for one first",
+            "1 agents already running under {}, the most its profile allows",
             stage.root
         )
     );
@@ -503,203 +479,196 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
 }
 
 #[test]
-fn a_wait_is_answered_by_the_report_that_holds_the_send() {
+fn a_child_completion_is_stored_and_mailed_to_its_parent() {
     let mut stage = Stage::new(8);
     let (root, review) = (stage.root.clone(), stage.child("review"));
-
-    let (told, _said) = reply();
+    let (told, sent) = reply();
     stage.post(send(&root, "review", "look", 7, 4, told));
-
-    let (told, said) = reply();
-    stage.post(wait(&root, "w", &["review"], None, told));
-
-    // Written before the prompt was taken: it says nothing about it.
-    stage.says(&review, idle(0));
-    assert!(said.try_recv().is_err());
-
+    assert_eq!(stage.mailed(&review), ["prompt look", "mark 1"]);
+    assert!(sent.try_recv().unwrap().is_ok());
     stage.says(&review, running(1));
-    assert!(said.try_recv().is_err());
 
+    // The answer reaches the parent only after its object is stored.
+    stage.defer_storage();
     stage.says(&review, done(1, 6, "it is fine"));
-    assert_eq!(
-        said.try_recv().unwrap().unwrap(),
-        "review (reviewer): done · 1 turn\nit is fine\n"
-    );
+    assert!(stage.mailed(&root).is_empty());
 
-    // Nothing runs now: a wait reads how they stand. Among others, an
-    // answer that was given is not said again.
-    let (told, said) = reply();
-    stage.post(wait(&root, "w", &["review", "ghost"], None, told));
-    assert_eq!(
-        said.try_recv().unwrap().unwrap(),
-        "ghost: not started\n\nalready given: review\n"
-    );
+    stage.store_one();
+    let mail: Vec<_> = stage.registry.host().mail[&root].try_iter().collect();
+    let [Mail::Input(Input::Completed(completion)), Mail::Mark(1)] = &mail[..] else {
+        panic!("a completion input and its mark");
+    };
+    assert_eq!(completion.child, "review");
+    assert_eq!(completion.header, "review (reviewer): done · 1 turn");
+    assert_eq!(completion.load, "agent-review-6");
+    assert_eq!(completion.bytes, "it is fine".len() as u64);
+    assert_eq!(completion.preview, "it is fine");
+    assert_eq!(completion.problem, None);
+    let value = completion.value.as_ref().expect("the answer was stored");
+    assert_eq!(value.bytes, "it is fine".len() as u64);
 
-    // A wait for that child alone says it as often as it is asked.
-    let (told, said) = reply();
-    stage.post(wait(&root, "w", &["review"], None, told));
-    assert_eq!(
-        said.try_recv().unwrap().unwrap(),
-        "review (reviewer): done · 1 turn\nit is fine\n"
-    );
+    use std::io::Read;
+    let root_dir = stage.dir.0.path().join(&root);
+    let objects = lh_host::objects::Objects::open(&root_dir).unwrap();
+    let mut raw = String::new();
+    objects.read(value).unwrap().read_to_string(&mut raw).unwrap();
+    assert_eq!(raw, "it is fine");
 
-    // Its next answer is new to its parent, among others too.
-    let (told, _said) = reply();
-    stage.post(send(&root, "review", "and this", 9, 4, told));
-    stage.says(&review, done(2, 12, "that too"));
-
-    let (told, said) = reply();
-    stage.post(wait(&root, "w", &["review", "ghost"], None, told));
-    assert_eq!(
-        said.try_recv().unwrap().unwrap(),
-        "review (reviewer): done · 1 turn\nthat too\n\nghost: not started\n"
-    );
+    // The same ended turn is not told again.
+    stage.says(&review, done(1, 6, "it is fine"));
+    assert!(stage.mailed(&root).is_empty());
 }
 
 #[test]
-fn a_wait_is_answered_at_once_by_a_child_that_ended_before_it_came() {
+fn several_children_complete_in_order_with_distinct_loads() {
     let mut stage = Stage::new(8);
-    let root = stage.root.clone();
-
-    for (name, record) in [("a", 3), ("b", 5)] {
-        let (told, _said) = reply();
-        stage.post(send(&root, name, "look", record, 4, told));
-        stage.says(&stage.child(name), running(1));
-    }
-    stage.says(&stage.child("a"), done(1, 6, "a's answer"));
-
-    let (told, said) = reply();
-    stage.post(wait(&root, "w", &["a", "b"], None, told));
-    assert_eq!(
-        said.try_recv().unwrap().unwrap(),
-        "a (reviewer): done · 1 turn\na's answer\n\n\
-         b (reviewer): running · thinking · 0 turns\n"
+    let (root, a, b) = (
+        stage.root.clone(),
+        stage.child("a"),
+        stage.child("b"),
     );
-
-    // Its parent has heard of a now: the next wait is for b.
-    let (told, said) = reply();
-    stage.post(wait(&root, "w", &["a", "b"], None, told));
-    assert!(said.try_recv().is_err());
-
-    stage.says(&stage.child("b"), done(1, 8, "b's answer"));
-    let text = said.try_recv().unwrap().unwrap();
-    assert!(
-        text == "b (reviewer): done · 1 turn\nb's answer\n\nalready given: a\n",
-        "{text}"
-    );
-}
-
-#[test]
-fn a_wait_ends_on_the_first_child_and_says_how_to_wait_for_the_rest() {
-    let mut stage = Stage::new(8);
-    let root = stage.root.clone();
-
-    for (name, record) in [("a", 3), ("b", 5), ("c", 7)] {
-        let (told, _said) = reply();
-        stage.post(send(&root, name, "look", record, 4, told));
+    for (name, record) in [("a", 1), ("b", 2)] {
+        let (told, sent) = reply();
+        stage.post(send(&root, name, "work", record, 4, told));
+        stage.mailed(&stage.child(name));
+        assert!(sent.try_recv().unwrap().is_ok());
         stage.says(&stage.child(name), running(1));
     }
 
-    let (told, said) = reply();
-    stage.post(wait(&root, "w", &["a", "b", "c"], None, told));
-    assert!(said.try_recv().is_err());
+    stage.defer_storage();
+    stage.says(&a, done(1, 6, "first a"));
+    stage.says(&b, done(1, 8, "first b"));
+    assert!(stage.mailed(&root).is_empty());
 
-    stage.says(&stage.child("b"), done(1, 6, "b's answer"));
-    assert_eq!(
-        said.try_recv().unwrap().unwrap(),
-        "a (reviewer): running · thinking · 0 turns\n\n\
-         b (reviewer): done · 1 turn\nb's answer\n\n\
-         c (reviewer): running · thinking · 0 turns\n"
-    );
+    for (name, seq, preview) in [("a", 6, "first a"), ("b", 8, "first b")] {
+        stage.store_one();
+        let mail: Vec<_> = stage.registry.host().mail[&root].try_iter().collect();
+        let [
+            Mail::Input(Input::Completed(completion)),
+            Mail::Mark(_),
+        ] = &mail[..]
+        else {
+            panic!("one completion for {name}");
+        };
+        assert_eq!(completion.child, name);
+        assert_eq!(completion.load, format!("agent-{name}-{seq}"));
+        assert_eq!(completion.preview, preview);
+    }
+}
 
-    // A wait concerns the children that ran when it began: b's end is old.
-    let (told, said) = reply();
-    stage.post(wait(&root, "w", &["a", "b"], None, told));
-    assert!(said.try_recv().is_err());
+#[test]
+fn an_external_cancel_is_a_completion_and_a_parent_stop_is_not() {
+    let mut stage = Stage::new(8);
+    let (root, review) = (stage.root.clone(), stage.child("review"));
+    let (told, sent) = reply();
+    stage.post(send(&root, "review", "look", 7, 4, told));
+    stage.mailed(&review);
+    assert!(sent.try_recv().unwrap().is_ok());
+    stage.says(&review, running(1));
+
+    // A person stops the child directly: its end is news to its parent.
+    stage.post(Post::Stop {
+        id: review.clone(),
+        children: false,
+    });
+    assert_eq!(stage.mailed(&review), ["stop", "mark 2"]);
+    let mut cancelled = done(2, 9, "");
+    cancelled.answer = None;
+    cancelled.ended.as_mut().unwrap().outcome = Outcome::Cancelled;
+
+    stage.defer_storage();
+    stage.says(&review, cancelled);
+    stage.store_one();
+    let mail: Vec<_> = stage.registry.host().mail[&root].try_iter().collect();
+    let [Mail::Input(Input::Completed(completion)), Mail::Mark(_)] = &mail[..] else {
+        panic!("the cancelled child is a completion");
+    };
+    assert_eq!(completion.header, "review (reviewer): stopped · 1 turn");
+    assert_eq!(completion.preview, "(no answer)");
+
+    // A child stopped by its parent's own stop call is already known to it.
+    let other = stage.child("other");
+    let (told, sent) = reply();
+    stage.post(send(&root, "other", "work", 8, 4, told));
+    stage.mailed(&other);
+    assert!(sent.try_recv().unwrap().is_ok());
+    stage.says(&other, running(1));
 
     let (told, stopped) = reply();
-    stage.post(Post::Agent {
-        parent: root.clone(),
-        call: "s".into(),
-        ask: Ask::Stop { name: "a".into() },
-        reply: told,
-    });
-    assert_eq!(stopped.try_recv().unwrap().unwrap(), "a is stopping\n");
-    assert_eq!(
-        stage.mailed(&stage.child("a")),
-        ["prompt look", "mark 1", "stop", "mark 2"]
-    );
+    stage.post(stop(&root, "other", told));
+    assert_eq!(stopped.try_recv().unwrap().unwrap(), "other is stopping\n");
+    assert_eq!(stage.mailed(&other), ["stop", "mark 2"]);
 
-    let mut cut = idle(2);
-    cut.glance.turns = 1;
-    cut.ended = Some(Ended {
-        seq: 9,
-        outcome: Outcome::Cancelled,
-        error: None,
-        said: None,
-    });
-    stage.says(&stage.child("a"), cut);
+    let mut stopped_done = done(2, 4, "half");
+    stopped_done.ended.as_mut().unwrap().outcome = Outcome::Cancelled;
+    stage.says(&other, stopped_done);
+    assert!(stage.mailed(&root).is_empty());
+}
 
-    let text = said.try_recv().unwrap().unwrap();
+#[test]
+fn a_tree_stop_does_not_make_a_stopped_child_a_completion() {
+    let mut stage = Stage::new(8);
+    let (root, child) = (stage.root.clone(), stage.child("child"));
+    stage.says(&root, running(1));
+
+    let (told, sent) = reply();
+    stage.post(send(&root, "child", "work", 7, 4, told));
+    stage.mailed(&child);
+    assert!(sent.try_recv().unwrap().is_ok());
+    stage.says(&child, running(1));
+
+    // Stopping the root stops the child under it too.
+    stage.post(Post::Stop {
+        id: root.clone(),
+        children: true,
+    });
+    assert_eq!(stage.mailed(&root), ["stop", "mark 1"]);
+    assert_eq!(stage.mailed(&child), ["stop", "mark 2"]);
+
+    let mut root_done = done(1, 10, "");
+    root_done.answer = None;
+    root_done.ended.as_mut().unwrap().outcome = Outcome::Cancelled;
+    stage.says(&root, root_done);
+
+    let mut child_done = done(2, 11, "half");
+    child_done.answer = None;
+    child_done.ended.as_mut().unwrap().outcome = Outcome::Cancelled;
+    stage.says(&child, child_done);
     assert!(
-        text == "a (reviewer): stopped · 1 turn\n\nalready given: b\n",
-        "{text}"
-    );
-
-    let (told, stopped) = reply();
-    stage.post(Post::Agent {
-        parent: root.clone(),
-        call: "s".into(),
-        ask: Ask::Stop { name: "a".into() },
-        reply: told,
-    });
-    assert_eq!(
-        stopped.try_recv().unwrap().unwrap(),
-        "a is idle: nothing to stop\n"
+        stage.mailed(&root).is_empty(),
+        "a child stopped with its ancestor's tree is no completion"
     );
 }
 
 #[test]
-fn a_wait_ends_when_its_time_is_up_or_its_parent_stops_waiting() {
-    let mut stage = Stage::new(8);
-    let root = stage.root.clone();
+fn a_completion_wakes_a_retired_parent() {
+    let mut stage = Stage::new(1);
+    let (root, review) = (stage.root.clone(), stage.child("review"));
+    let (told, sent) = reply();
+    stage.post(send(&root, "review", "look", 7, 4, told));
+    assert_eq!(stage.mailed(&root), ["retire"]);
+    let mut gone = idle(0);
+    gone.gone = true;
+    stage.says(&root, gone);
+    stage.mailed(&review);
+    assert!(sent.try_recv().unwrap().is_ok());
+    stage.says(&review, running(1));
+    assert_eq!(stage.starts(&root), 1);
 
-    let (told, _said) = reply();
-    stage.post(send(&root, "slow", "look", 3, 4, told));
-    stage.says(&stage.child("slow"), running(1));
+    stage.defer_storage();
+    stage.says(&review, done(1, 6, "wake up"));
+    stage.store_one();
 
-    assert_eq!(stage.registry.deadline(), None);
-
-    let (told, read) = reply();
-    stage.post(wait(&root, "r", &["slow"], Some(0), told));
-    assert_eq!(
-        read.try_recv().unwrap().unwrap(),
-        "slow (reviewer): running · thinking · 0 turns\n"
-    );
-
-    let (told, timed) = reply();
-    stage.post(wait(&root, "t", &["slow"], Some(30), told));
-    let (told, killed) = reply();
-    stage.post(wait(&root, "k", &["slow"], None, told));
-
-    assert_eq!(stage.registry.deadline(), Some(at(30_000)));
-
-    assert!(stage.registry.deliver(Post::Tick, at(29_999)));
-    assert!(timed.try_recv().is_err());
-
-    assert!(stage.registry.deliver(Post::Tick, at(30_000)));
-    assert_eq!(
-        timed.try_recv().unwrap().unwrap(),
-        "slow (reviewer): running · thinking · 0 turns\n"
-    );
-    assert_eq!(stage.registry.deadline(), None);
-
-    assert!(killed.try_recv().is_err());
-    stage.post(Post::Kill {
-        parent: root.clone(),
-        call: "k".into(),
-    });
-    assert!(killed.try_recv().unwrap().is_ok());
+    assert_eq!(stage.starts(&root), 2);
+    assert_eq!(stage.registry.host().started[2], (root.clone(), None));
+    let mail: Vec<_> = stage.registry.host().mail[&root].try_iter().collect();
+    assert!(matches!(
+        &mail[..],
+        [
+            Mail::Input(Input::Completed(completion)),
+            Mail::Mark(_),
+        ] if completion.child == "review" && completion.load == "agent-review-6"
+    ));
 }
 
 #[test]
@@ -989,29 +958,32 @@ fn a_session_stays_where_it_is_while_anything_runs_in_it() {
 }
 
 #[test]
-fn a_parent_sends_and_waits_while_every_idle_session_retires() {
+fn a_parent_sends_and_completions_wake_while_idle_sessions_retire() {
     let dir = Dir::new();
+    let root_log = |root: &str| {
+        dir.0
+            .path()
+            .join(root)
+            .join(lh_daemon::log::NAME)
+    };
+    let child_log = |root: &str| {
+        dir.0
+            .path()
+            .join(root)
+            .join("agents")
+            .join("review")
+            .join(lh_daemon::log::NAME)
+    };
+    let read = |path: &std::path::Path| fs::read_to_string(path).unwrap_or_default();
+    let completions = |text: &str| text.matches("\"type\":\"completion\"").count();
+
+    // The root's log already records the child its agent call sent.
+    let root = "root".to_owned();
+    seed_root(dir.0.path(), &root, Some(("review", "reviewer")));
 
     // No budget at all: whatever is idle and unviewed goes, and comes back
     // for its next mail.
     let inbox = daemon(&dir, 0);
-
-    let (sender, made) = channel();
-    let profile = "default".into();
-    inbox
-        .send(Post::Create {
-            tree: None,
-            directory: None,
-            id: None,
-            profile,
-            shells: Vec::new(),
-            reply: sender.into(),
-            model: None,
-            archived: false,
-        })
-        .ok()
-        .unwrap();
-    let root = heard(&made).unwrap();
 
     let (told, said) = reply();
     inbox
@@ -1024,66 +996,56 @@ fn a_parent_sends_and_waits_while_every_idle_session_retires() {
             .starts_with("review (reviewer) is on it")
     );
 
-    let (told, said) = reply();
-    inbox
-        .send(wait(&root, "w", &["review"], None, told))
-        .ok()
-        .unwrap();
-    assert_eq!(
-        heard(&said).unwrap(),
-        "review (reviewer): done · 1 turn\nheard: look\n"
-    );
+    // The child answers, its completion is stored, and the idle parent wakes
+    // and finishes the digest turn.
+    let (root_path, review_path) = (root_log(&root), child_log(&root));
+    let woke = lh_testkit::until(|| {
+        let child = read(&review_path);
+        let parent = read(&root_path);
+        child.contains("heard: look")
+            && completions(&parent) >= 1
+            && parent.contains("\"outcome\":\"completed\"")
+    });
+    assert!(woke, "child:\n{}\nparent:\n{}", read(&review_path), read(&root_path));
 
     // The same send again, as after a crash of the parent: taken once.
+    let before = read(&review_path);
     let (told, said) = reply();
     inbox
         .send(send(&root, "review", "look", 7, 4, told))
         .ok()
         .unwrap();
     assert!(heard(&said).is_ok());
+    assert_eq!(read(&review_path), before);
 
-    let (told, said) = reply();
-    inbox
-        .send(wait(&root, "w", &["review"], None, told))
-        .ok()
-        .unwrap();
-    assert_eq!(
-        heard(&said).unwrap(),
-        "review (reviewer): done · 1 turn\nheard: look\n"
-    );
-
-    // The next message is a second turn of the same child.
+    // The next message is a second child turn and completion.
     let (told, said) = reply();
     inbox
         .send(send(&root, "review", "again", 12, 4, told))
         .ok()
         .unwrap();
     assert!(heard(&said).is_ok());
-
-    let (told, said) = reply();
-    inbox
-        .send(wait(&root, "w", &["review"], None, told))
-        .ok()
-        .unwrap();
-    assert_eq!(
-        heard(&said).unwrap(),
-        "review (reviewer): done · 2 turns\nheard: again\n"
-    );
+    assert!(lh_testkit::until(|| {
+        read(&review_path).contains("heard: again")
+            && completions(&read(&root_path)) >= 2
+    }));
 
     inbox.send(Post::Close).ok().unwrap();
 
-    // Another daemon knows the child from its log alone.
+    // Another daemon knows the child from its log alone and wakes its parent
+    // with the next completion.
     let inbox = daemon(&dir, 0);
 
     let (told, said) = reply();
     inbox
-        .send(wait(&root, "w", &["review"], Some(0), told))
+        .send(send(&root, "review", "after restart", 13, 4, told))
         .ok()
         .unwrap();
-    assert_eq!(
-        heard(&said).unwrap(),
-        "review (reviewer): done · 2 turns\nheard: again\n"
-    );
+    assert!(heard(&said).is_ok());
+    assert!(lh_testkit::until(|| {
+        read(&review_path).contains("heard: after restart")
+            && completions(&read(&root_path)) >= 3
+    }));
 
     inbox.send(Post::Close).ok().unwrap();
 }
@@ -1115,12 +1077,6 @@ fn a_start_that_fails_is_the_sends_answer() {
 
 #[path = "registry/trees.rs"]
 mod trees;
-
-#[path = "registry/values.rs"]
-mod values;
-
-#[path = "registry/rests.rs"]
-mod rests;
 
 #[test]
 fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
@@ -1281,187 +1237,34 @@ fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
 }
 
 #[test]
-fn cold_child_wait_offloads_report_read_through_fs_jobs() {
-    let dir = Dir::new();
-    let root_path = dir.0.path().join("root");
-    let child_path = root_path.join("agents/corrupt");
-    fs::create_dir_all(&child_path).unwrap();
-    fs::write(
-        child_path.join(lh_daemon::log::NAME),
-        b"not valid json
-",
-    )
-    .unwrap();
-
-    // With fs_most(0), a wait touching a cold child on disk refuses with FsBusy
-    // instead of reading synchronously on the registry thread.
-    let (mut registry, _posts) = Registry::new(dir.0.path().to_owned(), Played::default(), 8);
-    registry.fs_most(0);
-    let (told, said) = reply();
-    registry.deliver(wait("root", "w", &["corrupt"], Some(0), told), at(0));
-    assert!(said.try_recv().unwrap().unwrap_err().contains("FsBusy"));
-
-    // With an available fs job slot, the cold read runs off-thread and reports unreadable.
-    let inbox = daemon(&dir, 0);
-    let (told, said) = reply();
-    inbox
-        .send(wait("root", "w", &["corrupt"], Some(0), told))
-        .unwrap();
-    let text = heard(&said).unwrap();
-    assert!(text.starts_with("corrupt: unreadable:"), "{text}");
-    inbox.send(Post::Close).unwrap();
-}
-
-#[test]
-fn waiting_on_wrong_case_cold_child_reports_not_started_without_learning_duplicate() {
-    let dir = Dir::new();
-
-    // First daemon creates `root` and runs child `Review` to completion on disk.
-    let root = {
-        let inbox = daemon(&dir, 8);
-        let (sender, made) = channel();
-        inbox
-            .send(Post::Create {
-                tree: None,
-                directory: None,
-                id: None,
-                profile: "default".into(),
-                shells: Vec::new(),
-                reply: sender.into(),
-                model: None,
-                archived: false,
-            })
-            .ok()
-            .unwrap();
-        let root = heard(&made).unwrap();
-
-        let (told, said) = reply();
-        inbox
-            .send(send(&root, "Review", "look", 7, 4, told))
-            .ok()
-            .unwrap();
-        assert!(heard(&said).is_ok());
-
-        let (told, said) = reply();
-        inbox
-            .send(wait(&root, "w", &["Review"], None, told))
-            .ok()
-            .unwrap();
-        assert_eq!(
-            heard(&said).unwrap(),
-            "Review (reviewer): done · 1 turn\nheard: look\n"
-        );
-        let _ = inbox.send(Post::Close);
-        root
-    };
-
-    // Fresh daemon has neither `root/Review` nor `root/review` in `known`/`live`.
-    // Waiting on wrong-case `"review"` must report `"not started"` even on a
-    // case-insensitive filesystem, and must not learn a duplicate brief.
-    let inbox = daemon(&dir, 8);
-    let (told, said) = reply();
-    inbox
-        .send(wait(&root, "w", &["review"], None, told))
-        .ok()
-        .unwrap();
-    assert_eq!(heard(&said).unwrap(), "review: not started\n");
-
-    let (watch, briefs_rx) = channel();
-    inbox.send(Post::Watch(watch.into())).ok().unwrap();
-    let briefs = match heard(&briefs_rx) {
-        Down::Briefs { briefs } => briefs,
-        other => panic!("expected Down::Briefs, got {other:?}"),
-    };
-    let wrong_case = format!("{root}/review");
-    assert!(
-        !briefs.iter().any(|brief| brief.id == wrong_case),
-        "wrong-case cold child was learned into briefs: {briefs:?}"
-    );
-    let _ = inbox.send(Post::Close);
-}
-
-#[test]
-fn wait_and_notice_never_expose_cost_and_collapse_already_given_children() {
+fn a_completion_preview_is_bounded_escaped_and_has_no_cost() {
     let mut stage = Stage::new(8);
-    let root = stage.root.clone();
+    let (root, review) = (stage.root.clone(), stage.child("review"));
+    let (told, sent) = reply();
+    stage.post(send(&root, "review", "look", 7, 4, told));
+    stage.mailed(&review);
+    assert!(sent.try_recv().unwrap().is_ok());
+    stage.says(&review, running(1));
 
-    let priced_done = |mark: u64, seq: u64, text: &str| {
-        let mut report = done(mark, seq, text);
-        report.glance.usage.reported = 1;
-        report.glance.usage.cost_usd = 4.79;
-        report
-    };
+    let answer = format!("first\u{202e}\n{}TAIL", "x".repeat(PREVIEW_LIMIT + 200));
+    let mut report = done(1, 6, &answer);
+    report.glance.usage.reported = 1;
+    report.glance.usage.cost_usd = 4.79;
 
-    for (name, record) in [("a", 3), ("b", 5), ("c", 7)] {
-        let (told, _said) = reply();
-        stage.post(send(&root, name, "look", record, 4, told));
-        stage.says(&stage.child(name), running(1));
-    }
+    stage.defer_storage();
+    stage.says(&review, report);
+    stage.store_one();
 
-    stage.says(&stage.child("a"), priced_done(1, 6, "a answer"));
-    stage.says(&stage.child("b"), priced_done(1, 6, "b answer"));
-    let mut stopped_c = idle(1);
-    stopped_c.glance.turns = 1;
-    stopped_c.glance.usage.reported = 1;
-    stopped_c.glance.usage.cost_usd = 2.50;
-    stopped_c.ended = Some(Ended {
-        seq: 6,
-        outcome: Outcome::Cancelled,
-        error: None,
-        said: None,
-    });
-    stopped_c.answer = Some(Arc::from("partial c"));
-    stage.says(&stage.child("c"), stopped_c);
-
-    // First wait delivers answers without any dollar cost.
-    let (told, said) = reply();
-    stage.post(wait(&root, "w1", &["a", "b", "c"], None, told));
-    let first = said.try_recv().unwrap().unwrap();
-    assert!(!first.contains("$"), "cost must not be exposed: {first}");
-    assert_eq!(
-        first,
-        concat!(
-            "a (reviewer): done · 1 turn\na answer\n\n",
-            "b (reviewer): done · 1 turn\nb answer\n\n",
-            "c (reviewer): stopped · 1 turn\npartial c\n",
-        )
-    );
-
-    // Second multi-child wait collapses completed already-given children into one line,
-    // keeps non-completed already-given child status inline, and never repeats instructions.
-    let (told, said) = reply();
-    stage.post(wait(&root, "w2", &["a", "b", "c"], None, told));
-    let second = said.try_recv().unwrap().unwrap();
-    assert!(!second.contains("$"), "cost must not be exposed: {second}");
-    assert_eq!(
-        second,
-        "c (reviewer): stopped · 1 turn · already given\n\nalready given: a, b\n"
-    );
-
-    // Single-child wait still repeats the full answer without cost.
-    let (told, said) = reply();
-    stage.post(wait(&root, "w3", &["a"], None, told));
-    let single = said.try_recv().unwrap().unwrap();
-    assert!(!single.contains("$"), "cost must not be exposed: {single}");
-    assert_eq!(single, "a (reviewer): done · 1 turn\na answer\n");
-
-    // Unwaited notice also omits cost and does not duplicate child names in a wait snippet.
-    let (told, _said) = reply();
-    stage.post(send(&root, "d", "work", 9, 4, told));
-    stage.says(&stage.child("d"), running(1));
-    stage.says(&root, running(1));
-    stage.post(Post::Rest {
-        parent: root.clone(),
-        key: 11,
-    });
-    stage.says(&stage.child("d"), priced_done(1, 6, "d answer"));
     let mail: Vec<_> = stage.registry.host().mail[&root].try_iter().collect();
-    let [Mail::Input(Input::Prompt { text, .. }), Mail::Mark(_)] = &mail[..] else {
-        panic!("expected unwaited child notice");
+    let [Mail::Input(Input::Completed(completion)), Mail::Mark(_)] = &mail[..] else {
+        panic!("the completion reaches its parent");
     };
-    assert!(!text.contains("$"), "cost must not be exposed: {text}");
-    assert_eq!(
-        text,
-        "Agents finished while unwaited (use `wait` to read):\nd (reviewer): done · 1 turn\n"
-    );
+    assert_eq!(completion.bytes, answer.len() as u64);
+    assert!(completion.preview.len() <= PREVIEW_LIMIT);
+    assert!(completion.preview.contains("\\u{202e}"));
+    assert!(completion.preview.contains("\\u{a}"));
+    assert!(!completion.preview.contains("TAIL"));
+    assert!(!completion.header.contains('$'));
+    assert!(!completion.preview.contains('$'));
+    assert!(!completion.load.contains('$'));
 }

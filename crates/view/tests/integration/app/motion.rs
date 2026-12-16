@@ -115,9 +115,9 @@ fn going(command: &str) -> App {
     app
 }
 
-/// The same turn with its call waiting on a child instead: its work is still
+/// The same turn with its call sending to a child instead: its work is still
 /// going, and its header moves like any other.
-fn waiting() -> App {
+fn delegating() -> App {
     let mut app = following();
 
     app.handle(recorded(0, started(1)), 0);
@@ -125,7 +125,7 @@ fn waiting() -> App {
     app.handle(
         recorded(
             2,
-            call("agent", json!({"action": "wait", "names": ["review"]})),
+            call("agent", json!({"action": "send", "name": "review", "prompt": "look"})),
         ),
         0,
     );
@@ -238,12 +238,12 @@ fn the_end_of_the_clock_names_no_time() {
     assert_eq!(app.due(u64::MAX), None);
 }
 
-/// Work paused on a child is work still going: the header carries the same
+/// Work delegated to a child is work still going: the header carries the same
 /// light as any other, and is woken for on the frames it paints.
 #[test]
-fn a_header_that_waits_on_a_child_shines_like_any_other() {
-    // Opened, the leaf names the child the call waits on: `review` stays shown.
-    let mut opened = waiting();
+fn a_header_that_delegates_to_a_child_shines_like_any_other() {
+    // Opened, the leaf names the child the call sends to: `review` stays shown.
+    let mut opened = delegating();
 
     opened.set_zoom(Zoom::Steps);
     assert!(
@@ -252,7 +252,7 @@ fn a_header_that_waits_on_a_child_shines_like_any_other() {
             .any(|row| row.text().contains("review"))
     );
 
-    let mut app = waiting();
+    let mut app = delegating();
 
     assert!(
         rows(&mut app, 0)

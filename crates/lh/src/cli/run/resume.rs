@@ -480,7 +480,7 @@ impl Mine {
                 }
             }
 
-            Record::Message { message, input } => {
+            Record::Message { message, input, .. } => {
                 // The record that enters a queued prompt into the context names
                 // it: no other record says a turn took it.
                 if input.is_some() && input == &self.id {

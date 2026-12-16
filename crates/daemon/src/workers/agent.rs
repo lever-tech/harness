@@ -1,11 +1,8 @@
-//! Child calls wait in the registry, never in a worker thread.
+//! Child calls are answered in the registry, never by blocking a worker thread.
 use super::{Job, Registry, Settings, output};
 use crate::{
     actor::Handle,
-    registry::{
-        Post,
-        agents::{Ack, Answer, Ask, Body},
-    },
+    registry::{Post, agents::{Ask, Reply}},
 };
 use lh_core::{
     conversation::{AgentAction, Message},
@@ -19,7 +16,7 @@ use lh_session::machine::{AgentCall, Input};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -57,12 +54,12 @@ impl Drop for Terminal {
     }
 }
 
-/// Uses a short preparation thread for bounded input reads; the callback owns the wait.
+/// Uses a short preparation thread for bounded input reads; the callback owns the result.
 pub(super) fn start(
     settings: Arc<Settings>,
     registry: &Registry,
     mut call: AgentCall,
-    number: usize,
+    _number: usize,
     loads: Vec<Load>,
     grant: Arc<Grant>,
     back: Handle,
@@ -71,11 +68,8 @@ pub(super) fn start(
     let flag = cancel.clone();
     let completed = Arc::new(AtomicBool::new(false));
     let done = completed.clone();
-    let finish = Arc::new(Mutex::new(super::Finish::Pending));
-    let finish_slot = finish.clone();
     let id = call.tool_call_id.clone();
     let key = id.clone();
-    let thread_key = key.clone();
     let reply = back.clone();
     let parent = registry.parent.clone();
     let inbox = registry.inbox.clone();
@@ -97,105 +91,42 @@ pub(super) fn start(
                         .map(|effort| vec![effort])
                         .or_else(|| settings.config.profile.agent_efforts.get(name).cloned()),
                 ),
-                _ => (None, None),
+                AgentAction::Stop { .. } => (None, None),
             };
             let ask = loaded(&settings, &mut call, &loads)
                 .and_then(|attachment| ask(&call, grant, model, effort, attachment));
             let work_flag = flag.clone();
-            let reply: crate::registry::agents::Reply = Box::new(move |given, ack| {
-                let needs_io = cancel::check(&work_flag).is_ok()
-                    && matches!(
-                        &given,
-                        Ok(Answer::Wait { sections, .. })
-                            if sections
-                                .iter()
-                                .any(|section| matches!(section.body, Some(Body::Answer(_))))
-                    );
-                let deliver_flag = work_flag.clone();
-                let work = move || {
-                    if cancel::check(&work_flag).is_err() {
-                        let _ = terminal.send(Err(Error::CANCELLED.into()));
-                        return;
-                    }
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        output::agent(
-                            &settings,
-                            call.tool_call_id,
-                            number,
-                            call.arguments.store.as_deref(),
-                            started,
-                            given,
-                        )
-                    }))
-                    .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
-                    .map_err(|error| error.name().into());
-                    // Deliver to the parent and commit `known.told`/`known.given`
-                    // together on the registry thread only if delivery succeeds
-                    // and the call was not cancelled meanwhile.
-                    match result {
-                        Ok((message, undelivered)) => {
-                            ack.deliver(undelivered, move || {
-                                if cancel::check(&deliver_flag).is_err() {
-                                    let _ = terminal.send(Err(Error::CANCELLED.into()));
-                                    return false;
-                                }
-                                terminal.send(Ok(message))
-                            });
-                        }
-                        Err(error) => {
-                            let _ = terminal.send(Err(error));
-                        }
-                    }
-                };
-
-                let mut slot = lh_core::lock(&finish_slot);
-                if matches!(*slot, super::Finish::Closed) {
-                    drop(slot);
-                    // Parent worker host already dropped: skip I/O, spawn, and ack.
-                    drop(work);
+            let call_id = call.tool_call_id.clone();
+            let reply: Reply = Box::new(move |given| {
+                if cancel::check(&work_flag).is_err() {
+                    let _ = terminal.send(Err(Error::CANCELLED.into()));
                     return;
                 }
-
-                if !needs_io {
-                    drop(slot);
-                    work();
-                    return;
-                }
-
-                // Offload object-store writes (`Objects::put` + fsync) off the registry thread.
-                match thread::Builder::new()
-                    .name("agent-output".into())
-                    .spawn(work)
-                {
-                    Ok(handle) => *slot = super::Finish::Spawned(handle),
-                    Err(_) => {
-                        // `work` was dropped along with `terminal` (sending `AgentWorkerLost`)
-                        // and `ack` (leaving `known.told`/`known.given` uncommitted).
-                    }
-                }
+                let message = catch_unwind(AssertUnwindSafe(|| {
+                    output::agent(&settings, call_id.clone(), started, given)
+                }))
+                .unwrap_or_else(|_| {
+                    output::agent(
+                        &settings,
+                        call_id.clone(),
+                        started,
+                        Err("WorkerPanicked".into()),
+                    )
+                });
+                let _ = terminal.send(Ok(message));
             });
             match ask {
-                Err(error) => {
-                    reply(Err(error), Ack::noop());
-                }
+                Err(error) => reply(Err(error)),
                 Ok(ask) => {
                     if cancel::check(&flag).is_err() {
-                        reply(Err("Cancelled".into()), Ack::noop());
+                        reply(Err(Error::CANCELLED.into()));
                         return;
                     }
                     let _ = inbox.send(Post::Agent {
-                        parent: parent.clone(),
-                        call: thread_key.clone(),
+                        parent,
                         ask,
                         reply,
                     });
-                    // A kill that raced preparation must follow the Agent, not precede it.
-                    if cancel::check(&flag).is_err() {
-                        let _ = inbox.send(Post::Kill {
-                            parent,
-                            call: thread_key,
-                        });
-                    }
                 }
             }
         }));
@@ -206,7 +137,6 @@ pub(super) fn start(
             cancel,
             completed,
             thread,
-            finish: Some(finish),
         }),
         Err(error) => {
             back.send(Input::Ran {
@@ -249,17 +179,7 @@ fn ask(
                 attachment,
             })
         }
-        AgentAction::Wait { names, timeout } => Ok(Ask::Wait {
-            names: names.clone(),
-            timeout_s: *timeout,
-        }),
         AgentAction::Stop { name } => Ok(Ask::Stop { name: name.clone() }),
-        // A status is a wait that does not wait: what runs is idle or not,
-        // and the answer says so now.
-        AgentAction::Status { names } => Ok(Ask::Wait {
-            names: names.clone(),
-            timeout_s: Some(0),
-        }),
     }
 }
 
@@ -308,8 +228,10 @@ fn loaded(
 mod tests {
     use super::*;
     use crate::actor::{self, Mail};
+    use std::sync::Mutex;
 
-    /// A registry that drops a wait callback still gives its parent exactly one terminal input.
+    /// A registry that drops a callback still gives its parent exactly one
+    /// terminal input.
     #[test]
     fn lost_callback_answers_once() {
         let (back, mailbox) = actor::mailbox();
@@ -334,8 +256,9 @@ mod tests {
         lh_testkit::write(&config_path, lh_testkit::single(profile));
         let config = lh_host::config::Config::load(&config_path, None, None).unwrap();
         let clock = lh_host::clock::Clock::test(None);
+        let servers = Arc::new(lh_host::mcp::Servers::configured(clock.clone(), &config));
         Arc::new(Settings {
-            servers: Arc::new(lh_host::mcp::Servers::configured(clock.clone(), &config)),
+            servers,
             config,
             clock,
             directory: path.into(),
@@ -343,23 +266,6 @@ mod tests {
             affinity: Mutex::new(None),
             limits: crate::workers::limits::Runs::default(),
         })
-    }
-
-    fn wait_call(id: &str) -> AgentCall {
-        AgentCall {
-            tool_call_id: id.into(),
-            arguments: lh_core::conversation::AgentArguments {
-                action: AgentAction::Wait {
-                    names: vec!["a".into()],
-                    timeout: None,
-                },
-                store: None,
-            },
-            dispatch: None,
-            directory: std::path::PathBuf::new(),
-            agent_model: None,
-            agent_effort: None,
-        }
     }
 
     /// A parent whose own layer shadows `reviewer` under `builder`, as the
@@ -378,7 +284,7 @@ mod tests {
         ))
     }
 
-    fn send_call(id: &str, profile: Option<&str>) -> AgentCall {
+    fn send_call(id: &str, profile: Option<&str>, dispatch: bool) -> AgentCall {
         AgentCall {
             tool_call_id: id.into(),
             arguments: lh_core::conversation::AgentArguments {
@@ -388,9 +294,8 @@ mod tests {
                     prompt: "look at it".into(),
                     attach: None,
                 },
-                store: None,
             },
-            dispatch: Some(lh_core::record::Dispatch {
+            dispatch: dispatch.then(|| lh_core::record::Dispatch {
                 turn: 1,
                 tool_call_id: id.into(),
                 parent_bytes: 12,
@@ -401,10 +306,25 @@ mod tests {
         }
     }
 
+    fn stop_call(id: &str) -> AgentCall {
+        AgentCall {
+            tool_call_id: id.into(),
+            arguments: lh_core::conversation::AgentArguments {
+                action: AgentAction::Stop {
+                    name: "audit".into(),
+                },
+            },
+            dispatch: None,
+            directory: std::path::PathBuf::new(),
+            agent_model: None,
+            agent_effort: None,
+        }
+    }
+
     #[test]
     fn a_child_runs_the_profile_the_parents_name_shadows() {
         let Ask::Send { profile, name, .. } = ask(
-            &send_call("c1", Some("builder")),
+            &send_call("c1", Some("builder"), true),
             shadowing(),
             None,
             None,
@@ -426,7 +346,7 @@ mod tests {
             },
         );
         let Ask::Send { profile, .. } = ask(
-            &send_call("c2", Some("reviewer")),
+            &send_call("c2", Some("reviewer"), true),
             Arc::new(plain),
             None,
             None,
@@ -438,20 +358,17 @@ mod tests {
         assert_eq!(profile, "reviewer");
     }
 
-    fn wait_answer() -> Answer {
-        Answer::Wait {
-            sections: vec![crate::registry::agents::Section {
-                name: "a".into(),
-                header: "a (reviewer): done · 1 turn".into(),
-                body: Some(Body::Answer(Arc::from("full child output"))),
-            }],
-        }
+    #[test]
+    fn a_stop_asks_the_registry_to_stop_the_child() {
+        let Ask::Stop { name } = ask(&stop_call("c3"), shadowing(), None, None, None).unwrap()
+        else {
+            panic!("a stop stays a stop");
+        };
+        assert_eq!(name, "audit");
     }
 
-    /// Dropping/joining a job before `reply` runs sets `Finish::Closed` so the
-    /// late callback skips object-store I/O, thread spawn, and `Ack` delivery.
     #[test]
-    fn closed_finish_slot_skips_io_spawn_and_ack() {
+    fn a_send_reaches_the_registry_and_its_reply_answers_once() {
         let dir = lh_testkit::tempdir();
         let (inbox, posts) = std::sync::mpsc::channel();
         let (back, mailbox) = actor::mailbox();
@@ -462,43 +379,99 @@ mod tests {
         let job = start(
             test_settings(dir.path()),
             &registry,
-            wait_call("c1"),
+            send_call("c4", Some("builder"), true),
             1,
             Vec::new(),
-            Arc::new(Grant::default()),
+            shadowing(),
             back,
         )
         .unwrap();
 
-        let reply = match posts.recv().unwrap() {
-            Post::Agent { reply, .. } => reply,
-            _ => panic!("expected Post::Agent"),
+        let Post::Agent { parent, ask, reply } = posts.recv().unwrap() else {
+            panic!("expected Post::Agent");
         };
+        assert_eq!(parent, "root");
+        assert!(matches!(
+            ask,
+            Ask::Send { ref name, ref profile, .. } if name == "audit" && profile == "reviewer"
+        ));
 
-        // Joining the job marks Finish::Closed before the late callback fires.
+        reply(Ok("full child output".into()));
+        let Mail::Input(Input::Ran { call, ran: Ok(message) }) = mailbox.recv().unwrap() else {
+            panic!("the call ended with its answer");
+        };
+        assert_eq!(call, "c4");
+        assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+        assert_eq!(message.content.as_deref(), Some("full child output"));
         job.join();
-
-        let acked = Arc::new(AtomicBool::new(false));
-        let acked_flag = acked.clone();
-        let ack = Ack::new(move |_, deliver| {
-            acked_flag.store(true, Ordering::Release);
-            let _ = deliver();
-        });
-        reply(Ok(wait_answer()), ack);
-
-        assert!(!acked.load(Ordering::Acquire));
-        assert!(!dir.path().join("objects").exists());
-        assert!(matches!(
-            mailbox.try_recv(),
-            Ok(Mail::Input(Input::Ran { call, ran: Err(error) }))
-                if call == "c1" && error == "AgentWorkerLost"
-        ));
     }
 
-    /// `Job::join` waits for an in-flight `Finish::Spawned` `"agent-output"`
-    /// thread to complete cleanly before returning.
     #[test]
-    fn join_waits_for_spawned_agent_output_thread() {
+    fn a_stop_reaches_the_registry_without_a_dispatch() {
+        let dir = lh_testkit::tempdir();
+        let (inbox, posts) = std::sync::mpsc::channel();
+        let (back, mailbox) = actor::mailbox();
+        let registry = Registry {
+            parent: "root/child".into(),
+            inbox,
+        };
+        let job = start(
+            test_settings(dir.path()),
+            &registry,
+            stop_call("c5"),
+            1,
+            Vec::new(),
+            shadowing(),
+            back,
+        )
+        .unwrap();
+
+        let Post::Agent { parent, ask, reply } = posts.recv().unwrap() else {
+            panic!("expected Post::Agent");
+        };
+        assert_eq!(parent, "root/child");
+        assert!(matches!(ask, Ask::Stop { ref name } if name == "audit"));
+
+        reply(Ok("stopped".into()));
+        let Mail::Input(Input::Ran { call, ran: Ok(message) }) = mailbox.recv().unwrap() else {
+            panic!("the stop ended with its answer");
+        };
+        assert_eq!(call, "c5");
+        assert_eq!(message.content.as_deref(), Some("stopped"));
+        job.join();
+    }
+
+    #[test]
+    fn a_missing_dispatch_answers_with_an_error_message() {
+        let dir = lh_testkit::tempdir();
+        let (inbox, _posts) = std::sync::mpsc::channel();
+        let (back, mailbox) = actor::mailbox();
+        let registry = Registry {
+            parent: "root".into(),
+            inbox,
+        };
+        let job = start(
+            test_settings(dir.path()),
+            &registry,
+            send_call("c6", Some("builder"), false),
+            1,
+            Vec::new(),
+            shadowing(),
+            back,
+        )
+        .unwrap();
+
+        let Mail::Input(Input::Ran { call, ran: Ok(message) }) = mailbox.recv().unwrap() else {
+            panic!("the call ended with an error result");
+        };
+        assert_eq!(call, "c6");
+        assert_eq!(message.result.as_ref().unwrap().exit_code, Some(1));
+        assert_eq!(message.content.as_deref(), Some("MissingDispatch"));
+        job.join();
+    }
+
+    #[test]
+    fn a_cancelled_reply_answers_cancelled_and_not_the_answer() {
         let dir = lh_testkit::tempdir();
         let (inbox, posts) = std::sync::mpsc::channel();
         let (back, mailbox) = actor::mailbox();
@@ -509,94 +482,25 @@ mod tests {
         let job = start(
             test_settings(dir.path()),
             &registry,
-            wait_call("c2"),
+            send_call("c7", Some("builder"), true),
             1,
             Vec::new(),
-            Arc::new(Grant::default()),
+            shadowing(),
             back,
         )
         .unwrap();
 
-        let reply = match posts.recv().unwrap() {
-            Post::Agent { reply, .. } => reply,
-            _ => panic!("expected Post::Agent"),
+        let Post::Agent { reply, .. } = posts.recv().unwrap() else {
+            panic!("expected Post::Agent");
         };
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let ack = Ack::new(move |_, deliver| {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
-            assert!(deliver());
-        });
-        reply(Ok(wait_answer()), ack);
-        entered_rx.recv().unwrap();
-
-        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
-        let joiner = thread::spawn(move || {
-            job.join();
-            let _ = joined_tx.send(());
-        });
-
-        // Release the ack so the spawned thread finishes and `job.join()` unblocks.
-        release_tx.send(()).unwrap();
-        joined_rx.recv().unwrap();
-        joiner.join().unwrap();
-
-        assert!(matches!(
-            mailbox.try_recv(),
-            Ok(Mail::Input(Input::Ran { call, ran: Ok(_) })) if call == "c2"
-        ));
-    }
-
-    /// Cancellation arriving after `output::agent` finishes but before
-    /// `Post::Delivered` runs returns `false` (leaving marks uncommitted) and
-    /// answers the parent with `Cancelled`.
-    #[test]
-    fn cancel_before_ack_delivery_returns_false_and_sends_cancelled() {
-        let dir = lh_testkit::tempdir();
-        let (inbox, posts) = std::sync::mpsc::channel();
-        let (back, mailbox) = actor::mailbox();
-        let registry = Registry {
-            parent: "root".into(),
-            inbox,
-        };
-        let job = start(
-            test_settings(dir.path()),
-            &registry,
-            wait_call("c3"),
-            1,
-            Vec::new(),
-            Arc::new(Grant::default()),
-            back,
-        )
-        .unwrap();
-
-        let reply = match posts.recv().unwrap() {
-            Post::Agent { reply, .. } => reply,
-            _ => panic!("expected Post::Agent"),
-        };
-
-        let (deliver_tx, deliver_rx) = std::sync::mpsc::channel();
-        let ack = Ack::new(move |_, deliver| {
-            let _ = deliver_tx.send(deliver);
-        });
-        reply(Ok(wait_answer()), ack);
-
-        // `output::agent` has completed and queued `deliver`; cancel now before
-        // the registry executes `Post::Delivered`.
-        let deliver = deliver_rx.recv().unwrap();
         job.cancel.store(true, Ordering::Release);
-        assert!(
-            !deliver(),
-            "cancelled delivery must return false so known.told/given stay uncommitted"
-        );
-        job.join();
+        reply(Ok("ignored".into()));
 
-        assert!(matches!(
-            mailbox.try_recv(),
-            Ok(Mail::Input(Input::Ran { call, ran: Err(error) }))
-                if call == "c3" && error == Error::CANCELLED
-        ));
+        let Mail::Input(Input::Ran { call, ran: Err(error) }) = mailbox.recv().unwrap() else {
+            panic!("the cancelled call ended as cancelled");
+        };
+        assert_eq!(call, "c7");
+        assert_eq!(error, lh_core::error::Error::CANCELLED);
+        job.join();
     }
 }

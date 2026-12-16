@@ -57,8 +57,8 @@ fn perform(
     loads: &[Load],
     flag: &Flag,
 ) -> Result<Message> {
-    let input = super::output::input(settings, loads, "stdin")?;
-    if call.load.is_some() && input.is_none() {
+    let input = super::output::shell_input(settings, loads)?;
+    if !call.load.is_empty() && (input.is_none() || loads.len() != call.load.len()) {
         return Err(Error::new("MissingLoad"));
     }
     let objects = Objects::open(&settings.directory)?;

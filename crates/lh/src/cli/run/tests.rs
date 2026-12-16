@@ -58,6 +58,7 @@ fn message(role: Role, text: &str, input: Option<u64>) -> Record {
     Record::Message {
         message: Box::new(Message::text(role, text.into())),
         input,
+        completions: Vec::new(),
     }
 }
 

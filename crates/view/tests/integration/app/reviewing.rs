@@ -636,8 +636,8 @@ fn review_formats_shell_newlines_pretty_mcp_json_and_raw_fallback() {
     assert!(screen.contains("{not valid json"), "{screen}");
 }
 
-/// `calls::review()` formats each agent action (including full prompt and
-/// wait timeout), a shell's read-alone call, and escapes control/ANSI/bidi bytes.
+/// `calls::review()` formats each agent action (including the full prompt), a
+/// shell's read-alone call, and escapes control/ANSI/bidi bytes.
 #[test]
 fn review_formats_agent_read_only_and_escapes_control_sequences() {
     // Agent Send with profile, attach, and a >200-char multiline prompt
@@ -667,31 +667,6 @@ fn review_formats_agent_read_only_and_escapes_control_sequences() {
         body.contains(&long_tail),
         "full prompt must not be truncated: {body}"
     );
-
-    // Agent Wait preserves timeout (both 0s and 30s) and store.
-    let mut app = wide();
-    let args = serde_json::json!({
-        "action": "status",
-        "names": ["worker"],
-        "store": "res",
-    })
-    .to_string();
-    ask_tool(&mut app, "c2", "agent", &args, "polls worker");
-    press(&mut app, reading());
-    let screen = text(&mut app);
-    assert!(screen.contains("status of worker → \"res\""), "{screen}");
-
-    let mut app = wide();
-    let args = serde_json::json!({
-        "action": "wait",
-        "names": ["worker"],
-        "timeout": 30,
-    })
-    .to_string();
-    ask_tool(&mut app, "c3", "agent", &args, "waits for worker");
-    press(&mut app, reading());
-    let screen = text(&mut app);
-    assert!(screen.contains("wait for worker · timeout 30s"), "{screen}");
 
     // Agent Stop formats cleanly.
     let mut app = wide();

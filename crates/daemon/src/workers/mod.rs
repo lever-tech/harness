@@ -95,32 +95,16 @@ impl Settings {
     }
 }
 
-pub(super) enum Finish {
-    Pending,
-    Spawned(JoinHandle<()>),
-    Closed,
-}
-
 struct Job<K> {
     key: K,
     cancel: Arc<Flag>,
     completed: Arc<AtomicBool>,
     thread: JoinHandle<()>,
-    finish: Option<Arc<Mutex<Finish>>>,
 }
 
 impl<K> Job<K> {
     fn join(self) {
         let _ = self.thread.join();
-        if let Some(slot) = self.finish {
-            let handle = match std::mem::replace(&mut *lh_core::lock(&slot), Finish::Closed) {
-                Finish::Spawned(handle) => Some(handle),
-                Finish::Pending | Finish::Closed => None,
-            };
-            if let Some(handle) = handle {
-                let _ = handle.join();
-            }
-        }
     }
 }
 
@@ -157,7 +141,6 @@ fn spawn_job<K: Clone + Send + 'static>(
             cancel,
             completed,
             thread,
-            finish: None,
         }),
         Err(error) => {
             back.send(failed(key, Error::from(error)));
@@ -347,7 +330,7 @@ impl Workers for Host {
         self.meter = Some(snapshot);
     }
 
-    /// Starts shell/MCP in the ordered effect slot, or hands a child wait to the registry.
+    /// Starts shell/MCP in the ordered effect slot, or hands a child call to the registry.
     fn run(&mut self, job: CallJob, back: Handle) {
         let CallJob {
             request,
@@ -434,29 +417,9 @@ impl Workers for Host {
     fn kill(&mut self, call: &str) {
         if let Some(job) = self.agent.as_ref().filter(|job| job.key == call) {
             job.cancel.store(true, Ordering::Release);
-            if let Some(registry) = &self.registry {
-                let _ = registry.inbox.send(Post::Kill {
-                    parent: registry.parent.clone(),
-                    call: call.into(),
-                });
-            }
         }
         if let Some(job) = self.effect.as_ref().filter(|job| job.key == call) {
             job.cancel.store(true, Ordering::Release);
-        }
-    }
-
-    /// Only the registry knows how the agents stand. Without one there
-    /// are none to rest for.
-    fn rest(&mut self, key: u64, back: Handle) {
-        let asked = self.registry.as_ref().is_some_and(|registry| {
-            let parent = registry.parent.clone();
-
-            registry.inbox.send(Post::Rest { parent, key }).is_ok()
-        });
-
-        if !asked {
-            back.send(Input::Rested { key });
         }
     }
 

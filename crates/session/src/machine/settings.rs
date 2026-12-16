@@ -1,5 +1,5 @@
-//! Field-wise settings intent. Changes apply immediately when idle, resting, or
-//! waiting to retry a reply, and otherwise at the next step before the next request.
+//! Field-wise settings intent. Changes apply immediately when idle or waiting to
+//! retry a reply, and otherwise at the next step before the next request.
 use super::{Config, Effect, Machine, Stage, request::RequestMode};
 use crate::{protocol::PendingGlance, record::Record};
 use lh_core::{
@@ -252,7 +252,7 @@ impl Machine {
     /// and no summary is waiting to retry.
     pub(super) fn can_apply_settings_now(&self) -> bool {
         match &self.stage {
-            Stage::Idle | Stage::Rest(_) => true,
+            Stage::Idle => true,
             Stage::Backoff(backoff) => matches!(backoff.call.mode, RequestMode::Reply),
             _ => false,
         }

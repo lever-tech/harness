@@ -15,6 +15,7 @@ use lh_session::{
 use lh_testkit::{Peer, chat, default_shell, profile, response, sh, tempdir, tool_call, write};
 use serde_json::json;
 use std::{
+    io::Write,
     sync::{Arc, mpsc},
     thread,
 };
@@ -34,45 +35,53 @@ fn grant(records: &[Record]) -> &Grant {
 #[test]
 fn child_authority() {
     let root = tempdir();
-    let parent = Peer::start(vec![
-        response(&chat(Some(json!([tool_call(
-            0,
-            "send",
-            "agent",
-            json!({"action": "send", "name":"child","profile":"child","prompt":"work"})
-        )])))),
-        response(&chat(Some(json!([tool_call(
-            0,
-            "wait",
-            "agent",
-            json!({"action": "wait", "names": ["child"]})
-        )])))),
-        response(&chat(None)),
-    ]);
-    let child = Peer::start(vec![
-        response(&chat(Some(json!([
-            tool_call(
+    let (release, waiting) = mpsc::channel();
+    let parent = Peer::serve_seen(3, move |n, _, stream| {
+        let reply = match n {
+            0 => response(&chat(Some(json!([tool_call(
                 0,
-                "parent-denies",
-                "shell",
-                json!({"command":"parent-only"})
-            ),
-            tool_call(1, "child-denies", "shell", json!({"command":"child-only"})),
-            tool_call(
-                2,
-                "private-server",
-                "mcp",
-                json!({"server":"private","tool":"lookup","arguments":{}})
-            ),
-            tool_call(
-                3,
-                "hidden-tool",
-                "mcp",
-                json!({"server":"shared","tool":"delete","arguments":{}})
-            ),
-        ])))),
-        response(&chat(None)),
-    ]);
+                "send",
+                "agent",
+                json!({"action": "send", "name":"child","profile":"child","prompt":"work"})
+            )])))),
+            1 => {
+                let _ = release.send(());
+                response(&chat(None))
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
+    let child = Peer::serve_seen(2, move |n, _, stream| {
+        let reply = match n {
+            0 => {
+                waiting.recv_timeout(lh_testkit::HANG).unwrap();
+                response(&chat(Some(json!([
+                    tool_call(
+                        0,
+                        "parent-denies",
+                        "shell",
+                        json!({"command":"parent-only"})
+                    ),
+                    tool_call(1, "child-denies", "shell", json!({"command":"child-only"})),
+                    tool_call(
+                        2,
+                        "private-server",
+                        "mcp",
+                        json!({"server":"private","tool":"lookup","arguments":{}})
+                    ),
+                    tool_call(
+                        3,
+                        "hidden-tool",
+                        "mcp",
+                        json!({"server":"shared","tool":"delete","arguments":{}})
+                    ),
+                ]))))
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
     let path = root.path().join("config.json");
     let mut parent_profile = profile("p", &parent.url);
     parent_profile["shells"] = default_shell(sh());
@@ -143,12 +152,16 @@ fn child_authority() {
             }),
         })
         .unwrap();
+    let mut done = 0;
     loop {
         match events.recv_timeout(lh_testkit::HANG).unwrap() {
             Event::Record { record, .. } => {
-                if let Record::Done(done) = record.as_ref() {
-                    assert_eq!(done.outcome, Outcome::Completed);
-                    break;
+                if let Record::Done(end) = record.as_ref() {
+                    assert_eq!(end.outcome, Outcome::Completed);
+                    done += 1;
+                    if done == 2 {
+                        break;
+                    }
                 }
             }
             Event::Fault(error) => panic!("{error}"),

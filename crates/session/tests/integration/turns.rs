@@ -654,6 +654,7 @@ fn input_files_are_delivered_and_bounded_by_files_limit() {
             Record::Message {
                 message,
                 input: Some(1),
+                completions: _,
             } => Some(message.files.clone()),
             _ => None,
         })

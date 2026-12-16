@@ -106,6 +106,14 @@ impl Peer {
         count: usize,
         mut answer: impl FnMut(usize, &mut TcpStream) + Send + 'static,
     ) -> Self {
+        Self::serve_seen(count, move |n, _, stream| answer(n, stream))
+    }
+    /// Takes up to `count` connections, and has `answer` reply to each
+    /// connection's request, given its number and what it carried.
+    pub fn serve_seen(
+        count: usize,
+        mut answer: impl FnMut(usize, &Captured, &mut TcpStream) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -134,8 +142,54 @@ impl Peer {
                 stream
                     .set_write_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                captured.push(read_request(&mut stream));
-                answer(n, &mut stream);
+                let request = read_request(&mut stream);
+                answer(n, &request, &mut stream);
+                captured.push(request);
+            }
+            captured
+        });
+        Self {
+            url,
+            stop,
+            thread: Some(thread),
+        }
+    }
+    /// Takes connections until [`Self::stop`], replying to each with what
+    /// it carried. For a client whose number of requests is not fixed.
+    pub fn serve_open(
+        mut answer: impl FnMut(usize, &Captured, &mut TcpStream) + Send + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for n in 0.. {
+                let mut taken = None;
+                let came = until(|| match listener.accept() {
+                    Ok((stream, _)) => {
+                        taken = Some(stream);
+                        true
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => stopped.load(Ordering::Relaxed),
+                    Err(e) => panic!("{e}"),
+                });
+                let Some(mut stream) = taken else {
+                    assert!(came, "peer timed out");
+                    return captured;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let request = read_request(&mut stream);
+                answer(n, &request, &mut stream);
+                captured.push(request);
             }
             captured
         });

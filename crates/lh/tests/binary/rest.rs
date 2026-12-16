@@ -1,13 +1,9 @@
-//! A real run rests for work its session delegated, not merely for its model.
-use crate::daemon::{self, Owner};
-use lh_core::{conversation::Role, record::InputOrigin};
+//! A run ends with its own turn, not with the children that turn started.
+use crate::daemon::Owner;
 use lh_daemon::log;
 use lh_host::file::Directory;
-use lh_session::{
-    protocol::{Down, Event, Up},
-    record::{Outcome, Record},
-};
-use lh_testkit::{HANG, Peer, body, chat, profile, response, tempdir, write};
+use lh_session::record::{Outcome, Record};
+use lh_testkit::{HANG, Peer, chat, profile, response, tempdir, write};
 use serde_json::json;
 use std::{
     fs,
@@ -17,10 +13,8 @@ use std::{
     sync::mpsc,
 };
 
-const NOTICE: &str = "Agents finished while unwaited";
-const CHILD_WORDS: &str = "private child findings available only through wait";
 const RESTING: &str = "I delegated the work";
-const LAST: &str = "the lead's last answer";
+const CHILD_WORDS: &str = "private child findings available only through load";
 
 /// The lead's run: ended with the test by the guard its child carries.
 struct Run(lh_testkit::Child);
@@ -34,58 +28,27 @@ fn records(path: &Path) -> Vec<Record> {
 }
 
 #[test]
-fn a_run_rests_until_its_child_ends_and_takes_one_owner_notice() {
-    resting_run(false);
-}
-
-#[test]
-fn a_user_stopped_child_notifies_the_resting_run() {
-    resting_run(true);
-}
-
-fn resting_run(stopped: bool) {
+fn a_run_ends_with_its_parent_turn_while_a_child_still_works() {
     let root = tempdir();
-    let (at_answer, answering) = mpsc::channel();
-    let (answer, answer_now) = mpsc::channel();
-    let (at_notice, noticing) = mpsc::channel();
-    let (continue_lead, lead_now) = mpsc::channel();
-    let lead = Peer::serve(4, move |n, stream| {
+    let (worker_started_tx, worker_started) = mpsc::channel();
+    let (release_worker_tx, release_worker) = mpsc::channel();
+    let lead = Peer::serve(3, move |n, stream| {
         let reply = match n {
             0 => chat(Some(agent(
                 "send",
                 json!({"action":"send","name":"w","profile":"worker","prompt":"inspect"}),
             ))),
-            1 => {
-                at_answer.send(()).unwrap();
-                answer_now.recv_timeout(HANG).unwrap();
-                chat(None).replace("finished", RESTING)
-            }
-            2 => {
-                at_notice.send(()).unwrap();
-                lead_now.recv_timeout(HANG).unwrap();
-                chat(Some(agent("wait", json!({"action":"wait","names":["w"]}))))
-            }
-            _ => chat(None).replace("finished", LAST),
+            1 => chat(None).replace("finished", RESTING),
+            _ => chat(None).replace("finished", "read the completion"),
         };
         stream.write_all(&response(&reply)).unwrap();
     });
-    let (child_started, child_working) = mpsc::channel();
-    let (finish_child, child_now) = mpsc::channel();
     let worker = Peer::serve(1, move |_, stream| {
-        child_started.send(()).unwrap();
-        if stopped {
-            stream.set_read_timeout(Some(HANG)).unwrap();
-            assert_eq!(
-                stream.read(&mut [0]).unwrap(),
-                0,
-                "stop cancels the child request"
-            );
-        } else {
-            child_now.recv_timeout(HANG).unwrap();
-            stream
-                .write_all(&response(&chat(None).replace("finished", CHILD_WORDS)))
-                .unwrap();
-        }
+        worker_started_tx.send(()).unwrap();
+        release_worker.recv_timeout(HANG).unwrap();
+        stream
+            .write_all(&response(&chat(None).replace("finished", CHILD_WORDS)))
+            .unwrap();
     });
     let mut lead_profile = profile("lead", &lead.url);
     lead_profile["agents"] = json!(["worker"]);
@@ -100,7 +63,8 @@ fn resting_run(stopped: bool) {
             "profiles": {"fixture": lead_profile, "worker": worker_profile},
         }),
     );
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
     let mut command = crate::lh(root.path());
     command
         .args(["run", "--state-dir"])
@@ -109,78 +73,10 @@ fn resting_run(stopped: bool) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut run = Run(crate::forked(&mut command));
-    answering.recv_timeout(HANG).unwrap();
-    child_working.recv_timeout(HANG).unwrap();
-    let session = fs::read_dir(owner.state.join("sessions"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let id = session.file_name().unwrap().to_str().unwrap();
-    let child = session.join("agents/w");
-    connection
-        .send(&Up::Subscribe {
-            session: id.into(),
-            after: None,
-        })
-        .unwrap();
-    assert!(matches!(
-        daemon::next(&connection),
-        Down::Event {
-            event: Event::Head { .. },
-            ..
-        }
-    ));
-    answer.send(()).unwrap();
+    worker_started.recv_timeout(HANG).unwrap();
 
-    // The lead's answer is durably visible while the gated child still works.
-    let resting = (0..64).any(|_| {
-        matches!(daemon::next(&connection),
-            Down::Event { event: Event::Record { record, .. }, .. }
-                if matches!(record.as_ref(), Record::Message { message, .. }
-                    if message.role == Role::Assistant && message.content.as_deref() == Some(RESTING)))
-    });
-    assert!(resting, "the lead never recorded its answer");
-    assert!(
-        run.0.try_wait().unwrap().is_none(),
-        "a model answer alone must not end run"
-    );
-    assert!(
-        !records(&session)
-            .iter()
-            .any(|r| matches!(r, Record::Done(_)))
-    );
-    assert!(!records(&child).iter().any(|r| matches!(r, Record::Done(_))));
-
-    if stopped {
-        connection
-            .send(&Up::Stop {
-                session: format!("{id}/w"),
-                children: true,
-            })
-            .unwrap();
-    } else {
-        finish_child.send(()).unwrap();
-    }
-    noticing.recv_timeout(HANG).unwrap();
-    let expected = if stopped {
-        Outcome::Cancelled
-    } else {
-        Outcome::Completed
-    };
-    assert!(
-        records(&child)
-            .iter()
-            .any(|r| matches!(r, Record::Done(done) if done.outcome == expected))
-    );
-    assert!(
-        !records(&session)
-            .iter()
-            .any(|r| matches!(r, Record::Done(_)))
-    );
-    assert!(run.0.try_wait().unwrap().is_none());
-    continue_lead.send(()).unwrap();
+    // The parent's turn ends and run prints its answer, while the worker
+    // still waits for its provider.
     assert_eq!(lh_testkit::exited(&mut run.0), Some(0));
     let mut stdout = String::new();
     run.0
@@ -189,66 +85,86 @@ fn resting_run(stopped: bool) {
         .unwrap()
         .read_to_string(&mut stdout)
         .unwrap();
-    assert_eq!(stdout, format!("{LAST}\n"));
-    let lead_records = records(&session);
-    let done: Vec<_> = lead_records
-        .iter()
-        .filter(|r| matches!(r, Record::Done(_)))
-        .collect();
-    assert_eq!(done.len(), 1);
-    assert!(matches!(done[0], Record::Done(done) if done.outcome == Outcome::Completed));
-    assert!(matches!(records(&child).last().unwrap(), Record::Done(done)
-        if done.outcome == if stopped { Outcome::Cancelled } else { Outcome::Completed }));
-    let inputs: Vec<_> = lead_records
-        .iter()
-        .filter_map(|r| match r {
-            Record::Input(input) => Some(input),
-            _ => None,
-        })
-        .collect();
+    assert_eq!(stdout, format!("{RESTING}\n"));
+
+    let session = fs::read_dir(owner.state.join("sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let child = session.join("agents/w");
+    let parent_records = records(&session);
     assert_eq!(
-        inputs
+        parent_records
             .iter()
-            .filter(|input| input.origin == InputOrigin::Children)
+            .filter(|record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed))
             .count(),
         1
     );
+    assert!(!parent_records
+        .iter()
+        .any(|record| matches!(record, Record::Completion(_))));
+    assert!(!records(&child)
+        .iter()
+        .any(|record| matches!(record, Record::Done(_))));
     assert_eq!(
-        inputs
+        parent_records
             .iter()
-            .filter(|input| input.origin != InputOrigin::Children)
+            .filter_map(|record| match record {
+                Record::Input(input) => Some(input),
+                _ => None,
+            })
             .count(),
         1,
-        "only the actual user asked for work"
+        "only the run's own prompt entered the parent"
     );
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 
-    let requests = lead.stop();
-    assert_eq!(requests.len(), 4);
-    let notice_request = body(&requests[2]);
-    let messages = notice_request["messages"].as_array().unwrap();
-    let notice = messages.last().unwrap();
-    // The owner's notice has user role on the wire, but Children origin
-    // in the log. It names the agent, never supplies the agent's words.
-    assert_eq!(notice["role"], "user");
-    assert!(notice["content"].as_str().unwrap().starts_with(NOTICE));
-    assert!(!notice_request.to_string().contains(CHILD_WORDS));
-    assert_eq!(
-        messages
+    // The child finishing afterward still stores its full answer in the
+    // parent's objects and wakes the idle parent, with no client attached.
+    release_worker_tx.send(()).unwrap();
+    assert!(lh_testkit::until(|| records(&child)
+        .iter()
+        .any(|record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed))));
+    assert!(lh_testkit::until(|| {
+        let records = records(&session);
+        records
             .iter()
-            .filter(|m| m["content"].as_str().is_some_and(|s| s.starts_with(NOTICE)))
-            .count(),
-        1
-    );
-    let waited = body(&requests[3]);
-    let result = waited["messages"].as_array().unwrap().last().unwrap();
-    assert_eq!(result["role"], "tool");
-    assert_eq!(result["tool_call_id"], "wait");
-    if stopped {
-        assert!(result["content"].as_str().unwrap().contains("stopped"));
-    } else {
-        assert!(result["content"].as_str().unwrap().contains(CHILD_WORDS));
-    }
+            .filter(|record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed))
+            .count()
+            >= 2
+            && records
+                .iter()
+                .any(|record| matches!(record, Record::Completion(_)))
+    }));
+    let parent_records = records(&session);
+    let completion = parent_records
+        .iter()
+        .find_map(|record| match record {
+            Record::Completion(completion) => Some(completion),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(completion.child, "w");
+    assert_eq!(completion.header, "w (worker): done · 1 turn");
+    assert_eq!(completion.bytes, CHILD_WORDS.len() as u64);
+    assert_eq!(completion.preview, CHILD_WORDS);
+    assert!(completion.load.starts_with("agent-w-"));
+    let value = completion.value.as_ref().expect("the answer was stored");
+    let objects = lh_host::objects::Objects::open(&session).unwrap();
+    objects.verify(value).unwrap();
+    let mut stored = String::new();
+    objects.read(value).unwrap().read_to_string(&mut stored).unwrap();
+    assert_eq!(stored, CHILD_WORDS);
+    assert!(!parent_records.iter().any(|record| matches!(
+        record,
+        Record::Message { message, .. }
+            if message.content.as_deref() == Some(CHILD_WORDS)
+    )), "the full child answer stays out of the parent context");
+    assert!(completion.valid());
+
+    owner.stop(libc::SIGTERM);
+    let requests = lead.finish();
+    assert_eq!(requests.len(), 3);
     assert_eq!(worker.finish().len(), 1);
 }

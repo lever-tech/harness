@@ -50,7 +50,7 @@ struct Taken {
     request: ToolRequest,
     /// Every load in order: its slot, its name, and its value unless the
     /// host still has to freeze it.
-    wanted: Vec<(&'static str, String, Option<Ref>)>,
+    wanted: Vec<(String, String, Option<Ref>)>,
     /// The loads once all are frozen: what the gate, the policy line and
     /// the target get.
     loads: Vec<Load>,
@@ -341,7 +341,7 @@ impl Machine {
 
         taken.loads = (taken.wanted.drain(..))
             .map(|(slot, name, value)| Load {
-                slot: slot.into(),
+                slot,
                 name,
                 value: value.expect("every load is frozen before the gate"),
             })

@@ -12,7 +12,8 @@ use crate::input::{PENDING_LIMIT, valid_client};
 use crate::{
     protocol::Glance,
     record::{
-        Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, Standing, VERSION,
+        Accepted, Completion, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, Standing,
+        VERSION,
     },
     roster::{Ended, SAID},
 };
@@ -118,6 +119,8 @@ pub struct State {
     broken: BTreeSet<Source>,
     /// How the last turn ended, while no turn runs.
     ended: Option<Ended>,
+    /// Child completions not yet delivered to the model, by record sequence.
+    completions: BTreeMap<Seq, Completion>,
     /// The last non-empty assistant answer of the last completed/ended turn.
     last_answer: Option<Arc<str>>,
     /// The latest non-empty non-checkpoint assistant answer produced in the
@@ -187,6 +190,7 @@ impl Default for State {
             after_failure: false,
             broken: BTreeSet::new(),
             ended: None,
+            completions: BTreeMap::new(),
             last_answer: None,
             turn_answer: None,
         }
@@ -361,6 +365,11 @@ impl State {
 
     pub fn queue(&self) -> &[Accepted] {
         &self.glance.queue
+    }
+
+    /// Child completions the model has not been told of yet, oldest first.
+    pub fn unread_completions(&self) -> Vec<(Seq, &Completion)> {
+        self.completions.iter().map(|(seq, completion)| (*seq, completion)).collect()
     }
 
     pub(crate) fn check_input(&self, input: &Accepted) -> Result<()> {
@@ -568,7 +577,7 @@ impl State {
                 });
             }
 
-            Record::Message { message, input } => {
+            Record::Message { message, input, completions } => {
                 require(self.turn.is_some())?;
                 self.transcript.check(message)?;
                 require(self.names.fits(message))?;
@@ -595,8 +604,24 @@ impl State {
                     require(message.files == expected_files)?;
                 }
 
+                if !completions.is_empty() {
+                    let mut seen = BTreeSet::new();
+                    let delivered = completions.iter().all(|seq| {
+                        self.completions.contains_key(seq) && seen.insert(*seq)
+                    });
+                    require(
+                        delivered
+                            && message.role == Role::User
+                            && message.prompt == Some(Prompt::Note)
+                            && input.is_none(),
+                    )?;
+                }
+
                 if message.prompt == Some(Prompt::Note) {
                     self.noted(Source::record(seq));
+                }
+                for delivered in completions {
+                    self.completions.remove(delivered);
                 }
 
                 self.transcript.commit(message);
@@ -728,6 +753,15 @@ impl State {
                 require(known.is_none_or(|known| known == profile))?;
 
                 self.children.insert(name.clone(), profile.clone());
+            }
+
+            Record::Completion(completion) => {
+                require(completion.valid())?;
+                require(self.child(&completion.child).is_some())?;
+                if let Some(value) = &completion.value {
+                    self.names.bound(seq, &completion.load, value.clone());
+                }
+                self.completions.insert(seq, completion.clone());
             }
 
             Record::Done(done) => {

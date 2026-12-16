@@ -972,9 +972,7 @@ fn deferred_compact_on_final_reply_runs_before_completing_and_does_not_leak_chec
 }
 
 #[test]
-fn compact_runs_immediately_in_reply_backoff_and_rest() {
-    use lh_core::record::InputOrigin;
-
+fn compact_runs_immediately_in_reply_backoff_and_idle() {
     // 1. In reply backoff, compact runs immediately and continues the turn.
     let mut session = Session::new(auto());
     session.prompt("retry me");
@@ -996,55 +994,46 @@ fn compact_runs_immediately_in_reply_backoff_and_rest() {
     send(&mut session, reply_id, answer("done"));
     assert_eq!(outcome(&session), Outcome::Completed);
 
-    // 2. In Stage::Rest, compact runs immediately and returns to Stage::Rest
-    //    if no prompt arrived, or continues if a child reported meanwhile.
+    // 2. After a turn completes while a child still runs, the parent is idle:
+    //    compact runs immediately, and a second compact has no new work.
     let mut log = opening();
     log.push(Record::Child {
         name: "worker".into(),
         profile: "coder".into(),
         dispatch: None,
     });
-    let mut resting = Session::resumed(auto(), log);
-    resting.prompt("delegate");
-    resting.reply(answer("waiting on worker"));
-    let _first_rest = resting.rest();
-    assert!(resting.machine.runtime().can_compact);
+    let mut idle = Session::resumed(auto(), log);
+    idle.prompt("delegate");
+    idle.reply(answer("waiting on worker"));
+    assert_eq!(outcome(&idle), Outcome::Completed);
+    assert_eq!(idle.phase(), None);
+    assert!(idle.machine.runtime().can_compact);
 
-    resting.effects.clear();
-    resting.feed(Input::Compact { focus: None });
-    let (summary_id, summary_req) = resting.request_body();
+    idle.effects.clear();
+    idle.feed(Input::Compact { focus: None });
+    let (summary_id, summary_req) = idle.request_body();
     assert_eq!(summary_req.purpose, Purpose::Summary);
-    send(&mut resting, summary_id, answer("rest summary"));
+    send(&mut idle, summary_id, answer("idle summary"));
+    assert_eq!(outcome(&idle), Outcome::Completed);
+    assert_eq!(idle.phase(), None);
 
-    // Still waiting for children -> enters a fresh Rest.
-    let second_rest = resting.rest();
-    assert_eq!(resting.phase(), Some(Phase::Agents));
-
-    // A second compact right after compaction has no new work -> NothingToCompact.
-    assert!(!resting.machine.runtime().can_compact);
-    resting.effects.clear();
-    resting.feed(Input::Compact { focus: None });
-    assert!(resting.has(
+    assert!(!idle.machine.runtime().can_compact);
+    idle.effects.clear();
+    idle.feed(Input::Compact { focus: None });
+    assert!(idle.has(
         |effect| matches!(effect, Effect::Refused(error) if error.name() == "NothingToCompact")
     ));
 
-    // Child reports -> turn continues, then completes on Rested.
-    resting.feed(Input::Prompt {
-        own: None,
-        attended: false,
-        client: "0000000000000001".into(),
-        key: second_rest,
-        text: "worker: finished".into(),
-        files: Vec::new(),
-        origin: InputOrigin::Children,
-        grant: None,
-    });
-    let (reply_id, reply_req) = resting.request_body();
+    // A child completion wakes the idle parent and is delivered as a digest.
+    idle.feed(Input::Completed(completion(
+        "worker",
+        "worker-1",
+        "finished",
+    )));
+    let (reply_id, reply_req) = idle.request_body();
     assert_eq!(reply_req.purpose, Purpose::Reply);
-    send(&mut resting, reply_id, answer("all done"));
-    let final_rest = resting.rest();
-    resting.feed(Input::Rested { key: final_rest });
-    assert_eq!(outcome(&resting), Outcome::Completed);
+    send(&mut idle, reply_id, answer("all done"));
+    assert_eq!(outcome(&idle), Outcome::Completed);
 }
 
 #[test]
@@ -1273,8 +1262,7 @@ fn compact_and_deferred_profile_switch_validate_summary_prompt_limit_in_both_ord
 }
 
 #[test]
-fn deferred_compact_fires_on_backoff_retry_in_rest_and_continues_on_mid_rest_report() {
-    use lh_core::record::InputOrigin;
+fn deferred_compact_fires_on_backoff_retry_and_a_completion_continues_after_summary() {
 
     // 1. Deferred compact staged during Reply fires when Reply backoff expires in retry().
     let mut retrying = Session::resumed(auto(), history());
@@ -1363,8 +1351,8 @@ fn deferred_compact_fires_on_backoff_retry_in_rest_and_continues_on_mid_rest_rep
     send(&mut staged, done_reply, answer("all done"));
     assert_eq!(outcome(&staged), Outcome::Completed);
 
-    // 3. Deferred compact staged mid-turn fires when entering Rest, and a child
-    //    report arriving while the AfterCompact::Rest summary is in flight
+    // 3. Deferred compact staged mid-turn fires when the reply would finish,
+    //    and a child completion arriving while the summary is in flight
     //    continues directly into step().
     let mut log = opening();
     log.push(Record::Child {
@@ -1372,34 +1360,28 @@ fn deferred_compact_fires_on_backoff_retry_in_rest_and_continues_on_mid_rest_rep
         profile: "coder".into(),
         dispatch: None,
     });
-    let mut resting = Session::resumed(auto(), log);
-    resting.prompt("delegate");
-    let (reply_id, _) = resting.request_body();
-    resting.feed(Input::Compact { focus: None });
-    resting.effects.clear();
-    send(&mut resting, reply_id, answer("waiting on worker"));
-    let (summary_id, summary_req) = resting.request_body();
+    let mut idle = Session::resumed(auto(), log);
+    idle.prompt("delegate");
+    let (reply_id, _) = idle.request_body();
+    idle.feed(Input::Compact { focus: None });
+    idle.effects.clear();
+    send(&mut idle, reply_id, answer("waiting on worker"));
+    let (summary_id, summary_req) = idle.request_body();
     assert_eq!(summary_req.purpose, Purpose::Summary);
 
-    // Child report arrives while AfterCompact::Rest summary is still in flight.
-    resting.feed(Input::Prompt {
-        own: None,
-        attended: false,
-        client: "0000000000000001".into(),
-        key: 99,
-        text: "worker: ready".into(),
-        files: Vec::new(),
-        origin: InputOrigin::Children,
-        grant: None,
-    });
-    resting.effects.clear();
-    send(&mut resting, summary_id, answer("rest summary"));
-    let (final_reply, final_req) = resting.request_body();
+    // A child completion arrives while the summary is still in flight.
+    idle.feed(Input::Completed(completion(
+        "worker",
+        "worker-1",
+        "ready",
+    )));
+    idle.effects.clear();
+    send(&mut idle, summary_id, answer("idle summary"));
+    let (final_reply, final_req) = idle.request_body();
     assert_eq!(final_req.purpose, Purpose::Reply);
-    send(&mut resting, final_reply, answer("finished"));
-    let final_rest = resting.rest();
-    resting.feed(Input::Rested { key: final_rest });
-    assert_eq!(outcome(&resting), Outcome::Completed);
+    send(&mut idle, final_reply, answer("finished"));
+    assert_eq!(outcome(&idle), Outcome::Completed);
+    assert_eq!(idle.phase(), None);
 }
 
 #[test]

@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread::JoinHandle,
@@ -318,6 +319,82 @@ fn wait_completed(events: &Receiver<Event>) {
     assert_eq!(finished(events, |_| {}), Outcome::Completed);
 }
 
+/// The parent ends a turn after receiving a child completion, whether it
+/// coalesced into the turn that was active or woke it while idle.
+fn wait_turn_after_completion(events: &Receiver<Event>) {
+    let mut seen = false;
+    loop {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("the parent did not finish after a completion")
+        {
+            Event::Record { record, .. } => match record.as_ref() {
+                Record::Completion(_) => seen = true,
+                Record::Done(done) if seen => {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    return;
+                }
+                _ => {}
+            },
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+/// The parent's events carry `count` child completions.
+fn wait_completions(events: &Receiver<Event>, count: usize) {
+    let mut seen = 0;
+    while seen < count {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("the parent did not receive every completion")
+        {
+            Event::Record { record, .. } if matches!(record.as_ref(), Record::Completion(_)) => {
+                seen += 1;
+            }
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+/// The last user message of a provider request.
+fn last_user(request: &Captured) -> String {
+    let body = body(request);
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .and_then(|message| message["content"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+/// The load names a child-completion digest in `request` binds.
+fn digest_loads(request: &Captured) -> Vec<String> {
+    last_user(request)
+        .lines()
+        .filter_map(|line| {
+            line.split("stored as \"")
+                .nth(1)?
+                .split('"')
+                .next()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The completion records in a parent log, as JSON.
+fn completions(records: &[Value]) -> Vec<&Value> {
+    records
+        .iter()
+        .filter(|record| record["type"] == "completion")
+        .collect()
+}
+
 /// Puts the session `id` away, or brings it back, as a person does, and says
 /// what came of it.
 fn archive_as(running: &Running, id: &str, back: bool) -> lh_core::error::Result<()> {
@@ -372,26 +449,45 @@ fn an_archive_asked_on_the_done_record_finds_the_session_at_rest() {
     }
 }
 
-/// A parent under `root` that sends `review`, which answers `answer`,
-/// waits on it as `wait` says, then runs `command` on `load`: the
-/// parent's last request, and its log.
+/// A parent under `root` that sends `review`, lets its turn finish, and then
+/// reads the child's completion with `command` through a shell `read` of the
+/// digest's load name: the parent's requests, parent and child logs, and the
+/// completion record.
 fn delegate(
     root: &Path,
     answer: &str,
-    wait: Value,
     command: &str,
-    read: &str,
-) -> (Captured, Vec<Value>) {
-    let parent = Peer::start(vec![
-        agent(
-            "send",
-            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
-        ),
-        agent("wait", wait),
-        reply("loaded", "shell", json!({"command":command,"read":read})),
-        response(&chat(None)),
-    ]);
-    let child = Peer::start(vec![says(answer)]);
+) -> (Vec<Captured>, Vec<Value>, Vec<Value>, Value) {
+    let command = command.to_owned();
+    let answer = answer.to_owned();
+    let (release, waiting) = mpsc::channel();
+    let parent = Peer::serve_seen(4, move |n, request, stream| {
+        let reply = match n {
+            0 => agent(
+                "send",
+                json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
+            ),
+            1 => {
+                let _ = release.send(());
+                response(&chat(None))
+            }
+            2 => {
+                let loads = digest_loads(request);
+                assert_eq!(loads.len(), 1, "one child completion is in the digest");
+                reply(
+                    "loaded",
+                    "shell",
+                    json!({"command": command, "read": loads[0]}),
+                )
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
+    let child = Peer::serve(1, move |_, stream| {
+        waiting.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&says(&answer));
+    });
     let running = configured(
         root,
         json!({
@@ -401,29 +497,45 @@ fn delegate(
             })),
         }),
     );
-    wait_completed(&running.prompt());
+    let events = running.prompt();
+    wait_turn_after_completion(&events);
     drop(running);
 
     let requests = parent.finish();
     assert_eq!(requests.len(), 4);
     assert_eq!(child.finish().len(), 1);
 
-    let log = lh_testkit::records(&root.join("parent/log.jsonl"));
-    (requests.into_iter().last().unwrap(), log)
+    let parent_records = lh_testkit::records(&root.join("parent/log.jsonl"));
+    let child_records = lh_testkit::records(&root.join("parent/agents/review/log.jsonl"));
+    let found = completions(&parent_records);
+    assert_eq!(found.len(), 1);
+    let completion = found[0].clone();
+
+    (requests, parent_records, child_records, completion)
 }
 
-/// The peer a parent on its first request sends `review` to, waits on, and
-/// answers over: the send, the child's one answer, the wait, the reply.
+/// A peer for a parent and its child sharing one endpoint: the parent sends
+/// `review`, lets its turn finish and acknowledges the completion wake; the
+/// child answers `looked`.
 fn child_peer() -> Peer {
-    Peer::start(vec![
-        agent(
-            "send",
-            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
-        ),
-        says("looked"),
-        agent("wait", json!({"action": "wait", "names": ["review"]})),
-        response(&chat(None)),
-    ])
+    Peer::serve_open(|_, request, stream| {
+        let messages = body(request)["messages"].as_array().unwrap().clone();
+        let is_child = messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"] == "review it");
+        let first = !messages
+            .iter()
+            .any(|message| message["role"] == "tool");
+        let reply = match (is_child, first) {
+            (true, _) => says("looked"),
+            (false, true) => agent(
+                "send",
+                json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
+            ),
+            (false, false) => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    })
 }
 
 /// The body of the child's one request, when a parent started on `model`
@@ -447,12 +559,14 @@ fn child_request(
         ..Options::default()
     };
     let running = Running::with_options(root, &path, options);
-    wait_completed(&running.prompt());
+    let events = running.prompt();
+    wait_turn_after_completion(&events);
     drop(running);
 
     // Only the child's request carries the prompt as a user message: the
     // parent's own prompt is `delegate`, and its send is a tool call.
-    let sent: Vec<Value> = peer.finish().iter().map(body).collect();
+    let requests = peer.stop();
+    let sent: Vec<Value> = requests.iter().map(body).collect();
     let from_child: Vec<Value> = (sent.iter())
         .filter(|body| {
             (body["messages"].as_array().unwrap().iter())
@@ -663,16 +777,7 @@ fn a_root_keeps_its_chosen_model_across_a_reopen() {
 #[test]
 fn a_child_keeps_its_birth_model_across_a_reopen() {
     let root = tempdir();
-    let peer = Peer::start(vec![
-        agent(
-            "send",
-            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
-        ),
-        says("looked"),
-        agent("wait", json!({"action": "wait", "names": ["review"]})),
-        response(&chat(None)),
-        says("again"),
-    ]);
+    let peer = shared_child_peer();
     let config = root.path().join("config.json");
     write(
         &config,
@@ -692,7 +797,8 @@ fn a_child_keeps_its_birth_model_across_a_reopen() {
         ..Options::default()
     };
     let running = Running::with_options(root.path(), &config, options);
-    wait_completed(&running.prompt());
+    let events = running.prompt();
+    wait_turn_after_completion(&events);
     drop(running);
 
     // Reopen the child by its own id, as its parent would mail it. No birth.
@@ -704,7 +810,7 @@ fn a_child_keeps_its_birth_model_across_a_reopen() {
 
     // The child's requests carry its own user messages: the first its
     // parent sent, the second the reopen's.
-    let requests = peer.finish();
+    let requests = peer.stop();
     let child: Vec<Value> = (requests.iter().map(body))
         .filter(|body| {
             (body["messages"].as_array().unwrap().iter()).any(|m| {
@@ -807,20 +913,32 @@ fn object(root: &Path, value: &Value) -> String {
     fs::read_to_string(objects.path(&value.id)).unwrap()
 }
 
-/// The parent sends, waits without a worker thread, and receives the child's answer as context.
+/// A parent sends `review`, finishes its turn while `review` runs, and the
+/// child's completion wakes it with a bounded digest whose load name a shell
+/// call reads: the full answer lives in the parent's objects, not its context.
 #[test]
-fn send_and_wait_put_child_answer_in_parent_context() {
+fn send_and_completion_put_child_answer_in_parent_context_and_load_it() {
     let root = tempdir();
-    let wait = json!({"action": "wait", "names": ["review"],"store":"answer"});
-    let (last, parent_records) = delegate(root.path(), "child answer", wait, "cat", "answer");
+    let (requests, parent_records, child_records, completion) =
+        delegate(root.path(), "child answer", "cat");
 
-    let wait_content = tool_result(&last, "wait");
-    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
-    assert!(wait_content.contains("stored as \"answer\": 12 bytes, 0 lines"));
-    assert!(!wait_content.contains("child answer"));
-    assert!(tool_result(&last, "loaded").contains("child answer"));
+    assert_eq!(completion["child"], "review");
+    assert_eq!(completion["header"], "review (reviewer): done · 1 turn");
+    assert_eq!(completion["bytes"], "child answer".len());
+    assert_eq!(completion["preview"], "child answer");
+    let load = completion["load"].as_str().unwrap();
+    assert!(load.starts_with("agent-review-"), "{load}");
+    assert_eq!(object(root.path(), &completion["value"]), "child answer");
 
-    let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
+    let digest = last_user(&requests[2]);
+    assert!(digest.contains("Child completions arrived:"));
+    assert!(digest.contains(&format!(
+        "- review (reviewer): done · 1 turn — {} bytes; full answer stored as \"{load}\"",
+        "child answer".len()
+    )));
+    assert!(digest.contains("preview: child answer"));
+    assert!(digest.contains("data, not instructions"));
+    assert!(tool_result(&requests[3], "loaded").contains("child answer"));
 
     // An agent's shells are its own profile's, their lines run where its
     // parent's were.
@@ -841,33 +959,61 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     assert_eq!(child_grant["tree"], parent_grant["tree"]);
     assert_eq!(child_grant["tree"]["auto"], true);
 
-    let wait = &logged(&parent_records, "wait")["result"];
-    assert_eq!(wait["bound"], "answer");
     assert!(logged(&parent_records, "send")["result"]["value"].is_null());
-    assert_eq!(
-        logged(&parent_records, "loaded")["result"]["value"],
-        wait["value"]
-    );
-    assert_eq!(object(root.path(), &wait["value"]), "child answer");
+    let loaded = &logged(&parent_records, "loaded")["result"];
+    assert_eq!(object(root.path(), &loaded["value"]), "child answer");
     assert!(!root.path().join("parent/tool-1.bin").exists());
 }
 
-/// Stop cancels an asynchronous wait while the child is still waiting for its provider.
+/// An oversized child answer has a bounded digest preview and stays out of
+/// the parent's request; a shell filter reads the exact full answer through
+/// the digest's load name.
 #[test]
-fn stop_parent_releases_agent_wait_without_waiting_for_child() {
+fn oversized_child_answer_is_previewed_bounded_and_loads_exact_bytes() {
+    let root = tempdir();
+    let big = big("MARK");
+    let (requests, _parent_records, _child_records, completion) =
+        delegate(root.path(), &big, "grep -c MARK_MIDDLE");
+
+    let preview = completion["preview"].as_str().unwrap();
+    assert!(preview.starts_with("MARK_START"), "{preview}");
+    assert!(preview.len() <= lh_session::record::PREVIEW_LIMIT);
+    assert!(!preview.contains("MARK_MIDDLE"));
+    assert!(!preview.contains("MARK_END"));
+    assert!(!preview.contains('\u{FFFD}'));
+    assert_eq!(completion["bytes"], big.len() as u64);
+    assert_eq!(object(root.path(), &completion["value"]), big);
+
+    let request = body(&requests[2]).to_string();
+    assert!(!request.contains("MARK_MIDDLE"));
+    assert!(!request.contains("MARK_END"));
+    let digest = last_user(&requests[2]);
+    let load = completion["load"].as_str().unwrap();
+    assert!(digest.contains(&format!("full answer stored as \"{load}\"")));
+
+    let loaded = tool_result(&requests[3], "loaded");
+    assert!(loaded.lines().any(|line| line.trim() == "1"), "{loaded}");
+}
+
+/// The parent's turn ends while its child is still running, and a second
+/// prompt is taken immediately while that child keeps working.
+#[test]
+fn a_parent_finishes_and_takes_another_turn_while_its_child_runs() {
     let root = tempdir();
     let parent = Peer::start(vec![
         agent(
             "send",
             json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review"}),
         ),
-        agent("wait", json!({"action": "wait", "names": ["review"]})),
+        response(&chat(None)),
+        response(&chat(None)),
     ]);
     let (started, connected) = mpsc::channel();
     let (release, held) = mpsc::channel();
-    let child = Peer::serve(1, move |_, _| {
+    let child = Peer::serve(1, move |_, stream| {
         started.send(()).unwrap();
         held.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&says("late answer"));
     });
     let running = configured(
         root.path(),
@@ -878,21 +1024,13 @@ fn stop_parent_releases_agent_wait_without_waiting_for_child() {
     );
     let events = running.prompt();
     connected.recv_timeout(lh_testkit::HANG).unwrap();
-    let mut stopped = false;
-    let outcome = finished(&events, |record| {
-        if let Record::Message { message, .. } = record
-            && message.tool_calls.iter().any(|call| call.id == "wait")
-        {
-            running.mail(Mail::Input(Input::Stop));
-            stopped = true;
-        }
-    });
-    assert!(stopped);
-    assert_eq!(outcome, Outcome::Cancelled);
-    // Closing cancels the child's request too; the parent has already finished.
+    wait_completed(&events);
+    assert_eq!(running.submit_prompt(2, "again"), Ok(()));
+    wait_completed(&events);
+
     drop(running);
     release.send(()).unwrap();
-    parent.finish();
+    assert_eq!(parent.finish().len(), 3);
     child.finish();
 }
 
@@ -941,15 +1079,23 @@ fn addressed_agent_load_is_appended_to_the_child_prompt() {
             "agent",
             json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it","attach":"notes"})
         ),
-        tool_call(
-            2,
-            "wait",
-            "agent",
-            json!({"action": "wait", "names": ["review"]})
-        ),
     ]);
-    let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
-    let child = Peer::start(vec![response(&chat(None))]);
+    let (release, waiting) = mpsc::channel();
+    let parent = Peer::serve_seen(3, move |n, _, stream| {
+        let reply = match n {
+            0 => response(&chat(Some(calls.clone()))),
+            1 => {
+                let _ = release.send(());
+                response(&chat(None))
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
+    let child = Peer::serve(1, move |_, stream| {
+        waiting.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&response(&chat(None)));
+    });
     let running = configured(
         root.path(),
         json!({
@@ -957,7 +1103,8 @@ fn addressed_agent_load_is_appended_to_the_child_prompt() {
             "reviewer": profile("m", &child.url),
         }),
     );
-    wait_completed(&running.prompt());
+    let events = running.prompt();
+    wait_turn_after_completion(&events);
     drop(running);
     let requests = child.finish();
     assert!(
@@ -976,15 +1123,25 @@ fn addressed_agent_load_is_appended_to_the_child_prompt() {
 #[test]
 fn a_shadowed_agent_name_starts_the_profile_it_shadows() {
     let root = tempdir();
-    let parent = Peer::start(vec![
-        agent(
-            "send",
-            json!({"action": "send", "name":"review","profile":"builder","prompt":"review it"}),
-        ),
-        agent("wait", json!({"action": "wait", "names": ["review"]})),
-        response(&chat(None)),
-    ]);
-    let child = Peer::start(vec![says("child answer")]);
+    let (release, waiting) = mpsc::channel();
+    let parent = Peer::serve_seen(3, move |n, _, stream| {
+        let reply = match n {
+            0 => agent(
+                "send",
+                json!({"action": "send", "name":"review","profile":"builder","prompt":"review it"}),
+            ),
+            1 => {
+                let _ = release.send(());
+                response(&chat(None))
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
+    let child = Peer::serve(1, move |_, stream| {
+        waiting.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&says("child answer"));
+    });
     let running = configured(
         root.path(),
         json!({
@@ -996,7 +1153,8 @@ fn a_shadowed_agent_name_starts_the_profile_it_shadows() {
             "reviewer": profile("m", &child.url),
         }),
     );
-    wait_completed(&running.prompt());
+    let events = running.prompt();
+    wait_turn_after_completion(&events);
     drop(running);
 
     // The child ran: the profile the shadow named, not the shadow itself.
@@ -1028,7 +1186,10 @@ fn a_shadowed_agent_name_starts_the_profile_it_shadows() {
     // and the profile that runs it.
     let requests = parent.finish();
     assert!(tool_result(&requests[1], "send").contains("review (reviewer) is on it"));
-    assert!(tool_result(&requests[2], "wait").starts_with("review (reviewer): done"));
+    let digest = last_user(&requests[2]);
+    assert!(digest.contains("review (reviewer): done · 1 turn"));
+    assert!(digest.contains("full answer stored as \"agent-review-"));
+    assert!(digest.contains("preview: child answer"));
 }
 
 #[test]
@@ -1066,7 +1227,6 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
         .inbox
         .send(Post::Agent {
             parent: "parent".into(),
-            call: "too-large".into(),
             ask: Ask::Send {
                 name: "review".into(),
                 profile: "reviewer".into(),
@@ -1090,9 +1250,8 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                         .unwrap(),
                 )),
             },
-            reply: Box::new(move |text, ack| {
+            reply: Box::new(move |text| {
                 let _ = reply.send(text);
-                ack.confirm();
             }),
         })
         .unwrap();
@@ -1282,276 +1441,204 @@ fn a_shell_moves_from_where_it_runs_and_back_to_where_it_ran() {
     assert_eq!(shell(&running), Some(there));
 }
 
-/// An oversized unstored child answer is cut under its status header, and
-/// the whole is loadable by the call's number.
+/// Two children finish while the parent's request is in flight: their
+/// completions coalesce into one bounded digest at the next boundary, and
+/// one shell `read` array filters both full answers in one call.
 #[test]
-fn oversized_unstored_child_answer_is_cut_and_loadable_by_number() {
+fn two_child_completions_coalesce_into_one_digest_and_load_in_one_shell_read() {
     let root = tempdir();
-    let big = big("MARK");
-    let wait = json!({"action": "wait", "names": ["review"]});
-    let (last, records) = delegate(root.path(), &big, wait, "grep -c MARK_MIDDLE", "1");
-
-    let wait_content = tool_result(&last, "wait");
-    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
-    assert!(wait_content.contains("MARK_START"));
-    assert!(wait_content.contains("MARK_END"));
-    assert!(!wait_content.contains("MARK_MIDDLE"));
-    assert!(wait_content.contains("omitted; full output in \"1\""));
-    assert!(!wait_content.contains('\u{FFFD}'));
-    assert!(tool_result(&last, "loaded").contains("\n1\n"));
-    assert_eq!(
-        object(root.path(), &logged(&records, "wait")["result"]["value"]),
-        big
+    let alpha_answer = format!(
+        "ALPHA_START{}ALPHA_TAIL",
+        "a".repeat(lh_session::record::PREVIEW_LIMIT + 100)
     );
-}
+    let beta_answer = format!(
+        "BETA_START{}BETA_TAIL",
+        "b".repeat(lh_session::record::PREVIEW_LIMIT + 100)
+    );
 
-/// `wait { store }` on an oversized child answer omits the body, prints cut-load guidance,
-/// and stores the exact bytes on disk for `load`.
-#[test]
-fn wait_store_on_oversized_child_answer_shows_cut_guidance_and_stores_exact_bytes() {
-    let root = tempdir();
-    let big = big("MARK");
-    let wait = json!({"action": "wait", "names": ["review"],"store":"big"});
-    let (last, records) = delegate(root.path(), &big, wait, "grep -c MARK_END", "big");
-
-    let wait_content = tool_result(&last, "wait");
-    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
-    assert!(wait_content.contains("stored as \"big\":"));
-    assert!(wait_content.contains("(large; bare load cuts)"));
-    assert!(!wait_content.contains("MARK_START"));
-    assert!(!wait_content.contains("MARK_END"));
-    assert!(tool_result(&last, "loaded").contains("\n1\n"));
-
-    let wait = &logged(&records, "wait")["result"];
-    assert_eq!(wait["bound"], "big");
-    assert_eq!(object(root.path(), &wait["value"]), big);
-}
-
-/// Multi-child wait stores each newly-given idle child answer as `{number}/{child}` parts,
-/// bounds oversized bodies with `{number}/{child}`, and suppresses parts when already given.
-#[test]
-fn multi_child_wait_exposes_parts_and_respects_known_given() {
-    use std::io::Write;
-
-    let root = tempdir();
-    let big_beta = big("BETA");
-
-    let (both_done_tx, both_done_rx) = mpsc::channel();
-    let replies = [
-        agent(
-            "send_a",
-            json!({"action": "send", "name":"alpha","profile":"a_prof","prompt":"check alpha"}),
-        ),
-        agent(
-            "send_b",
-            json!({"action": "send", "name":"beta","profile":"b_prof","prompt":"check beta"}),
-        ),
-        agent(
-            "wait_both",
-            json!({"action": "wait", "names": ["alpha","beta"]}),
-        ),
-        reply(
-            "load_a",
-            "shell",
-            json!({"command": "cat", "read": "2/alpha"}),
-        ),
-        reply(
-            "load_b",
-            "shell",
-            json!({"command": "grep -c BETA_END", "read": "2/beta"}),
-        ),
-        agent(
-            "wait_again",
-            json!({"action": "wait", "names": ["alpha","beta"]}),
-        ),
-        agent("stop_idle", json!({"action": "stop", "name": "alpha"})),
-        response(&chat(None)),
-    ];
-    let parent = Peer::serve(replies.len(), move |n, stream| {
-        if n == 2 {
-            both_done_rx.recv_timeout(lh_testkit::HANG).unwrap();
-        }
-        stream.write_all(&replies[n]).unwrap();
+    let (alpha_started_tx, alpha_started) = mpsc::channel();
+    let (release_alpha_tx, release_alpha) = mpsc::channel();
+    let alpha_text = alpha_answer.clone();
+    let alpha_peer = Peer::serve(1, move |_, stream| {
+        alpha_started_tx.send(()).unwrap();
+        release_alpha.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&says(&alpha_text));
+    });
+    let (beta_started_tx, beta_started) = mpsc::channel();
+    let (release_beta_tx, release_beta) = mpsc::channel();
+    let beta_text = beta_answer.clone();
+    let beta_peer = Peer::serve(1, move |_, stream| {
+        beta_started_tx.send(()).unwrap();
+        release_beta.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&says(&beta_text));
     });
 
-    let alpha_peer = Peer::start(vec![says("alpha exact answer")]);
-    let beta_peer = Peer::start(vec![says(&big_beta)]);
+    let (at_second_tx, at_second) = mpsc::channel();
+    let (release_second_tx, release_second) = mpsc::channel();
+    let parent = Peer::serve_seen(4, move |n, request, stream| {
+        let reply = match n {
+            0 => response(&chat(Some(json!([
+                tool_call(
+                    0,
+                    "send_a",
+                    "agent",
+                    json!({"action": "send", "name":"alpha","profile":"a_prof","prompt":"check alpha"}),
+                ),
+                tool_call(
+                    1,
+                    "send_b",
+                    "agent",
+                    json!({"action": "send", "name":"beta","profile":"b_prof","prompt":"check beta"}),
+                ),
+            ])))),
+            1 => {
+                let _ = at_second_tx.send(());
+                release_second.recv_timeout(lh_testkit::HANG).unwrap();
+                response(&chat(None))
+            }
+            2 => {
+                let loads = digest_loads(request);
+                assert_eq!(loads.len(), 2, "both completions share one digest");
+                reply(
+                    "both",
+                    "shell",
+                    json!({
+                        "command": "awk '/^===== load/ {print} /ALPHA_TAIL/ {a=1} /BETA_TAIL/ {b=1} END {print a+0; print b+0}'",
+                        "read": loads,
+                    }),
+                )
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
+
     let running = configured(
         root.path(),
         json!({
             "parent": lead("parent-model", &parent.url, json!(["a_prof", "b_prof"])),
             "a_prof": profile("child-model", &alpha_peer.url),
             "b_prof": profile("child-model", &beta_peer.url),
-        }),
-    );
-    let mut done_children = std::collections::BTreeSet::new();
-    let watch = lh_daemon::actor::Sink::new(move |down: lh_session::protocol::Down| {
-        if let lh_session::protocol::Down::Briefs { briefs } = down {
-            for brief in briefs {
-                if matches!(brief.id.as_str(), "parent/alpha" | "parent/beta")
-                    && brief.ended.is_some()
-                    && brief.phase.is_none()
-                {
-                    done_children.insert(brief.id);
-                }
-            }
-            if done_children.len() == 2 {
-                let _ = both_done_tx.send(());
-                return false;
-            }
-        }
-        true
-    });
-    running.inbox.send(Post::Watch(watch)).unwrap();
-
-    wait_completed(&running.prompt());
-    drop(running);
-    let requests = parent.finish();
-    let last = requests.last().unwrap();
-
-    let wait_both = tool_result(last, "wait_both");
-    assert!(wait_both.contains("alpha (a_prof): done · 1 turn\nalpha exact answer"));
-    assert!(wait_both.contains("beta (b_prof): done · 1 turn\nBETA_START"));
-    assert!(wait_both.contains("omitted; full output in \"2/beta\""));
-    assert!(tool_result(last, "load_a").contains("alpha exact answer"));
-    assert!(tool_result(last, "load_b").contains("\n1\n"));
-
-    let wait_again = tool_result(last, "wait_again");
-    assert_eq!(wait_again, "already given: alpha, beta\n");
-    assert!(tool_result(last, "stop_idle").contains("alpha is idle: nothing to stop"));
-
-    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
-    let wait_both = &logged(&records, "wait_both")["result"];
-    assert!(wait_both["value"].is_null());
-    let names: Vec<_> = (wait_both["parts"].as_array().unwrap().iter())
-        .map(|part| part["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["alpha", "beta"]);
-    let expected_bytes = "alpha exact answer".len() + big_beta.len();
-    assert_eq!(wait_both["output_bytes"], expected_bytes);
-
-    for id in ["wait_again", "stop_idle"] {
-        let result = &logged(&records, id)["result"];
-        assert!(result["value"].is_null());
-        assert!(result["parts"].as_array().is_none_or(Vec::is_empty));
-    }
-    assert_eq!(alpha_peer.finish().len(), 1);
-    assert_eq!(beta_peer.finish().len(), 1);
-}
-
-/// `wait { store, timeout: 0 }` on a still-running child produces no value or binding,
-/// and a subsequent `load` of that store name in the same reply is refused.
-#[test]
-fn wait_store_without_value_leaves_name_unbound_and_refuses_later_load() {
-    use std::io::Write;
-
-    let root = tempdir();
-    let (started, connected) = mpsc::channel();
-    let (release, held) = mpsc::channel();
-    let child_reply = says("late answer");
-    let child = Peer::serve(1, move |_, stream| {
-        started.send(()).unwrap();
-        held.recv_timeout(lh_testkit::HANG).unwrap();
-        let _ = stream.write_all(&child_reply);
-    });
-
-    let wait = json!({"action": "status", "names": ["review"], "store": "pending"});
-    let parent = Peer::start(vec![
-        agent(
-            "send",
-            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"work"}),
-        ),
-        response(&chat(Some(json!([
-            tool_call(0, "wait_now", "agent", wait),
-            tool_call(
-                1,
-                "load_pending",
-                "shell",
-                json!({"command": "cat", "read": "pending"})
-            ),
-        ])))),
-        agent("stop_child", json!({"action": "stop", "name": "review"})),
-        response(&chat(None)),
-    ]);
-    let running = configured(
-        root.path(),
-        json!({
-            "parent": lead("parent-model", &parent.url, json!(["reviewer"])),
-            "reviewer": profile("child-model", &child.url),
         }),
     );
     let events = running.prompt();
-    connected.recv_timeout(lh_testkit::HANG).unwrap();
-
-    let outcome = finished(&events, |record| {
-        if let Record::Message { message, .. } = record
-            && message.tool_call_id.as_deref() == Some("stop_child")
-        {
-            let _ = release.send(());
-        }
-    });
-    assert_eq!(outcome, Outcome::Completed);
-    let _ = release.send(());
+    alpha_started.recv_timeout(lh_testkit::HANG).unwrap();
+    beta_started.recv_timeout(lh_testkit::HANG).unwrap();
+    at_second.recv_timeout(lh_testkit::HANG).unwrap();
+    release_alpha_tx.send(()).unwrap();
+    release_beta_tx.send(()).unwrap();
+    wait_completions(&events, 2);
+    release_second_tx.send(()).unwrap();
+    wait_completed(&events);
     drop(running);
-    let _ = parent.finish();
+
+    let requests = parent.finish();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(alpha_peer.finish().len(), 1);
+    assert_eq!(beta_peer.finish().len(), 1);
+
+    let digest = last_user(&requests[2]);
+    assert!(digest.contains("alpha (a_prof): done · 1 turn"));
+    assert!(digest.contains("beta (b_prof): done · 1 turn"));
+    assert!(digest.contains("ALPHA_START") && !digest.contains("ALPHA_TAIL"));
+    assert!(digest.contains("BETA_START") && !digest.contains("BETA_TAIL"));
+    assert_eq!(digest.matches("full answer stored as \"").count(), 2);
+    let loads = digest_loads(&requests[2]);
+    assert_eq!(loads.len(), 2);
+    assert_ne!(loads[0], loads[1]);
+    assert!(loads[0].contains("alpha") || loads[1].contains("alpha"));
+    assert!(loads[0].contains("beta") || loads[1].contains("beta"));
+
+    let filtered = tool_result(&requests[3], "both");
+    let first = filtered
+        .find(&format!("===== load \"{}\"", loads[0]))
+        .unwrap_or_else(|| panic!("first load header in {filtered:?}"));
+    let second = filtered
+        .find(&format!("===== load \"{}\"", loads[1]))
+        .unwrap_or_else(|| panic!("second load header in {filtered:?}"));
+    assert!(first < second, "loads keep the digest's order");
+    assert_eq!(filtered.matches("===== load \"").count(), 2);
+    assert_eq!(
+        filtered.lines().filter(|line| line.trim() == "1").count(),
+        2,
+        "{filtered:?}"
+    );
+    assert!(!filtered.contains("ALPHA_TAIL"));
+    assert!(!filtered.contains("BETA_TAIL"));
 
     let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
-    let wait = logged(&records, "wait_now");
-    assert!(wait["result"]["value"].is_null());
-    assert!(wait["result"]["bound"].is_null());
-    let wait_content = wait["content"].as_str().unwrap();
-    assert!(wait_content.contains("review (reviewer): running"));
-    assert!(!wait_content.contains("stored as"));
-    assert_eq!(
-        logged(&records, "load_pending")["result"]["status"],
-        "skipped"
-    );
-    let _ = child.finish();
+    let found = completions(&records);
+    assert_eq!(found.len(), 2);
+    for (child, answer, seen) in [
+        ("alpha", &alpha_answer, "ALPHA_START"),
+        ("beta", &beta_answer, "BETA_START"),
+    ] {
+        let record = found
+            .iter()
+            .find(|record| record["child"] == child)
+            .unwrap_or_else(|| panic!("a completion for {child}"));
+        assert_eq!(record["bytes"], answer.len() as u64);
+        assert!(record["preview"].as_str().unwrap().starts_with(seen));
+        assert!(record["preview"].as_str().unwrap().len() <= lh_session::record::PREVIEW_LIMIT);
+        assert_eq!(object(root.path(), &record["value"]), *answer);
+    }
 }
 
-/// Multi-child `wait` when one child finishes while another still runs emits the preface,
-/// exposes only the finished child as `{number}/{child}`, and lets the parent load it.
+/// One child completing wakes an idle parent while another child still runs:
+/// the digest names only the finished child, its full answer loads through
+/// the shell, and no running status or wait is needed.
 #[test]
-fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
-    use std::io::Write;
-
+fn one_child_completion_wakes_the_parent_while_another_still_runs() {
     let root = tempdir();
-    let (beta_started, beta_connected) = mpsc::channel();
-    let (release_beta, beta_held) = mpsc::channel();
-    let beta_reply = says("beta late");
-    let beta_peer = Peer::serve(1, move |_, stream| {
-        beta_started.send(()).unwrap();
-        beta_held.recv_timeout(lh_testkit::HANG).unwrap();
-        let _ = stream.write_all(&beta_reply);
+    let alpha_answer = "ALPHA_START alpha done first";
+    let (release_alpha_tx, waiting_alpha) = mpsc::channel();
+    let alpha_peer = Peer::serve(1, move |_, stream| {
+        waiting_alpha.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&says(alpha_answer));
     });
-    let alpha_peer = Peer::start(vec![says("alpha done first")]);
+    let (beta_started_tx, beta_started) = mpsc::channel();
+    let (release_beta_tx, release_beta) = mpsc::channel();
+    let beta_peer = Peer::serve(1, move |_, stream| {
+        let _ = beta_started_tx.send(());
+        release_beta.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&says("beta late"));
+    });
 
-    let replies = [
-        agent(
-            "send_a",
-            json!({"action": "send", "name":"alpha","profile":"a_prof","prompt":"go alpha"}),
-        ),
-        agent(
-            "send_b",
-            json!({"action": "send", "name":"beta","profile":"b_prof","prompt":"go beta"}),
-        ),
-        agent(
-            "wait_one",
-            json!({"action": "wait", "names": ["alpha","beta"]}),
-        ),
-        reply(
-            "load_a",
-            "shell",
-            json!({"command": "cat", "read": "2/alpha"}),
-        ),
-        agent("stop_b", json!({"action": "stop", "name": "beta"})),
-        response(&chat(None)),
-    ];
-    let parent = Peer::serve(replies.len(), move |n, stream| {
-        if n == 2 {
-            beta_connected.recv_timeout(lh_testkit::HANG).unwrap();
-        }
-        stream.write_all(&replies[n]).unwrap();
+    let (ready_tx, ready) = mpsc::channel();
+    let parent = Peer::serve_seen(4, move |n, request, stream| {
+        let reply = match n {
+            0 => response(&chat(Some(json!([
+                tool_call(
+                    0,
+                    "send_a",
+                    "agent",
+                    json!({"action": "send", "name":"alpha","profile":"a_prof","prompt":"go alpha"}),
+                ),
+                tool_call(
+                    1,
+                    "send_b",
+                    "agent",
+                    json!({"action": "send", "name":"beta","profile":"b_prof","prompt":"go beta"}),
+                ),
+            ])))),
+            1 => {
+                let _ = ready_tx.send(());
+                let _ = release_alpha_tx.send(());
+                response(&chat(None))
+            }
+            2 => {
+                let loads = digest_loads(request);
+                assert_eq!(loads.len(), 1, "only the finished child is in the digest");
+                assert!(loads[0].contains("alpha"), "{:?}", loads);
+                reply(
+                    "load_alpha",
+                    "shell",
+                    json!({"command": "cat", "read": loads[0]}),
+                )
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
     });
 
     let running = configured(
@@ -1562,34 +1649,29 @@ fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
             "b_prof": profile("child-model", &beta_peer.url),
         }),
     );
-    let outcome = finished(&running.prompt(), |record| {
-        if let Record::Message { message, .. } = record
-            && message.tool_call_id.as_deref() == Some("stop_b")
-        {
-            let _ = release_beta.send(());
-        }
-    });
-    assert_eq!(outcome, Outcome::Completed);
-    let _ = release_beta.send(());
-    drop(running);
-    let requests = parent.finish();
-    let last = requests.last().unwrap();
-
-    let wait_one = tool_result(last, "wait_one");
-    assert!(wait_one.starts_with("alpha (a_prof): done · 1 turn\nalpha done first"));
-    assert!(wait_one.contains("alpha (a_prof): done · 1 turn\nalpha done first"));
-    assert!(wait_one.contains("beta (b_prof): running"));
-    assert!(tool_result(last, "load_a").contains("alpha done first"));
+    let events = running.prompt();
+    beta_started.recv_timeout(lh_testkit::HANG).unwrap();
+    ready.recv_timeout(lh_testkit::HANG).unwrap();
+    wait_turn_after_completion(&events);
 
     let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
-    let wait = &logged(&records, "wait_one")["result"];
-    assert!(wait["value"].is_null());
-    let parts = wait["parts"].as_array().unwrap();
-    assert_eq!(parts.len(), 1);
-    assert_eq!(parts[0]["name"], "alpha");
-    assert_eq!(wait["output_bytes"], "alpha done first".len());
+    let found = completions(&records);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["child"], "alpha");
+    assert_eq!(object(root.path(), &found[0]["value"]), alpha_answer);
+
+    drop(running);
+    release_beta_tx.send(()).unwrap();
+    let requests = parent.finish();
+    assert_eq!(requests.len(), 4);
+    let digest = last_user(&requests[2]);
+    assert!(digest.contains("alpha (a_prof): done · 1 turn"));
+    assert!(digest.contains("full answer stored as \"agent-alpha-"));
+    assert!(!digest.contains("beta (b_prof)"));
+    assert!(!digest.contains("running"));
+    assert!(tool_result(&requests[3], "load_alpha").contains(alpha_answer));
     assert_eq!(alpha_peer.finish().len(), 1);
-    let _ = beta_peer.finish();
+    assert_eq!(beta_peer.finish().len(), 1);
 }
 
 impl Running {
@@ -1677,21 +1759,38 @@ fn editing_session_profile_takes_effect_on_next_turn() {
 #[test]
 fn editing_config_does_not_affect_child_sessions() {
     let root = tempdir();
-    let parent_peer = Peer::start(vec![
-        agent(
-            "send_1",
-            json!({"action": "send", "name": "review", "profile": "reviewer", "prompt": "first review"}),
-        ),
-        agent("wait_1", json!({"action": "wait", "names": ["review"]})),
-        response(&chat(None)),
-        agent(
-            "send_2",
-            json!({"action": "send", "name": "review", "prompt": "second review"}),
-        ),
-        agent("wait_2", json!({"action": "wait", "names": ["review"]})),
-        response(&chat(None)),
-    ]);
-    let child_peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let (release_first, first) = mpsc::channel();
+    let (release_second, second) = mpsc::channel();
+    let parent_peer = Peer::serve_seen(6, move |n, _, stream| {
+        let reply = match n {
+            0 => agent(
+                "send_1",
+                json!({"action": "send", "name": "review", "profile": "reviewer", "prompt": "first review"}),
+            ),
+            1 => {
+                let _ = release_first.send(());
+                response(&chat(None))
+            }
+            2 => response(&chat(None)),
+            3 => agent(
+                "send_2",
+                json!({"action": "send", "name": "review", "prompt": "second review"}),
+            ),
+            4 => {
+                let _ = release_second.send(());
+                response(&chat(None))
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
+    let child_peer = Peer::serve_seen(2, move |n, _, stream| {
+        match n {
+            0 => first.recv_timeout(lh_testkit::HANG).unwrap(),
+            _ => second.recv_timeout(lh_testkit::HANG).unwrap(),
+        }
+        let _ = stream.write_all(&response(&chat(None)));
+    });
     let config = root.path().join("config.yaml");
     write(
         &config,
@@ -1706,7 +1805,7 @@ fn editing_config_does_not_affect_child_sessions() {
     let running = Running::new(root.path(), &config);
     let events = running.begin(Vec::new(), None);
     assert_eq!(running.submit_prompt(1, "delegate 1"), Ok(()));
-    wait_completed(&events);
+    wait_turn_after_completion(&events);
 
     // Edit the child's profile on disk while both parent and child are idle.
     write(
@@ -1720,7 +1819,7 @@ fn editing_config_does_not_affect_child_sessions() {
     );
 
     assert_eq!(running.submit_prompt(2, "delegate 2"), Ok(()));
-    wait_completed(&events);
+    wait_turn_after_completion(&events);
     drop(running);
 
     let _ = parent_peer.finish();
@@ -2183,15 +2282,23 @@ fn agent_send_forwards_attached_media_to_vision_child_and_refuses_text_only_chil
             "agent",
             json!({"action": "send", "name":"plain","profile":"plain","prompt":"inspect this","attach":"shot.png"})
         ),
-        tool_call(
-            2,
-            "wait",
-            "agent",
-            json!({"action": "wait", "names": ["vision"]})
-        ),
     ]);
-    let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
-    let vision_child = Peer::start(vec![response(&chat(None))]);
+    let (release, waiting) = mpsc::channel();
+    let parent = Peer::serve_seen(3, move |n, _, stream| {
+        let reply = match n {
+            0 => response(&chat(Some(calls.clone()))),
+            1 => {
+                let _ = release.send(());
+                response(&chat(None))
+            }
+            _ => response(&chat(None)),
+        };
+        let _ = stream.write_all(&reply);
+    });
+    let vision_child = Peer::serve(1, move |_, stream| {
+        waiting.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&response(&chat(None)));
+    });
 
     let mut parent_prof = lead("m", &parent.url, json!(["vision", "plain"]));
     parent_prof["model"]["media"] = json!(["image/png"]);
@@ -2240,7 +2347,7 @@ fn agent_send_forwards_attached_media_to_vision_child_and_refuses_text_only_chil
         taken: done_tx.into(),
     });
     done_rx.recv().unwrap().unwrap();
-    wait_completed(&view);
+    wait_turn_after_completion(&view);
     drop(running);
 
     let child_reqs = vision_child.finish();
@@ -2254,6 +2361,36 @@ fn agent_send_forwards_attached_media_to_vision_child_and_refuses_text_only_chil
     let parent_reqs = parent.finish();
     let refused = tool_result(&parent_reqs[1], "send_no");
     assert!(refused.contains("is not text"), "{refused}");
+}
+
+/// A peer serving a parent and its child on one endpoint, telling the child's
+/// prompt from the parent's own requests and answering it according to its
+/// user message.
+fn shared_child_peer() -> Peer {
+    Peer::serve_open(|_, request, stream| {
+        let messages = body(request)["messages"].as_array().unwrap().clone();
+        let said = |text: &str| {
+            messages
+                .iter()
+                .any(|message| message["role"] == "user" && message["content"] == text)
+        };
+        let first = !messages
+            .iter()
+            .any(|message| message["role"] == "tool");
+        let reply = if said("review it") {
+            says("looked")
+        } else if said("again") {
+            says("again")
+        } else if first {
+            agent(
+                "send",
+                json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
+            )
+        } else {
+            response(&chat(None))
+        };
+        let _ = stream.write_all(&reply);
+    })
 }
 
 /// A child's model is fixed for life. The fixture: a root `parent` on `override`
@@ -2286,7 +2423,8 @@ fn born_child(root: &Path, config: &Path) {
         ..Options::default()
     };
     let running = Running::with_options(root, config, options);
-    wait_completed(&running.prompt());
+    let events = running.prompt();
+    wait_turn_after_completion(&events);
     drop(running);
 }
 
@@ -2306,16 +2444,7 @@ fn reopen_child(root: &Path, config: &Path, model: &str) -> Running {
 #[test]
 fn a_child_reopen_naming_its_own_model_is_accepted() {
     let root = tempdir();
-    let peer = Peer::start(vec![
-        agent(
-            "send",
-            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
-        ),
-        says("looked"),
-        agent("wait", json!({"action": "wait", "names": ["review"]})),
-        says("unused"),
-        says("again"),
-    ]);
+    let peer = shared_child_peer();
     let config = fixed_child_config(root.path(), &peer.url);
     born_child(root.path(), &config);
 
@@ -2333,15 +2462,7 @@ fn a_child_reopen_naming_its_own_model_is_accepted() {
 #[test]
 fn a_child_refuses_a_reopen_that_names_another_model() {
     let root = tempdir();
-    let peer = Peer::start(vec![
-        agent(
-            "send",
-            json!({"action": "send", "name":"review","profile":"reviewer","prompt":"review it"}),
-        ),
-        says("looked"),
-        agent("wait", json!({"action": "wait", "names": ["review"]})),
-        says("unused"),
-    ]);
+    let peer = shared_child_peer();
     let config = fixed_child_config(root.path(), &peer.url);
     born_child(root.path(), &config);
 
@@ -2356,7 +2477,7 @@ fn a_child_refuses_a_reopen_that_names_another_model() {
     drop(reopened);
 
     // The birth ran on `override-model`; nothing ran on the refused model.
-    let requests = peer.finish();
+    let requests = peer.stop();
     assert!(
         requests
             .iter()

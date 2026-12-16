@@ -36,11 +36,15 @@ impl Objects {
 
         let dir = match Directory::open(&path) {
             Ok(dir) => dir,
-            Err(_) => {
-                let dir = Directory::create(&path)?;
-                file::sync_directory(session)?;
-                dir
-            }
+            Err(_) => match Directory::create(&path) {
+                Ok(dir) => {
+                    file::sync_directory(session)?;
+                    dir
+                }
+                // Another worker may have made the store between the open
+                // and the create.
+                Err(error) => Directory::open(&path).map_err(|_| error)?,
+            },
         };
 
         Ok(Self { dir })

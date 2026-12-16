@@ -80,9 +80,6 @@ pub trait Workers {
     fn set_meter(&mut self, _snapshot: crate::workers::meter::MeterSnapshot) {}
     fn run(&mut self, call: Job, back: Handle);
     fn kill(&mut self, call: &str);
-    /// The turn rests for the agents the session started: a prompt from
-    /// them under `key` comes back, or `Rested`.
-    fn rest(&mut self, key: u64, back: Handle);
 
     /// Whether this worker serves a child of an agent call, which may not
     /// change the tree's agent settings.
@@ -1518,7 +1515,6 @@ impl<W: Workers> Actor<W> {
                     self.workers.run(*request, self.inbox.clone());
                 }
                 Effect::Kill { call } => self.workers.kill(&call),
-                Effect::Rest { key } => self.workers.rest(key, self.inbox.clone()),
 
                 Effect::Live(live) => {
                     self.stream.live(&live);

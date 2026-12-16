@@ -19,25 +19,27 @@ use crate::{
     actor::{Handle, Mail, Report, Sink, Watcher},
     log,
 };
-use agents::{Ask, Reply, Wait};
+use agents::{Ask, Reply};
 use lh_core::{
     error::{Error, Fact, Result},
     grant::Grant,
     model::Effort,
     time::Moment,
+    value::{Kind, Ref, VALUE_LIMIT},
 };
 use lh_host::{
     file::{self, Directory},
+    objects::Objects,
     session::id,
 };
 use lh_session::{
     machine::Input,
     protocol::{Asked, Down, Event, Loadable, Offer},
-    record::{Outcome, Seq},
+    record::{Completion, Outcome, Seq, COMPLETION_TEXT_LIMIT},
     roster::Brief,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc,
@@ -176,42 +178,24 @@ pub enum Post {
         life: u64,
         report: Box<Report>,
     },
-    /// The `agent` call `call` of the session `parent`.
+    /// The `agent` call of the session `parent`.
     Agent {
         parent: String,
-        call: String,
         ask: Ask,
         reply: Reply,
     },
-    /// The parent no longer waits: its call is answered now.
-    Kill {
+    /// A child completion's full answer was stored (or not) off the registry
+    /// thread; it is now ready to wake or enter its parent.
+    CompletionStored {
         parent: String,
-        call: String,
-    },
-    /// Delivers persisted child wait results to the parent on the registry
-    /// thread and commits `known.told` / `known.given` only if delivery succeeds.
-    Delivered {
-        deliver: Box<dyn FnOnce() -> bool + Send>,
-        told: Vec<(String, Seq)>,
-        given: Vec<(String, Seq)>,
-    },
-    /// Completes a wait whose cold children were read off the registry thread.
-    WaitLoaded {
-        parent: String,
-        names: Vec<String>,
-        loaded: Vec<(String, Result<Report>)>,
-        reply: Reply,
+        child: String,
+        seq: Seq,
+        completion: Completion,
+        stored: std::result::Result<Ref, String>,
     },
     /// Delivers a deferred reply queued behind earlier `Post`s (such as `Report`
     /// and `Mail`) so clients observe `Down::Briefs` before `Down::Created`/`Done`.
     Reply(Box<dyn FnOnce() + Send>),
-    /// The turn of `parent` rests for the agents it started: it is sent a
-    /// prompt under `key` once one has ended a turn it was not told of,
-    /// or `Rested` once none runs.
-    Rest {
-        parent: String,
-        key: u64,
-    },
     /// Somebody looked at how a turn ended.
     Seen {
         id: String,
@@ -240,7 +224,7 @@ pub enum Post {
         archived: bool,
         reply: Sink<Result<String>>,
     },
-    /// A wait's time may be up.
+    /// A deferred completion may be ready for its filesystem slot.
     Tick,
     /// A client that would start another lh as the owner came, and nobody
     /// else is here. With no turn running the owner leaves for it, as on
@@ -276,19 +260,41 @@ struct Entry {
     stopping: Option<(Stopping, u64)>,
     /// The mark at which this session's parent issued `Ask::Stop`.
     parent_stop_mark: Option<u64>,
+    /// The mark of a stop sent to this session because a tree stop named
+    /// one of its ancestors. Its cancelled turn is not news to its parent.
+    stopped_under_parent: Option<u64>,
 }
 
 struct Known {
     brief: Brief,
     /// Waiting approval and the monotonic sequence when it started waiting.
     asked: Option<(u64, Asked)>,
-    answer: Option<Arc<str>>,
     views: usize,
-    /// The `done` of a child that its parent was told of.
+    /// The `done` of a child that its parent has been told of.
     told: Option<Seq>,
-    /// The `done` of a child whose answer its parent was given. Not
-    /// before this process: what was given then is given once more.
-    given: Option<Seq>,
+    /// The latest `done` of a child whose completion is being stored or was
+    /// submitted to its parent, so one turn is completed once.
+    sent: Option<Seq>,
+}
+
+/// How many child answers may wait for a filesystem slot to store them.
+const PENDING_COMPLETIONS: usize = 64;
+/// How many stored completions may wait to be delivered to their parent.
+const READY_COMPLETIONS: usize = 256;
+
+struct PendingCompletion {
+    parent: String,
+    child: String,
+    seq: Seq,
+    answer: Arc<str>,
+    completion: Completion,
+}
+
+struct ReadyCompletion {
+    parent: String,
+    child: String,
+    seq: Seq,
+    completion: Completion,
 }
 
 pub struct Registry<H> {
@@ -299,10 +305,8 @@ pub struct Registry<H> {
     budget: usize,
     live: BTreeMap<String, Entry>,
     known: BTreeMap<String, Known>,
-    waits: Vec<Wait>,
-    /// The parents whose turns rest for their agents, and the key each
-    /// is answered under.
-    rests: BTreeMap<String, u64>,
+    pending_completions: VecDeque<PendingCompletion>,
+    ready_completions: VecDeque<ReadyCompletion>,
     watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
@@ -385,8 +389,8 @@ impl<H: Host> Registry<H> {
             budget,
             live: BTreeMap::new(),
             known: BTreeMap::new(),
-            waits: Vec::new(),
-            rests: BTreeMap::new(),
+            pending_completions: VecDeque::new(),
+            ready_completions: VecDeque::new(),
             watchers: Vec::new(),
             lives: 0,
             used: 0,
@@ -412,11 +416,7 @@ impl<H: Host> Registry<H> {
 
     /// When the registry wants `Post::Tick` unless other mail comes first.
     pub fn deadline(&self) -> Option<Moment> {
-        let waits = self.waits.iter().filter_map(|wait| wait.until).min();
-
-        // A shutdown is due when its wait is up, whatever else is waited
-        // for.
-        [self.shutdown_at, waits].into_iter().flatten().min()
+        self.shutdown_at
     }
 
     /// Begins a shutdown: no more turns are taken, and the sessions have
@@ -502,37 +502,17 @@ impl<H: Host> Registry<H> {
 
             Post::Report { id, life, report } => self.report(&id, life, *report),
 
-            Post::Agent {
+            Post::Agent { parent, ask, reply } => self.agent(parent, ask, reply),
+
+            Post::CompletionStored {
                 parent,
-                call,
-                ask,
-                reply,
-            } => self.agent(parent, call, ask, reply, now),
-
-            Post::Kill { parent, call } => self.kill(&parent, &call),
-
-            Post::Delivered {
-                deliver,
-                told,
-                given,
-            } => {
-                if deliver() {
-                    self.commit_delivered(told, given);
-                }
-            }
-
-            Post::WaitLoaded {
-                parent,
-                names,
-                loaded,
-                reply,
-            } => self.wait_loaded(&parent, &names, loaded, reply),
+                child,
+                seq,
+                completion,
+                stored,
+            } => self.completion_stored(parent, child, seq, completion, stored),
 
             Post::Reply(reply) => reply(),
-
-            Post::Rest { parent, key } => {
-                self.rests.insert(parent, key);
-            }
 
             Post::Seen { id, seq } => self.seen(&id, seq),
 
@@ -637,7 +617,7 @@ impl<H: Host> Registry<H> {
             }
         }
 
-        self.settle(now);
+        self.pump_completions();
         self.trim();
         true
     }
@@ -726,6 +706,7 @@ impl<H: Host> Registry<H> {
                 stays: false,
                 stopping: None,
                 parent_stop_mark: None,
+                stopped_under_parent: None,
             };
             self.live.insert(id.to_owned(), entry);
         }
@@ -821,6 +802,9 @@ impl<H: Host> Registry<H> {
                 .is_ok()
             {
                 self.mark_stopping(&child, Stopping::Tree);
+                if let Some(entry) = self.live.get_mut(&child) {
+                    entry.stopped_under_parent = Some(entry.mark);
+                }
             }
         }
         forwarded
@@ -911,7 +895,10 @@ impl<H: Host> Registry<H> {
                     let entry = self.live.remove(id).expect("it is live");
                     let stopped_by_parent = entry
                         .parent_stop_mark
-                        .is_some_and(|mark| report.mark >= mark);
+                        .is_some_and(|mark| report.mark >= mark)
+                        || entry
+                            .stopped_under_parent
+                            .is_some_and(|mark| report.mark >= mark);
                     let pending_parent_stop = entry
                         .parent_stop_mark
                         .is_some_and(|mark| report.mark < mark);
@@ -950,6 +937,12 @@ impl<H: Host> Registry<H> {
                     if entry.stopping.is_some_and(|(_, mark)| report.mark >= mark) {
                         entry.stopping = None;
                     }
+                    if let Some(mark) = entry.stopped_under_parent
+                        && report.mark >= mark
+                    {
+                        entry.stopped_under_parent = None;
+                        parent_stopped = true;
+                    }
                     if entry
                         .parent_stop_mark
                         .is_some_and(|mark| report.mark >= mark)
@@ -976,10 +969,14 @@ impl<H: Host> Registry<H> {
             Some(known) => known.brief.seen,
             None => self.read_seen(id),
         };
+        let current = report.ended.as_ref().map(|ended| ended.seq);
+        let idle = report.phase.is_none();
+        let answer = report.answer.clone().unwrap_or_else(|| Arc::from(""));
+        let views = report.views;
         // How a turn ended before this process knew the session is no news.
-        let mut told = match self.known.get(id) {
-            Some(known) => known.told,
-            None => report.ended.as_ref().map(|ended| ended.seq),
+        let (mut told, mut sent) = match self.known.get(id) {
+            Some(known) => (known.told, known.sent),
+            None => (current, current),
         };
         // A turn the parent itself stopped via `Ask::Stop` is already known to it.
         if parent_stopped
@@ -988,6 +985,7 @@ impl<H: Host> Registry<H> {
             && told < Some(ended.seq)
         {
             told = Some(ended.seq);
+            sent = Some(ended.seq);
         }
 
         let mut brief = report.brief(id, seen);
@@ -1036,17 +1034,194 @@ impl<H: Host> Registry<H> {
             });
         }
 
-        let given = self.known.get(id).and_then(|known| known.given);
+        // A child turn that ended while nobody had told its parent yet is
+        // news: prepare one completion, bounded to the model's digest.
+        let completion = if idle && let Some(seq) = current && sent < Some(seq) {
+            match id.rsplit_once('/') {
+                Some((parent, name)) => {
+                    let completion = agents::completion(name, seq, &brief, &answer);
+                    sent = Some(seq);
+                    Some((parent.to_owned(), id.to_owned(), seq, answer, completion))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let known = Known {
             brief,
             asked,
-            answer: report.answer,
-            views: report.views,
+            views,
             told,
-            given,
+            sent,
         };
         self.known.insert(id.to_owned(), known);
+
+        if let Some((parent, child, seq, answer, completion)) = completion {
+            self.queue_completion(parent, child, seq, answer, completion);
+        }
+    }
+
+    /// Queues a child completion for its answer to be stored in the parent's
+    /// objects, or tells the parent directly when its queue is full.
+    fn queue_completion(
+        &mut self,
+        parent: String,
+        child: String,
+        seq: Seq,
+        answer: Arc<str>,
+        mut completion: Completion,
+    ) {
+        if self.pending_completions.len() >= PENDING_COMPLETIONS {
+            completion.problem = Some(agents::completion_text(
+                "too many child answers are waiting to be stored",
+                COMPLETION_TEXT_LIMIT,
+                "the answer could not be stored",
+            ));
+            let item = ReadyCompletion {
+                parent,
+                child,
+                seq,
+                completion,
+            };
+            self.deliver_completion(item);
+            return;
+        }
+
+        self.pending_completions.push_back(PendingCompletion {
+            parent,
+            child,
+            seq,
+            answer,
+            completion,
+        });
+    }
+
+    /// Records whether a child's full answer could be stored, then delivers
+    /// the completion to its parent.
+    fn completion_stored(
+        &mut self,
+        parent: String,
+        child: String,
+        seq: Seq,
+        mut completion: Completion,
+        stored: std::result::Result<Ref, String>,
+    ) {
+        match stored {
+            Ok(value) => {
+                completion.value = Some(value);
+                completion.problem = None;
+            }
+            Err(why) => {
+                let why = format!("the answer could not be stored: {why}");
+                completion.value = None;
+                completion.problem = Some(agents::completion_text(
+                    &why,
+                    COMPLETION_TEXT_LIMIT,
+                    "the answer could not be stored",
+                ));
+            }
+        }
+        let item = ReadyCompletion {
+            parent,
+            child,
+            seq,
+            completion,
+        };
+        self.deliver_completion(item);
+    }
+
+    /// Sends one stored completion to its parent, waking an idle session.
+    fn deliver_completion(&mut self, item: ReadyCompletion) {
+        let mail = Mail::Input(Input::Completed(item.completion.clone()));
+        match self.forward_one(&item.parent, mail, None) {
+            Ok(()) => self.mark_told(&item.child, item.seq),
+            Err(_) => {
+                if self.ready_completions.len() >= READY_COMPLETIONS {
+                    self.ready_completions.pop_front();
+                }
+                self.ready_completions.push_back(item);
+            }
+        }
+    }
+
+    /// Retries stored completions and starts filesystem storage for pending
+    /// child answers while the bounded filesystem job pool has room.
+    pub(super) fn pump_completions(&mut self) {
+        while let Some(item) = self.ready_completions.pop_front() {
+            let mail = Mail::Input(Input::Completed(item.completion.clone()));
+            match self.forward_one(&item.parent, mail, None) {
+                Ok(()) => self.mark_told(&item.child, item.seq),
+                Err(_) => {
+                    self.ready_completions.push_back(item);
+                    break;
+                }
+            }
+        }
+
+        while !self.pending_completions.is_empty() {
+            let parent = self.pending_completions.front().expect("not empty").parent.clone();
+            let Some(parent_path) = self.locate(&parent) else {
+                let item = self.pending_completions.pop_front().expect("not empty");
+                let mut completion = item.completion;
+                completion.problem = Some(agents::completion_text(
+                    "the parent session is gone",
+                    COMPLETION_TEXT_LIMIT,
+                    "the answer could not be stored",
+                ));
+                self.deliver_completion(ReadyCompletion {
+                    parent: item.parent,
+                    child: item.child,
+                    seq: item.seq,
+                    completion,
+                });
+                continue;
+            };
+
+            let slot = match self.fs.reserve() {
+                Ok(slot) => slot,
+                Err(error) if error.name() == "FsBusy" => break,
+                Err(error) => {
+                    let item = self.pending_completions.pop_front().expect("not empty");
+                    let why = format!("the answer could not be stored: {}", error.name());
+                    let mut completion = item.completion;
+                    completion.problem = Some(agents::completion_text(
+                        &why,
+                        COMPLETION_TEXT_LIMIT,
+                        "the answer could not be stored",
+                    ));
+                    self.deliver_completion(ReadyCompletion {
+                        parent: item.parent,
+                        child: item.child,
+                        seq: item.seq,
+                        completion,
+                    });
+                    continue;
+                }
+            };
+
+            let item = self.pending_completions.pop_front().expect("not empty");
+            let inbox = self.inbox.clone();
+            let job = Box::new(move |flag: &lh_host::cancel::Flag| {
+                let stored = match lh_host::cancel::check(flag) {
+                    Err(error) => Err(error.name().to_owned()),
+                    Ok(()) => Objects::open(&parent_path)
+                        .and_then(|objects| {
+                            objects.put(item.answer.as_bytes(), VALUE_LIMIT, Kind::Bytes)
+                        })
+                        .map_err(|error| error.name().to_owned()),
+                };
+                let _ = inbox.send(Post::CompletionStored {
+                    parent: item.parent,
+                    child: item.child,
+                    seq: item.seq,
+                    completion: item.completion,
+                    stored,
+                });
+            });
+            let _ = slot.send(job);
+        }
     }
 
     /// Whether the session `id` is put away, read from the marker in its

@@ -20,7 +20,6 @@ const INSTRUCTION: &str = concat!(
 pub(super) enum AfterCompact {
     Finish,
     Step,
-    Rest,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,7 +134,7 @@ impl Machine {
             // that ends with calls whose results are still to come is not one:
             // where nothing runs to answer them, the compaction is refused, and
             // where it is staged it waits for the step that does.
-            Stage::Idle | Stage::Rest(_) => self.has_new_work() && self.all_calls_answered(),
+            Stage::Idle => self.has_new_work() && self.all_calls_answered(),
 
             Stage::Request(request) => match request.call.mode {
                 RequestMode::Summary(_) => false,
@@ -185,8 +184,8 @@ impl Machine {
         Self::check_compact_instruction(config.compact_prompt.as_deref(), focus)
     }
 
-    /// Starts compaction immediately when idle, resting, or waiting to retry a
-    /// reply, and otherwise stages it for the next step boundary.
+    /// Starts compaction immediately when idle or waiting to retry a reply,
+    /// and otherwise stages it for the next step boundary.
     pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
         if !self.can_compact() {
             let error = self.refusal("NothingToCompact");
@@ -205,11 +204,6 @@ impl Machine {
                 self.settle_settings()?;
                 self.start_turn(now)?;
                 self.start_compact(focus, CompactMode::Manual(AfterCompact::Finish), now)
-            }
-
-            Stage::Rest(_) => {
-                self.settle_settings()?;
-                self.start_compact(focus, CompactMode::Manual(AfterCompact::Rest), now)
             }
 
             Stage::Backoff(backoff) if matches!(backoff.call.mode, RequestMode::Reply) => {
@@ -429,13 +423,6 @@ impl Machine {
 
         match compacting.mode {
             CompactMode::Manual(AfterCompact::Finish) => self.finish(Outcome::Completed, None, now),
-            CompactMode::Manual(AfterCompact::Rest) => {
-                if !self.state.queue().is_empty() {
-                    self.step(now)
-                } else {
-                    self.rest(now)
-                }
-            }
             CompactMode::Auto | CompactMode::Forced | CompactMode::Manual(AfterCompact::Step) => {
                 self.step(now)
             }

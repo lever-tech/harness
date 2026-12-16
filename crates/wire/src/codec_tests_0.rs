@@ -77,20 +77,19 @@ fn the_reserved_fields_are_those_the_harness_writes() {
 }
 
 #[test]
-fn an_lh_written_wait_after_a_final_answer_goes_on_each_wire() {
-    // A final answer while children run, then the wait lh writes: an
-    // assistant message with a call and no content, and its result.
-    let mut wait = Message::text(Role::Assistant, String::new());
-    wait.content = None;
-    wait.tool_calls = vec![Call::shell("lh-wait-1".into(), r#"{"wait":["w"]}"#.into())];
-    wait.tool_calls[0].function.name = "agent".into();
-    let mut result = Message::text(Role::Tool, "w (worker): done".into());
-    result.tool_call_id = Some("lh-wait-1".into());
+fn a_tool_call_after_a_final_answer_goes_on_each_wire() {
+    // A final answer, then a call with no content and its result: what a
+    // next turn can say once the earlier one ended.
+    let mut call = Message::text(Role::Assistant, String::new());
+    call.content = None;
+    call.tool_calls = vec![Call::shell("lh-call-1".into(), r#"{"command":"true"}"#.into())];
+    let mut result = Message::text(Role::Tool, "done".into());
+    result.tool_call_id = Some("lh-call-1".into());
     let messages = [
         Message::text(Role::System, "system".into()),
         Message::text(Role::User, "delegate".into()),
         Message::text(Role::Assistant, "final".into()),
-        wait,
+        call,
         result,
     ];
     let body = |wire: Wire| send(wire, "http://127.0.0.1:1", "m", &messages).body;
@@ -98,13 +97,13 @@ fn an_lh_written_wait_after_a_final_answer_goes_on_each_wire() {
     let chat = &body(Wire::ChatCompletions)["messages"];
     assert_eq!(chat[2], json!({"role":"assistant","content":"final"}));
     assert_eq!(chat[3].get("content"), None);
-    assert_eq!(chat[3]["tool_calls"][0]["id"], "lh-wait-1");
-    assert_eq!(chat[4]["tool_call_id"], "lh-wait-1");
+    assert_eq!(chat[3]["tool_calls"][0]["id"], "lh-call-1");
+    assert_eq!(chat[4]["tool_call_id"], "lh-call-1");
     // Responses: the call as its own item after the answer.
     let input = &body(Wire::OpenaiResponses)["input"];
     assert_eq!(input[1]["content"], "final");
     assert_eq!(input[2]["type"], "function_call");
-    assert_eq!(input[2]["call_id"], "lh-wait-1");
+    assert_eq!(input[2]["call_id"], "lh-call-1");
     assert_eq!(input[3]["type"], "function_call_output");
     // Claude: two assistant turns in a row, which it reads as one; the
     // call's turn is never empty.
@@ -116,7 +115,7 @@ fn an_lh_written_wait_after_a_final_answer_goes_on_each_wire() {
     assert_eq!(claude[2]["role"], "assistant");
     assert_eq!(claude[2]["content"][0]["type"], "tool_use");
     assert_eq!(len(&claude[2]["content"]), 1);
-    assert_eq!(claude[3]["content"][0]["tool_use_id"], "lh-wait-1");
+    assert_eq!(claude[3]["content"][0]["tool_use_id"], "lh-call-1");
 }
 
 #[test]

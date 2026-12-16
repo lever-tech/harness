@@ -230,7 +230,7 @@ mod tests {
             timeout: 1,
             max_timeout: 86_400,
             view: true,
-            load: None,
+            load: Vec::new(),
             store: None,
             output_bytes: 32768,
         };
@@ -399,7 +399,7 @@ mod tests {
             timeout: 1,
             max_timeout: 86_400,
             view: true,
-            load: None,
+            load: Vec::new(),
             store: None,
             output_bytes: 32768,
         };

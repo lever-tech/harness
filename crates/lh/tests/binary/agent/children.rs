@@ -34,13 +34,10 @@ fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value
 fn agent(index: usize, id: &str, arguments: Value) -> Value {
     tool_call(index, id, "agent", arguments)
 }
-/// The lead's reply that starts child `w` as call `send` and waits for it.
+/// The lead's reply that starts child `w` as call `send`.
 fn delegate() -> Vec<u8> {
     let start = json!({"action": "send", "name": "w", "profile": "worker", "prompt": "look"});
-    let calls = json!([
-        agent(0, "send", start),
-        agent(1, "wait", json!({"action": "wait", "names": ["w"]}))
-    ]);
+    let calls = json!([agent(0, "send", start)]);
     response(&chat(Some(calls)))
 }
 fn calling(id: &str, command: &str) -> Vec<u8> {
@@ -61,6 +58,41 @@ fn hold(dir: &Path) -> String {
 fn until(what: &str, done: impl Fn() -> bool) {
     assert!(lh_testkit::until(done), "{what} never came");
 }
+fn reply_to(stream: &mut std::net::TcpStream, reply: &[u8]) {
+    use std::io::Write;
+    let _ = stream.write_all(reply);
+}
+fn child_ended(dir: &Path, name: &str, outcome: &str) -> bool {
+    let path = crate::command::session(dir).join(format!("agents/{name}/log.jsonl"));
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let last = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .last();
+    last.is_some_and(|last| last["type"] == "done" && last["outcome"] == outcome)
+}
+fn digest(captured: &lh_testkit::Captured) -> String {
+    items(captured)
+        .into_iter()
+        .rev()
+        .find_map(|item| {
+            (item["role"] == "user")
+                .then(|| item["content"].as_str())
+                .flatten()
+                .filter(|text| text.contains("Child completions arrived:"))
+                .map(str::to_owned)
+        })
+        .expect("a completion digest")
+}
+fn wait_woken(dir: &Path, done: usize, completions: usize) {
+    until("the parent to wake on its children", || {
+        let log = log(dir);
+        of_type(&log, "done").len() >= done
+            && of_type(&log, "completion").len() >= completions
+    });
+}
 
 fn spawned(dir: &Path, prompt: &str) -> lh_testkit::Child {
     (turned(dir, prompt))
@@ -73,10 +105,11 @@ fn child_log(dir: &Path, name: &str) -> Vec<Value> {
     records(&crate::command::session(dir).join(format!("agents/{name}/log.jsonl")))
 }
 
-/// A child runs with its own profile and policy, and wait gives its answer;
-/// it keeps its name and profile across turns.
+/// A child runs with its own profile and policy, and its answer comes to an
+/// idle parent as one digest naming a loadable stored answer; it keeps its
+/// name and profile across turns.
 #[test]
-fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
+fn a_child_runs_with_its_own_profile_and_policy_and_its_answer_comes_as_a_completion() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let others = json!([
@@ -87,21 +120,41 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
             json!({"action": "send", "name": "w", "profile": "lead", "prompt": "x"})
         ),
         agent(2, "again", json!({"action": "send", "name": "w", "prompt": "again"})),
-        agent(3, "wait2", json!({"action": "wait", "names": ["w"]})),
     ]);
     let replies = vec![
         delegate(),
         finished(),
+        finished(),
         response(&chat(Some(others))),
+        finished(),
         finished(),
     ];
     let lead = Peer::start(replies);
-    let worker = Peer::start(vec![calling("pwd", "pwd"), finished(), finished()]);
+    let (first_started_tx, first_started) = std::sync::mpsc::channel();
+    let (first_release_tx, first_release) = std::sync::mpsc::channel();
+    let (second_release_tx, second_release) = std::sync::mpsc::channel();
+    let worker = Peer::serve(3, move |n, stream| match n {
+        0 => reply_to(stream, &calling("pwd", "pwd")),
+        1 => {
+            first_started_tx.send(()).unwrap();
+            first_release.recv_timeout(lh_testkit::HANG).unwrap();
+            reply_to(stream, &finished());
+        }
+        _ => {
+            second_release.recv_timeout(lh_testkit::HANG).unwrap();
+            reply_to(stream, &finished());
+        }
+    });
     // A hidden profile still starts as a child.
     let deny = json!({"policy":{"shell":"deny"},"hidden":true});
     team(dir, (&lead, &worker), (json!({}), deny));
     lh_testkit::succeeded(&run(dir, "delegate"));
+    first_started.recv_timeout(lh_testkit::HANG).unwrap();
+    first_release_tx.send(()).unwrap();
+    wait_woken(dir, 2, 1);
     lh_testkit::succeeded(&run(dir, "more"));
+    second_release_tx.send(()).unwrap();
+    wait_woken(dir, 4, 2);
     let (lead, worker) = (lead.finish(), worker.finish());
     assert_eq!(worker.len(), 3);
     assert_eq!(body(&lead[0])["model"], "lead-model");
@@ -117,12 +170,15 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
         assert!(result.contains(text), "{result}");
     };
     says(1, "send", "w (worker) is on it");
-    says(1, "wait", "w (worker): done · 1 turn");
-    says(1, "wait", "finished");
-    says(3, "W", "differs only in case from w: use w");
-    says(3, "wrong", "w runs profile \"worker\": leave profile out");
-    says(3, "again", "w (worker) is on it");
-    says(3, "wait2", "w (worker): done · 2 turns");
+    let first = digest(&lead[2]);
+    assert!(first.contains("w (worker): done · 1 turn"), "{first}");
+    assert!(first.contains("full answer stored as \"agent-w-"), "{first}");
+    assert!(first.contains("preview: finished"), "{first}");
+    says(4, "W", "differs only in case from w: use w");
+    says(4, "wrong", "w runs profile \"worker\": leave profile out");
+    says(4, "again", "w (worker) is on it");
+    let second = digest(&lead[5]);
+    assert!(second.contains("w (worker): done · 2 turns"), "{second}");
     // The parent logs whom it sent; the child keeps its own session. Only
     // `w` was started: each message logs it under its own name.
     let log = log(dir);
@@ -141,7 +197,7 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
 }
 
 #[test]
-fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
+fn one_child_finishing_while_another_runs_wakes_the_parent_to_stop_it() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let calls = json!([
@@ -155,16 +211,29 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
             "start-b",
             json!({"action": "send", "name": "b", "profile": "b", "prompt": "look too"})
         ),
-        agent(2, "wait", json!({"action": "wait", "names": ["a","b"]})),
     ]);
-    let stop = json!([agent(0, "stop-b", json!({"action": "stop", "name": "b"}))]);
+    let stop = json!([
+        agent(0, "stop-b", json!({"action": "stop", "name": "b"})),
+        agent(1, "stop-a", json!({"action": "stop", "name": "a"})),
+    ]);
     let lead = Peer::start(vec![
         response(&chat(Some(calls))),
-        // What the model does with the answer: it acts on `a` and stops `b`.
+        finished(),
+        // What the model does with the completion: it acts on `a` and stops `b`.
         response(&chat(Some(stop))),
         finished(),
     ]);
-    let first = Peer::start(vec![calling("go", "true"), finished()]);
+    let (release_a_tx, release_a_rx) = std::sync::mpsc::channel();
+    let first = Peer::serve(2, move |n, stream| {
+        let reply = match n {
+            0 => calling("go", "true"),
+            _ => {
+                release_a_rx.recv_timeout(lh_testkit::HANG).unwrap();
+                finished()
+            }
+        };
+        reply_to(stream, &reply);
+    });
     // The second child holds until a file that never comes, so it still runs
     // when its sibling is done.
     let second = Peer::start(vec![calling("hold", &hold(dir)), finished()]);
@@ -191,48 +260,48 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
         }),
     );
     lh_testkit::succeeded(&run(dir, "delegate"));
+    release_a_tx.send(()).unwrap();
+    wait_woken(dir, 2, 1);
+    until("b stops", || child_ended(dir, "b", "cancelled"));
     let lead = lead.finish();
-    // The result carries the exit line first, then what the wait says: the wait
-    // ended on the child that finished, and named one still running and how to
-    // wait for it again.
-    let answer = tool_result(&lead[1], "wait");
-    for said in ["a (a): done", "b (b): running"] {
-        assert!(answer.contains(said), "{answer}");
-    }
-    assert!(tool_result(&lead[2], "stop-b").contains("b is stopping"));
+    // The digest names only the finished child, and its loadable answer.
+    let answer = digest(&lead[2]);
+    assert!(answer.contains("a (a): done · 1 turn"), "{answer}");
+    assert!(answer.contains("full answer stored as "), "{answer}");
+    assert!(!answer.contains("b (b): done"), "{answer}");
+    assert!(tool_result(&lead[3], "stop-b").contains("b is stopping"));
+    assert!(
+        tool_result(&lead[3], "stop-a").contains("a is idle: nothing to stop"),
+        "a finished before the model stopped it"
+    );
     first.finish();
     second.stop();
 }
 
 #[test]
-fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
+fn a_running_child_stops_and_counts_toward_the_cap() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let started = dir.join("started");
     let command = format!("sh -c 'touch {}; exec sleep 60'", started.display());
     let first = json!({"action": "send", "name": "a", "profile": "worker", "prompt": "look"});
     let second = json!({"action": "send", "name": "b", "profile": "worker", "prompt": "look too"});
-    let replies = [
-        chat(Some(json!([
-            agent(0, "a", first),
-            agent(1, "b", second),
-            agent(2, "status", json!({"action": "status", "names": ["a"]})),
-        ]))),
-        chat(Some(json!([
-            agent(0, "stop", json!({"action": "stop", "name": "a"})),
-            agent(1, "wait-stopped", json!({"action": "wait", "names": ["a"]})),
-            agent(2, "again", json!({"action": "stop", "name": "a"})),
-            agent(3, "after", json!({"action": "status"})),
-        ]))),
-        chat(None),
-    ];
     let lead = Peer::serve(3, move |n, stream| {
         // The lead stops the child only once its command runs.
         if n == 1 {
             until("the command", || started.exists());
         }
-        use std::io::Write;
-        let _ = stream.write_all(&response(&replies[n]));
+        let reply = match n {
+            0 => response(&chat(Some(json!([
+                agent(0, "a", first.clone()),
+                agent(1, "b", second.clone()),
+            ])))),
+            1 => response(&chat(Some(json!([
+                agent(0, "stop", json!({"action": "stop", "name": "a"})),
+            ])))),
+            _ => finished(),
+        };
+        reply_to(stream, &reply);
     });
     let worker = Peer::start(vec![calling("sleep", &command)]);
     let cap = json!({"max_running_agents":1});
@@ -240,15 +309,14 @@ fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
     lh_testkit::succeeded(&run(dir, "delegate"));
     let lead = lead.finish();
     for (n, id, text) in [
+        (1, "a", "a (worker) is on it"),
         (1, "b", "1 agents already running under"),
-        (1, "status", "a (worker): running"),
         (2, "stop", "a is stopping"),
-        (2, "again", "a is idle: nothing to stop"),
-        (2, "after", "a (worker): stopped · 1 turn"),
     ] {
         let result = tool_result(&lead[n], id);
         assert!(result.contains(text), "{result}");
     }
+    until("a stops", || child_ended(dir, "a", "cancelled"));
     assert_eq!(child_log(dir, "a").last().unwrap()["outcome"], "cancelled");
     assert!(!crate::command::path(dir, "session/agents/b").exists());
     assert_eq!(worker.finish().len(), 1);
@@ -266,7 +334,14 @@ fn a_hangup_detaches_until_a_terminal_cancels_and_an_interrupt_stops_the_tree() 
 fn stopped_by(signal: libc::c_int) {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
-    let lead = Peer::start(vec![delegate()]);
+    // The parent turn stays active on a command of its own while the child
+    // runs, so cancelling the tree ends both.
+    let start = json!({"action": "send", "name": "w", "profile": "worker", "prompt": "look"});
+    let calls = json!([
+        agent(0, "send", start),
+        call(1, "sleep", "sleep 60"),
+    ]);
+    let lead = Peer::start(vec![response(&chat(Some(calls)))]);
     let wait = "sh -c 'printf $$ > grandchild; exec sleep 60'";
     let worker = Peer::start(vec![calling("wait", wait)]);
     team(dir, (&lead, &worker), (json!({}), json!({})));
@@ -384,15 +459,29 @@ fn a_continue_client_stops_the_turn_it_went_on_with_and_its_children() {
 fn a_child_never_sees_its_own_key_or_the_parents() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
-    let lead = Peer::start(vec![delegate(), finished()]);
-    let worker = Peer::start(vec![calling("env", "sh -c 'env'"), finished()]);
+    let lead = Peer::start(vec![delegate(), finished(), finished()]);
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = Peer::serve(2, move |n, stream| {
+        let reply = match n {
+            0 => calling("env", "sh -c 'env'"),
+            _ => {
+                release_rx.recv_timeout(lh_testkit::HANG).unwrap();
+                finished()
+            }
+        };
+        reply_to(stream, &reply);
+    });
     let lead_key = json!({"model": {"provider": {"api_key_command": "printf synthetic-lead-key"}}});
     let worker_key = json!({"model": {"provider": {"api_key_command": "printf synthetic-worker-key"}}, "policy": allow()});
     team(dir, (&lead, &worker), (lead_key, worker_key));
     let mut command = turned(dir, "delegate");
     command.env("LH_TEST_KEPT", "kept");
     lh_testkit::succeeded(&crate::command::output(&mut command));
+    release_tx.send(()).unwrap();
+    wait_woken(dir, 2, 1);
     let (lead, worker) = (lead.finish(), worker.finish());
+    assert_eq!(lead.len(), 3);
+    assert_eq!(worker.len(), 2);
     // Each profile's requests carry its own key.
     assert!(lead[0].head.contains("Bearer synthetic-lead-key"));
     assert!(worker[0].head.contains("Bearer synthetic-worker-key"));
@@ -416,18 +505,31 @@ fn a_child_never_sees_its_own_key_or_the_parents() {
 fn auto_belongs_to_the_session_so_a_child_keeps_the_deny_and_runs_its_ask() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
-    let lead = Peer::start(vec![delegate(), finished()]);
+    let lead = Peer::start(vec![delegate(), finished(), finished()]);
     let calls = json!([
         call(0, "blocked", "touch blocked"),
         call(1, "asked", "touch asked"),
     ]);
-    let worker = Peer::start(vec![response(&chat(Some(calls))), finished()]);
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = Peer::serve(2, move |n, stream| {
+        let reply = match n {
+            0 => response(&chat(Some(calls.clone()))),
+            _ => {
+                release_rx.recv_timeout(lh_testkit::HANG).unwrap();
+                finished()
+            }
+        };
+        reply_to(stream, &reply);
+    });
     // The child's own layer: one command denied, another asked about.
     let own = json!({"policy": {"shell": {"touch blocked": "deny", "touch asked": "ask"}}});
     team(dir, (&lead, &worker), (json!({}), own));
     lh_testkit::succeeded(&run_with(dir, "go", &["--auto"]));
-
-    let worker = worker.finish();
+    release_tx.send(()).unwrap();
+    wait_woken(dir, 2, 1);
+    let (lead, worker) = (lead.finish(), worker.finish());
+    assert_eq!(lead.len(), 3);
+    assert_eq!(worker.len(), 2);
     let denied = tool_result(&worker[1], "blocked");
     assert!(
         denied.starts_with("not run: denied by policy"),

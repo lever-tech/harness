@@ -184,6 +184,7 @@ fn gemini_go_on_builds_on_a_broken_reasoning_only_assistant_turn() {
     log.push(Record::Message {
         message: Box::new(broken),
         input: None,
+        completions: Vec::new(),
     });
     log.push(Record::Attempt(Attempt {
         purpose: Purpose::Reply,

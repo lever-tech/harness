@@ -738,6 +738,7 @@ mod tests {
                 own: None,
             }),
             input: None,
+            completions: Vec::new(),
         })
     }
 

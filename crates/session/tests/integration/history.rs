@@ -21,6 +21,7 @@ fn said(message: Message) -> Record {
     Record::Message {
         message: Box::new(message),
         input: None,
+        completions: Vec::new(),
     }
 }
 
@@ -28,6 +29,7 @@ fn user(text: &str) -> Record {
     Record::Message {
         message: Box::new(Message::text(Role::User, text.into())),
         input: Some(1),
+        completions: Vec::new(),
     }
 }
 

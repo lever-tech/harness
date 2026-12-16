@@ -338,10 +338,12 @@ fn attached() -> (Session, Media) {
         Record::Message {
             message: Box::new(user),
             input: None,
+            completions: Vec::new(),
         },
         Record::Message {
             message: Box::new(Message::text(Role::Assistant, "seen".into())),
             input: None,
+            completions: Vec::new(),
         },
         serde_json::from_value(json!({"type": "done", "turn": 1, "outcome": "completed",
             "timing": {"total_ms": 0, "ended_unix_ms": 9, "by_phase": {}}}))
@@ -764,6 +766,7 @@ fn ran(call: &str, value: Option<Ref>) -> Record {
     Record::Message {
         message: Box::new(Message::tool(call.into(), result, "shown".into())),
         input: None,
+        completions: Vec::new(),
     }
 }
 
@@ -790,6 +793,7 @@ fn the_log_refuses_a_result_its_decision_does_not_allow() {
             "shown".into(),
         )),
         input: None,
+        completions: Vec::new(),
     };
     assert!(state.apply(&skipped(Skip::NotRun)).is_err());
     assert!(state.apply(&skipped(Skip::Declined)).is_err());

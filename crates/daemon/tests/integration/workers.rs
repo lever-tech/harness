@@ -1219,7 +1219,7 @@ fn jobs_read_frozen_bytes_and_lost_objects_never_start_commands() {
             timeout: 10,
             max_timeout: 86_400,
             view: false,
-            load: Some("same-name".into()),
+            load: vec!["same-name".into()],
             store: None,
             output_bytes: 32768,
         }),

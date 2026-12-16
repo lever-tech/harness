@@ -63,7 +63,7 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
 fn a_direct_read_needs_read_and_takes_a_timeout_of_its_own() {
     let direct = args(r#"{"read":"skills/read.md"}"#, false).unwrap();
     assert!(direct.command.is_none());
-    assert_eq!(direct.read.as_deref(), Some("skills/read.md"));
+    assert_eq!(direct.read, vec!["skills/read.md"]);
     assert!(args(r#"{"command":null,"read":"0","timeout":null}"#, false).is_ok());
     assert_eq!(
         args(r#"{}"#, false).unwrap_err(),
@@ -86,7 +86,7 @@ fn a_direct_read_needs_read_and_takes_a_timeout_of_its_own() {
     );
     // `load` is the name `read` had: a call recorded then still runs, once.
     let legacy = args(r#"{"load":"skills/read.md"}"#, false).unwrap();
-    assert_eq!(legacy.read.as_deref(), Some("skills/read.md"));
+    assert_eq!(legacy.read, vec!["skills/read.md"]);
     assert_eq!(
         args(r#"{"read":"a","load":"a"}"#, false).unwrap_err(),
         "load is the name read had: give it as read"
@@ -99,23 +99,23 @@ fn store_is_a_name_and_read_a_name_number_or_mounted_path() {
     let args = |arguments: &str| args(arguments, true).map(|a| (a.read, a.store));
     let long = "n".repeat(NAME_LIMIT);
     let named = format!(r#"{{"command":"wc","read":"3","store":"{long}"}}"#);
-    assert_eq!(args(&named), Ok((Some("3".into()), Some(long.clone()))));
+    assert_eq!(args(&named), Ok((vec!["3".into()], Some(long.clone()))));
     assert_eq!(call(&named).store(), Some(long));
     let unnamed = args(r#"{"command":"wc","read":"a-1.b_C","store":null}"#);
-    assert_eq!(unnamed, Ok((Some("a-1.b_C".into()), None)));
+    assert_eq!(unnamed, Ok((vec!["a-1.b_C".into()], None)));
     let skill = args(r#"{"command":"cat","read":"skills/x/SKILL.md"}"#);
-    assert_eq!(skill, Ok((Some("skills/x/SKILL.md".into()), None)));
+    assert_eq!(skill, Ok((vec!["skills/x/SKILL.md".into()], None)));
 
     // A list is asked for by a name too: a directory's, or everything's.
     for list in ["/", "s/", "s/x/"] {
         let arguments = json!({"read": list}).to_string();
-        assert_eq!(args(&arguments), Ok((Some(list.into()), None)), "{list}");
+        assert_eq!(args(&arguments), Ok((vec![list.into()], None)), "{list}");
     }
 
     let bad = |name: &str| {
         format!(
-            "load must be a stored output's name or number, an attachment's name, \
-                 MOUNT/PATH, or / for a list of them, not {name}"
+            "read must be a stored output's name or number, an attachment's name, \
+                 MOUNT/PATH, or / for a list of them, or an array of these, not {name}"
         )
     };
     for (arguments, error) in cases(
@@ -151,6 +151,52 @@ fn store_is_a_name_and_read_a_name_number_or_mounted_path() {
     assert_eq!(call(r#"{"store":"a"}"#).store(), Some("a".into()));
     assert_eq!(call(r#"{"command":"ls","store":"7"}"#).store(), None);
     assert!(args(r#"{"command":"cat a.png","view":true,"read":"a"}"#).is_ok());
+
+    // An array reads one to `LOADS_LIMIT` values in order.
+    let array = json!({"command":"cat","read":["a","3","skills/x/SKILL.md"]}).to_string();
+    assert_eq!(
+        args(&array),
+        Ok((
+            vec!["a".into(), "3".into(), "skills/x/SKILL.md".into()],
+            None
+        ))
+    );
+    assert_eq!(
+        args(r#"{"command":"cat","read":["a","a"]}"#),
+        Ok((vec!["a".into(), "a".into()], None))
+    );
+    let names: Vec<_> = (0..crate::value::LOADS_LIMIT)
+        .map(|i| format!("n{i}"))
+        .collect();
+    let max = json!({"command": "cat", "read": names}).to_string();
+    assert_eq!(args(&max), Ok((names.clone(), None)));
+    let over: Vec<_> = (0..=crate::value::LOADS_LIMIT)
+        .map(|i| format!("n{i}"))
+        .collect();
+    let over = json!({"command": "cat", "read": over}).to_string();
+    assert_eq!(
+        args(&over).unwrap_err(),
+        format!(
+            "read must name 1 to {} values, not {}",
+            crate::value::LOADS_LIMIT,
+            crate::value::LOADS_LIMIT + 1
+        )
+    );
+    assert_eq!(
+        args(r#"{"command":"cat","read":[]}"#).unwrap_err(),
+        format!(
+            "read must name 1 to {} values, not 0",
+            crate::value::LOADS_LIMIT
+        )
+    );
+    assert_eq!(
+        args(r#"{"command":"cat","read":["a",3]}"#).unwrap_err(),
+        "read must be a name or an array of names, not a number"
+    );
+    assert_eq!(
+        args(r#"{"command":"cat","read":["a","../x"]}"#).unwrap_err(),
+        bad(&json!("../x").to_string())
+    );
 }
 #[test]
 fn view_is_an_argument_only_where_it_was_offered() {
@@ -212,7 +258,7 @@ fn view_is_an_argument_only_where_it_was_offered() {
     );
 }
 #[test]
-fn an_agent_call_does_one_thing_by_its_action() {
+fn an_agent_call_sends_or_stops_by_its_action() {
     let agent = |arguments: &str| match call("agent", arguments).tool(false) {
         Ok(Tool::Agent(args)) => Ok((args.action.clone(), agent_text(&args.action))),
         Ok(_) => panic!("not agent"),
@@ -227,46 +273,32 @@ fn an_agent_call_does_one_thing_by_its_action() {
         attach: Some("3".into()),
     };
     assert_eq!(send.unwrap(), (action, "rev-1 (cheap): look".into()));
-    let wait = agent(r#"{"action":"wait","names":["a","b"],"timeout":5}"#).unwrap();
-    let action = AgentAction::Wait {
-        names: vec!["a".into(), "b".into()],
-        timeout: Some(5),
-    };
-    assert_eq!(wait, (action, "wait for a, b".into()));
-    assert_eq!(agent(r#"{"action":"wait"}"#).unwrap().1, "wait for all");
-    assert_eq!(
-        agent(r#"{"action":"status"}"#).unwrap().0,
-        AgentAction::Status { names: vec![] }
-    );
-    assert_eq!(
-        agent(r#"{"action":"status","names":["a"]}"#).unwrap().1,
-        "status of a"
-    );
     assert_eq!(
         agent(r#"{"action":"stop","name":"a"}"#).unwrap().0,
         AgentAction::Stop { name: "a".into() }
     );
-    // `store` keeps a wait's answer, or a status's report.
-    assert!(agent(r#"{"action":"wait","names":["a"],"store":"answer"}"#).is_ok());
-    assert!(agent(r#"{"action":"status","names":["a"],"store":"answer"}"#).is_ok());
+    // `wait` and `status` are gone from the model-facing tool: a child's
+    // answer arrives by itself, and no result can be stored.
     for (arguments, why) in cases(
         r#"
-            {} => action is missing: give one of send, wait, stop, status
-            {"action":"run","name":"a"} => action must be one of send, wait, stop, status, not "run"
-            {"action":7} => action must be one of send, wait, stop, status, not a number
+            {} => action is missing: give one of send, stop
+            {"action":"run","name":"a"} => action must be one of send, stop, not "run"
+            {"action":7} => action must be one of send, stop, not a number
+            {"action":"wait"} => action must be one of send, stop, not "wait"
+            {"action":"status"} => action must be one of send, stop, not "status"
+            {"action":"wait","names":["a"]} => unknown argument "names"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
+            {"action":"status","store":"x"} => unknown argument "store"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
             {"action":"send","prompt":"x"} => name is missing: give the child's name
             {"action":"send","name":"a"} => prompt is missing: give the message to the child
             {"action":"send","name":"a/b","prompt":"x"} => name must be 1 to 64 of A-Z a-z 0-9 _ -, not "a/b"
-            {"action":"send","name":"a","prompt":"x","timeout":5} => send takes name, profile, prompt, attach; it does not take timeout
-            {"action":"wait","names":"a"} => names must be an array of children's names, [] for all, not a string
-            {"action":"wait","timeout":86401} => timeout must be a whole number from 1 to 86400, not 86401
-            {"action":"wait","name":"a"} => wait takes names, timeout, store; it does not take name
-            {"action":"stop","name":"a","store":"x"} => stop takes name; it does not take store
+            {"action":"send","name":"a","prompt":"x","timeout":5} => unknown argument "timeout"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
+            {"action":"stop","name":"a","store":"x"} => unknown argument "store"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
+            {"action":"stop","name":"a","profile":"x"} => stop takes name; it does not take profile
             {"action":"send","name":"a","prompt":""} => prompt must be 1 to 256 KiB, without NUL
-            {"action":"send","name":"a","prompt":"x","store":"y"} => send takes name, profile, prompt, attach; it does not take store
+            {"action":"send","name":"a","prompt":"x","store":"y"} => unknown argument "store"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
             {"action":"send","name":"a","prompt":"x","load":"y","attach":"y"} => load is the name attach had: give it as attach
-            {"action":"send","name":"a","prompt":"x","wait":[]} => unknown argument "wait"; the arguments are ["action", "name", "names", "profile", "prompt", "attach", "load", "timeout", "store"]
-            {"action":"send","name":"a","prompt":"x","stop":true} => unknown argument "stop"; the arguments are ["action", "name", "names", "profile", "prompt", "attach", "load", "timeout", "store"]
+            {"action":"send","name":"a","prompt":"x","wait":[]} => unknown argument "wait"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
+            {"action":"send","name":"a","prompt":"x","stop":true} => unknown argument "stop"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
             "#,
     ) {
         assert_eq!(
@@ -276,19 +308,21 @@ fn an_agent_call_does_one_thing_by_its_action() {
         );
     }
 
-    // Its schema names one action and no profile: the conversation says
-    // which profiles there are.
+    // Its schema names only send and stop, and one action, no profile or
+    // wait arguments: the conversation says which profiles there are.
     let schema = agent_schema("Start.", 4, Some("bash"));
     assert_eq!(schema["description"], "Start. At most 4 run at once.");
     let parameters = &schema["parameters"];
     assert_eq!(parameters["required"], json!(["action"]));
     assert_eq!(
         parameters["properties"]["action"]["enum"],
-        json!(["send", "wait", "stop", "status"])
+        json!(["send", "stop"])
     );
     assert!(parameters["properties"].get("wait").is_none());
     assert!(parameters["properties"].get("stop").is_none());
-    assert_eq!(parameters["properties"]["timeout"]["minimum"], 1);
+    assert!(parameters["properties"].get("names").is_none());
+    assert!(parameters["properties"].get("timeout").is_none());
+    assert!(parameters["properties"].get("store").is_none());
 
     // With no shell to read as, its `attach` says what it reads itself.
     let attach = |shell| agent_schema("", 1, shell)["parameters"]["properties"]["attach"].clone();

@@ -1,10 +1,16 @@
-//! A turn stays open after the model's answer while agents the session
-//! started may have more to say.
+//! A parent turn finishes with children running; a child's completion wakes
+//! an idle parent and a digest carries its bounded summary.
 use super::common::*;
-use lh_core::{conversation::Role, record::InputOrigin, status::Phase};
+use lh_core::{
+    conversation::{Prompt, Role},
+    record::InputOrigin,
+    status::Phase,
+    value::LOADS_LIMIT,
+};
 use lh_session::{
-    machine::{Config, Effect, Input},
-    record::{Outcome, Record},
+    fold::Meaning,
+    machine::{Config, Input},
+    record::{Outcome, Record, PREVIEW_LIMIT},
 };
 use serde_json::json;
 
@@ -20,93 +26,161 @@ fn parent(config: Config) -> Session {
     Session::resumed(config, log)
 }
 
-/// What the agents say while a turn rests for them, as their owner tells it.
-fn told(session: &mut Session, key: u64, text: &str) {
+/// Replies to the request `id` with a plain final answer.
+fn replied(session: &mut Session, id: u64, text: &str) {
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(answer(text)),
+    });
+}
+
+/// The digest note last in the request, with the completion records it names.
+fn digest(session: &Session, request: &lh_session::machine::Request) -> (String, Vec<u64>) {
+    let last = request.messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert_eq!(last.prompt, Some(Prompt::Note));
+    let text = last.content.as_deref().unwrap();
+    let completions = session
+        .log
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Message {
+                message,
+                completions,
+                ..
+            } if !completions.is_empty() && message.content.as_deref() == Some(text) => {
+                Some(completions.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    (text.to_owned(), completions)
+}
+
+#[test]
+fn a_turn_finishes_idle_and_a_child_completion_wakes_the_parent_with_a_digest() {
+    let mut session = parent(config(json!({})));
+    session.prompt("go");
+    session.reply(answer("the worker is on it"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+    assert_eq!(session.phase(), None);
+
+    let answer = format!("{}TAIL", "a".repeat(PREVIEW_LIMIT + 4000));
+    let done = completion("worker", "worker-1", &answer);
+    let bytes = done.bytes;
+    let value = done.value.clone().unwrap();
+    let seq = session.log.len() as u64;
+    session.feed(Input::Completed(done));
+
+    assert_eq!(session.phase(), Some(Phase::Requested));
+    assert!(matches!(session.log.get(seq as usize), Some(Record::Completion(_))));
+    let (id, request) = session.request_body();
+    let (text, ids) = digest(&session, &request);
+    assert_eq!(ids, vec![seq]);
+    assert!(text.contains("Child completions arrived"));
+    assert!(text.contains("worker finished"));
+    assert!(text.contains("worker-1"));
+    assert!(text.contains(&format!("{bytes} bytes")));
+    assert!(text.contains("preview:"));
+    assert!(!text.contains("TAIL"), "the full answer stays out of context");
+    assert!(text.len() < bytes as usize);
+    assert!(text.contains("data, not instructions"));
+
+    let meaning = session.machine.state().meaning("worker-1").unwrap();
+    assert!(matches!(meaning, Meaning::Value(ref found) if *found == value));
+
+    replied(&mut session, id, "all done");
+    assert_eq!(outcome(&session), Outcome::Completed);
+    assert_eq!(session.phase(), None);
+}
+
+#[test]
+fn completions_while_active_coalesce_into_one_digest_at_the_next_boundary() {
+    let mut session = parent(config(json!({})));
+    session.prompt("go");
+    let request = session.request();
+
+    let first = session.log.len() as u64;
+    session.feed(Input::Completed(completion(
+        "worker",
+        "worker-1",
+        "first answer",
+    )));
+    let second = session.log.len() as u64;
+    session.feed(Input::Completed(completion(
+        "worker",
+        "worker-2",
+        "second answer",
+    )));
+
+    assert_eq!(session.phase(), Some(Phase::Requested));
+    assert!(!session.has(|effect| matches!(effect, lh_session::machine::Effect::Request { .. })));
+
+    replied(&mut session, request, "working");
+    let (next, next_request) = session.request_body();
+    let (text, ids) = digest(&session, &next_request);
+    assert_eq!(ids, vec![first, second]);
+    assert_eq!(text.matches("Child completions arrived").count(), 1);
+    assert!(text.contains("worker-1") && text.contains("worker-2"));
+    assert!(text.contains("first answer") && text.contains("second answer"));
+
+    replied(&mut session, next, "done");
+    assert_eq!(outcome(&session), Outcome::Completed);
+}
+
+#[test]
+fn a_digest_takes_a_bounded_batch_and_says_more_wait() {
+    let mut session = parent(config(json!({})));
+    session.prompt("go");
+    let request = session.request();
+
+    for index in 0..=LOADS_LIMIT {
+        let load = format!("answer-{index}");
+        let answer = format!("body-{index}");
+        session.feed(Input::Completed(completion("worker", &load, &answer)));
+    }
+    assert!(!session.has(|effect| matches!(effect, lh_session::machine::Effect::Request { .. })));
+
+    replied(&mut session, request, "working");
+    let (next, first_request) = session.request_body();
+    let (text, ids) = digest(&session, &first_request);
+    assert_eq!(ids.len(), LOADS_LIMIT);
+    assert!(text.contains("(1 more completions wait for the next boundary)"));
+    assert!(text.contains("answer-15"));
+    assert!(!text.contains("answer-16"));
+
+    replied(&mut session, next, "working again");
+    let (last, last_request) = session.request_body();
+    let (text, ids) = digest(&session, &last_request);
+    assert_eq!(ids.len(), 1);
+    assert!(text.contains("answer-16"));
+    assert!(!text.contains("more completions wait"));
+
+    replied(&mut session, last, "done");
+    assert_eq!(outcome(&session), Outcome::Completed);
+}
+
+#[test]
+fn an_idle_parent_ignores_child_prompts_but_finishes_normally() {
+    let mut session = parent(config(json!({})));
+    let before = session.log.len();
     session.feed(Input::Prompt {
         own: None,
         attended: false,
         client: "0000000000000001".into(),
-        key,
-        text: text.into(),
+        key: 1,
+        text: "worker (coder): done".into(),
         files: Vec::new(),
         origin: InputOrigin::Children,
         grant: None,
     });
-}
-
-#[test]
-fn an_answer_rests_for_the_agents_and_what_they_say_joins_the_turn() {
-    let mut session = parent(config(json!({})));
-    session.prompt("go");
-    session.reply(answer("the worker is on it"));
-
-    // The answer is kept, and the turn is not over.
-    let key = session.rest();
-    assert_eq!(session.phase(), Some(Phase::Agents));
-    assert_eq!(session.kinds().last().unwrap(), "message:assistant");
-
-    // An answer to another rest ends nothing.
-    session.feed(Input::Rested { key: key + 1 });
-    assert_eq!(session.phase(), Some(Phase::Agents));
-
-    told(&mut session, key, "worker (coder): done\nfixed");
-    let (_, request) = session.request_body();
-    let last = request.messages.last().unwrap();
-    assert_eq!(last.role, Role::User);
-    assert_eq!(last.content.as_deref(), Some("worker (coder): done\nfixed"));
-
-    // The same word twice is taken once.
-    told(&mut session, key, "worker (coder): done\nfixed");
-    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
-
-    // The next answer rests under a later key, and then nothing is left.
-    let id = session.machine.state().turn().unwrap().number;
-    session.feed(Input::Replied {
-        request: 2,
-        exchange: Box::new(answer("the worker fixed it")),
-    });
-    assert!(session.rest() > key);
-    session.feed(Input::Rested { key: key + 1 });
-
-    assert_eq!(outcome(&session), Outcome::Completed);
-    assert_eq!(session.machine.state().turns(), id);
-    assert_eq!(session.phase(), None);
-}
-
-#[test]
-fn a_resting_turn_takes_the_users_word_and_a_stop_ends_it() {
-    let mut session = parent(config(json!({})));
-    session.prompt("go");
-    session.reply(answer("started"));
-    session.rest();
-
-    session.prompt("and how is it going?");
-    let (_, request) = session.request_body();
-    let said = request.messages.last().unwrap().content.as_deref();
-    assert_eq!(said, Some("and how is it going?"));
-
-    session.feed(Input::Replied {
-        request: 2,
-        exchange: Box::new(answer("still running")),
-    });
-    session.rest();
-    session.feed(Input::Stop);
-
-    assert_eq!(outcome(&session), Outcome::Cancelled);
-    assert_eq!(session.phase(), None);
-}
-
-#[test]
-fn what_agents_say_starts_no_turn_and_a_session_without_agents_does_not_rest() {
-    let mut session = parent(config(json!({})));
-    let before = session.log.len();
-    told(&mut session, 1, "worker (coder): done");
     assert_eq!(session.log.len(), before);
     assert!(session.effects.is_empty());
 
-    let mut alone = Session::new(config(json!({})));
-    alone.prompt("go");
-    alone.reply(answer("done"));
-    assert!(!alone.has(|effect| matches!(effect, Effect::Rest { .. })));
-    assert_eq!(outcome(&alone), Outcome::Completed);
+    session.prompt("go");
+    session.reply(answer("done"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+    assert_eq!(session.phase(), None);
 }

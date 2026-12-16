@@ -224,23 +224,20 @@ fn a_hidden_profile_is_left_out_of_the_list_and_started_by_its_name() {
 
 #[test]
 fn a_hidden_profile_is_reached_by_an_agent_that_names_it() {
-    let lead = Peer::start(vec![
-        response(&chat(Some(json!([
-            tool_call(
+    let lead = Peer::serve_open(|n, _, stream| {
+        use std::io::Write;
+        let reply = if n == 0 {
+            response(&chat(Some(json!([tool_call(
                 0,
                 "send",
                 "agent",
                 json!({"action": "send", "name": "w", "profile": "quiet", "prompt": "look"})
-            ),
-            tool_call(
-                1,
-                "wait",
-                "agent",
-                json!({"action": "wait", "names": ["w"]})
-            ),
-        ])))),
-        response(&chat(None)),
-    ]);
+            )]))))
+        } else {
+            response(&chat(None))
+        };
+        let _ = stream.write_all(&reply);
+    });
     let quiet = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
     let mut shown = profile("m", &lead.url);
@@ -274,6 +271,7 @@ fn a_hidden_profile_is_reached_by_an_agent_that_names_it() {
     let requests = quiet.finish();
     assert_eq!(requests.len(), 1);
     assert_eq!(body(&requests[0])["model"], "quiet-model");
+    let _ = lead.stop();
 }
 
 #[test]

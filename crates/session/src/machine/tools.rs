@@ -18,19 +18,36 @@ impl ToolRequest {
     /// Every input the call names, as the slot of its target it fills and
     /// the name to resolve: a command's stdin, an MCP tool's arguments, what
     /// is added to a child's prompt.
-    pub(super) fn loads(&self) -> Vec<(&'static str, &str)> {
-        let load = match self {
-            Self::Shell(call) => call.load.as_deref().map(|name| ("stdin", name)),
-            Self::Mcp(call) => (call.arguments.from.as_deref()).map(|name| ("arguments", name)),
+    pub(super) fn loads(&self) -> Vec<(String, &str)> {
+        match self {
+            Self::Shell(call) => call
+                .load
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    let slot = match index {
+                        0 => "stdin".to_owned(),
+                        index => format!("stdin/{index}"),
+                    };
+                    (slot, name.as_str())
+                })
+                .collect(),
+            Self::Mcp(call) => call
+                .arguments
+                .from
+                .as_deref()
+                .map(|name| ("arguments".to_owned(), name))
+                .into_iter()
+                .collect(),
             Self::Agent(call) => match &call.arguments.action {
-                AgentAction::Send { attach, .. } => attach.as_deref().map(|name| ("prompt", name)),
-                AgentAction::Wait { .. }
-                | AgentAction::Stop { .. }
-                | AgentAction::Status { .. } => None,
+                AgentAction::Send { attach, .. } => attach
+                    .as_deref()
+                    .map(|name| ("prompt".to_owned(), name))
+                    .into_iter()
+                    .collect(),
+                AgentAction::Stop { .. } => Vec::new(),
             },
-        };
-
-        load.into_iter().collect()
+        }
     }
 
     /// Correlates a worker result with its outstanding call.
@@ -69,9 +86,12 @@ impl ToolRequest {
         match self {
             Self::Shell(call) => {
                 let command = call.command.as_ref()?;
-                let text = match &call.load {
-                    Some(load) => format!("{command} < {load:?}"),
-                    None => command.clone(),
+                let text = match call.load.is_empty() {
+                    true => command.clone(),
+                    false => {
+                        let reads: Vec<_> = call.load.iter().map(|load| format!("{load:?}")).collect();
+                        format!("{command} < {}", reads.join(" < "))
+                    }
                 };
 
                 Some((&call.name, text))
@@ -90,9 +110,7 @@ impl ToolRequest {
 
                     Some(("agent", profile))
                 }
-                AgentAction::Wait { .. }
-                | AgentAction::Stop { .. }
-                | AgentAction::Status { .. } => None,
+                AgentAction::Stop { .. } => None,
             },
         }
     }
@@ -170,9 +188,7 @@ impl ToolRequest {
             Self::Agent(call) => {
                 let profile = match &call.arguments.action {
                     AgentAction::Send { profile, .. } => profile.clone(),
-                    AgentAction::Wait { .. }
-                    | AgentAction::Stop { .. }
-                    | AgentAction::Status { .. } => None,
+                    AgentAction::Stop { .. } => None,
                 };
 
                 (None, None, profile)
@@ -213,11 +229,11 @@ impl Machine {
                 // A shell that reads its command on its stdin has no room
                 // there for what `load` would put; bare `load` without a
                 // command never spawns the shell.
-                if args.command.is_some() && args.read.is_some() && shell.input == InputMode::Stdin
+                if args.command.is_some() && !args.read.is_empty() && shell.input == InputMode::Stdin
                 {
                     return Err(format!(
                         "the tool {name:?} reads its command on its stdin: \
-                         give the command as it is, without `load`"
+                         give the command as it is, without `read`"
                     ));
                 }
 
@@ -305,28 +321,6 @@ impl Machine {
                         }
 
                         *profile = Some(resolved);
-                    }
-                    AgentAction::Wait { names, .. } | AgentAction::Status { names } => {
-                        if self.state.children().is_empty() {
-                            let nothing = match &arguments.action {
-                                AgentAction::Status { .. } => "no child has been started",
-                                _ => "no child has been started: there is nothing to wait for",
-                            };
-
-                            return Err(nothing.into());
-                        }
-
-                        for name in names.iter() {
-                            self.known_child(name)?;
-                        }
-
-                        if names.is_empty() {
-                            let known = self.state.children().keys();
-                            *names = known.cloned().collect();
-                        } else {
-                            let mut seen = std::collections::BTreeSet::new();
-                            names.retain(|name| seen.insert(name.clone()));
-                        }
                     }
                     AgentAction::Stop { name } => self.known_child(name)?,
                 }
