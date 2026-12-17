@@ -1,7 +1,7 @@
 //! Sessions put away: asked for from the palette or the list, and what
 //! the app does once the owner says they are put away. A session put away
-//! is marked, not moved: the owner tells the list its Brief, `archived`, and
-//! the session stays where it is, as a session on screen does.
+//! is marked, not moved: when the one on screen goes, another takes its
+//! place, and the one put away stays on disk and behind the screen.
 use super::{
     sessions::{brief, choose, known},
     *,
@@ -56,13 +56,13 @@ fn the_session_on_screen_is_put_away_and_the_one_before_it_is_shown() {
     assert_eq!(app.focus(), Focus::Composer);
     assert!(!text(&mut app).contains("kept"));
 
-    // It stays on screen, put away and running as it was, with no notice
-    // that promises a way back.
+    // The one before it takes the screen, with its draft as it was left,
+    // and no notice promises a way back.
     assert!(put_away(&mut app, &["other"]).is_empty());
     let screen = text(&mut app);
-    assert!(screen.contains("other"), "{screen}");
+    assert!(screen.contains("kept"), "{screen}");
     assert!(!screen.contains("brings it back"), "{screen}");
-    assert_eq!(app.session(), "other");
+    assert_eq!(app.session(), "root");
 }
 
 #[test]
@@ -76,8 +76,8 @@ fn going_back_reaches_a_session_that_was_put_away() {
     choose(&mut app, "other");
     choose(&mut app, "third");
 
-    // Put away, the shown session stays shown, and `o` still goes back to
-    // the session before it: an archived session is reachable.
+    // A session put away behind the screen is still one `o` goes back to:
+    // an archived session is reachable.
     assert!(put_away(&mut app, &["other"]).is_empty());
     assert_eq!(app.session(), "third");
     press(&mut app, control('o'));
@@ -120,11 +120,18 @@ fn in_the_list_the_session_under_the_cursor_goes_and_the_list_stays() {
     // over the first of what is left.
     kind(&mut app, "root");
     assert_eq!(archived(&press(&mut app, control('x'))), Some("root"));
-    assert!(put_away(&mut app, &["root"]).is_empty());
+    assert_eq!(
+        put_away(&mut app, &["root"]),
+        [Intent::Send(Up::Subscribe {
+            session: "other".into(),
+            after: None,
+        })]
+    );
+    assert_eq!(app.session(), "other");
     assert_eq!(app.focus(), Focus::Menu);
 
     press(&mut app, Key::new(Code::Esc));
-    assert!(border(&mut app).ends_with(" root ─"), "{}", text(&mut app));
+    assert!(border(&mut app).ends_with(" other ─"), "{}", text(&mut app));
 }
 
 /// The row of the notice the menu's border stands under.

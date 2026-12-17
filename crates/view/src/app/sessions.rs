@@ -260,6 +260,29 @@ impl App {
         self.relist();
     }
 
+    /// The session on screen was put away: show the one before it, or
+    /// the first still in the list, or begin a new one when none is left.
+    /// The one put away stays on disk and reachable behind it.
+    pub(super) fn put_away_shown(&mut self, intents: &mut Vec<Intent>) {
+        let previous = self
+            .hidden
+            .values()
+            .filter(|view| {
+                self.briefs
+                    .get(&view.session)
+                    .is_none_or(|brief| !brief.archived)
+            })
+            .max_by_key(|view| view.left)
+            .map(|view| view.session.clone());
+        let listed = lh_session::roster::list(self.briefs.values(), None);
+        let first = listed.first().map(|(_, brief)| brief.id.clone());
+
+        match previous.or(first) {
+            Some(next) => self.turn(&next),
+            None => self.create(String::new(), intents),
+        }
+    }
+
     /// Back to the session shown before this one.
     pub(super) fn before(&mut self) {
         match self.last_shown() {

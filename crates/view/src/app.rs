@@ -1652,6 +1652,7 @@ impl App {
                     }
                 }
 
+                let mut put_away = false;
                 for brief in briefs {
                     let id = brief.id.clone();
                     let needs = matches!(
@@ -1659,11 +1660,17 @@ impl App {
                         Attention::Asking | Attention::Failed | Attention::Unseen
                     );
                     let old = self.briefs.insert(id.clone(), brief);
+                    let archived_before = old.as_ref().map(|old| old.archived);
                     let began = old.is_some_and(|old| {
                         matches!(old.attention(), Attention::Running | Attention::Idle)
                     });
-
                     let brief = &self.briefs[&id];
+                    if id == self.session()
+                        && archived_before == Some(false)
+                        && brief.archived
+                    {
+                        put_away = true;
+                    }
                     let shown = in_shown_tree(brief, Some(self.session()));
                     if self.notify && !self.focused && began && needs && shown {
                         intents.push(Intent::Notify(format!(
@@ -1672,6 +1679,14 @@ impl App {
                             roster::news(brief)
                         )));
                     }
+                }
+                if put_away
+                    && self
+                        .briefs
+                        .get(self.session())
+                        .is_some_and(|brief| brief.archived)
+                {
+                    self.put_away_shown(intents);
                 }
                 self.relist();
             }
