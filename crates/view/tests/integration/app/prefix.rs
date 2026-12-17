@@ -17,6 +17,15 @@ fn alt_g_j_opens_the_model_choice_and_asks_the_owner_for_the_models() {
 }
 
 #[test]
+fn ctrl_m_opens_the_model_choice_and_asks_the_owner_for_the_models() {
+    let mut app = following();
+    let sent = press(&mut app, control('m'));
+
+    assert_eq!(sent, [Intent::Send(Up::Models { tag: 3 })]);
+    assert!(border(&mut app).starts_with("─ model ·"));
+}
+
+#[test]
 fn the_letter_after_the_prefix_runs_its_command() {
     // `help`, from the two keys, once the first has waited on the border.
     let mut app = following();

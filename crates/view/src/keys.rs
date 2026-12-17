@@ -13,14 +13,15 @@ use lh_core::error::{Error, Fact};
 use lh_front::keys::{Code, Key};
 use std::collections::BTreeMap;
 
-/// Legacy terminals send Ctrl-I, Ctrl-M, Ctrl-H and Ctrl-[ as Tab, Enter,
-/// Backspace and Esc, and cannot distinguish Ctrl on Esc, Enter, Tab or
-/// Backspace.
+/// Legacy terminals send Ctrl-I, Ctrl-H and Ctrl-[ as Tab, Backspace and Esc,
+/// and cannot distinguish Ctrl on Esc, Enter, Tab or Backspace. Ctrl-M is not
+/// here: a terminal that speaks the kitty keyboard protocol reports it apart
+/// from Enter, and one that does not sends Enter.
 pub(crate) fn legacy_control_alias(key: &Key) -> bool {
     key.control
         && matches!(
             key.code,
-            Code::Char('i' | 'I' | 'm' | 'M' | 'h' | 'H' | '[')
+            Code::Char('i' | 'I' | 'M' | 'h' | 'H' | '[')
                 | Code::Esc
                 | Code::Enter
                 | Code::Tab
@@ -422,7 +423,6 @@ mod tests {
     fn untypable_legacy_control_aliases_are_refused() {
         let refused = [
             "ctrl+i",
-            "ctrl+m",
             "ctrl+h",
             "ctrl+[",
             "ctrl+esc",

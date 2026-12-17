@@ -150,7 +150,9 @@ impl Key {
     }
 
     /// One standalone shortcut that does not take a character from typing.
-    /// Ctrl-I, Ctrl-M and Ctrl-H are Tab, Enter and Backspace.
+    /// Ctrl-I and Ctrl-H are Tab and Backspace; Ctrl-M is let through for a
+    /// terminal that reports it apart from Enter (the kitty keyboard
+    /// protocol), since the client binds it to the model choice.
     pub fn parse(text: &str) -> Result<Self> {
         let invalid = || Error::new("InvalidKey").with(Fact::Detail("key", text.into()));
         let key = Self::read(text).ok_or_else(invalid)?;
@@ -161,7 +163,7 @@ impl Key {
             Code::Char(ch) => {
                 let typed = key.control || key.alt;
                 let distinct =
-                    ch == '_' || (ch.is_ascii_lowercase() && !matches!(ch, 'i' | 'm' | 'h'));
+                    ch == '_' || (ch.is_ascii_lowercase() && !matches!(ch, 'i' | 'h'));
                 typed
                     && !key.shift
                     && !ch.is_uppercase()
@@ -249,6 +251,7 @@ mod tests {
         assert_eq!(parsed("enter"), Some(Key::new(Code::Enter)));
         assert_eq!(parsed("ctrl+g"), Some(Key::control('g')));
         assert_eq!(parsed("ctrl+j"), Some(Key::control('j')));
+        assert_eq!(parsed("ctrl+m"), Some(Key::control('m')));
         assert_eq!(parsed("ctrl+_"), Some(Key::control('_')));
         let mut tab = Key::new(Code::Tab);
         tab.shift = true;
@@ -262,7 +265,9 @@ mod tests {
 
     #[test]
     fn keys_the_terminal_cannot_send_apart_are_refused() {
-        let refused = "ctrl+i ctrl+m ctrl+h ctrl+[ ctrl+1 ctrl+enter ctrl+tab ctrl+esc alt+esc \
+        // Ctrl-M is let through: a terminal that speaks the kitty keyboard
+        // protocol reports it apart from Enter.
+        let refused = "ctrl+i ctrl+h ctrl+[ ctrl+1 ctrl+enter ctrl+tab ctrl+esc alt+esc \
             shift+esc shift+a shift+backspace a A alt+X ctrl+ ctrl++ hyper+a ctrl+ctrl+a nope ctrl+ab";
         for text in refused.split_whitespace().chain([""]) {
             assert_eq!(parsed(text), None, "{text:?}");

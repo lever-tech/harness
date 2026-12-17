@@ -2359,6 +2359,13 @@ fn help_names_the_chords_the_draft_answers_itself() {
         assert!(line.contains(keys), "{keys} is not on the row: {line:?}");
     }
 
+    // The model command names its one-key hotkey beside the two-key row.
+    let model = rows
+        .iter()
+        .find(|row| row.contains("go on with another model"))
+        .unwrap_or_else(|| panic!("the model row is not listed: {rows:?}"));
+    assert!(model.contains("ctrl+m"), "the model row says {model:?}");
+
     // The chords that reach no command stand under one branch, and the
     // branch is closed: the list is the commands until it is opened.
     let branch = rows
@@ -2393,9 +2400,9 @@ fn help_names_the_chords_the_draft_answers_itself() {
     }
 
     // The line-break chords are on the row that says how already, and a
-    // terminal sends Ctrl+H and Ctrl+M as Backspace and Enter: the named
-    // key's row says what those do, so none of them is a row here.
-    for gone in ["alt+enter", "ctrl+j", "ctrl+h", "ctrl+m"] {
+    // terminal sends Ctrl+H as Backspace: the named key's row says what
+    // that does, so it is no row here.
+    for gone in ["alt+enter", "ctrl+j", "ctrl+h"] {
         assert!(
             !rows.iter().any(|row| key_of(row) == gone),
             "{gone} is listed: {rows:?}"

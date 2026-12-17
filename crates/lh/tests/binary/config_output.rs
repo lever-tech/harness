@@ -382,6 +382,7 @@ fn check_rejects_untypable_key_aliases_and_accepts_valid_chord_overrides() {
         "  'alt+S': sessions\n",
         // The example the manual prints, which a person writes as it says.
         "  'alt+c': compact\n",
+        "  'ctrl+m': model\n",
     ));
     let ok = run(
         valid.path(),
@@ -419,7 +420,7 @@ fn check_rejects_untypable_key_aliases_and_accepts_valid_chord_overrides() {
         );
     }
 
-    for bad_key in ["ctrl+i", "ctrl+m"] {
+    for bad_key in ["ctrl+i", "ctrl+h"] {
         let invalid = config(&format!(
             "models: {{m: {{id: m, provider: {{endpoint: https://provider.invalid}}}}}}\nprofiles: {{p: {{model: models/m}}}}\nkeys: {{{bad_key:?}: stop}}\n"
         ));

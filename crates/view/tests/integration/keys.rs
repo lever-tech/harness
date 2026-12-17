@@ -78,6 +78,16 @@ fn a_letter_is_text_in_the_draft_and_a_the_command_of_its_focus() {
 }
 
 #[test]
+fn ctrl_m_reaches_the_model_choice_in_the_draft() {
+    let map = table();
+
+    assert_eq!(
+        run(&map, Focus::Composer, &[Key::control('m')]),
+        [Some(Action::Model)]
+    );
+}
+
+#[test]
 fn ctrl_u_empties_the_editor_from_any_focus_that_types() {
     let clear = Some(Action::Clear);
 
@@ -183,6 +193,12 @@ fn the_palette_can_say_which_keys_reach_a_command() {
 
     let palette = acting(Action::Palette);
     assert_eq!(map.keys(palette, Focus::Composer), ["ctrl+p"]);
+
+    // The model choice has its one-key hotkey beside the two-key row.
+    let model = acting(Action::Model);
+    let keys = map.keys(model, Focus::Composer);
+    assert!(keys.contains(&"ctrl+m".to_owned()), "{keys:?}");
+    assert!(keys.contains(&"alt+g j".to_owned()), "{keys:?}");
 
     // Esc is the first of two: the palette does not offer it as a way.
     let escape = acting(Action::Escape);

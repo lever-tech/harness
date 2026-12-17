@@ -104,9 +104,6 @@ static CHORDS: &[(Key, Chord)] = &[
     (shifted(ctrl(Code::Char('z'))), Chord::Redo),
     (alt(Code::Enter), Chord::Newline),
     (ctrl(Code::Char('j')), Chord::Newline),
-    // A terminal that sends Ctrl with Enter by its letter sends Ctrl+M, which
-    // is Enter as Ctrl+H is Backspace: the row is here for the one that does.
-    (ctrl(Code::Char('m')), Chord::Newline),
 ];
 
 /// The chord `key` is in the draft, where it is one: the table above, so that

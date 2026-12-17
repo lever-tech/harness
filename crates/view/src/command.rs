@@ -299,7 +299,7 @@ pub static COMMANDS: &[Command] = &[
         "go on with another model, or the profile's own",
         Action::Model,
         Argument::Text,
-        &[(C, "alt+g j")],
+        &[(C, "ctrl+m"), (C, "alt+g j")],
     ),
     named(
         "shell",

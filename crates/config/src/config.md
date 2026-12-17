@@ -485,7 +485,9 @@ moves, and no other conversation of the profile.
 begins with the profile's own, which is the row that takes the model away; a
 typed name that is no row is sent as the name typed. `/profile` and `/model`
 are the two commands that change what a session runs on; a model change is
-said once the next request is made, not on the border.
+said once the next request is made, not on the border. In the draft, `ctrl+m`
+opens the same choice where the terminal reports Ctrl+M apart from Enter (the
+kitty keyboard protocol); a terminal that cannot sends Enter.
 
 ## MCP servers
 

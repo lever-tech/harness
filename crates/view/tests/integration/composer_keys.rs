@@ -288,7 +288,6 @@ fn single_line_ignores_newlines_and_flattens_paste() {
     typing(&mut editor, "hello");
     assert!(!press(&mut editor, "enter"));
     assert!(!press(&mut editor, "ctrl+j"));
-    assert!(!press(&mut editor, "ctrl+m"));
     assert_at(&mut editor, "hello|");
 
     editor.paste("\r\nworld\nagain\rdone").unwrap();
