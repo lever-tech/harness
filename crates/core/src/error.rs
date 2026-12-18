@@ -120,7 +120,8 @@ impl Error {
         }) else {
             return self;
         };
-        let Some(text) = bytes.split(|&b| b == b'\n').nth(line - 1) else {
+        let mut lines = bytes.split(|&b| b == b'\n');
+        let Some(text) = line.checked_sub(1).and_then(|before| lines.nth(before)) else {
             return self;
         };
         let text = String::from_utf8_lossy(text);
@@ -687,6 +688,9 @@ mod tests {
         let far = Error::new("X").with(at(9, 99)).quote(bytes);
         assert_eq!(far.report(false), "X\n  line: 9, column 99");
         assert_eq!(Error::new("X").quote(bytes).report(false), "X");
+        // A line of 0 is none a file has, as another lh may still send one.
+        let none = Error::new("X").with(at(0, 1)).quote(bytes);
+        assert_eq!(none.report(false), "X\n  line: 0, column 1");
     }
 
     #[test]
