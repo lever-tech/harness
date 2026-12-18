@@ -135,7 +135,12 @@ pub fn encode(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
         bytes: Vec::new(),
         limit,
     };
-    serde_json::to_writer(&mut out, value).map_err(|_| Error::new("JsonLimit"))?;
+    // The writer fails only at the limit; any other failure is a value that
+    // is not JSON, and is named so.
+    serde_json::to_writer(&mut out, value).map_err(|error| match error.is_io() {
+        true => Error::new("JsonLimit"),
+        false => Error::from(error),
+    })?;
     Ok(out.bytes)
 }
 
@@ -179,7 +184,10 @@ mod tests {
             assert!(value(input.as_bytes()).is_err());
         }
         assert!(value(format!("{}0{}", "[".repeat(65), "]".repeat(65)).as_bytes()).is_err());
-        assert!(encode(&"hello", 4).is_err());
+        assert_eq!(encode(&"hello", 4).unwrap_err().name(), "JsonLimit");
+        // What cannot be written as JSON at all is not a text too long.
+        let keyed = std::collections::BTreeMap::from([(vec![1u8], 1u8)]);
+        assert_eq!(encode(&keyed, 64).unwrap_err().name(), "InvalidJson");
         assert_eq!(
             value(b"[null,true,1,-1,1.5]")
                 .unwrap()
