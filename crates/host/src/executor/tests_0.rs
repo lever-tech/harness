@@ -474,25 +474,27 @@ fn reports_cut_near_line_ends_never_inside_a_character_and_count_the_gap() {
     });
 }
 
+/// A sink whose first write spends a drain's whole budget on a test clock,
+/// so the drain goes straight to its last look.
+struct MovingSink {
+    bytes: Vec<u8>,
+    clock: Clock,
+}
+
+impl Write for MovingSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        self.clock.advance(Duration::from_secs(1));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
-    struct MovingSink {
-        bytes: Vec<u8>,
-        clock: Clock,
-    }
-
-    impl Write for MovingSink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes.extend_from_slice(bytes);
-            self.clock.advance(Duration::from_secs(1));
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     for separate in [false, true] {
         let clock = Clock::test(None);
         let mut sink = MovingSink {
@@ -541,6 +543,83 @@ fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
         assert!(!escaped, "{report}");
         assert_eq!(end, EXITED);
         assert_eq!(sink.bytes, b"beforeafter");
+    }
+}
+
+/// A start that fails has made a child all the same, and one macOS is left
+/// to end on its own time holds its copies past the call that reported the
+/// failure.
+#[test]
+fn a_failed_starts_descriptor_copy_does_not_escape() {
+    let escaped = (0..16).any(|_| {
+        let clock = Clock::test(None);
+        let mut sink = MovingSink {
+            bytes: Vec::new(),
+            clock: clock.clone(),
+        };
+        let (input, output) = pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        let mut copy = output.try_clone().unwrap();
+        drop(output);
+        copy.write_all(b"before").unwrap();
+        let mut capture = Capture {
+            text: Stream::new(input, &mut sink, Output::new(64, 64), "OutputLimit"),
+            file: None,
+            exit: ExitWatch::Disarmed,
+            clock: &clock,
+        };
+
+        // The last look comes right behind the failure, as it does when
+        // another thread's start has just let the lock go.
+        capture.drain_after(&mut EXITED.clone(), || {
+            let mut command = Command::new("/nonexistent/lh-no-such-program");
+            assert!(spawn(&mut command).is_err());
+            drop(copy);
+        })
+    });
+
+    assert!(!escaped, "a failed start's copy was taken for a process");
+}
+
+/// What macOS leaves open to a child for a moment, between making a socket
+/// and marking it, this descriptor is for good: the child must not have it.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_child_has_no_descriptor_it_was_not_given() {
+    let (mut input, output) = pair().unwrap();
+    input.set_nonblocking(true).unwrap();
+    // SAFETY: clears the flags of a descriptor this test holds open.
+    assert_eq!(unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 30"]).stdin(Stdio::null());
+    let mut child = spawn(&mut command).unwrap();
+    drop(output);
+    let ended = until(|| input.read(&mut [0u8; 1]).ok() == Some(0));
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(ended, "a child holds a descriptor it was not given");
+}
+
+/// More descriptors than the list has room for are marked all the same.
+#[test]
+#[cfg(target_os = "macos")]
+fn descriptors_a_full_list_left_out_are_marked_too() {
+    let flags = |fd: &UnixStream| {
+        // SAFETY: reads, or sets, the flags of a descriptor this test holds.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) }
+    };
+    for room in [1, 1024] {
+        let (_input, output) = pair().unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+
+        // Every descriptor of this process is to be close-on-exec already,
+        // so marking them here changes nothing for another test.
+        close_on_exec(&mut vec![UNLISTED; room]);
+
+        assert_eq!(flags(&output), libc::FD_CLOEXEC, "room for {room}");
     }
 }
 

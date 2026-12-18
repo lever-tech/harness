@@ -239,9 +239,69 @@ static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// Starts a child, with no other start and no pair beside it.
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    // SAFETY: the hook makes two kinds of system call on memory of its own
+    // stack, which is what may run between a fork and an exec.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(only_its_streams);
+    }
     let _alone = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
 
     command.spawn()
+}
+
+/// In the child a start has forked: every descriptor but its three streams
+/// is closed by its exec.
+///
+/// macOS cannot make a socket, an accepted connection or a pipe
+/// close-on-exec as it is made, and what the standard library makes is not
+/// made under [`SPAWNING`]: a start between the two steps would hand the
+/// child a listener or a connection for its whole life, and the other side
+/// would not see it end.
+#[cfg(target_os = "macos")]
+fn only_its_streams() -> std::io::Result<()> {
+    close_on_exec(&mut [UNLISTED; 1024]);
+    Ok(())
+}
+#[cfg(target_os = "macos")]
+const UNLISTED: libc::proc_fdinfo = libc::proc_fdinfo {
+    proc_fd: 0,
+    proc_fdtype: 0,
+};
+
+/// Marks every descriptor of this process above its three streams
+/// close-on-exec, with `list` as the room to list them in. It allocates
+/// nothing and takes no lock: a forked child may run it.
+#[cfg(target_os = "macos")]
+fn close_on_exec(list: &mut [libc::proc_fdinfo]) {
+    let mark = |fd: libc::c_int| {
+        if fd > 2 {
+            // SAFETY: sets one flag of a descriptor number; a number that
+            // names nothing is an error this passes over.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    };
+    let size = size_of_val(list);
+    // SAFETY: a writable list of `size` bytes, for this process's own table.
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            list.as_mut_ptr().cast(),
+            size as libc::c_int,
+        )
+    };
+    match usize::try_from(bytes) {
+        Ok(bytes) if 0 < bytes && bytes < size => list[..bytes / size_of::<libc::proc_fdinfo>()]
+            .iter()
+            .for_each(|open| mark(open.proc_fd)),
+        // No list, or one that came back full and may have left some out:
+        // every number the limit lets a descriptor have.
+        // SAFETY: getdtablesize takes nothing and reads no memory.
+        _ => (3..unsafe { libc::getdtablesize() }).for_each(mark),
+    }
 }
 
 /// A connected pair no child gets by accident.
