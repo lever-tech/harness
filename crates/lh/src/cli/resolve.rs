@@ -206,9 +206,9 @@ impl Wanted {
             model: self.model,
             shell,
             switch: None,
-        agent_model: None,
-        agent_effort: None,
-        agent_max: None,
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         };
 
         ask(

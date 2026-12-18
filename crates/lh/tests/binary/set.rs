@@ -65,9 +65,9 @@ fn set(session: &str, key: u64, profile: Option<&str>, word: Option<&str>) -> Up
         shell,
         switch: None,
         model: None,
-    agent_model: None,
-    agent_effort: None,
-    agent_max: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
     }
 }
 

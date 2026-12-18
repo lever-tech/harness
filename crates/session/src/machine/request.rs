@@ -685,11 +685,7 @@ impl Machine {
             self.settle_settings()?;
 
             if self.has_new_work() {
-                return self.start_compact(
-                    focus,
-                    CompactMode::Manual(AfterCompact::Finish),
-                    now,
-                );
+                return self.start_compact(focus, CompactMode::Manual(AfterCompact::Finish), now);
             }
         }
 

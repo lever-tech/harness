@@ -1665,10 +1665,7 @@ impl App {
                         matches!(old.attention(), Attention::Running | Attention::Idle)
                     });
                     let brief = &self.briefs[&id];
-                    if id == self.session()
-                        && archived_before == Some(false)
-                        && brief.archived
-                    {
+                    if id == self.session() && archived_before == Some(false) && brief.archived {
                         put_away = true;
                     }
                     let shown = in_shown_tree(brief, Some(self.session()));

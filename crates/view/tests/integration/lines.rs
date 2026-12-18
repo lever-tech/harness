@@ -480,8 +480,16 @@ fn call_states() {
         (json!({"status": "signaled", "signal": 9}), "signal 9", 31),
         (json!({"status": "timeout"}), "timeout", 31),
         (json!({"status": "cancelled"}), "cancelled", 31),
-        (json!({"status": "skipped", "reason": "denied"}), "denied", 31),
-        (json!({"status": "skipped", "reason": "not_run"}), "not run", 31),
+        (
+            json!({"status": "skipped", "reason": "denied"}),
+            "denied",
+            31,
+        ),
+        (
+            json!({"status": "skipped", "reason": "not_run"}),
+            "not run",
+            31,
+        ),
         (
             json!({"status": "interrupted"}),
             "interrupted, may have run",
@@ -1257,10 +1265,7 @@ mod calls {
         let lines = Lines::new(&mirror, &env);
         let key = node(1, Part::Call(0));
 
-        assert_eq!(
-            words(lines.head(&key, 24, true)),
-            ["a-server-whose-name"]
-        );
+        assert_eq!(words(lines.head(&key, 24, true)), ["a-server-whose-name"]);
         assert_eq!(
             unwrapped(&words(lines.body(&key, 24))),
             unwrapped(&[format!("request · {server} find model saw this")])
@@ -2144,7 +2149,11 @@ fn a_header_whose_work_goes_shines_and_the_light_moves() {
     // costs no cell, and no frame of an animation stands beside them. The
     // live thought's time stands at the right, past the words.
     assert_eq!(words(start.clone()), ["thinking · hm"]);
-    assert!(half[0].text().starts_with("thinking · hm"), "{:?}", half[0].text());
+    assert!(
+        half[0].text().starts_with("thinking · hm"),
+        "{:?}",
+        half[0].text()
+    );
     assert!(half[0].text().ends_with("0.5s"), "{:?}", half[0].text());
     assert_eq!(columns(&row.text()), 13);
 
@@ -2224,7 +2233,11 @@ fn a_header_still_being_written_holds_the_light_at_the_front_of_its_words() {
         0,
     );
     let ended = row(&mirror, 350, Some(600), 40);
-    assert!(ended.text().starts_with("thinking · hm"), "{:?}", ended.text());
+    assert!(
+        ended.text().starts_with("thinking · hm"),
+        "{:?}",
+        ended.text()
+    );
     assert!(ended.text().ends_with("0.3s"), "{:?}", ended.text());
     assert!(!ended.text().contains("and a second"), "{:?}", ended.text());
     assert_eq!(
@@ -2367,7 +2380,10 @@ fn work_sent_to_a_child_shines_like_any_other() {
     let mut patient = mirror(vec![
         started(1),
         user("go"),
-        call("agent", json!({"action": "send", "name": "review", "prompt": "waiting"})),
+        call(
+            "agent",
+            json!({"action": "send", "name": "review", "prompt": "waiting"}),
+        ),
         ruled("a", "allow", None),
     ]);
     patient.status = Some(working());
@@ -2402,7 +2418,10 @@ fn work_sent_to_a_child_shines_like_any_other() {
     let mut going = mirror(vec![
         started(1),
         user("go"),
-        call("agent", json!({"action": "send", "name": "review", "prompt": "working"})),
+        call(
+            "agent",
+            json!({"action": "send", "name": "review", "prompt": "working"}),
+        ),
         ruled("a", "allow", None),
     ]);
     going.status = Some(working());
@@ -2477,7 +2496,10 @@ fn a_call_that_waits_on_the_person_does_not_move() {
     let mut asked = mirror(vec![
         started(1),
         user("go"),
-        call("agent", json!({"action": "send", "name": "review", "prompt": "look"})),
+        call(
+            "agent",
+            json!({"action": "send", "name": "review", "prompt": "look"}),
+        ),
         ruled("a", "allow", None),
     ]);
     asked.status = Some(working());
@@ -2501,7 +2523,10 @@ fn a_call_that_waits_on_the_person_does_not_move() {
     let mut asking = mirror(vec![
         started(1),
         user("go"),
-        call("agent", json!({"action": "send", "name": "review", "prompt": "look"})),
+        call(
+            "agent",
+            json!({"action": "send", "name": "review", "prompt": "look"}),
+        ),
         ruled("a", "ask", None),
     ]);
     asking.status = Some(working());

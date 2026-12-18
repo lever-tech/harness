@@ -568,7 +568,10 @@ impl Machine {
                 .state
                 .settings()
                 .and_then(|settings| settings.agent_effort),
-            agent_max: self.state.settings().and_then(|settings| settings.agent_max),
+            agent_max: self
+                .state
+                .settings()
+                .and_then(|settings| settings.agent_max),
             agent_max_default: config.max_running_agents,
         }
     }
@@ -660,8 +663,8 @@ impl Machine {
     /// says. A prompt that was taken and never started gets its turn.
     pub fn recover(&mut self, now: Now) -> Vec<Effect> {
         let recovered = self.close_open_turn(now).and_then(|()| {
-            let waits = !self.state.queue().is_empty()
-                || !self.state.unread_completions().is_empty();
+            let waits =
+                !self.state.queue().is_empty() || !self.state.unread_completions().is_empty();
 
             match waits && self.state.frame().is_some() {
                 true => self.begin(now),

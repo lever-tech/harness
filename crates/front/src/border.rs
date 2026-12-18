@@ -15,7 +15,7 @@ pub enum Part {
     Profile,
     /// How full the context is, as a share of where it compacts.
     Context,
-    /// What the session and its agents have cost, 
+    /// What the session and its agents have cost,
     Cost,
     /// How many agents of this session are at work.
     Agents,

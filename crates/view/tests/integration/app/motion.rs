@@ -125,7 +125,10 @@ fn delegating() -> App {
     app.handle(
         recorded(
             2,
-            call("agent", json!({"action": "send", "name": "review", "prompt": "look"})),
+            call(
+                "agent",
+                json!({"action": "send", "name": "review", "prompt": "look"}),
+            ),
         ),
         0,
     );

@@ -334,10 +334,7 @@ fn each_price_is_said_in_the_class_it_came_in() {
     // local rate stood in for, and two nobody priced. A zero on a metered
     // provider is one of those: it says it charges by the token and then
     // charges nothing, which is not a price anyone can add up.
-    assert!(
-        page.contains("cost $10.25 · 2 unknown"),
-        "{out}"
-    );
+    assert!(page.contains("cost $10.25 · 2 unknown"), "{out}");
     // A plan is counted in tokens and never in dollars. The reported sum is
     // the metered endpoint's quarter and the nameless endpoint's own price:
     // the plan's zero adds nothing to it.

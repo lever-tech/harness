@@ -89,7 +89,8 @@ impl ToolRequest {
                 let text = match call.load.is_empty() {
                     true => command.clone(),
                     false => {
-                        let reads: Vec<_> = call.load.iter().map(|load| format!("{load:?}")).collect();
+                        let reads: Vec<_> =
+                            call.load.iter().map(|load| format!("{load:?}")).collect();
                         format!("{command} < {}", reads.join(" < "))
                     }
                 };
@@ -229,7 +230,9 @@ impl Machine {
                 // A shell that reads its command on its stdin has no room
                 // there for what `load` would put; bare `load` without a
                 // command never spawns the shell.
-                if args.command.is_some() && !args.read.is_empty() && shell.input == InputMode::Stdin
+                if args.command.is_some()
+                    && !args.read.is_empty()
+                    && shell.input == InputMode::Stdin
                 {
                     return Err(format!(
                         "the tool {name:?} reads its command on its stdin: \

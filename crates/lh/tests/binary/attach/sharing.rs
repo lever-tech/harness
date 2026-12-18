@@ -336,9 +336,7 @@ fn child_approvals_are_queued_and_answered_from_the_root_session() {
             .collect::<Vec<_>>();
         completions == 2
             && !done.is_empty()
-            && done
-                .iter()
-                .all(|done| done.outcome == Outcome::Completed)
+            && done.iter().all(|done| done.outcome == Outcome::Completed)
             && matches!(records.last(), Some(Record::Done(_)))
     });
     let records = journal(&owner.state, &session);
@@ -349,8 +347,14 @@ fn child_approvals_are_queued_and_answered_from_the_root_session() {
             _ => None,
         })
         .collect();
-    assert!(previews.iter().any(|p| p.contains("alpha-done")), "{previews:?}");
-    assert!(previews.iter().any(|p| p.contains("beta-done")), "{previews:?}");
+    assert!(
+        previews.iter().any(|p| p.contains("alpha-done")),
+        "{previews:?}"
+    );
+    assert!(
+        previews.iter().any(|p| p.contains("beta-done")),
+        "{previews:?}"
+    );
     term.quit();
 
     assert_eq!(turns(&owner.state, &format!("{session}/a")), 1);

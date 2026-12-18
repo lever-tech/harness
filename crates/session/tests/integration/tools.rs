@@ -262,11 +262,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
             "mcp",
             json!({"server": "server", "arguments": {}}),
         ),
-        (
-            offered(json!({})),
-            "agent",
-            json!({"action": "wait"}),
-        ),
+        (offered(json!({})), "agent", json!({"action": "wait"})),
         (
             offered(json!({})),
             "shell",
@@ -508,7 +504,11 @@ fn stops_bypass_rules_and_stopping_a_stop_only_kills_the_stop() {
     session.prompt("stop");
     batch(
         &mut session,
-        vec![call("stop", "agent", json!({"action": "stop", "name": "worker"}))],
+        vec![call(
+            "stop",
+            "agent",
+            json!({"action": "stop", "name": "worker"}),
+        )],
     );
     assert_eq!(session.phase(), Some(Phase::Agents));
     let ToolRequest::Agent(request) = running(&session, "stop") else {
@@ -547,11 +547,7 @@ fn mixed_batches_stay_in_tool_until_the_last_non_agent_result() {
         let mut session = parent(unasked(offered(json!({}))));
         session.prompt("work and stop");
         let shell = call("shell", "shell", json!({"command": "true"}));
-        let stop = call(
-            "stop",
-            "agent",
-            json!({"action": "stop", "name": "worker"}),
-        );
+        let stop = call("stop", "agent", json!({"action": "stop", "name": "worker"}));
         let calls = if agent_first {
             vec![stop, shell]
         } else {

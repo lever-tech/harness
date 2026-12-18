@@ -162,8 +162,7 @@ impl Key {
             Code::Enter | Code::Tab => !key.control,
             Code::Char(ch) => {
                 let typed = key.control || key.alt;
-                let distinct =
-                    ch == '_' || (ch.is_ascii_lowercase() && !matches!(ch, 'i' | 'h'));
+                let distinct = ch == '_' || (ch.is_ascii_lowercase() && !matches!(ch, 'i' | 'h'));
                 typed
                     && !key.shift
                     && !ch.is_uppercase()

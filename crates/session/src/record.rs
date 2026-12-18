@@ -141,7 +141,6 @@ impl fmt::Debug for Record {
     }
 }
 
-
 /// What a child's finished turn tells its parent, bounded: the full answer
 /// lives in the parent's object store, when it could be stored.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -168,7 +167,9 @@ impl Completion {
     pub fn valid(&self) -> bool {
         let stored = match (&self.value, &self.problem) {
             (Some(value), None) => {
-                value.valid() && value.bytes == self.bytes && self.bytes <= lh_core::value::VALUE_LIMIT
+                value.valid()
+                    && value.bytes == self.bytes
+                    && self.bytes <= lh_core::value::VALUE_LIMIT
             }
             (None, Some(problem)) => text::valid(problem, COMPLETION_TEXT_LIMIT),
             _ => false,

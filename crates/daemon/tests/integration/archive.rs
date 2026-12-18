@@ -164,7 +164,10 @@ fn begun_with(dir: &Dir, inbox: &Sender<Post>, id: Option<&str>) -> (String, Str
             }
         }
     }
-    assert!(child_idle && root_done, "the child answered and the parent woke");
+    assert!(
+        child_idle && root_done,
+        "the child answered and the parent woke"
+    );
 
     (root, answer)
 }
@@ -361,11 +364,7 @@ fn a_session_is_made_again_with_its_agents_and_is_nobodys_but_its_own() {
 
     // The agent's answer is in both copies, and the first session's is still.
     for parent in [&copy, &root] {
-        let child_log = home
-            .join(parent)
-            .join("agents")
-            .join("review")
-            .join(&log);
+        let child_log = home.join(parent).join("agents").join("review").join(&log);
         let written = std::fs::read_to_string(child_log).unwrap();
         assert!(written.contains("heard: look"), "{parent} kept its answer");
     }

@@ -830,9 +830,7 @@ impl App {
     }
 
     fn open_agent_max(&mut self) {
-        let title = format!(
-            "agent max · 1 to {AGENT_MAX_LIMIT}, empty for the profile's own"
-        );
+        let title = format!("agent max · 1 to {AGENT_MAX_LIMIT}, empty for the profile's own");
         let stage = Stage {
             menu: Menu::new(&title, Vec::new()).typed(""),
             kind: StageKind::AgentMax,
@@ -861,7 +859,9 @@ impl App {
 
         stage.menu.relist(items, |a, b| match (a, b) {
             (Choice::Switch(a), Choice::Switch(b)) => a.name == b.name,
-            (Choice::AgentSetting(a), Choice::AgentSetting(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
+            (Choice::AgentSetting(a), Choice::AgentSetting(b)) => {
+                std::mem::discriminant(a) == std::mem::discriminant(b)
+            }
             _ => false,
         });
     }

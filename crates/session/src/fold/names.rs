@@ -125,7 +125,8 @@ impl Names {
     /// Binds a value a completion record stored, as a durable event of the log.
     pub(super) fn bound(&mut self, seq: Seq, name: &str, value: Ref) {
         self.bound.insert(name.to_owned(), value.clone());
-        self.changes.push((seq, Change::Bind(name.to_owned(), value)));
+        self.changes
+            .push((seq, Change::Bind(name.to_owned(), value)));
     }
 
     /// Begins a context an edit made. Ordinals, stored bindings, and

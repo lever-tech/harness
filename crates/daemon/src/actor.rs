@@ -1350,8 +1350,7 @@ impl<W: Workers> Actor<W> {
         {
             if self.workers.is_child_session() {
                 let why = "only a session a person began changes its sub-agents";
-                return Err(Error::new("NotARootSession")
-                    .with(Fact::Reason(why.into())));
+                return Err(Error::new("NotARootSession").with(Fact::Reason(why.into())));
             }
             if let Some(model) = &mut change.agent_model {
                 let name = model.trim();

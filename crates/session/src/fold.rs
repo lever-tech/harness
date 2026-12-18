@@ -369,7 +369,10 @@ impl State {
 
     /// Child completions the model has not been told of yet, oldest first.
     pub fn unread_completions(&self) -> Vec<(Seq, &Completion)> {
-        self.completions.iter().map(|(seq, completion)| (*seq, completion)).collect()
+        self.completions
+            .iter()
+            .map(|(seq, completion)| (*seq, completion))
+            .collect()
     }
 
     pub(crate) fn check_input(&self, input: &Accepted) -> Result<()> {
@@ -577,7 +580,11 @@ impl State {
                 });
             }
 
-            Record::Message { message, input, completions } => {
+            Record::Message {
+                message,
+                input,
+                completions,
+            } => {
                 require(self.turn.is_some())?;
                 self.transcript.check(message)?;
                 require(self.names.fits(message))?;
@@ -606,9 +613,9 @@ impl State {
 
                 if !completions.is_empty() {
                     let mut seen = BTreeSet::new();
-                    let delivered = completions.iter().all(|seq| {
-                        self.completions.contains_key(seq) && seen.insert(*seq)
-                    });
+                    let delivered = completions
+                        .iter()
+                        .all(|seq| self.completions.contains_key(seq) && seen.insert(*seq));
                     require(
                         delivered
                             && message.role == Role::User

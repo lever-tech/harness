@@ -2158,7 +2158,11 @@ fn a_call_on_a_child_moves_like_any_other() {
     waiting.down(&record(1, started(1)));
     waiting.down(&record(
         2,
-        called_with("a", "agent", r#"{"action":"send","name":"review","prompt":"look"}"#),
+        called_with(
+            "a",
+            "agent",
+            r#"{"action":"send","name":"review","prompt":"look"}"#,
+        ),
     ));
     let answer = waiting.down(&record(
         3,

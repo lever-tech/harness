@@ -248,7 +248,10 @@ impl Stage {
             }
             Mail::Input(Input::Stop) => "stop".into(),
             Mail::Input(Input::Completed(completion)) => {
-                format!("completed {} {}\\n{}", completion.child, completion.load, completion.preview)
+                format!(
+                    "completed {} {}\\n{}",
+                    completion.child, completion.load, completion.preview
+                )
             }
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
             Mail::Warm { .. } => "warm".into(),
@@ -511,7 +514,11 @@ fn a_child_completion_is_stored_and_mailed_to_its_parent() {
     let root_dir = stage.dir.0.path().join(&root);
     let objects = lh_host::objects::Objects::open(&root_dir).unwrap();
     let mut raw = String::new();
-    objects.read(value).unwrap().read_to_string(&mut raw).unwrap();
+    objects
+        .read(value)
+        .unwrap()
+        .read_to_string(&mut raw)
+        .unwrap();
     assert_eq!(raw, "it is fine");
 
     // The same ended turn is not told again.
@@ -522,11 +529,7 @@ fn a_child_completion_is_stored_and_mailed_to_its_parent() {
 #[test]
 fn several_children_complete_in_order_with_distinct_loads() {
     let mut stage = Stage::new(8);
-    let (root, a, b) = (
-        stage.root.clone(),
-        stage.child("a"),
-        stage.child("b"),
-    );
+    let (root, a, b) = (stage.root.clone(), stage.child("a"), stage.child("b"));
     for (name, record) in [("a", 1), ("b", 2)] {
         let (told, sent) = reply();
         stage.post(send(&root, name, "work", record, 4, told));
@@ -543,11 +546,7 @@ fn several_children_complete_in_order_with_distinct_loads() {
     for (name, seq, preview) in [("a", 6, "first a"), ("b", 8, "first b")] {
         stage.store_one();
         let mail: Vec<_> = stage.registry.host().mail[&root].try_iter().collect();
-        let [
-            Mail::Input(Input::Completed(completion)),
-            Mail::Mark(_),
-        ] = &mail[..]
-        else {
+        let [Mail::Input(Input::Completed(completion)), Mail::Mark(_)] = &mail[..] else {
             panic!("one completion for {name}");
         };
         assert_eq!(completion.child, name);
@@ -960,12 +959,7 @@ fn a_session_stays_where_it_is_while_anything_runs_in_it() {
 #[test]
 fn a_parent_sends_and_completions_wake_while_idle_sessions_retire() {
     let dir = Dir::new();
-    let root_log = |root: &str| {
-        dir.0
-            .path()
-            .join(root)
-            .join(lh_daemon::log::NAME)
-    };
+    let root_log = |root: &str| dir.0.path().join(root).join(lh_daemon::log::NAME);
     let child_log = |root: &str| {
         dir.0
             .path()
@@ -1006,7 +1000,12 @@ fn a_parent_sends_and_completions_wake_while_idle_sessions_retire() {
             && completions(&parent) >= 1
             && parent.contains("\"outcome\":\"completed\"")
     });
-    assert!(woke, "child:\n{}\nparent:\n{}", read(&review_path), read(&root_path));
+    assert!(
+        woke,
+        "child:\n{}\nparent:\n{}",
+        read(&review_path),
+        read(&root_path)
+    );
 
     // The same send again, as after a crash of the parent: taken once.
     let before = read(&review_path);
@@ -1026,8 +1025,7 @@ fn a_parent_sends_and_completions_wake_while_idle_sessions_retire() {
         .unwrap();
     assert!(heard(&said).is_ok());
     assert!(lh_testkit::until(|| {
-        read(&review_path).contains("heard: again")
-            && completions(&read(&root_path)) >= 2
+        read(&review_path).contains("heard: again") && completions(&read(&root_path)) >= 2
     }));
 
     inbox.send(Post::Close).ok().unwrap();
@@ -1043,8 +1041,7 @@ fn a_parent_sends_and_completions_wake_while_idle_sessions_retire() {
         .unwrap();
     assert!(heard(&said).is_ok());
     assert!(lh_testkit::until(|| {
-        read(&review_path).contains("heard: after restart")
-            && completions(&read(&root_path)) >= 3
+        read(&review_path).contains("heard: after restart") && completions(&read(&root_path)) >= 3
     }));
 
     inbox.send(Post::Close).ok().unwrap();

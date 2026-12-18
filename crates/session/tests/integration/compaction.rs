@@ -1026,9 +1026,7 @@ fn compact_runs_immediately_in_reply_backoff_and_idle() {
 
     // A child completion wakes the idle parent and is delivered as a digest.
     idle.feed(Input::Completed(completion(
-        "worker",
-        "worker-1",
-        "finished",
+        "worker", "worker-1", "finished",
     )));
     let (reply_id, reply_req) = idle.request_body();
     assert_eq!(reply_req.purpose, Purpose::Reply);
@@ -1263,7 +1261,6 @@ fn compact_and_deferred_profile_switch_validate_summary_prompt_limit_in_both_ord
 
 #[test]
 fn deferred_compact_fires_on_backoff_retry_and_a_completion_continues_after_summary() {
-
     // 1. Deferred compact staged during Reply fires when Reply backoff expires in retry().
     let mut retrying = Session::resumed(auto(), history());
     retrying.prompt("work");
@@ -1370,11 +1367,7 @@ fn deferred_compact_fires_on_backoff_retry_and_a_completion_continues_after_summ
     assert_eq!(summary_req.purpose, Purpose::Summary);
 
     // A child completion arrives while the summary is still in flight.
-    idle.feed(Input::Completed(completion(
-        "worker",
-        "worker-1",
-        "ready",
-    )));
+    idle.feed(Input::Completed(completion("worker", "worker-1", "ready")));
     idle.effects.clear();
     send(&mut idle, summary_id, answer("idle summary"));
     let (final_reply, final_req) = idle.request_body();

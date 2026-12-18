@@ -14,13 +14,10 @@ use lh_core::{
 };
 use lh_session::{
     machine::Input,
-    record::{Completion, Outcome, Seq, COMPLETION_TEXT_LIMIT, PREVIEW_LIMIT},
+    record::{COMPLETION_TEXT_LIMIT, Completion, Outcome, PREVIEW_LIMIT, Seq},
     roster::Brief,
 };
-use std::{
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 /// An `agent` call, as far as its parent's worker could take it alone.
 pub enum Ask {
@@ -318,12 +315,7 @@ pub(super) fn completion_preview(answer: &str) -> String {
 }
 
 /// Builds a completion before its full answer is stored.
-pub(super) fn completion(
-    name: &str,
-    seq: Seq,
-    brief: &Brief,
-    answer: &str,
-) -> Completion {
+pub(super) fn completion(name: &str, seq: Seq, brief: &Brief, answer: &str) -> Completion {
     Completion {
         child: name.to_owned(),
         header: completion_header(name, brief),

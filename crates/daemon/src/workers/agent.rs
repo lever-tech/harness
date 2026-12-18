@@ -2,7 +2,10 @@
 use super::{Job, Registry, Settings, output};
 use crate::{
     actor::Handle,
-    registry::{Post, agents::{Ask, Reply, Sent}},
+    registry::{
+        Post,
+        agents::{Ask, Reply, Sent},
+    },
 };
 use lh_core::{
     conversation::{AgentAction, Message},
@@ -122,11 +125,7 @@ pub(super) fn start(
                         reply(Err(Error::CANCELLED.into()));
                         return;
                     }
-                    let _ = inbox.send(Post::Agent {
-                        parent,
-                        ask,
-                        reply,
-                    });
+                    let _ = inbox.send(Post::Agent { parent, ask, reply });
                 }
             }
         }));
@@ -334,7 +333,10 @@ mod tests {
             panic!("a send stays a send");
         };
 
-        assert_eq!((sent.name.as_str(), sent.profile.as_str()), ("audit", "reviewer"));
+        assert_eq!(
+            (sent.name.as_str(), sent.profile.as_str()),
+            ("audit", "reviewer")
+        );
 
         // A plain name runs the profile of its own name.
         let plain = Grant::root(
@@ -397,7 +399,11 @@ mod tests {
         ));
 
         reply(Ok("full child output".into()));
-        let Mail::Input(Input::Ran { call, ran: Ok(message) }) = mailbox.recv().unwrap() else {
+        let Mail::Input(Input::Ran {
+            call,
+            ran: Ok(message),
+        }) = mailbox.recv().unwrap()
+        else {
             panic!("the call ended with its answer");
         };
         assert_eq!(call, "c4");
@@ -433,7 +439,11 @@ mod tests {
         assert!(matches!(ask, Ask::Stop { ref name } if name == "audit"));
 
         reply(Ok("stopped".into()));
-        let Mail::Input(Input::Ran { call, ran: Ok(message) }) = mailbox.recv().unwrap() else {
+        let Mail::Input(Input::Ran {
+            call,
+            ran: Ok(message),
+        }) = mailbox.recv().unwrap()
+        else {
             panic!("the stop ended with its answer");
         };
         assert_eq!(call, "c5");
@@ -461,7 +471,11 @@ mod tests {
         )
         .unwrap();
 
-        let Mail::Input(Input::Ran { call, ran: Ok(message) }) = mailbox.recv().unwrap() else {
+        let Mail::Input(Input::Ran {
+            call,
+            ran: Ok(message),
+        }) = mailbox.recv().unwrap()
+        else {
             panic!("the call ended with an error result");
         };
         assert_eq!(call, "c6");
@@ -496,7 +510,11 @@ mod tests {
         job.cancel.store(true, Ordering::Release);
         reply(Ok("ignored".into()));
 
-        let Mail::Input(Input::Ran { call, ran: Err(error) }) = mailbox.recv().unwrap() else {
+        let Mail::Input(Input::Ran {
+            call,
+            ran: Err(error),
+        }) = mailbox.recv().unwrap()
+        else {
             panic!("the cancelled call ended as cancelled");
         };
         assert_eq!(call, "c7");

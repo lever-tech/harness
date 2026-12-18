@@ -626,8 +626,13 @@ pub fn money_parts(
     let mut parts = Vec::new();
 
     if exact + estimated > 0 {
-        let total = match exact > 0 { true => cost_usd, false => 0.0 }
-            + match estimated > 0 { true => estimated_usd, false => 0.0 };
+        let total = match exact > 0 {
+            true => cost_usd,
+            false => 0.0,
+        } + match estimated > 0 {
+            true => estimated_usd,
+            false => 0.0,
+        };
         parts.push(dollars(total));
     }
     if unknown > 0 {
@@ -650,8 +655,13 @@ pub fn money_short(
     if exact + estimated == 0 {
         return None;
     }
-    let total = match exact > 0 { true => cost_usd, false => 0.0 }
-        + match estimated > 0 { true => estimated_usd, false => 0.0 };
+    let total = match exact > 0 {
+        true => cost_usd,
+        false => 0.0,
+    } + match estimated > 0 {
+        true => estimated_usd,
+        false => 0.0,
+    };
 
     Some(dollars(total))
 }
@@ -1124,10 +1134,7 @@ mod tests {
         // provider gave.
         assert_eq!(money(&both).as_deref(), Some("$0.75"));
         let mixed = [&both[..], &[unpriced]].concat();
-        assert_eq!(
-            money(&mixed).as_deref(),
-            Some("$0.75 · 1 unknown")
-        );
+        assert_eq!(money(&mixed).as_deref(), Some("$0.75 · 1 unknown"));
         let split = total(&mixed);
         assert_eq!(
             (

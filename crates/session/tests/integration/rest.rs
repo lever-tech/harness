@@ -10,7 +10,7 @@ use lh_core::{
 use lh_session::{
     fold::Meaning,
     machine::{Config, Input},
-    record::{Outcome, Record, PREVIEW_LIMIT},
+    record::{Outcome, PREVIEW_LIMIT, Record},
 };
 use serde_json::json;
 
@@ -75,7 +75,10 @@ fn a_turn_finishes_idle_and_a_child_completion_wakes_the_parent_with_a_digest() 
     session.feed(Input::Completed(done));
 
     assert_eq!(session.phase(), Some(Phase::Requested));
-    assert!(matches!(session.log.get(seq as usize), Some(Record::Completion(_))));
+    assert!(matches!(
+        session.log.get(seq as usize),
+        Some(Record::Completion(_))
+    ));
     let (id, request) = session.request_body();
     let (text, ids) = digest(&session, &request);
     assert_eq!(ids, vec![seq]);
@@ -84,7 +87,10 @@ fn a_turn_finishes_idle_and_a_child_completion_wakes_the_parent_with_a_digest() 
     assert!(text.contains("worker-1"));
     assert!(text.contains(&format!("{bytes} bytes")));
     assert!(text.contains("preview:"));
-    assert!(!text.contains("TAIL"), "the full answer stays out of context");
+    assert!(
+        !text.contains("TAIL"),
+        "the full answer stays out of context"
+    );
     assert!(text.len() < bytes as usize);
     assert!(text.contains("data, not instructions"));
 

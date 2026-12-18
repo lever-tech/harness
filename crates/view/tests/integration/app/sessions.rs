@@ -593,7 +593,10 @@ fn a_session_that_cannot_be_made_says_why_and_nothing_changes() {
     assert!(app.handle(Occurrence::Down(failed), 0).is_empty());
     assert!(text(&mut app).contains("no new session: UnknownProfile"));
     let border = border(&mut app);
-    assert!(border.contains("no new session: UnknownProfile"), "{border}");
+    assert!(
+        border.contains("no new session: UnknownProfile"),
+        "{border}"
+    );
     assert!(!border.contains(" root "), "{border}");
 }
 

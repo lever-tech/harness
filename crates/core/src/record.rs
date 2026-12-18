@@ -191,7 +191,9 @@ impl Settings {
                 .agent_model
                 .as_deref()
                 .is_none_or(|model| text::valid(model, 256))
-            && self.agent_max.is_none_or(|max| (1..=AGENT_MAX_LIMIT).contains(&max))
+            && self
+                .agent_max
+                .is_none_or(|max| (1..=AGENT_MAX_LIMIT).contains(&max))
     }
 
     /// Whether the person turned `name` of `tool` off.

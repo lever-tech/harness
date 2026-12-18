@@ -22,9 +22,7 @@ fn grandchildren_count() {
     stage.post(send(&root, "other", "work", 3, 2, told));
     assert_eq!(
         said.try_recv().unwrap().unwrap_err(),
-        format!(
-            "2 agents already running under {root}, the most its profile allows"
-        )
+        format!("2 agents already running under {root}, the most its profile allows")
     );
     assert_eq!(stage.starts(&format!("{root}/other")), 0);
 

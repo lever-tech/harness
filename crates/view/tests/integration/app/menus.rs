@@ -16,9 +16,9 @@ fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
         shell: None,
         switch: None,
         model: None,
-    agent_model: None,
-    agent_effort: None,
-    agent_max: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
     })]
 }
 
@@ -653,9 +653,9 @@ fn change(key: u64, profile: Option<&str>, shell: Option<(&str, &str)>) -> Vec<I
         shell: shell.map(launch),
         switch: None,
         model: None,
-    agent_model: None,
-    agent_effort: None,
-    agent_max: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
     })]
 }
 
@@ -721,9 +721,9 @@ fn model_change(key: u64, model: &str) -> Vec<Intent> {
         shell: None,
         switch: None,
         model: Some(model.to_owned()),
-    agent_model: None,
-    agent_effort: None,
-    agent_max: None,
+        agent_model: None,
+        agent_effort: None,
+        agent_max: None,
     })]
 }
 
@@ -980,9 +980,9 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
                 on,
             })),
             model: None,
-        agent_model: None,
-        agent_effort: None,
-        agent_max: None,
+            agent_model: None,
+            agent_effort: None,
+            agent_max: None,
         })]
     };
     let asked = |app: &mut App| {

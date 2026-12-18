@@ -402,11 +402,7 @@ impl<'a> Lines<'a> {
                 1
             } else {
                 let within = elapsed % 100;
-                if within == 0 {
-                    100
-                } else {
-                    100 - within
-                }
+                if within == 0 { 100 } else { 100 - within }
             }
         } else if elapsed % 1000 == 0 {
             1000
@@ -766,23 +762,14 @@ fn thought_title(label: &str, text: &str, ms: Option<u64>) -> String {
 }
 
 /// A disclosure says what it is and shows one line of the work itself.
-fn thought(
-    label: &str,
-    text: &str,
-    ms: Option<u64>,
-    width: usize,
-    next: &mut u32,
-) -> Vec<Line> {
+fn thought(label: &str, text: &str, ms: Option<u64>, width: usize, next: &mut u32) -> Vec<Line> {
     timed_row(title(label, text), measured_time(ms), width, next)
 }
-
 
 /// The columns a time needs: the reserved slot at the least, wider where
 /// the measured time itself needs it.
 fn time_slot(time: Option<&str>) -> usize {
-    time.map_or(calls::TIME_SLOT, |time| {
-        columns(time).max(calls::TIME_SLOT)
-    })
+    time.map_or(calls::TIME_SLOT, |time| columns(time).max(calls::TIME_SLOT))
 }
 
 /// The room the words of a thought leave its time column, as a call's leave
@@ -902,9 +889,7 @@ impl Content<Key> for Lines<'_> {
             let time = measured_time(self.live_thought_ms());
             let (mut words, tail) = timed_parts(self.thinking(), time, width);
 
-            if mover
-                && let Some(crown) = self.crown(key, width)
-            {
+            if mover && let Some(crown) = self.crown(key, width) {
                 words = motion::across(&words, crown, self.now_ms, self.phase(key));
             }
             words.spans.extend(tail.spans);

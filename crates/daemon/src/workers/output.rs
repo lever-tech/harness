@@ -128,11 +128,7 @@ impl<'a> Capture<'a> {
 }
 
 /// Opens only the immutable values the machine gave this job.
-pub(super) fn input(
-    settings: &Settings,
-    loads: &[Load],
-    slot: &str,
-) -> Result<Option<File>> {
+pub(super) fn input(settings: &Settings, loads: &[Load], slot: &str) -> Result<Option<File>> {
     let Some(load) = loads.iter().find(|load| load.slot == slot) else {
         return Ok(None);
     };
@@ -168,11 +164,7 @@ pub(super) fn shell_input(settings: &Settings, loads: &[Load]) -> Result<Option<
     let name = format!("lh-load-{}", lh_host::file::random()?);
     let path = dir.join(name);
     let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600);
+    options.read(true).write(true).create_new(true).mode(0o600);
     let mut file = options.open(&path).map_err(Error::from)?;
     std::fs::remove_file(&path).map_err(Error::from)?;
 
@@ -224,7 +216,6 @@ pub(super) fn report(
 
     Ok((result, text))
 }
-
 
 #[cfg(test)]
 mod tests {

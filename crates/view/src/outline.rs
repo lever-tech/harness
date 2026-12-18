@@ -703,9 +703,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
     /// The screen slot `index` in `rows` stands on, where it is on screen.
     pub(crate) fn screen_row(&self, index: usize) -> Option<usize> {
-        self.screen_of
-            .iter()
-            .position(|slot| *slot == Some(index))
+        self.screen_of.iter().position(|slot| *slot == Some(index))
     }
 
     /// The rows on screen, blank rows above a short sheet included.

@@ -655,10 +655,7 @@ fn every_folded_tool_call_is_one_row_and_agent_unfolds_full_prompt() {
             )),
         ),
         (
-            call(
-                "agent",
-                json!({"action": "stop", "name": "review"}),
-            ),
+            call("agent", json!({"action": "stop", "name": "review"})),
             Some(tool_result(
                 json!({"status": "exited", "exit_code": 0, "elapsed_ms": 400}),
             )),

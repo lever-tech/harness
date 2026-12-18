@@ -120,7 +120,11 @@ impl Coordinator {
                     let agent = command.action == lh_view::command::Action::Switch("agent");
                     let own = (
                         "profile's own".to_owned(),
-                        if agent { "model ".to_owned() } else { String::new() },
+                        if agent {
+                            "model ".to_owned()
+                        } else {
+                            String::new()
+                        },
                     );
                     let names = models.into_iter().map(|name| {
                         let value = if agent {

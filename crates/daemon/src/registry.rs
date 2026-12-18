@@ -35,7 +35,7 @@ use lh_host::{
 use lh_session::{
     machine::Input,
     protocol::{Asked, Down, Event, Loadable, Offer},
-    record::{Completion, Outcome, Seq, COMPLETION_TEXT_LIMIT},
+    record::{COMPLETION_TEXT_LIMIT, Completion, Outcome, Seq},
     roster::Brief,
 };
 use std::{
@@ -1036,7 +1036,10 @@ impl<H: Host> Registry<H> {
 
         // A child turn that ended while nobody had told its parent yet is
         // news: prepare one completion, bounded to the model's digest.
-        let completion = if idle && let Some(seq) = current && sent < Some(seq) {
+        let completion = if idle
+            && let Some(seq) = current
+            && sent < Some(seq)
+        {
             match id.rsplit_once('/') {
                 Some((parent, name)) => {
                     let completion = agents::completion(name, seq, &brief, &answer);
@@ -1161,7 +1164,12 @@ impl<H: Host> Registry<H> {
         }
 
         while !self.pending_completions.is_empty() {
-            let parent = self.pending_completions.front().expect("not empty").parent.clone();
+            let parent = self
+                .pending_completions
+                .front()
+                .expect("not empty")
+                .parent
+                .clone();
             let Some(parent_path) = self.locate(&parent) else {
                 let item = self.pending_completions.pop_front().expect("not empty");
                 let mut completion = item.completion;

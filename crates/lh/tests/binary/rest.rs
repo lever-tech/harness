@@ -98,16 +98,22 @@ fn a_run_ends_with_its_parent_turn_while_a_child_still_works() {
     assert_eq!(
         parent_records
             .iter()
-            .filter(|record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed))
+            .filter(
+                |record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed)
+            )
             .count(),
         1
     );
-    assert!(!parent_records
-        .iter()
-        .any(|record| matches!(record, Record::Completion(_))));
-    assert!(!records(&child)
-        .iter()
-        .any(|record| matches!(record, Record::Done(_))));
+    assert!(
+        !parent_records
+            .iter()
+            .any(|record| matches!(record, Record::Completion(_)))
+    );
+    assert!(
+        !records(&child)
+            .iter()
+            .any(|record| matches!(record, Record::Done(_)))
+    );
     assert_eq!(
         parent_records
             .iter()
@@ -123,14 +129,16 @@ fn a_run_ends_with_its_parent_turn_while_a_child_still_works() {
     // The child finishing afterward still stores its full answer in the
     // parent's objects and wakes the idle parent, with no client attached.
     release_worker_tx.send(()).unwrap();
-    assert!(lh_testkit::until(|| records(&child)
-        .iter()
-        .any(|record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed))));
+    assert!(lh_testkit::until(|| records(&child).iter().any(
+        |record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed)
+    )));
     assert!(lh_testkit::until(|| {
         let records = records(&session);
         records
             .iter()
-            .filter(|record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed))
+            .filter(
+                |record| matches!(record, Record::Done(done) if done.outcome == Outcome::Completed),
+            )
             .count()
             >= 2
             && records
@@ -154,13 +162,20 @@ fn a_run_ends_with_its_parent_turn_while_a_child_still_works() {
     let objects = lh_host::objects::Objects::open(&session).unwrap();
     objects.verify(value).unwrap();
     let mut stored = String::new();
-    objects.read(value).unwrap().read_to_string(&mut stored).unwrap();
+    objects
+        .read(value)
+        .unwrap()
+        .read_to_string(&mut stored)
+        .unwrap();
     assert_eq!(stored, CHILD_WORDS);
-    assert!(!parent_records.iter().any(|record| matches!(
-        record,
-        Record::Message { message, .. }
-            if message.content.as_deref() == Some(CHILD_WORDS)
-    )), "the full child answer stays out of the parent context");
+    assert!(
+        !parent_records.iter().any(|record| matches!(
+            record,
+            Record::Message { message, .. }
+                if message.content.as_deref() == Some(CHILD_WORDS)
+        )),
+        "the full child answer stays out of the parent context"
+    );
     assert!(completion.valid());
 
     owner.stop(libc::SIGTERM);

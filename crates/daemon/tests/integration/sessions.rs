@@ -523,9 +523,7 @@ fn child_peer() -> Peer {
         let is_child = messages
             .iter()
             .any(|message| message["role"] == "user" && message["content"] == "review it");
-        let first = !messages
-            .iter()
-            .any(|message| message["role"] == "tool");
+        let first = !messages.iter().any(|message| message["role"] == "tool");
         let reply = match (is_child, first) {
             (true, _) => says("looked"),
             (false, true) => agent(
@@ -2374,9 +2372,7 @@ fn shared_child_peer() -> Peer {
                 .iter()
                 .any(|message| message["role"] == "user" && message["content"] == text)
         };
-        let first = !messages
-            .iter()
-            .any(|message| message["role"] == "tool");
+        let first = !messages.iter().any(|message| message["role"] == "tool");
         let reply = if said("review it") {
             says("looked")
         } else if said("again") {
