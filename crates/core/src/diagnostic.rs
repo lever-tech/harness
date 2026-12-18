@@ -214,12 +214,17 @@ impl Provider {
             (&mut self.code, TOKEN_LIMIT),
             (&mut self.request_id, TOKEN_LIMIT),
         ] {
-            if let Some(value) = field {
-                for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-                    *value = value.replace(secret, "[redacted]");
-                }
-                *value = line(value, limit);
-            }
+            // What is left with nothing to show was not said: an empty field
+            // is one `valid` refuses, and the error it is a fact of with it.
+            *field = field
+                .take()
+                .map(|mut value| {
+                    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+                        value = value.replace(secret, "[redacted]");
+                    }
+                    line(&value, limit)
+                })
+                .filter(|value| !value.is_empty());
         }
         self
     }
@@ -264,6 +269,24 @@ mod tests {
         }
         .sanitized(&[]);
         assert!(provider.message.unwrap().len() <= MESSAGE_LIMIT);
+    }
+
+    #[test]
+    fn a_field_with_nothing_to_show_is_left_out_and_the_rest_stays_valid() {
+        let provider = Provider {
+            status: 500,
+            code: Some("\t".into()),
+            message: Some(" \n ".into()),
+            request_id: Some("req-7".into()),
+            ..Default::default()
+        }
+        .sanitized(&[]);
+        assert_eq!(
+            (provider.code.as_deref(), provider.message.as_deref()),
+            (None, None)
+        );
+        assert_eq!(provider.request_id.as_deref(), Some("req-7"));
+        assert!(provider.valid());
     }
 
     #[test]
