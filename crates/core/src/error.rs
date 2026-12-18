@@ -34,7 +34,7 @@ struct Context {
     facts: Vec<Fact>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fact {
     Provider(crate::diagnostic::Provider),
     /// The place involved, as the host named it: a path with its home
@@ -373,45 +373,74 @@ pub(crate) fn intern(text: &str) -> Option<&'static str> {
     })
 }
 
+/// A fact as it crosses a process boundary, in both directions: what is
+/// written is what is read. `Files` has no place here, so it stays on its
+/// side; a label goes as text and comes back kept once.
+#[derive(Deserialize, Serialize)]
+enum Wire {
+    Provider(crate::diagnostic::Provider),
+    Path(String),
+    Field(String),
+    Line { line: usize, column: usize },
+    Quote(String),
+    Reason(String),
+    Told(String),
+    Os(i32),
+    Status(u16),
+    Detail(String, String),
+}
+impl Wire {
+    /// `fact` as it crosses, or none for the one that does not.
+    fn of(fact: &Fact) -> Option<Self> {
+        Some(match fact {
+            Fact::Provider(provider) => Self::Provider(provider.clone()),
+            Fact::Path(place) => Self::Path(place.clone()),
+            Fact::Field(name) => Self::Field((*name).to_owned()),
+            &Fact::Line { line, column } => Self::Line { line, column },
+            Fact::Quote(text) => Self::Quote(text.clone()),
+            Fact::Reason(reason) => Self::Reason(reason.clone()),
+            Fact::Told(report) => Self::Told(report.clone()),
+            &Fact::Os(code) => Self::Os(code),
+            &Fact::Status(status) => Self::Status(status),
+            Fact::Detail(name, value) => Self::Detail((*name).to_owned(), value.clone()),
+            Fact::Files(_) => return None,
+        })
+    }
+
+    /// The fact that crossed, or the part of it that is not one.
+    fn fact(self) -> std::result::Result<Fact, &'static str> {
+        let label = |text: &str| intern(text).ok_or("label");
+        Ok(match self {
+            Self::Provider(provider) if provider.valid() => Fact::Provider(provider),
+            Self::Provider(_) => return Err("provider"),
+            Self::Path(place) => Fact::Path(place),
+            Self::Field(name) => Fact::Field(label(&name)?),
+            Self::Line { line, column } => Fact::Line { line, column },
+            Self::Quote(text) => Fact::Quote(text),
+            Self::Reason(reason) => Fact::Reason(reason),
+            Self::Told(report) => Fact::Told(report),
+            Self::Os(code) => Fact::Os(code),
+            Self::Status(status) => Fact::Status(status),
+            Self::Detail(name, value) => Fact::Detail(label(&name)?, value),
+        })
+    }
+}
+
 /// Across a process boundary an error keeps its name and the facts that
 /// locate its cause; a session's `Files` travel in its run's diagnostic.
 impl Serialize for Error {
     fn serialize<S: serde::Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
-        let facts = self.facts().iter();
-        let facts: Vec<_> = facts.filter(|f| !matches!(f, Fact::Files(_))).collect();
+        let facts: Vec<Wire> = self.facts().iter().filter_map(Wire::of).collect();
         (self.name, facts).serialize(to)
     }
 }
 impl<'de> Deserialize<'de> for Error {
     fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        enum Wire {
-            Provider(crate::diagnostic::Provider),
-            Path(String),
-            Field(String),
-            Line { line: usize, column: usize },
-            Quote(String),
-            Reason(String),
-            Os(i32),
-            Status(u16),
-            Detail(String, String),
-        }
-        let label = |text: &str| intern(text).ok_or_else(|| serde::de::Error::custom("label"));
         let (name, facts) = <(String, Vec<Wire>)>::deserialize(from)?;
-        let mut error = Error::new(label(&name)?);
+        let name = intern(&name).ok_or_else(|| serde::de::Error::custom("label"))?;
+        let mut error = Error::new(name);
         for fact in facts {
-            error = error.with(match fact {
-                Wire::Provider(provider) if provider.valid() => Fact::Provider(provider),
-                Wire::Provider(_) => return Err(serde::de::Error::custom("provider")),
-                Wire::Path(place) => Fact::Path(place),
-                Wire::Field(name) => Fact::Field(label(&name)?),
-                Wire::Line { line, column } => Fact::Line { line, column },
-                Wire::Quote(text) => Fact::Quote(text),
-                Wire::Reason(reason) => Fact::Reason(reason),
-                Wire::Os(code) => Fact::Os(code),
-                Wire::Status(status) => Fact::Status(status),
-                Wire::Detail(name, value) => Fact::Detail(label(&name)?, value),
-            });
+            error = error.with(fact.fact().map_err(serde::de::Error::custom)?);
         }
         Ok(error)
     }
@@ -515,6 +544,33 @@ mod tests {
             assert!(intern(bad).is_none(), "{bad:?}");
             let wire = serde_json::json!([bad, []]);
             assert!(serde_json::from_value::<Error>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn every_fact_that_crosses_a_wire_comes_back_as_it_went() {
+        let provider = crate::diagnostic::Provider {
+            status: 429,
+            message: Some("slow down".into()),
+            ..Default::default()
+        };
+        let facts = [
+            Fact::Provider(provider),
+            Fact::Path("~/s".into()),
+            Fact::Field("api_key_command"),
+            Fact::Line { line: 3, column: 7 },
+            Fact::Quote("a: b".into()),
+            Fact::Reason("why".into()),
+            Fact::Told("Y: a\n  path: p".into()),
+            Fact::Os(2),
+            Fact::Status(503),
+            Fact::Detail("exit", "1".into()),
+        ];
+        for fact in facts {
+            let sent = Error::new("X").with(fact.clone());
+            let wire = serde_json::to_string(&sent).unwrap();
+            let came: Error = serde_json::from_str(&wire).unwrap_or_else(|e| panic!("{wire}: {e}"));
+            assert_eq!(came.facts(), [fact], "{wire}");
         }
     }
 
