@@ -529,12 +529,14 @@ fn a_fake_server_ends_when_the_test_that_started_it_is_killed() {
         fed.display(),
         wired.display()
     );
-    let mut spawned = Command::new("/bin/sh")
+    let mut shell = Command::new("/bin/sh");
+    shell
         .args(["-c", &script, "--"])
         .args(&fake.command)
-        .stdout(ProcessStdio::piped())
-        .spawn()
-        .unwrap();
+        .stdout(ProcessStdio::piped());
+    // Started as every other child of this process is: a start beside a run's
+    // final output check would hold a copy of that run's pipe.
+    let mut spawned = crate::executor::spawn(&mut shell).unwrap();
     // The server's output is what keeps this pipe open once its parent is
     // gone, so it closes only when the server ends.
     let mut output = spawned.stdout.take().unwrap();
