@@ -70,7 +70,7 @@ fn child_ended(dir: &Path, name: &str, outcome: &str) -> bool {
     let last = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .last();
+        .next_back();
     last.is_some_and(|last| last["type"] == "done" && last["outcome"] == outcome)
 }
 fn digest(captured: &lh_testkit::Captured) -> String {

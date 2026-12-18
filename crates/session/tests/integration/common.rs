@@ -56,9 +56,6 @@ pub fn grant(policy: Value, auto: bool) -> Grant {
     Grant::root(tree, own)
 }
 
-/// What the profile says of the shell `name`: how long its commands may
-/// take, and how much of their output the model reads.
-
 /// A child completion record with its answer stored under `load`, for the
 /// machine tests that do not run a real daemon object store.
 pub fn completion(child: &str, load: &str, answer: &str) -> Completion {
@@ -86,6 +83,8 @@ pub fn completion(child: &str, load: &str, answer: &str) -> Completion {
     }
 }
 
+/// What the profile says of the shell `name`: how long its commands may
+/// take, and how much of their output the model reads.
 pub fn limits(name: &str, timeout_s: u32, output_bytes: usize) -> ShellLimits {
     ShellLimits {
         name: name.into(),

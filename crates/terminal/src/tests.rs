@@ -527,7 +527,7 @@ impl Pty {
     fn new() -> Self {
         let mut master = -1;
         let mut slave = -1;
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
@@ -542,7 +542,9 @@ impl Pty {
                     &mut slave,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &size,
+                    // macOS takes the size as `*mut`, Linux as `*const`: a raw
+                    // `mut` pointer is the one spelling both accept.
+                    &raw mut size,
                 )
             },
             0

@@ -1195,7 +1195,7 @@ fn a_shadowed_agent_name_starts_the_profile_it_shadows() {
 #[test]
 fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
     use lh_core::{conversation::PROMPT_LIMIT, record::Dispatch};
-    use lh_daemon::registry::agents::Ask;
+    use lh_daemon::registry::agents::{Ask, Sent};
 
     let root = tempdir();
     let command = format!("head -c {PROMPT_LIMIT} /dev/zero | tr '\\000' x");
@@ -1227,7 +1227,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
         .inbox
         .send(Post::Agent {
             parent: "parent".into(),
-            ask: Ask::Send {
+            ask: Ask::Send(Box::new(Sent {
                 name: "review".into(),
                 profile: "reviewer".into(),
                 model: None,
@@ -1249,7 +1249,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                     serde_json::from_value(json!({"profile":"parent", "agents":["reviewer"]}))
                         .unwrap(),
                 )),
-            },
+            })),
             reply: Box::new(move |text| {
                 let _ = reply.send(text);
             }),

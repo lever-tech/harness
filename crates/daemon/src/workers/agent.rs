@@ -2,7 +2,7 @@
 use super::{Job, Registry, Settings, output};
 use crate::{
     actor::Handle,
-    registry::{Post, agents::{Ask, Reply}},
+    registry::{Post, agents::{Ask, Reply, Sent}},
 };
 use lh_core::{
     conversation::{AgentAction, Message},
@@ -167,7 +167,7 @@ fn ask(
             // by; what runs is the profile that name shadows, if any.
             let profile = grant.own().target(profile.as_deref().unwrap_or_default());
             let profile = profile.to_owned();
-            Ok(Ask::Send {
+            Ok(Ask::Send(Box::new(Sent {
                 name: name.clone(),
                 profile,
                 model,
@@ -177,7 +177,7 @@ fn ask(
                 dispatch: call.dispatch.clone().ok_or("MissingDispatch")?,
                 grant,
                 attachment,
-            })
+            })))
         }
         AgentAction::Stop { name } => Ok(Ask::Stop { name: name.clone() }),
     }
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn a_child_runs_the_profile_the_parents_name_shadows() {
-        let Ask::Send { profile, name, .. } = ask(
+        let Ask::Send(sent) = ask(
             &send_call("c1", Some("builder"), true),
             shadowing(),
             None,
@@ -334,7 +334,7 @@ mod tests {
             panic!("a send stays a send");
         };
 
-        assert_eq!((name, profile), ("audit".to_owned(), "reviewer".to_owned()));
+        assert_eq!((sent.name.as_str(), sent.profile.as_str()), ("audit", "reviewer"));
 
         // A plain name runs the profile of its own name.
         let plain = Grant::root(
@@ -345,7 +345,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let Ask::Send { profile, .. } = ask(
+        let Ask::Send(sent) = ask(
             &send_call("c2", Some("reviewer"), true),
             Arc::new(plain),
             None,
@@ -355,7 +355,7 @@ mod tests {
         .unwrap() else {
             panic!("a send stays a send");
         };
-        assert_eq!(profile, "reviewer");
+        assert_eq!(sent.profile, "reviewer");
     }
 
     #[test]
@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(parent, "root");
         assert!(matches!(
             ask,
-            Ask::Send { ref name, ref profile, .. } if name == "audit" && profile == "reviewer"
+            Ask::Send(ref sent) if sent.name == "audit" && sent.profile == "reviewer"
         ));
 
         reply(Ok("full child output".into()));

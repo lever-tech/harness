@@ -10,7 +10,7 @@ use lh_daemon::{
     actor::{Handle, Mail, Report},
     registry::{
         Host, Post, Registry, SEEN, SHUTDOWN_WAIT, Start,
-        agents::{Ask, Reply},
+        agents::{Ask, Reply, Sent},
     },
 };
 use lh_session::{
@@ -63,7 +63,7 @@ pub(super) fn send(
 
     Post::Agent {
         parent: parent.into(),
-        ask: Ask::Send {
+        ask: Ask::Send(Box::new(Sent {
             name: name.into(),
             profile: "reviewer".into(),
             model: None,
@@ -84,7 +84,7 @@ pub(super) fn send(
                 },
                 ..grant(true)
             }),
-        },
+        })),
         reply,
     }
 }

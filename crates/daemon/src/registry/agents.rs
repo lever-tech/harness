@@ -24,24 +24,27 @@ use std::{
 
 /// An `agent` call, as far as its parent's worker could take it alone.
 pub enum Ask {
-    /// Start the child `name`, or send it its next message. A new child's
-    /// shells are its own profile's, resolved in `directory`, where its
-    /// parent's were; it runs under `grant`. `model` and `effort` are what
-    /// its parent's `agents` entry names, when that entry names them.
-    Send {
-        name: String,
-        profile: String,
-        model: Option<String>,
-        effort: Option<Vec<Effort>>,
-        prompt: String,
-        directory: PathBuf,
-        dispatch: Dispatch,
-        grant: Arc<Grant>,
-        attachment: Option<(String, Vec<u8>)>,
-    },
+    /// Boxed: a send is ten times a stop, and both travel in one post.
+    Send(Box<Sent>),
     Stop {
         name: String,
     },
+}
+
+/// Start the child `name`, or send it its next message. A new child's
+/// shells are its own profile's, resolved in `directory`, where its
+/// parent's were; it runs under `grant`. `model` and `effort` are what
+/// its parent's `agents` entry names, when that entry names them.
+pub struct Sent {
+    pub name: String,
+    pub profile: String,
+    pub model: Option<String>,
+    pub effort: Option<Vec<Effort>>,
+    pub prompt: String,
+    pub directory: PathBuf,
+    pub dispatch: Dispatch,
+    pub grant: Arc<Grant>,
+    pub attachment: Option<(String, Vec<u8>)>,
 }
 
 /// Takes a call's result: what the call did, or why it could not.
@@ -79,17 +82,19 @@ impl<H: Host> Registry<H> {
     /// Takes the `agent` call of the session `parent`.
     pub(super) fn agent(&mut self, parent: String, ask: Ask, reply: Reply) {
         match ask {
-            Ask::Send {
-                name,
-                profile,
-                model,
-                effort,
-                prompt,
-                directory,
-                dispatch,
-                grant,
-                attachment,
-            } => {
+            Ask::Send(sent) => {
+                let Sent {
+                    name,
+                    profile,
+                    model,
+                    effort,
+                    prompt,
+                    directory,
+                    dispatch,
+                    grant,
+                    attachment,
+                } = *sent;
+
                 if let Err(why) = self.sendable(&parent, &name, &prompt, &grant) {
                     reply(Err(why));
                     return;

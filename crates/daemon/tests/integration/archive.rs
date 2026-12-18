@@ -16,7 +16,6 @@ use lh_session::{
 };
 use std::{
     fs,
-    os::unix::ffi::OsStrExt,
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
     thread,
@@ -650,8 +649,6 @@ fn junk_in_the_old_archive_is_left_and_named() {
     let too_long = "x".repeat(129);
     lh_host::file::create_dir(&archive_dir.join(&too_long)).unwrap();
     std::fs::write(archive_dir.join("a-file"), b"x").unwrap();
-    let not_utf8 = std::ffi::OsStr::from_bytes(b"bad\xff");
-    lh_host::file::create_dir(&archive_dir.join(not_utf8)).unwrap();
 
     let migrated = lh_daemon::registry::archive::migrate(&archive_dir, &sessions_dir);
 
@@ -662,17 +659,38 @@ fn junk_in_the_old_archive_is_left_and_named() {
         .iter()
         .map(|(name, _)| name.as_str())
         .collect();
-    assert_eq!(named.len(), 3, "{:?}", migrated.left);
+    assert_eq!(named.len(), 2, "{:?}", migrated.left);
     assert!(named.contains(&"a-file"), "{named:?}");
     assert!(named.contains(&too_long.as_str()), "{named:?}");
-    assert!(
-        migrated
-            .left
-            .iter()
-            .any(|(name, why)| name.starts_with("bad") && why.contains("UTF-8")),
-        "{:?}",
-        migrated.left
-    );
+    assert!(archive_dir.is_dir(), "junk keeps archive/");
+    assert_eq!(migrated.failed, None);
+}
+
+/// A name that is not UTF-8 is junk too, left and named with its reason.
+///
+/// Linux only: APFS refuses to make such a name (`EILSEQ`), so on macOS the
+/// directory this is about cannot exist.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_not_utf8_is_left_and_named() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = Dir::new();
+    let state = dir.0.path();
+    let archive_dir = state.join("archive");
+    let sessions_dir = state.join("sessions");
+    lh_host::file::create_dir(&sessions_dir).unwrap();
+    lh_host::file::create_dir(&archive_dir).unwrap();
+    let not_utf8 = std::ffi::OsStr::from_bytes(b"bad\xff");
+    lh_host::file::create_dir(&archive_dir.join(not_utf8)).unwrap();
+
+    let migrated = lh_daemon::registry::archive::migrate(&archive_dir, &sessions_dir);
+
+    assert_eq!(migrated.moved, 0);
+    assert_eq!(migrated.left.len(), 1, "{:?}", migrated.left);
+    let (name, why) = &migrated.left[0];
+    assert!(name.starts_with("bad"), "{name}");
+    assert!(why.contains("UTF-8"), "{why}");
     assert!(archive_dir.is_dir(), "junk keeps archive/");
     assert_eq!(migrated.failed, None);
 }

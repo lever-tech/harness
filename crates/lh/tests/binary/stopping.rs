@@ -491,6 +491,11 @@ fn a_test_whose_run_waits_on_a_bound_nobody_moves() {
 /// A run that waits on a bound nobody moves ends with the test that started
 /// it: a test killed whole reaches no cleanup of its own, and neither the run
 /// nor the daemon it is a client of may outlive it.
+///
+/// Linux only: what ends the run is the parent-death signal
+/// [`lh_testkit::spawn`] asks the kernel for, and macOS has none. There a run
+/// a killed test leaves stays until the test's temporary root goes.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_ends_with_the_test_that_started_it() {
     let root = tempdir();

@@ -316,8 +316,7 @@ mod tests {
         let mut oversized = value.clone();
         oversized.bytes = VALUE_LIMIT + 1;
         let error = shell_input(&settings, &[load("stdin", "big", oversized)])
-            .err()
-            .expect("over the value limit");
+            .expect_err("over the value limit");
         assert_eq!(error.name(), "ValueLimit");
 
         std::fs::remove_file(objects.path(&value.id)).unwrap();
@@ -328,8 +327,7 @@ mod tests {
                 load("stdin/2", "also", value),
             ],
         )
-        .err()
-        .expect("a missing object");
+        .expect_err("a missing object");
         assert_eq!(error.name(), "ValueLost");
     }
 }
