@@ -645,7 +645,7 @@ mod tests {
             "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
             "directory": dir.path(), "created_ms": 1}))
         .unwrap();
-        let host = super::super::Host::new(config, dir.path(), &born, clock);
+        let host = super::super::Host::new(config, None, dir.path(), &born, clock);
         let headers = request_headers(
             &host.settings,
             Wire::ChatCompletions,
@@ -671,7 +671,7 @@ mod tests {
             "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
             "directory": dir.path(), "created_ms": 1}))
         .unwrap();
-        let mut host = super::super::Host::new(config, dir.path(), &born, clock.clone());
+        let mut host = super::super::Host::new(config, None, dir.path(), &born, clock.clone());
         let settings = host.settings.clone();
         let sent = |dialect| {
             let headers = request_headers(&settings, Wire::OpenaiResponses, dialect, None, "sess");

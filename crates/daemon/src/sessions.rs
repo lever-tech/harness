@@ -318,9 +318,10 @@ impl RegistryHost for Host {
             Some((_, born, _)) => born,
             None => &*session,
         };
-        let workers = workers::Host::new(config, start.dir.path(), born, self.clock.clone())
-            .with_registry(start.id.into(), start.registry)
-            .with_model(model.map(str::to_owned));
+        let chosen = model.map(str::to_owned);
+        let workers =
+            workers::Host::new(config, chosen, start.dir.path(), born, self.clock.clone())
+                .with_registry(start.id.into(), start.registry);
         let now = Now {
             at: self.clock.moment(),
             wall: self.clock.wall(),

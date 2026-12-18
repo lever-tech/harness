@@ -54,9 +54,6 @@ pub struct Host {
     settings: Arc<Settings>,
     /// Metadata of the configuration and prompt files last checked or loaded.
     files: LoadedFiles,
-    /// Launch-time `--model` override, preserved across config refreshes and
-    /// cleared on an explicit `/profile` switch.
-    model_override: Option<String>,
     /// What a change of profile read during the current resolution, before
     /// the machine accepts or refuses it.
     remade: Option<Arc<Settings>>,
@@ -78,6 +75,11 @@ struct Registry {
 
 struct Settings {
     config: Config,
+    /// The name `config` was read for a model by, where the person chose one
+    /// over the profile's own. It is these settings', so a change the machine
+    /// refuses takes its name with it, and a file that changed is read again
+    /// for the model the session has.
+    model: Option<String>,
     directory: PathBuf,
     /// What the session's requests are named by to a provider's cache.
     key: String,
@@ -152,12 +154,22 @@ fn spawn_job<K: Clone + Send + 'static>(
 impl Host {
     /// Binds effects to immutable resolved configuration, a session
     /// directory, and the record the session's log begins with.
-    pub fn new(config: Config, directory: &Path, born: &Record, clock: Clock) -> Self {
+    ///
+    /// `model` is the name `config` was read for a model by, if the person
+    /// chose one over the profile's own.
+    pub fn new(
+        config: Config,
+        model: Option<String>,
+        directory: &Path,
+        born: &Record,
+        clock: Clock,
+    ) -> Self {
         let files = config.loaded_files().clone();
         let servers = Arc::new(Servers::configured(clock.clone(), &config));
         Self {
             settings: Arc::new(Settings {
                 config,
+                model,
                 directory: directory.into(),
                 key: request::key(born),
                 servers,
@@ -166,7 +178,6 @@ impl Host {
                 limits: limits::Runs::default(),
             }),
             files,
-            model_override: None,
             remade: None,
             pending: None,
             request: None,
@@ -221,13 +232,13 @@ impl Host {
         })
     }
 
-    /// Preserves a launch-time `--model` override across config refreshes.
-    pub fn with_model(mut self, model: Option<String>) -> Self {
-        self.model_override = model;
-        self
+    /// The settings a change is read against: those the machine took last,
+    /// in force or waiting to be.
+    fn latest(&self) -> &Settings {
+        self.pending.as_ref().unwrap_or(&self.settings)
     }
 
-    fn stage(&mut self, config: Config) {
+    fn stage(&mut self, config: Config, model: Option<String>) {
         let old = &self.settings;
         // Reuse live MCP servers and HTTP client whenever server definitions
         // and transport settings are unchanged.
@@ -241,6 +252,7 @@ impl Host {
         };
         self.remade = Some(Arc::new(Settings {
             config,
+            model,
             directory: old.directory.clone(),
             key: old.key.clone(),
             clock: old.clock.clone(),
@@ -435,19 +447,18 @@ impl Workers for Host {
             return Err(Error::new("NotARootSession").with(Fact::Reason(why.into())));
         }
 
-        if let Some(model) = model {
-            self.model_override = Some(model)
-                .filter(|model| !model.is_empty())
-                .map(str::to_owned);
+        let model = match model {
+            Some(model) => Some(model).filter(|model| !model.is_empty()),
+            None => self.latest().model.as_deref(),
         }
+        .map(str::to_owned);
         let profile = Some(profile).filter(|profile| !profile.is_empty());
         let path = &self.settings.config.path;
-        let model = self.model_override.as_deref();
-        let mut config = Config::load(path, profile, model)?;
+        let mut config = Config::load(path, profile, model.as_deref())?;
         config.auto = self.settings.config.auto;
 
         let remade = self.resolve(&config, state)?;
-        self.stage(config);
+        self.stage(config, model);
 
         Ok(remade)
     }
@@ -471,8 +482,8 @@ impl Workers for Host {
             .map(|settings| settings.profile.as_str())
             .filter(|profile| !profile.is_empty());
 
-        let model = self.model_override.as_deref();
-        let mut config = Config::load(&old.config.path, profile, model)?;
+        let model = self.latest().model.clone();
+        let mut config = Config::load(&old.config.path, profile, model.as_deref())?;
         config.auto = old.config.auto;
 
         // Preserve `--effort`, `/effort <level>`, and `/effort off` overrides
@@ -517,7 +528,7 @@ impl Workers for Host {
             return Ok(None);
         }
 
-        self.stage(config);
+        self.stage(config, model);
         Ok(Some(remade))
     }
 

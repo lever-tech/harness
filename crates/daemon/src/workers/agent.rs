@@ -259,6 +259,7 @@ mod tests {
         Arc::new(Settings {
             servers,
             config,
+            model: None,
             clock,
             directory: path.into(),
             key: String::new(),

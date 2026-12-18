@@ -902,6 +902,46 @@ fn an_empty_model_resets_a_session_to_its_profile() {
     assert_eq!(body(&requests[1])["model"], "base-model");
 }
 
+/// A model the session was refused is not one it runs on later: the name
+/// that was asked for goes with the refusal. An edit of the configuration,
+/// read again before the next turn, is read for the model the session has.
+#[test]
+fn a_refused_model_is_not_read_again_with_an_edited_configuration() {
+    let root = tempdir();
+    let peer = Peer::start(vec![says("one"), says("two")]);
+    let config = keeps_config(root.path(), &peer.url, json!({}));
+
+    let options = Options {
+        auto: true,
+        ..Options::default()
+    };
+    let running = Running::with_options(root.path(), &config, options);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "first"), Ok(()));
+    wait_completed(&events);
+
+    let unknown = SettingsChange {
+        model: Some("nowhere".into()),
+        ..SettingsChange::default()
+    };
+    assert!(running.change(2, unknown).is_err());
+
+    // The same configuration, with one more model in it: a file that changed.
+    let mut edited: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    edited["models"]["later"] = json!({"id": "later-model", "provider": {"endpoint": &peer.url}});
+    edited["profiles"]["parent"]["model"]["id"] = "edited-model".into();
+    write(&config, edited);
+
+    assert_eq!(running.submit_prompt(3, "second"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(body(&requests[0])["model"], "base-model");
+    assert_eq!(body(&requests[1])["model"], "edited-model");
+}
+
 /// The text of the object `value` names in the parent's `objects/`.
 fn object(root: &Path, value: &Value) -> String {
     let value: lh_core::value::Ref = serde_json::from_value(value.clone()).unwrap();
