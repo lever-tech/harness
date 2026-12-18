@@ -182,6 +182,29 @@ fn a_thought_that_begins_signed_keeps_its_signature() {
     validate_replay(&reply.message).unwrap();
 }
 
+/// A call sent whole in its start keeps its arguments, as a thought does its
+/// text. One that says them there and again in deltas says two things.
+#[test]
+fn a_call_that_begins_with_its_arguments_keeps_them() {
+    let whole = json!({"type":"tool_use","id":"toolu_1","name":"shell","input":{"command":"ls"}});
+    let mut values = vec![start(json!([]))];
+    values.extend(block(0, whole.clone(), &[]));
+    values.extend(end("tool_use"));
+
+    let reply = decoded(&values).unwrap();
+    let call = Call::shell("toolu_1".into(), r#"{"command":"ls"}"#.into());
+    assert_eq!(reply.message.tool_calls, [call]);
+    let state = reply.message.provider_state.as_ref().unwrap();
+    assert_eq!(json!(state.output), json!([whole]));
+    validate_replay(&reply.message).unwrap();
+
+    let again = [json!({"type":"input_json_delta","partial_json":"{\"command\":\"pwd\"}"})];
+    let mut values = vec![start(json!([]))];
+    values.extend(block(0, whole, &again));
+    values.extend(end("tool_use"));
+    assert_eq!(failure(&values), "InvalidStream");
+}
+
 #[test]
 fn observed_semantic_stops_are_final_before_message_stop() {
     for (reason, expected, rejected) in [

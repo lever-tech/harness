@@ -190,8 +190,14 @@ impl Decoder {
                 let (id, name) = (text(start, "id")?, text(start, "name")?);
                 self.input.clear();
                 self.out.push_call(name);
+                // A call sent whole says its arguments here, and no delta
+                // follows: they are the call's unless deltas bring them.
+                let input = match start.get("input") {
+                    Some(Value::Object(said)) => Value::Object(said.clone()),
+                    _ => json!({}),
+                };
                 (
-                    json!({"type":"tool_use","id":id,"name":name,"input":{}}),
+                    json!({"type":"tool_use","id":id,"name":name,"input":input}),
                     "",
                 )
             }
@@ -257,8 +263,15 @@ impl Decoder {
             return Ok(());
         }
         let mut arguments = std::mem::take(&mut self.input);
-        if arguments.is_empty() {
-            arguments = "{}".into();
+        let said = block["input"]
+            .as_object()
+            .is_some_and(|said| !said.is_empty());
+        match (arguments.is_empty(), said) {
+            // No delta came: the arguments are what the start said, or none.
+            (true, _) => return Ok(()),
+            (false, false) => {}
+            // Said whole and then in pieces is two calls' worth of one.
+            (false, true) => return Err(Error::new("InvalidStream")),
         }
         if let Some(why) = conversation::repair(&mut arguments, false) {
             let id = block["id"].as_str().unwrap_or_default().to_owned();
