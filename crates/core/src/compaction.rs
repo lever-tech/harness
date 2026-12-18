@@ -14,7 +14,7 @@ use std::ops::Range;
 /// number of an output, and asked after a compaction for a value an
 /// earlier output held, 5 of 10 runs found it without the sentence and 10
 /// of 10 with it, nine of them by the list.
-pub const CHECKPOINT: &str = "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again. Outputs of earlier calls remain stored: `load` of `/` lists them.";
+pub const CHECKPOINT: &str = "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again. Outputs of earlier calls remain stored: `read` of `/` lists them.";
 
 /// Definitions are sent beside messages and must count even before a provider
 /// has measured this projection.
@@ -307,6 +307,20 @@ mod tests {
 
     fn text(role: Role, content: &str) -> Message {
         Message::text(role, content.into())
+    }
+
+    /// What the checkpoint says lists the stored outputs is a parameter the
+    /// shell has: a parameter that gets another name takes this text along.
+    #[test]
+    fn the_checkpoint_names_a_parameter_of_the_shell() {
+        let mode = crate::argv::InputMode::Arg;
+        let shell = crate::conversation::shell_schema("shell", "", 60, 86_400, &[], "", mode);
+        let named = CHECKPOINT.split('`').nth(1).unwrap();
+
+        assert!(
+            shell["parameters"]["properties"].get(named).is_some(),
+            "{named}"
+        );
     }
     fn conversation() -> Vec<Message> {
         vec![
