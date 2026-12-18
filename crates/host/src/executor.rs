@@ -227,17 +227,15 @@ pub enum Streams<'a> {
     Separate(&'a mut dyn Write, usize, &'a mut bool),
 }
 
-// One start at a time, and no pair made beside it.
+// One start at a time, and none beside a run's last look at its output.
 //
-// Where a descriptor cannot be made close-on-exec as it is made (macOS: a
-// pipe, a pair), a start between the two steps hands the child a copy for
-// its whole life: the other end does not end while that child lives. A
-// start makes such pipes itself, for the child's own streams, so two
-// starts are kept apart too. The final output check takes it as well:
-// every copy a start holds until exec is gone then.
+// A child that is being started holds a copy of every descriptor of this
+// process until its exec: the other end of a pipe does not end before. With
+// no start in flight, a pipe still open is one a process holds.
 static SPAWNING: Mutex<()> = Mutex::new(());
 
-/// Starts a child, with no other start and no pair beside it.
+/// Starts a child with its three streams and no other descriptor, and with
+/// no other start beside it.
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     #[cfg(target_os = "macos")]
     // SAFETY: the hook makes two kinds of system call on memory of its own
@@ -255,10 +253,10 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
 /// is closed by its exec.
 ///
 /// macOS cannot make a socket, an accepted connection or a pipe
-/// close-on-exec as it is made, and what the standard library makes is not
-/// made under [`SPAWNING`]: a start between the two steps would hand the
-/// child a listener or a connection for its whole life, and the other side
-/// would not see it end.
+/// close-on-exec as it is made: a start between the two steps would hand
+/// the child a listener or a connection for its whole life, and the other
+/// side would not see it end. Elsewhere each is made close-on-exec in one
+/// step.
 #[cfg(target_os = "macos")]
 fn only_its_streams() -> std::io::Result<()> {
     close_on_exec(&mut [UNLISTED; 1024]);
@@ -304,13 +302,6 @@ fn close_on_exec(list: &mut [libc::proc_fdinfo]) {
     }
 }
 
-/// A connected pair no child gets by accident.
-pub fn pair() -> std::io::Result<(UnixStream, UnixStream)> {
-    let _alone = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
-
-    UnixStream::pair()
-}
-
 /// Runs `command` in its own process group, with `stdin` if given, else an
 /// empty one, and copies at most `limit` bytes of its text (see `Streams`)
 /// to `sink`, keeping the first quarter of `keep` and the last of the rest.
@@ -326,7 +317,7 @@ pub fn supervise(
     clock: &Clock,
 ) -> Result<Run> {
     cancel::check(flag)?;
-    let (input, output) = pair()?;
+    let (input, output) = UnixStream::pair()?;
     input.set_nonblocking(true)?;
     let mut capture = Capture {
         text: Stream::new(input, sink, Output::new(limit, keep), "OutputLimit"),
@@ -347,7 +338,7 @@ pub fn supervise(
             command.stdout(Stdio::null());
         }
         Streams::Separate(sink, most, dropped) => {
-            let (input, stderr) = pair()?;
+            let (input, stderr) = UnixStream::pair()?;
             input.set_nonblocking(true)?;
             command.stdout(Stdio::from(OwnedFd::from(output)));
             command.stderr(Stdio::from(OwnedFd::from(stderr)));
@@ -356,7 +347,7 @@ pub fn supervise(
             capture.file = Some(stream);
         }
         Streams::Apart(file, most) => {
-            let (input, stdout) = pair()?;
+            let (input, stdout) = UnixStream::pair()?;
             input.set_nonblocking(true)?;
             command.stderr(Stdio::from(OwnedFd::from(output)));
             command.stdout(Stdio::from(OwnedFd::from(stdout)));

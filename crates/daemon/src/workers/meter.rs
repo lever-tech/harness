@@ -424,7 +424,7 @@ fn run_command(
     let Ok(payload) = serde_json::to_vec(data) else {
         return "[meter failed: encode]".into();
     };
-    let stdin = match executor::pair() {
+    let stdin = match std::os::unix::net::UnixStream::pair() {
         Ok((rx, mut tx)) => {
             // Nothing reads the pair until the program runs, so the payload
             // goes in whole or the meter fails: a write that waited for room

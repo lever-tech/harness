@@ -96,7 +96,7 @@ pub fn through(command: &str, attended: bool, client: Option<String>) -> Result<
         Some(client) => client,
         None => identity()?,
     };
-    let (near, far) = lh_host::executor::pair()?;
+    let (near, far) = UnixStream::pair()?;
 
     let mut shell = Command::new("/bin/sh");
     shell.arg("-c").arg(command);

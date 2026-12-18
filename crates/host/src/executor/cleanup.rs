@@ -165,7 +165,7 @@ fn exit_watch_pidfd(pid: libc::pid_t) -> ExitWatch {
 /// without reaping it, then closes its end of a socket pair.
 #[cfg(target_os = "linux")]
 fn exit_watch_thread(pid: libc::pid_t) -> ExitWatch {
-    let Ok((exit, signal)) = pair() else {
+    let Ok((exit, signal)) = UnixStream::pair() else {
         return ExitWatch::Unavailable;
     };
     let waiter = move || {

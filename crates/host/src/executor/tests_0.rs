@@ -200,8 +200,8 @@ fn a_command_goes_where_the_launcher_takes_it_and_stdin_is_no_pipe() {
 /// open one, or on its 5 ms tick, instead of spinning.
 #[test]
 fn an_ended_pipe_is_neither_moved_nor_waited_on() {
-    let (open, _writer) = pair().unwrap();
-    let (ended, closed) = pair().unwrap();
+    let (open, _writer) = UnixStream::pair().unwrap();
+    let (ended, closed) = UnixStream::pair().unwrap();
     // Shut down, not dropped: a child another test forks meanwhile may
     // inherit the descriptor, but never the socket's ended state.
     closed.shutdown(std::net::Shutdown::Write).unwrap();
@@ -502,14 +502,14 @@ fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
             clock: clock.clone(),
         };
         let mut unused = Vec::new();
-        let (input, output) = pair().unwrap();
+        let (input, output) = UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
         let mut copy = output.try_clone().unwrap();
         drop(output);
         copy.write_all(b"before").unwrap();
 
         let stream = Stream::new(input, &mut sink, Output::new(64, 64), "OutputLimit");
-        let (closed, other) = pair().unwrap();
+        let (closed, other) = UnixStream::pair().unwrap();
         closed.set_nonblocking(true).unwrap();
         drop(other);
         let mut capture = if separate {
@@ -557,7 +557,7 @@ fn a_failed_starts_descriptor_copy_does_not_escape() {
             bytes: Vec::new(),
             clock: clock.clone(),
         };
-        let (input, output) = pair().unwrap();
+        let (input, output) = UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
         let mut copy = output.try_clone().unwrap();
         drop(output);
@@ -586,7 +586,7 @@ fn a_failed_starts_descriptor_copy_does_not_escape() {
 #[test]
 #[cfg(target_os = "macos")]
 fn a_child_has_no_descriptor_it_was_not_given() {
-    let (mut input, output) = pair().unwrap();
+    let (mut input, output) = UnixStream::pair().unwrap();
     input.set_nonblocking(true).unwrap();
     // SAFETY: clears the flags of a descriptor this test holds open.
     assert_eq!(unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFD, 0) }, 0);
@@ -611,7 +611,7 @@ fn descriptors_a_full_list_left_out_are_marked_too() {
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) }
     };
     for room in [1, 1024] {
-        let (_input, output) = pair().unwrap();
+        let (_input, output) = UnixStream::pair().unwrap();
         // SAFETY: as above.
         assert_eq!(unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFD, 0) }, 0);
 
@@ -663,7 +663,7 @@ fn a_pair_made_beside_spawns_is_in_no_child() {
         // a start still holds is let go at its exec. So the pair is looked
         // at again, within the bound a start has to reach exec.
         let leaked = (0..400).any(|_| {
-            let (mut input, output) = pair().unwrap();
+            let (mut input, output) = UnixStream::pair().unwrap();
             input.set_nonblocking(true).unwrap();
             drop(output);
 
@@ -703,7 +703,7 @@ fn fast_exit_child_esrch_and_live_exit_wake_without_waiting_for_deadline() {
         "already-exited child must hit ESRCH -> ExitWatch::Exited on macOS"
     );
 
-    let (open, _writer) = pair().unwrap();
+    let (open, _writer) = UnixStream::pair().unwrap();
     open.set_nonblocking(true).unwrap();
     let mut sink = Vec::new();
     let mut capture = Capture {
@@ -724,7 +724,7 @@ fn fast_exit_child_esrch_and_live_exit_wake_without_waiting_for_deadline() {
     // 2. Live child: `ExitWatch::Fd` attaches while running and wakes `watch`
     // immediately when the child exits, even while stdout stays open and the
     // deadline is 60s away.
-    let (stdin_read, stdin_write) = pair().unwrap();
+    let (stdin_read, stdin_write) = UnixStream::pair().unwrap();
     let mut live = Command::new("/bin/sh");
     live.args(["-c", "read _"])
         .stdin(Stdio::from(OwnedFd::from(stdin_read)))
@@ -739,7 +739,7 @@ fn fast_exit_child_esrch_and_live_exit_wake_without_waiting_for_deadline() {
         "live child should attach an OS exit fd"
     );
 
-    let (open, _writer) = pair().unwrap();
+    let (open, _writer) = UnixStream::pair().unwrap();
     open.set_nonblocking(true).unwrap();
     let mut sink = Vec::new();
     let mut capture = Capture {
@@ -772,7 +772,7 @@ fn fast_exit_child_esrch_and_live_exit_wake_without_waiting_for_deadline() {
 fn capture_poll_uses_deadline_on_real_clock_short_slice_on_test_clock_and_wakes_on_cancel() {
     use std::sync::atomic::Ordering;
 
-    let (open, _writer) = pair().unwrap();
+    let (open, _writer) = UnixStream::pair().unwrap();
     open.set_nonblocking(true).unwrap();
     let mut sink = Vec::new();
 
@@ -870,7 +870,7 @@ fn capture_poll_uses_deadline_on_real_clock_short_slice_on_test_clock_and_wakes_
 
 #[test]
 fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
-    let (open, _writer) = pair().unwrap();
+    let (open, _writer) = UnixStream::pair().unwrap();
     open.set_nonblocking(true).unwrap();
 
     // Sub-millisecond remaining rounds up to 1ms instead of spinning at 0ms.
@@ -969,7 +969,7 @@ fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
         Some(TICK.as_millis() as libc::c_int)
     );
 
-    let (ready_exit, closed_peer) = pair().unwrap();
+    let (ready_exit, closed_peer) = UnixStream::pair().unwrap();
     drop(closed_peer);
     let mut sink = Vec::new();
     let mut fired_capture = Capture {
