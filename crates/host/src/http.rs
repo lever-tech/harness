@@ -201,7 +201,23 @@ impl Client {
 
     /// Sends one POST and waits for the response head. Callers act on the
     /// status; `body` reads only a 200.
+    ///
+    /// It goes once: a server that took it may have done its work, and no
+    /// failure after it left says which. A request whose repeat does no
+    /// more than cost again is [`Client::post_repeatable`]'s.
     pub fn post<'a>(
+        &'a self,
+        url: &str,
+        options: Request<'_>,
+        flag: &'a Flag,
+    ) -> Result<Response<'a>> {
+        self.connect(url, options, flag)?.send()
+    }
+    /// As [`Client::post`], for a request that may go twice, as one for a
+    /// completion may: sent again, it is answered again and nothing else is
+    /// different. A reused connection that failed it is tried once more on a
+    /// new one.
+    pub fn post_repeatable<'a>(
         &'a self,
         url: &str,
         options: Request<'_>,
@@ -228,9 +244,11 @@ impl Client {
         self.exchange("GET", url, &options, (flag, None))
     }
 
-    /// Sends one exchange, recovering once on a fresh connection if a reused
-    /// keep-alive socket was closed by the peer between pool check and response
-    /// head (RFC 9112 §9.8).
+    /// Sends one exchange that may go twice, recovering once on a fresh
+    /// connection if a reused keep-alive socket was closed by the peer between
+    /// pool check and response head (RFC 9112 §9.8). Whether the peer read the
+    /// request first is not known here, so only a request a repeat cannot
+    /// harm comes this way (RFC 9110 §9.2.2).
     fn exchange<'a>(
         &'a self,
         method: &str,

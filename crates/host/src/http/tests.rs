@@ -256,6 +256,68 @@ fn a_connection_the_server_closed_is_replaced_before_any_byte_is_sent() {
     assert_eq!(again, Some(io::ErrorKind::WouldBlock), "a third connection");
 }
 
+/// A POST whose work a repeat may do twice goes once: a reused connection
+/// the server closed after it read the request fails the request, and no
+/// second connection carries it again.
+#[test]
+fn a_post_that_left_on_a_reused_connection_is_not_sent_again() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let (listener, url) = listen("127.0.0.1");
+    let over = Arc::new(AtomicBool::new(false));
+    let server = thread::spawn({
+        let over = over.clone();
+        move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+            read_request(&mut first);
+            first.write_all(KEPT).unwrap();
+            // The server has the whole request, and what it did with it
+            // nobody here can tell.
+            let taken = read_request(&mut first);
+            drop(first);
+
+            // A second connection is answered, so the request that went
+            // again shows as one that did not fail.
+            listener.set_nonblocking(true).unwrap();
+            let mut again = None;
+            lh_testkit::until(|| {
+                again = listener.accept().ok();
+                again.is_some() || over.load(Ordering::Acquire)
+            });
+            if let Some((mut second, _)) = again {
+                second.set_nonblocking(false).unwrap();
+                second.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+                read_request(&mut second);
+                second.write_all(KEPT).unwrap();
+                return (taken.body, true);
+            }
+            (taken.body, false)
+        }
+    });
+    let (client, flag) = (client(), Flag::new(false));
+    let post = |body: &'static [u8]| {
+        client.post(
+            &url,
+            Request {
+                body,
+                ..timed(3000)
+            },
+            &flag,
+        )
+    };
+    assert_eq!(post(b"one").unwrap().body().unwrap(), b"ok");
+    let unanswered = post(b"two").map(|_| ());
+    over.store(true, Ordering::Release);
+
+    let (taken, again) = server.join().unwrap();
+    assert_eq!(taken, b"two");
+    assert!(!again, "it went again");
+    assert_eq!(unanswered.unwrap_err().name(), Error::TRANSPORT_FAILED);
+}
+
+/// A request that may go twice does, once, when the reused connection it
+/// left on gave no answer.
 #[test]
 fn a_reused_connection_dropped_on_send_recovers_once_on_a_fresh_connection() {
     let (listener, url) = listen("127.0.0.1");
@@ -287,7 +349,7 @@ fn a_reused_connection_dropped_on_send_recovers_once_on_a_fresh_connection() {
     });
     let (client, flag) = (client(), Flag::new(false));
     let post = |body: &'static [u8]| {
-        client.post(
+        client.post_repeatable(
             &url,
             Request {
                 body,

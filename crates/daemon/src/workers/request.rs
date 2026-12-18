@@ -206,7 +206,9 @@ fn perform(
     super::limits::start(settings, &request.frame.endpoint, back);
     let client = settings.client()?;
     let started = settings.clock.moment();
-    let response = client.post(
+    // A completion asked for twice is answered twice and nothing else: the
+    // request may go again on a new connection.
+    let response = client.post_repeatable(
         &request.frame.endpoint,
         http_request(&encoded.bytes, &headers),
         flag,
