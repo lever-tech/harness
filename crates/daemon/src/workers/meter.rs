@@ -426,7 +426,13 @@ fn run_command(
     };
     let stdin = match executor::pair() {
         Ok((rx, mut tx)) => {
-            if tx.write_all(&payload).is_err() {
+            // Nothing reads the pair until the program runs, so the payload
+            // goes in whole or the meter fails: a write that waited for room
+            // would wait for ever.
+            let written = tx
+                .set_nonblocking(true)
+                .and_then(|()| tx.write_all(&payload));
+            if written.is_err() {
                 return "[meter failed: stdin]".into();
             }
             drop(tx);
@@ -668,5 +674,25 @@ mod tests {
             &flag,
         );
         assert_eq!(failed, "[meter failed: exit 7]");
+    }
+    /// A payload a pair cannot hold is a meter that failed, and says so: no
+    /// program reads the pair yet, so a write that waited would wait for ever.
+    #[test]
+    fn a_payload_no_pair_holds_fails_the_meter_and_waits_for_nothing() {
+        let clock = lh_host::clock::Clock::default();
+        let limits = "x".repeat(4 * 1024 * 1024);
+        let data = said(&limits, "$0.01");
+        let spec = MeterSpec {
+            template: None,
+            command: Some(
+                Argv::try_from(vec!["/bin/sh".into(), "-c".into(), "cat".into()]).unwrap(),
+            ),
+            timeout_s: Int(2),
+            max_bytes: Int(512),
+        };
+
+        let rendered = render(&spec, &[], &clock, &data, None, &Flag::new(false));
+
+        assert_eq!(rendered, "[meter failed: stdin]");
     }
 }
