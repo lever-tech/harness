@@ -164,10 +164,13 @@ impl Keys {
         let slot = {
             let mut slots = lock(&self.0);
             // What went stale goes, so commands a config no longer names
-            // are not kept; a slot in use stays.
-            slots.retain(|_, slot| match slot.try_lock() {
-                Ok(held) => held.as_ref().is_some_and(fresh),
-                Err(_) => true,
+            // are not kept; a slot in use stays. In use is held by a request,
+            // locked yet or not: every hold is taken under this lock, so a
+            // count of one here is a slot nobody else can reach, and one
+            // dropped between a request taking it and locking it would leave
+            // that request and the next to each run the command.
+            slots.retain(|_, slot| {
+                Arc::strong_count(slot) > 1 || lock(slot).as_ref().is_some_and(fresh)
             });
             slots.entry(name(cfg, command)).or_default().clone()
         };
@@ -379,22 +382,30 @@ mod tests {
             eprintln!("skipping: /bin/sh is not available");
             return;
         }
-        let tmp = tempdir();
-        let cfg = counting(tmp.path(), None);
-        let command = cfg.profile.api_key_command.clone().unwrap();
-        let (flag, clock) = (Flag::new(false), Clock::test(None));
-        let keys = Keys::new();
+        // A slot dropped between one request taking it and locking it gave
+        // two runs within five rounds each time it was tried: one round may
+        // miss it, and these leave little room to.
+        for round in 0..32 {
+            let tmp = tempdir();
+            let cfg = counting(tmp.path(), None);
+            let command = cfg.profile.api_key_command.clone().unwrap();
+            let (flag, clock) = (Flag::new(false), Clock::test(None));
+            let keys = Keys::new();
 
-        let got: Vec<String> = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| keys.key(&cfg, &command, &flag, &clock).unwrap()))
-                .collect();
-            threads.into_iter().map(|t| t.join().unwrap()).collect()
-        });
+            let got: Vec<String> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| keys.key(&cfg, &command, &flag, &clock).unwrap()))
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
 
-        assert!(got.iter().all(|key| key == "key-0"), "{got:?}");
-        let runs = std::fs::read_to_string(tmp.path().join("runs")).unwrap();
-        assert_eq!(runs.trim(), "1", "one run for all eight");
+            assert!(
+                got.iter().all(|key| key == "key-0"),
+                "round {round}: {got:?}"
+            );
+            let runs = std::fs::read_to_string(tmp.path().join("runs")).unwrap();
+            assert_eq!(runs.trim(), "1", "round {round}: one run for all eight");
+        }
     }
 
     #[test]
