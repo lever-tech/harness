@@ -902,9 +902,9 @@ pub struct Glance {
     pub home: Option<PathBuf>,
     /// What the grant holds that a conversation may be without, by the
     /// tool it is of: the servers of `mcp`, the profiles of `agent`.
-    pub held: BTreeMap<String, Vec<String>>,
+    pub held: BTreeMap<Builtin, Vec<String>>,
     /// Those of them the person turned off for this conversation.
-    pub off: BTreeMap<String, BTreeSet<String>>,
+    pub off: BTreeMap<Builtin, BTreeSet<String>>,
     /// Prompts no turn has taken yet.
     pub queue: Vec<Accepted>,
     pub turns: u64,
@@ -966,7 +966,7 @@ impl Glance {
                     let held = grant.held(tool);
                     let held = held.into_iter().map(str::to_owned).collect();
 
-                    self.held.insert(tool.name().to_owned(), held);
+                    self.held.insert(tool, held);
                 }
             }
 

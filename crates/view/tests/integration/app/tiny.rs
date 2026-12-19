@@ -4,7 +4,7 @@ use super::sessions::{brief, known};
 use super::*;
 use crate::common::{call, started, user};
 use lh_core::time::Wall;
-use lh_core::{model::CacheTtl, usage::UsageTotal};
+use lh_core::{model::CacheTtl, tool::Builtin, usage::UsageTotal};
 use lh_front::{border::Part, keys::MouseKind, width::columns};
 use lh_session::protocol::CacheOutcome;
 use serde_json::json;
@@ -118,7 +118,7 @@ fn the_banner_aligns_three_lines_with_the_mark_and_clips_on_narrow_screens() {
         model: "m".into(),
         shells: vec![primary, db],
         held: [(
-            "mcp".to_owned(),
+            Builtin::Mcp,
             names(&[
                 "airtable",
                 "calendars",
@@ -377,8 +377,8 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
         profile: "p".into(),
         model: "m".into(),
         held: [
-            ("mcp".to_owned(), names(&["github"])),
-            ("agent".to_owned(), names(&["lead"])),
+            (Builtin::Mcp, names(&["github"])),
+            (Builtin::Agent, names(&["lead"])),
         ]
         .into(),
         ..Glance::default()

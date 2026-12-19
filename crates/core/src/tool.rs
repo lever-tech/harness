@@ -8,11 +8,14 @@ use std::time::Duration;
 
 /// The tools lh has under any profile, beside the profile's shells: a tool
 /// of any other name is a shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+///
+/// They are in the order of their names, which is the order a map keyed by
+/// them is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Builtin {
-    Mcp,
     Agent,
+    Mcp,
 }
 impl Builtin {
     pub const ALL: [Self; 2] = [Self::Mcp, Self::Agent];

@@ -371,7 +371,7 @@ impl Coordinator {
                     (format!("max · {max}"), "max".to_owned()),
                 ];
                 let mirror = self.current_mirror();
-                if let Some(held) = glance.held.get(Builtin::Agent.name()) {
+                if let Some(held) = glance.held.get(&Builtin::Agent) {
                     for name in held {
                         let (_, now) = lh_view::switch_state(mirror, Builtin::Agent, name);
                         choices.push((format!("{name} · {now}"), format!("toggle {name}")));
@@ -496,7 +496,7 @@ impl Coordinator {
                 let mirror = self.current_mirror();
                 let held = glance
                     .held
-                    .get(tool.name())
+                    .get(&tool)
                     .into_iter()
                     .flatten()
                     .map(|name| {

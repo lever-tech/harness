@@ -12,7 +12,7 @@ use crate::{
     reveal::Reveal,
     withdrawn_own,
 };
-use lh_core::{argv::Shell, media::Media};
+use lh_core::{argv::Shell, media::Media, tool::Builtin};
 use lh_front::Line;
 use lh_session::{
     client::{EventOutcome, Mirror, PageOutcome, WantStep, encoded_bytes},
@@ -727,16 +727,16 @@ impl View {
 }
 
 /// What is off, by the tool it is of.
-type Off = BTreeMap<String, BTreeSet<String>>;
+type Off = BTreeMap<Builtin, BTreeSet<String>>;
 
 /// What the person turned off or on, between what `was` off and what is
 /// `now`.
 fn turned(was: &Off, now: &Off) -> Option<String> {
-    let pairs = |off: &Off| -> BTreeSet<(String, String)> {
+    let pairs = |off: &Off| -> BTreeSet<(&'static str, String)> {
         let pairs = off.iter().flat_map(|(tool, names)| {
             let named = names.iter();
 
-            named.map(move |name| (tool.clone(), name.clone()))
+            named.map(move |name| (tool.name(), name.clone()))
         });
 
         pairs.collect()

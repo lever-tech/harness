@@ -2788,8 +2788,8 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
         ..Glance::default()
     };
     glance.queue.push(accepted(CLIENT, 7, "queued"));
-    glance.held.insert("mcp".into(), vec!["slack".into()]);
-    glance.off.insert("mcp".into(), ["slack".to_owned()].into());
+    glance.held.insert(Builtin::Mcp, vec!["slack".into()]);
+    glance.off.insert(Builtin::Mcp, ["slack".to_owned()].into());
     reach_head(&mut page, glance, None);
     page.down(&record(0, started(1)));
     page.down(&record(1, told("first prompt")));
@@ -2917,8 +2917,8 @@ fn a_command_that_needs_something_asks_for_it() {
     };
     let held = (0..300).map(|at| format!("s{at}"));
     let held = ["slack".to_owned()].into_iter().chain(held);
-    glance.held.insert("mcp".into(), held.collect());
-    glance.off.insert("mcp".into(), ["slack".to_owned()].into());
+    glance.held.insert(Builtin::Mcp, held.collect());
+    glance.off.insert(Builtin::Mcp, ["slack".to_owned()].into());
     let prompt = record_of(json!({
         "type": "message",
         "message": {"role": "user", "content": "first prompt\nand more"},
@@ -3770,8 +3770,8 @@ fn web_switch_commands_reflect_and_revert_staged_mid_turn_switches() {
     let mut glance = Glance::default();
     glance
         .held
-        .insert("mcp".into(), vec!["jira".into(), "slack".into()]);
-    glance.off.insert("mcp".into(), ["slack".to_owned()].into());
+        .insert(Builtin::Mcp, vec!["jira".into(), "slack".into()]);
+    glance.off.insert(Builtin::Mcp, ["slack".to_owned()].into());
 
     // Stage mid-turn switches: `jira` off, `slack` on.
     let runtime = Runtime {
@@ -3848,7 +3848,7 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
         effort: Some(Effort::High),
         ..Glance::default()
     };
-    glance.held.insert("mcp".into(), vec!["slack".into()]);
+    glance.held.insert(Builtin::Mcp, vec!["slack".into()]);
 
     // Stage profile + effort mid-turn without other pending settings.
     let headed = page.down(&event(

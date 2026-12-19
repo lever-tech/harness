@@ -710,7 +710,7 @@ impl App {
             .mirror
             .glance
             .held
-            .get(tool.name())
+            .get(&tool)
             .filter(|held| !held.is_empty())?;
 
         let items = held.iter().map(|name| {

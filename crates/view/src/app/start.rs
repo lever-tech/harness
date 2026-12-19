@@ -145,7 +145,7 @@ fn shells(glance: &Glance, width: usize) -> String {
 /// `width` with `[N more]` when servers overflow, and says `no mcp` where it
 /// holds none.
 fn mcp(glance: &Glance, width: usize) -> String {
-    const MCP: &str = Builtin::Mcp.name();
+    const MCP: &Builtin = &Builtin::Mcp;
     let held = glance.held.get(MCP).map(Vec::as_slice).unwrap_or_default();
 
     if held.is_empty() {

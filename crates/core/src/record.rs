@@ -134,7 +134,7 @@ pub struct Settings {
     /// a child may run with under `agent`. The grant is as it was, and so
     /// is every other session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub off: BTreeMap<String, BTreeSet<String>>,
+    pub off: BTreeMap<Builtin, BTreeSet<String>>,
     /// One-line descriptions of agent profiles this session may start, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_descriptions: BTreeMap<String, String>,
@@ -167,10 +167,8 @@ pub struct Switch {
 impl Settings {
     pub fn valid(&self) -> bool {
         let applies = self.shells.as_deref().is_none_or(argv::kept);
-        let switched = |(tool, names): (&String, &BTreeSet<String>)| {
-            let named = names.iter().all(|name| text::valid_label(name));
-
-            Builtin::named(tool).is_some() && named && !names.is_empty()
+        let switched = |names: &BTreeSet<String>| {
+            !names.is_empty() && names.iter().all(|name| text::valid_label(name))
         };
 
         let described = |(name, desc): (&String, &String)| {
@@ -185,7 +183,7 @@ impl Settings {
         applies
             && self.name.as_deref().is_none_or(text::valid_label)
             && text::valid_label(&self.profile)
-            && self.off.iter().all(switched)
+            && self.off.values().all(switched)
             && self.agent_descriptions.len() <= AGENT_DESCRIPTIONS_LIMIT
             && description_bytes <= AGENT_DESCRIPTIONS_BYTES_LIMIT
             && self.agent_descriptions.iter().all(described)
@@ -200,7 +198,7 @@ impl Settings {
 
     /// Whether the person turned `name` of `tool` off.
     pub fn off(&self, tool: Builtin, name: &str) -> bool {
-        (self.off.get(tool.name())).is_some_and(|off| off.contains(name))
+        (self.off.get(&tool)).is_some_and(|off| off.contains(name))
     }
 
     /// Turns one thing on or off. Nothing is kept of a tool all of which
@@ -208,10 +206,8 @@ impl Settings {
     pub fn switch(&mut self, switch: &Switch) {
         let Switch { tool, name, on } = switch;
 
-        let tool = tool.name();
-
         if !on {
-            let off = self.off.entry(tool.to_owned()).or_default();
+            let off = self.off.entry(*tool).or_default();
 
             off.insert(name.clone());
         } else if let Some(off) = self.off.get_mut(tool) {
@@ -549,14 +545,21 @@ mod tests {
 
     #[test]
     fn settings_turn_off_only_what_is_of_mcp_or_agent() {
-        let settings = |tool: &str| -> Settings {
+        let settings = |tool: &str| {
             let line = json!({"profile": "lead", "effort": null, "off": {tool: ["jira"]}});
 
-            serde_json::from_value(line).unwrap()
+            serde_json::from_value::<Settings>(line)
         };
 
-        assert!(settings("mcp").valid() && settings("agent").valid());
-        assert!(!settings("shell").valid());
+        assert!(settings("mcp").unwrap().valid() && settings("agent").unwrap().valid());
+        assert!(settings("shell").is_err());
+
+        // The tools are written in the order of their names, whichever was
+        // turned off first.
+        let mut both = settings("mcp").unwrap();
+        both.off.insert(Builtin::Agent, ["dev".to_owned()].into());
+        let written = serde_json::to_string(&both.off).unwrap();
+        assert_eq!(written, r#"{"agent":["dev"],"mcp":["jira"]}"#);
     }
 
     #[test]

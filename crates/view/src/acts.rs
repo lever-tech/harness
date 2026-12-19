@@ -24,7 +24,7 @@ pub struct Facts {
     /// Those of them whose record takes a target, where stated.
     pub moving: Option<Vec<String>>,
     /// What the grant holds of each tool, by its name.
-    pub held: Option<BTreeMap<String, Vec<String>>>,
+    pub held: Option<BTreeMap<Builtin, Vec<String>>>,
     /// Prompts no turn has taken yet.
     pub queue: Option<usize>,
     /// Whether the owner would take a compaction now.
@@ -130,7 +130,7 @@ impl Facts {
             Action::Switch(tool @ Builtin::Mcp) => self
                 .held
                 .as_ref()
-                .is_none_or(|held| (held.get(tool.name())).is_some_and(|names| !names.is_empty())),
+                .is_none_or(|held| (held.get(&tool)).is_some_and(|names| !names.is_empty())),
             Action::Withdraw => self.queue.is_none_or(|queue| queue > 0),
             Action::Compact => self.can_compact.unwrap_or(true),
             Action::Warm => self.can_warm.unwrap_or(true),
@@ -247,7 +247,7 @@ mod tests {
         assert!(acts(agent, &facts), "sub-agent settings always act");
 
         let mut held = BTreeMap::new();
-        held.insert("agent".to_owned(), vec!["review".to_owned()]);
+        held.insert(Builtin::Agent, vec!["review".to_owned()]);
         facts.held = Some(held);
         assert!(acts(agent, &facts));
         assert!(!acts(mcp, &facts), "the other tool holds nothing");

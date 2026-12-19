@@ -942,11 +942,11 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
         profile: "p".into(),
         model: "m".into(),
         held: [
-            ("mcp".to_owned(), names(["github", "slack"]).to_vec()),
-            ("agent".to_owned(), Vec::new()),
+            (Builtin::Mcp, names(["github", "slack"]).to_vec()),
+            (Builtin::Agent, Vec::new()),
         ]
         .into(),
-        off: [("mcp".to_owned(), ["slack".to_owned()].into())].into(),
+        off: [(Builtin::Mcp, ["slack".to_owned()].into())].into(),
         ..Glance::default()
     };
     // What the session holds is said beside the mark, which stands for a
@@ -1701,10 +1701,10 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
     };
     glance
         .held
-        .insert("mcp".into(), vec!["docs".into(), "db".into()]);
+        .insert(Builtin::Mcp, vec!["docs".into(), "db".into()]);
     glance
         .off
-        .insert("mcp".into(), ["db".into()].into_iter().collect());
+        .insert(Builtin::Mcp, ["db".into()].into_iter().collect());
     let mut old_shell = shell("shell", &["sh", "-c"]);
     old_shell.cwd = Some("/old".into());
     let mut new_shell = shell("shell", &["sh", "-c"]);
@@ -2227,7 +2227,7 @@ fn border_shows_settings_pending_for_unshown_staged_changes() {
         shells: vec![old_shell],
         ..Glance::default()
     };
-    glance.held.insert("mcp".into(), vec!["docs".into()]);
+    glance.held.insert(Builtin::Mcp, vec!["docs".into()]);
 
     // 1. Staged switch surfaces "settings pending" on the border.
     app.handle(

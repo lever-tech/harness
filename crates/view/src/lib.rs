@@ -355,7 +355,7 @@ pub fn switch_state(mirror: &Mirror, tool: Builtin, name: &str) -> (bool, &'stat
     let committed_on = !mirror
         .glance
         .off
-        .get(tool.name())
+        .get(&tool)
         .is_some_and(|off| off.contains(name));
     let staged = mirror
         .runtime
@@ -402,7 +402,7 @@ pub fn has_unshown_pending_settings(
     let switches_staged = pending.switches.iter().any(|sw| {
         let committed_on = !glance
             .off
-            .get(sw.tool.name())
+            .get(&sw.tool)
             .is_some_and(|off| off.contains(&sw.name));
         let (effective_on, _) = switch_state(mirror, sw.tool, &sw.name);
         effective_on != committed_on

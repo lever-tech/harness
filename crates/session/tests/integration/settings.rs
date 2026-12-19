@@ -1227,12 +1227,12 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
     let grant = state.grant().unwrap();
     assert!(grant.shows("slack", None) && grant.starts("ops"));
     assert!(state.has(Builtin::Mcp).unwrap().is_empty());
-    assert_eq!(settings(&session).off["agent"].len(), 1);
+    assert_eq!(settings(&session).off[&Builtin::Agent].len(), 1);
 
     // On again, it is said once, and nothing is kept of a tool all on.
     change(&mut session, switched(Builtin::Mcp, "jira", true));
     change(&mut session, switched(Builtin::Mcp, "slack", true));
-    assert!(!settings(&session).off.contains_key("mcp"));
+    assert!(!settings(&session).off.contains_key(&Builtin::Mcp));
     session.prompt("second");
     session.reply(answer("done"));
 
@@ -1251,8 +1251,8 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
     assert_eq!(replayed.has(Builtin::Agent).unwrap(), ["dev"]);
     assert_eq!(replayed.note(), None);
     assert_eq!(replayed.glance().off, settings(&session).off);
-    assert_eq!(replayed.glance().held["mcp"], ["jira", "slack"]);
-    assert_eq!(replayed.glance().held["agent"], ["dev", "ops"]);
+    assert_eq!(replayed.glance().held[&Builtin::Mcp], ["jira", "slack"]);
+    assert_eq!(replayed.glance().held[&Builtin::Agent], ["dev", "ops"]);
 }
 
 #[test]
