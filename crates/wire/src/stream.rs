@@ -6,7 +6,7 @@ use crate::{
     error::{Error, Fact, Result},
     event::Event,
     json,
-    time::Moment,
+    time::{Moment, Stretch},
     usage::Usage,
 };
 use std::{
@@ -36,8 +36,8 @@ pub struct Exchange {
     /// How long the provider asked to wait, after a 429 or 5xx.
     pub retry_after: Option<Duration>,
     pub bytes: usize,
-    pub output_ms: Option<[u64; 2]>,
-    pub answer_ms: Option<[u64; 2]>,
+    pub output_ms: Option<Stretch>,
+    pub answer_ms: Option<Stretch>,
     /// The field a server streamed the reasoning text in, where the wire keeps
     /// that name: what the text must go back under.
     pub reasoning_field: Option<ReasoningField>,
@@ -209,7 +209,7 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
     let usage = accounted.then(|| decoder.usage().ok().flatten()).flatten();
     let (text, thought) = decoder.shown();
     let ms = |span: Option<(Moment, Moment)>| {
-        span.map(|(first, last)| [first.since(started), last.since(started)])
+        span.map(|(first, last)| Stretch::at(first.since(started)).through(last.since(started)))
     };
     Exchange {
         result,

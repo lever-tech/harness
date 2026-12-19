@@ -5,6 +5,7 @@
 use lh_core::{
     model::{CacheTtl, Wire},
     record::{Attempt, Frame, Purpose},
+    time::Stretch,
     usage::Usage,
 };
 use lh_session::record::{Header, Record, VERSION};
@@ -65,8 +66,8 @@ fn attempt(prompt: u64, completion: u64, cost: Option<f64>, estimate: Option<f64
         bytes: 0,
         ms: 1_000,
         retry_ms: None,
-        output_ms: Some([200, 900]),
-        answer_ms: Some([300, 900]),
+        output_ms: Some(Stretch::at(200).through(900)),
+        answer_ms: Some(Stretch::at(300).through(900)),
         usage: Some(Usage {
             prompt_tokens: prompt,
             completion_tokens: completion,

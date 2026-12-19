@@ -43,6 +43,63 @@ impl Wall {
     }
 }
 
+/// When something first and last happened, in milliseconds since a start its
+/// holder names: an attempt's output, since the attempt began. The first is
+/// never after the last, as made and as read, so what lies between them is
+/// a subtraction nobody guards. It is `[first, last]` on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "[u64; 2]", into = "[u64; 2]")]
+pub struct Stretch {
+    first: u64,
+    last: u64,
+}
+impl Stretch {
+    /// It happened once, at `ms`.
+    pub const fn at(ms: u64) -> Self {
+        Self {
+            first: ms,
+            last: ms,
+        }
+    }
+    /// It also happened at `ms`: the first of them if that is earlier, the
+    /// last if later.
+    pub fn through(self, ms: u64) -> Self {
+        Self {
+            first: self.first.min(ms),
+            last: self.last.max(ms),
+        }
+    }
+    /// It happened at `ms`: for the first time where `stretch` is none.
+    pub fn mark(stretch: &mut Option<Self>, ms: u64) {
+        *stretch = Some(stretch.map_or(Self::at(ms), |stretch| stretch.through(ms)));
+    }
+    pub const fn first(self) -> u64 {
+        self.first
+    }
+    pub const fn last(self) -> u64 {
+        self.last
+    }
+    /// The milliseconds from the first to the last.
+    pub const fn ms(self) -> u64 {
+        self.last - self.first
+    }
+}
+impl TryFrom<[u64; 2]> for Stretch {
+    type Error = &'static str;
+
+    fn try_from([first, last]: [u64; 2]) -> Result<Self, Self::Error> {
+        if first > last {
+            return Err("a stretch ends before it begins");
+        }
+        Ok(Self { first, last })
+    }
+}
+impl From<Stretch> for [u64; 2] {
+    fn from(stretch: Stretch) -> Self {
+        [stretch.first, stretch.last]
+    }
+}
+
 /// A length of time in the two largest units it fills, as one line reads it:
 /// `11m 09s`, `3h 07m`, `2d 05h`. The smaller unit always takes two digits, so
 /// a value growing inside its larger unit keeps the columns it had — `2d 03h`
@@ -88,6 +145,37 @@ mod tests {
             Wall::from_millis(1_700_000_000_000)
         );
         assert_eq!(Wall::default(), Wall::from_millis(0));
+    }
+
+    #[test]
+    fn a_stretch_never_ends_before_it_begins() {
+        let mut stretch = None;
+        Stretch::mark(&mut stretch, 300);
+        assert_eq!(stretch, Some(Stretch::at(300)));
+        Stretch::mark(&mut stretch, 900);
+        // A clock read out of order widens it, and never turns it round.
+        Stretch::mark(&mut stretch, 200);
+        let stretch = stretch.unwrap();
+        assert_eq!(
+            (stretch.first(), stretch.last(), stretch.ms()),
+            (200, 900, 700)
+        );
+
+        // It is its two numbers on the wire, and one that ends before it
+        // begins is not read.
+        assert_eq!(serde_json::to_string(&stretch).unwrap(), "[200,900]");
+        assert_eq!(
+            serde_json::from_str::<Stretch>("[200,900]").unwrap(),
+            stretch
+        );
+        assert_eq!(
+            serde_json::from_str::<Stretch>("[7,7]").unwrap(),
+            Stretch::at(7)
+        );
+        let reversed = serde_json::from_str::<Stretch>("[900,200]").unwrap_err();
+        assert!(reversed.to_string().contains("ends before it begins"));
+        assert!(serde_json::from_str::<Stretch>("[1]").is_err());
+        assert!(serde_json::from_str::<Stretch>("[1,2,3]").is_err());
     }
 
     #[test]

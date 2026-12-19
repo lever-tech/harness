@@ -5,6 +5,7 @@ use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
     model::{CacheTtl, Dialect, Wire},
+    time::Stretch,
     usage::{Billing, Cost, Usage, price},
 };
 use lh_host::{
@@ -554,9 +555,9 @@ impl Response<'_, '_> {
     /// Keeps observed timing if the decoder unwinds before returning its evidence.
     fn timing(&mut self, answer: bool) {
         let ms = self.clock.moment().since(self.started);
-        self.shown.output_ms.get_or_insert([ms, ms])[1] = ms;
+        Stretch::mark(&mut self.shown.output_ms, ms);
         if answer {
-            self.shown.answer_ms.get_or_insert([ms, ms])[1] = ms;
+            Stretch::mark(&mut self.shown.answer_ms, ms);
         }
     }
 }

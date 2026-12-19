@@ -9,6 +9,7 @@ use crate::{
     model::{CacheTtl, Dialect, Effort, Wire},
     policy::{Action, Approval},
     text,
+    time::Stretch,
     url::Url,
     usage::{Rate, Speed, Usage, UsageTotal},
 };
@@ -316,8 +317,8 @@ pub struct Attempt {
     pub bytes: usize,
     pub ms: u64,
     pub retry_ms: Option<u64>,
-    pub output_ms: Option<[u64; 2]>,
-    pub answer_ms: Option<[u64; 2]>,
+    pub output_ms: Option<Stretch>,
+    pub answer_ms: Option<Stretch>,
     pub usage: Option<Usage>,
     /// The server's own timing, from llama.cpp.
     pub timings: Option<Speed>,
@@ -357,15 +358,12 @@ impl Attempt {
     /// do. A failed attempt may carry usage: a reply decoded whole and then
     /// refused, or cancelled late, was still billed.
     pub fn valid(&self) -> bool {
-        let span = |span: Option<[u64; 2]>| span.is_none_or(|[first, last]| first <= last);
         let server = |rate: Option<Rate>| rate.is_none_or(|rate| !rate.measured);
         let timings = self
             .timings
             .is_none_or(|t| server(t.encode) && server(t.decode));
         valid_failure(&self.error, &self.detail, &self.at)
             && self.attempt > 0
-            && span(self.output_ms)
-            && span(self.answer_ms)
             && timings
             && [self.cost_usd_estimate, self.cold_usd_estimate]
                 .iter()
@@ -381,7 +379,7 @@ impl Attempt {
     pub(crate) fn speed(&self) -> Speed {
         let server = self.timings.unwrap_or_default();
         let measured = self.usage.and_then(|usage| {
-            let (tokens, [first, last]) = match usage.reasoning_tokens {
+            let (tokens, shown) = match usage.reasoning_tokens {
                 Some(reasoning) => (
                     usage.completion_tokens.saturating_sub(reasoning),
                     self.answer_ms?,
@@ -389,7 +387,7 @@ impl Attempt {
                 None => (usage.completion_tokens, self.output_ms?),
             };
             // The first token arrives as the timing starts.
-            crate::usage::Rate::measured(tokens.saturating_sub(1), last - first)
+            crate::usage::Rate::measured(tokens.saturating_sub(1), shown.ms())
         });
         Speed {
             decode: server.decode.or(measured),
@@ -535,6 +533,25 @@ mod tests {
 
         let legacy_result = json!({"status": "exited", "artifact": "old"});
         assert!(serde_json::from_value::<crate::conversation::ToolResult>(legacy_result).is_err());
+    }
+
+    #[test]
+    fn an_attempt_whose_output_ends_before_it_begins_is_not_read() {
+        let mut attempt = serde_json::to_value(Attempt::default()).unwrap();
+        attempt["output_ms"] = json!([200, 900]);
+        attempt["answer_ms"] = json!([300, 900]);
+        let read: Attempt = serde_json::from_value(attempt.clone()).unwrap();
+        assert_eq!(read.output_ms.map(|shown| shown.ms()), Some(700));
+        assert_eq!(serde_json::to_value(&read).unwrap(), attempt);
+
+        for field in ["output_ms", "answer_ms"] {
+            let mut reversed = attempt.clone();
+            reversed[field] = json!([900, 200]);
+            assert!(
+                serde_json::from_value::<Attempt>(reversed).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

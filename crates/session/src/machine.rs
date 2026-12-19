@@ -42,7 +42,7 @@ use lh_core::{
     policy::{self, Action, Approval},
     record::{Dispatch, Failure, Frame, InputOrigin, Purpose},
     status::{Ledger, Phase, Status, Timing},
-    time::{Moment, Wall},
+    time::{Moment, Stretch, Wall},
     tool::ShellCall,
     usage::Billing,
     usage::Usage,
@@ -252,8 +252,8 @@ pub struct Exchange {
     /// The provider's `Retry-After`.
     pub retry_after_ms: Option<u64>,
     pub bytes: usize,
-    pub output_ms: Option<[u64; 2]>,
-    pub answer_ms: Option<[u64; 2]>,
+    pub output_ms: Option<Stretch>,
+    pub answer_ms: Option<Stretch>,
     pub request_id: Option<String>,
     /// The cost at the profile's rates, when the provider reported none.
     pub cost_usd_estimate: Option<f64>,

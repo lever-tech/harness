@@ -16,6 +16,7 @@ use lh_core::{
     conversation::{Call, Message, Prompt, Role, ToolResult},
     error::Error,
     record::{Attempt, Failure, PolicyRecord, Purpose},
+    time::Stretch,
     usage::UsageTotal,
 };
 use std::{ops::Deref, sync::Arc};
@@ -768,13 +769,10 @@ fn thought_duration(attempt: &Attempt) -> Option<u64> {
         return None;
     }
 
-    let [first, last] = attempt.output_ms?;
-    let end = match attempt.answer_ms {
-        Some([first_answer, _]) => first_answer,
-        None => last,
-    };
+    let output = attempt.output_ms?;
+    let end = attempt.answer_ms.map_or(output.last(), Stretch::first);
 
-    Some(end.saturating_sub(first))
+    Some(end.saturating_sub(output.first()))
 }
 
 pub struct History {
@@ -1111,7 +1109,7 @@ impl History {
         if let Some((turn, _)) = self.turn() {
             turn.usage.count(attempt);
             if attempt.purpose == Purpose::Reply && turn.first_output_ms.is_none() {
-                turn.first_output_ms = attempt.output_ms.map(|[first, _]| first);
+                turn.first_output_ms = attempt.output_ms.map(Stretch::first);
             }
         }
 

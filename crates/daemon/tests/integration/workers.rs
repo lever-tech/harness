@@ -278,7 +278,7 @@ fn mid_stream_silence_obeys_idle_timeout_and_preserves_reasoning() {
             assert_eq!(exchange.status, 200);
             assert_eq!(exchange.reasoning, "plan");
             assert_eq!(reply.message.tool_calls.len(), 1);
-            assert_eq!(exchange.answer_ms.unwrap()[0], (idle - 1) * 1000);
+            assert_eq!(exchange.answer_ms.unwrap().first(), (idle - 1) * 1000);
         } else {
             let step = Duration::from_secs(idle + 1);
             let mut waited = Duration::ZERO;

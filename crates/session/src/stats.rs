@@ -7,6 +7,7 @@ use lh_core::{
     conversation::{Role, Status},
     model::{CacheTtl, Wire},
     record::Purpose,
+    time::Stretch,
     url::Url,
     usage::{Billing, Billings, Price, dollars, price},
 };
@@ -822,8 +823,8 @@ impl<'a> SessionCursor<'a> {
                     return;
                 }
 
-                let ttft_ms = attempt.output_ms.map(|[first, _]| first);
-                let answer_ttft_ms = attempt.answer_ms.map(|[first, _]| first);
+                let ttft_ms = attempt.output_ms.map(Stretch::first);
+                let answer_ttft_ms = attempt.answer_ms.map(Stretch::first);
 
                 let encode_rate = attempt
                     .timings
@@ -834,8 +835,7 @@ impl<'a> SessionCursor<'a> {
                     .and_then(|t| t.decode)
                     .map(|r| (r.tokens, r.ms))
                     .or_else(|| {
-                        let [first, last] = attempt.output_ms?;
-                        let span = last.saturating_sub(first);
+                        let span = attempt.output_ms?.ms();
                         (completion_tokens > 0 && span >= 200).then_some((completion_tokens, span))
                     });
 
@@ -1692,6 +1692,7 @@ mod tests {
     use lh_core::{
         model::Dialect,
         record::{Attempt, Frame, Settings},
+        time::Stretch,
         usage::{Rate, Speed, Usage},
     };
 
@@ -1802,8 +1803,8 @@ mod tests {
         Record::Attempt(Attempt {
             http_status: 200,
             ms: 1000,
-            output_ms: Some([200, 900]),
-            answer_ms: Some([300, 900]),
+            output_ms: Some(Stretch::at(200).through(900)),
+            answer_ms: Some(Stretch::at(300).through(900)),
             usage,
             ended_unix_ms: ended_ms,
             body_sha256: "0".repeat(16),
@@ -1881,8 +1882,8 @@ mod tests {
             Record::Attempt(Attempt {
                 http_status: 200,
                 ms: 3000,
-                output_ms: Some([500, 2500]),
-                answer_ms: Some([800, 2500]),
+                output_ms: Some(Stretch::at(500).through(2500)),
+                answer_ms: Some(Stretch::at(800).through(2500)),
                 usage: Some(Usage {
                     prompt_tokens: 1000,
                     completion_tokens: 200,
