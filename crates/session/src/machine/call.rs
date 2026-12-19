@@ -407,26 +407,14 @@ impl Machine {
                     found.reason = note.filter(|note| text::valid(note, PROMPT_LIMIT));
                 }
 
-                self.answered(reply, frozen, found, approval, now)
+                let step = self.decide(reply, frozen, found, Some(approval), now)?;
+                self.resume(step, now)
             }
             other => {
                 self.stage = other;
                 Ok(())
             }
         }
-    }
-
-    /// Somebody answered the ask about the call.
-    pub(super) fn answered(
-        &mut self,
-        reply: Calls,
-        frozen: Frozen,
-        found: Finding,
-        approval: Approval,
-        now: Now,
-    ) -> Result<()> {
-        let step = self.decide(reply, frozen, found, Some(approval), now)?;
-        self.resume(step, now)
     }
 
     /// Steps 4 and 5: the decision is written with the frozen loads, and a

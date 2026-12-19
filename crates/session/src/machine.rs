@@ -1038,50 +1038,19 @@ impl Machine {
             return Ok(());
         }
         self.pending_compact = None;
-        // A steer already aborted or killed the current async stage; upgrade
-        // it so the turn ends as cancelled once the worker reports back.
-        if self.interrupt == Interrupt::Steer {
-            self.interrupt = Interrupt::Stop;
-            return Ok(());
-        }
+
+        // A steer already wound the stage down: the turn ends as cancelled
+        // once what was out reports back.
+        let steering = self.interrupt == Interrupt::Steer;
         self.interrupt = Interrupt::Stop;
 
-        match std::mem::replace(&mut self.stage, Stage::Idle) {
-            Stage::Idle => Ok(()),
-
-            Stage::Request(requesting) => {
-                self.effects.push(Effect::Abort { id: requesting.id });
-                self.phase(now, Phase::Stopping, None);
-                self.stage = Stage::Request(requesting);
-                Ok(())
-            }
-
+        match self.stage {
+            _ if steering => Ok(()),
             Stage::Backoff(_) => self.finish(Outcome::Cancelled, None, now),
-
-            // What was asked for still comes; the reply ends there, its
-            // call undecided.
-            stage @ (Stage::Freeze(..) | Stage::Consult(..)) => {
-                self.phase(now, Phase::Stopping, None);
-                self.stage = stage;
-                Ok(())
-            }
-
-            Stage::Approval(reply, frozen, found) => {
-                self.answered(reply, frozen, found, Approval::Cancelled, now)
-            }
-
-            Stage::Run(reply) => {
-                self.phase(now, Phase::Stopping, None);
-                self.effects.push(Effect::Kill {
-                    call: reply.current().to_owned(),
-                });
-                self.stage = Stage::Run(reply);
-                Ok(())
-            }
+            _ => self.wind_down(now),
         }
     }
 
-    /// Interrupts the current step and delivers queued prompts immediately.
     /// A steer's stage has wound down and its prompt still waits.
     fn steered(&self) -> bool {
         self.interrupt == Interrupt::Steer && !self.state.queue().is_empty()
@@ -1097,46 +1066,55 @@ impl Machine {
         self.step(now)
     }
 
-    /// Does nothing if the queue is already empty or an interrupt is active.
+    /// Interrupts the current step so that the prompts that wait are
+    /// delivered now. Does nothing with no prompt waiting or an interrupt
+    /// already at work.
     fn steer(&mut self, now: Now) -> Result<()> {
         if self.state.queue().is_empty() || self.interrupt != Interrupt::None {
             return Ok(());
         }
 
-        match std::mem::replace(&mut self.stage, Stage::Idle) {
+        match self.stage {
             Stage::Idle => self.begin(now),
-            Stage::Backoff(_) => self.step(now),
+            Stage::Backoff(_) => {
+                self.stage = Stage::Idle;
+                self.step(now)
+            }
+            _ => {
+                self.interrupt = Interrupt::Steer;
+                self.wind_down(now)
+            }
+        }
+    }
+
+    /// Calls back what the stage has out. The turn goes on from its answer,
+    /// which finds the interrupt set.
+    fn wind_down(&mut self, now: Now) -> Result<()> {
+        match &self.stage {
+            Stage::Idle | Stage::Backoff(_) => return Ok(()),
 
             Stage::Request(requesting) => {
-                self.interrupt = Interrupt::Steer;
                 self.effects.push(Effect::Abort { id: requesting.id });
-                self.phase(now, Phase::Stopping, None);
-                self.stage = Stage::Request(requesting);
-                Ok(())
             }
 
-            stage @ (Stage::Freeze(..) | Stage::Consult(..)) => {
-                self.interrupt = Interrupt::Steer;
-                self.phase(now, Phase::Stopping, None);
-                self.stage = stage;
-                Ok(())
-            }
+            // What was asked for still comes; the reply ends there, its
+            // call undecided.
+            Stage::Freeze(..) | Stage::Consult(..) => {}
 
-            Stage::Approval(reply, frozen, found) => {
-                self.interrupt = Interrupt::Steer;
-                self.answered(reply, frozen, found, Approval::Cancelled, now)
+            // Nobody is left to answer: the approver cancelled.
+            Stage::Approval(reply, ..) => {
+                let call = reply.current().to_owned();
+                return self.answer(&call, Approval::Cancelled, None, now);
             }
 
             Stage::Run(reply) => {
-                self.interrupt = Interrupt::Steer;
-                self.phase(now, Phase::Stopping, None);
-                self.effects.push(Effect::Kill {
-                    call: reply.current().to_owned(),
-                });
-                self.stage = Stage::Run(reply);
-                Ok(())
+                let call = reply.current().to_owned();
+                self.effects.push(Effect::Kill { call });
             }
         }
+
+        self.phase(now, Phase::Stopping, None);
+        Ok(())
     }
 
     fn close_open_turn(&mut self, now: Now) -> Result<()> {
