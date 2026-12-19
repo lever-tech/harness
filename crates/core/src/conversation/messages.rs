@@ -887,16 +887,6 @@ pub fn mcp_line(
     }
     text
 }
-const MCP_ARGUMENTS: [&str; 8] = [
-    "server",
-    "tool",
-    "arguments",
-    "from",
-    "load",
-    "schema",
-    "timeout",
-    "store",
-];
 /// The `agent` call's arguments: what it does.
 #[derive(Clone, Debug)]
 pub struct AgentArguments {
@@ -932,13 +922,6 @@ pub fn agent_text(action: &AgentAction) -> String {
         AgentAction::Stop { name } => format!("stop {name}"),
     }
 }
-/// What `agent` does, and what each action takes besides its `action`.
-const ACTIONS: [&str; 2] = ["send", "stop"];
-const ACTIONS_FIELDS: [(&str, &[&str]); 2] = [
-    ("send", &["name", "profile", "prompt", "attach"]),
-    ("stop", &["name"]),
-];
-const AGENT_ARGUMENTS: [&str; 6] = ["action", "name", "profile", "prompt", "attach", "load"];
 /// A call's arguments, by its tool.
 #[derive(Debug)]
 pub enum Tool {
@@ -946,9 +929,6 @@ pub enum Tool {
     Mcp(McpArguments),
     Agent(AgentArguments),
 }
-/// `view` last: it is offered only to models that take files.
-const ARGUMENTS: [&str; 6] = ["command", "timeout", "read", "load", "store", "view"];
-
 pub fn validate_calls(calls: &[Call]) -> Result<()> {
     if calls.len() > CALL_LIMIT {
         return Err(Error::new("ToolLimit"));
@@ -1092,12 +1072,7 @@ pub fn shell_schema(
              An earlier call in the reply may store it."
         }
     };
-    let mut properties = json!({
-        "command":{"type":"string","description":"Shell code for one step."},
-        "read":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"maxItems":crate::value::LOADS_LIMIT}],"description":read},
-    });
-    shared(&mut properties, None);
-    properties["timeout"] = if max_timeout == 0 {
+    let limit = if max_timeout == 0 {
         let default = match timeout {
             0 => "no limit".into(),
             s => s.to_string(),
@@ -1115,7 +1090,7 @@ pub fn shell_schema(
             "description": format!("Seconds before the call is stopped; default {timeout}."),
         })
     };
-    if let Some(first) = media.first() {
+    let view = media.first().map(|first| {
         let image = media.iter().find(|kind| kind.pixels());
         let (names, ext) = (media::names(media), image.unwrap_or(first).extension());
         let mut view = format!(
@@ -1129,10 +1104,26 @@ pub fn shell_schema(
         if media.contains(&Kind::Pdf) {
             view += " PDF cost grows with pages: send only those needed.";
         }
-        properties["view"] = json!({"type":"boolean","description":view});
-    }
+        json!({"type":"boolean","description":view})
+    });
+    let properties = ShellFields {
+        command: Some(json!({"type":"string","description":"Shell code for one step."})),
+        timeout: Some(limit),
+        read: Some(json!({
+            "anyOf":[
+                {"type":"string"},
+                {"type":"array","items":{"type":"string"},"maxItems":crate::value::LOADS_LIMIT},
+            ],
+            "description":read,
+        })),
+        store: Some(stores()),
+        view,
+    };
     json!({"name":name,"description":description,"parameters":{
-        "type":"object","properties":properties,"required":[],"additionalProperties":false
+        "type":"object",
+        "properties":properties.properties(),
+        "required":[],
+        "additionalProperties":false,
     }})
 }
 /// What a conversation is told of the tool `name`, in one line: for a
@@ -1185,38 +1176,51 @@ pub fn told(name: &str, before: Option<&str>, now: &str) -> String {
         }
     }
 }
-/// The fields every tool shares: `timeout` and `store`. `default` ends the
-/// timeout's description, saying what leaving it out means, which differs by
-/// tool; `None` leaves the field to the tool that states its own.
-fn shared(properties: &mut Value, default: Option<&str>) {
+/// What a schema says of `store`, which is the same for every tool that
+/// takes it.
+fn stores() -> Value {
     let store = "Store the whole output under this name for `read`; you get only its size. \
                  Not with `view`.";
-    if let Some(default) = default {
-        let timeout = format!("Seconds before the call is stopped{default}");
-        properties["timeout"] =
-            json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":timeout});
-    }
-    properties["store"] = json!({"type":"string","maxLength":NAME_LIMIT,"description":store});
+    json!({"type":"string","maxLength":NAME_LIMIT,"description":store})
 }
 /// The `mcp` tool: `text`. Which servers there are is the conversation's
 /// to say (`told`).
 pub fn mcp_schema(text: &str, timeout: u32) -> Value {
     let description = text.trim_end();
-    let mut properties = json!({
-        "server":{"type":"string","description":"Server name."},
-        "tool":{"type":"string","description":"Tool to call; with `server` alone, its tools are listed."},
-        "arguments":{"type":"object","description":"The tool's own arguments; leave it out for none."},
-        "from":{"type":"string","description":"The arguments as one stored value or mount's file instead of `arguments`, as `notes/args.json`."},
-        "schema":{"type":"boolean","description":"true: return the tool's arguments schema instead of calling it."},
-    });
-    shared(
-        &mut properties,
-        Some(&format!(
-            ", restarting the server; default: the server's, else {timeout}."
-        )),
+    let said = |kind: &str, description: &str| json!({"type":kind,"description":description});
+    let limit = format!(
+        "Seconds before the call is stopped, restarting the server; \
+         default: the server's, else {timeout}."
     );
+    let properties = McpFields {
+        server: Some(said("string", "Server name.")),
+        tool: Some(said(
+            "string",
+            "Tool to call; with `server` alone, its tools are listed.",
+        )),
+        arguments: Some(said(
+            "object",
+            "The tool's own arguments; leave it out for none.",
+        )),
+        from: Some(said(
+            "string",
+            "The arguments as one stored value or mount's file instead of `arguments`, \
+             as `notes/args.json`.",
+        )),
+        schema: Some(said(
+            "boolean",
+            "true: return the tool's arguments schema instead of calling it.",
+        )),
+        timeout: Some(json!({
+            "type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":limit,
+        })),
+        store: Some(stores()),
+    };
     json!({"name":"mcp","description":description,"parameters":{
-        "type":"object","properties":properties,"required":["server"],"additionalProperties":false
+        "type":"object",
+        "properties":properties.properties(),
+        "required":[McpFields::NAMES.server.now],
+        "additionalProperties":false,
     }})
 }
 /// The `agent` tool: `text`, then how many sessions of its whole tree may
@@ -1231,16 +1235,30 @@ pub fn agent_schema(text: &str, cap: u32, shell: Option<&str>) -> Value {
     };
     let action = "send: start or continue a child. \
                   stop: end its turn. A child's answer arrives on its own when its turn ends.";
-    let properties = json!({
-        "action":{"type":"string","enum":["send","stop"],"description":action},
-        "name":{"type":"string","maxLength":64,"description":"For send and stop: the child. A new name starts one."},
-        "profile":{"type":"string","description":"For send: a profile this session may start; needed for a new name."},
-        "prompt":{"type":"string","description":"For send: the message, complete enough to need no questions."},
-        "attach":{"type":"string","description":format!("For send: {attach}")},
-    });
+    let said = |description: &str| json!({"type":"string","description":description});
+    let properties = AgentFields {
+        action: Some(json!({
+            "type":"string","enum":Action::ALL.map(Action::name),"description":action,
+        })),
+        name: Some(json!({
+            "type":"string",
+            "maxLength":64,
+            "description":"For send and stop: the child. A new name starts one.",
+        })),
+        profile: Some(said(
+            "For send: a profile this session may start; needed for a new name.",
+        )),
+        prompt: Some(said(
+            "For send: the message, complete enough to need no questions.",
+        )),
+        attach: Some(said(&format!("For send: {attach}"))),
+    };
 
     json!({"name":"agent","description":description,"parameters":{
-        "type":"object","properties":properties,"required":["action"],"additionalProperties":false
+        "type":"object",
+        "properties":properties.properties(),
+        "required":[AgentFields::NAMES.action.now],
+        "additionalProperties":false,
     }})
 }
 /// Whether `messages` call `tool`: then it stays declared, as providers may

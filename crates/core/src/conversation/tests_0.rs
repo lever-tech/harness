@@ -294,6 +294,9 @@ fn an_agent_call_sends_or_stops_by_its_action() {
             {"action":"send","name":"a","prompt":"x","timeout":5} => unknown argument "timeout"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
             {"action":"stop","name":"a","store":"x"} => unknown argument "store"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
             {"action":"stop","name":"a","profile":"x"} => stop takes name; it does not take profile
+            {"action":"stop","name":"a","prompt":"x"} => stop takes name; it does not take prompt
+            {"action":"stop","name":"a","attach":"3"} => stop takes name; it does not take attach
+            {"action":"stop","name":"a","load":"3"} => stop takes name; it does not take attach
             {"action":"send","name":"a","prompt":""} => prompt must be 1 to 256 KiB, without NUL
             {"action":"send","name":"a","prompt":"x","store":"y"} => unknown argument "store"; the arguments are ["action", "name", "profile", "prompt", "attach", "load"]
             {"action":"send","name":"a","prompt":"x","load":"y","attach":"y"} => load is the name attach had: give it as attach
@@ -507,6 +510,31 @@ fn the_tool_texts_are_the_built_in_bytes() {
         timeout(&literal),
         "Seconds before the call is stopped; default 60."
     );
+}
+
+#[test]
+fn a_schema_offers_each_argument_its_tool_takes_and_no_other() {
+    let offered = |schema: Value| -> Vec<String> {
+        let properties = schema["parameters"]["properties"].as_object().unwrap();
+        properties.keys().cloned().collect()
+    };
+    let taken = |names: &[Name]| {
+        let mut names: Vec<_> = names.iter().map(|name| name.now).collect();
+        names.sort_unstable();
+        names
+    };
+    let shell = |media: &[Kind]| {
+        let input = crate::argv::InputMode::Arg;
+        offered(shell_schema("shell", SHELL, 60, 86_400, media, "", input))
+    };
+    assert_eq!(shell(&[Kind::Png]), taken(ShellFields::LIST));
+    // `view` is offered only to a model that takes files.
+    let blind: Vec<_> = (ShellFields::LIST.iter().copied())
+        .filter(|name| *name != ShellFields::NAMES.view)
+        .collect();
+    assert_eq!(shell(&[]), taken(&blind));
+    assert_eq!(offered(mcp_schema(MCP, 60)), taken(McpFields::LIST));
+    assert_eq!(offered(agent_schema("", 1, None)), taken(AgentFields::LIST));
 }
 
 #[test]

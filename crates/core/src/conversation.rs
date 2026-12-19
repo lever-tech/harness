@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 /// Calls a reply may hold; a reply with more is not answered.
 pub const CALL_LIMIT: usize = 16;
@@ -55,6 +55,110 @@ pub enum CallKind {
     #[default]
     Function,
 }
+/// One argument's name, and the name it had, which a recorded call may
+/// still use.
+#[derive(Clone, Copy, PartialEq)]
+struct Name {
+    now: &'static str,
+    was: Option<&'static str>,
+}
+impl Name {
+    /// The names a call may give it under: its own, then the one it had.
+    fn spellings(&self) -> impl Iterator<Item = &'static str> {
+        [self.now].into_iter().chain(self.was)
+    }
+    /// What `fields` hold for it, taken out of them. Null is the same as
+    /// leaving an argument out.
+    fn take(self, fields: &mut Map<String, Value>) -> std::result::Result<Option<Value>, String> {
+        let Self { now, was } = self;
+        let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
+        let value = take(now);
+        let Some(was) = was else {
+            return Ok(value);
+        };
+        match (value, take(was)) {
+            (Some(_), Some(_)) => Err(format!("{was} is the name {now} had: give it as {now}")),
+            (value, old) => Ok(value.or(old)),
+        }
+    }
+}
+/// The arguments of one tool, declared once: `$tool<T>` holds one `T` for
+/// each. Their names are `NAMES`, and `LIST` has them in the order an
+/// unknown argument is told them. What a call gives is read into one value
+/// for each (`given`), and a schema's properties are written from one for
+/// each (`properties`): a parser that destructures the first and a schema
+/// that builds the second each name every argument, and no other.
+macro_rules! arguments {
+    ($(#[$doc:meta])* $tool:ident { $($field:ident $(was $was:ident)?),+ $(,)? }) => {
+        $(#[$doc])*
+        struct $tool<T> {
+            $($field: T),+
+        }
+        impl $tool<Name> {
+            const NAMES: Self = Self {
+                $($field: Name {
+                    now: stringify!($field),
+                    was: arguments!(@was $($was)?),
+                }),+
+            };
+            const LIST: &'static [Name] = &[$(Self::NAMES.$field),+];
+        }
+        impl $tool<Option<Value>> {
+            /// What `fields` give for each argument, or why they cannot.
+            fn given(mut fields: Map<String, Value>) -> std::result::Result<Self, String> {
+                let names = $tool::<Name>::NAMES;
+                Ok(Self {
+                    $($field: names.$field.take(&mut fields)?),+
+                })
+            }
+            /// A schema's `properties`: what `self` says of each argument,
+            /// under its name. An argument it says nothing of is not offered.
+            fn properties(self) -> Value {
+                let names = $tool::<Name>::NAMES;
+                let mut properties = Map::new();
+                $(properties.extend(self.$field.map(|said| (names.$field.now.into(), said)));)+
+                Value::Object(properties)
+            }
+        }
+    };
+    (@was) => { None };
+    (@was $was:ident) => { Some(stringify!($was)) };
+}
+arguments!(
+    /// A shell's arguments. `load` is what `read` was called.
+    ShellFields { command, timeout, read was load, store, view }
+);
+arguments!(
+    /// The `mcp` tool's arguments. `load` is what `from` was called.
+    McpFields { server, tool, arguments, from was load, schema, timeout, store }
+);
+arguments!(
+    /// The `agent` tool's arguments. `load` is what `attach` was called.
+    AgentFields { action, name, profile, prompt, attach was load }
+);
+/// What an `agent` call does.
+#[derive(Clone, Copy)]
+enum Action {
+    Send,
+    Stop,
+}
+impl Action {
+    const ALL: [Self; 2] = [Self::Send, Self::Stop];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Stop => "stop",
+        }
+    }
+    /// The arguments it takes besides `action`.
+    fn takes(self) -> &'static [Name] {
+        const NAMES: AgentFields<Name> = AgentFields::NAMES;
+        match self {
+            Self::Send => &[NAMES.name, NAMES.profile, NAMES.prompt, NAMES.attach],
+            Self::Stop => &[NAMES.name],
+        }
+    }
+}
 impl Call {
     pub fn shell(id: String, arguments: String) -> Self {
         Self {
@@ -96,12 +200,18 @@ impl Call {
     /// The shell arguments, or why the call cannot run, in words for the
     /// model. `view` is an argument only where the model was offered it.
     pub(crate) fn arguments(&self, view: bool) -> std::result::Result<Arguments, String> {
-        let mut fields = self.fields(&ARGUMENTS[..ARGUMENTS.len() - usize::from(!view)])?;
-        // `load` is what `read` was called: a call recorded then still runs.
-        let read = renamed(&mut fields, ["read", "load"])?;
-        // Null is the same as leaving an argument out.
-        let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
-        let command = match take("command") {
+        let names = ShellFields::NAMES;
+        let offered = |name: &&Name| view || **name != names.view;
+        let offered: Vec<Name> = ShellFields::LIST.iter().filter(offered).copied().collect();
+        let given = ShellFields::given(self.fields(&offered)?)?;
+        let ShellFields {
+            command,
+            timeout,
+            read,
+            store: stored,
+            view,
+        } = given;
+        let command = match command {
             Some(Value::String(command)) if text::valid(&command, COMMAND_LIMIT) => Some(command),
             Some(Value::String(_)) => {
                 return Err(format!(
@@ -116,15 +226,15 @@ impl Call {
                 ));
             }
         };
-        let timeout = shell_timeout(take("timeout"))?;
+        let timeout = shell_timeout(timeout)?;
         let read = reads(read)?;
         if command.is_none() && read.is_empty() {
             return Err("give command to run, or read to return a value".into());
         }
         // A read of a large value is bounded as a command is: a `timeout`
         // beside `read` alone is the time the read may take.
-        let store = store(take("store"))?;
-        let view = match take("view") {
+        let store = store(stored)?;
+        let view = match view {
             None => false,
             Some(Value::Bool(view)) => view,
             Some(_) => return Err("view must be true or false".into()),
@@ -143,11 +253,17 @@ impl Call {
     /// The `mcp` arguments, or why the call cannot run: `server` alone
     /// lists its tools, `tool` calls one, and `schema` describes it instead.
     fn mcp(&self) -> std::result::Result<McpArguments, String> {
-        let mut fields = self.fields(&MCP_ARGUMENTS)?;
-        // `load` is what `from` was called: a call recorded then still runs.
-        let from = renamed(&mut fields, ["from", "load"])?;
-        let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
-        let server = match take("server") {
+        let given = McpFields::given(self.fields(McpFields::LIST)?)?;
+        let McpFields {
+            server,
+            tool,
+            arguments,
+            from,
+            schema,
+            timeout: limit,
+            store: stored,
+        } = given;
+        let server = match server {
             Some(Value::String(server)) if server_named(&server) => server,
             None => return Err("server is missing: give the name of an MCP server".into()),
             Some(other) => {
@@ -157,7 +273,7 @@ impl Call {
                 ));
             }
         };
-        let tool = match take("tool") {
+        let tool = match tool {
             None => None,
             Some(Value::String(tool)) if tool_named(&tool) => Some(tool),
             Some(other) => {
@@ -167,7 +283,7 @@ impl Call {
                 ));
             }
         };
-        let arguments = match take("arguments") {
+        let arguments = match arguments {
             None => None,
             Some(Value::Object(arguments)) => Some(arguments),
             Some(other) => {
@@ -177,8 +293,8 @@ impl Call {
                 ));
             }
         };
-        let from = from.map(|from| load(Some(from))).transpose()?.flatten();
-        let schema = match take("schema") {
+        let from = from.map(load).transpose()?;
+        let schema = match schema {
             None => false,
             Some(Value::Bool(schema)) => schema,
             Some(_) => return Err("schema must be true or false".into()),
@@ -208,89 +324,71 @@ impl Call {
         Ok(McpArguments {
             server,
             ask,
-            timeout: timeout(take("timeout"))?,
-            store: store(take("store"))?,
+            timeout: timeout(limit)?,
+            store: store(stored)?,
         })
     }
     /// The `agent` arguments, or why the call cannot run. One `action`
     /// says what the call does, and each action takes its own fields: no
     /// other combination of fields means anything.
     fn agent(&self) -> std::result::Result<AgentArguments, String> {
-        let mut fields = self.fields(&AGENT_ARGUMENTS)?;
-        // `load` is what `attach` was called: a call recorded then still runs.
-        let attach = renamed(&mut fields, ["attach", "load"])?;
-        let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
-        let action = match take("action") {
-            Some(Value::String(action)) => action,
-            None => {
-                return Err(format!(
-                    "action is missing: give one of {}",
-                    ACTIONS.join(", ")
-                ));
+        let given = AgentFields::given(self.fields(AgentFields::LIST)?)?;
+        let AgentFields {
+            action,
+            name,
+            profile: runs,
+            prompt: told,
+            attach,
+        } = given;
+        let actions = || Action::ALL.map(Action::name).join(", ");
+        let action = match action {
+            Some(Value::String(action)) => {
+                let named = Action::ALL.into_iter().find(|one| one.name() == action);
+                named.ok_or_else(|| {
+                    format!("action must be one of {}, not \"{action}\"", actions())
+                })?
             }
+            None => return Err(format!("action is missing: give one of {}", actions())),
             Some(other) => {
                 return Err(format!(
                     "action must be one of {}, not {}",
-                    ACTIONS.join(", "),
+                    actions(),
                     kind(&other)
                 ));
             }
         };
-        let takes = ACTIONS_FIELDS
-            .iter()
-            .find(|(name, _)| *name == action)
-            .map(|(_, takes)| *takes)
-            .ok_or_else(|| {
-                format!(
-                    "action must be one of {}, not \"{action}\"",
-                    ACTIONS.join(", ")
-                )
-            })?;
+        let names = AgentFields::NAMES;
+        let takes = action.takes();
         let given = [
-            ("name", take("name")),
-            ("profile", take("profile")),
-            ("prompt", take("prompt")),
-            ("attach", attach.clone()),
+            (names.name, name.is_some()),
+            (names.profile, runs.is_some()),
+            (names.prompt, told.is_some()),
+            (names.attach, attach.is_some()),
         ];
-        if let Some((field, _)) = given
-            .iter()
-            .find(|(field, value)| value.is_some() && !takes.contains(field))
-        {
+        let mut given = given.iter();
+        if let Some((field, _)) = given.find(|(field, given)| *given && !takes.contains(field)) {
+            let takes: Vec<_> = takes.iter().map(|field| field.now).collect();
             return Err(format!(
-                "{action} takes {}; it does not take {field}",
-                takes.join(", ")
+                "{} takes {}; it does not take {}",
+                action.name(),
+                takes.join(", "),
+                field.now
             ));
         }
-        let mut given: BTreeMap<&str, Value> = given
-            .into_iter()
-            .filter_map(|(field, value)| value.map(|value| (field, value)))
-            .collect();
-        let mut field = |name: &str| given.remove(name);
-        let action = match action.as_str() {
-            "send" => {
-                let name = child(field("name"))?;
-                let profile = profile(field("profile"))?;
-                let prompt = prompt(field("prompt"))?;
-                let attach = attach
-                    .map(|attach| load(Some(attach)))
-                    .transpose()?
-                    .flatten();
-
-                AgentAction::Send {
-                    name,
-                    profile,
-                    prompt,
-                    attach,
-                }
-            }
-            "stop" => AgentAction::Stop {
-                name: child(field("name"))?,
+        let action = match action {
+            Action::Send => AgentAction::Send {
+                name: child(name)?,
+                profile: profile(runs)?,
+                prompt: prompt(told)?,
+                attach: attach.map(load).transpose()?,
             },
-            _ => unreachable!("only listed actions survive"),
+            Action::Stop => AgentAction::Stop { name: child(name)? },
         };
         Ok(AgentArguments { action })
     }
-    fn fields(&self, known: &[&str]) -> std::result::Result<Map<String, Value>, String> {
+    /// The arguments as a JSON object that holds none but `known` ones,
+    /// under the name each has or had.
+    fn fields(&self, known: &[Name]) -> std::result::Result<Map<String, Value>, String> {
         let value = json::strict(self.function.arguments.as_bytes())
             .map_err(|e| format!("invalid arguments: {e}"))?;
         let Value::Object(mut fields) = value else {
@@ -299,6 +397,7 @@ impl Call {
         // The one-sentence caption a session's recorded tool schema may still
         // require: taken, never shown, so the call it rides on runs.
         fields.remove("description");
+        let known: Vec<&str> = known.iter().flat_map(Name::spellings).collect();
         if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
             let name = text::prefix(name, 64);
             return Err(format!(
@@ -408,20 +507,6 @@ fn store(value: Option<Value>) -> std::result::Result<Option<String>, String> {
         )),
     }
 }
-/// A field that had another name, which a recorded call may still use:
-/// `names[0]` is what the tool takes, `names[1]` what it was called.
-fn renamed(
-    fields: &mut Map<String, Value>,
-    [now, before]: [&str; 2],
-) -> std::result::Result<Option<Value>, String> {
-    let value = fields.remove(now).filter(|value| !value.is_null());
-    let old = fields.remove(before).filter(|value| !value.is_null());
-    match (value, old) {
-        (Some(_), Some(_)) => Err(format!("{before} is the name {now} had: give it as {now}")),
-        (Some(value), None) | (None, Some(value)) => Ok(Some(value)),
-        (None, None) => Ok(None),
-    }
-}
 /// A child's name, or why it is not one.
 fn child(value: Option<Value>) -> std::result::Result<String, String> {
     match value {
@@ -459,17 +544,11 @@ fn prompt(value: Option<Value>) -> std::result::Result<String, String> {
 /// One or more values to read, in order: a string, or an array of 1 to
 /// `LOADS_LIMIT` strings.
 fn reads(value: Option<Value>) -> std::result::Result<Vec<String>, String> {
-    let Some(value) = value.filter(|value| !value.is_null()) else {
+    let Some(value) = value else {
         return Ok(Vec::new());
     };
-    let one = |name: &str| -> std::result::Result<String, String> {
-        match load(Some(Value::String(name.to_owned())))? {
-            Some(name) => Ok(name),
-            None => unreachable!("a string is a load"),
-        }
-    };
     match value {
-        Value::String(name) => Ok(vec![one(&name)?]),
+        Value::String(name) => Ok(vec![loaded(name)?]),
         Value::Array(items) => {
             if items.is_empty() || items.len() > crate::value::LOADS_LIMIT {
                 return Err(format!(
@@ -479,33 +558,39 @@ fn reads(value: Option<Value>) -> std::result::Result<Vec<String>, String> {
                 ));
             }
             items
-                .iter()
+                .into_iter()
                 .map(|item| match item {
-                    Value::String(name) => one(name),
+                    Value::String(name) => loaded(name),
                     other => Err(format!(
                         "read must be a name or an array of names, not {}",
-                        kind(other)
+                        kind(&other)
                     )),
                 })
                 .collect()
         }
-        other => Err(format!(
-            "read must be a stored output's name or number, an attachment's name, \
-             MOUNT/PATH, or / for a list of them, or an array of these, not {}",
-            text::prefix(&other.to_string(), 80)
-        )),
+        other => Err(unreadable(&other)),
     }
 }
-fn load(value: Option<Value>) -> std::result::Result<Option<String>, String> {
+/// One value to read.
+fn load(value: Value) -> std::result::Result<String, String> {
     match value {
-        None => Ok(None),
-        Some(Value::String(name)) if loadable(&name) => Ok(Some(name)),
-        Some(other) => Err(format!(
-            "read must be a stored output's name or number, an attachment's name, \
-             MOUNT/PATH, or / for a list of them, or an array of these, not {}",
-            text::prefix(&other.to_string(), 80)
-        )),
+        Value::String(name) => loaded(name),
+        other => Err(unreadable(&other)),
     }
+}
+/// A name `load` may spell, or why it is none.
+fn loaded(name: String) -> std::result::Result<String, String> {
+    match loadable(&name) {
+        true => Ok(name),
+        false => Err(unreadable(&Value::String(name))),
+    }
+}
+fn unreadable(value: &Value) -> String {
+    format!(
+        "read must be a stored output's name or number, an attachment's name, \
+         MOUNT/PATH, or / for a list of them, or an array of these, not {}",
+        text::prefix(&value.to_string(), 80)
+    )
 }
 /// Whether `load` may spell `name`, whatever it means.
 fn loadable(name: &str) -> bool {
