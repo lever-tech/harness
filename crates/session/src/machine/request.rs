@@ -239,7 +239,7 @@ impl Machine {
     /// sends what happened to it instead, and the rest of its files as they
     /// were.
     fn without(&self, message: Arc<Message>) -> Arc<Message> {
-        let said = |file: &Media| self.state.withheld(file.sha256());
+        let said = |file: &Media| self.state.withheld(file.id());
 
         if !message.files().iter().any(|file| said(file).is_some()) {
             return message;

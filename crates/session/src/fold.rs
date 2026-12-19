@@ -32,7 +32,7 @@ use lh_core::{
     record::{Attempt, Frame, PolicyRecord, Purpose, Settings, WHY_LIMIT},
     text,
     usage::{Usage, UsageTotal},
-    value::{Ref, valid_loads},
+    value::{Id, Ref, valid_loads},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,13 +107,13 @@ pub struct State {
     /// Files a provider refused, by their digest, with what it said of each
     /// and what the attempt that answered proved: no request to it carries
     /// one again until that says it was not the cause.
-    withheld: BTreeMap<Provider, BTreeMap<String, Held>>,
+    withheld: BTreeMap<Provider, BTreeMap<Id, Held>>,
     /// Files a request the provider took carried, and the record that says
     /// so: a later refusal cannot be blamed on them.
-    proven: BTreeMap<Provider, BTreeMap<String, Seq>>,
+    proven: BTreeMap<Provider, BTreeMap<Id, Seq>>,
     /// The withholding the request now out answers: what its retry left out.
     /// A withholding no attempt answers is no weaker for it.
-    pending: Option<(Provider, Vec<String>)>,
+    pending: Option<(Provider, Vec<Id>)>,
     /// The request for a reply that last failed in a turn, by its record:
     /// what that reply showed, if it is kept, is the record after it.
     failed_reply: Option<Seq>,
@@ -301,8 +301,8 @@ impl State {
     }
 
     /// What this provider says of a file it refused, if it refused it now.
-    pub fn withheld(&self, sha256: &str) -> Option<Withholding> {
-        let held = self.withheld_for()?.get(sha256)?;
+    pub fn withheld(&self, file: &Id) -> Option<Withholding> {
+        let held = self.withheld_for()?.get(file)?;
 
         Some(Withholding {
             detail: held.detail.clone(),
@@ -314,7 +314,7 @@ impl State {
     /// refused may be blamed on.
     pub fn unproven(&self, carried: &[Media]) -> Vec<Media> {
         let proven = self.proven_for();
-        let known = |file: &Media| proven.is_some_and(|taken| taken.contains_key(file.sha256()));
+        let known = |file: &Media| proven.is_some_and(|taken| taken.contains_key(file.id()));
 
         carried
             .iter()
@@ -323,23 +323,22 @@ impl State {
             .collect()
     }
 
-    fn withheld_for(&self) -> Option<&BTreeMap<String, Held>> {
+    fn withheld_for(&self) -> Option<&BTreeMap<Id, Held>> {
         self.withheld.get(&self.provider()?)
     }
 
-    fn proven_for(&self) -> Option<&BTreeMap<String, Seq>> {
+    fn proven_for(&self) -> Option<&BTreeMap<Id, Seq>> {
         self.proven.get(&self.provider()?)
     }
 
     /// The digests of the files the context carries, without those no
     /// request sends: what a request of it would carry.
-    fn carried(&self) -> Vec<String> {
+    fn carried(&self) -> Vec<Id> {
         let withheld = self.withheld_for();
         let files = self.context().iter().flat_map(|slot| slot.message.files());
-        let sent =
-            files.filter(|file| !withheld.is_some_and(|held| held.contains_key(file.sha256())));
+        let sent = files.filter(|file| !withheld.is_some_and(|held| held.contains_key(file.id())));
 
-        sent.map(|file| file.sha256().to_owned()).collect()
+        sent.map(|file| file.id().clone()).collect()
     }
 
     /// What a name a call gives means now.
@@ -690,13 +689,13 @@ impl State {
 
                 let provider = self.provider().ok_or_else(invalid)?;
                 let held = self.withheld.entry(provider.clone()).or_default();
-                let fresh = |file: &Media| !held.contains_key(file.sha256());
+                let fresh = |file: &Media| !held.contains_key(file.id());
                 require(withheld.files.iter().all(fresh))?;
 
                 let detail: Arc<str> = Arc::from(withheld.detail.as_str());
-                let digests: Vec<String> = (withheld.files.iter())
+                let digests: Vec<Id> = (withheld.files.iter())
                     .map(|file| {
-                        let digest = file.sha256().to_owned();
+                        let digest = file.id().clone();
 
                         held.insert(
                             digest.clone(),
