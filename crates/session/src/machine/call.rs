@@ -18,7 +18,7 @@ use lh_core::{
         Call, End, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, ToolMessage, ToolResult, listed, mounted,
     },
     error::{Error, Fact, Result},
-    grant::Gate,
+    grant::{Finding, Gate},
     policy::{self, Action, Approval},
     record::PolicyRecord,
     status::Phase,
@@ -38,8 +38,6 @@ pub(super) struct Calls {
     replaced: Vec<(String, String)>,
     /// The call being taken.
     next: usize,
-    /// Its plan, once it has one.
-    taken: Option<Taken>,
     /// Names a call of this reply was to store and did not. They are refused
     /// until the reply ends: no later call reads an older value under them.
     refused: BTreeSet<String>,
@@ -47,37 +45,19 @@ pub(super) struct Calls {
     halt: Option<Error>,
 }
 
-struct Taken {
+/// The call being taken, as planned.
+pub(super) struct Planned {
     request: ToolRequest,
     /// Every load in order: its slot, its name, and its value unless the
     /// host still has to freeze it.
     wanted: Vec<(String, String, Option<Ref>)>,
-    /// The loads once all are frozen: what the gate, the policy line and
-    /// the target get.
+}
+
+/// The planned call with every load frozen: what the gate, the policy line
+/// and the target get.
+pub(super) struct Frozen {
+    request: ToolRequest,
     loads: Vec<Load>,
-    /// The call before the rules of the session's own layer, when it is
-    /// under any.
-    asked: Option<Asked>,
-    decided: Decided,
-}
-
-/// What the rules match, and how far the own layer has answered.
-struct Asked {
-    tool: String,
-    text: String,
-    gate: Gate,
-}
-
-#[derive(Default)]
-struct Decided {
-    decision: Option<Action>,
-    /// The number from 1 of the own layer's rule that decided.
-    rule: Option<u32>,
-    why: Option<String>,
-    approval: Option<Approval>,
-    /// A program's reason for a deny, or the user's words with a decline:
-    /// the model reads it.
-    reason: Option<String>,
 }
 
 impl Calls {
@@ -86,27 +66,23 @@ impl Calls {
         &self.calls[self.next].id
     }
 
-    /// What an approver is shown of the planned call: which rule asks, and
-    /// every input the call would be given.
-    pub(super) fn asked(&self) -> Option<Live> {
-        let taken = self.taken.as_ref()?;
-
-        Some(Live::Asked {
+    /// What an approver is shown of the call `found` asks about: which rule
+    /// asks, and every input the call would be given.
+    pub(super) fn asked(&self, frozen: &Frozen, found: &Finding) -> Live {
+        Live::Asked {
             call: self.current().to_owned(),
-            why: taken.decided.why.clone().unwrap_or_default(),
-            loads: taken.loads.clone(),
-        })
+            why: found.why.clone().unwrap_or_default(),
+            loads: frozen.loads.clone(),
+        }
     }
 
-    /// The planned call waiting on approval, whole, for ancestors and watchers.
-    pub(super) fn waiting(&self) -> Option<crate::protocol::Asked> {
-        let taken = self.taken.as_ref()?;
-
-        Some(crate::protocol::Asked {
+    /// The same call, whole, for ancestors and watchers.
+    pub(super) fn waiting(&self, frozen: &Frozen, found: &Finding) -> crate::protocol::Asked {
+        crate::protocol::Asked {
             call: self.calls[self.next].clone(),
-            why: taken.decided.why.clone().unwrap_or_default(),
-            loads: taken.loads.clone(),
-        })
+            why: found.why.clone().unwrap_or_default(),
+            loads: frozen.loads.clone(),
+        }
     }
 
     /// Agents own the phase once no other tool's call is left.
@@ -120,29 +96,26 @@ impl Calls {
             false => Phase::Agents,
         }
     }
-
-    fn planned(&mut self) -> &mut Taken {
-        self.taken.as_mut().expect("the call was planned")
-    }
 }
 
-impl Taken {
-    /// Puts the values the host froze where they were missing, in order.
-    fn fill(&mut self, frozen: Vec<Ref>) -> std::result::Result<(), String> {
-        let missing = self
-            .wanted
-            .iter_mut()
-            .filter(|(_, _, value)| value.is_none());
-        let mut frozen = frozen.into_iter();
+impl Planned {
+    /// The call with the values the host froze where they were missing, in
+    /// order: every load has one, and none is left over.
+    fn frozen(self, values: Vec<Ref>) -> std::result::Result<Frozen, String> {
+        let mut values = values.into_iter();
+        let loads: Option<Vec<Load>> = (self.wanted.into_iter())
+            .map(|(slot, name, value)| {
+                let value = value.or_else(|| values.next())?;
+                Some(Load { slot, name, value })
+            })
+            .collect();
 
-        for (_, _, value) in missing {
-            *value = frozen.next();
-        }
-
-        let whole = self.wanted.iter().all(|(_, _, value)| value.is_some());
-        match whole && frozen.next().is_none() {
-            true => Ok(()),
-            false => Err("the files to load could not be read".into()),
+        match loads {
+            Some(loads) if values.next().is_none() => Ok(Frozen {
+                request: self.request,
+                loads,
+            }),
+            _ => Err("the files to load could not be read".into()),
         }
     }
 }
@@ -159,7 +132,6 @@ impl Machine {
             calls,
             replaced,
             next: 0,
-            taken: None,
             refused: BTreeSet::new(),
             halt: None,
         };
@@ -183,29 +155,27 @@ impl Machine {
             }
 
             // Steps 1 and 2: plan, and resolve every name the log binds.
-            let (taken, outside) = match self.plan(&reply) {
+            let (planned, outside) = match self.plan(&reply) {
                 Ok(planned) => planned,
                 Err(why) => {
                     self.conclude(&mut reply, invalid(id, &why))?;
                     continue;
                 }
             };
-            reply.taken = Some(taken);
 
             if !outside.is_empty() {
-                let phase = reply.phase();
-                let label = reply.planned().request.label();
+                let label = planned.request.label();
 
-                self.phase(now, phase, Some(&label));
+                self.phase(now, reply.phase(), Some(&label));
                 self.effects.push(Effect::Freeze {
                     call: id,
                     sources: outside,
                 });
-                self.stage = Stage::Freeze(reply);
+                self.stage = Stage::Freeze(reply, planned);
                 return Ok(());
             }
 
-            match self.gate(reply, now)? {
+            match self.gate(reply, planned, Ok(Vec::new()), now)? {
                 Some(concluded) => reply = concluded,
                 None => return Ok(()),
             }
@@ -225,7 +195,7 @@ impl Machine {
 
     /// Plans the call being taken and resolves its loads, as far as the log
     /// can: the files the host has to freeze come back beside the plan.
-    fn plan(&self, reply: &Calls) -> std::result::Result<(Taken, Vec<Outside>), String> {
+    fn plan(&self, reply: &Calls) -> std::result::Result<(Planned, Vec<Outside>), String> {
         let call = &reply.calls[reply.next];
 
         if let Some((_, why)) = reply.replaced.iter().find(|(id, _)| *id == call.id) {
@@ -292,14 +262,7 @@ impl Machine {
             wanted.push((slot, name.to_owned(), value));
         }
 
-        let taken = Taken {
-            request,
-            wanted,
-            loads: Vec::new(),
-            asked: None,
-            decided: Decided::default(),
-        };
-        Ok((taken, outside))
+        Ok((Planned { request, wanted }, outside))
     }
 
     /// Step 2 ended: the host froze the files, or could not.
@@ -309,8 +272,8 @@ impl Machine {
         frozen: std::result::Result<Vec<Ref>, String>,
         now: Now,
     ) -> Result<()> {
-        let mut reply = match std::mem::replace(&mut self.stage, Stage::Idle) {
-            Stage::Freeze(reply) if reply.current() == call => reply,
+        let (reply, planned) = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Freeze(reply, planned) if reply.current() == call => (reply, planned),
             other => {
                 self.stage = other;
                 return Ok(());
@@ -322,99 +285,68 @@ impl Machine {
             return self.take(reply, now);
         }
 
-        let filled = frozen.and_then(|values| reply.planned().fill(values));
-
-        let step = match filled {
-            Ok(()) => self.gate(reply, now)?,
-            Err(why) => {
-                self.conclude(&mut reply, invalid(call.to_owned(), &why))?;
-                Some(reply)
-            }
-        };
+        let step = self.gate(reply, planned, frozen, now)?;
         self.resume(step, now)
     }
 
-    /// Step 3: the rules see the plan and the frozen loads.
-    fn gate(&mut self, mut reply: Calls, now: Now) -> Result<Option<Calls>> {
+    /// Step 3: the rules of the session's own layer see the plan and the
+    /// frozen loads. They answer, or their program is asked.
+    fn gate(
+        &mut self,
+        mut reply: Calls,
+        planned: Planned,
+        frozen: std::result::Result<Vec<Ref>, String>,
+        now: Now,
+    ) -> Result<Option<Calls>> {
         let id = reply.current().to_owned();
-        let taken = reply.planned();
-
-        taken.loads = (taken.wanted.drain(..))
-            .map(|(slot, name, value)| Load {
-                slot,
-                name,
-                value: value.expect("every load is frozen before the gate"),
-            })
-            .collect();
-
-        if !valid_loads(&taken.loads) {
-            let why = format!(
+        let frozen = frozen.and_then(|values| planned.frozen(values));
+        let frozen = match frozen {
+            Ok(frozen) if valid_loads(&frozen.loads) => Ok(frozen),
+            Ok(_) => Err(format!(
                 "too much to load: a call takes {LOADS_LIMIT} values and {} MiB together",
                 LOADED_LIMIT / (1024 * 1024)
-            );
-            self.conclude(&mut reply, invalid(id, &why))?;
-            return Ok(Some(reply));
-        }
-
-        // The own layer's plain rules answer here; loads alone, waits and
-        // stops are under no rule.
-        let discovery = taken.request.discovery();
-        let asked = taken.request.policy_text().map(|(tool, text)| Asked {
-            gate: self.grant().gate(tool, &text, discovery),
-            tool: tool.to_owned(),
-            text,
-        });
-        taken.asked = asked;
-
-        self.consult(reply, now)
-    }
-
-    /// Step 3 goes on: the own layer's program is asked, or it has said what
-    /// it says.
-    fn consult(&mut self, mut reply: Calls, now: Now) -> Result<Option<Calls>> {
-        let id = reply.current().to_owned();
-        let phase = reply.phase();
-        let taken = reply.planned();
-
-        let Some(asked) = &taken.asked else {
-            taken.decided.decision = Some(Action::Allow);
-            return self.settle(reply, now);
+            )),
+            Err(why) => Err(why),
+        };
+        let frozen = match frozen {
+            Ok(frozen) => frozen,
+            Err(why) => {
+                self.conclude(&mut reply, invalid(id, &why))?;
+                return Ok(Some(reply));
+            }
         };
 
-        match &asked.gate {
-            Gate::Asks(asking) => {
-                let profile = &self.grant().own.profile;
-                let request = &taken.request;
-                let label = request.label();
-                let input = request.policy_input(&asked.tool, &asked.text, profile, &taken.loads);
-                let program = asking.program().clone();
+        // Loads alone, waits and stops are under no rule.
+        let Some((tool, text)) = frozen.request.policy_text() else {
+            return self.decide(reply, frozen, Finding::allowed(), None, now);
+        };
 
-                self.phase(now, phase, Some(&label));
+        match self.grant().gate(tool, &text, frozen.request.discovery()) {
+            Gate::Decided(found) => self.settle(reply, frozen, found, now),
+            Gate::Asks(asking) => {
+                let request = &frozen.request;
+                let profile = &self.grant().own.profile;
+                let input = request.policy_input(tool, &text, profile, &frozen.loads);
+                let label = request.label();
+
+                self.phase(now, reply.phase(), Some(&label));
                 self.effects.push(Effect::Consult {
                     call: id,
-                    program,
+                    program: asking.program().clone(),
                     input,
                 });
-                self.stage = Stage::Consult(reply);
+                self.stage = Stage::Consult(reply, frozen, asking);
                 Ok(None)
-            }
-            Gate::Decided(found) => {
-                taken.decided = Decided {
-                    decision: Some(found.action),
-                    rule: found.rule,
-                    why: found.why.clone(),
-                    approval: None,
-                    reason: found.reason.clone(),
-                };
-                self.settle(reply, now)
             }
         }
     }
 
     /// A policy program ruled on the call, or could not.
     pub(super) fn ruled(&mut self, call: &str, ruling: Result<Ruling>, now: Now) -> Result<()> {
-        let mut reply = match std::mem::replace(&mut self.stage, Stage::Idle) {
-            Stage::Consult(reply) if reply.current() == call => reply,
+        let (mut reply, frozen, asking) = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Consult(reply, frozen, asking) if reply.current() == call => {
+                (reply, frozen, asking)
+            }
             other => {
                 self.stage = other;
                 return Ok(());
@@ -428,42 +360,36 @@ impl Machine {
 
         match ruling {
             Ok(Ruling { action, why }) => {
-                let taken = reply.planned();
-                let asked = taken.asked.take();
-                let asked = asked.expect("a program was asked about the call");
-
-                taken.asked = Some(Asked {
-                    gate: asked.gate.ruled(action, why),
-                    ..asked
-                });
+                let step = self.settle(reply, frozen, asking.ruled(action, why), now)?;
+                self.resume(step, now)
             }
             // No ruling, no decision: the reply ends with the program's failure.
             Err(error) => {
                 reply.halt = Some(error);
-                return self.take(reply, now);
+                self.take(reply, now)
             }
         }
-
-        let step = self.consult(reply, now)?;
-        self.resume(step, now)
     }
 
     /// The gate said what it says: an `ask` waits for somebody's answer.
-    fn settle(&mut self, mut reply: Calls, now: Now) -> Result<Option<Calls>> {
-        let taken = reply.planned();
-        let asks = taken.decided.decision == Some(Action::Ask);
-
-        if asks && self.grant().tree.attended {
-            let label = taken.request.label();
-            let asked = reply.asked().expect("the call was planned");
+    fn settle(
+        &mut self,
+        reply: Calls,
+        frozen: Frozen,
+        found: Finding,
+        now: Now,
+    ) -> Result<Option<Calls>> {
+        if found.action == Action::Ask && self.grant().tree.attended {
+            let label = frozen.request.label();
 
             self.phase(now, Phase::Approval, Some(&label));
-            self.effects.push(Effect::Live(asked));
-            self.stage = Stage::Approval(reply);
+            self.effects
+                .push(Effect::Live(reply.asked(&frozen, &found)));
+            self.stage = Stage::Approval(reply, frozen, found);
             return Ok(None);
         }
 
-        self.decide(reply, now)
+        self.decide(reply, frozen, found, None, now)
     }
 
     pub(super) fn answer(
@@ -474,15 +400,14 @@ impl Machine {
         now: Now,
     ) -> Result<()> {
         match std::mem::replace(&mut self.stage, Stage::Idle) {
-            Stage::Approval(mut reply) if reply.current() == call => {
+            Stage::Approval(reply, frozen, mut found) if reply.current() == call => {
                 // Words with a decline are for the model, as a prompt's
                 // are, and within a prompt's bounds.
                 if approval == Approval::Deny {
-                    let note = note.filter(|note| text::valid(note, PROMPT_LIMIT));
-                    reply.planned().decided.reason = note;
+                    found.reason = note.filter(|note| text::valid(note, PROMPT_LIMIT));
                 }
 
-                self.answered(reply, approval, now)
+                self.answered(reply, frozen, found, approval, now)
             }
             other => {
                 self.stage = other;
@@ -491,31 +416,47 @@ impl Machine {
         }
     }
 
+    /// Somebody answered the ask about the call.
     pub(super) fn answered(
         &mut self,
-        mut reply: Calls,
+        reply: Calls,
+        frozen: Frozen,
+        found: Finding,
         approval: Approval,
         now: Now,
     ) -> Result<()> {
-        reply.planned().decided.approval = Some(approval);
-
-        let step = self.decide(reply, now)?;
+        let step = self.decide(reply, frozen, found, Some(approval), now)?;
         self.resume(step, now)
     }
 
     /// Steps 4 and 5: the decision is written with the frozen loads, and a
     /// call it lets through goes to its target once the line is on disk.
     /// From that line on the call may have run.
-    fn decide(&mut self, mut reply: Calls, now: Now) -> Result<Option<Calls>> {
+    fn decide(
+        &mut self,
+        mut reply: Calls,
+        frozen: Frozen,
+        found: Finding,
+        approval: Option<Approval>,
+        now: Now,
+    ) -> Result<Option<Calls>> {
         let id = reply.current().to_owned();
-        let phase = reply.phase();
-        let taken = reply.planned();
-        let decided = &taken.decided;
+        let skip = policy::skip_reason(Some(found.action), approval)?;
+        let (command, mcp, agent) = frozen.request.policy_fields();
 
-        let skip = policy::skip_reason(decided.decision, decided.approval)?;
-        let reason = decided.reason.clone();
-
-        self.append(Record::Policy(policy_record(taken)))?;
+        self.append(Record::Policy(PolicyRecord {
+            tool_call_id: id.clone(),
+            command,
+            mcp,
+            agent,
+            decision: Some(found.action),
+            // No layer but the session's own decides.
+            layer: 0,
+            rule: found.rule,
+            why: found.why,
+            approval,
+            loads: frozen.loads.clone(),
+        }))?;
 
         if let Some(skip) = skip {
             match skip {
@@ -525,22 +466,22 @@ impl Machine {
                 _ => {}
             }
 
-            self.conclude(&mut reply, skipped(id, skip, reason))?;
+            self.conclude(&mut reply, skipped(id, skip, found.reason))?;
             return Ok(Some(reply));
         }
 
-        let mut request = taken.request.clone();
+        let Frozen { mut request, loads } = frozen;
         self.send(&mut request)?;
 
         let job = Job {
             ordinal: self.state.ordinal(&id).ok_or(Error::new("UnknownCall"))?,
-            loads: std::mem::take(&mut taken.loads),
+            loads,
             request,
             grant: self.grant().clone(),
         };
         let label = job.request.label();
 
-        self.phase(now, phase, Some(&label));
+        self.phase(now, reply.phase(), Some(&label));
         self.effects.push(Effect::Sync);
         self.effects.push(Effect::Run(Box::new(job)));
         self.stage = Stage::Run(reply);
@@ -631,7 +572,6 @@ impl Machine {
         }
 
         self.message(message.into())?;
-        reply.taken = None;
         reply.next += 1;
         Ok(())
     }
@@ -655,27 +595,6 @@ impl Machine {
             }
             Some(error) => self.finish(Outcome::Failed, Some(error), now),
         }
-    }
-}
-
-/// The decision as the log keeps it: what was decided, by which rule, on
-/// which facts of the call, and every load as it was frozen.
-fn policy_record(taken: &Taken) -> PolicyRecord {
-    let (command, mcp, agent) = taken.request.policy_fields();
-    let decided = &taken.decided;
-
-    PolicyRecord {
-        tool_call_id: taken.request.call().into(),
-        command,
-        mcp,
-        agent,
-        decision: decided.decision,
-        // No layer but the session's own decides.
-        layer: 0,
-        rule: decided.rule,
-        why: decided.why.clone(),
-        approval: decided.approval,
-        loads: taken.loads.clone(),
     }
 }
 

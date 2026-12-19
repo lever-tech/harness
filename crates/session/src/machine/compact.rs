@@ -146,7 +146,7 @@ impl Machine {
                 RequestMode::Warm => self.has_new_work(),
                 RequestMode::Reply => self.has_new_work() || !self.state.queue().is_empty(),
             },
-            Stage::Freeze(_) | Stage::Consult(_) | Stage::Approval(_) | Stage::Run(_) => true,
+            Stage::Freeze(..) | Stage::Consult(..) | Stage::Approval(..) | Stage::Run(_) => true,
         }
     }
 

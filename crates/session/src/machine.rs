@@ -37,7 +37,7 @@ use lh_core::{
         User,
     },
     error::{Error, Fact, Result},
-    grant::Grant,
+    grant::{Asking, Finding, Grant},
     media::Media,
     model::{Effort, ModelResult},
     policy::{self, Action, Approval},
@@ -409,11 +409,11 @@ enum Stage {
     /// A failed request waits for its retry.
     Backoff(request::Backoff),
     /// The host freezes the files the reply's current call loads.
-    Freeze(call::Calls),
-    /// A policy program decides the current call.
-    Consult(call::Calls),
-    /// The user decides it.
-    Approval(call::Calls),
+    Freeze(call::Calls, call::Planned),
+    /// A policy program of the own layer decides the current call.
+    Consult(call::Calls, call::Frozen, Asking),
+    /// The user decides it: the own layer asked.
+    Approval(call::Calls, call::Frozen, Finding),
     /// It runs.
     Run(call::Calls),
 }
@@ -605,7 +605,7 @@ impl Machine {
     /// what a view that joins now has to be told.
     pub fn asked(&self) -> Option<Live> {
         match &self.stage {
-            Stage::Approval(reply) => reply.asked(),
+            Stage::Approval(reply, frozen, found) => Some(reply.asked(frozen, found)),
             _ => None,
         }
     }
@@ -613,7 +613,7 @@ impl Machine {
     /// The call waiting for approval, whole, for reports to watchers and ancestors.
     pub fn waiting_approval(&self) -> Option<crate::protocol::Asked> {
         match &self.stage {
-            Stage::Approval(reply) => reply.waiting(),
+            Stage::Approval(reply, frozen, found) => Some(reply.waiting(frozen, found)),
             _ => None,
         }
     }
@@ -1066,13 +1066,15 @@ impl Machine {
 
             // What was asked for still comes; the reply ends there, its
             // call undecided.
-            stage @ (Stage::Freeze(_) | Stage::Consult(_)) => {
+            stage @ (Stage::Freeze(..) | Stage::Consult(..)) => {
                 self.phase(now, Phase::Stopping, None);
                 self.stage = stage;
                 Ok(())
             }
 
-            Stage::Approval(reply) => self.answered(reply, Approval::Cancelled, now),
+            Stage::Approval(reply, frozen, found) => {
+                self.answered(reply, frozen, found, Approval::Cancelled, now)
+            }
 
             Stage::Run(reply) => {
                 self.phase(now, Phase::Stopping, None);
@@ -1119,16 +1121,16 @@ impl Machine {
                 Ok(())
             }
 
-            stage @ (Stage::Freeze(_) | Stage::Consult(_)) => {
+            stage @ (Stage::Freeze(..) | Stage::Consult(..)) => {
                 self.interrupt = Interrupt::Steer;
                 self.phase(now, Phase::Stopping, None);
                 self.stage = stage;
                 Ok(())
             }
 
-            Stage::Approval(reply) => {
+            Stage::Approval(reply, frozen, found) => {
                 self.interrupt = Interrupt::Steer;
-                self.answered(reply, Approval::Cancelled, now)
+                self.answered(reply, frozen, found, Approval::Cancelled, now)
             }
 
             Stage::Run(reply) => {

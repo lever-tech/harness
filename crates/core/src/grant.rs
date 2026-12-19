@@ -307,7 +307,7 @@ pub struct Finding {
 
 impl Finding {
     /// Allowed with no rule consulted.
-    pub(crate) fn allowed() -> Self {
+    pub fn allowed() -> Self {
         Self {
             rule: None,
             action: Action::Allow,
@@ -350,17 +350,6 @@ pub struct Asking {
     program: Argv,
     /// The person's `auto`.
     auto: bool,
-}
-
-impl Gate {
-    /// The gate once the program asked has ruled, perhaps with a reason. A
-    /// gate that asked none stays as it is.
-    pub fn ruled(self, action: Action, reason: Option<String>) -> Self {
-        match self {
-            Self::Asks(asking) => Self::Decided(asking.ruled(action, reason)),
-            decided @ Self::Decided(_) => decided,
-        }
-    }
 }
 
 impl Asking {
@@ -729,13 +718,10 @@ mod tests {
         assert_eq!(denied.action, Action::Deny);
 
         // Once it rules the call is decided: no program of the lead's follows.
-        let gate = grant.gate("shell", "ls", false);
-        let Gate::Asks(asked) = &gate else {
-            panic!("{gate:?}")
-        };
+        let asked = asking(grant.gate("shell", "ls", false));
         assert_eq!(asked.program().words(), ["/bin/own"]);
 
-        let decision = found(gate.ruled(Action::Ask, Some("look at it".into())));
+        let decision = asked.ruled(Action::Ask, Some("look at it".into()));
         assert_eq!(decision.action, Action::Ask);
         assert_eq!(
             decision.why.as_deref(),
@@ -747,11 +733,6 @@ mod tests {
         let decision = asked.ruled(Action::Deny, Some("not here".into()));
         assert_eq!(decision.action, Action::Deny);
         assert_eq!(decision.reason.as_deref(), Some("not here"));
-
-        // A gate that asked no program is not ruled over.
-        let denied = grant.gate("shell", "rm -rf /", false);
-        let ruled = found(denied.ruled(Action::Allow, None));
-        assert_eq!(ruled.action, Action::Deny);
     }
 
     #[test]

@@ -322,6 +322,60 @@ fn a_name_that_means_nothing_is_answered_without_a_decision_or_a_target() {
     assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
 }
 
+#[test]
+fn a_host_that_froze_another_count_than_it_was_asked_runs_nothing() {
+    for frozen in [vec![], vec![value(1), value(2)]] {
+        let mut session = Session::new(auto());
+        session.prompt("go");
+        reply(&mut session, vec![call("list", json!({"load": "/"}))]);
+        assert_eq!(sources(&session).len(), 1);
+
+        session.feed(Input::Frozen {
+            call: "list".into(),
+            frozen: Ok(frozen),
+        });
+
+        assert_eq!(result(&session, "list").end.skip(), Some(Skip::Invalid));
+        assert!(policy(&session, "list").is_none());
+        assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
+    }
+}
+
+#[test]
+fn loads_that_are_too_much_together_are_refused_before_any_decision() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+
+    let names = ["0", "1", "2", "3", "4"];
+    reply(
+        &mut session,
+        names.map(|id| call(id, json!({"command": id}))).into(),
+    );
+    for (id, byte) in names.into_iter().zip(1..) {
+        let big = Ref {
+            bytes: lh_core::value::VALUE_LIMIT,
+            ..value(byte)
+        };
+        job(&mut session);
+        exited(&mut session, id, Some(big));
+    }
+
+    // Each fits; five of them are over what one call takes.
+    reply(
+        &mut session,
+        vec![
+            call("four", json!({"command": "use", "load": names[..4]})),
+            call("five", json!({"command": "use", "load": names})),
+        ],
+    );
+    assert_eq!(job(&mut session).loads.len(), 4);
+    exited(&mut session, "four", None);
+
+    assert_eq!(result(&session, "five").end.skip(), Some(Skip::Invalid));
+    assert!(policy(&session, "five").is_none());
+    assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
+}
+
 /// A session whose prompt carried the attachment `note.pdf`.
 fn attached() -> (Session, Media) {
     let file = Media::new(
@@ -599,6 +653,28 @@ fn a_halt_leaves_the_calls_after_it_without_a_policy_line() {
     assert_eq!(result(&stopped, "asks").end.skip(), Some(Skip::NotRun));
     assert!(policy(&stopped, "after").is_none());
     assert_eq!(outcome(&stopped), Outcome::Cancelled);
+
+    // An answer that cancels stops it as well, and its words are nobody's.
+    let mut cancelled = Session::new(config(json!({})));
+    cancelled.prompt("go");
+    reply(
+        &mut cancelled,
+        vec![
+            call("asks", json!({"command": "one"})),
+            call("after", json!({"command": "two"})),
+        ],
+    );
+    cancelled.feed(Input::Answer {
+        call: "asks".into(),
+        approval: Approval::Cancelled,
+        note: Some("never mind".into()),
+    });
+
+    let asked = result(&cancelled, "asks");
+    assert_eq!(asked.end.skip(), Some(Skip::NotRun));
+    assert_eq!(asked, result(&stopped, "asks"));
+    assert!(policy(&cancelled, "after").is_none());
+    assert_eq!(outcome(&cancelled), Outcome::Cancelled);
 
     // A decline is an answer: the reply goes on.
     let mut declined = Session::new(config(json!({})));
