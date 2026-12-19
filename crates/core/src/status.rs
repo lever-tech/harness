@@ -72,44 +72,53 @@ impl Timing {
     }
 }
 
+/// A turn's time as it runs: the phase it is in, since when, and what every
+/// phase before took. A [`Status`] is what it says at one moment.
 pub struct Ledger {
-    status: Status,
+    run: u64,
+    started_wall: Wall,
+    phase: Phase,
+    call: Option<String>,
+    attempt: u32,
+    /// The attempt a retry waits for, and when it is due.
+    retry: Option<(u32, Moment)>,
     at: Moment,
     phase_at: Moment,
     started: Moment,
     by_phase: BTreeMap<Phase, u64>,
-    retry_due: Option<Moment>,
 }
 impl Ledger {
     pub fn new(run: u64, now: Moment, wall: Wall) -> Self {
         Self {
-            status: Status {
-                run,
-                phase: Phase::Queued,
-                phase_elapsed_ms: 0,
-                turn_started_unix_ms: wall,
-                turn_elapsed_ms: 0,
-                attempt: 0,
-                retry: None,
-                call: None,
-            },
+            run,
+            started_wall: wall,
+            phase: Phase::Queued,
+            call: None,
+            attempt: 0,
+            retry: None,
             at: now,
             phase_at: now,
             started: now,
             by_phase: BTreeMap::new(),
-            retry_due: None,
         }
     }
 
     pub fn snapshot(&self, now: Moment) -> Status {
         let now = now.max(self.at);
-        let mut status = self.status.clone();
-        status.phase_elapsed_ms = now.since(self.phase_at);
-        status.turn_elapsed_ms = now.since(self.started);
-        if let (Some(retry), Some(due)) = (&mut status.retry, self.retry_due) {
-            retry.in_ms = due.since(now);
+
+        Status {
+            run: self.run,
+            phase: self.phase,
+            phase_elapsed_ms: now.since(self.phase_at),
+            turn_started_unix_ms: self.started_wall,
+            turn_elapsed_ms: now.since(self.started),
+            attempt: self.attempt,
+            retry: self.retry.map(|(attempt, due)| Retry {
+                in_ms: due.since(now),
+                attempt,
+            }),
+            call: self.call.clone(),
         }
-        status
     }
 
     pub fn transition(&mut self, now: Moment, phase: Phase, call: Option<&str>) -> bool {
@@ -118,53 +127,50 @@ impl Ledger {
             true => format!("{}…", crate::text::prefix(text, LABEL - "…".len())),
             false => text.to_owned(),
         });
-        if self.status.phase == Phase::Stopping && phase != Phase::Stopping {
+        if self.phase == Phase::Stopping && phase != Phase::Stopping {
             return false;
         }
-        if self.status.phase == phase && self.status.call == call {
+        if self.phase == phase && self.call == call {
             return false;
         }
         self.accrue(now);
-        if self.status.phase != phase {
+        if self.phase != phase {
             self.phase_at = self.at;
         }
-        self.status.phase = phase;
-        self.status.call = call;
-        self.status.retry = None;
-        self.retry_due = None;
+        self.phase = phase;
+        self.call = call;
+        self.retry = None;
         true
     }
 
     /// A steer's interrupt is spent: the queued prompt goes, and the turn
     /// works again rather than stopping.
     pub fn resumed(&mut self, now: Moment) {
-        if self.status.phase != Phase::Stopping {
+        if self.phase != Phase::Stopping {
             return;
         }
         self.accrue(now);
-        self.status.phase = Phase::Queued;
+        self.phase = Phase::Queued;
         self.phase_at = self.at;
     }
 
     pub fn requested(&mut self, now: Moment, attempt: u32) {
         self.accrue(now);
-        self.status.attempt = attempt;
-        if self.status.phase != Phase::Compacting && self.status.phase != Phase::Stopping {
-            self.status.phase = Phase::Requested;
+        self.attempt = attempt;
+        if self.phase != Phase::Compacting && self.phase != Phase::Stopping {
+            self.phase = Phase::Requested;
             self.phase_at = self.at;
         }
-        self.status.call = None;
-        self.status.retry = None;
-        self.retry_due = None;
+        self.call = None;
+        self.retry = None;
     }
 
     pub fn retrying(&mut self, now: Moment, retry: Retry) {
-        if self.status.phase == Phase::Stopping {
+        if self.phase == Phase::Stopping {
             return;
         }
         self.transition(now, Phase::Retrying, None);
-        self.retry_due = Some(now.after(retry.in_ms));
-        self.status.retry = Some(retry);
+        self.retry = Some((retry.attempt, now.after(retry.in_ms)));
     }
 
     pub fn finish(mut self, now: Moment, ended_unix_ms: Wall) -> Timing {
@@ -179,7 +185,7 @@ impl Ledger {
 
     fn accrue(&mut self, now: Moment) {
         let now = now.max(self.at);
-        *self.by_phase.entry(self.status.phase).or_default() += now.since(self.at);
+        *self.by_phase.entry(self.phase).or_default() += now.since(self.at);
         self.at = now;
     }
 }
