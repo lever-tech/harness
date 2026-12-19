@@ -726,6 +726,10 @@ fn wire(message: &Message, urls: &mut Urls) -> Value {
     let mut value = json!({"role":message.role});
     if let Some(content) = &message.content {
         value["content"] = content.as_str().into();
+    } else if message.role == Role::Assistant && message.tool_calls.is_empty() {
+        // A reply that stopped inside reasoning has no answer text, but some
+        // servers require every assistant message to carry content.
+        value["content"] = "".into();
     }
     if message.role == Role::User && !message.files.is_empty() {
         let text = message.content.as_deref().unwrap_or_default();

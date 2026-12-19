@@ -1159,6 +1159,29 @@ fn a_reasoning_only_reply_names_the_field_its_reasoning_came_in() {
     }
 }
 #[test]
+fn a_reasoning_only_partial_reply_sends_an_empty_content() {
+    // A reply that stopped short carries no answer content, but some servers
+    // require every assistant message to carry a content string.
+    let before = [Message::text(Role::User, "go".into())];
+    for (field, key) in [
+        (ReasoningField::ReasoningContent, "reasoning_content"),
+        (ReasoningField::Reasoning, "reasoning"),
+    ] {
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.content = None;
+        reply.reasoning = Some("thinking".into());
+        let mut state = Replay::new(Wire::ChatCompletions, Vec::new());
+        state.reasoning_field = Some(field);
+        reply.provider_state = Some(state);
+
+        let body = body(&[before[0].clone(), reply]);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"], "", "{key}");
+        assert_eq!(messages[1][key], "thinking", "{key}");
+    }
+}
+#[test]
 fn a_streamed_error_keeps_its_words_nested_or_alone() {
     for payload in [
         json!({"error": {"message": "overloaded"}}),
