@@ -1,7 +1,8 @@
 //! Time as a value: a mark on the run's own clock, and a wall-clock instant,
-//! both in whole milliseconds. Reading a clock, sleeping, and scheduling are
-//! the host's.
+//! both in whole milliseconds, and the calendar day an instant falls on.
+//! Reading a clock, sleeping, and scheduling are the host's.
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// A mark on the run's clock, in milliseconds since that clock began. It is
 /// only comparable with marks of the same clock, and only subtraction is
@@ -56,6 +57,106 @@ impl Wall {
     pub const fn since(self, earlier: Self) -> u64 {
         self.0.saturating_sub(earlier.0)
     }
+    /// What a clock on a wall `offset_seconds` east of UTC shows at this
+    /// instant: no timezone of the host is asked.
+    pub fn civil(self, offset_seconds: i32) -> Civil {
+        // A u64 of milliseconds is under 2^54 seconds: the sum fits.
+        let local = (self.0 / 1000) as i64 + i64::from(offset_seconds);
+        let of_day = local.rem_euclid(SECONDS_PER_DAY) as u32;
+
+        Civil {
+            day: Day::of_epoch(local.div_euclid(SECONDS_PER_DAY)),
+            hour: of_day / 3600,
+            minute: of_day % 3600 / 60,
+            second: of_day % 60,
+        }
+    }
+}
+
+const SECONDS_PER_DAY: i64 = 86_400;
+
+/// A day of the Gregorian calendar, run back before it was adopted. One that
+/// no calendar has, the 30th of February, is never made. It is said as
+/// `2027-01-31`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Day {
+    year: i64,
+    month: u32,
+    day: u32,
+}
+impl Day {
+    /// The day `day` of `month` of `year`, where that month has such a day.
+    pub fn new(year: i64, month: u32, day: u32) -> Option<Self> {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => return None,
+        };
+
+        (1..=days)
+            .contains(&day)
+            .then_some(Self { year, month, day })
+    }
+    /// The day `days` after 1970-01-01, or before it, by Howard Hinnant's
+    /// civil calendar: eras of 400 years, each begun on the 1st of March.
+    pub fn of_epoch(days: i64) -> Self {
+        let days = days + 719_468;
+        let era = days.div_euclid(146_097);
+        let of_era = days.rem_euclid(146_097);
+        let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+        let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let shifted = (5 * of_year + 2) / 153;
+        let day = of_year - (153 * shifted + 2) / 5 + 1;
+        let month = if shifted < 10 {
+            shifted + 3
+        } else {
+            shifted - 9
+        };
+        let year = year_of_era + era * 400 + i64::from(month <= 2);
+
+        Self {
+            year,
+            month: month as u32,
+            day: day as u32,
+        }
+    }
+    /// The days from 1970-01-01 to this one: fewer than none, before it.
+    pub fn epoch_days(self) -> i64 {
+        let year = self.year - i64::from(self.month <= 2);
+        let era = year.div_euclid(400);
+        let of_era = year.rem_euclid(400);
+        let shifted = (i64::from(self.month) + 9) % 12;
+        let of_year = (153 * shifted + 2) / 5 + i64::from(self.day) - 1;
+        let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+
+        era * 146_097 + day_of_era - 719_468
+    }
+    pub const fn year(self) -> i64 {
+        self.year
+    }
+    pub const fn month(self) -> u32 {
+        self.month
+    }
+    pub const fn day(self) -> u32 {
+        self.day
+    }
+}
+impl fmt::Display for Day {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+/// A day and the time of it, as [`Wall::civil`] reads an instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Civil {
+    pub day: Day,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
 }
 
 /// When something first and last happened, in milliseconds since a start its
@@ -137,6 +238,69 @@ pub fn span(seconds: u64, spaced: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_day_and_its_count_from_1970_say_each_other() {
+        let day = |year, month, day| Day::new(year, month, day).unwrap();
+
+        assert_eq!(day(1970, 1, 1).epoch_days(), 0);
+        assert_eq!(day(1969, 12, 31).epoch_days(), -1);
+        assert_eq!(day(2000, 3, 1).epoch_days(), 11_017);
+        assert_eq!(day(2027, 1, 1).epoch_days(), 20_819);
+        assert_eq!(Day::of_epoch(20_819).to_string(), "2027-01-01");
+        assert_eq!(Day::of_epoch(-1).to_string(), "1969-12-31");
+
+        // Every day of eight centuries, both ways, each a day after the last.
+        let mut last = Day::of_epoch(-146_098);
+        for days in -146_097..146_097 * 2 {
+            let day = Day::of_epoch(days);
+
+            assert_eq!(day.epoch_days(), days, "{day}");
+            assert_eq!(Day::new(day.year(), day.month(), day.day()), Some(day));
+            assert!(day > last, "{day} after {last}");
+            last = day;
+        }
+    }
+
+    #[test]
+    fn a_day_no_calendar_has_is_not_made() {
+        for (year, month, day) in [
+            (2026, 2, 29),
+            (2026, 2, 31),
+            (2100, 2, 29),
+            (2026, 4, 31),
+            (2026, 0, 1),
+            (2026, 13, 1),
+            (2026, 1, 0),
+            (2026, 1, 32),
+        ] {
+            assert_eq!(Day::new(year, month, day), None, "{year}-{month}-{day}");
+        }
+        for (year, month, day) in [(2024, 2, 29), (2000, 2, 29), (2026, 12, 31)] {
+            assert!(Day::new(year, month, day).is_some(), "{year}-{month}-{day}");
+        }
+    }
+
+    #[test]
+    fn an_instant_reads_as_the_day_and_time_a_wall_at_an_offset_shows() {
+        // 2027-01-01T00:00:00Z.
+        let wall = Wall::from_millis(1_798_761_600_000);
+
+        let utc = wall.civil(0);
+        assert_eq!(utc.day.to_string(), "2027-01-01");
+        assert_eq!((utc.hour, utc.minute, utc.second), (0, 0, 0));
+
+        // West of UTC it is still the evening before, and the year before.
+        let west = wall.after(61_999).civil(-5 * 3600);
+        assert_eq!(west.day.to_string(), "2026-12-31");
+        assert_eq!((west.hour, west.minute, west.second), (19, 1, 1));
+
+        // An offset reaches back before 1970 and nothing wraps.
+        let before = Wall::from_millis(0).civil(-1);
+        assert_eq!(before.day.to_string(), "1969-12-31");
+        assert_eq!((before.hour, before.minute, before.second), (23, 59, 59));
+        assert_eq!(Wall::from_millis(u64::MAX).civil(i32::MAX).second, 58);
+    }
 
     #[test]
     fn a_mark_spans_forward_only_and_a_wall_time_is_its_number() {

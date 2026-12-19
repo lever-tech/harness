@@ -5,7 +5,7 @@
 //! process: the time and the bytes arrive as values.
 use crate::argv::Argv;
 use crate::error::{Error, Fact, Result};
-use crate::time::Wall;
+use crate::time::{Day, Wall};
 use serde::{Deserialize, Serialize};
 
 /// The most windows one provider may declare, and one reading may hold.
@@ -289,9 +289,7 @@ fn date(text: &str) -> Option<u64> {
     }
     let (year, month, day) = (digits(0, 4)?, digits(5, 7)?, digits(8, 10)?);
     let (hour, minute, second) = (digits(11, 13)?, digits(14, 16)?, digits(17, 19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
+    let day = Day::new(year, u32::try_from(month).ok()?, u32::try_from(day).ok()?)?;
     if hour > 23 || minute > 59 || second > 60 {
         return None;
     }
@@ -333,25 +331,13 @@ fn date(text: &str) -> Option<u64> {
         _ => return None,
     };
 
-    let days = days_from_civil(year, month, day);
-    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset_minutes * 60;
+    let seconds =
+        day.epoch_days() * 86_400 + hour * 3600 + minute * 60 + second - offset_minutes * 60;
     if seconds < 0 {
         return None;
     }
 
     Some(seconds as u64 * 1000 + millis)
-}
-
-/// The days from 1970-01-01 to `y-m-d`, by Howard Hinnant's civil calendar.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let of_era = year - era * 400;
-    let shifted = (month + 9) % 12;
-    let day_of_year = (153 * shifted + 2) / 5 + day - 1;
-    let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + day_of_year;
-
-    era * 146_097 + day_of_era - 719_468
 }
 
 #[cfg(test)]

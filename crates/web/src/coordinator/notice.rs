@@ -89,11 +89,9 @@ impl Notice {
         let Some(at) = self.at_unix_ms else {
             return String::new();
         };
-        let day = i128::from(at.millis() / 1000) + i128::from(utc_offset_seconds);
-        let day = day.rem_euclid(86_400);
-        let (hour, minute, second) = (day / 3600, day % 3600 / 60, day % 60);
+        let civil = at.civil(utc_offset_seconds);
 
-        format!("{hour:02}:{minute:02}:{second:02}")
+        format!("{:02}:{:02}:{:02}", civil.hour, civil.minute, civil.second)
     }
 }
 

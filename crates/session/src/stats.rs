@@ -7,7 +7,7 @@ use lh_core::{
     conversation::{Role, Status},
     model::{CacheTtl, Wire},
     record::Purpose,
-    time::{Stretch, Wall},
+    time::{Day, Stretch, Wall},
     url::Url,
     usage::{Billing, Billings, Price, dollars, price},
 };
@@ -1088,61 +1088,36 @@ pub fn parse_time_bound(text: &str, now: Wall, end_of_day: bool) -> Result<Optio
     ))
 }
 
+/// The days from 1970-01-01 to the day `YYYY-MM-DD` names, where it names
+/// one of 1970 or later.
 fn parse_ymd(s: &str) -> Option<i64> {
     let mut parts = s.split('-');
     let y: i64 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
     let d: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
+    if parts.next().is_some() || y < 1970 {
         return None;
     }
-    let days = days_from_civil(y, m, d);
-    (days >= 0).then_some(days)
-}
 
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * m_adj + 2) / 5 + u64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-/// Howard Hinnant's days-to-civil algorithm (UTC year, month, day).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + i64::from(m <= 2);
-    (y, m as u32, d as u32)
+    Some(Day::new(y, m, d)?.epoch_days())
 }
 
 pub fn format_day(ts: Wall) -> String {
-    let (y, m, d) = civil_from_days((ts.millis() / MS_PER_DAY) as i64);
-    format!("{y:04}-{m:02}-{d:02}")
+    ts.civil(0).day.to_string()
 }
 
 pub fn format_month(ts: Wall) -> String {
-    let (y, m, _) = civil_from_days((ts.millis() / MS_PER_DAY) as i64);
-    format!("{y:04}-{m:02}")
+    let day = ts.civil(0).day;
+
+    format!("{:04}-{:02}", day.year(), day.month())
 }
 
 pub fn format_week(ts: Wall) -> String {
     // Anchor to Monday of the UTC week (1970-01-01 was Thursday -> +3).
-    let days = (ts.millis() / MS_PER_DAY) as i64;
+    let days = ts.civil(0).day.epoch_days();
     let dow = (days + 3).rem_euclid(7);
-    let monday = days - dow;
-    let (y, m, d) = civil_from_days(monday);
-    format!("{y:04}-{m:02}-{d:02}")
+
+    Day::of_epoch(days - dow).to_string()
 }
 
 /// One column of the grouped table: what it is called, the width its widest
@@ -1845,6 +1820,37 @@ mod tests {
 
     fn report_of(records: &[Record]) -> StatsReport {
         report_with(records, billings(ENDPOINT, Billing::Metered))
+    }
+
+    #[test]
+    fn a_time_bound_is_a_day_the_calendar_has_or_a_count_back_from_now() {
+        let now = Wall::from_millis(10 * MS_PER_DAY);
+        let bound = |text: &str, end| parse_time_bound(text, now, end);
+
+        assert_eq!(bound("all", false), Ok(None));
+        assert_eq!(bound("3d", false), Ok(Some(now.before(3 * MS_PER_DAY))));
+        assert_eq!(bound("5h", false), Ok(Some(now.before(5 * MS_PER_HOUR))));
+
+        let first = Wall::from_millis(MS_PER_DAY);
+        assert_eq!(bound("1970-01-02", false), Ok(Some(first)));
+        assert_eq!(
+            bound("1970-01-02", true),
+            Ok(Some(first.after(MS_PER_DAY - 1)))
+        );
+
+        // The week of a day begins on its Monday: 1970-01-01 was a Thursday.
+        assert_eq!(format_week(first), "1969-12-29");
+        assert_eq!(format_week(first.after(3 * MS_PER_DAY)), "1970-01-05");
+
+        for no_day in [
+            "2026-02-30",
+            "2026-04-31",
+            "2026-13-01",
+            "1969-12-31",
+            "soon",
+        ] {
+            assert!(bound(no_day, false).is_err(), "{no_day}");
+        }
     }
 
     #[test]

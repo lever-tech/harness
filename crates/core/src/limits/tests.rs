@@ -108,7 +108,12 @@ fn garbage_is_no_window_rather_than_a_wrong_one() {
         assert_eq!(used_of(garbage), 0, "{garbage:?} is no reading");
     }
     // A date that is not one.
-    for garbage in ["2027-13-01T00:00:00Z", "2027-01-01T00:00:00", "nonsense"] {
+    for garbage in [
+        "2027-13-01T00:00:00Z",
+        "2027-02-30T00:00:00Z",
+        "2027-01-01T00:00:00",
+        "nonsense",
+    ] {
         let spec = Spec {
             headers: vec![WindowSpec {
                 label: "5h".into(),
