@@ -53,8 +53,8 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
     let frame = lh_config::settings::frame(config, &[]);
     let limits = |shell: &lh_config::layer::ShellSpec| machine::ShellLimits {
         name: shell.name.clone(),
-        timeout_s: shell.timeout_s.get(),
-        max_timeout_s: shell.max_timeout_s.get(),
+        timeout: shell.timeout_s.get().into(),
+        max_timeout: shell.max_timeout_s.get().into(),
         output_bytes: shell.output_bytes.get() as usize,
         moves: lh_host::config::moves(shell),
     };

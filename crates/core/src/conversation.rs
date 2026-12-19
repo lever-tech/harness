@@ -7,7 +7,7 @@ use crate::{
     media::{self, Kind, Media},
     model::Wire,
     text,
-    tool::Builtin,
+    tool::{Builtin, Timeout},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -487,13 +487,15 @@ fn timeout(value: Option<Value>) -> std::result::Result<Option<u32>, String> {
         )),
     }
 }
-fn shell_timeout(value: Option<Value>) -> std::result::Result<Option<u32>, String> {
+/// A shell's own `timeout`, where `0` is no limit. How much a call may ask
+/// for is its shell's to say, so any whole number of seconds is one here.
+fn shell_timeout(value: Option<Value>) -> std::result::Result<Option<Timeout>, String> {
     let Some(value) = value else {
         return Ok(None);
     };
     let s = (value.as_f64()).filter(|s| s.fract() == 0.0);
     match s.filter(|s| (0.0..=f64::from(u32::MAX)).contains(s)) {
-        Some(s) => Ok(Some(s as u32)),
+        Some(s) => Ok(Some(Timeout::from(s as u32))),
         None => Err(format!(
             "timeout must be a non-negative whole number, not {}",
             text::prefix(&value.to_string(), 64)

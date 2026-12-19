@@ -453,8 +453,8 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
         let tool = schema(
             &shell.name,
             text,
-            shell.timeout_s.get(),
-            shell.max_timeout_s.get(),
+            shell.timeout_s.get().into(),
+            shell.max_timeout_s.get().into(),
             &profile.media,
             &shell_mounted,
             shell.input,

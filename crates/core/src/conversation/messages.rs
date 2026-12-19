@@ -794,7 +794,7 @@ impl ToolResult {
 #[derive(Debug)]
 pub struct Arguments {
     pub command: Option<String>,
-    pub timeout: Option<u32>,
+    pub timeout: Option<Timeout>,
     /// What this call reads: one or more stored outputs, attachments or
     /// mounted files, in order. With `command` they are concatenated into
     /// its stdin; alone they are the call's result.
@@ -1041,8 +1041,8 @@ impl Transcript {
 pub fn shell_schema(
     name: &str,
     text: &str,
-    timeout: u32,
-    max_timeout: u32,
+    timeout: Timeout,
+    max_timeout: Timeout,
     media: &[Kind],
     mounted: &str,
     input: crate::argv::InputMode,
@@ -1072,23 +1072,22 @@ pub fn shell_schema(
              An earlier call in the reply may store it."
         }
     };
-    let limit = if max_timeout == 0 {
-        let default = match timeout {
-            0 => "no limit".into(),
-            s => s.to_string(),
-        };
-        json!({
-            "type": "integer",
-            "minimum": 0,
-            "description": format!("Seconds before the call is stopped (0 for no limit); default {default}."),
-        })
-    } else {
-        json!({
-            "type": "integer",
-            "minimum": 1,
-            "maximum": max_timeout,
-            "description": format!("Seconds before the call is stopped; default {timeout}."),
-        })
+    let limit = match max_timeout {
+        Timeout::Unlimited => {
+            let default = match timeout {
+                Timeout::Unlimited => "no limit".into(),
+                Timeout::Seconds(seconds) => seconds.to_string(),
+            };
+            let says = format!(
+                "Seconds before the call is stopped (0 for no limit); default {default}."
+            );
+            json!({"type":"integer","minimum":0,"description":says})
+        }
+        Timeout::Seconds(most) => {
+            let default = u32::from(timeout);
+            let says = format!("Seconds before the call is stopped; default {default}.");
+            json!({"type":"integer","minimum":1,"maximum":most,"description":says})
+        }
     };
     let view = media.first().map(|first| {
         let image = media.iter().find(|kind| kind.pixels());

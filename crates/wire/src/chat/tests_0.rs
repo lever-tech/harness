@@ -28,8 +28,8 @@ fn shell(timeout: u32) -> Vec<Value> {
     vec![conversation::shell_schema(
         "shell",
         prompt,
-        timeout,
-        86_400,
+        timeout.into(),
+        86_400.into(),
         &[],
         "",
         lh_core::argv::InputMode::Arg,

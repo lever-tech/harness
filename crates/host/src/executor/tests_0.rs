@@ -1,4 +1,5 @@
 use super::*;
+use lh_core::tool::Timeout;
 use lh_core::conversation::Status;
 use lh_testkit::{Rng, fuzz, until};
 
@@ -46,7 +47,7 @@ fn direct_reads_bound_actual_bytes_and_share_the_capture_report() {
             } else {
                 stdout.is_empty()
             });
-            let (_, text) = run.report((None, 60), 0, None);
+            let (_, text) = run.report((None, 60.into()), 0, None);
             if !view {
                 assert!(text.contains("omitted; ") && text.contains("in \"0\""));
             }
@@ -107,8 +108,8 @@ fn shell_call(program: &str) -> ShellCall {
         cwd: None,
         input: InputMode::Arg,
         env: std::collections::BTreeMap::new(),
-        timeout: 1,
-        max_timeout: 86_400,
+        timeout: 1.into(),
+        max_timeout: 86_400.into(),
         view: false,
         load: Vec::new(),
         store: None,
@@ -343,7 +344,7 @@ fn past_the_limit_the_gap_says_only_the_first_bytes_are_stored() {
     let report = |bytes: &[u8], limit| {
         let run = Run::of(End::exited(0), bytes, (limit, 1024));
         assert_eq!(run.end.status(), Status::Limit);
-        run.report((None, 1), 4, None).1
+        run.report((None, 1.into()), 4, None).1
     };
     for (bytes, limit, saved) in [(3 << 20, 2 << 20, "2 MiB"), (5000, 4000, "4000 bytes")] {
         let text = report(&vec![b'x'; bytes], limit);
@@ -373,7 +374,7 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
     // call that needed it is the one that reports it.
     let missing = run(&shell_call("/nonexistent/bash"));
     assert_eq!(cause(&missing.end), Some(SPAWN_FAILED));
-    let (result, text) = missing.report((None, 1), 0, None);
+    let (result, text) = missing.report((None, 1.into()), 0, None);
     assert_eq!(result.end.status(), Status::Failed);
     assert!(text.contains("/nonexistent/bash"), "{text}");
     assert!(
@@ -387,7 +388,7 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
     };
     let gone = run(&gone);
     assert_eq!(cause(&gone.end), Some(SPAWN_FAILED));
-    let (_, text) = gone.report((None, 1), 0, None);
+    let (_, text) = gone.report((None, 1.into()), 0, None);
     assert!(
         text.contains("/nonexistent/worktree: no such directory"),
         "{text}"
@@ -435,7 +436,7 @@ fn reports_cut_near_line_ends_never_inside_a_character_and_count_the_gap() {
             tail: output.tail.into(),
             spawn_error: None,
             escaped: false,
-            max_timeout: 86_400,
+            max_timeout: 86_400.into(),
         };
         let (result, text) = run.report((call.store.as_deref(), call.timeout), 0, None);
         assert_eq!(result.output_bytes, bytes.len());
@@ -546,7 +547,7 @@ fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
         });
         let mut run = capture.end(end, ExitStatus::from_raw(0));
         run.escaped = escaped;
-        let (_, report) = run.report((None, 1), 0, None);
+        let (_, report) = run.report((None, 1.into()), 0, None);
 
         assert!(!escaped, "{report}");
         assert_eq!(end, EXITED);
@@ -1000,10 +1001,24 @@ fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
 }
 
 #[test]
+fn a_timeout_says_how_much_more_time_a_call_may_ask_for() {
+    let said = |most: Timeout| {
+        let end = End::Timeout { exit: None };
+        let mut run = Run::of(end, b"", (64, 64));
+
+        run.max_timeout = most;
+        run.report((None, 5.into()), 0, None).1
+    };
+
+    assert!(said(60.into()).contains("\ntime limit 5s; timeout can be up to 60"));
+    assert!(said(Timeout::Unlimited).contains("\ntime limit 5s; pass timeout 0 for no limit"));
+}
+
+#[test]
 fn timeout_zero_runs_without_a_deadline() {
     let mut call = argv_call(&["/bin/sh", "-c"], "printf ok", InputMode::Arg);
-    call.timeout = 0;
-    call.max_timeout = 0;
+    call.timeout = Timeout::Unlimited;
+    call.max_timeout = Timeout::Unlimited;
     let mut sink = Vec::new();
     let mut file = Vec::new();
     let flag = Flag::new(false);

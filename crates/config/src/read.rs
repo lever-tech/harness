@@ -12,6 +12,7 @@ use crate::{
     },
     tree::{At, Found, Tree, scalar},
 };
+use lh_core::tool::Timeout;
 use lh_core::{
     argv::{self, Argv, InputMode},
     error::{Error, Fact, Result},
@@ -986,9 +987,7 @@ fn shells(p: &Record<'_>, paths: &mut Paths) -> Result<Vec<ShellSpec>> {
         let max_timeout_s = record
             .typed::<Int<0, { lh_core::conversation::TIMEOUT_LIMIT }>>("max_timeout_s")?
             .unwrap_or(Int::of::<{ lh_core::conversation::TIMEOUT_LIMIT }>());
-        if max_timeout_s.get() > 0
-            && (timeout_s.get() == 0 || timeout_s.get() > max_timeout_s.get())
-        {
+        if !Timeout::from(max_timeout_s.get()).allows(timeout_s.get().into()) {
             let reason = format!(
                 "timeout_s must be 1 to {} when max_timeout_s is {}",
                 max_timeout_s.get(),

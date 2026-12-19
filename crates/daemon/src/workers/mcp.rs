@@ -179,7 +179,7 @@ fn perform(
         number,
         call.tool_call_id.clone(),
         args.store.as_deref(),
-        timeout,
+        timeout.into(),
         started,
     )?;
 

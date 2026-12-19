@@ -1,5 +1,6 @@
 //! All tools share durable policy, ordered execution and cancellation.
 use super::common::*;
+use lh_core::tool::Timeout;
 use lh_core::{
     argv::{Argv, InputMode, Shell},
     conversation::{AgentAction, Assistant, Call, End, Message, Skip, Status, ToolMessage},
@@ -889,22 +890,22 @@ fn two_shells(config: Config) -> Session {
         shells: vec![
             ShellLimits {
                 name: "shell".into(),
-                timeout_s: 60,
-                max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
+                timeout: 60.into(),
+                max_timeout: lh_core::conversation::TIMEOUT_LIMIT.into(),
                 output_bytes: 32768,
                 moves: false,
             },
             ShellLimits {
                 name: "db".into(),
-                timeout_s: 7,
-                max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
+                timeout: 7.into(),
+                max_timeout: lh_core::conversation::TIMEOUT_LIMIT.into(),
                 output_bytes: 4096,
                 moves: false,
             },
             ShellLimits {
                 name: "raw".into(),
-                timeout_s: 30,
-                max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
+                timeout: 30.into(),
+                max_timeout: lh_core::conversation::TIMEOUT_LIMIT.into(),
                 output_bytes: 1024,
                 moves: false,
             },
@@ -913,6 +914,51 @@ fn two_shells(config: Config) -> Session {
     };
 
     Session::resumed(config, log)
+}
+
+#[test]
+fn a_call_asks_for_no_more_time_than_its_shell_allows() {
+    let asked = |most: Timeout, timeout: u32| {
+        let mut config = auto();
+        config.shells = vec![ShellLimits {
+            max_timeout: most,
+            ..limits("shell", 5, 1024)
+        }];
+        let mut session = Session::new(config);
+        let arguments = json!({"command": "ls", "timeout": timeout});
+
+        session.prompt("go");
+        batch(&mut session, vec![call("go", "shell", arguments)]);
+        session
+    };
+    let planned = |session: &Session| match running(session, "go") {
+        ToolRequest::Shell(planned) => planned.timeout,
+        _ => panic!("a command runs"),
+    };
+    let refused = |session: &Session| {
+        assert!(!session.runs("go"));
+
+        result(session, "go")
+            .content()
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    // The most its shell allows is a time a call may ask for, and no more
+    // is, nor is no limit.
+    assert_eq!(planned(&asked(10.into(), 10)), 10.into());
+    assert_eq!(
+        refused(&asked(10.into(), 11)),
+        "not run: timeout must be a whole number from 1 to 10, not 11"
+    );
+    assert_eq!(
+        refused(&asked(10.into(), 0)),
+        "not run: timeout must be a whole number from 1 to 10, not 0"
+    );
+
+    // A shell that allows any time allows none too.
+    assert_eq!(planned(&asked(Timeout::Unlimited, 0)), Timeout::Unlimited);
+    assert_eq!(planned(&asked(Timeout::Unlimited, 100_000)), 100_000.into());
 }
 
 #[test]
@@ -933,7 +979,7 @@ fn a_shell_call_says_where_and_how_it_runs_and_what_its_shell_allows() {
     assert_eq!(planned.input, InputMode::Arg);
     assert_eq!(planned.env["PGDATABASE"], "srv");
     // The deadline and the output of a call that names neither.
-    assert_eq!(planned.timeout, 7);
+    assert_eq!(planned.timeout, 7.into());
     assert_eq!(planned.output_bytes, 4096);
 
     // A call that names a deadline keeps it, and the output is the shell's.
@@ -950,7 +996,7 @@ fn a_shell_call_says_where_and_how_it_runs_and_what_its_shell_allows() {
     let ToolRequest::Shell(planned) = running(&named, "again") else {
         panic!("a command runs");
     };
-    assert_eq!(planned.timeout, 5);
+    assert_eq!(planned.timeout, 5.into());
     assert_eq!(planned.output_bytes, 4096);
 
     // A shell the profile no longer names has the deadline and the output
@@ -966,7 +1012,7 @@ fn a_shell_call_says_where_and_how_it_runs_and_what_its_shell_allows() {
     let ToolRequest::Shell(planned) = running(&plain, "go") else {
         panic!("a command runs");
     };
-    assert_eq!(planned.timeout, 60);
+    assert_eq!(planned.timeout, 60.into());
     assert_eq!(planned.output_bytes, 32768);
     assert_eq!(planned.cwd, None);
     assert!(planned.env.is_empty());
@@ -1046,7 +1092,7 @@ fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
     assert_eq!(planned.command.as_deref(), Some("echo hi"));
     assert_eq!(planned.input, InputMode::Stdin);
     assert_eq!(planned.cwd, None);
-    assert_eq!(planned.timeout, 30);
+    assert_eq!(planned.timeout, 30.into());
     assert_eq!(planned.output_bytes, 1024);
 
     // Bare `load` without a command never spawns the shell, so it is allowed

@@ -23,7 +23,15 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
     let args = |arguments: &str| args(arguments, false).map(|a| (a.command, a.timeout));
     let ls = |timeout| Ok((Some("ls".into()), timeout));
     assert_eq!(args(r#"{"command":"ls","timeout":null}"#), ls(None));
-    assert_eq!(args(r#"{"command":"ls","timeout":30.0}"#), ls(Some(30)));
+    assert_eq!(
+        args(r#"{"command":"ls","timeout":30.0}"#),
+        ls(Some(30.into()))
+    );
+    // `0` is no limit: whether a call may ask for none is its shell's to say.
+    assert_eq!(
+        args(r#"{"command":"ls","timeout":0}"#),
+        ls(Some(Timeout::Unlimited))
+    );
     let long = format!(r#"{{"command":"{}"}}"#, "a".repeat(COMMAND_LIMIT));
     assert!(args(&long).is_ok());
     for (arguments, error) in cases(
@@ -47,8 +55,8 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
     let schema = shell_schema(
         "shell",
         SHELL,
-        60,
-        86_400,
+        60.into(),
+        86_400.into(),
         &[],
         "",
         crate::argv::InputMode::Arg,
@@ -73,7 +81,7 @@ fn a_direct_read_needs_read_and_takes_a_timeout_of_its_own() {
     // beside it.
     assert_eq!(
         args(r#"{"read":"0","timeout":1}"#, false).unwrap().timeout,
-        Some(1)
+        Some(1.into())
     );
     assert_eq!(
         args(r#"{"read":"0","command":""}"#, false).unwrap_err(),
@@ -227,8 +235,8 @@ fn view_is_an_argument_only_where_it_was_offered() {
         shell_schema(
             "shell",
             SHELL,
-            60,
-            86_400,
+            60.into(),
+            86_400.into(),
             kinds,
             "",
             crate::argv::InputMode::Arg,
@@ -245,8 +253,8 @@ fn view_is_an_argument_only_where_it_was_offered() {
     let text = shell_schema(
         "shell",
         SHELL,
-        60,
-        86_400,
+        60.into(),
+        86_400.into(),
         &[],
         "",
         crate::argv::InputMode::Arg,
@@ -471,8 +479,8 @@ fn the_tool_texts_are_the_built_in_bytes() {
     let literal = shell_schema(
         "shell",
         SHELL,
-        60,
-        86_400,
+        60.into(),
+        86_400.into(),
         &[],
         "",
         crate::argv::InputMode::Arg,
@@ -525,7 +533,7 @@ fn a_schema_offers_each_argument_its_tool_takes_and_no_other() {
     };
     let shell = |media: &[Kind]| {
         let input = crate::argv::InputMode::Arg;
-        offered(shell_schema("shell", SHELL, 60, 86_400, media, "", input))
+        offered(shell_schema("shell", SHELL, 60.into(), 86_400.into(), media, "", input))
     };
     assert_eq!(shell(&[Kind::Png]), taken(ShellFields::LIST));
     // `view` is offered only to a model that takes files.
@@ -616,8 +624,8 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
     let plain = shell_schema(
         "bash",
         "Run.",
-        60,
-        86_400,
+        60.into(),
+        86_400.into(),
         &[],
         "",
         crate::argv::InputMode::Arg,
@@ -632,8 +640,8 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
     let mounted = shell_schema(
         "shell",
         "Run.",
-        60,
-        86_400,
+        60.into(),
+        86_400.into(),
         &[],
         "Mounted: a.\n- a/x/SKILL.md: X.\n",
         crate::argv::InputMode::Arg,
@@ -688,8 +696,8 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
     let stdin = shell_schema(
         "db",
         "Run.",
-        60,
-        86_400,
+        60.into(),
+        86_400.into(),
         &[],
         "",
         crate::argv::InputMode::Stdin,

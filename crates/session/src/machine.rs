@@ -29,6 +29,7 @@ use crate::{
     record::{Accepted, Completion, Done, Outcome, Record, Seq},
     retry::Budget,
 };
+use lh_core::tool::Timeout;
 use lh_core::{
     argv::Argv,
     conversation::{
@@ -102,8 +103,8 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellLimits {
     pub name: String,
-    pub timeout_s: u32,
-    pub max_timeout_s: u32,
+    pub timeout: Timeout,
+    pub max_timeout: Timeout,
     pub output_bytes: usize,
     /// Whether the shell's record takes a target: naming a where moves where
     /// its commands run, or changes nothing.
@@ -116,8 +117,8 @@ impl Default for ShellLimits {
     fn default() -> Self {
         Self {
             name: String::new(),
-            timeout_s: lh_core::argv::SHELL_TIMEOUT_S,
-            max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
+            timeout: lh_core::argv::SHELL_TIMEOUT_S.into(),
+            max_timeout: lh_core::conversation::TIMEOUT_LIMIT.into(),
             output_bytes: lh_core::argv::SHELL_OUTPUT_BYTES as usize,
             moves: false,
         }

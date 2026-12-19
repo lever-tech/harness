@@ -169,8 +169,8 @@ fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
         cwd: None,
         input: InputMode::Arg,
         env: BTreeMap::new(),
-        timeout,
-        max_timeout: 86_400,
+        timeout: timeout.into(),
+        max_timeout: 86_400.into(),
         view: false,
         load: Vec::new(),
         store: None,
@@ -325,7 +325,7 @@ fn a_process_that_left_the_group_keeps_the_call_exited() {
     assert!(alive, "the process the command left, {pid}, was gone");
     // SAFETY: the PID file names the process this test left; it is ended.
     unsafe { libc::kill(pid, libc::SIGKILL) };
-    let (result, text) = run.unwrap().report((None, 5), 7, None);
+    let (result, text) = run.unwrap().report((None, 5.into()), 7, None);
     assert_eq!(result.end, End::exited(0));
     let left = "a process that left the group still holds the output; it was left running";
     assert_eq!(text, format!("exit 0\n{left}\n\nup"));

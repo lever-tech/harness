@@ -13,6 +13,7 @@ use lh_core::conversation::{
     self, CAPTURE_FAILED, CLEANUP_FAILED, End, Exit, Limit, SPAWN_FAILED, ToolResult,
 };
 use lh_core::error::{Error, Fact, Result};
+use lh_core::tool::Timeout;
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -150,7 +151,7 @@ fn shell_execute(
         .envs(variables.iter().cloned())
         .envs(call.env.iter());
     let command = (command, input);
-    let timeout = (call.timeout > 0).then(|| Duration::from_secs(call.timeout.into()));
+    let timeout = call.timeout.duration();
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
     run.max_timeout = call.max_timeout;
     // The system's reason names no program, so a shell it could not start is
@@ -501,7 +502,7 @@ fn read_output(
         elapsed_ms: 0,
         spawn_error: None,
         escaped: false,
-        max_timeout: conversation::TIMEOUT_LIMIT,
+        max_timeout: conversation::TIMEOUT_LIMIT.into(),
     })
 }
 /// What a supervised child did, and the start and end of its output.
@@ -521,7 +522,7 @@ pub struct Run {
     /// ended.
     pub escaped: bool,
     /// Configured maximum timeout for this shell; `0` means no limit.
-    pub max_timeout: u32,
+    pub max_timeout: Timeout,
 }
 impl Run {
     /// The output as kept, when none was left out.
@@ -556,7 +557,7 @@ impl Run {
             tail: output.tail.into(),
             spawn_error: None,
             escaped: false,
-            max_timeout: conversation::TIMEOUT_LIMIT,
+            max_timeout: conversation::TIMEOUT_LIMIT.into(),
         }
     }
     /// The result and the text the model reads: what happened, notes (`note`
@@ -566,7 +567,7 @@ impl Run {
     /// names `timeout`, the call's limit.
     pub fn report(
         mut self,
-        (store, timeout): (Option<&str>, u32),
+        (store, timeout): (Option<&str>, Timeout),
         number: usize,
         note: Option<&str>,
     ) -> (ToolResult, String) {
@@ -579,12 +580,16 @@ impl Run {
         let mut text = result.headline();
         match &result.end {
             End::Timeout { .. } => {
-                if self.max_timeout == 0 {
-                    text += &format!("\ntime limit {timeout}s; pass timeout 0 for no limit");
-                } else {
-                    let most = self.max_timeout;
-                    text += &format!("\ntime limit {timeout}s; timeout can be up to {most}");
-                }
+                let timeout = u32::from(timeout);
+
+                text += &match self.max_timeout {
+                    Timeout::Unlimited => {
+                        format!("\ntime limit {timeout}s; pass timeout 0 for no limit")
+                    }
+                    Timeout::Seconds(most) => {
+                        format!("\ntime limit {timeout}s; timeout can be up to {most}")
+                    }
+                };
             }
             End::Failed { error, .. } if error == SPAWN_FAILED => {
                 if let Some(error) = &self.spawn_error {
@@ -936,7 +941,7 @@ impl<'a> Capture<'a> {
             tail: output.tail.into(),
             spawn_error: None,
             escaped: false,
-            max_timeout: conversation::TIMEOUT_LIMIT,
+            max_timeout: conversation::TIMEOUT_LIMIT.into(),
         }
     }
 }

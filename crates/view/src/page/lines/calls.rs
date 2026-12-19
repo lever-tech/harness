@@ -1,5 +1,6 @@
 //! Call labels and facts come from their arguments, policy and result, never a clock.
 use super::{STATEMENT_MOST, format, trimmed_block};
+use lh_core::tool::Timeout;
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
@@ -98,7 +99,11 @@ fn mcp_extra(args: &McpArguments) -> String {
     if matches!(args.ask, McpAsk::Describe { .. }) {
         asks += " · schema";
     }
-    asks += &output(args.store.as_deref(), false, args.timeout);
+    asks += &output(
+        args.store.as_deref(),
+        false,
+        args.timeout.map(Timeout::from),
+    );
 
     asks
 }
@@ -130,7 +135,7 @@ fn agent(args: &AgentArguments) -> (String, String) {
 
 /// Where a call puts its whole output instead of reading it, whether its
 /// stdout is a file to look at, and the time it allowed itself.
-fn output(store: Option<&str>, view: bool, timeout: Option<u32>) -> String {
+fn output(store: Option<&str>, view: bool, timeout: Option<Timeout>) -> String {
     let mut text = String::new();
 
     if let Some(store) = store {
@@ -139,11 +144,14 @@ fn output(store: Option<&str>, view: bool, timeout: Option<u32>) -> String {
     if view {
         text += " · view";
     }
-    if let Some(timeout) = timeout {
-        text += &format!(
-            " · timeout {}",
-            format::duration(u64::from(timeout) * 1000, false)
-        );
+    match timeout {
+        None => {}
+        Some(Timeout::Unlimited) => text += " · no timeout",
+        Some(Timeout::Seconds(seconds)) => {
+            let seconds = u64::from(seconds.get());
+
+            text += &format!(" · timeout {}", format::duration(seconds * 1000, false));
+        }
     }
 
     text
@@ -689,6 +697,11 @@ mod tests {
                 "shell",
                 json!({"command": "ls", "read": "in", "store": "out", "timeout": 30}),
                 "ls < \"in\" → \"out\" · timeout 30s",
+            ),
+            (
+                "shell",
+                json!({"command": "ls", "timeout": 0}),
+                "ls · no timeout",
             ),
             (
                 "mcp",

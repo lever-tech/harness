@@ -313,7 +313,8 @@ mod tests {
     #[test]
     fn the_checkpoint_names_a_parameter_of_the_shell() {
         let mode = crate::argv::InputMode::Arg;
-        let shell = crate::conversation::shell_schema("shell", "", 60, 86_400, &[], "", mode);
+        let shell =
+            crate::conversation::shell_schema("shell", "", 60.into(), 86_400.into(), &[], "", mode);
         let named = CHECKPOINT.split('`').nth(1).unwrap();
 
         assert!(

@@ -256,12 +256,12 @@ impl Machine {
 
                 let limits = self.config.limits(name);
                 if let Some(given) = args.timeout
-                    && limits.max_timeout_s > 0
-                    && (given == 0 || given > limits.max_timeout_s)
+                    && !limits.max_timeout.allows(given)
                 {
                     return Err(format!(
-                        "timeout must be a whole number from 1 to {}, not {given}",
-                        limits.max_timeout_s
+                        "timeout must be a whole number from 1 to {}, not {}",
+                        u32::from(limits.max_timeout),
+                        u32::from(given)
                     ));
                 }
                 let call = ShellCall {
@@ -272,8 +272,8 @@ impl Machine {
                     cwd: shell.cwd.clone(),
                     input: shell.input,
                     env: shell.env.clone(),
-                    timeout: args.timeout.unwrap_or(limits.timeout_s),
-                    max_timeout: limits.max_timeout_s,
+                    timeout: args.timeout.unwrap_or(limits.timeout),
+                    max_timeout: limits.max_timeout,
                     view: args.view,
                     load: args.read,
                     store: args.store,

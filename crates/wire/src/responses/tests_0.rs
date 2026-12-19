@@ -6,8 +6,8 @@ fn tool() -> Vec<Value> {
     vec![conversation::shell_schema(
         "shell",
         prompt,
-        60,
-        86_400,
+        60.into(),
+        86_400.into(),
         &[],
         "",
         lh_core::argv::InputMode::Arg,

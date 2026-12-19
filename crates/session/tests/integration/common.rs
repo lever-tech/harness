@@ -88,8 +88,8 @@ pub fn completion(child: &str, load: &str, answer: &str) -> Completion {
 pub fn limits(name: &str, timeout_s: u32, output_bytes: usize) -> ShellLimits {
     ShellLimits {
         name: name.into(),
-        timeout_s,
-        max_timeout_s: lh_core::conversation::TIMEOUT_LIMIT,
+        timeout: timeout_s.into(),
+        max_timeout: lh_core::conversation::TIMEOUT_LIMIT.into(),
         output_bytes,
         moves: false,
     }

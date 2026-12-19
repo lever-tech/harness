@@ -1,5 +1,6 @@
 //! Resolved input files and the executor's common non-streaming result envelope.
 use super::Settings;
+use lh_core::tool::Timeout;
 use lh_core::{
     conversation::{End, ToolMessage, ToolResult},
     error::{Error, Result},
@@ -72,7 +73,7 @@ pub(super) struct Capture<'a> {
     number: usize,
     id: String,
     store: Option<String>,
-    timeout: u32,
+    timeout: Timeout,
     started: Moment,
 }
 
@@ -84,7 +85,7 @@ impl<'a> Capture<'a> {
         number: usize,
         id: String,
         store: Option<&str>,
-        timeout: u32,
+        timeout: Timeout,
         started: Moment,
     ) -> Result<Self> {
         let writer = objects.writer(VALUE_LIMIT)?;
@@ -193,7 +194,7 @@ pub(super) fn report(
     mut run: executor::Run,
     writer: Writer<'_>,
     (started, number): (Moment, usize),
-    store: (Option<&str>, u32),
+    store: (Option<&str>, Timeout),
     note: Option<&str>,
 ) -> Result<(ToolResult, String)> {
     run.elapsed_ms = settings.clock.since_moment(started);
