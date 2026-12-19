@@ -712,7 +712,7 @@ pub(crate) fn summary(replay: &Replay) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Status, ToolMessage, ToolResult};
+    use crate::conversation::{ToolMessage, ToolResult};
 
     fn events(values: &[Value], done: bool) -> String {
         let mut out = String::new();
@@ -851,7 +851,7 @@ mod tests {
         .unwrap();
         let tool_msg = ToolMessage {
             tool_call_id: "call_1".into(),
-            result: ToolResult::new(Status::Exited),
+            result: ToolResult::exited(0),
             content: "ok".into(),
             files: vec![png],
         };

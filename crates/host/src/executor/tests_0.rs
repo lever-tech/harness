@@ -1,5 +1,15 @@
 use super::*;
+use lh_core::conversation::Status;
 use lh_testkit::{Rng, fuzz, until};
+
+/// What stopped a run, by the name a log writes it under.
+fn cause(end: &End) -> Option<&str> {
+    match end {
+        End::Limit { limit, .. } => Some(limit.name()),
+        End::Failed { error, .. } => Some(error),
+        _ => None,
+    }
+}
 
 #[test]
 fn direct_reads_bound_actual_bytes_and_share_the_capture_report() {
@@ -17,18 +27,19 @@ fn direct_reads_bound_actual_bytes_and_share_the_capture_report() {
                 &flag,
             )
             .unwrap();
-            assert_eq!(
-                run.status,
-                if size > 32 {
-                    Status::Limit
-                } else {
-                    Status::Exited
-                }
-            );
-            assert_eq!(
-                run.error,
-                (size > 32).then_some(if view { "FileLimit" } else { "OutputLimit" })
-            );
+            let exit = Some(Exit::Code(0));
+            let ended = match (size > 32, view) {
+                (false, _) => End::exited(0),
+                (true, true) => End::Limit {
+                    limit: Limit::File,
+                    exit,
+                },
+                (true, false) => End::Limit {
+                    limit: Limit::Output,
+                    exit,
+                },
+            };
+            assert_eq!(run.end, ended);
             assert_eq!(if view { stdout.len() } else { sink.len() }, size.min(32));
             assert!(if view {
                 sink.is_empty()
@@ -75,12 +86,11 @@ fn direct_read_selects_text_or_media_bound_before_capture() {
         )
         .unwrap();
         if view {
-            assert_eq!(run.status, Status::Exited);
+            assert_eq!(run.end, End::exited(0));
             assert_eq!(stdout.len(), 24);
             assert!(sink.is_empty());
         } else {
-            assert_eq!(run.status, Status::Limit);
-            assert_eq!(run.error, Some("OutputLimit"));
+            assert_eq!(cause(&run.end), Some("OutputLimit"));
             assert_eq!(sink.len(), 16);
             assert!(stdout.is_empty());
         }
@@ -123,7 +133,7 @@ fn argv_call(argv: &[&str], command: &str, input: InputMode) -> ShellCall {
 }
 
 /// What `call` wrote, as its text, with `variables` as lh's own.
-fn written(call: &ShellCall, variables: &[(OsString, OsString)]) -> (Option<&'static str>, String) {
+fn written(call: &ShellCall, variables: &[(OsString, OsString)]) -> (Option<String>, String) {
     let flag = Flag::new(false);
     let clock = Clock::test(None);
     let mut sink = Vec::new();
@@ -138,7 +148,9 @@ fn written(call: &ShellCall, variables: &[(OsString, OsString)]) -> (Option<&'st
     )
     .unwrap();
 
-    (run.error, String::from_utf8(sink).unwrap())
+    let stopped = cause(&run.end).map(str::to_owned);
+
+    (stopped, String::from_utf8(sink).unwrap())
 }
 
 #[test]
@@ -328,10 +340,9 @@ fn another_terminal_with_the_same_variables_is_served_by_the_same_processes() {
 
 #[test]
 fn past_the_limit_the_gap_says_only_the_first_bytes_are_stored() {
-    let ended = (Status::Exited, None, None);
     let report = |bytes: &[u8], limit| {
-        let run = Run::of(ended, bytes, (limit, 1024));
-        assert_eq!(run.status, Status::Limit);
+        let run = Run::of(End::exited(0), bytes, (limit, 1024));
+        assert_eq!(run.end.status(), Status::Limit);
         run.report((None, 1), 4, None).1
     };
     for (bytes, limit, saved) in [(3 << 20, 2 << 20, "2 MiB"), (5000, 4000, "4000 bytes")] {
@@ -361,9 +372,9 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
     // A program no system has fails here, not as the config loads: the
     // call that needed it is the one that reports it.
     let missing = run(&shell_call("/nonexistent/bash"));
-    assert_eq!(missing.error, Some(SPAWN_FAILED));
+    assert_eq!(cause(&missing.end), Some(SPAWN_FAILED));
     let (result, text) = missing.report((None, 1), 0, None);
-    assert_eq!(result.status, Status::Failed);
+    assert_eq!(result.end.status(), Status::Failed);
     assert!(text.contains("/nonexistent/bash"), "{text}");
     assert!(
         text.contains("(the program that runs this tool's commands)"),
@@ -375,7 +386,7 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
         ..shell_call("/bin/sh")
     };
     let gone = run(&gone);
-    assert_eq!(gone.error, Some(SPAWN_FAILED));
+    assert_eq!(cause(&gone.end), Some(SPAWN_FAILED));
     let (_, text) = gone.report((None, 1), 0, None);
     assert!(
         text.contains("/nonexistent/worktree: no such directory"),
@@ -384,7 +395,7 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
     assert!(!text.contains("/bin/sh"), "{text}");
     // A shell that is there runs, in `/` whatever lh's own directory.
     let there = run(&shell_call("/bin/sh"));
-    assert_eq!(there.error, None);
+    assert_eq!(cause(&there.end), None);
     let mut sink = Vec::new();
     let pwd = ShellCall {
         command: Some("pwd".into()),
@@ -399,7 +410,8 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
         &flag,
         &clock,
     );
-    assert_eq!((ran.unwrap().error, sink), (None, b"/\n".to_vec()));
+    assert_eq!(cause(&ran.unwrap().end), None);
+    assert_eq!(sink, b"/\n");
 }
 
 #[test]
@@ -415,9 +427,7 @@ fn reports_cut_near_line_ends_never_inside_a_character_and_count_the_gap() {
         }
         let first = output.head.clone();
         let run = Run {
-            status: Status::Exited,
-            error: None,
-            exit: None,
+            end: End::exited(0),
             total: output.total,
             lines: output.lines,
             elapsed_ms: 0,
@@ -534,7 +544,7 @@ fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
             copy.write_all(b"after").unwrap();
             drop(copy);
         });
-        let mut run = capture.end(end, Some(ExitStatus::from_raw(0)));
+        let mut run = capture.end(end, ExitStatus::from_raw(0));
         run.escaped = escaped;
         let (_, report) = run.report((None, 1), 0, None);
 
@@ -928,7 +938,7 @@ fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
     let started = real_clock.now();
     assert_eq!(
         pre_capture.watch(0, Some(started + Duration::from_secs(60)), &cancelled),
-        (Status::Cancelled, None)
+        Some(Stopped::Cancelled)
     );
     assert!(real_clock.since(started) < Duration::from_secs(1));
     let wake = cancelled.wake_fd().unwrap();
@@ -1008,6 +1018,6 @@ fn timeout_zero_runs_without_a_deadline() {
         &clock,
     )
     .unwrap();
-    assert_eq!(run.status, Status::Exited);
+    assert_eq!(run.end, End::exited(0));
     assert_eq!(sink, b"ok");
 }

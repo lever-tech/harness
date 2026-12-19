@@ -11,7 +11,7 @@ use lh_core::{
     error::{Error, Result},
 };
 use lh_core::{
-    conversation::{REASON_LIMIT, Status},
+    conversation::{End, REASON_LIMIT},
     policy::Action,
     text,
 };
@@ -76,13 +76,12 @@ pub fn consult(
         action: Action::Ask,
         why: Some(format!("its program {why}")),
     };
-    let code = run.exit.and_then(|exit| exit.code());
-    Ok(match (run.status, code) {
-        (Status::Exited, Some(0)) => Ruling {
+    Ok(match run.end {
+        End::Exited { code: 0, .. } => Ruling {
             action: Action::Allow,
             why: None,
         },
-        (Status::Exited, Some(2)) => {
+        End::Exited { code: 2, .. } => {
             // A log holds no NUL, so the reason holds none either.
             let reason = String::from_utf8_lossy(&run.head).replace('\0', "\u{fffd}");
             let reason = text::prefix(reason.trim(), REASON_LIMIT).trim_end();
@@ -91,17 +90,17 @@ pub fn consult(
                 why: (!reason.is_empty()).then(|| reason.into()),
             }
         }
-        (Status::Exited, Some(code)) => ask(format!("exited {code}")),
-        (Status::Cancelled, _) => return Err(Error::new(Error::CANCELLED)),
-        (Status::Timeout, _) => ask(format!(
+        End::Exited { code, .. } => ask(format!("exited {code}")),
+        End::Cancelled { .. } => return Err(Error::new(Error::CANCELLED)),
+        End::Timeout { .. } => ask(format!(
             "did not decide within {}s",
             PROGRAM_TIMEOUT.as_secs()
         )),
-        (Status::Limit, _) => ask(format!(
+        End::Limit { .. } => ask(format!(
             "wrote more than {} KiB to stderr",
             STDERR_LIMIT / 1024
         )),
-        (Status::Failed, _) if run.spawn_error.is_some() => ask(format!(
+        End::Failed { .. } if run.spawn_error.is_some() => ask(format!(
             "{} did not start: {}",
             program.program().display(),
             run.spawn_error.unwrap_or_default()

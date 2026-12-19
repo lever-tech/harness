@@ -1,7 +1,7 @@
 //! Pure compaction policy: whole-atom tails, optional user preservation and
 //! output masking. Selection is independent of providers and log addresses.
 use crate::{
-    conversation::{Message, Role, Status, Transcript},
+    conversation::{Message, Role, Transcript},
     error::{Error, Result},
     text,
 };
@@ -212,10 +212,7 @@ fn mask(message: &mut Message) {
     };
     let result = &tool.result;
 
-    let status = match (result.status, result.exit_code) {
-        (Status::Exited, None) => "exited".into(),
-        _ => one_line(&result.headline(), MASK_STATUS_LIMIT),
-    };
+    let status = one_line(&result.headline(), MASK_STATUS_LIMIT);
 
     let Some(value) = &result.value else {
         if !tool.files.is_empty() {
@@ -287,7 +284,7 @@ fn atoms(messages: &[Message]) -> Result<Vec<Range<usize>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Assistant, Call, Status, ToolMessage, ToolResult, User};
+    use crate::conversation::{Assistant, Call, End, ToolMessage, ToolResult, User};
 
     fn text(role: Role, content: &str) -> Message {
         match role {
@@ -334,11 +331,7 @@ mod tests {
                 tool_calls: vec![Call::shell("one".into(), "{}".into())],
                 ..Assistant::text(String::new())
             }),
-            Message::tool(
-                "one".into(),
-                ToolResult::new(Status::Exited),
-                "output".repeat(1000),
-            ),
+            Message::tool("one".into(), ToolResult::exited(0), "output".repeat(1000)),
             text(Role::Assistant, "answer"),
         ]
     }
@@ -388,7 +381,6 @@ mod tests {
     fn optional_users_and_masking_are_bounded_and_leave_input_unchanged() {
         let mut messages = conversation();
         let result = &mut tool(&mut messages).result;
-        result.exit_code = Some(0);
         result.output_bytes = 6000;
         result.value = Some(stored_ref(6000));
         messages.push(text(Role::User, "new work"));
@@ -454,7 +446,6 @@ mod tests {
     fn masking_uses_compact_summary_strips_files_and_skips_unstored_values() {
         let mut messages = conversation();
         let result = &mut tool(&mut messages).result;
-        result.exit_code = Some(0);
         result.output_bytes = 6000;
         result.value = Some(stored_ref(6000));
         result.bound = Some("report".into());
@@ -515,7 +506,6 @@ mod tests {
 
         // 1. `view: true` shell attachment: `files` non-empty, `value: None`.
         let mut media_only = conversation();
-        tool(&mut media_only).result.exit_code = Some(0);
         tool(&mut media_only).content = "exit 0\nattached: image/png".into();
         tool(&mut media_only).files.push(png.clone());
         media_only.push(text(Role::User, "next"));
@@ -524,12 +514,12 @@ mod tests {
         assert_eq!(masked[5].content(), Some("[media omitted] (exit 0)"));
         assert!(!masked[5].content().unwrap().contains("[stored"));
 
-        // 2. Unbound value with `output_bytes = 0` and `exit_code = None`.
+        // 2. Unbound value with `output_bytes = 0`.
         let mut unbound = conversation();
         tool(&mut unbound).result.value = Some(stored_ref(4321));
         unbound.push(text(Role::User, "next"));
         let masked = policy.input(&unbound, false).unwrap();
-        assert_eq!(masked[5].content(), Some("[stored] (exited, 4321 bytes)"));
+        assert_eq!(masked[5].content(), Some("[stored] (exit 0, 4321 bytes)"));
 
         // 3. Short content without files is never bloated.
         let mut short = conversation();
@@ -543,8 +533,10 @@ mod tests {
         //    and short content with files is not grown when files are cleared.
         let mut noisy = conversation();
         let res = &mut tool(&mut noisy).result;
-        res.status = Status::Failed;
-        res.error = Some(format!("line1\nline2\n{}", "x".repeat(500)));
+        res.end = End::Failed {
+            error: format!("line1\nline2\n{}", "x".repeat(500)),
+            exit: None,
+        };
         res.value = Some(stored_ref(9000));
         res.bound = Some(format!("bad\nname\t{}", "y".repeat(200)));
         noisy.push(text(Role::User, "next"));
@@ -555,8 +547,10 @@ mod tests {
 
         let mut short_with_file = conversation();
         let res = &mut tool(&mut short_with_file).result;
-        res.status = Status::Failed;
-        res.error = Some("x".repeat(500));
+        res.end = End::Failed {
+            error: "x".repeat(500),
+            exit: None,
+        };
         res.value = Some(stored_ref(9000));
         tool(&mut short_with_file).content = "ok".into();
         tool(&mut short_with_file).files.push(png);

@@ -89,7 +89,7 @@ fn a_new_call_may_go_on_once_again() {
 
     session.reply(reasoning_only("one"));
     session.reply(calls(&[("c1", "ls")]));
-    session.ran("c1", lh_core::conversation::Status::Exited);
+    session.ran("c1", lh_core::conversation::End::exited(0));
 
     // The call that follows the tool result has its own one continue.
     session.reply(reasoning_only("two"));

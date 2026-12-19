@@ -5,7 +5,7 @@
 use super::common::*;
 use lh_core::time::Wall;
 use lh_core::{
-    conversation::{Assistant, Call, Message, Status, ToolMessage, ToolResult, User},
+    conversation::{Assistant, Call, End, Message, ToolMessage, ToolResult, User},
     error::{Error, Fact},
     media::{Kind, Media},
     policy::Action,
@@ -241,7 +241,7 @@ fn a_refusal_with_no_new_file_withholds_nothing() {
     let (files, _) = carried(&session);
     assert_eq!(files, vec![file.clone()]);
     session.reply(calls(&[("c1", "ls")]));
-    session.ran("c1", Status::Exited);
+    session.ran("c1", End::exited(0));
 
     let (files, _) = carried(&session);
     assert_eq!(files, vec![file]);
@@ -408,7 +408,7 @@ fn a_session_a_refusal_bricked_goes_on_after_one_more_refusal() {
     });
     let shown = Message::Tool(ToolMessage {
         tool_call_id: "c1".into(),
-        result: ToolResult::new(Status::Exited),
+        result: ToolResult::exited(0),
         content: "exit 0\n\nattached: image/png 480x300".into(),
         files: vec![file],
     });

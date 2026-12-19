@@ -6,7 +6,7 @@ impl OwnedChild {
     /// TERM the group, CONT it so a stopped process sees the TERM, keep
     /// reading during a grace period that ends early once the leader exited
     /// and the output closed, KILL the group and exact leader, then reap it.
-    fn stop(&mut self, capture: &mut Capture<'_>, end: &mut End) -> Result<ExitStatus> {
+    fn stop(&mut self, capture: &mut Capture<'_>, end: &mut Stop) -> Result<ExitStatus> {
         let pid = self.pid();
         if (signal_group(pid, libc::SIGTERM).and_then(|()| signal_group(pid, libc::SIGCONT)))
             .is_err()
@@ -264,13 +264,50 @@ fn zombie(pid: libc::pid_t) -> bool {
     }
 }
 
-/// How a run ended: the status, and the cause of `limit` or `failed`.
-type End = (Status, Option<&'static str>);
-const EXITED: End = (Status::Exited, None);
-const CLEANUP: End = (Status::Failed, Some(CLEANUP_FAILED));
-fn failed(error: &Error) -> End {
-    match error.name() {
-        name @ ("OutputLimit" | "FileLimit") => (Status::Limit, Some(name)),
-        _ => (Status::Failed, Some(CAPTURE_FAILED)),
+/// Why a run ended before its program did by itself: the harness stopped
+/// it, or lost it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopped {
+    Timeout,
+    Cancelled,
+    Limit(Limit),
+    /// The name of what failed.
+    Failed(&'static str),
+}
+impl Stopped {
+    /// The end of a run it stopped, whose program ended as `exit` where
+    /// one was waited for.
+    fn end(self, exit: Option<Exit>) -> End {
+        match self {
+            Self::Timeout => End::Timeout { exit },
+            Self::Cancelled => End::Cancelled { exit },
+            Self::Limit(limit) => End::Limit { limit, exit },
+            Self::Failed(error) => End::Failed {
+                error: error.into(),
+                exit,
+            },
+        }
+    }
+}
+/// How a run ended: stopped, or by itself.
+type Stop = Option<Stopped>;
+const EXITED: Stop = None;
+const CLEANUP: Stop = Some(Stopped::Failed(CLEANUP_FAILED));
+fn failed(error: &Error) -> Stop {
+    Some(match error.name() {
+        "OutputLimit" => Stopped::Limit(Limit::Output),
+        "FileLimit" => Stopped::Limit(Limit::File),
+        _ => Stopped::Failed(CAPTURE_FAILED),
+    })
+}
+/// How a program that was waited for ended.
+fn ended(status: ExitStatus) -> Exit {
+    match status.code() {
+        Some(code) => Exit::Code(code),
+        None => {
+            let signal = status.signal();
+
+            Exit::Signal(signal.expect("a waited program exited or a signal ended it"))
+        }
     }
 }

@@ -4,7 +4,7 @@
 //! from one shared aggregation core without duplicating math or I/O.
 use crate::record::Record;
 use lh_core::{
-    conversation::{Message, Status},
+    conversation::{End, Message},
     model::{CacheTtl, Wire},
     record::Purpose,
     time::{Day, Stretch, Wall},
@@ -743,7 +743,7 @@ impl<'a> SessionCursor<'a> {
                     .agg
                     .matches_base(ts, &self.model, &self.provider, &self.profile)
                 {
-                    let failed = !matches!(tool.result.status, Status::Exited);
+                    let failed = !matches!(tool.result.end, End::Exited { .. });
                     let key = bucket_key(
                         self.agg.filter.group_by,
                         ts,
@@ -2118,7 +2118,7 @@ mod tests {
         // it: a zero there would read as a session that called no tools.
         let tool = concat!(
             r#"{"type":"message","message":{"role":"tool","tool_call_id":"a","#,
-            r#""content":"out","result":{"status":"exited"}}}"#
+            r#""content":"out","result":{"status":"exited","exit_code":0}}}"#
         );
         let counts = |purpose: Option<Purpose>| {
             let mut agg = Aggregator::new(

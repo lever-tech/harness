@@ -6,7 +6,7 @@
 use super::Settings;
 use lh_config::layer::MeterSpec;
 use lh_core::{
-    conversation::{Status, TEXT_LIMIT, ToolMessage},
+    conversation::{End, Exit, TEXT_LIMIT, ToolMessage},
     text,
 };
 use lh_host::{
@@ -456,15 +456,14 @@ fn run_command(
         flag,
         clock,
     ) {
-        Ok(run) if run.status == Status::Exited && run.exit.is_some_and(|e| e.success()) => {
-            String::from_utf8_lossy(&out).into_owned()
-        }
-        Ok(run) if run.status == Status::Limit => String::from_utf8_lossy(&out).into_owned(),
-        Ok(run) if run.status == Status::Timeout => "[meter timed out]".into(),
-        Ok(run) if run.status == Status::Cancelled => String::new(),
-        Ok(run) => match run.exit.and_then(|e| e.code()) {
-            Some(code) => format!("[meter failed: exit {code}]"),
-            None => "[meter failed]".into(),
+        Ok(run) => match (&run.end, run.end.exit()) {
+            (End::Exited { code: 0, .. } | End::Limit { .. }, _) => {
+                String::from_utf8_lossy(&out).into_owned()
+            }
+            (End::Timeout { .. }, _) => "[meter timed out]".into(),
+            (End::Cancelled { .. }, _) => String::new(),
+            (_, Some(Exit::Code(code))) => format!("[meter failed: exit {code}]"),
+            (_, Some(Exit::Signal(_)) | None) => "[meter failed]".into(),
         },
         Err(_) => "[meter failed]".into(),
     }

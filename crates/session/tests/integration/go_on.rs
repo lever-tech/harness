@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_core::{
     compaction::Policy,
-    conversation::{Assistant, Message, Status},
+    conversation::{Assistant, End, Message},
     model::Wire,
     record::Purpose,
     status::Phase,
@@ -226,7 +226,7 @@ fn calls_a_stop_cut_short_stay_as_their_results_say() {
     session.prompt("p");
     session.reply(calls(&[("c1", "sleep 9"), ("c2", "ls")]));
     session.feed(Input::Stop);
-    session.ran("c1", Status::Cancelled);
+    session.ran("c1", End::Cancelled { exit: None });
     assert_eq!(outcome(&session), Outcome::Cancelled);
 
     go_on(&mut session);

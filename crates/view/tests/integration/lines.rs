@@ -2272,14 +2272,18 @@ fn a_block_whose_work_is_done_wears_no_shine() {
 
     // Its result is here: the row says what it did, and says it the same on
     // any frame, with no shine left on it.
-    let mut done = mirror([records(), vec![result("a")]].concat());
+    let failed = message(json!({
+        "role": "tool", "tool_call_id": "a", "content": "no",
+        "result": {"status": "exited", "exit_code": 1},
+    }));
+    let mut done = mirror([records(), vec![failed]].concat());
     done.status = Some(working());
     let settled = |now_ms: u64| words(Lines::new(&done, &env).at(now_ms).head(&key, 40, true));
     let row = &Lines::new(&done, &env).at(0).head(&key, 40, true)[0];
 
     assert!(!Lines::new(&done, &env).active(&key));
     assert_eq!(settled(0), settled(1_200));
-    assert!(settled(0)[0].ends_with("exited"));
+    assert!(settled(0)[0].ends_with("exit 1"));
     assert!(!shines(row));
     assert!(row.spans.iter().any(|span| span.style == Style::Muted));
 }

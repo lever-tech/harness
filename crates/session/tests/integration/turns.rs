@@ -1,7 +1,7 @@
 //! Turns, driven by values: no thread, no sleep, no clock.
 use super::common::*;
 use lh_core::{
-    conversation::{Message, Status, ToolMessage, ToolResult},
+    conversation::{End, Message, ToolMessage, ToolResult},
     policy::{Action, Approval},
     record::InputOrigin,
     status::Phase,
@@ -142,7 +142,7 @@ fn a_call_runs_when_allowed_and_its_result_goes_back() {
     assert!(session.has(|effect| matches!(effect, Effect::Sync)));
     assert_eq!(session.phase(), Some(Phase::Tool));
 
-    session.ran("c1", Status::Exited);
+    session.ran("c1", End::exited(0));
     session.reply(answer("two files"));
 
     assert_eq!(
@@ -211,7 +211,7 @@ fn without_an_approver_the_turn_ends_at_the_first_call_that_asks() {
 
     assert!(session.runs("c1"));
     assert!(session.machine.state().decision("c2").is_none());
-    session.ran("c1", Status::Exited);
+    session.ran("c1", End::exited(0));
     assert_eq!(
         session.kinds()[4..],
         [
@@ -247,7 +247,7 @@ fn a_policy_program_rules_before_each_call_runs() {
     });
     assert!(session.runs("c1"));
     assert!(session.machine.state().decision("c2").is_none());
-    session.ran("c1", Status::Exited);
+    session.ran("c1", End::exited(0));
     assert!(session.has(|effect| matches!(effect, Effect::Consult { call, .. } if call == "c2")));
 
     session.feed(Input::Ruled {
@@ -322,7 +322,7 @@ fn a_stop_ends_the_turn_from_every_stage() {
     session.feed(Input::Stop);
     assert!(session.has(|effect| matches!(effect, Effect::Kill { call } if call == "c1")));
     assert_eq!(session.phase(), Some(Phase::Stopping));
-    session.ran("c1", Status::Cancelled);
+    session.ran("c1", End::Cancelled { exit: None });
     assert_eq!(
         session.kinds()[6..],
         [
@@ -366,7 +366,7 @@ fn a_prompt_sent_meanwhile_joins_the_turn_at_its_next_step() {
     // While the call runs.
     session.prompt("and test");
     assert_eq!(session.machine.state().queue().len(), 1);
-    session.ran("c1", Status::Exited);
+    session.ran("c1", End::exited(0));
 
     // While the answer streams: the turn goes on instead of ending.
     session.prompt("then stop");
@@ -490,8 +490,8 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
 
     whole.prompt("go");
     whole.reply(calls(&[("c1", "ls"), ("c2", "id")]));
-    whole.ran("c1", Status::Exited);
-    whole.ran("c2", Status::Exited);
+    whole.ran("c1", End::exited(0));
+    whole.ran("c2", End::exited(0));
     whole.reply(answer("done"));
 
     for cut in 2..=whole.log.len() {
@@ -826,7 +826,7 @@ fn gemini_broken_streams_keep_shown_output_and_go_on_from_it() {
 
 #[test]
 fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
-    use lh_core::conversation::Status;
+    use lh_core::conversation::End;
     use lh_session::machine::{Exchange, Live};
 
     // 1. Steer during in-flight request with streamed thinking only: keeps the
@@ -880,7 +880,7 @@ fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
     assert!(session.has(|e| matches!(e, Effect::Kill { call } if call == "c1")));
 
     session.effects.clear();
-    session.ran("c1", Status::Cancelled);
+    session.ran("c1", End::Cancelled { exit: None });
     assert!(session.machine.state().queue().is_empty());
     let (third_req, request) = session.request_body();
     assert!(
@@ -942,7 +942,7 @@ fn a_fault_ends_the_turn_it_caught_as_failed() {
 
     // The host answers with a result for a call this reply never made: a
     // state the machine cannot explain, with one turn open.
-    let stray = ToolMessage::new("c9".into(), ToolResult::new(Status::Exited), "ok".into());
+    let stray = ToolMessage::new("c9".into(), ToolResult::exited(0), "ok".into());
     let effects = session.machine.handle(
         Input::Ran {
             call: "c1".into(),
@@ -1003,7 +1003,7 @@ fn a_log_a_fault_left_recovers_to_nothing_more() {
     session.reply(calls(&[("c1", "echo one")]));
     session.prompt("after");
 
-    let stray = ToolMessage::new("c9".into(), ToolResult::new(Status::Exited), "ok".into());
+    let stray = ToolMessage::new("c9".into(), ToolResult::exited(0), "ok".into());
     let effects = session.machine.handle(
         Input::Ran {
             call: "c1".into(),
@@ -1033,7 +1033,7 @@ fn a_log_a_fault_left_recovers_to_nothing_more() {
 
 #[test]
 fn a_steered_turn_leaves_stopping_once_the_prompt_goes() {
-    use lh_core::conversation::Status;
+    use lh_core::conversation::End;
     use lh_core::status::Phase;
 
     // Steered while the request is out: the next request is not stopping.
@@ -1058,7 +1058,7 @@ fn a_steered_turn_leaves_stopping_once_the_prompt_goes() {
     session.prompt("skip tools");
     session.feed(Input::Steer);
     assert_eq!(session.phase(), Some(Phase::Stopping));
-    session.ran("c1", Status::Cancelled);
+    session.ran("c1", End::Cancelled { exit: None });
     let _ = session.request();
     assert_eq!(session.phase(), Some(Phase::Requested));
 }

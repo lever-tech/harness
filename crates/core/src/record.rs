@@ -522,7 +522,7 @@ mod tests {
         legacy["summary"] = json!(true);
         assert!(serde_json::from_value::<Attempt>(legacy).is_err());
 
-        let legacy_result = json!({"status": "exited", "artifact": "old"});
+        let legacy_result = json!({"status": "exited", "exit_code": 0, "artifact": "old"});
         assert!(serde_json::from_value::<crate::conversation::ToolResult>(legacy_result).is_err());
     }
 

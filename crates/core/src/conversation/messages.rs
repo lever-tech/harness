@@ -435,7 +435,7 @@ impl Message {
         own.and_then(|own| text.get(..own)).unwrap_or(text)
     }
 }
-/// How a call ended. The first six come from the executor.
+/// What a log writes the end of a call under: the name of each `End`.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -443,16 +443,10 @@ pub enum Status {
     Signaled,
     Timeout,
     Cancelled,
-    /// Stopped at a size limit, named in `error`: `OutputLimit` or `FileLimit`.
     Limit,
-    /// The shell failed to start, or the harness failed before or while
-    /// running it; `error` names the cause.
     Failed,
-    /// The process stopped while the call was pending. It may have run.
     Interrupted,
-    /// It did not run, for the `reason`.
     Skipped,
-    /// The user wrote or changed this result.
     Edited,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -472,57 +466,254 @@ pub const CAPTURE_FAILED: &str = "CaptureFailed";
 pub const CLEANUP_FAILED: &str = "CleanupFailed";
 /// An MCP server did not start or answer as MCP says; the text says how.
 pub const SERVER_FAILED: &str = "ServerFailed";
-/// What happened to one call, kept beside the text the model reads.
+/// What happened to one call, kept beside the text the model reads. A log
+/// writes it flat, its end under `status` and the fields that end has.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WrittenResult", into = "WrittenResult")]
 pub struct ToolResult {
-    pub status: Status,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<Skip>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal: Option<i32>,
+    pub end: End,
     /// Bytes of output the call produced.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub output_bytes: usize,
     /// Wall-clock milliseconds the call took, when it ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
-    /// The cause of `limit` or `failed`, or why an `invalid` call cannot run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
     /// When the call began, on the wall clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<crate::time::Wall>,
     /// The call's primary value, when it produced one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<crate::value::Ref>,
     /// Its other values by name: `stderr`, a content block.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<crate::value::Part>,
     /// The name `store` bound to `value`. A result without a value binds none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
+}
+/// How a call ended, with what only that end has. The first six come from
+/// the executor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Its program ran to its end and gave `code`. `refused` says why what
+    /// it gave is no file, where the call was to show one.
+    Exited { code: i32, refused: Option<String> },
+    /// A signal ended its program.
+    Signaled { signal: i32 },
+    Timeout { exit: Option<Exit> },
+    Cancelled { exit: Option<Exit> },
+    /// Stopped at a size limit.
+    Limit { limit: Limit, exit: Option<Exit> },
+    /// The shell failed to start, or the harness failed before or while
+    /// running it; `error` names the cause.
+    Failed { error: String, exit: Option<Exit> },
+    /// The process stopped while the call was pending. It may have run.
+    Interrupted,
+    /// It did not run, for the `reason`. `why` is what a deny's program or
+    /// the user who declined said, or what an invalid call cannot run for.
+    Skipped { reason: Skip, why: Option<String> },
+    /// The user wrote or changed this result.
+    Edited,
+}
+/// How the program of a call that was stopped ended, where that was seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+/// The size limit a call stopped at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Output,
+    File,
+}
+impl Limit {
+    const ALL: [Self; 2] = [Self::Output, Self::File];
+
+    /// The name a log writes it under.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Output => "OutputLimit",
+            Self::File => "FileLimit",
+        }
+    }
+}
+impl End {
+    /// The end of a program that ran to its end and gave `code`.
+    pub fn exited(code: i32) -> Self {
+        Self::Exited {
+            code,
+            refused: None,
+        }
+    }
+    /// The status a log writes it under.
+    pub fn status(&self) -> Status {
+        match self {
+            Self::Exited { .. } => Status::Exited,
+            Self::Signaled { .. } => Status::Signaled,
+            Self::Timeout { .. } => Status::Timeout,
+            Self::Cancelled { .. } => Status::Cancelled,
+            Self::Limit { .. } => Status::Limit,
+            Self::Failed { .. } => Status::Failed,
+            Self::Interrupted => Status::Interrupted,
+            Self::Skipped { .. } => Status::Skipped,
+            Self::Edited => Status::Edited,
+        }
+    }
+    /// The reason it did not run for, where it did not.
+    pub fn skip(&self) -> Option<Skip> {
+        match self {
+            Self::Skipped { reason, .. } => Some(*reason),
+            _ => None,
+        }
+    }
+    /// How its program ended, where one was waited for.
+    pub fn exit(&self) -> Option<Exit> {
+        match self {
+            Self::Exited { code, .. } => Some(Exit::Code(*code)),
+            Self::Signaled { signal } => Some(Exit::Signal(*signal)),
+            Self::Timeout { exit }
+            | Self::Cancelled { exit }
+            | Self::Limit { exit, .. }
+            | Self::Failed { exit, .. } => *exit,
+            Self::Interrupted | Self::Skipped { .. } | Self::Edited => None,
+        }
+    }
+}
+/// A result as a log writes it: every field any end has, beside the status
+/// that says which of them it may have.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenResult {
+    status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<Skip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    output_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_ms: Option<crate::time::Wall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<crate::value::Ref>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<crate::value::Part>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound: Option<String>,
 }
 fn is_zero(count: &usize) -> bool {
     *count == 0
 }
-impl ToolResult {
-    pub fn new(status: Status) -> Self {
+impl TryFrom<WrittenResult> for ToolResult {
+    type Error = String;
+
+    fn try_from(written: WrittenResult) -> std::result::Result<Self, String> {
+        let WrittenResult {
+            status,
+            reason,
+            exit_code,
+            signal,
+            output_bytes,
+            elapsed_ms,
+            error,
+            started_ms,
+            value,
+            parts,
+            bound,
+        } = written;
+
+        let other = || format!("a {status:?} result holds what is another end's");
+        // How a stopped program ended: by a code or by a signal, never both.
+        let exit = match (exit_code, signal) {
+            (Some(_), Some(_)) => return Err(other()),
+            (Some(code), None) => Some(Exit::Code(code)),
+            (None, Some(signal)) => Some(Exit::Signal(signal)),
+            (None, None) => None,
+        };
+        let end = match (status, reason, exit, error) {
+            (Status::Exited, None, Some(Exit::Code(code)), refused) => {
+                End::Exited { code, refused }
+            }
+            (Status::Signaled, None, Some(Exit::Signal(signal)), None) => {
+                End::Signaled { signal }
+            }
+            (Status::Timeout, None, exit, None) => End::Timeout { exit },
+            (Status::Cancelled, None, exit, None) => End::Cancelled { exit },
+            (Status::Limit, None, exit, Some(name)) => {
+                let limit = Limit::ALL.into_iter().find(|limit| limit.name() == name);
+                let limit = limit.ok_or(format!("{name:?} is no limit"))?;
+
+                End::Limit { limit, exit }
+            }
+            (Status::Failed, None, exit, Some(error)) => End::Failed { error, exit },
+            (Status::Interrupted, None, None, None) => End::Interrupted,
+            (Status::Skipped, Some(reason), None, why) => End::Skipped { reason, why },
+            (Status::Edited, None, None, None) => End::Edited,
+            _ => return Err(other()),
+        };
+
+        Ok(Self {
+            end,
+            output_bytes,
+            elapsed_ms,
+            started_ms,
+            value,
+            parts,
+            bound,
+        })
+    }
+}
+impl From<ToolResult> for WrittenResult {
+    fn from(result: ToolResult) -> Self {
+        let status = result.end.status();
+        let (exit_code, signal) = match result.end.exit() {
+            Some(Exit::Code(code)) => (Some(code), None),
+            Some(Exit::Signal(signal)) => (None, Some(signal)),
+            None => (None, None),
+        };
+        let (reason, error) = match result.end {
+            End::Exited { refused, .. } => (None, refused),
+            End::Limit { limit, .. } => (None, Some(limit.name().into())),
+            End::Failed { error, .. } => (None, Some(error)),
+            End::Skipped { reason, why } => (Some(reason), why),
+            End::Signaled { .. }
+            | End::Timeout { .. }
+            | End::Cancelled { .. }
+            | End::Interrupted
+            | End::Edited => (None, None),
+        };
+
         Self {
             status,
-            reason: None,
-            exit_code: None,
-            signal: None,
+            reason,
+            exit_code,
+            signal,
+            output_bytes: result.output_bytes,
+            elapsed_ms: result.elapsed_ms,
+            error,
+            started_ms: result.started_ms,
+            value: result.value,
+            parts: result.parts,
+            bound: result.bound,
+        }
+    }
+}
+impl ToolResult {
+    /// A result that ended as `end`, with no output and no value.
+    pub fn new(end: End) -> Self {
+        Self {
+            end,
             output_bytes: 0,
             elapsed_ms: None,
-            error: None,
             started_ms: None,
             value: None,
             parts: Vec::new(),
             bound: None,
         }
+    }
+    /// A result whose program ran to its end and gave `code`.
+    pub fn exited(code: i32) -> Self {
+        Self::new(End::exited(code))
     }
     /// Whether the values this result names may be recorded: each valid, and
     /// a bound name only with a value to bind.
@@ -535,73 +726,67 @@ impl ToolResult {
 
         value && bound && crate::value::valid_parts(&self.parts)
     }
-    pub fn skipped(reason: Skip) -> Self {
-        Self {
-            reason: Some(reason),
-            ..Self::new(Status::Skipped)
-        }
+    pub fn skipped(reason: Skip, why: Option<String>) -> Self {
+        Self::new(End::Skipped { reason, why })
     }
-    pub fn invalid(reason: &str) -> Self {
-        Self {
-            error: Some(text::prefix(reason, REASON_LIMIT).into()),
-            ..Self::skipped(Skip::Invalid)
-        }
+    pub fn invalid(why: &str) -> Self {
+        let why = text::prefix(why, REASON_LIMIT).into();
+
+        Self::skipped(Skip::Invalid, Some(why))
     }
     /// Why a batch stops after a call that ended like this: the user stopped
     /// it, or the harness lost its output or processes. Anything else, a
     /// timeout included, goes back to the model.
     pub fn stop(&self) -> Option<Error> {
-        match (self.status, self.error.as_deref()) {
-            (Status::Cancelled, _) => Some(Error::new(Error::CANCELLED)),
-            (Status::Failed, Some(CAPTURE_FAILED)) => Some(Error::new(CAPTURE_FAILED)),
-            (Status::Failed, Some(CLEANUP_FAILED)) => Some(Error::new(CLEANUP_FAILED)),
+        match &self.end {
+            End::Cancelled { .. } => Some(Error::new(Error::CANCELLED)),
+            End::Failed { error, .. } => match error.as_str() {
+                CAPTURE_FAILED => Some(Error::new(CAPTURE_FAILED)),
+                CLEANUP_FAILED => Some(Error::new(CLEANUP_FAILED)),
+                _ => None,
+            },
             _ => None,
         }
     }
     /// The first line the model reads: what happened, in words.
     pub fn headline(&self) -> String {
-        let (code, signal) = (self.exit_code.unwrap_or(-1), self.signal.unwrap_or(0));
-        let error = self.error.as_deref();
-        match (self.status, self.reason) {
-            (Status::Exited, _) => format!("exit {code}"),
-            (Status::Signaled, _) => format!("killed by signal {signal}"),
-            (Status::Cancelled, _) => "cancelled by the user".into(),
-            (Status::Timeout, _) => "timed out".into(),
-            (Status::Limit, _) if error == Some("FileLimit") => format!(
-                "stopped: the file passed {} MiB",
-                media::FILE_LIMIT / (1024 * 1024)
-            ),
-            (Status::Limit, _) => format!(
-                "stopped: output passed {} MiB",
-                OUTPUT_LIMIT / (1024 * 1024)
-            ),
-            (Status::Failed, _) => match error {
-                Some(SPAWN_FAILED) => "the shell failed to start".into(),
-                Some(CAPTURE_FAILED) => "reading the output failed".into(),
-                Some(CLEANUP_FAILED) => "stopping the process group failed".into(),
-                Some(SERVER_FAILED) => "the MCP server failed".into(),
-                _ => format!("failed: {}", error.unwrap_or("error")),
+        match &self.end {
+            End::Exited { code, .. } => format!("exit {code}"),
+            End::Signaled { signal } => format!("killed by signal {signal}"),
+            End::Cancelled { .. } => "cancelled by the user".into(),
+            End::Timeout { .. } => "timed out".into(),
+            End::Limit { limit, .. } => match limit {
+                Limit::File => format!(
+                    "stopped: the file passed {} MiB",
+                    media::FILE_LIMIT / (1024 * 1024)
+                ),
+                Limit::Output => format!(
+                    "stopped: output passed {} MiB",
+                    OUTPUT_LIMIT / (1024 * 1024)
+                ),
             },
-            (Status::Interrupted, _) => {
+            End::Failed { error, .. } => match error.as_str() {
+                SPAWN_FAILED => "the shell failed to start".into(),
+                CAPTURE_FAILED => "reading the output failed".into(),
+                CLEANUP_FAILED => "stopping the process group failed".into(),
+                SERVER_FAILED => "the MCP server failed".into(),
+                error => format!("failed: {error}"),
+            },
+            End::Interrupted => {
                 "interrupted: the harness stopped while this call was pending; it may have run"
                     .into()
             }
-            (Status::Skipped, Some(Skip::Denied)) => match error {
-                Some(why) => format!("not run: denied by policy: {why}"),
-                None => "not run: denied by policy".into(),
+            End::Skipped { reason, why } => match (reason, why) {
+                (Skip::Denied, Some(why)) => format!("not run: denied by policy: {why}"),
+                (Skip::Denied, None) => "not run: denied by policy".into(),
+                (Skip::Declined, Some(note)) => format!("not run: the user declined: {note}"),
+                (Skip::Declined, None) => "not run: the user declined".into(),
+                (Skip::ApprovalRequired, _) => "not run: it needs the user's approval".into(),
+                (Skip::Invalid, Some(why)) => format!("not run: {why}"),
+                (Skip::Invalid, None) => "not run: invalid".into(),
+                (Skip::NotRun, _) => "not run".into(),
             },
-            (Status::Skipped, Some(Skip::Declined)) => match error {
-                Some(note) => format!("not run: the user declined: {note}"),
-                None => "not run: the user declined".into(),
-            },
-            (Status::Skipped, Some(Skip::ApprovalRequired)) => {
-                "not run: it needs the user's approval".into()
-            }
-            (Status::Skipped, Some(Skip::Invalid)) => {
-                format!("not run: {}", error.unwrap_or("invalid"))
-            }
-            (Status::Skipped, _) => "not run".into(),
-            (Status::Edited, _) => "edited".into(),
+            End::Edited => "edited".into(),
         }
     }
 }

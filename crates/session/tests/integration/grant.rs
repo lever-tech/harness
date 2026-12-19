@@ -250,7 +250,7 @@ fn the_decision_names_the_sessions_own_layer_and_rule() {
         _ => None,
     });
     assert_eq!(job.unwrap().grant.depth(), 2, "a target gets the grant");
-    session.ran("status", lh_core::conversation::Status::Exited);
+    session.ran("status", lh_core::conversation::End::exited(0));
 
     // The lead allows a push; the child's own layer denies it, and stands.
     let push = policy(&session, "push").unwrap();
@@ -260,7 +260,7 @@ fn the_decision_names_the_sessions_own_layer_and_rule() {
         push.why.as_deref(),
         Some("shell rule 2 \"git push.*\": deny")
     );
-    assert_eq!(result(&session, "push").reason, Some(Skip::Denied));
+    assert_eq!(result(&session, "push").end.skip(), Some(Skip::Denied));
 
     // The lead's deny of a push and ask of a `make` are its own: the
     // child's own rule asks, and somebody can answer.
@@ -355,7 +355,7 @@ fn only_the_own_layers_program_is_asked() {
     let a = policy(&session, "a").unwrap();
     assert_eq!((a.layer, a.decision), (0, Some(Action::Allow)));
     assert!(session.runs("a"));
-    session.ran("a", lh_core::conversation::Status::Exited);
+    session.ran("a", lh_core::conversation::End::exited(0));
 
     // Its deny decides the next call, and no other program is asked.
     session.effects.clear();
@@ -403,7 +403,7 @@ fn what_the_own_layer_offers_is_there_and_what_it_lacks_is_not() {
         ],
     );
 
-    let said = |id: &str| result(&session, id).error.clone().unwrap_or_default();
+    let said = |id: &str| why(result(&session, id)).unwrap_or_default();
 
     // `notes` and `jira` are the lead's, and stay there.
     assert_eq!(
@@ -416,19 +416,19 @@ fn what_the_own_layer_offers_is_there_and_what_it_lacks_is_not() {
     );
 
     for id in ["notes", "jira"] {
-        assert_eq!(result(&session, id).reason, Some(Skip::Invalid));
+        assert_eq!(result(&session, id).end.skip(), Some(Skip::Invalid));
         assert!(policy(&session, id).is_none(), "{id} met no rule");
     }
 
     // `slack` is the child's own server, so discovery runs directly.
     assert!(session.runs("slack"));
     session.effects.clear();
-    session.ran("slack", lh_core::conversation::Status::Exited);
+    session.ran("slack", lh_core::conversation::End::exited(0));
 
     // `ops` is the child's own name, so the send is made.
     assert!(session.runs("ops"), "the lead has no say in a profile");
     session.effects.clear();
-    session.ran("ops", lh_core::conversation::Status::Exited);
+    session.ran("ops", lh_core::conversation::End::exited(0));
 
     // `private` is the child's own mount, so its files are read: a call the
     // lead could not make is frozen for its target here.

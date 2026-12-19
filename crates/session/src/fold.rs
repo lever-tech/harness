@@ -22,7 +22,7 @@ use lh_core::{
     argv::{self, Shell},
     compaction,
     conversation::{
-        Assistant, Call, Message, PROMPT_LIMIT, Role, Skip, Status, ToolResult, Transcript,
+        Assistant, Call, End, Message, PROMPT_LIMIT, Role, Skip, ToolResult, Transcript,
         child_named,
     },
     error::{Error, Result},
@@ -439,9 +439,12 @@ impl State {
             return false;
         };
 
-        match (result.status, result.reason) {
-            (Status::Skipped, Some(Skip::Invalid)) => true,
-            (Status::Skipped, reason) => reason.is_some() && reason == expected,
+        match &result.end {
+            End::Skipped {
+                reason: Skip::Invalid,
+                ..
+            } => true,
+            End::Skipped { reason, .. } => Some(*reason) == expected,
             _ => expected.is_none(),
         }
     }

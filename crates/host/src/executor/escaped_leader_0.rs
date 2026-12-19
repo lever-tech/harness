@@ -120,14 +120,12 @@ fn timeout_and_cancellation_kill_the_escaped_leader_not_its_new_group() {
             false => fixture.clock.advance(Duration::from_secs(60)),
         });
         let run = run.unwrap();
-        let status = if cancelled {
-            Status::Cancelled
-        } else {
-            Status::Timeout
+        let exit = Some(Exit::Signal(libc::SIGKILL));
+        let ended = match cancelled {
+            true => End::Cancelled { exit },
+            false => End::Timeout { exit },
         };
-        assert_eq!(run.status, status);
-        assert_eq!(run.error, None);
-        assert_eq!(run.exit.unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(run.end, ended);
         assert!(!run.escaped, "the owned leader's output must close");
         // SAFETY: read-only query; cleanup must not signal the joined group.
         assert_eq!(unsafe { libc::getpgrp() }, group);

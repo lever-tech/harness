@@ -3,8 +3,8 @@ use super::{STATEMENT_MOST, format, trimmed_block};
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
-        self, AgentAction, AgentArguments, Arguments, Call, McpArguments, McpAsk, Skip, Status,
-        Tool, ToolResult,
+        self, AgentAction, AgentArguments, Arguments, Call, End, McpArguments, McpAsk, Skip, Tool,
+        ToolResult,
     },
     error::Result,
     policy::{self, Action},
@@ -38,7 +38,7 @@ pub(in crate::page) fn going(called: &Called) -> bool {
 /// none: a call still waiting for the person has not been skipped yet.
 pub(super) fn skipped(called: &Called) -> Option<Skip> {
     if let Some(result) = called.result.as_ref().and_then(|said| said.result()) {
-        return (result.status == Status::Skipped).then(|| result.reason.unwrap_or(Skip::NotRun));
+        return result.end.skip();
     }
 
     // Nothing ran, and only a refusal says nothing will. Rules that could
@@ -55,7 +55,7 @@ pub(super) fn failed(called: &Called) -> bool {
     skipped(called).is_none()
         && called.result.as_ref().is_some_and(|said| {
             said.result()
-                .is_none_or(|result| result.status != Status::Exited || result.exit_code != Some(0))
+                .is_none_or(|result| !matches!(result.end, End::Exited { code: 0, .. }))
         })
 }
 
@@ -193,23 +193,22 @@ pub fn went(result: Option<&ToolResult>) -> String {
         return String::new();
     };
 
-    match (result.status, result.reason) {
-        (Status::Exited, _) => match result.exit_code {
-            Some(code) if code != 0 => format!("exit {code}"),
-            _ => "ok".into(),
+    match &result.end {
+        End::Exited { code: 0, .. } => "ok".into(),
+        End::Exited { code, .. } => format!("exit {code}"),
+        End::Skipped { reason, .. } => match reason {
+            Skip::Denied => "denied".into(),
+            Skip::Declined => "declined".into(),
+            Skip::ApprovalRequired => "asks".into(),
+            Skip::NotRun | Skip::Invalid => "not run".into(),
         },
-        (Status::Skipped, Some(Skip::Denied)) => "denied".into(),
-        (Status::Skipped, Some(Skip::Declined)) => "declined".into(),
-        (Status::Skipped, Some(Skip::ApprovalRequired)) => "asks".into(),
-        (Status::Skipped, Some(Skip::NotRun | Skip::Invalid)) => "not run".into(),
-        (Status::Skipped, None) => "not run".into(),
-        (Status::Signaled, _) => "signaled".into(),
-        (Status::Timeout, _) => "timed out".into(),
-        (Status::Cancelled, _) => "cancelled".into(),
-        (Status::Limit, _) => "over the limit".into(),
-        (Status::Failed, _) => "failed".into(),
-        (Status::Interrupted, _) => "interrupted".into(),
-        (Status::Edited, _) => "edited".into(),
+        End::Signaled { .. } => "signaled".into(),
+        End::Timeout { .. } => "timed out".into(),
+        End::Cancelled { .. } => "cancelled".into(),
+        End::Limit { .. } => "over the limit".into(),
+        End::Failed { .. } => "failed".into(),
+        End::Interrupted => "interrupted".into(),
+        End::Edited => "edited".into(),
     }
 }
 
@@ -464,26 +463,20 @@ fn state(called: &Called) -> String {
         };
     };
 
-    match (result.status, result.reason) {
-        (Status::Exited, _) if result.exit_code == Some(0) => String::new(),
-        (Status::Exited, _) if child => "failed".into(),
-        (Status::Exited, _) => result
-            .exit_code
-            .map_or_else(|| "exited".into(), |code| format!("exit {code}")),
-        (Status::Signaled, _) => result
-            .signal
-            .map_or_else(|| "signaled".into(), |signal| format!("signal {signal}")),
-        (Status::Timeout, _) => "timeout".into(),
-        (Status::Cancelled, _) => "cancelled".into(),
-        (Status::Interrupted, _) => "interrupted, may have run".into(),
-        (Status::Skipped, reason) => unrun(reason).into(),
-        (Status::Failed | Status::Limit, _) => result
-            .error
-            .as_deref()
-            .map(collapse_lines)
+    match &result.end {
+        End::Exited { code: 0, .. } => String::new(),
+        End::Exited { .. } if child => "failed".into(),
+        End::Exited { code, .. } => format!("exit {code}"),
+        End::Signaled { signal } => format!("signal {signal}"),
+        End::Timeout { .. } => "timeout".into(),
+        End::Cancelled { .. } => "cancelled".into(),
+        End::Interrupted => "interrupted, may have run".into(),
+        End::Skipped { reason, .. } => unrun(Some(*reason)).into(),
+        End::Limit { limit, .. } => limit.name().into(),
+        End::Failed { error, .. } => Some(collapse_lines(error))
             .filter(|error| !error.is_empty())
             .unwrap_or_else(|| "failed".into()),
-        (Status::Edited, _) => "edited".into(),
+        End::Edited => "edited".into(),
     }
 }
 

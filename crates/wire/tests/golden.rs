@@ -1,7 +1,7 @@
 //! Golden real-provider transcript corpus replayed across multiple chunk widths
 //! `[1, 7, 4096]` plus next-turn replay round-trip checks.
 use lh_core::{
-    conversation::{Assistant, Message, Role, Status, ToolResult},
+    conversation::{Assistant, Message, Role, ToolResult},
     diagnostic::Provider,
     error::{Error, Result},
     media::Urls,
@@ -140,11 +140,7 @@ fn roundtrip_check(frame: &Frame, mut reply: Assistant, expect_replay_substring:
     let calls = reply.tool_calls.clone();
     turn2.push(reply.into());
     for call in calls {
-        turn2.push(Message::tool(
-            call.id,
-            ToolResult::new(Status::Exited),
-            "ok".into(),
-        ));
+        turn2.push(Message::tool(call.id, ToolResult::exited(0), "ok".into()));
     }
     if turn2.last().is_some_and(|m| m.role() == Role::Assistant) {
         turn2.push(Message::user("next".into()));

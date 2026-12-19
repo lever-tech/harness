@@ -97,9 +97,9 @@ impl Run {
                 "\n"
             };
             // Past the limit, only its first bytes were stored.
-            let stored = match (self.status, self.total % (1 << 20)) {
-                (Status::Limit, 0) => format!("first {} MiB", self.total >> 20),
-                (Status::Limit, _) => format!("first {} bytes", self.total),
+            let stored = match (&self.end, self.total % (1 << 20)) {
+                (End::Limit { .. }, 0) => format!("first {} MiB", self.total >> 20),
+                (End::Limit { .. }, _) => format!("first {} bytes", self.total),
                 _ => "full output".into(),
             };
 

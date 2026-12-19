@@ -27,14 +27,14 @@ fn png() -> Media {
     Media::new(crate::media::Kind::Png, 10, Some((1, 1)), lh_core::value::Id::try_from(sha256).unwrap()).unwrap()
 }
 fn result(id: &str, text: &str) -> Message {
-    let result = conversation::ToolResult::new(conversation::Status::Exited);
+    let result = conversation::ToolResult::exited(0);
     Message::tool(id.into(), result, text.into())
 }
 /// The result of a call that showed `png`.
 fn viewed(id: &str, text: &str) -> Message {
     Message::Tool(conversation::ToolMessage {
         tool_call_id: id.into(),
-        result: conversation::ToolResult::new(conversation::Status::Exited),
+        result: conversation::ToolResult::exited(0),
         content: text.into(),
         files: vec![png()],
     })

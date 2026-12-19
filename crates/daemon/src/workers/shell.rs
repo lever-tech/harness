@@ -2,7 +2,7 @@
 use super::{Job, Settings};
 use crate::actor::Handle;
 use lh_core::{
-    conversation::{self, Status, ToolMessage, ToolResult},
+    conversation::{self, End, ToolMessage, ToolResult},
     error::{Error, Result},
     tool::ShellCall,
     value::{DIAGNOSTIC_LIMIT, Kind, Load, Part, VALUE_LIMIT},
@@ -113,8 +113,11 @@ fn perform(
     let run = match ran {
         Ok(run) => run,
         Err(error) => {
+            let failed = End::Failed {
+                error: error.name().into(),
+                exit: None,
+            };
             let result = ToolResult {
-                error: Some(error.name().into()),
                 started_ms: Some(
                     settings
                         .clock
@@ -122,13 +125,13 @@ fn perform(
                         .before(settings.clock.since_moment(started)),
                 ),
                 elapsed_ms: Some(settings.clock.since_moment(started)),
-                ..ToolResult::new(Status::Failed)
+                ..ToolResult::new(failed)
             };
             let text = result.headline();
             return Ok(ToolMessage::new(call.tool_call_id.clone(), result, text));
         }
     };
-    let partial = run.status != Status::Exited || run.escaped;
+    let partial = !matches!(run.end, End::Exited { .. }) || run.escaped;
     let mut files = Vec::new();
     let (mut result, mut text) = if call.view {
         let (result, text, media) =
@@ -149,11 +152,7 @@ fn perform(
         let mut diagnostic = objects.writer(DIAGNOSTIC_LIMIT)?;
         diagnostic.write_all(&stderr)?;
         let diagnostic = diagnostic.finish(Kind::Bytes, None, partial || dropped)?;
-        let shown = executor::Run::of(
-            (Status::Exited, None, None),
-            &stderr,
-            (DIAGNOSTIC_LIMIT as usize, keep),
-        );
+        let shown = executor::Run::shown(&stderr, (DIAGNOSTIC_LIMIT as usize, keep));
         if !text.ends_with('\n') {
             text.push('\n');
         }

@@ -141,7 +141,7 @@ fn files_go_in_the_call_output_and_the_user_content() {
     };
     let viewed = conversation::ToolMessage {
         tool_call_id: "c1".into(),
-        result: conversation::ToolResult::new(conversation::Status::Exited),
+        result: conversation::ToolResult::exited(0),
         content: "exit 0".into(),
         files: vec![file('b', png, None)],
     };

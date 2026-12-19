@@ -910,7 +910,7 @@ fn kill_cancels_running_shell() {
     session.actor.workers().kill("sleeping");
     let records = session.finish();
     assert!(records.iter().any(|record| matches!(record, Record::Message { message, .. }
-        if message.role() == Role::Tool && message.result().is_some_and(|result| result.status == lh_core::conversation::Status::Cancelled))));
+        if message.role() == Role::Tool && message.result().is_some_and(|result| result.end.status() == lh_core::conversation::Status::Cancelled))));
     peer.finish();
 }
 
@@ -1044,7 +1044,7 @@ fn shell_timeout_and_effect_slot_bound() {
     session.clock.advance(Duration::from_secs(2));
     let records = session.finish();
     assert!(records.iter().any(|record| matches!(record, Record::Message { message, .. }
-        if message.role() == Role::Tool && message.result().is_some_and(|result| result.status == lh_core::conversation::Status::Timeout))));
+        if message.role() == Role::Tool && message.result().is_some_and(|result| result.end.status() == lh_core::conversation::Status::Timeout))));
     peer.finish();
 }
 

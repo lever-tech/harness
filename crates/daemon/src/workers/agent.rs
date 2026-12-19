@@ -227,6 +227,7 @@ fn loaded(
 mod tests {
     use super::*;
     use crate::actor::{self, Mail};
+    use lh_core::conversation::End;
     use std::sync::Mutex;
 
     /// A registry that drops a callback still gives its parent exactly one
@@ -407,7 +408,7 @@ mod tests {
             panic!("the call ended with its answer");
         };
         assert_eq!(call, "c4");
-        assert_eq!(message.result.exit_code, Some(0));
+        assert_eq!(message.result.end, End::exited(0));
         assert_eq!(message.content, "full child output");
         job.join();
     }
@@ -479,7 +480,7 @@ mod tests {
             panic!("the call ended with an error result");
         };
         assert_eq!(call, "c6");
-        assert_eq!(message.result.exit_code, Some(1));
+        assert_eq!(message.result.end, End::exited(1));
         assert_eq!(message.content, "MissingDispatch");
         job.join();
     }

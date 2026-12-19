@@ -69,8 +69,8 @@ fn kind(record: &Record) -> String {
         }
         Record::Message { message, .. } => match &message.result() {
             Some(result) => {
-                let status = serde_json::to_value(result.status).unwrap();
-                let reason = serde_json::to_value(result.reason).unwrap();
+                let status = serde_json::to_value(result.end.status()).unwrap();
+                let reason = serde_json::to_value(result.end.skip()).unwrap();
                 reason.as_str().or(status.as_str()).unwrap().to_owned()
             }
             None => value["message"]["role"].as_str().unwrap().to_owned(),

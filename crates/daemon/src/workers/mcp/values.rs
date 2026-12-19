@@ -41,7 +41,6 @@ pub(super) fn finish(
     let mut result = ToolResult {
         value,
         parts,
-        exit_code: Some(i32::from(failed)),
         elapsed_ms: Some(settings.clock.since_moment(started)),
         started_ms: Some(
             settings
@@ -49,7 +48,7 @@ pub(super) fn finish(
                 .wall()
                 .before(settings.clock.since_moment(started)),
         ),
-        ..ToolResult::new(Status::Exited)
+        ..ToolResult::exited(i32::from(failed))
     };
     result.output_bytes = result
         .value
@@ -169,7 +168,7 @@ fn render(
         .filter(|_| result.value.is_some())
     {
         let bytes = structured.map_or(joined.as_bytes(), |raw| raw.get().as_bytes());
-        let run = executor::Run::of((Status::Exited, None, None), bytes, (OUTPUT_LIMIT, keep));
+        let run = executor::Run::shown(bytes, (OUTPUT_LIMIT, keep));
         content += "\n";
         content += &run.stored(store);
         String::new()

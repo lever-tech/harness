@@ -1,6 +1,6 @@
 //! Going back to an earlier context, and forward again.
 use super::common::*;
-use lh_core::conversation::Status;
+use lh_core::conversation::End;
 use lh_session::{
     fold::{Slot, State},
     history::History,
@@ -244,8 +244,8 @@ fn a_point_inside_a_batch_of_calls_goes_on_with_the_calls_still_to_come() {
 
     session.prompt("go");
     session.reply(calls(&[("a", "one"), ("b", "two")]));
-    session.ran("a", Status::Exited);
-    session.ran("b", Status::Exited);
+    session.ran("a", End::exited(0));
+    session.ran("b", End::exited(0));
     session.reply(answer("done"));
 
     let (prompt, first, last) = (at(&session, "go"), at(&session, "a"), at(&session, "b"));
@@ -270,7 +270,7 @@ fn a_point_inside_a_batch_of_calls_goes_on_with_the_calls_still_to_come() {
     // From the first result: its call is answered, and the second is what
     // the turn goes on with.
     rewind(&mut session, first);
-    assert_eq!(context(&session), ["go", "", "exit -1"]);
+    assert_eq!(context(&session), ["go", "", "exit 0"]);
     assert_eq!(pending(&session), ["b"]);
     assert!(placed_in_window(&session, 2) > 0);
     placed_in_window(&session, 4);
@@ -281,10 +281,10 @@ fn a_point_inside_a_batch_of_calls_goes_on_with_the_calls_still_to_come() {
     session.feed(Input::Continue { attended: false });
     assert!(session.runs("b"));
 
-    session.ran("b", Status::Exited);
+    session.ran("b", End::exited(0));
     let (request, body) = session.request_body();
     let said = texts((body.messages.iter()).map(|message| &**message));
-    assert_eq!(said, ["go", "", "exit -1", "exit -1"]);
+    assert_eq!(said, ["go", "", "exit 0", "exit 0"]);
 
     let answered = Input::Replied {
         request,
@@ -309,8 +309,8 @@ fn before_a_call() -> Session {
 
     session.prompt("go");
     session.reply(calls(&[("a", "one"), ("b", "two")]));
-    session.ran("a", Status::Exited);
-    session.ran("b", Status::Exited);
+    session.ran("a", End::exited(0));
+    session.ran("b", End::exited(0));
     session.reply(answer("done"));
     session.effects.clear();
 
@@ -339,10 +339,10 @@ fn a_compact_at_a_call_still_to_come_is_refused_and_the_call_still_runs() {
     session.feed(Input::Continue { attended: false });
     assert!(session.runs("a"));
 
-    session.ran("a", Status::Exited);
+    session.ran("a", End::exited(0));
     assert!(session.runs("b"));
 
-    session.ran("b", Status::Exited);
+    session.ran("b", End::exited(0));
     assert_eq!(session.machine.fault(), None);
     assert!(State::replay(&session.log).is_ok());
 }
@@ -369,10 +369,10 @@ fn a_copy_of_a_log_that_stands_before_a_call_runs_it_with_the_first_prompt() {
     forked.prompt("again");
     assert!(forked.runs("a"));
 
-    forked.ran("a", Status::Exited);
+    forked.ran("a", End::exited(0));
     assert!(forked.runs("b"));
 
-    forked.ran("b", Status::Exited);
+    forked.ran("b", End::exited(0));
     let (_, request) = forked.request_body();
     let said = texts((request.messages.iter()).map(|message| &**message));
     assert_eq!(said.last().map(String::as_str), Some("again"));
@@ -424,10 +424,10 @@ fn a_parent_s_prompt_at_a_call_still_to_come_runs_it_first() {
     });
     assert!(session.runs("a"));
 
-    session.ran("a", Status::Exited);
+    session.ran("a", End::exited(0));
     assert!(session.runs("b"));
 
-    session.ran("b", Status::Exited);
+    session.ran("b", End::exited(0));
     let (_, request) = session.request_body();
     let said = texts((request.messages.iter()).map(|message| &**message));
     assert_eq!(said.last().map(String::as_str), Some("work"));

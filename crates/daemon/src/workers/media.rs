@@ -1,7 +1,7 @@
 //! Durable viewed files and request-local encoding. No bytes survive a request.
 use super::Settings;
 use lh_core::{
-    conversation::{Message, Status, ToolResult},
+    conversation::{End, Limit, Message, ToolResult},
     error::{Error, Fact, Result},
     media::{FILE_LIMIT, Media, Urls},
     time::Moment,
@@ -22,10 +22,10 @@ pub(super) fn attach(
     started: Moment,
     number: usize,
 ) -> Result<(ToolResult, String, Option<Media>)> {
-    if run.error == Some("OutputLimit") {
-        run.error = Some("FileLimit");
+    if let End::Limit { limit, .. } = &mut run.end {
+        *limit = Limit::File;
     }
-    let success = run.status == Status::Exited && run.exit.is_some_and(|exit| exit.success());
+    let success = matches!(run.end, End::Exited { code: 0, .. });
     let detected = if success {
         if bytes.is_empty() {
             Err("stdout was empty".into())
@@ -33,14 +33,14 @@ pub(super) fn attach(
             media::detect(bytes, &settings.config.profile.media, "stdout")
         }
     } else {
-        Err(match run.status {
-            Status::Exited => "the command failed",
-            Status::Timeout => "the command timed out",
+        Err(match run.end {
+            End::Exited { .. } => "the command failed",
+            End::Timeout { .. } => "the command timed out",
             _ => "the command stopped",
         }
         .into())
     };
-    let (media, value, refusal, note) = match detected {
+    let (media, value, note) = match detected {
         Ok(media) => {
             let stored = objects.put(bytes, FILE_LIMIT as u64, ValueKind::Bytes)?;
             let value = (stored.bytes <= VALUE_LIMIT).then(|| Ref {
@@ -48,7 +48,7 @@ pub(super) fn attach(
                 ..stored
             });
             let note = format!("attached: {}", media.label());
-            (Some(media), value, None, note)
+            (Some(media), value, note)
         }
         Err(why) => {
             let preview = if bytes.is_empty() {
@@ -60,7 +60,10 @@ pub(super) fn attach(
                 )
             };
             let note = format!("no file attached: {why}{preview}");
-            (None, None, success.then_some(why), note)
+            if let End::Exited { code: 0, refused } = &mut run.end {
+                *refused = Some(why);
+            }
+            (None, None, note)
         }
     };
     run.head.clear();
@@ -74,9 +77,6 @@ pub(super) fn attach(
     if let Some(value) = value {
         result.output_bytes = value.bytes as usize;
         result.value = Some(value);
-    }
-    if refusal.is_some() {
-        result.error = refusal;
     }
     Ok((result, text, media))
 }
@@ -202,11 +202,7 @@ mod tests {
     }
 
     fn message(media: Media) -> Message {
-        let mut message = ToolMessage::new(
-            "file".into(),
-            ToolResult::new(Status::Exited),
-            String::new(),
-        );
+        let mut message = ToolMessage::new("file".into(), ToolResult::exited(0), String::new());
         message.files.push(media);
         message.into()
     }
@@ -237,7 +233,7 @@ mod tests {
         };
         let bytes = vec![b'x'; 5000];
         // Exercise the same result boundary without allocating 384 MiB.
-        let run = Run::of((Status::Exited, None, None), &bytes, (4999, 0));
+        let run = Run::of(End::exited(0), &bytes, (4999, 0));
         let objects = Objects::open(tmp.path()).unwrap();
         let (result, text, media) = attach(
             &settings,
@@ -249,7 +245,13 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(result.error.as_deref(), Some("FileLimit"));
+        assert!(matches!(
+            result.end,
+            End::Limit {
+                limit: Limit::File,
+                ..
+            }
+        ));
         assert!(
             text.starts_with("stopped: the file passed 384 MiB"),
             "{text}"
@@ -410,8 +412,7 @@ mod tests {
         bytes.extend_from_slice(b"%PDF-1.7\n");
         bytes.resize(VALUE_LIMIT as usize + 1, b'x');
         bytes.extend_from_slice(b"\n%%EOF");
-        let ok = <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(0);
-        let run = Run::of((Status::Exited, None, Some(ok)), &[], (FILE_LIMIT, 0));
+        let run = Run::of(End::exited(0), &[], (FILE_LIMIT, 0));
         let (result, _text, media) = attach(
             &settings,
             &objects,

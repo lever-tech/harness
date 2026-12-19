@@ -1,7 +1,7 @@
 //! Resolved input files and the executor's common non-streaming result envelope.
 use super::Settings;
 use lh_core::{
-    conversation::{Status, ToolMessage},
+    conversation::{End, ToolMessage, ToolResult},
     error::{Error, Result},
     time::Moment,
     value::{Kind, Load, Ref, VALUE_LIMIT},
@@ -15,7 +15,6 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    process::ExitStatus,
 };
 
 /// Bytes of a non-shell tool's answer (MCP) the model reads at most before
@@ -35,12 +34,10 @@ pub(super) fn agent(
         Err(error) => (1, error),
     };
     let elapsed = settings.clock.since_moment(started);
-    let result = lh_core::conversation::ToolResult {
-        output_bytes: 0,
-        exit_code: Some(code),
+    let result = ToolResult {
         elapsed_ms: Some(elapsed),
         started_ms: Some(settings.clock.wall().before(elapsed)),
-        ..lh_core::conversation::ToolResult::new(Status::Exited)
+        ..ToolResult::exited(code)
     };
     ToolMessage::new(id, result, text)
 }
@@ -60,11 +57,7 @@ pub(super) fn put(
 }
 
 fn run(text: &str, keep: usize) -> executor::Run {
-    executor::Run::of(
-        (Status::Exited, None, None),
-        text.as_bytes(),
-        (text.len(), keep),
-    )
+    executor::Run::shown(text.as_bytes(), (text.len(), keep))
 }
 
 /// Renders a bounded middle-cut view of `text` referencing `reference`.
@@ -109,7 +102,7 @@ impl<'a> Capture<'a> {
     /// Uses exactly the executor's capture limit, envelope, truncation and store rendering.
     pub(super) fn finish(
         mut self,
-        end: (Status, Option<&'static str>, Option<ExitStatus>),
+        end: End,
         bytes: &[u8],
         note: Option<&str>,
     ) -> Result<ToolMessage> {
@@ -202,12 +195,9 @@ pub(super) fn report(
     (started, number): (Moment, usize),
     store: (Option<&str>, u32),
     note: Option<&str>,
-) -> Result<(lh_core::conversation::ToolResult, String)> {
+) -> Result<(ToolResult, String)> {
     run.elapsed_ms = settings.clock.since_moment(started);
-    let partial = matches!(
-        run.status,
-        Status::Limit | Status::Timeout | Status::Cancelled | Status::Signaled | Status::Failed
-    ) || run.escaped;
+    let partial = !matches!(run.end, End::Exited { .. }) || run.escaped;
     let started_ms = settings.clock.wall().before(run.elapsed_ms);
     let value = writer.finish(Kind::Bytes, None, partial)?;
     let (mut result, text) = run.report(store, number, note);

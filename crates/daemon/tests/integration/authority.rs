@@ -224,7 +224,7 @@ fn child_authority() {
         })
         .unwrap();
     assert_ne!(
-        private_call.result().unwrap().reason,
+        private_call.result().unwrap().end.skip(),
         Some(lh_core::conversation::Skip::Invalid)
     );
     // `hidden-tool` is allowed by the child's own `servers/shared` grant,
@@ -239,7 +239,7 @@ fn child_authority() {
         })
         .unwrap();
     assert_ne!(
-        shared_call.result().unwrap().reason,
+        shared_call.result().unwrap().end.skip(),
         Some(lh_core::conversation::Skip::Invalid)
     );
     assert_eq!(parent.finish().len(), 3);
@@ -416,7 +416,7 @@ fn unreadable_mount_never_freezes() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(refused.result().unwrap().reason, Some(Skip::Invalid));
+    assert_eq!(refused.result().unwrap().end.skip(), Some(Skip::Invalid));
     assert!(
         refused
             .content()

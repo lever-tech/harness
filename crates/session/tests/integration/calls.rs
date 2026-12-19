@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_core::{
     conversation::{
-        Assistant, Call, Message, PROMPT_LIMIT, SPAWN_FAILED, Skip, Status, ToolMessage,
+        Assistant, Call, End, Message, PROMPT_LIMIT, SPAWN_FAILED, Skip, Status, ToolMessage,
         ToolResult, User,
     },
     media::{Kind as MediaKind, Media},
@@ -42,9 +42,8 @@ fn value(byte: u8) -> Ref {
 /// The target's answer: it exited, with this value or with none.
 fn exited(session: &mut Session, call: &str, value: Option<Ref>) {
     let result = ToolResult {
-        exit_code: Some(0),
         value,
-        ..ToolResult::new(Status::Exited)
+        ..ToolResult::exited(0)
     };
     let message = ToolMessage::new(call.into(), result, "shown".into());
 
@@ -236,7 +235,7 @@ fn a_name_whose_call_produced_no_value_is_refused_for_the_rest_of_the_reply() {
     exited(&mut session, "fails", None);
 
     // Not yesterday's x: the call is answered without a decision or a target.
-    assert_eq!(result(&session, "reads").reason, Some(Skip::Invalid));
+    assert_eq!(result(&session, "reads").end.skip(), Some(Skip::Invalid));
     assert!(policy(&session, "reads").is_none());
 
     // A later call of the reply that does store it makes it readable again.
@@ -252,8 +251,11 @@ fn a_name_whose_call_produced_no_value_is_refused_for_the_rest_of_the_reply() {
             call("refused", json!({"command": "use", "load": "x"})),
         ],
     );
-    assert_eq!(result(&session, "unplannable").reason, Some(Skip::Invalid));
-    assert_eq!(result(&session, "refused").reason, Some(Skip::Invalid));
+    assert_eq!(
+        result(&session, "unplannable").end.skip(),
+        Some(Skip::Invalid)
+    );
+    assert_eq!(result(&session, "refused").end.skip(), Some(Skip::Invalid));
 
     reply(
         &mut session,
@@ -296,7 +298,7 @@ fn a_listing_of_the_reply_names_no_value_under_a_name_it_refused() {
 
     // The refusal is the reply's, not the log's: the load is still refused,
     // and the binding the list left out is still there.
-    assert_eq!(result(&session, "reads").reason, Some(Skip::Invalid));
+    assert_eq!(result(&session, "reads").end.skip(), Some(Skip::Invalid));
     assert!(State::replay(&session.log).unwrap().meaning("x").is_some());
 }
 
@@ -314,7 +316,7 @@ fn a_name_that_means_nothing_is_answered_without_a_decision_or_a_target() {
     );
 
     for id in ["unbound", "ahead", "valueless"] {
-        assert_eq!(result(&session, id).reason, Some(Skip::Invalid), "{id}");
+        assert_eq!(result(&session, id).end.skip(), Some(Skip::Invalid), "{id}");
         assert!(policy(&session, id).is_none(), "{id}");
     }
     assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
@@ -460,8 +462,8 @@ fn a_mounted_file_is_frozen_by_its_spelling_and_a_failed_snapshot_runs_nothing()
     });
 
     let gone = result(&session, "gone");
-    assert_eq!(gone.reason, Some(Skip::Invalid));
-    assert_eq!(gone.error.as_deref(), Some("ROOT/missing does not exist"));
+    assert_eq!(gone.end.skip(), Some(Skip::Invalid));
+    assert_eq!(why(gone), Some("ROOT/missing does not exist"));
     assert!(policy(&session, "gone").is_none());
 
     // It was that call's mistake: the reply goes on.
@@ -543,7 +545,7 @@ fn a_stop_while_a_file_freezes_leaves_the_call_undecided() {
     });
 
     for id in ["c", "d"] {
-        assert_eq!(result(&session, id).reason, Some(Skip::NotRun));
+        assert_eq!(result(&session, id).end.skip(), Some(Skip::NotRun));
         assert!(policy(&session, id).is_none());
     }
     assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
@@ -573,11 +575,11 @@ fn a_halt_leaves_the_calls_after_it_without_a_policy_line() {
         Some(Action::Ask)
     );
     assert_eq!(
-        result(&unattended, "asks").reason,
+        result(&unattended, "asks").end.skip(),
         Some(Skip::ApprovalRequired)
     );
     assert!(policy(&unattended, "after").is_none());
-    assert_eq!(result(&unattended, "after").reason, Some(Skip::NotRun));
+    assert_eq!(result(&unattended, "after").end.skip(), Some(Skip::NotRun));
     assert_eq!(outcome(&unattended), Outcome::ApprovalRequired);
 
     // The user stops instead of answering.
@@ -594,7 +596,7 @@ fn a_halt_leaves_the_calls_after_it_without_a_policy_line() {
 
     let asked = policy(&stopped, "asks").unwrap();
     assert_eq!(asked.approval, Some(Approval::Cancelled));
-    assert_eq!(result(&stopped, "asks").reason, Some(Skip::NotRun));
+    assert_eq!(result(&stopped, "asks").end.skip(), Some(Skip::NotRun));
     assert!(policy(&stopped, "after").is_none());
     assert_eq!(outcome(&stopped), Outcome::Cancelled);
 
@@ -614,7 +616,7 @@ fn a_halt_leaves_the_calls_after_it_without_a_policy_line() {
         note: None,
     });
 
-    assert_eq!(result(&declined, "asks").reason, Some(Skip::Declined));
+    assert_eq!(result(&declined, "asks").end.skip(), Some(Skip::Declined));
     assert!(declined.machine.asked().is_some(), "the next call asks");
 
     for session in [&unattended, &stopped] {
@@ -660,7 +662,7 @@ fn a_decline_in_words_is_what_the_model_reads_of_the_call() {
         read("plain"),
         "not run: the user declined\ndo not run it another way without asking the user"
     );
-    assert_eq!(result(&session, "worded").reason, Some(Skip::Declined));
+    assert_eq!(result(&session, "worded").end.skip(), Some(Skip::Declined));
 
     // Words past a prompt's bounds are not kept; the decline stands.
     assert_eq!(read("long"), read("plain"));
@@ -686,7 +688,7 @@ fn a_crash_before_the_decision_leaves_a_call_that_never_started() {
     let recovered = recovered(auto(), session.log);
 
     for id in ["a", "b"] {
-        assert_eq!(result(&recovered, id).reason, Some(Skip::NotRun));
+        assert_eq!(result(&recovered, id).end.skip(), Some(Skip::NotRun));
     }
     assert_eq!(outcome(&recovered), Outcome::Failed);
     assert!(State::replay(&recovered.log).is_ok());
@@ -710,9 +712,9 @@ fn a_crash_after_the_decision_leaves_one_call_that_may_have_run() {
     let recovered = recovered(auto(), session.log);
 
     // It is never run again, and never said to have ended some way.
-    assert_eq!(result(&recovered, "a").status, Status::Exited);
-    assert_eq!(result(&recovered, "b").status, Status::Interrupted);
-    assert_eq!(result(&recovered, "c").reason, Some(Skip::NotRun));
+    assert_eq!(result(&recovered, "a").end.status(), Status::Exited);
+    assert_eq!(result(&recovered, "b").end.status(), Status::Interrupted);
+    assert_eq!(result(&recovered, "c").end.skip(), Some(Skip::NotRun));
     assert!(!recovered.has(|effect| matches!(effect, Effect::Run(_))));
     assert_eq!(outcome(&recovered), Outcome::Failed);
     assert!(State::replay(&recovered.log).is_ok());
@@ -733,7 +735,7 @@ fn a_crash_after_a_decision_that_let_nothing_through_ends_as_the_decision_says()
 
     let recovered = recovered(auto(), session.log);
 
-    assert_eq!(result(&recovered, "a").reason, Some(Skip::Denied));
+    assert_eq!(result(&recovered, "a").end.skip(), Some(Skip::Denied));
     assert!(State::replay(&recovered.log).is_ok());
 }
 
@@ -762,10 +764,9 @@ fn allow(call: &str) -> Record {
 
 fn ran(call: &str, value: Option<Ref>) -> Record {
     let result = ToolResult {
-        exit_code: Some(0),
         bound: value.as_ref().map(|_| "x".into()),
         value,
-        ..ToolResult::new(Status::Exited)
+        ..ToolResult::exited(0)
     };
 
     Record::Message {
@@ -794,7 +795,7 @@ fn the_log_refuses_a_result_its_decision_does_not_allow() {
     let skipped = |reason: Skip| Record::Message {
         message: Box::new(Message::tool(
             "a".into(),
-            ToolResult::skipped(reason),
+            ToolResult::skipped(reason, None),
             "shown".into(),
         )),
         input: None,
@@ -929,10 +930,10 @@ fn entering_freeze_and_consult_updates_phase_and_call_label_after_approval() {
 
 /// The target's answer: its program did not start.
 fn not_started(session: &mut Session, call: &str) {
-    let result = ToolResult {
-        error: Some(SPAWN_FAILED.into()),
-        ..ToolResult::new(Status::Failed)
-    };
+    let result = ToolResult::new(End::Failed {
+        error: SPAWN_FAILED.into(),
+        exit: None,
+    });
     let message = ToolMessage::new(call.into(), result, "/gone: no such directory".into());
 
     session.feed(Input::Ran {

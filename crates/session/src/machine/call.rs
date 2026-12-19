@@ -14,8 +14,7 @@ use crate::{
 };
 use lh_core::{
     conversation::{
-        Call, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, Status, ToolMessage, ToolResult, listed,
-        mounted,
+        Call, End, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, ToolMessage, ToolResult, listed, mounted,
     },
     error::{Error, Fact, Result},
     grant::Gate,
@@ -680,7 +679,7 @@ fn policy_record(taken: &Taken) -> PolicyRecord {
 
 /// Whether `message` is the result of a call whose program never started.
 fn could_not_start(result: &ToolResult) -> bool {
-    result.status == Status::Failed && result.error.as_deref() == Some(SPAWN_FAILED)
+    matches!(&result.end, End::Failed { error, .. } if error == SPAWN_FAILED)
 }
 
 /// Answers a call that cannot run, without a target.
@@ -695,20 +694,18 @@ fn invalid(id: String, why: &str) -> ToolMessage {
 /// about it; a deny may carry its program's reason. A user who declined in
 /// words has said what to do.
 pub(super) fn skipped(id: String, reason: Skip, why: Option<String>) -> ToolMessage {
-    let mut result = ToolResult::skipped(reason);
-    result.error = why;
-
     let advice = match reason {
         Skip::Denied => {
             "the user's policy forbids this call: do not work around it; \
              tell the user if the task needs it"
         }
-        Skip::Declined if result.error.is_some() => "",
+        Skip::Declined if why.is_some() => "",
         Skip::Declined => "do not run it another way without asking the user",
         Skip::NotRun => "the turn stopped before this call ran",
         _ => "",
     };
 
+    let result = ToolResult::skipped(reason, why);
     let mut text = result.headline();
     if !advice.is_empty() {
         text.push('\n');

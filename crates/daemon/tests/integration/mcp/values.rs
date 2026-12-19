@@ -124,7 +124,7 @@ fn error_results_keep_values_and_parts() {
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
     let result = &message.result;
-    assert_eq!(result.exit_code, Some(1));
+    assert_eq!(result.end, End::exited(1));
     assert_eq!(
         bytes(&fixture, result.value.as_ref().unwrap()),
         b"{\"error\":1}"

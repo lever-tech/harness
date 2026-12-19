@@ -526,7 +526,7 @@ fn incremental_transcript_requires_ordered_results_and_globally_unique_ids() {
         tool_calls: vec![call("one"), call("two")],
         ..Assistant::text(String::new())
     });
-    let result = ToolResult::skipped(Skip::NotRun);
+    let result = ToolResult::skipped(Skip::NotRun, None);
     let tool = |id: &str| Message::tool(id.into(), result.clone(), "not run".into());
     let mut transcript = Transcript::new([&assistant]).unwrap();
     assert_eq!(transcript.pending().len(), 2);
@@ -672,7 +672,7 @@ fn tool_messages_accept_up_to_files_limit_and_reject_more() {
     let holding = |files: Vec<Media>| {
         Message::Tool(ToolMessage {
             tool_call_id: "c1".into(),
-            result: ToolResult::new(Status::Exited),
+            result: ToolResult::exited(0),
             content: "ok".into(),
             files,
         })
@@ -691,7 +691,7 @@ fn tool_messages_accept_up_to_files_limit_and_reject_more() {
 const FILE: &str = r#"{"type":"image/png","bytes":64,"width":1,"height":1,"sha256":"00000000000000000000000000000000000000000000000000000000000000aa"}"#;
 const CALL: &str = r#"{"id":"c","type":"function","function":{"name":"shell","arguments":"{}"}}"#;
 const SEAL: &str = r#"{"output":[],"endpoint":"e","wire":"openai_responses","model":"m"}"#;
-const RESULT: &str = r#"{"status":"exited"}"#;
+const RESULT: &str = r#"{"status":"exited","exit_code":0}"#;
 /// `line` with each `$NAME` replaced by that field's written form.
 fn written(line: &str) -> String {
     line.replace("$FILE", FILE)
@@ -797,6 +797,126 @@ fn a_line_holding_what_is_another_kinds_is_no_message() {
     ] {
         let line = written(line);
         let refused = json::parse::<Message>(line.as_bytes()).map(|_| ());
+        assert_eq!(
+            refused.map_err(|error| error.name()),
+            Err("InvalidJson"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_result_reads_back_as_the_line_that_wrote_it() {
+    type Is = fn(&End) -> bool;
+    let lines: [(&str, Is); 18] = [
+        (r#"{"status":"exited","exit_code":0}"#, |end| {
+            matches!(end, End::Exited { code: 0, refused: None })
+        }),
+        (r#"{"status":"exited","exit_code":3,"error":"no file"}"#, |end| {
+            matches!(end, End::Exited { code: 3, refused: Some(_) })
+        }),
+        (r#"{"status":"signaled","signal":9}"#, |end| {
+            matches!(end, End::Signaled { signal: 9 })
+        }),
+        (r#"{"status":"timeout"}"#, |end| {
+            matches!(end, End::Timeout { exit: None })
+        }),
+        (r#"{"status":"timeout","exit_code":1}"#, |end| {
+            matches!(end, End::Timeout { exit: Some(Exit::Code(1)) })
+        }),
+        (r#"{"status":"timeout","signal":9}"#, |end| {
+            matches!(end, End::Timeout { exit: Some(Exit::Signal(9)) })
+        }),
+        (r#"{"status":"cancelled"}"#, |end| {
+            matches!(end, End::Cancelled { exit: None })
+        }),
+        (r#"{"status":"cancelled","signal":15}"#, |end| {
+            matches!(end, End::Cancelled { exit: Some(Exit::Signal(15)) })
+        }),
+        (r#"{"status":"limit","error":"OutputLimit"}"#, |end| {
+            matches!(end, End::Limit { limit: Limit::Output, exit: None })
+        }),
+        (r#"{"status":"limit","signal":9,"error":"FileLimit"}"#, |end| {
+            matches!(end, End::Limit { limit: Limit::File, exit: Some(Exit::Signal(9)) })
+        }),
+        (r#"{"status":"failed","error":"SpawnFailed"}"#, |end| {
+            matches!(end, End::Failed { error, exit: None } if error == SPAWN_FAILED)
+        }),
+        (r#"{"status":"failed","exit_code":0,"error":"CaptureFailed"}"#, |end| {
+            matches!(end, End::Failed { exit: Some(Exit::Code(0)), .. })
+        }),
+        (r#"{"status":"interrupted"}"#, |end| {
+            matches!(end, End::Interrupted)
+        }),
+        (r#"{"status":"skipped","reason":"denied","error":"not here"}"#, |end| {
+            matches!(end, End::Skipped { reason: Skip::Denied, why: Some(_) })
+        }),
+        (r#"{"status":"skipped","reason":"declined"}"#, |end| {
+            matches!(end, End::Skipped { reason: Skip::Declined, why: None })
+        }),
+        (r#"{"status":"skipped","reason":"not_run"}"#, |end| {
+            matches!(end, End::Skipped { reason: Skip::NotRun, why: None })
+        }),
+        (r#"{"status":"skipped","reason":"invalid","error":"no command"}"#, |end| {
+            matches!(end, End::Skipped { reason: Skip::Invalid, why: Some(_) })
+        }),
+        (r#"{"status":"edited","output_bytes":2,"elapsed_ms":5}"#, |end| {
+            matches!(end, End::Edited)
+        }),
+    ];
+    for (line, is) in lines {
+        let result: ToolResult =
+            serde_json::from_str(line).unwrap_or_else(|error| panic!("{line}: {error}"));
+        assert!(is(&result.end), "{line}");
+        assert_eq!(serde_json::to_string(&result).unwrap(), line);
+    }
+}
+
+#[test]
+fn a_line_holding_what_is_another_ends_is_no_result() {
+    for line in [
+        // An end without what it has.
+        r#"{"status":"exited"}"#,
+        r#"{"status":"exited","signal":9}"#,
+        r#"{"status":"signaled"}"#,
+        r#"{"status":"signaled","exit_code":1}"#,
+        r#"{"status":"limit"}"#,
+        r#"{"status":"limit","error":"SpawnFailed"}"#,
+        r#"{"status":"failed"}"#,
+        r#"{"status":"skipped"}"#,
+        // A program ends by a code or by a signal.
+        r#"{"status":"exited","exit_code":0,"signal":9}"#,
+        r#"{"status":"signaled","exit_code":0,"signal":9}"#,
+        r#"{"status":"timeout","exit_code":0,"signal":9}"#,
+        r#"{"status":"cancelled","exit_code":0,"signal":9}"#,
+        r#"{"status":"limit","exit_code":0,"signal":9,"error":"OutputLimit"}"#,
+        r#"{"status":"failed","exit_code":0,"signal":9,"error":"CaptureFailed"}"#,
+        // A program that was never waited for ended in no way.
+        r#"{"status":"interrupted","exit_code":0}"#,
+        r#"{"status":"interrupted","signal":9}"#,
+        r#"{"status":"skipped","reason":"denied","exit_code":0}"#,
+        r#"{"status":"skipped","reason":"denied","signal":9}"#,
+        r#"{"status":"edited","exit_code":0}"#,
+        r#"{"status":"edited","signal":9}"#,
+        // A cause where the end has none.
+        r#"{"status":"signaled","signal":9,"error":"e"}"#,
+        r#"{"status":"timeout","error":"e"}"#,
+        r#"{"status":"cancelled","error":"e"}"#,
+        r#"{"status":"interrupted","error":"e"}"#,
+        r#"{"status":"edited","error":"e"}"#,
+        // A reason for what ran.
+        r#"{"status":"exited","reason":"denied","exit_code":0}"#,
+        r#"{"status":"signaled","reason":"denied","signal":9}"#,
+        r#"{"status":"timeout","reason":"denied"}"#,
+        r#"{"status":"cancelled","reason":"denied"}"#,
+        r#"{"status":"limit","reason":"denied","error":"OutputLimit"}"#,
+        r#"{"status":"failed","reason":"denied","error":"e"}"#,
+        r#"{"status":"interrupted","reason":"denied"}"#,
+        r#"{"status":"edited","reason":"denied"}"#,
+        // A field no end has.
+        r#"{"status":"edited","code":0}"#,
+    ] {
+        let refused = json::parse::<ToolResult>(line.as_bytes()).map(|_| ());
         assert_eq!(
             refused.map_err(|error| error.name()),
             Err("InvalidJson"),

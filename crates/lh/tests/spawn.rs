@@ -13,7 +13,7 @@ use lh_core::tool::ShellCall;
 mod worker;
 
 use lh_core::argv::{Argv, InputMode};
-use lh_core::{conversation::Status, conversation::ToolResult};
+use lh_core::conversation::{End, Limit, Status, ToolResult};
 use lh_host::{
     auth::command_key,
     cancel::Flag,
@@ -274,17 +274,23 @@ fn output_exit_timeout_and_limit() {
     ];
     for (i, (steps, limit, expected)) in cases.into_iter().enumerate() {
         let (result, text) = run(steps, 1, limit, &flag);
-        assert_eq!(result.status, expected);
+        assert_eq!(result.end.status(), expected);
         assert!(result.output_bytes <= limit);
         if i == 0 {
             assert_eq!(text, "exit 7\n\nhelloerror");
-            assert_eq!(result.exit_code, Some(7));
+            assert_eq!(result.end, End::exited(7));
         }
         if i == 1 {
             assert_eq!(text, "timed out\ntime limit 1s; timeout can be up to 86400");
         }
         if i == 2 {
-            assert_eq!(result.error.as_deref(), Some("OutputLimit"));
+            assert!(matches!(
+                result.end,
+                End::Limit {
+                    limit: Limit::Output,
+                    ..
+                }
+            ));
         }
     }
     let pid: libc::pid_t = fs::read_to_string(&left).unwrap().parse().unwrap();
@@ -320,8 +326,7 @@ fn a_process_that_left_the_group_keeps_the_call_exited() {
     // SAFETY: the PID file names the process this test left; it is ended.
     unsafe { libc::kill(pid, libc::SIGKILL) };
     let (result, text) = run.unwrap().report((None, 5), 7, None);
-    let facts = (result.status, result.exit_code, result.error.as_deref());
-    assert_eq!(facts, (Status::Exited, Some(0), None));
+    assert_eq!(result.end, End::exited(0));
     let left = "a process that left the group still holds the output; it was left running";
     assert_eq!(text, format!("exit 0\n{left}\n\nup"));
 }
@@ -367,7 +372,7 @@ fn view_png(steps: &[&str]) {
     );
     let (result, text) = run.report((None, call.timeout), 0, Some("attached: x"));
     assert_eq!(
-        (result.status, text.as_str()),
+        (result.end.status(), text.as_str()),
         (Status::Exited, "exit 0\nattached: x\n\nnoise")
     );
 }
@@ -387,7 +392,7 @@ fn a_view_call_reads_a_large_file_and_its_stderr_at_once() {
             20,
             None,
         );
-        let _ = done.send((run.status, file.len(), text.len()));
+        let _ = done.send((run.end.status(), file.len(), text.len()));
     });
     let captured = finished
         .recv_timeout(lh_testkit::HANG)
@@ -408,7 +413,7 @@ fn a_supervised_command_reads_its_input_or_nothing() {
             20,
             None,
         );
-        assert_eq!(run.status, Status::Exited);
+        assert_eq!(run.end, End::exited(0));
         assert_eq!(String::from_utf8(text).unwrap().trim_end(), expected);
     }
 }
@@ -423,10 +428,15 @@ fn a_file_past_its_limit_stops_the_command() {
         20,
         None,
     );
-    assert_eq!(
-        (run.status, run.error, file.len()),
-        (Status::Limit, Some("FileLimit"), 1000)
+    let limit = matches!(
+        run.end,
+        End::Limit {
+            limit: Limit::File,
+            ..
+        }
     );
+    assert!(limit, "{:?}", run.end);
+    assert_eq!(file.len(), 1000);
 }
 fn a_command_that_closes_its_pipes_is_waited_for() {
     // The pipes of a merged call, then the text of a view call: each ends
@@ -454,19 +464,19 @@ fn a_command_that_closes_its_pipes_is_waited_for() {
             1,
             Some(moved),
         );
-        assert_eq!(run.status, Status::Timeout, "{steps:?}");
+        assert_eq!(run.end.status(), Status::Timeout, "{steps:?}");
     }
 }
 fn a_stopped_command_runs_to_its_limit_then_sees_the_term() {
     let flag = Flag::new(false);
     // Stopped is not exited; at the limit, CONT lets the TERM through.
     let (result, text) = run(&["stop"], 1, 1024, &flag);
-    assert_eq!(result.status, Status::Timeout, "{text:?} {result:?}");
+    assert_eq!(result.end.status(), Status::Timeout, "{text:?} {result:?}");
     assert!(text.ends_with("bye"), "{text:?}");
 }
 fn a_call_starts_in_the_root_since_only_its_shell_says_where() {
     let (result, text) = run(&["cwd"], 5, 1024, &Flag::new(false));
-    assert_eq!(result.status, Status::Exited);
+    assert_eq!(result.end.status(), Status::Exited);
     assert_eq!(text, "exit 0\n\n/\n");
 }
 fn a_shell_that_cannot_start_says_why() {
@@ -476,8 +486,11 @@ fn a_shell_that_cannot_start_says_why() {
     let program = Path::new(cwd.to_str().unwrap());
     let (result, text) = run_with(&argv(program, &[]), "pwd", 1, (1024, 1024), &flag);
     assert_eq!(
-        (result.status, result.error.as_deref()),
-        (Status::Failed, Some("SpawnFailed"))
+        result.end,
+        End::Failed {
+            error: "SpawnFailed".into(),
+            exit: None
+        }
     );
     let (first, reason) = text.split_once('\n').unwrap();
     assert_eq!(first, "the shell failed to start");
@@ -548,7 +561,7 @@ fn an_input_is_the_commands_stdin_and_none_is_empty() {
     for steps in [&["cat"][..], &["wrap", "cat"][..]] {
         let (result, text) = feed(steps, 5, b"one\ntwo\n");
         assert_eq!(
-            (result.status, text.as_str()),
+            (result.end.status(), text.as_str()),
             (Status::Exited, "exit 0\n\none\ntwo\n")
         );
     }
@@ -560,12 +573,12 @@ fn a_command_may_read_part_of_its_input_or_none() {
     // It stops reading early: nothing waits on the rest.
     let (result, text) = feed(&["cat=1"], 5, &large);
     assert_eq!(
-        (result.status, text.as_str()),
+        (result.end.status(), text.as_str()),
         (Status::Exited, "exit 0\n\nx")
     );
     // It reads none and sleeps: the time limit still stops it.
     let (result, _) = feed(&["clock=1000", "hang"], 1, &large);
-    assert_eq!(result.status, Status::Timeout);
+    assert_eq!(result.end.status(), Status::Timeout);
 }
 fn saved_output_tells_its_size_not_its_content() {
     let call = shell_call(&environment(&[]), r"stdout=a\xff\nb\nc", 5);

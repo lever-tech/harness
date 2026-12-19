@@ -2,7 +2,7 @@
 //! nothing, so each test says exactly what it is about.
 use lh_core::time::Wall;
 use lh_core::{
-    conversation::{Assistant, Call, Message, Status, ToolResult},
+    conversation::{Assistant, Call, Message, ToolResult},
     record::{Attempt, Purpose},
     status::Timing,
     usage::Usage,
@@ -50,7 +50,7 @@ fn reply(reasoning: &str, text: &str, calls: &[&str]) -> Record {
 }
 
 fn result(call: &str) -> Record {
-    let result = ToolResult::new(Status::Exited);
+    let result = ToolResult::exited(0);
     said(Message::tool(call.into(), result, "ok".into()))
 }
 
@@ -385,9 +385,9 @@ fn a_rewind_leaves_the_path_the_conversation_is_on() {
         timeline(&history),
         [
             "0 \"list\" under -",
-            "  1 call a:shell exit -1 under 0",
-            "  2 call b:shell exit -1 under 0",
-            "  3 call c:shell exit -1 under 0",
+            "  1 call a:shell exit 0 under 0",
+            "  2 call b:shell exit 0 under 0",
+            "  3 call c:shell exit 0 under 0",
             "    4 \"thanks\" under 3",
             "      5 end under 4",
             "    6 \"other way\" under 2",
@@ -418,9 +418,9 @@ fn going_back_to_the_end_of_a_branch_stands_the_conversation_there() {
         timeline(&history),
         [
             "0 \"list\" under -",
-            "  1 call a:shell exit -1 under 0",
-            "  2 call b:shell exit -1 under 0",
-            "  3 call c:shell exit -1 under 0",
+            "  1 call a:shell exit 0 under 0",
+            "  2 call b:shell exit 0 under 0",
+            "  3 call c:shell exit 0 under 0",
             "    4 \"thanks\" under 3",
             "      5 end under 4",
             "    6 \"other way\" under 2",
@@ -620,9 +620,9 @@ fn a_turn_s_calls_are_points_of_their_own_under_its_prompt() {
         self::timeline(&history),
         [
             "0 \"list\" under -",
-            "  1 call a:shell exit -1 under 0",
-            "  2 call b:shell exit -1 under 0",
-            "  3 call c:shell exit -1 under 0",
+            "  1 call a:shell exit 0 under 0",
+            "  2 call b:shell exit 0 under 0",
+            "  3 call c:shell exit 0 under 0",
             "    4 \"thanks\" under 3",
             "      5 end under 4",
         ]
@@ -635,7 +635,7 @@ fn a_turn_s_calls_are_points_of_their_own_under_its_prompt() {
     assert_eq!(called.call.id.as_str(), "c");
     assert_eq!(
         called.result.as_ref().map(|result| result.headline()),
-        Some("exit -1".into())
+        Some("exit 0".into())
     );
 }
 
@@ -653,9 +653,9 @@ fn going_back_before_a_call_stands_the_conversation_there() {
         timeline(&history),
         [
             "0 \"list\" under -",
-            "  1 call a:shell exit -1 under 0",
-            "  2 call b:shell exit -1 under 0",
-            "  3 call c:shell exit -1 under 0",
+            "  1 call a:shell exit 0 under 0",
+            "  2 call b:shell exit 0 under 0",
+            "  3 call c:shell exit 0 under 0",
             "    4 \"thanks\" under 3",
             "      5 end under 4",
         ]

@@ -290,27 +290,33 @@ fn a_result_that_names_values_wrongly_is_refused_and_changes_nothing() {
     };
 
     // A name without a value to bind.
-    refused(&mut state, json!({"status": "failed", "bound": "x"}));
+    refused(
+        &mut state,
+        json!({"status": "failed", "error": "SpawnFailed", "bound": "x"}),
+    );
 
     // A name `store` could not have given.
     refused(
         &mut state,
-        json!({"status": "exited", "value": value(1), "bound": "7"}),
+        json!({"status": "exited", "exit_code": 0, "value": value(1), "bound": "7"}),
     );
 
     // A value larger than a value may be.
     let mut large = value(1);
     large["bytes"] = json!(16 * 1024 * 1024 + 1);
-    refused(&mut state, json!({"status": "exited", "value": large}));
+    refused(
+        &mut state,
+        json!({"status": "exited", "exit_code": 0, "value": large}),
+    );
 
     // The same part twice.
     let part = json!({"name": "stderr", "value": value(2)});
     refused(
         &mut state,
-        json!({"status": "exited", "value": value(1), "parts": [part, part]}),
+        json!({"status": "exited", "exit_code": 0, "value": value(1), "parts": [part, part]}),
     );
 
-    let right = json!({"status": "exited", "value": value(1), "bound": "x"});
+    let right = json!({"status": "exited", "exit_code": 0, "value": value(1), "bound": "x"});
     state.apply(&record(result("a", right))).unwrap();
     assert_eq!(state.meaning("x"), Some(held(1)));
 }

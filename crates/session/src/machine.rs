@@ -32,8 +32,8 @@ use crate::{
 use lh_core::{
     argv::Argv,
     conversation::{
-        AgentArguments, McpArguments, Message, ReasoningField, Skip, Status as CallStatus,
-        ToolMessage, ToolResult, User,
+        AgentArguments, End, McpArguments, Message, ReasoningField, Skip, ToolMessage, ToolResult,
+        User,
     },
     error::{Error, Fact, Result},
     grant::Grant,
@@ -1170,7 +1170,7 @@ impl Machine {
             let message = match skip {
                 Some(skip) => call::skipped(call, skip, None),
                 None => {
-                    let result = ToolResult::new(CallStatus::Interrupted);
+                    let result = ToolResult::new(End::Interrupted);
                     let text = result.headline();
                     ToolMessage::new(call, result, text)
                 }

@@ -35,7 +35,7 @@ pub fn calls(ids: &[&str]) -> Value {
 /// Record a clean result for one call.
 pub fn result(call: &str) -> Value {
     message(json!({
-        "role": "tool", "tool_call_id": call, "content": "ok", "result": {"status": "exited"},
+        "role": "tool", "tool_call_id": call, "content": "ok", "result": {"status": "exited", "exit_code": 0},
     }))
 }
 

@@ -6,7 +6,7 @@ use crate::actor::Handle;
 use lh_config::layer::McpTransport;
 use lh_core::{
     conversation::{
-        McpAsk, McpInput, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolMessage, ToolResult,
+        End, Limit, McpAsk, McpInput, OUTPUT_LIMIT, SERVER_FAILED, ToolMessage, ToolResult,
     },
     error::{Error, Fact, Result},
     grant::Grant,
@@ -20,7 +20,7 @@ use lh_host::{
 };
 use lh_session::machine::{Input, McpCall};
 use serde_json::{Map, Value};
-use std::{os::unix::process::ExitStatusExt, process::ExitStatus, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// Starts one MCP effect and answers once, including panic or spawn failure.
 pub(super) fn start(
@@ -228,10 +228,10 @@ fn perform(
 
 /// The answer to a call of a `tool` its server does not list: nothing ran.
 fn absent(call: &McpCall, server: &str, tool: &str) -> ToolMessage {
-    let result = ToolResult {
-        error: Some("UnknownTool".into()),
-        ..ToolResult::new(Status::Failed)
-    };
+    let result = ToolResult::new(End::Failed {
+        error: "UnknownTool".into(),
+        exit: None,
+    });
     let text = format!("not run: server {server:?} has no tool {tool:?}");
 
     ToolMessage::new(call.tool_call_id.clone(), result, text)
@@ -263,31 +263,32 @@ fn ended(
     given: &std::result::Result<(String, bool), Failure>,
 ) -> (End, Option<String>) {
     let failed = |why: &dyn std::fmt::Display| {
-        let end = (Status::Failed, Some(SERVER_FAILED), None);
+        let end = End::Failed {
+            error: SERVER_FAILED.into(),
+            exit: None,
+        };
 
         (end, Some(format!("server {server:?}: {why}")))
     };
 
     match given {
-        Ok((_, failed)) => {
-            let exit = ExitStatus::from_raw(i32::from(*failed) << 8);
-
-            ((Status::Exited, None, Some(exit)), None)
-        }
-        Err(Failure::Timeout) => ((Status::Timeout, None, None), None),
-        Err(Failure::Cancelled) => ((Status::Cancelled, None, None), None),
+        Ok((_, failed)) => (End::exited(i32::from(*failed)), None),
+        Err(Failure::Timeout) => (End::Timeout { exit: None }, None),
+        Err(Failure::Cancelled) => (End::Cancelled { exit: None }, None),
         Err(Failure::Oversized(_)) => {
             let note = format!(
                 "its answer was past the {} MiB lh keeps: the start is saved, and the rest was skipped; the server is still running",
                 OUTPUT_LIMIT / (1024 * 1024)
             );
 
-            ((Status::Limit, Some("OutputLimit"), None), Some(note))
+            let end = End::Limit {
+                limit: Limit::Output,
+                exit: None,
+            };
+
+            (end, Some(note))
         }
         Err(Failure::Incompatible(kind)) => failed(&kind.message()),
         Err(Failure::Failed(why)) => failed(why),
     }
 }
-
-/// How a capture ends: the status, the error's name, the exit status.
-type End = (Status, Option<&'static str>, Option<ExitStatus>);

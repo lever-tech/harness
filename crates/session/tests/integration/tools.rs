@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_core::{
     argv::{Argv, InputMode, Shell},
-    conversation::{AgentAction, Assistant, Call, Message, Skip, Status, ToolMessage},
+    conversation::{AgentAction, Assistant, Call, End, Message, Skip, Status, ToolMessage},
     policy::{Action, Approval},
     status::Phase,
 };
@@ -79,7 +79,7 @@ fn stored(config: Config, name: &str) -> Session {
         "seed".into(),
         lh_core::conversation::ToolResult {
             value: Some(value),
-            ..lh_core::conversation::ToolResult::new(Status::Exited)
+            ..lh_core::conversation::ToolResult::exited(0)
         },
         "stored".into(),
     );
@@ -156,7 +156,7 @@ fn an_allowed_mcp_call_runs_and_its_result_goes_back() {
         "hello"
     );
 
-    session.ran("m1", Status::Exited);
+    session.ran("m1", End::exited(0));
     let (_, request) = session.request_body();
     assert_eq!(request.messages.last().unwrap().tool_call_id(), Some("m1"));
     assert!(State::replay(&session.log).is_ok());
@@ -216,7 +216,7 @@ fn a_denied_mcp_call_never_runs() {
 
     assert!(!session.runs("m1"));
     assert_eq!(
-        result(&session, "m1").result().unwrap().reason,
+        result(&session, "m1").result().unwrap().end.skip(),
         Some(Skip::Denied)
     );
 }
@@ -274,7 +274,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
         assert!(!session.runs("bad"));
 
         let said = result(&session, "bad");
-        assert_eq!(said.result().unwrap().reason, Some(Skip::Invalid));
+        assert_eq!(said.result().unwrap().end.skip(), Some(Skip::Invalid));
         assert_eq!(
             said.content().unwrap(),
             format!("not run: unknown tool {tool:?}; the only tool is shell")
@@ -305,7 +305,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
         batch(&mut session, vec![call("bad", tool, args)]);
         assert!(!session.runs("bad"));
         assert_eq!(
-            result(&session, "bad").result().unwrap().reason,
+            result(&session, "bad").result().unwrap().end.skip(),
             Some(Skip::Invalid)
         );
         assert!(session.machine.state().decision("bad").is_none());
@@ -503,7 +503,7 @@ fn later_sends_resolve_profiles_only_after_the_earlier_send_returns() {
     assert!(session.machine.state().decision("second").is_none());
     assert!(!session.runs("second"));
 
-    session.ran("first", Status::Exited);
+    session.ran("first", End::exited(0));
     assert!(session.runs("second"));
     assert_eq!(
         session
@@ -566,7 +566,7 @@ fn stops_bypass_rules_and_stopping_a_stop_only_kills_the_stop() {
             .count(),
         1
     );
-    session.ran("stop", Status::Cancelled);
+    session.ran("stop", End::Cancelled { exit: None });
     assert_eq!(outcome(&session), Outcome::Cancelled);
 }
 
@@ -586,10 +586,10 @@ fn mixed_batches_stay_in_tool_until_the_last_non_agent_result() {
         assert_eq!(session.phase(), Some(Phase::Tool));
 
         if agent_first {
-            session.ran("stop", Status::Exited);
+            session.ran("stop", End::exited(0));
             assert_eq!(session.phase(), Some(Phase::Tool));
         } else {
-            session.ran("shell", Status::Exited);
+            session.ran("shell", End::exited(0));
             assert_eq!(session.phase(), Some(Phase::Agents));
         }
     }
@@ -621,12 +621,12 @@ fn all_tool_kinds_recover_a_cut_log_to_sendable_context() {
     recovered.take(effects);
 
     assert_eq!(
-        result(&recovered, "send").result().unwrap().status,
+        result(&recovered, "send").result().unwrap().end.status(),
         Status::Interrupted
     );
     for id in ["mcp", "shell"] {
         assert_eq!(
-            result(&recovered, id).result().unwrap().reason,
+            result(&recovered, id).result().unwrap().end.skip(),
             Some(Skip::NotRun)
         );
     }
@@ -661,7 +661,7 @@ fn mcp_and_agent_share_approval_program_and_stop_paths() {
         assert!(session.runs("one"));
         session.feed(Input::Stop);
         assert!(session.has(|effect| matches!(effect, Effect::Kill { call } if call == "one")));
-        session.ran("one", Status::Cancelled);
+        session.ran("one", End::Cancelled { exit: None });
         assert_eq!(outcome(&session), Outcome::Cancelled);
 
         let mut awaiting = Session::new(offered(json!({})));
@@ -748,7 +748,7 @@ fn policy_program_inputs_keep_mcp_loads_and_child_profiles() {
             }),
         });
         assert_eq!(
-            result(&session, "one").result().unwrap().error.as_deref(),
+            why(result(&session, "one").result().unwrap()),
             Some("not here")
         );
         assert!(!session.runs("one"));
@@ -837,11 +837,11 @@ fn each_shell_is_a_tool_of_its_name_with_its_own_launcher_and_rules() {
 
     allow(&mut session, "query");
     assert_eq!(through(&session, "query"), ("db".into(), "psql -c".into()));
-    session.ran("query", Status::Exited);
+    session.ran("query", End::exited(0));
 
     // `ls` is allowed of `shell` alone.
     assert_eq!(through(&session, "list"), ("shell".into(), "sh -c".into()));
-    session.ran("list", Status::Exited);
+    session.ran("list", End::exited(0));
     assert_eq!(consulted(&session, "drop")["text"], "ls");
 }
 
@@ -1025,7 +1025,7 @@ fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
     // Its stdin is the command itself, so nothing else can be put there.
     assert!(!session.runs("feed"));
     let said = result(&session, "feed");
-    assert_eq!(said.result().unwrap().reason, Some(Skip::Invalid));
+    assert_eq!(said.result().unwrap().end.skip(), Some(Skip::Invalid));
     assert_eq!(
         said.content().unwrap_or_default(),
         "not run: the tool \"raw\" reads its command on its stdin: \
@@ -1082,7 +1082,7 @@ fn invalid_sends_and_unknown_child_actions_never_schedule_a_worker() {
         batch(&mut session, vec![call("bad", "agent", args)]);
         assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
         assert_eq!(
-            result(&session, "bad").result().unwrap().reason,
+            result(&session, "bad").result().unwrap().end.skip(),
             Some(Skip::Invalid)
         );
         assert_eq!(
@@ -1170,7 +1170,7 @@ fn a_stop_in_the_same_batch_sees_the_child_created_by_its_send() {
         ],
     );
     assert!(!session.runs("stop"));
-    session.ran("send", Status::Exited);
+    session.ran("send", End::exited(0));
     let ToolRequest::Agent(request) = running(&session, "stop") else {
         panic!("agent stop")
     };

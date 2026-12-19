@@ -10,7 +10,7 @@
 use super::Settings;
 use crate::actor::{Handle, Mail};
 use lh_core::time::Wall;
-use lh_core::{conversation::Status, limits, limits::Limits};
+use lh_core::{conversation::End, limits, limits::Limits};
 use lh_host::{
     cancel::Flag,
     clock::Clock,
@@ -115,8 +115,7 @@ fn read(
         clock,
     )
     .ok()?;
-    let clean = run.status == Status::Exited && run.exit.is_some_and(|exit| exit.success());
-    if !clean {
+    if !matches!(run.end, End::Exited { code: 0, .. }) {
         return None;
     }
 

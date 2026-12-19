@@ -417,7 +417,7 @@ fn recovery_uses_each_durable_prefix_not_unrecorded_intent() {
 
 #[test]
 fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
-    use lh_core::{conversation::Status, policy::Action};
+    use lh_core::{conversation::End, policy::Action};
     use lh_session::machine::Ruling;
 
     for stage in [
@@ -474,7 +474,7 @@ fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
                     why: None,
                 }),
             }),
-            "run" => session.ran("c1", Status::Cancelled),
+            "run" => session.ran("c1", End::Cancelled { exit: None }),
             "request" | "stopping" | "summary" => session.feed(Input::Replied {
                 request: 1,
                 exchange: Box::new(cancelled("")),
@@ -499,7 +499,7 @@ fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
 
 #[test]
 fn effort_profile_and_shells_apply_on_the_next_request_mid_turn() {
-    use lh_core::conversation::Status;
+    use lh_core::conversation::End;
 
     let mut session = Session::new(auto());
     session.prompt("busy");
@@ -527,7 +527,7 @@ fn effort_profile_and_shells_apply_on_the_next_request_mid_turn() {
     assert!(session.machine.settings_pending());
 
     session.effects.clear();
-    session.ran("c1", Status::Exited);
+    session.ran("c1", End::exited(0));
 
     // Settings commit, Effect::Adopt fires before Effect::Request, and the
     // very next request in the same turn carries the new model, effort, and note.
@@ -1170,7 +1170,7 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
             _ => None,
         });
 
-        found.unwrap().error.clone().unwrap()
+        why(found.unwrap()).unwrap().to_owned()
     };
     assert_eq!(
         result("slack"),

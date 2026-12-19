@@ -1,6 +1,6 @@
 use super::*;
 use crate::conversation::Call;
-use crate::conversation::{Status, ToolResult, User};
+use crate::conversation::{ToolResult, User};
 use crate::error::Error;
 use lh_testkit::{Pieces, Rng, fuzz};
 use std::io::BufReader;
@@ -92,7 +92,7 @@ fn a_tool_call_after_a_final_answer_goes_on_each_wire() {
         tool_calls: vec![Call::shell("lh-call-1".into(), r#"{"command":"true"}"#.into())],
         ..Assistant::default()
     };
-    let result = ToolResult::new(Status::Exited);
+    let result = ToolResult::exited(0);
     let messages = [
         Message::system("system".into()),
         Message::user("delegate".into()),
@@ -243,7 +243,7 @@ fn a_seal_stays_with_its_wire_and_model() {
     );
     call_reply.tool_calls = vec![Call::shell("c1".into(), "{}".into())];
     record(&mut call_reply, &first);
-    let result = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
+    let result = Message::tool("c1".into(), ToolResult::exited(0), "ok".into());
     let gemini = vec![user, call_reply.into(), result];
     let same = send(Wire::ChatCompletions, "m", &gemini);
     assert_eq!(same.body["messages"][1]["tool_calls"][0]["extra_content"], sig);
@@ -309,7 +309,7 @@ fn a_seal_that_no_longer_matches_its_reply_is_left_out() {
     reply.reasoning = Some("A".into());
     record(&mut reply, &first);
     history.push(reply.into());
-    let result = ToolResult::new(Status::Exited);
+    let result = ToolResult::exited(0);
     history.push(Message::tool("c1".into(), result, "out".into()));
     // The text changed without an edit, so the seal no longer matches the
     // reply. The reply goes as its text and calls, with no thinking: no error.
@@ -669,7 +669,7 @@ fn answered(wire: Wire, rng: &mut Rng, reply: &Reply) -> (Vec<Message>, Request)
     }
     history.push(message.into());
     for (id, _) in &reply.calls {
-        let result = ToolResult::new(Status::Exited);
+        let result = ToolResult::exited(0);
         history.push(Message::tool(id.clone(), result, "out".into()));
     }
     (history, first)

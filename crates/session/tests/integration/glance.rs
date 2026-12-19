@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_core::time::Wall;
 use lh_core::{
-    conversation::Status,
+    conversation::End,
     model::CacheTtl,
     record::{Attempt, Purpose},
     usage::Usage,
@@ -151,7 +151,7 @@ fn every_checked_prefix_has_the_same_glance_as_a_view() {
         .unwrap(),
     );
     session.reply(reply);
-    session.ran("one", Status::Exited);
+    session.ran("one", End::exited(0));
     session.reply(answer("done"));
 
     let mut state = State::default();

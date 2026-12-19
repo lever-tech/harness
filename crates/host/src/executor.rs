@@ -10,7 +10,7 @@ use crate::{
     error::PathLabel,
 };
 use lh_core::conversation::{
-    self, CAPTURE_FAILED, CLEANUP_FAILED, SPAWN_FAILED, Status, ToolResult,
+    self, CAPTURE_FAILED, CLEANUP_FAILED, End, Exit, Limit, SPAWN_FAILED, ToolResult,
 };
 use lh_core::error::{Error, Fact, Result};
 use std::{
@@ -157,7 +157,7 @@ fn shell_execute(
     // named here as what runs the tool's commands. A directory that is gone
     // fails the start with the same reason as a missing program: it is named
     // instead, or the model retries a shell that is there.
-    if run.error == Some(SPAWN_FAILED) {
+    if run.spawn_error.is_some() {
         let program = call.shell.program();
         let gone = (call.cwd.as_deref()).filter(|cwd| !cwd.is_dir());
         let shell = |reason: String| match gone {
@@ -365,7 +365,7 @@ pub fn supervise(
     let child = match child {
         Ok(child) => child,
         Err(error) => {
-            let mut run = capture.end((Status::Failed, Some(SPAWN_FAILED)), None);
+            let mut run = capture.run(Stopped::Failed(SPAWN_FAILED).end(None));
             run.spawn_error = Some(error.to_string());
             return Ok(run);
         }
@@ -376,7 +376,7 @@ pub fn supervise(
     let mut end = capture.watch(child.pid(), deadline, flag);
     let exit = child.stop(&mut capture, &mut end)?;
     let escaped = capture.drain(&mut end);
-    let mut run = capture.end(end, Some(exit));
+    let mut run = capture.end(end, exit);
     run.escaped = escaped;
     run.elapsed_ms = clock
         .since(started)
@@ -411,28 +411,20 @@ pub fn output(
     )?;
     cancel::check(flag)?;
 
-    let done = run.status == Status::Exited && run.exit.is_some_and(|exit| exit.success());
-    match run.exit {
-        _ if done => run.whole().ok_or(Error::new(failed)),
-        exit => Err(exit_error(failed, exit)),
-    }
-}
-/// `failed`, with the exit code when there is one.
-pub(crate) fn exit_error(failed: &'static str, exit: Option<ExitStatus>) -> Error {
-    match exit.and_then(|exit| exit.code()) {
-        Some(code) => Error::new(failed).with(Fact::Detail("exit", code.to_string())),
-        None => Error::new(failed),
+    match run.end.exit() {
+        Some(Exit::Code(0)) if matches!(run.end, End::Exited { .. }) => {
+            run.whole().ok_or(Error::new(failed))
+        }
+        Some(Exit::Code(code)) => {
+            Err(Error::new(failed).with(Fact::Detail("exit", code.to_string())))
+        }
+        Some(Exit::Signal(_)) | None => Err(Error::new(failed)),
     }
 }
 
 /// Save a non-streaming tool's bytes with exactly the command capture limit
 /// and truncation policy. The file was opened before the effect was issued.
-pub fn capture(
-    sink: &mut dyn Write,
-    ended: (Status, Option<&'static str>, Option<ExitStatus>),
-    bytes: &[u8],
-    keep: usize,
-) -> Result<Run> {
+pub fn capture(sink: &mut dyn Write, ended: End, bytes: &[u8], keep: usize) -> Result<Run> {
     let limit = conversation::OUTPUT_LIMIT;
     sink.write_all(&bytes[..bytes.len().min(limit)])
         .map_err(|_| Error::new(CAPTURE_FAILED))?;
@@ -487,22 +479,21 @@ fn read_output(
         }
         output.add(fits);
         if fits.len() != count {
-            error = Some(if view { "FileLimit" } else { "OutputLimit" });
+            error = Some(if view { Limit::File } else { Limit::Output });
             break;
         }
     }
-    let status = if error.is_some() {
-        Status::Limit
-    } else {
-        Status::Exited
+    // No program ran: what was read is as one that gave it and exited 0.
+    let exit = Some(Exit::Code(0));
+    let end = match error {
+        Some(limit) => End::Limit { limit, exit },
+        None => End::exited(0),
     };
     if view {
         output = Output::new(conversation::OUTPUT_LIMIT, keep);
     }
     Ok(Run {
-        status,
-        error,
-        exit: Some(ExitStatus::from_raw(0)),
+        end,
         total: output.total,
         lines: output.lines,
         head: output.head,
@@ -515,10 +506,8 @@ fn read_output(
 }
 /// What a supervised child did, and the start and end of its output.
 pub struct Run {
-    pub status: Status,
-    /// The cause of `limit` or `failed`.
-    pub error: Option<&'static str>,
-    pub exit: Option<ExitStatus>,
+    /// How it ended: one of the ends a call that was tried has.
+    pub end: End,
     pub total: usize,
     /// Newlines in all the output.
     pub lines: usize,
@@ -540,24 +529,26 @@ impl Run {
         let whole = self.head.len() + self.tail.len() == self.total;
         whole.then(|| [self.head, self.tail].concat())
     }
-    /// A run that ended as `status` with `bytes` as its whole output, kept
-    /// as `supervise` keeps it: at most `limit` bytes, about `keep` of them
-    /// in memory.
-    pub fn of(
-        (status, error, exit): (Status, Option<&'static str>, Option<ExitStatus>),
-        bytes: &[u8],
-        (limit, keep): (usize, usize),
-    ) -> Self {
+    /// `bytes` kept as a run keeps its output, to show them as it shows
+    /// that: no program gave them.
+    pub fn shown(bytes: &[u8], bounds: (usize, usize)) -> Self {
+        Self::of(End::exited(0), bytes, bounds)
+    }
+    /// A run that ended as `end` with `bytes` as its whole output, kept as
+    /// `supervise` keeps it: at most `limit` bytes, about `keep` of them in
+    /// memory.
+    pub fn of(end: End, bytes: &[u8], (limit, keep): (usize, usize)) -> Self {
         let mut output = Output::new(limit, keep);
         output.add(&bytes[..bytes.len().min(limit)]);
-        let (status, error) = match bytes.len() > limit {
-            true => (Status::Limit, Some("OutputLimit")),
-            false => (status, error),
+        let end = match bytes.len() > limit {
+            true => End::Limit {
+                limit: Limit::Output,
+                exit: end.exit(),
+            },
+            false => end,
         };
         Run {
-            status,
-            error,
-            exit,
+            end,
             total: output.total,
             lines: output.lines,
             elapsed_ms: 0,
@@ -581,16 +572,13 @@ impl Run {
     ) -> (ToolResult, String) {
         let (saved, lossy, output) = self.display(store, &number.to_string());
         let result = ToolResult {
-            exit_code: self.exit.and_then(|e| e.code()),
-            signal: self.exit.and_then(|e| e.signal()),
             output_bytes: self.total,
             elapsed_ms: Some(self.elapsed_ms),
-            error: self.error.map(Into::into),
-            ..ToolResult::new(self.status)
+            ..ToolResult::new(self.end)
         };
         let mut text = result.headline();
-        match (self.status, self.error) {
-            (Status::Timeout, _) => {
+        match &result.end {
+            End::Timeout { .. } => {
                 if self.max_timeout == 0 {
                     text += &format!("\ntime limit {timeout}s; pass timeout 0 for no limit");
                 } else {
@@ -598,7 +586,7 @@ impl Run {
                     text += &format!("\ntime limit {timeout}s; timeout can be up to {most}");
                 }
             }
-            (_, Some(SPAWN_FAILED)) => {
+            End::Failed { error, .. } if error == SPAWN_FAILED => {
                 if let Some(error) = &self.spawn_error {
                     text += &format!("\n{error}");
                 }
@@ -857,9 +845,9 @@ impl<'a> Capture<'a> {
     }
     /// Reads output until the leader exits, the capture fails, the flag is
     /// set, or the deadline passes. Returns the end that says which.
-    fn watch(&mut self, pid: libc::pid_t, deadline: Option<Instant>, flag: &Flag) -> End {
+    fn watch(&mut self, pid: libc::pid_t, deadline: Option<Instant>, flag: &Flag) -> Stop {
         if cancel::check(flag).is_err() {
-            return (Status::Cancelled, None);
+            return Some(Stopped::Cancelled);
         }
         let wake = match flag.wake_fd() {
             Ok(fd) => fd,
@@ -870,7 +858,7 @@ impl<'a> Capture<'a> {
                 return failed(&error);
             }
             if cancel::check(flag).is_err() {
-                return (Status::Cancelled, None);
+                return Some(Stopped::Cancelled);
             }
             match exited(pid) {
                 Ok(true) => {
@@ -881,17 +869,17 @@ impl<'a> Capture<'a> {
                 Err(_) => return CLEANUP,
             }
             if deadline.is_some_and(|deadline| self.clock.now() >= deadline) {
-                return (Status::Timeout, None);
+                return Some(Stopped::Timeout);
             }
         }
     }
     /// Reads what the group left for at most a second, then checks once more
     /// with no sibling spawn in flight. Until exec finishes, a sibling's copy
     /// can keep the pipe open without any process having left this group.
-    fn drain(&mut self, end: &mut End) -> bool {
+    fn drain(&mut self, end: &mut Stop) -> bool {
         self.drain_after(end, || {})
     }
-    fn drain_after(&mut self, end: &mut End, before_idle: impl FnOnce()) -> bool {
+    fn drain_after(&mut self, end: &mut Stop, before_idle: impl FnOnce()) -> bool {
         let clock = self.clock;
         let mut budget = CleanupBudget::new(clock, Duration::from_secs(1));
         let until = budget.until;
@@ -923,18 +911,24 @@ impl<'a> Capture<'a> {
 
         !self.eof()
     }
-    fn end(mut self, mut end: End, exit: Option<ExitStatus>) -> Run {
+    /// The run of a program that ended as `exit`, stopped or by itself.
+    fn end(self, stop: Stop, exit: ExitStatus) -> Run {
+        let end = match (stop, ended(exit)) {
+            (Some(stopped), exit) => stopped.end(Some(exit)),
+            (None, Exit::Code(code)) => End::exited(code),
+            (None, Exit::Signal(signal)) => End::Signaled { signal },
+        };
+
+        self.run(end)
+    }
+    /// The run that ended as `end`, or by losing output it could not write.
+    fn run(mut self, mut end: End) -> Run {
         if self.streams().any(|s| s.sink.flush().is_err()) {
-            end = (Status::Failed, Some(CAPTURE_FAILED));
-        }
-        if end == EXITED && exit.and_then(|e| e.signal()).is_some() {
-            end = (Status::Signaled, None);
+            end = Stopped::Failed(CAPTURE_FAILED).end(end.exit());
         }
         let output = self.text.output;
         Run {
-            status: end.0,
-            error: end.1,
-            exit,
+            end,
             total: output.total,
             lines: output.lines,
             elapsed_ms: 0,

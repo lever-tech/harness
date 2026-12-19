@@ -1,7 +1,7 @@
 //! Faithful stdout and independently bounded diagnostics through the real worker.
 use super::*;
 use lh_core::{
-    conversation::{Status, ToolMessage},
+    conversation::{End, Status, ToolMessage},
     tool::ShellCall,
     value::{DIAGNOSTIC_LIMIT, Ref},
 };
@@ -58,7 +58,7 @@ fn stdout_and_stderr_are_exact_separate_values() {
     start(&mut session, "printf '{\"a\":1}'; printf 'warning\\n' >&2");
     let message = receive(&session);
     let result = &message.result;
-    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.end, End::exited(0));
     assert_eq!(
         bytes(&session, result.value.as_ref().unwrap()),
         b"{\"a\":1}"
@@ -101,8 +101,8 @@ fn diagnostic_flood_is_clipped_but_does_not_stop_stdout_or_the_command() {
     );
     let message = receive(&session);
     let result = &message.result;
-    assert_eq!(result.status, Status::Exited);
-    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.end.status(), Status::Exited);
+    assert_eq!(result.end, End::exited(0));
     let value = result.value.as_ref().unwrap();
     assert!(!value.partial);
     assert_eq!(bytes(&session, value), b"complete");
@@ -133,7 +133,7 @@ fn timeout_marks_both_captures_partial() {
     session.clock.advance(Duration::from_secs(2));
     let message = receive(&session);
     let result = &message.result;
-    assert_eq!(result.status, Status::Timeout);
+    assert_eq!(result.end.status(), Status::Timeout);
     assert!(result.value.as_ref().unwrap().partial);
     assert!(result.parts[0].value.partial);
     assert_eq!(bytes(&session, result.value.as_ref().unwrap()), b"out");
@@ -206,7 +206,7 @@ fn stdout_limit_stops_the_command_and_marks_both_values_partial() {
     );
     let message = receive(&session);
     let result = &message.result;
-    assert_eq!(result.status, Status::Limit);
+    assert_eq!(result.end.status(), Status::Limit);
     let value = result.value.as_ref().unwrap();
     assert_eq!(value.bytes, lh_core::value::VALUE_LIMIT);
     assert!(value.partial);
@@ -256,7 +256,7 @@ fn a_shells_timeout_s_is_the_deadline_of_a_call_that_names_none() {
     let records = session.finish();
     let message = tool_message(&records);
     let result = message.result().unwrap();
-    assert_eq!(result.status, Status::Timeout);
+    assert_eq!(result.end.status(), Status::Timeout);
     // 31 seconds of the test clock passed, so a 30 second deadline ended it, not the 60 second default.
     assert!(
         result.elapsed_ms.unwrap() >= 30_000,

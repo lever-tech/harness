@@ -1,5 +1,5 @@
 use super::*;
-use crate::conversation::{Status, ToolMessage, ToolResult, User};
+use crate::conversation::{ToolMessage, ToolResult, User};
 use crate::feed;
 /// A test request, which sends reasoning as most backends read it.
 fn request(to: &Target, tools: Vec<Value>, messages: &[Message]) -> Result<Request> {
@@ -39,7 +39,7 @@ fn tool() -> Vec<Value> {
     shell(60)
 }
 fn result(id: &str, text: &str) -> Message {
-    Message::tool(id.into(), ToolResult::new(Status::Exited), text.into())
+    Message::tool(id.into(), ToolResult::exited(0), text.into())
 }
 fn after(before: &[Message], mut reply: Assistant) -> Message {
     if let Some(state) = &mut reply.provider_state {
@@ -187,7 +187,7 @@ fn files_follow_their_batch_of_calls_in_a_user_message() {
     };
     let viewed = |files: Vec<Media>| ToolMessage {
         tool_call_id: "c1".into(),
-        result: ToolResult::new(Status::Exited),
+        result: ToolResult::exited(0),
         content: "exit 0".into(),
         files,
     };

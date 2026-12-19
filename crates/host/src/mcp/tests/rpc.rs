@@ -300,8 +300,8 @@ fn descriptions_are_rendered_for_the_model() {
 
 /// What capturing `text` as a command's output saves into `saved`.
 fn captured(saved: &mut impl Write, text: &str) -> crate::executor::Run {
-    use lh_core::conversation::Status;
-    crate::executor::capture(saved, (Status::Exited, None, None), text.as_bytes(), 1024).unwrap()
+    use lh_core::conversation::End;
+    crate::executor::capture(saved, End::exited(0), text.as_bytes(), 1024).unwrap()
 }
 
 #[test]
@@ -324,8 +324,7 @@ fn rendering_retains_exact_limits_and_utf8_overflow_evidence() {
                 } else {
                     Status::Exited
                 };
-                assert_eq!(run.status, status);
-                assert_eq!(run.error, (size > limit).then_some("OutputLimit"));
+                assert_eq!(run.end.status(), status);
             });
         }
         for seam in 0..4 {
@@ -342,10 +341,7 @@ fn rendering_retains_exact_limits_and_utf8_overflow_evidence() {
                 );
                 let mut saved = Vec::new();
                 let run = captured(&mut saved, &text);
-                assert_eq!(
-                    (run.status, run.error),
-                    (Status::Limit, Some("OutputLimit"))
-                );
+                assert_eq!(run.end.status(), Status::Limit);
                 assert_eq!(saved.as_slice(), &original.as_bytes()[..limit]);
             });
         }
@@ -378,10 +374,7 @@ fn an_accepted_compact_reply_cannot_expand_past_the_rendering_allowance() {
     assert!(text.len() <= 16 * 1024 * 1024 + 4);
     assert!(text.capacity() <= 2 * (16 * 1024 * 1024 + 4));
     let run = captured(&mut io::sink(), &text);
-    assert_eq!(
-        (run.status, run.error),
-        (Status::Limit, Some("OutputLimit"))
-    );
+    assert_eq!(run.end.status(), Status::Limit);
     assert_eq!(run.total, 16 * 1024 * 1024);
     // A schema one line cannot show is written out minified, never
     // prettified: this one would pass 17 MiB if `describe` expanded it.

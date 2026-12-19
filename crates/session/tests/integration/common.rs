@@ -1,5 +1,5 @@
 use lh_core::{
-    conversation::{Assistant, Call, Message, Status, ToolMessage, ToolResult},
+    conversation::{Assistant, Call, End, Message, ToolMessage, ToolResult},
     error::{Error, Fact},
     grant::{Grant, Layer, Tree},
     model::ModelResult,
@@ -240,8 +240,8 @@ impl Session {
         });
     }
 
-    pub fn ran(&mut self, call: &str, status: Status) {
-        let result = ToolResult::new(status);
+    pub fn ran(&mut self, call: &str, end: End) {
+        let result = ToolResult::new(end);
         let text = result.headline();
         let message = ToolMessage::new(call.into(), result, text);
 
@@ -275,6 +275,14 @@ impl Session {
 }
 
 /// What `messages` say, a text each. The notes are left out: see `kinds`.
+/// Why a call did not run, as its result says.
+pub fn why(result: &ToolResult) -> Option<&str> {
+    match &result.end {
+        End::Skipped { why, .. } => why.as_deref(),
+        _ => None,
+    }
+}
+
 pub fn texts<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Vec<String> {
     let said = messages.into_iter();
     let said = said.filter(|message| !matches!(message, Message::Note(_)));
@@ -296,8 +304,8 @@ pub fn kind(record: &Record) -> String {
             let role = value["message"]["role"].as_str().unwrap().to_owned();
             match &message.result() {
                 Some(result) => {
-                    let status = serde_json::to_value(result.status).unwrap();
-                    let reason = serde_json::to_value(result.reason).unwrap();
+                    let status = serde_json::to_value(result.end.status()).unwrap();
+                    let reason = serde_json::to_value(result.end.skip()).unwrap();
                     let word = reason.as_str().or(status.as_str()).unwrap();
                     format!("{role}:{word}")
                 }

@@ -207,7 +207,7 @@ fn tool_only_page(turn: u64, call_id: &str) -> Vec<Arc<Record>> {
     let result = serde_json::json!({
         "role": "tool",
         "tool_call_id": call_id,
-        "result": {"status": "exited"},
+        "result": {"status": "exited", "exit_code": 0},
         "content": "ok",
     });
     [started(turn), message(call), message(result), done(turn)]

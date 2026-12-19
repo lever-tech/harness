@@ -2,7 +2,7 @@
 use super::common::now;
 use lh_core::{
     argv::Argv,
-    conversation::{Call, McpArguments, McpAsk, McpInput, Status, Tool, ToolMessage},
+    conversation::{Call, End, Limit, McpArguments, McpAsk, McpInput, Status, Tool, ToolMessage},
 };
 use lh_daemon::{
     actor::{Actor, Mail, Workers},
@@ -22,6 +22,14 @@ use std::{
     fs,
     sync::{Arc, mpsc::Receiver},
 };
+
+/// The end of a call that failed for `error`, with no program waited for.
+fn failure(error: &str) -> End {
+    End::Failed {
+        error: error.into(),
+        exit: None,
+    }
+}
 
 /// A subprocess server, with the same scripted protocol cases as the host leaf's tests.
 #[test]
@@ -194,7 +202,7 @@ fn listing_description_calls_errors_and_process_reuse() {
     let echoed = fixture.run(json!({"tool":"echo","arguments":{"a":[1]}}));
     assert!(echoed.content.contains(r#"{"a":[1]}"#));
     let failed = fixture.run(json!({"tool":"fail","arguments":{}}));
-    assert_eq!(failed.result.exit_code, Some(1));
+    assert_eq!(failed.result.end, End::exited(1));
     assert!(failed.content.contains("it failed"));
     let structured = fixture.run(json!({"tool":"structured","arguments":{}}));
     assert!(structured.content.contains("\"n\": 1"));
@@ -250,7 +258,7 @@ fn missing_servers_and_unknown_catalog_tools_are_clear_errors() {
     assert!(fixture.received().is_empty());
     let mut all = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = all.run(json!({"tool":"absent","arguments":{}}));
-    assert_eq!(message.result.error.as_deref(), Some("UnknownTool"));
+    assert_eq!(message.result.end, failure("UnknownTool"));
     assert!(
         message
             .content
@@ -321,7 +329,7 @@ fn frozen_load_store_and_capture_limits() {
 fn failing_server_keeps_stderr_before_ran() {
     let mut fixture = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = fixture.run(json!({"tool":"crash","arguments":{}}));
-    assert_eq!(message.result.error.as_deref(), Some("ServerFailed"));
+    assert_eq!(message.result.end, failure("ServerFailed"));
     assert!(message.content.contains("its stderr is in mcp-fake.log"));
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("mcp-fake.log")).unwrap(),
@@ -340,10 +348,10 @@ fn kill_cancels_mcp_and_the_server_can_answer_the_next_call() {
         .any(|value| value["method"] == "tools/call")));
     fixture.actor.workers().kill(&id);
     let message = fixture.finish(&id).unwrap();
-    assert_eq!(message.result.status, Status::Cancelled);
+    assert_eq!(message.result.end.status(), Status::Cancelled);
     assert!(message.result.value.as_ref().unwrap().partial);
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    assert_eq!(message.result.exit_code, Some(0));
+    assert_eq!(message.result.end, End::exited(0));
     assert_eq!(
         fixture
             .received()
@@ -359,10 +367,10 @@ fn kill_cancels_mcp_and_the_server_can_answer_the_next_call() {
 fn mcp_timeout_stops_the_server_and_restarts_on_next_use() {
     let mut fixture = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = fixture.run(json!({"tool":"slow","arguments":{},"timeout":1}));
-    assert_eq!(message.result.status, Status::Timeout);
+    assert_eq!(message.result.end.status(), Status::Timeout);
     assert!(message.result.value.as_ref().unwrap().partial);
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    assert_eq!(message.result.exit_code, Some(0));
+    assert_eq!(message.result.end, End::exited(0));
     assert_eq!(
         fixture
             .received()
@@ -382,7 +390,7 @@ fn catalog_failure_does_not_hide_a_valid_call() {
         true,
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{"a":1}}));
-    assert_eq!(message.result.exit_code, Some(0));
+    assert_eq!(message.result.end, End::exited(0));
     assert_eq!(
         fixture
             .received()
@@ -403,9 +411,15 @@ fn oversized_answer_keeps_prefix_and_server() {
     );
     let message = fixture.run(json!({"tool":"huge","arguments":{}}));
     let result = &message.result;
-    assert_eq!(result.status, Status::Limit);
+    assert_eq!(result.end.status(), Status::Limit);
     assert!(result.value.as_ref().unwrap().partial);
-    assert_eq!(result.error.as_deref(), Some("OutputLimit"));
+    assert!(matches!(
+        result.end,
+        End::Limit {
+            limit: Limit::Output,
+            ..
+        }
+    ));
     assert!(message.content.contains("the server is still running"));
     assert_eq!(
         fs::metadata(
@@ -418,7 +432,7 @@ fn oversized_answer_keeps_prefix_and_server() {
         lh_core::conversation::OUTPUT_LIMIT as u64
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    assert_eq!(message.result.exit_code, Some(0));
+    assert_eq!(message.result.end, End::exited(0));
     assert_eq!(
         fixture
             .received()
@@ -495,7 +509,7 @@ fn failing_stdio_server_is_not_spawned_twice_on_tool_call() {
     };
     assert_eq!(call, "call-broken");
     let message = ran.unwrap();
-    assert_eq!(message.result.error.as_deref(), Some("ServerFailed"));
+    assert_eq!(message.result.end, failure("ServerFailed"));
     let spawns = fs::read_to_string(&counter).unwrap();
     assert_eq!(
         spawns.lines().count(),
@@ -566,7 +580,7 @@ fn stdio_server_rejecting_initialize_with_jsonrpc_error_is_not_spawned_twice() {
     };
     assert_eq!(call, "call-init-err");
     let message = ran.unwrap();
-    assert_eq!(message.result.error.as_deref(), Some("ServerFailed"));
+    assert_eq!(message.result.end, failure("ServerFailed"));
     let spawns = fs::read_to_string(&counter).unwrap();
     assert_eq!(
         spawns.lines().count(),

@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_core::{
     compaction::{Policy, estimate, overhead},
-    conversation::{Assistant, Message, PROMPT_LIMIT, Replay, Role, Status},
+    conversation::{Assistant, End, Message, PROMPT_LIMIT, Replay, Role},
     error::{Error, Fact},
     model::Wire,
     record::Purpose,
@@ -146,7 +146,7 @@ fn provider_measurement_plus_batch_additions_triggers_compaction() {
     send(&mut session, id, reply);
     assert_eq!(session.machine.state().measured_len(), 2);
     assert_eq!(edits(&session), 0);
-    session.ran("one", Status::Exited);
+    session.ran("one", End::exited(0));
     assert_eq!(session.request_body().1.purpose, Purpose::Summary);
 }
 
@@ -866,7 +866,7 @@ fn deferred_compact_mid_turn_runs_at_next_step_and_latest_focus_wins() {
     assert!(session.machine.runtime().pending.compact);
 
     session.effects.clear();
-    session.ran("c1", Status::Exited);
+    session.ran("c1", End::exited(0));
 
     // At the step boundary after the tool finishes, compaction runs with the
     // latest focus, then continues the turn with the compacted context.
@@ -1334,7 +1334,7 @@ fn deferred_compact_fires_on_backoff_retry_and_a_completion_continues_after_summ
     send(&mut staged, retried_reply, calls(&[("c1", "ls")]));
     assert!(staged.runs("c1"));
     staged.effects.clear();
-    staged.ran("c1", Status::Exited);
+    staged.ran("c1", End::exited(0));
     let (staged_summary, staged_req) = staged.request_body();
     assert_eq!(staged_req.purpose, Purpose::Summary);
     send(&mut staged, staged_summary, answer("kept checkpoint"));

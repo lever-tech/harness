@@ -7,7 +7,7 @@
 //! so prompt caches, attachments, and provider replay seals stay intact.
 use crate::record::{Entry, Seq, Source};
 use lh_core::conversation::{
-    Assistant, Call, CallKind, Function, Message, Status, ToolMessage, ToolResult, Transcript, User,
+    Assistant, Call, CallKind, End, Function, Message, ToolMessage, ToolResult, Transcript, User,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -686,7 +686,7 @@ impl<'a> Builder<'a> {
 
                 ToolMessage {
                     files: resolve_files(block.line, &block.files, had)?,
-                    ..ToolMessage::new(id, ToolResult::new(Status::Edited), block.text.clone())
+                    ..ToolMessage::new(id, ToolResult::new(End::Edited), block.text.clone())
                 }
             }
         };
@@ -833,19 +833,11 @@ mod tests {
             (Source::record(2), assistant_calls.into()),
             (
                 Source::record(3),
-                Message::tool(
-                    "c1".into(),
-                    ToolResult::new(Status::Exited),
-                    "exit 0\nok".into(),
-                ),
+                Message::tool("c1".into(), ToolResult::exited(0), "exit 0\nok".into()),
             ),
             (
                 Source::record(4),
-                Message::tool(
-                    "c2".into(),
-                    ToolResult::new(Status::Exited),
-                    "{\"ok\":true}".into(),
-                ),
+                Message::tool("c2".into(), ToolResult::exited(0), "{\"ok\":true}".into()),
             ),
             (
                 Source { seq: 5, entry: 1 },
@@ -909,7 +901,7 @@ mod tests {
             Entry::New(msg) => {
                 assert_eq!(msg.tool_call_id(), Some("c1"));
                 assert_eq!(msg.content(), Some("trimmed output"));
-                assert_eq!(msg.result().map(|r| r.status), Some(Status::Edited));
+                assert_eq!(msg.result().map(|r| &r.end), Some(&End::Edited));
             }
             other => panic!("expected edited tool result, got {other:?}"),
         }
