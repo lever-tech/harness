@@ -274,9 +274,7 @@ impl Machine {
         let Some(tail) = self.state.context().last() else {
             return Ok(());
         };
-        let waits = tail.message.role == Role::Assistant && self.state.broken(tail.source);
-
-        if !waits {
+        if !self.state.broken(tail.source) {
             return Ok(());
         }
 

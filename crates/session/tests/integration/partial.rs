@@ -8,7 +8,7 @@ use lh_core::{
 use lh_session::{
     fold::State,
     machine::{Effect, Exchange, Input, Request},
-    record::{Outcome, Record},
+    record::{Outcome, Record, Source},
 };
 
 const NOTE: &str = "stopped before it was complete";
@@ -230,4 +230,39 @@ fn a_whole_reply_after_a_continue_needs_no_note() {
         request.messages.last().unwrap().content.as_deref(),
         Some("next")
     );
+}
+
+#[test]
+fn only_the_reply_a_failed_request_left_is_one_that_broke_off() {
+    // A request that failed and showed nothing waits for its retry.
+    let mut session = Session::new(auto());
+    session.prompt("p");
+    session.reply(failed(Error::HTTP_STATUS, 503));
+    assert!(matches!(session.log.last(), Some(Record::Attempt(_))));
+
+    let said = |message: Message| Record::Message {
+        message: Box::new(message),
+        input: None,
+        completions: Vec::new(),
+    };
+    let after = |record: &Record| {
+        let mut state = State::replay(&session.log).unwrap();
+        let source = Source::record(state.next());
+
+        state.apply(record).unwrap();
+        state.broken(source)
+    };
+
+    // What it showed is the record after it, and is the model's.
+    let shown = said(Message::text(Role::Assistant, "so far".into()));
+    assert!(after(&shown));
+    // A word put in before the retry is nobody's broken reply.
+    assert!(!after(&said(Message::note("a note".into()))));
+
+    // Nor is a reply that comes later, the note between them.
+    let mut state = State::replay(&session.log).unwrap();
+    state.apply(&said(Message::note("a note".into()))).unwrap();
+    let later = Source::record(state.next());
+    state.apply(&shown).unwrap();
+    assert!(!state.broken(later));
 }

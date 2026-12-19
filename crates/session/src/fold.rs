@@ -113,8 +113,9 @@ pub struct State {
     /// The withholding the request now out answers: what its retry left out.
     /// A withholding no attempt answers is no weaker for it.
     pending: Option<(Provider, Vec<String>)>,
-    /// The last request for a reply failed, and nothing was said since.
-    after_failure: bool,
+    /// The request for a reply that last failed in a turn, by its record:
+    /// what that reply showed, if it is kept, is the record after it.
+    failed_reply: Option<Seq>,
     /// What a reply that broke off had shown: text the model did not end.
     broken: BTreeSet<Source>,
     /// How the last turn ended, while no turn runs.
@@ -187,7 +188,7 @@ impl Default for State {
             withheld: BTreeMap::new(),
             proven: BTreeMap::new(),
             pending: None,
-            after_failure: false,
+            failed_reply: None,
             broken: BTreeSet::new(),
             ended: None,
             completions: BTreeMap::new(),
@@ -570,7 +571,6 @@ impl State {
                 require(self.turn.is_none() && *turn == self.turns() + 1)?;
                 require(self.frame.is_some())?;
 
-                self.after_failure = false;
                 self.ended = None;
                 self.last_answer = None;
                 self.turn_answer = None;
@@ -642,8 +642,12 @@ impl State {
                         self.names.result(seq, call, result);
                     }
                 }
-                // Only what a broken reply showed follows a failed request.
-                if std::mem::take(&mut self.after_failure) {
+                // What a broken reply showed is the model's, and the record
+                // after the request that failed: nothing said later is it.
+                let failed = self.failed_reply.take();
+                let shown = failed.is_some_and(|failed| failed + 1 == seq);
+
+                if shown && message.role == Role::Assistant {
                     self.broken.insert(Source::record(seq));
                 }
                 if message.role == Role::Assistant
@@ -686,9 +690,10 @@ impl State {
                 }
 
                 // Only a reply inside a turn can leave a broken reply after it.
-                if self.turn.is_some() && attempt.purpose == Purpose::Reply {
-                    self.after_failure = attempt.error.is_some();
-                }
+                let broke = self.turn.is_some()
+                    && attempt.purpose == Purpose::Reply
+                    && attempt.error.is_some();
+                self.failed_reply = broke.then_some(seq);
             }
 
             Record::Withheld(withheld) => {
