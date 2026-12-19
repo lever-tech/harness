@@ -5,13 +5,13 @@
 use crate::{
     argv::{self, Shell},
     conversation::{Message, PROMPT_LIMIT, Role},
-    error::{Error, Result},
+    error::Result,
     model::{CacheTtl, Dialect, Effort, Wire},
     policy::{Action, Approval},
     text,
     time::{Stretch, Wall},
     url::Url,
-    usage::{Rate, Speed, Usage, UsageTotal},
+    usage::{Rate, Speed, Usage},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -392,31 +392,6 @@ impl Attempt {
             ..server
         }
     }
-    /// What it adds to `total`: the tokens and speed of a reply, or of one
-    /// that failed after its usage arrived; or, for one that failed after
-    /// output began without it, tokens spent but never counted.
-    pub(crate) fn count(&self, total: &mut UsageTotal) {
-        // A cancel that carries usage reports what it spent; one without usage
-        // is unknown, and a broken or refused response may have metered only
-        // part of its output. Both mark the total incomplete.
-        let last = total.last;
-        let cancelled = self.error.as_deref() == Some(Error::CANCELLED);
-        if self.error.is_some() && !(cancelled && self.usage.is_some()) {
-            total.complete = false;
-            // What it spent is not pinned down: it may have metered less than
-            // it used, so its spend is unknown like a price nobody gave.
-            total.unknown += 1;
-        }
-        if self.error.is_none() || self.usage.is_some() {
-            total.add(self.usage, self.cost_usd_estimate);
-            total.timed(self.speed());
-        } else if self.output_ms.is_some() {
-            total.add(None, None);
-        }
-        if self.purpose == Purpose::Summary {
-            total.last = last;
-        }
-    }
 }
 /// How a record or event names a failure: `error`, the name scripts match;
 /// then `detail`, its facts in one line, when it has any, and `at`, where in
@@ -464,6 +439,7 @@ pub(crate) fn valid_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::UsageTotal;
     use serde_json::json;
 
     #[test]

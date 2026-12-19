@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::json::Int;
 use crate::model::CacheTtl;
-use crate::record::Attempt;
+use crate::record::{Attempt, Purpose};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -493,21 +493,40 @@ impl Default for UsageTotal {
     }
 }
 impl UsageTotal {
-    /// Counts an attempt's metering and its potentially unmetered failure suffix.
+    /// Counts what `attempt` adds: the tokens and speed of a reply, or of one
+    /// that failed after its usage arrived; or, for one that failed after
+    /// output began without it, tokens spent but never counted.
     pub fn count(&mut self, attempt: &Attempt) {
+        let last = self.last;
         let cancelled = attempt.error.as_deref() == Some(Error::CANCELLED);
 
+        // A cancel that carries usage reports what it spent; one without usage
+        // is unknown, and a broken or refused response may have metered only
+        // part of its output. Neither is pinned down: it may have metered
+        // less than it used, so its spend is unknown like a price nobody gave.
         if attempt.error.is_some() && !(cancelled && attempt.usage.is_some()) {
+            self.complete = false;
             self.unmetered = true;
+            self.unknown += 1;
         }
 
-        attempt.count(self);
+        if attempt.error.is_none() || attempt.usage.is_some() {
+            self.add(attempt.usage, attempt.cost_usd_estimate);
+            self.timed(attempt.speed());
+        } else if attempt.output_ms.is_some() {
+            self.add(None, None);
+        }
+
+        // A summary is counted, and is not the last usage a reply reported.
+        if attempt.purpose == Purpose::Summary {
+            self.last = last;
+        }
     }
 
     /// Adds one response's usage, and the cost estimated for it when it was
     /// recorded, in the class `price` reads under the billing in force.
     /// Recorded usage gets the same checks as usage fresh from the wire.
-    pub(crate) fn add(&mut self, usage: Option<Usage>, estimate: Option<f64>) {
+    fn add(&mut self, usage: Option<Usage>, estimate: Option<f64>) {
         let usage = usage.map(Usage::sanitize);
         self.last = usage;
         let (class, cost) = price(usage, estimate, self.billing);
@@ -569,7 +588,7 @@ impl UsageTotal {
             _ => self.complete = false,
         }
     }
-    pub(crate) fn timed(&mut self, speed: Speed) {
+    fn timed(&mut self, speed: Speed) {
         self.encode.add(speed.encode.unwrap_or_default());
         self.decode.add(speed.decode.unwrap_or_default());
     }
