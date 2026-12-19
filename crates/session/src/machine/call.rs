@@ -611,7 +611,7 @@ pub(super) fn skipped(id: String, reason: Skip, why: Option<String>) -> ToolMess
         Skip::Declined if why.is_some() => "",
         Skip::Declined => "do not run it another way without asking the user",
         Skip::NotRun => "the turn stopped before this call ran",
-        _ => "",
+        Skip::ApprovalRequired | Skip::Invalid => "",
     };
 
     let result = ToolResult::skipped(reason, why);
