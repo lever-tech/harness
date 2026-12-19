@@ -261,10 +261,13 @@ fn read_tail(file: &mut File, length: u64) -> io::Result<Vec<u8>> {
     Ok(tail)
 }
 
-/// Writes one line: when, who, and the message `line` under `name`.
+/// Writes one line: when, who, and the message `line` under `name`. The
+/// line is JSON whatever `client` holds: it is written as a string of it,
+/// never trusted to be one already.
 fn keep(file: &Mutex<File>, clock: &Clock, client: &str, name: &str, line: &[u8]) {
     let at = clock.wall_ms();
-    let head = format!(r#"{{"at":{at},"client":"{client}","{name}":"#);
+    let client = serde_json::Value::from(client);
+    let head = format!(r#"{{"at":{at},"client":{client},"{name}":"#);
 
     let mut entry = head.into_bytes();
     entry.extend_from_slice(line);
@@ -342,6 +345,22 @@ mod tests {
         // Holding the write mutex must not block `prompts()`.
         let _guard = journal.kept.as_ref().unwrap().file.lock().unwrap();
         assert_eq!(journal.prompts(), vec![Recalled::sent("remembered")]);
+    }
+
+    #[test]
+    fn a_line_is_json_whatever_its_client_is_called() {
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let journal = Journal::open(&state, Clock::test(None));
+        let client = "a\"b\\c\nd";
+
+        journal.unsent(client, "s1", "typed");
+
+        let kept = String::from_utf8(fs::read(state.path().join(NAME)).unwrap()).unwrap();
+        assert_eq!(kept.matches('\n').count(), 1, "one line: {kept:?}");
+        let entry: serde_json::Value = serde_json::from_str(kept.trim_end()).unwrap();
+        assert_eq!(entry["client"], client);
+        assert_eq!(entry["up"]["text"], "typed");
     }
 
     #[test]
