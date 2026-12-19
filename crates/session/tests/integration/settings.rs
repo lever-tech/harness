@@ -589,6 +589,41 @@ fn backoff_reply_applies_settings_immediately_and_delivers_queued_prompt_on_retr
 }
 
 #[test]
+fn what_the_agents_run_with_waits_for_the_turn_and_is_then_in_force() {
+    let mut session = Session::new(auto());
+    session.prompt("busy");
+    change(
+        &mut session,
+        SettingsChange {
+            agent_model: Some("small".into()),
+            agent_effort: Some(Some(Effort::Low)),
+            agent_max: Some(Some(4)),
+            ..SettingsChange::default()
+        },
+    );
+    assert!(session.machine.settings_pending());
+    // One of them asked again replaces only itself.
+    change(
+        &mut session,
+        SettingsChange {
+            agent_max: Some(Some(2)),
+            ..SettingsChange::default()
+        },
+    );
+    let pending = session.machine.runtime().pending;
+    assert_eq!(pending.agent_model.as_deref(), Some("small"));
+    assert_eq!(pending.agent_effort, Some(Some(Effort::Low)));
+    assert_eq!(pending.agent_max, Some(Some(2)));
+
+    session.reply(answer("done"));
+    let settings = settings(&session);
+    assert_eq!(settings.agent_model.as_deref(), Some("small"));
+    assert_eq!(settings.agent_effort, Some(Effort::Low));
+    assert_eq!(settings.agent_max, Some(2));
+    assert!(!session.machine.settings_pending());
+}
+
+#[test]
 fn valid_limits_are_taken_and_mismatched_resolved_profile_is_refused() {
     let mut session = Session::new(auto());
     change(&mut session, named(&"n".repeat(64)));

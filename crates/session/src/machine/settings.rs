@@ -39,8 +39,9 @@ pub struct SettingsChange {
 /// Deferred settings intent accumulated while a request or call is active.
 #[derive(Clone, Default)]
 pub(super) struct PendingSettings {
+    /// Every field but `switch`, which `merge` moves to `switches`.
     change: SettingsChange,
-    /// Merged switches accumulated while deferred, deduplicated by `(tool, name)`.
+    /// The switches asked for, the last of each `(tool, name)`.
     switches: Vec<Switch>,
 }
 
@@ -54,24 +55,27 @@ impl PendingSettings {
     }
 
     fn empty(&self) -> bool {
-        self.change.name.is_none()
-            && self.change.profile.is_none()
-            && self.change.model.is_none()
-            && self.change.effort.is_none()
-            && self.change.shell.is_none()
-            && self.change.shells.is_none()
-            && self.change.switch.is_none()
-            && self.switches.is_empty()
-            && self.change.agent_descriptions.is_none()
-            && self.change.agent_model.is_none()
-            && self.change.agent_effort.is_none()
-            && self.change.agent_max.is_none()
-            && self.change.frame.is_none()
-            && self.change.config.is_none()
-    }
+        let SettingsChange {
+            name,
+            profile,
+            model,
+            effort,
+            shell,
+            shells,
+            switch,
+            agent_descriptions,
+            agent_model,
+            agent_effort,
+            agent_max,
+            frame,
+            config,
+        } = &self.change;
 
-    fn all_switches(&self) -> impl Iterator<Item = &Switch> {
-        self.switches.iter().chain(self.change.switch.iter())
+        (self.switches.is_empty() && switch.is_none())
+            && (name.is_none() && profile.is_none() && model.is_none() && effort.is_none())
+            && (shell.is_none() && shells.is_none() && agent_descriptions.is_none())
+            && (agent_model.is_none() && agent_effort.is_none() && agent_max.is_none())
+            && (frame.is_none() && config.is_none())
     }
 
     fn push_switch(&mut self, switch: Switch) {
@@ -86,79 +90,54 @@ impl PendingSettings {
         }
     }
 
+    /// Takes what `next` asks for over what was asked before.
     fn merge(&mut self, next: SettingsChange) {
-        if next.name.is_some() {
-            self.change.name = next.name;
+        fn keep<T>(held: &mut Option<T>, next: Option<T>) {
+            if next.is_some() {
+                *held = next;
+            }
         }
+        let SettingsChange {
+            name,
+            profile,
+            model,
+            effort,
+            shell,
+            shells,
+            switch,
+            agent_descriptions,
+            agent_model,
+            agent_effort,
+            agent_max,
+            frame,
+            config,
+        } = next;
 
-        if next.profile.is_some() {
-            self.change.profile = next.profile;
-        }
-
-        if next.model.is_some() {
-            self.change.model = next.model;
-        }
-
-        if next.effort.is_some() {
-            self.change.effort = next.effort;
-        }
-
-        if next.shell.is_some() {
-            self.change.shell = next.shell;
-        }
-
-        if next.shells.is_some() {
-            self.change.shells = next.shells;
-        }
-
-        if next.agent_descriptions.is_some() {
-            self.change.agent_descriptions = next.agent_descriptions;
-        }
-
-        if next.agent_model.is_some() {
-            self.change.agent_model = next.agent_model;
-        }
-
-        if next.agent_effort.is_some() {
-            self.change.agent_effort = next.agent_effort;
-        }
-
-        if next.agent_max.is_some() {
-            self.change.agent_max = next.agent_max;
-        }
-
-        if next.frame.is_some() {
-            self.change.frame = next.frame;
-        }
-
-        if let Some(config) = next.config {
-            // Drop any previously deferred switches that the new profile's
-            // grant no longer holds.
+        // The switches deferred before are of the grant before: a new
+        // profile's grant keeps those it holds.
+        if let Some(config) = &config {
             self.prune_switches(&config.grant);
-            self.change.config = Some(config);
         }
-
-        if let Some(switch) = self.change.switch.take() {
-            self.push_switch(switch);
-        }
-        if let Some(switch) = next.switch {
+        let held = &mut self.change;
+        keep(&mut held.name, name);
+        keep(&mut held.profile, profile);
+        keep(&mut held.model, model);
+        keep(&mut held.effort, effort);
+        keep(&mut held.shell, shell);
+        keep(&mut held.shells, shells);
+        keep(&mut held.agent_descriptions, agent_descriptions);
+        keep(&mut held.agent_model, agent_model);
+        keep(&mut held.agent_effort, agent_effort);
+        keep(&mut held.agent_max, agent_max);
+        keep(&mut held.frame, frame);
+        keep(&mut held.config, config);
+        if let Some(switch) = switch {
             self.push_switch(switch);
         }
     }
 
     pub(super) fn prune_switches(&mut self, grant: &Grant) {
-        let held = |switch: &Switch| grant.held(switch.tool).contains(&switch.name.as_str());
-
-        self.switches.retain(held);
-
-        if self
-            .change
-            .switch
-            .as_ref()
-            .is_some_and(|switch| !held(switch))
-        {
-            self.change.switch = None;
-        }
+        (self.switches).retain(|switch| grant.held(switch.tool).contains(&switch.name.as_str()));
     }
 
     pub(super) fn glance(&self, compact: bool) -> PendingGlance {
@@ -166,7 +145,7 @@ impl PendingSettings {
             profile: self.change.profile.clone(),
             effort: self.change.effort,
             shells: self.change.shells.clone(),
-            switches: self.all_switches().cloned().collect(),
+            switches: self.switches.clone(),
             agent_model: self.change.agent_model.clone(),
             agent_effort: self.change.agent_effort,
             agent_max: self.change.agent_max,
@@ -197,7 +176,7 @@ impl PendingSettings {
             settings.shells = Some(shells.clone());
         }
 
-        for switch in self.all_switches() {
+        for switch in &self.switches {
             settings.switch(switch);
         }
 
@@ -221,10 +200,9 @@ impl PendingSettings {
 
 impl From<SettingsChange> for PendingSettings {
     fn from(change: SettingsChange) -> Self {
-        Self {
-            change,
-            switches: Vec::new(),
-        }
+        let mut pending = Self::default();
+        pending.merge(change);
+        pending
     }
 }
 
@@ -352,7 +330,7 @@ impl Machine {
             .as_ref()
             .map(|config| &config.grant)
             .unwrap_or_else(|| self.grant().as_ref());
-        for Switch { tool, name, .. } in pending.all_switches() {
+        for Switch { tool, name, .. } in &pending.switches {
             let held = grant.held(*tool);
 
             if !held.contains(&name.as_str()) {
