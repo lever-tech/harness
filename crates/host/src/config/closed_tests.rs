@@ -256,7 +256,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     let cfg = Config::load(&root.join("lh/config.yaml"), None, None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Example instructions.");
     assert_eq!(
-        lh_core::policy::Rules::verdict(cfg.profile.policy.rules("shell").decide("rm x")),
+        cfg.profile.policy.rules("shell").decide("rm x").verdict(),
         &lh_core::policy::Verdict::Action(lh_core::policy::Action::Ask)
     );
 }

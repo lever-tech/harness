@@ -78,7 +78,7 @@ impl TryFrom<BTreeMap<String, Rules>> for Policy {
 impl Policy {
     /// The rules of the tool `name`: none, for a tool it leaves out.
     pub fn rules(&self, name: &str) -> &Rules {
-        static NONE: Rules = Rules(Vec::new());
+        static NONE: Rules = Rules::Each(Vec::new());
 
         self.0.get(name).unwrap_or(&NONE)
     }
@@ -90,7 +90,7 @@ impl Policy {
     pub fn programs(&mut self, name: &str) -> impl Iterator<Item = &mut Argv> {
         let rules = self.0.get_mut(name).into_iter();
 
-        (rules.flat_map(|rules| &mut rules.0)).filter_map(|rule| match &mut rule.verdict {
+        (rules.flat_map(Rules::verdicts)).filter_map(|verdict| match verdict {
             Verdict::Program(argv) => Some(argv),
             Verdict::Action(_) => None,
         })
@@ -105,16 +105,30 @@ impl Policy {
     }
 }
 
-/// One tool's rules, in the order the file gives them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Rules(Vec<Rule>);
+/// One tool's rules: one verdict for every call, or rules in the order the
+/// file gives them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rules {
+    Every(Verdict),
+    Each(Vec<Rule>),
+}
+impl Default for Rules {
+    fn default() -> Self {
+        Self::Each(Vec::new())
+    }
+}
 /// One rule: a regex that must match the whole text, and what to do then.
-/// Without a regex, it is the one rule for every call of its tool.
 #[derive(Clone, Debug)]
 pub struct Rule {
-    pub regex: Option<String>,
-    compiled: Option<Regex>,
-    pub verdict: Verdict,
+    regex: String,
+    compiled: Regex,
+    verdict: Verdict,
+}
+/// A rule is its text: the compiled regex follows from it.
+impl PartialEq for Rule {
+    fn eq(&self, other: &Self) -> bool {
+        self.regex == other.regex && self.verdict == other.verdict
+    }
 }
 /// What a rule does with a call it matches: an action, or a program that
 /// picks one.
@@ -126,33 +140,96 @@ pub enum Verdict {
 /// A call no rule matches asks.
 static ASK: Verdict = Verdict::Action(Action::Ask);
 
-impl Rules {
-    /// The rule that decides `text`: the last that matches, with its number
-    /// from 1.
-    pub fn decide(&self, text: &str) -> Option<(usize, &Rule)> {
-        (self.0.iter().enumerate().rev())
-            .find(|(_, rule)| rule.compiled.as_ref().is_none_or(|re| re.is_match(text)))
-            .map(|(index, rule)| (index + 1, rule))
+/// What decides a call's text among one tool's rules.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Decided<'a> {
+    /// No rule matches: the call asks.
+    Unmatched,
+    /// The tool's one verdict for every call.
+    Every(&'a Verdict),
+    /// The last rule that matches, with its number from 1.
+    Rule {
+        number: usize,
+        regex: &'a str,
+        verdict: &'a Verdict,
+    },
+}
+impl<'a> Decided<'a> {
+    pub fn verdict(self) -> &'a Verdict {
+        match self {
+            Self::Unmatched => &ASK,
+            Self::Every(verdict) | Self::Rule { verdict, .. } => verdict,
+        }
     }
-    /// What `decide` found does: a call no rule matches asks.
-    pub fn verdict(decided: Option<(usize, &Rule)>) -> &Verdict {
-        decided.map_or(&ASK, |(_, rule)| &rule.verdict)
+    /// Whether a rule decided, and not the lack of one.
+    pub fn matched(self) -> bool {
+        self != Self::Unmatched
+    }
+    /// The number a record keeps for the rule that decided: a verdict for
+    /// every call is the first and only rule of its tool.
+    pub fn number(self) -> Option<usize> {
+        match self {
+            Self::Unmatched => None,
+            Self::Every(_) => Some(1),
+            Self::Rule { number, .. } => Some(number),
+        }
+    }
+    pub fn regex(self) -> Option<&'a str> {
+        match self {
+            Self::Unmatched | Self::Every(_) => None,
+            Self::Rule { regex, .. } => Some(regex),
+        }
+    }
+    /// The rule that decided, as approvals and `lh policy check` name it:
+    /// `shell rule 3 "git push.*": ask`.
+    pub fn describe(self, tool: &str) -> String {
+        match self {
+            Self::Unmatched => format!("no {tool} rule matches: ask"),
+            Self::Every(verdict) => format!("{tool} rule for every call: {verdict}"),
+            Self::Rule {
+                number,
+                regex,
+                verdict,
+            } => format!("{tool} rule {number} {regex:?}: {verdict}"),
+        }
+    }
+}
+
+impl Rules {
+    /// What decides `text`: the last rule that matches.
+    pub fn decide(&self, text: &str) -> Decided<'_> {
+        let rules = match self {
+            Self::Every(verdict) => return Decided::Every(verdict),
+            Self::Each(rules) => rules,
+        };
+        let last = (rules.iter().enumerate().rev()).find(|(_, rule)| rule.compiled.is_match(text));
+
+        last.map_or(Decided::Unmatched, |(index, rule)| Decided::Rule {
+            number: index + 1,
+            regex: &rule.regex,
+            verdict: &rule.verdict,
+        })
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Each(rules) if rules.is_empty())
+    }
+    fn verdicts(&mut self) -> impl Iterator<Item = &mut Verdict> {
+        let (every, each) = match self {
+            Self::Every(verdict) => (Some(verdict), None),
+            Self::Each(rules) => (None, Some(rules)),
+        };
+        let each = each.into_iter().flatten().map(|rule| &mut rule.verdict);
+
+        every.into_iter().chain(each)
     }
     fn json(&self) -> String {
         let quote = |text: &str| serde_json::to_string(text).expect("a string encodes");
-        match self.0.as_slice() {
-            [
-                Rule {
-                    regex: None,
-                    verdict,
-                    ..
-                },
-            ] => verdict.json(),
-            rules => {
-                let rules = rules.iter().map(|rule| {
-                    let regex = rule.regex.as_deref().unwrap_or_default();
-                    format!("{}: {}", quote(regex), rule.verdict.json())
-                });
+        match self {
+            Self::Every(verdict) => verdict.json(),
+            Self::Each(rules) => {
+                let rules = rules
+                    .iter()
+                    .map(|rule| format!("{}: {}", quote(&rule.regex), rule.verdict.json()));
                 format!("{{{}}}", rules.collect::<Vec<_>>().join(", "))
             }
         }
@@ -174,28 +251,6 @@ impl fmt::Display for Verdict {
             Self::Action(Action::Ask) => f.write_str("ask"),
             Self::Action(Action::Deny) => f.write_str("deny"),
             Self::Program(_) => write!(f, "program {}", self.json()),
-        }
-    }
-}
-
-/// The rule that decided, as approvals and `lh policy check` name it:
-/// `shell rule 3 "git push.*": ask`.
-pub fn describe(tool: &str, decided: Option<(usize, &Rule)>) -> String {
-    match decided {
-        None => format!("no {tool} rule matches: ask"),
-        Some((
-            _,
-            Rule {
-                regex: None,
-                verdict,
-                ..
-            },
-        )) => {
-            format!("{tool} rule for every call: {verdict}")
-        }
-        Some((number, rule)) => {
-            let regex = rule.regex.as_deref().unwrap_or_default();
-            format!("{tool} rule {number} {regex:?}: {}", rule.verdict)
         }
     }
 }
@@ -254,15 +309,15 @@ impl<'de> Visitor<'de> for RulesVisitor {
         f.write_str("an object of rules, each a regex and its action, or one action")
     }
     fn visit_str<E: de::Error>(self, text: &str) -> std::result::Result<Rules, E> {
-        Ok(Rules::every(VerdictVisitor.visit_str(text)?))
+        Ok(Rules::Every(VerdictVisitor.visit_str(text)?))
     }
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Rules, A::Error> {
-        Ok(Rules::every(VerdictVisitor.visit_seq(seq)?))
+        Ok(Rules::Every(VerdictVisitor.visit_seq(seq)?))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Rules, A::Error> {
         let mut rules: Vec<Rule> = Vec::new();
         while let Some(regex) = map.next_key::<String>()? {
-            if rules.iter().any(|rule| rule.regex.as_ref() == Some(&regex)) {
+            if rules.iter().any(|rule| rule.regex == regex) {
                 return Err(de::Error::custom(format!("duplicate rule {regex:?}")));
             }
             if rules.len() == RULES {
@@ -271,18 +326,12 @@ impl<'de> Visitor<'de> for RulesVisitor {
             }
             let compiled = compile(&regex).map_err(de::Error::custom)?;
             rules.push(Rule {
-                regex: Some(regex),
-                compiled: Some(compiled),
+                regex,
+                compiled,
                 verdict: map.next_value()?,
             });
         }
-        Ok(Rules(rules))
-    }
-}
-/// A rule is its text: the compiled regex follows from it.
-impl PartialEq for Rule {
-    fn eq(&self, other: &Self) -> bool {
-        self.regex == other.regex && self.verdict == other.verdict
+        Ok(Rules::Each(rules))
     }
 }
 
@@ -298,38 +347,19 @@ impl Serialize for Verdict {
 
 impl Serialize for Rules {
     fn serialize<S: Serializer>(&self, encoder: S) -> std::result::Result<S::Ok, S::Error> {
-        if let [
-            Rule {
-                regex: None,
-                verdict,
-                ..
-            },
-        ] = self.0.as_slice()
-        {
-            return verdict.serialize(encoder);
-        }
+        let rules = match self {
+            Self::Every(verdict) => return verdict.serialize(encoder),
+            Self::Each(rules) => rules,
+        };
 
-        let mut map = encoder.serialize_map(Some(self.0.len()))?;
-        for rule in &self.0 {
-            map.serialize_entry(rule.regex.as_deref().unwrap_or_default(), &rule.verdict)?;
+        let mut map = encoder.serialize_map(Some(rules.len()))?;
+        for rule in rules {
+            map.serialize_entry(&rule.regex, &rule.verdict)?;
         }
         map.end()
     }
 }
 
-impl Rules {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn every(verdict: Verdict) -> Self {
-        Self(vec![Rule {
-            regex: None,
-            compiled: None,
-            verdict,
-        }])
-    }
-}
 impl<'de> Deserialize<'de> for Rules {
     fn deserialize<D: de::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
         decoder.deserialize_any(RulesVisitor)
@@ -368,30 +398,30 @@ mod tests {
         let rules = policy(r#"{"mcp": {"files": "deny", "git": "allow"}}"#).unwrap();
         // A list is decided on the server alone, a describe and a call on
         // server and tool: a rule for the server reaches no describe.
-        assert!(rules.rules("mcp").decide("files").is_some());
-        assert!(rules.rules("mcp").decide("git").is_some());
-        assert!(rules.rules("mcp").decide("other").is_none());
-        assert!(rules.rules("mcp").decide("files read").is_none());
-        assert!(rules.rules("mcp").decide("git log").is_none());
+        assert!(rules.rules("mcp").decide("files").matched());
+        assert!(rules.rules("mcp").decide("git").matched());
+        assert!(!rules.rules("mcp").decide("other").matched());
+        assert!(!rules.rules("mcp").decide("files read").matched());
+        assert!(!rules.rules("mcp").decide("git log").matched());
         assert_eq!(
-            Rules::verdict(rules.rules("mcp").decide("files")).to_string(),
+            rules.rules("mcp").decide("files").verdict().to_string(),
             "deny"
         );
         assert_eq!(
-            Rules::verdict(rules.rules("mcp").decide("git")).to_string(),
+            rules.rules("mcp").decide("git").verdict().to_string(),
             "allow"
         );
         // A rule that names the tool reaches the describe and the call.
         let named = policy(r#"{"mcp": {"git .*": "ask"}}"#).unwrap();
-        assert!(named.rules("mcp").decide("git log").is_some());
-        assert!(named.rules("mcp").decide("git").is_none());
+        assert!(named.rules("mcp").decide("git log").matched());
+        assert!(!named.rules("mcp").decide("git").matched());
     }
 
     /// What the shell rules of `policy` do with `command`, and which rule
     /// decided.
     fn shell(policy: &Policy, command: &str) -> (String, Option<usize>) {
         let decided = policy.rules("shell").decide(command);
-        (Rules::verdict(decided).to_string(), decided.map(|(n, _)| n))
+        (decided.verdict().to_string(), decided.number())
     }
     /// A safe argument class: arguments free of shell metacharacters, as a regex.
     const SAFE: &str = r"( [^;&|<>$`()\n]*)?";
@@ -424,7 +454,7 @@ mod tests {
             assert_eq!(shell(&read, command), (verdict.into(), rule), "{command:?}");
         }
         assert_eq!(
-            describe("shell", read.rules("shell").decide("git push")),
+            read.rules("shell").decide("git push").describe("shell"),
             format!("shell rule 2 {:?}: ask", format!("git push{SAFE}"))
         );
         // Rules print as the file gives them, not sorted.
@@ -466,14 +496,15 @@ mod tests {
         assert_eq!(every, ("allow".into(), Some(1)));
         let decided = policy.rules("mcp").decide("github get_me");
         let program = r#"program ["lh-policy","-x"]"#;
-        assert_eq!(Rules::verdict(decided).to_string(), program);
-        let described = describe("mcp", decided);
+        assert_eq!(decided.verdict().to_string(), program);
+        let described = decided.describe("mcp");
+        assert_eq!((decided.number(), decided.regex()), (Some(1), None));
         assert_eq!(described, format!("mcp rule for every call: {program}"));
         let json = r#"{"mcp": ["lh-policy","-x"], "shell": "allow"}"#;
         assert_eq!(policy.json(), json);
         let empty = Policy::default();
         assert_eq!(shell(&empty, "ls"), ("ask".into(), None));
-        let none = describe("shell", empty.rules("shell").decide("ls"));
+        let none = empty.rules("shell").decide("ls").describe("shell");
         assert_eq!(none, "no shell rule matches: ask");
         assert_eq!(empty.json(), "{}");
 
@@ -482,7 +513,45 @@ mod tests {
         let named = super::tests::policy(r#"{"db": {"select .*": "allow"}, "bash": {}}"#).unwrap();
         assert_eq!(named.tools().collect::<Vec<_>>(), ["db"]);
         assert_eq!(shell(&named, "ls"), ("ask".into(), None));
-        assert!(named.rules("db").decide("select 1").is_some());
+        assert!(named.rules("db").decide("select 1").matched());
+    }
+    #[test]
+    fn a_policy_is_written_as_it_was_read_with_its_rules_in_their_order() {
+        // A verdict for every call, a program for every call, and rules; one
+        // of them an empty regex, which is a rule and no verdict for every call.
+        let text = concat!(
+            r#"{"db":["lh-policy","-x"],"mcp":"deny","#,
+            r#""shell":{"z":"allow","a.*":["/bin/judge"],"":"ask"}}"#
+        );
+        let read = policy(text).unwrap();
+        let written = serde_json::to_string(&read).unwrap();
+        assert_eq!(written, text);
+        assert_eq!(policy(&written).unwrap(), read);
+
+        let shell = read.rules("shell");
+        assert_eq!(shell.decide("").number(), Some(3));
+        assert_eq!(shell.decide("").regex(), Some(""));
+        assert_eq!(
+            shell.decide("abc").verdict().to_string(),
+            r#"program ["/bin/judge"]"#
+        );
+        assert!(!shell.decide("b").matched());
+        assert_eq!(
+            read.rules("mcp").decide("b"),
+            Decided::Every(&Verdict::Action(Action::Deny))
+        );
+
+        let mut resolved = read.clone();
+        let programs: Vec<String> = ["db", "mcp", "shell"]
+            .iter()
+            .flat_map(|tool| {
+                resolved
+                    .programs(tool)
+                    .map(|argv| argv.line())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(programs, ["lh-policy -x", "/bin/judge"]);
     }
     #[test]
     fn bad_rules_fail_to_load() {

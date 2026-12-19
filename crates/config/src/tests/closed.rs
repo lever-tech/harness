@@ -627,7 +627,7 @@ fn merges_work_inside_includes_but_anchors_never_cross_files() {
 
 #[test]
 fn merged_policy_rules_precede_written_rules_so_the_later_match_wins() {
-    use lh_core::policy::{Action, Rules, Verdict};
+    use lh_core::policy::{Action, Verdict};
     let source = format!(
         "rules: &rules {{'.*': deny, 'ls.*': allow}}\nprofiles: {{a: {{model: {INLINE}, policy: {{shell: {{<<: *rules, 'rm .*': ask}}}}}}}}\n"
     );
@@ -635,22 +635,22 @@ fn merged_policy_rules_precede_written_rules_so_the_later_match_wins() {
     let cfg = parse(&tree, None).unwrap();
     let rules = cfg.profile.policy.rules("shell");
     assert_eq!(
-        Rules::verdict(rules.decide("rm x")),
+        rules.decide("rm x").verdict(),
         &Verdict::Action(Action::Ask)
     );
     assert_eq!(
-        Rules::verdict(rules.decide("ls x")),
+        rules.decide("ls x").verdict(),
         &Verdict::Action(Action::Allow)
     );
     assert_eq!(
-        Rules::verdict(rules.decide("pwd")),
+        rules.decide("pwd").verdict(),
         &Verdict::Action(Action::Deny)
     );
 }
 
 #[test]
 fn a_parent_rule_of_a_shell_only_the_child_offers_resolves_for_the_child() {
-    use lh_core::policy::{Action, Rules, Verdict};
+    use lh_core::policy::{Action, Verdict};
     // A profile's rule may name a shell it lacks: it binds the agents it
     // starts, whose own profiles have that shell. The last rule wins.
     let body = format!(
@@ -670,7 +670,7 @@ fn a_parent_rule_of_a_shell_only_the_child_offers_resolves_for_the_child() {
 
     let rules = parent.profile.policy.rules("db");
     assert_eq!(
-        Rules::verdict(rules.decide("select 1")),
+        rules.decide("select 1").verdict(),
         &Verdict::Action(Action::Allow)
     );
 

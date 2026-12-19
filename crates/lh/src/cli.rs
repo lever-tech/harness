@@ -20,7 +20,7 @@ use lh_config::roff;
 use lh_core::{
     error::{Class, Error, Fact, Result},
     model::Effort,
-    policy::{Action, Rules, Verdict},
+    policy::{Action, Verdict},
     usage::Billings,
 };
 use lh_host::{
@@ -432,14 +432,14 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         return Err(Error::new("UnknownTool").with(tools));
     }
     let decided = policy.rules(tool).decide(text);
-    let code = match Rules::verdict(decided) {
+    let code = match decided.verdict() {
         Verdict::Action(Action::Allow) => 0,
         Verdict::Action(Action::Deny) => 3,
         Verdict::Action(Action::Ask) | Verdict::Program(_) => 4,
     };
 
     if !invocation.has("json") {
-        writeln!(out, "{}", lh_core::policy::describe(tool, decided))?;
+        writeln!(out, "{}", decided.describe(tool))?;
         out.flush()?;
         return Ok(code);
     }
@@ -449,7 +449,7 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         .map_or(path.to_string_lossy(), Into::into);
     let mut report =
         json!({"version":1,"type":"policy","source":source,"profile":cfg.name,"tool":tool});
-    let decision = match Rules::verdict(decided) {
+    let decision = match decided.verdict() {
         Verdict::Action(Action::Allow) => json!("allow"),
         Verdict::Action(Action::Deny) => json!("deny"),
         Verdict::Action(Action::Ask) => json!("ask"),
@@ -459,11 +459,11 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         }
     };
     report["decision"] = decision;
-    if let Some((number, rule)) = decided {
+    if let Some(number) = decided.number() {
         report["rule"] = json!(number);
-        if let Some(regex) = &rule.regex {
-            report["regex"] = json!(regex);
-        }
+    }
+    if let Some(regex) = decided.regex() {
+        report["regex"] = json!(regex);
     }
     output::json(out, &report)?;
     Ok(code)

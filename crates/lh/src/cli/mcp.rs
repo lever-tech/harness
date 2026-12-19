@@ -2,7 +2,7 @@
 use super::{Invocation, config_path, missing};
 use lh_core::{
     error::{Error, Fact, Result},
-    policy::{Rules, Verdict},
+    policy::Verdict,
 };
 use lh_host::{
     cancel::{self, Signals},
@@ -158,7 +158,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
                 let text = format!("{} {}", &**name, tool.name);
                 let state = match cfg.profile.shows(name, &tool.name) {
                     false => "hidden".to_owned(),
-                    true => match Rules::verdict(cfg.profile.policy.rules("mcp").decide(&text)) {
+                    true => match cfg.profile.policy.rules("mcp").decide(&text).verdict() {
                         Verdict::Program(_) => "program".to_owned(),
                         verdict => verdict.to_string(),
                     },

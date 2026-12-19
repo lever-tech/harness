@@ -13,7 +13,7 @@
 //! the power to start the child at all, and the values of its tree.
 use crate::{
     argv::Argv,
-    policy::{self, Action, Policy, Rules, Verdict},
+    policy::{Action, Policy, Verdict},
     record::WHY_LIMIT,
     text,
 };
@@ -253,7 +253,7 @@ impl Grant {
         };
 
         let matched = own.policy.rules(tool).decide(text);
-        if discovery && matched.is_none() {
+        if discovery && !matched.matched() {
             gate.found = Some(Finding::allowed());
 
             return gate;
@@ -261,13 +261,13 @@ impl Grant {
 
         let finding = Finding {
             layer: 0,
-            rule: matched.map(|(rule, _)| rule as u32),
+            rule: matched.number().map(|rule| rule as u32),
             action: Action::Ask,
-            why: Some(text::prefix(&policy::describe(tool, matched), WHY_LIMIT).into()),
+            why: Some(text::prefix(&matched.describe(tool), WHY_LIMIT).into()),
             reason: None,
         };
 
-        match Rules::verdict(matched) {
+        match matched.verdict() {
             // A deny is no program's to lift, so none is asked.
             Verdict::Action(action) => {
                 gate.found = Some(Finding {
