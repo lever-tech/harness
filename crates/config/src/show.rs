@@ -6,7 +6,7 @@ use crate::{
     settings::Config,
     tree::Tree,
 };
-use lh_core::{error::Result, usage::Billing};
+use lh_core::{argv::Argv, error::Result, usage::Billing};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
@@ -38,11 +38,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         .map(|(name, server)| {
             let mut server_value = match &server.transport {
                 McpTransport::Stdio(command) => {
-                    let mut words = command.words();
-                    if command.program.is_absolute() {
-                        words[0] = path_value(&command.program);
-                    }
-                    json!({"command": words})
+                    json!({"command": words(command, &path_value)})
                 }
                 McpTransport::Http(remote) => json!({
                     "url": remote.url,
@@ -130,13 +126,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "compaction": profile.compaction,
         "meter": profile.meter.as_ref().map(|meter| json!({
             "template": meter.template,
-            "command": meter.command.as_ref().map(|argv| {
-                let mut words = argv.words();
-                if argv.program.is_absolute() {
-                    words[0] = path_value(&argv.program);
-                }
-                words
-            }),
+            "command": meter.command.as_ref().map(|argv| words(argv, &path_value)),
             "timeout_s": meter.timeout_s,
             "max_bytes": meter.max_bytes,
         })),
@@ -222,8 +212,8 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     let tools: Vec<String> = policy.tools().map(str::to_owned).collect();
     for tool in &tools {
         for argv in policy.programs(tool) {
-            if argv.program.is_absolute() {
-                argv.program = path_value(&argv.program).into();
+            if argv.program().is_absolute() {
+                argv.set_program(path_value(argv.program()).into())?;
             }
         }
     }
@@ -241,14 +231,19 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     Ok(out)
 }
 
+/// An argv's words, a program named by absolute path as `show` prints paths.
+fn words(argv: &Argv, path_value: &impl Fn(&Path) -> String) -> Vec<String> {
+    let mut words = argv.words();
+    if argv.program().is_absolute() {
+        words[0] = path_value(argv.program());
+    }
+    words
+}
 /// A shell as `show` prints it: what its commands run through, and where.
 /// A field it leaves to the default is left out, and the values of `env` are
 /// redacted as a server's headers are: a variable may hold a key.
 fn shell_value(shell: &ShellSpec, path_value: &impl Fn(&Path) -> String) -> Value {
-    let mut words = shell.command.words();
-    if shell.command.program.is_absolute() {
-        words[0] = path_value(&shell.command.program);
-    }
+    let words = words(&shell.command, path_value);
     let description = shell.description.as_ref().map(|path| path_value(path));
     let mut value = json!({
         "name": shell.name,

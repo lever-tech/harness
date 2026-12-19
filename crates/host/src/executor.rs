@@ -133,14 +133,14 @@ fn shell_execute(
     clock: &Clock,
 ) -> Result<Run> {
     let cmd = call.command.as_deref().expect("process command");
-    let mut command = Command::new(&call.shell.program);
+    let mut command = Command::new(call.shell.program());
     let input = match call.input {
         InputMode::Arg => {
-            with_command(&mut command, &call.shell.args, cmd);
+            with_command(&mut command, call.shell.args(), cmd);
             stdin.map(File::try_clone).transpose()?
         }
         InputMode::Stdin => {
-            command.args(&call.shell.args);
+            command.args(call.shell.args());
             Some(command_file(cmd)?)
         }
     };
@@ -158,7 +158,7 @@ fn shell_execute(
     // fails the start with the same reason as a missing program: it is named
     // instead, or the model retries a shell that is there.
     if run.error == Some(SPAWN_FAILED) {
-        let program = &call.shell.program;
+        let program = call.shell.program();
         let gone = (call.cwd.as_deref()).filter(|cwd| !cwd.is_dir());
         let shell = |reason: String| match gone {
             Some(cwd) => format!(

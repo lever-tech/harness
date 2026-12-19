@@ -24,13 +24,13 @@ pub const INPUT: &str = "{input}";
 pub const SESSION: &str = "$session";
 /// A program and its arguments, as a config names an MCP server or a session
 /// keeps the shell its commands run through, such as `["bash", "-c"]` or
-/// `["ssh", "-T", "host"]`. The program is never empty, and no part holds a
-/// NUL.
+/// `["ssh", "-T", "host"]`. Made only by `new`: the program is text and never
+/// empty, and no part holds a NUL.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Vec<String>")]
 pub struct Argv {
-    pub program: PathBuf,
-    pub args: Vec<String>,
+    program: PathBuf,
+    args: Vec<String>,
 }
 impl TryFrom<Vec<String>> for Argv {
     type Error = Error;
@@ -39,41 +39,47 @@ impl TryFrom<Vec<String>> for Argv {
             return Err(Error::new("InvalidArgv"));
         }
         let program = argv.remove(0).into();
-        let argv = Self {
-            program,
-            args: argv,
-        };
-        argv.validate()?;
-        Ok(argv)
+        Self::new(program, argv)
     }
 }
 impl Serialize for Argv {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        self.validate().map_err(serde::ser::Error::custom)?;
-        let program = self.program.to_str().unwrap();
-        serializer.collect_seq(std::iter::once(program).chain(self.args.iter().map(String::as_str)))
+        serializer.collect_seq(self.iter())
     }
 }
 impl Argv {
-    /// Check Rust-constructed values too, without losing a program's bytes.
-    pub fn validate(&self) -> Result<()> {
-        let program = self.program.to_str().ok_or(Error::new("InvalidArgv"))?;
-        if program.is_empty()
-            || program.contains('\0')
-            || self.args.iter().any(|arg| arg.contains('\0'))
-        {
+    pub fn new(program: PathBuf, args: Vec<String>) -> Result<Self> {
+        named(&program)?;
+        if args.iter().any(|arg| arg.contains('\0')) {
             return Err(Error::new("InvalidArgv"));
         }
+        Ok(Self { program, args })
+    }
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+    /// The same arguments run through another program, checked as the first
+    /// was. A refused one leaves the argv as it is.
+    pub fn set_program(&mut self, program: PathBuf) -> Result<()> {
+        named(&program)?;
+        self.program = program;
         Ok(())
     }
+    /// The program as the text it was made from.
+    fn text(&self) -> &str {
+        (self.program.to_str()).expect("an argv is made from a program that is text")
+    }
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.text()).chain(self.args.iter().map(String::as_str))
+    }
     pub(crate) fn bytes(&self) -> usize {
-        self.program.as_os_str().len() + (self.args.iter()).map(String::len).sum::<usize>()
+        self.iter().map(str::len).sum()
     }
     pub fn words(&self) -> Vec<String> {
-        let program = self.program.to_string_lossy().into_owned();
-        std::iter::once(program)
-            .chain(self.args.iter().cloned())
-            .collect()
+        self.iter().map(str::to_owned).collect()
     }
     /// The shell `text` names: one word per line, empty lines dropped, one a
     /// session can keep.
@@ -91,7 +97,6 @@ impl Argv {
     /// absolute and plain: no `.` or `..` part, no doubled or trailing `/`.
     pub fn shell(&self) -> Result<()> {
         use std::path::Component;
-        self.validate()?;
         let program = &self.program;
         let plain = || {
             program.is_absolute()
@@ -99,7 +104,7 @@ impl Argv {
                     .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
                 && program.components().collect::<PathBuf>().as_os_str() == program.as_os_str()
         };
-        if self.bytes() > LAUNCHER_LIMIT || (program.to_str().unwrap().contains('/') && !plain()) {
+        if self.bytes() > LAUNCHER_LIMIT || (self.text().contains('/') && !plain()) {
             return Err(Error::new("InvalidArgv"));
         }
         Ok(())
@@ -131,6 +136,14 @@ impl Argv {
     /// the name of a script.
     pub fn takes_dash(&self) -> bool {
         matches!(self.args.last().map(String::as_str), Some("--"))
+    }
+}
+
+/// Whether `program` can be an argv's: text, not empty, and without a NUL.
+fn named(program: &Path) -> Result<()> {
+    match program.to_str() {
+        Some(text) if !text.is_empty() && !text.contains('\0') => Ok(()),
+        _ => Err(Error::new("InvalidArgv")),
     }
 }
 
@@ -271,7 +284,7 @@ mod tests {
             ]
         );
         // What the session keeps is untouched.
-        assert_eq!(argv.args[0], "$session");
+        assert_eq!(argv.args()[0], "$session");
     }
 
     #[test]
@@ -279,9 +292,29 @@ mod tests {
         let parse = |argv: &[&str]| {
             Argv::try_from(argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
         };
-        for bad in [&[][..], &[""], &["/bin/sh", "-c\0"]] {
+        for bad in [&[][..], &[""], &["sh\0"], &["/bin/sh", "-c\0"]] {
             assert_eq!(parse(bad).unwrap_err().name(), "InvalidArgv");
         }
+        // Another program is checked as the first was, and a refused one
+        // changes nothing.
+        let mut argv = parse(&["sh", "-c"]).unwrap();
+        for bad in ["", "sh\0"] {
+            assert_eq!(
+                argv.set_program(bad.into()).unwrap_err().name(),
+                "InvalidArgv"
+            );
+            assert_eq!(argv.words(), ["sh", "-c"]);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = std::ffi::OsString::from_vec(vec![b'/', 0xff]);
+            assert!(argv.set_program(bytes.clone().into()).is_err());
+            assert!(Argv::new(bytes.into(), Vec::new()).is_err());
+        }
+        argv.set_program("/bin/sh".into()).unwrap();
+        assert_eq!(argv.words(), ["/bin/sh", "-c"]);
+        assert_eq!(serde_json::to_string(&argv).unwrap(), r#"["/bin/sh","-c"]"#);
         for (argv, dash) in [
             (&["/bin/bash", "-c"][..], false),
             (&["ssh", "-T", "box", "--"], true),

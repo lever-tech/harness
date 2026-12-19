@@ -145,8 +145,8 @@ fn perform(
     let (target, remote) = match &configured.transport {
         McpTransport::Stdio(command) => {
             launch = Launch {
-                program: &command.program,
-                args: &command.args,
+                program: command.program(),
+                args: command.args(),
                 environment: config.variables.as_slice().to_vec(),
                 directory: config.path.parent(),
                 logs: Some(&dir),

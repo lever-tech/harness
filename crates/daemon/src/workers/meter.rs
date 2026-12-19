@@ -441,9 +441,9 @@ fn run_command(
         Err(_) => return "[meter failed: pipe]".into(),
     };
 
-    let mut command = Command::new(&argv.program);
+    let mut command = Command::new(argv.program());
     command
-        .args(&argv.args)
+        .args(argv.args())
         .current_dir(cwd.unwrap_or(Path::new("/")))
         .env_clear()
         .envs(variables.iter().cloned());

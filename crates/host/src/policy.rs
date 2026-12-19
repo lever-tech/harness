@@ -57,9 +57,9 @@ pub fn consult(
     });
     dir.remove(&name)?;
     written?;
-    let mut command = Command::new(&program.program);
+    let mut command = Command::new(program.program());
     command
-        .args(&program.args)
+        .args(program.args())
         .current_dir(dir.path())
         .env_clear()
         .envs(variables.iter().cloned());
@@ -103,7 +103,7 @@ pub fn consult(
         )),
         (Status::Failed, _) if run.spawn_error.is_some() => ask(format!(
             "{} did not start: {}",
-            program.program.display(),
+            program.program().display(),
             run.spawn_error.unwrap_or_default()
         )),
         _ => ask("died".into()),

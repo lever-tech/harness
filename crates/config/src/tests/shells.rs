@@ -91,7 +91,7 @@ fn a_program_written_by_path_keeps_the_declaring_files_base() {
     let cfg = parsed("{}", "[{shell: {command: [./bin/sh, -c]}, name: sh}]").unwrap();
 
     assert_eq!(
-        cfg.profile.shells[0].command.program,
+        cfg.profile.shells[0].command.program(),
         Path::new("/tmp/bin/sh")
     );
 }
@@ -130,7 +130,7 @@ fn a_shell_reads_its_command_where_its_input_word_says() {
     .unwrap();
     let shell = &cfg.profile.shells[0];
     assert_eq!(shell.input, InputMode::Arg);
-    assert_eq!(shell.command.args[4], lh_core::argv::INPUT);
+    assert_eq!(shell.command.args()[4], lh_core::argv::INPUT);
 }
 
 #[test]

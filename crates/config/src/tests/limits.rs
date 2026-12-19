@@ -78,7 +78,7 @@ fn a_command_is_bounded_and_a_header_block_needs_no_bound_to_say_nothing() {
     let command = spec.command.unwrap();
 
     assert!(spec.headers.is_empty());
-    assert_eq!(command.argv.program, Path::new("/home/limits"));
+    assert_eq!(command.argv.program(), Path::new("/home/limits"));
     assert_eq!(command.timeout_s, lh_core::limits::TIMEOUT_S);
     assert_eq!(command.max_bytes, lh_core::limits::OUTPUT_LIMIT);
     assert_eq!(command.interval_s, lh_core::limits::INTERVAL_S);
@@ -96,7 +96,7 @@ fn a_command_is_bounded_and_a_header_block_needs_no_bound_to_say_nothing() {
     let command = both.command.unwrap();
 
     assert_eq!(both.headers.len(), 1);
-    assert_eq!(command.argv.args, ["--json"]);
+    assert_eq!(command.argv.args(), ["--json"]);
     assert_eq!(command.timeout_s, 2);
     assert_eq!(command.max_bytes, 4096);
     assert_eq!(command.interval_s, 300);

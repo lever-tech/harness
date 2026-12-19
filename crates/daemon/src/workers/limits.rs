@@ -94,9 +94,9 @@ fn read(
     clock: &Clock,
 ) -> Option<Limits> {
     let command = spec?.command.as_ref()?;
-    let mut started = Command::new(&command.argv.program);
+    let mut started = Command::new(command.argv.program());
     started
-        .args(&command.argv.args)
+        .args(command.argv.args())
         .current_dir(Path::new("/"))
         .env_clear()
         .envs(variables.iter().cloned());

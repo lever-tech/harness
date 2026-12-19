@@ -374,8 +374,8 @@ pub fn moves(spec: &ShellSpec) -> bool {
     if spec.cwd.as_deref() == Some(target) {
         return true;
     }
-    let program = spec.command.program.as_os_str();
-    let words = std::iter::once(program).chain((spec.command.args.iter()).map(OsStr::new));
+    let program = spec.command.program().as_os_str();
+    let words = std::iter::once(program).chain((spec.command.args().iter()).map(OsStr::new));
 
     words.into_iter().any(|word| word == OsStr::new(target))
 }
@@ -554,12 +554,9 @@ fn launcher_of(command: &Argv, target: Option<&str>) -> Result<Argv> {
 
         target.map(str::to_owned).ok_or(Error::new("MissingTarget"))
     };
-    let program = (command.program.to_str()).ok_or(Error::new("InvalidArgv"))?;
-    let mut words = vec![substitute(program)?];
-    for arg in &command.args {
-        words.push(substitute(arg)?);
-    }
-    let launcher = Argv::try_from(words)?;
+    let words = command.words();
+    let words = words.iter().map(|word| substitute(word));
+    let launcher = Argv::try_from(words.collect::<Result<Vec<_>>>()?)?;
     launcher.shell()?;
 
     Ok(launcher)

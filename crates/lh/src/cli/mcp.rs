@@ -105,8 +105,8 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
         let running = Servers::configured(clock.clone(), cfg);
         let launch = match &server.transport {
             lh_config::layer::McpTransport::Stdio(command) => Some(Launch {
-                program: &command.program,
-                args: &command.args,
+                program: command.program(),
+                args: command.args(),
                 environment: cfg.variables.as_slice().to_vec(),
 
                 directory: cfg.path.parent(),

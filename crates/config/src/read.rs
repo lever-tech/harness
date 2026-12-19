@@ -1267,7 +1267,7 @@ fn launcher(tree: &Tree, record: &Record<'_>, paths: &mut Paths) -> Result<Argv>
 /// A shell that reads its command on stdin has no word for it in the argv:
 /// a `{input}` there would never be read.
 fn stdin_command(tree: &Tree, record: &Record<'_>, command: &Argv, input: InputMode) -> Result<()> {
-    let holds = (command.args.iter()).any(|arg| arg == argv::INPUT);
+    let holds = (command.args().iter()).any(|arg| arg == argv::INPUT);
     if input.is_arg() || !holds {
         return Ok(());
     }
@@ -1375,13 +1375,14 @@ fn mounts(p: &Record<'_>, paths: &mut Paths) -> Result<BTreeMap<String, Mount>> 
 
 /// Resolve each program's first word through its own giver, not the record's.
 fn resolve_program(tree: &Tree, at: At<'_>, argv: &mut Argv, paths: &mut Paths) -> Result<()> {
-    if argv.program.to_string_lossy().contains('/') {
+    if argv.program().to_string_lossy().contains('/') {
         let first = tree
             .items(at)?
             .into_iter()
             .next()
             .expect("typed nonempty argv");
-        argv.program = paths.at(tree, first)?;
+        argv.set_program(paths.at(tree, first)?)
+            .map_err(|_| tree.fail(first, "InvalidArgv", "a program's path is text"))?;
     }
     Ok(())
 }

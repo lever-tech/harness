@@ -150,10 +150,7 @@ fn worker() -> PathBuf {
 }
 fn argv(program: &Path, args: &[&str]) -> Argv {
     let args = args.iter().map(|arg| (*arg).to_owned()).collect();
-    Argv {
-        program: program.to_owned(),
-        args,
-    }
+    Argv::new(program.to_owned(), args).unwrap()
 }
 fn environment(steps: &[&str]) -> Argv {
     argv(&worker(), &[&[WORKER], steps].concat())

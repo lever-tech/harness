@@ -677,7 +677,7 @@ fn a_parent_rule_of_a_shell_only_the_child_offers_resolves_for_the_child() {
     // A program rule of that shell resolves against the file that wrote it.
     let mut policy = parent.profile.policy.clone();
     let programs: Vec<_> = (policy.programs("db"))
-        .map(|argv| argv.program.to_string_lossy().into_owned())
+        .map(|argv| argv.program().to_string_lossy().into_owned())
         .collect();
 
     assert_eq!(programs, ["/home/bin/approve"]);

@@ -268,17 +268,15 @@ fn persisted_argv_is_an_array_and_never_changes_program_bytes() {
     }
     let argv = |program: PathBuf, args: &[&str]| {
         let args = args.iter().map(|arg| arg.to_string()).collect();
-        Argv { program, args }
+        Argv::new(program, args)
     };
-    for argv in [
+    for refused in [
         argv(PathBuf::new(), &[]),
         argv("bad\0program".into(), &[]),
         argv("sh".into(), &["bad\0arg"]),
         argv(OsString::from_vec(b"/bad/\xff".to_vec()).into(), &[]),
     ] {
-        assert_eq!(argv.validate().unwrap_err().name(), "InvalidArgv");
-        let error = serde_json::to_value(&argv).unwrap_err().to_string();
-        assert!(error.contains("InvalidArgv"), "{error}");
+        assert_eq!(refused.unwrap_err().name(), "InvalidArgv");
     }
 }
 

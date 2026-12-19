@@ -185,9 +185,9 @@ fn command_token(
     until: Until<'_>,
 ) -> Result<String> {
     check(clock, until)?;
-    let mut command = Command::new(&argv.program);
+    let mut command = Command::new(argv.program());
     command
-        .args(&argv.args)
+        .args(argv.args())
         .current_dir(&context.directory)
         .env_clear()
         .envs(context.environment.iter().cloned());

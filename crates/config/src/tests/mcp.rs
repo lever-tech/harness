@@ -113,7 +113,7 @@ fn credential_executable_paths_keep_the_declaring_files_base() {
             panic!("remote");
         };
         assert_eq!(
-            remote.credential_command.as_ref().unwrap().program,
+            remote.credential_command.as_ref().unwrap().program(),
             std::path::Path::new(expected)
         );
     }
