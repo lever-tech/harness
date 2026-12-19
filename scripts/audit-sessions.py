@@ -192,6 +192,14 @@ def host_label(value):
     return label(parsed.hostname)
 
 
+def first_ms(stretch):
+    """The first of a record's `[first, last]` milliseconds, or None."""
+    whole = lambda ms: isinstance(ms, int) and not isinstance(ms, bool) and ms >= 0
+    if isinstance(stretch, list) and len(stretch) == 2 and all(map(whole, stretch)):
+        return stretch[0]
+    return None
+
+
 def percentile(samples, pct):
     """Nearest-rank integer percentile of a list of non-negative ints."""
     if not samples:
@@ -228,11 +236,13 @@ class ProviderHealth:
         dur = record.get("ms")
         if isinstance(dur, int) and not isinstance(dur, bool) and dur >= 0:
             self.ms.append(dur)
-        out_ms = record.get("output_ms")
-        if isinstance(out_ms, int) and not isinstance(out_ms, bool) and out_ms >= 0:
+        # Each is `[first, last]`: when that output first and last grew. The
+        # gap is how long output ran before the answer began.
+        out_ms = first_ms(record.get("output_ms"))
+        if out_ms is not None:
             self.output_ms.append(out_ms)
-            ans_ms = record.get("answer_ms")
-            if isinstance(ans_ms, int) and not isinstance(ans_ms, bool) and ans_ms >= out_ms:
+            ans_ms = first_ms(record.get("answer_ms"))
+            if ans_ms is not None and ans_ms >= out_ms:
                 self.gap_ms.append(ans_ms - out_ms)
 
     def render(self):

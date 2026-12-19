@@ -518,7 +518,7 @@ class ProviderHealthTest(unittest.TestCase):
                     "http_status": 200,
                     "error": "RequestTimeout",
                     "ms": 120000,
-                    "output_ms": 2000,
+                    "output_ms": [2000, 2000],
                 },
                 {
                     "type": "attempt",
@@ -534,8 +534,8 @@ class ProviderHealthTest(unittest.TestCase):
                     "purpose": "reply",
                     "http_status": 200,
                     "ms": 8000,
-                    "output_ms": 1500,
-                    "answer_ms": 6500,
+                    "output_ms": [1500, 7000],
+                    "answer_ms": [6500, 7000],
                     "usage": usage(prompt=100, completion=20),
                 },
                 done(),
@@ -554,6 +554,7 @@ class ProviderHealthTest(unittest.TestCase):
             self.assertEqual(health["timeout_status_200"], 1)
             self.assertEqual(health["http_400_after_retry"], 1)
             self.assertEqual(health["ms_max"], 120000)
+            self.assertEqual(health["output_ms_p95"], 2000)
             self.assertEqual(health["gap_ms_p95"], 5000)
 
             status, text_out, err = run(place)
