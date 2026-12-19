@@ -4,7 +4,7 @@ use super::{
     media_parts,
 };
 use crate::{
-    conversation::{self, Call, Function, Message, ReasoningField, Replay, Role},
+    conversation::{self, Assistant, Call, Function, Message, ReasoningField, Replay, Role},
     json::{self, field, optional, present},
     usage::{Speed, Usage},
 };
@@ -99,8 +99,10 @@ impl Decode for Decoder {
             _ => &mut content,
         };
         append(held, &self.pending, conversation::TEXT_LIMIT)?;
-        let mut message = Message::text(Role::Assistant, content);
-        message.reasoning = (!reasoning.is_empty()).then_some(reasoning);
+        let mut message = Assistant {
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            ..Assistant::text(content)
+        };
 
         let mut replaced = Vec::new();
         let mut extras = Vec::new();
@@ -517,13 +519,10 @@ fn call_extra(item: &Value) -> Option<(&str, &Value)> {
 /// `extra_content` items as the stream built them, within the limits of a reply,
 /// or the field its reasoning text was streamed in, where that text is all the
 /// state there is.
-pub(crate) fn validate_replay(message: &Message) -> Result<()> {
+pub(crate) fn validate_replay(message: &Assistant) -> Result<()> {
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
-    if message.role != Role::Assistant {
-        return Err(Error::new("IncompatibleContinuation"));
-    }
     let items = &replay.output;
     if items.is_empty() {
         // Without items the field says only the name to send the text under,
@@ -615,7 +614,9 @@ pub(crate) fn request(
         ..
     } = to;
     for message in messages {
-        validate_replay(message)?;
+        if let Message::Assistant(reply) = message {
+            validate_replay(reply)?;
+        }
     }
     let tools: Vec<_> = (tools.into_iter())
         .map(|tool| json!({"type":"function","function":tool}))
@@ -633,7 +634,7 @@ pub(crate) fn request(
         // all — goes back only after the prefix it came after; else its text,
         // which is all some providers stream, under the name the backend reads
         // it by.
-        let state = message.provider_state.as_ref();
+        let state = message.provider_state();
         let held = state.filter(|replay| prefix.holds(replay));
         let mut details = Vec::new();
         if let Some(replay) = held {
@@ -649,14 +650,14 @@ pub(crate) fn request(
             }
         }
         let detailed = !details.is_empty();
-        let thought = match (detailed, &message.reasoning, key(reasoning, state)) {
-            (true, _, _) => {
+        let thought = match (detailed, message.reasoning(), key(reasoning, state)) {
+            (true, text, _) => {
                 value["reasoning_details"] = details.into();
-                message.reasoning.as_deref()
+                text
             }
             (false, Some(text), Some(field)) => {
-                value[field] = text.as_str().into();
-                Some(text.as_str())
+                value[field] = text.into();
+                Some(text)
             }
             (false, _, _) => {
                 if held.is_none() && state.is_some_and(|r| r.prefix.is_some()) {
@@ -669,10 +670,10 @@ pub(crate) fn request(
         // leaves nothing to send, and servers refuse an empty assistant turn.
         // Leave its projection out, as an omitted turn never extends the
         // prefix.
-        let blank = message.content.as_deref().is_none_or(str::is_empty);
-        let empty = message.role == Role::Assistant
+        let blank = message.content().is_none_or(str::is_empty);
+        let empty = message.role() == Role::Assistant
             && blank
-            && message.tool_calls.is_empty()
+            && message.tool_calls().is_empty()
             && !detailed
             && thought.is_none();
 
@@ -683,14 +684,13 @@ pub(crate) fn request(
         // A thinking-mode gateway checks every replayed assistant message for
         // the field, so one that carried no reasoning says so with an empty
         // one rather than leaving it out.
-        if reasoning == Reasoning::Content && message.role == Role::Assistant {
+        if reasoning == Reasoning::Content && message.role() == Role::Assistant {
             value["reasoning_content"] = thought.unwrap_or_default().into();
         }
         prefix.add(&value);
         wired.push(value);
-        if message.role == Role::Tool {
-            let id = message.tool_call_id.as_deref().unwrap_or_default();
-            batch.push_files(id, &message.files);
+        if let Message::Tool(tool) = message {
+            batch.push_files(&tool.tool_call_id, &tool.files);
         }
         batch.flush_if_end(messages, index, &mut prefix, &mut wired, |files| {
             parts("", files, urls)
@@ -723,24 +723,27 @@ pub(crate) fn request(
 /// A message as the wire takes it: without the tool result's record or its
 /// reasoning (see `request`). A user message's files follow its text.
 fn wire(message: &Message, urls: &mut Urls) -> Value {
-    let mut value = json!({"role":message.role});
-    if let Some(content) = &message.content {
-        value["content"] = content.as_str().into();
-    } else if message.role == Role::Assistant && message.tool_calls.is_empty() {
+    let mut value = json!({"role":message.role()});
+    if let Some(content) = message.content() {
+        value["content"] = content.into();
+    } else if let Message::Assistant(reply) = message
+        && reply.tool_calls.is_empty()
+    {
         // A reply that stopped inside reasoning has no answer text, but some
         // servers require every assistant message to carry content.
         value["content"] = "".into();
     }
-    if message.role == Role::User && !message.files.is_empty() {
-        let text = message.content.as_deref().unwrap_or_default();
-        let files = message.files.iter().map(|file| (String::new(), file));
-        value["content"] = parts(text, files, urls).into();
+    if let Message::User(user) = message
+        && !user.files.is_empty()
+    {
+        let files = user.files.iter().map(|file| (String::new(), file));
+        value["content"] = parts(&user.content, files, urls).into();
     }
-    if !message.tool_calls.is_empty() {
-        value["tool_calls"] = json!(message.tool_calls);
+    if !message.tool_calls().is_empty() {
+        value["tool_calls"] = json!(message.tool_calls());
     }
-    if let Some(id) = &message.tool_call_id {
-        value["tool_call_id"] = id.as_str().into();
+    if let Some(id) = message.tool_call_id() {
+        value["tool_call_id"] = id.into();
     }
     value
 }

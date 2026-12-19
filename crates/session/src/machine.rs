@@ -32,8 +32,8 @@ use crate::{
 use lh_core::{
     argv::Argv,
     conversation::{
-        AgentArguments, McpArguments, Message, ReasoningField, Role, Skip, Status as CallStatus,
-        ToolResult,
+        AgentArguments, McpArguments, Message, ReasoningField, Skip, Status as CallStatus,
+        ToolMessage, ToolResult, User,
     },
     error::{Error, Fact, Result},
     grant::Grant,
@@ -219,7 +219,7 @@ pub enum Input {
     /// A call ended: its result message, or why it could not start.
     Ran {
         call: String,
-        ran: std::result::Result<Box<Message>, String>,
+        ran: std::result::Result<Box<ToolMessage>, String>,
     },
     /// The deadline passed.
     Tick,
@@ -919,14 +919,14 @@ impl Machine {
         let mut delivered = !queued.is_empty();
 
         for input in &queued {
-            let message = Message {
-                own: input.own,
+            let prompt = User {
+                content: input.text.clone(),
                 files: input.files.clone(),
-                ..Message::text(Role::User, input.text.clone())
+                own: input.own,
             };
 
             self.append(Record::Message {
-                message: Box::new(message),
+                message: Box::new(prompt.into()),
                 input: Some(input.id),
                 completions: Vec::new(),
             })?;
@@ -1172,11 +1172,11 @@ impl Machine {
                 None => {
                     let result = ToolResult::new(CallStatus::Interrupted);
                     let text = result.headline();
-                    Message::tool(call, result, text)
+                    ToolMessage::new(call, result, text)
                 }
             };
 
-            self.message(message)?;
+            self.message(message.into())?;
         }
 
         Ok(())

@@ -79,7 +79,7 @@ pub(super) struct Names {
 impl Names {
     /// Whether the ordinals of `message`'s calls can be given.
     pub(super) fn fits(&self, message: &Message) -> bool {
-        self.next.checked_add(message.tool_calls.len()).is_some()
+        self.next.checked_add(message.tool_calls().len()).is_some()
     }
 
     /// Takes a message the log holds for the first time. Every call gets an
@@ -87,7 +87,7 @@ impl Names {
     pub(super) fn message(&mut self, source: Source, message: &Message) {
         self.files(source.seq, message);
 
-        for (index, call) in message.tool_calls.iter().enumerate() {
+        for (index, call) in message.tool_calls().iter().enumerate() {
             let arguments = text::prefix(&call.function.arguments, MADE_BY);
             let made = format!("{} {arguments}", call.function.name);
 
@@ -140,7 +140,7 @@ impl Names {
                 self.files(seq, &slot.message);
             }
 
-            for (index, call) in slot.message.tool_calls.iter().enumerate() {
+            for (index, call) in slot.message.tool_calls().iter().enumerate() {
                 if let Some(ordinal) = self.sites.get(&(slot.source, index)) {
                     self.active.insert(call.id.clone(), *ordinal);
                 }
@@ -329,7 +329,7 @@ impl Names {
     /// first does. Only loadable names are bound so `/` never advertises a
     /// name `load` cannot read.
     fn files(&mut self, seq: Seq, message: &Message) {
-        for file in message.files.iter().rev() {
+        for file in message.files().iter().rev() {
             if let Some(name) = file.name()
                 && store_named(name)
             {

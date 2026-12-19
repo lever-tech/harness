@@ -3,7 +3,7 @@ use super::{Effect, Machine, Now, Stage, request::RequestMode};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
     compaction::{Policy, estimate},
-    conversation::{Message, PROMPT_LIMIT, Prompt, Role, TEXT_LIMIT},
+    conversation::{Assistant, Message, PROMPT_LIMIT, TEXT_LIMIT},
     error::{Error, Fact, Result},
     record::Frame,
     text,
@@ -102,13 +102,13 @@ impl Machine {
         let context = self.state.context();
         let checkpoints = context
             .iter()
-            .filter(|slot| slot.message.prompt == Some(Prompt::Checkpoint));
+            .filter(|slot| matches!(*slot.message, Message::Checkpoint(_)));
         let sources = checkpoints.map(|slot| slot.source.seq);
         let checkpoint = sources.max();
 
         context
             .iter()
-            .filter(|slot| slot.message.prompt != Some(Prompt::Note))
+            .filter(|slot| !matches!(*slot.message, Message::Note(_)))
             .any(|slot| checkpoint.is_none_or(|seq| slot.source.seq > seq))
     }
 
@@ -290,7 +290,7 @@ impl Machine {
             frame.model.clone_from(model);
         }
 
-        let prompt = Message::text(Role::User, instruction);
+        let prompt = Message::user(instruction);
 
         Ok(Compacting {
             policy,
@@ -384,25 +384,21 @@ impl Machine {
     pub(super) fn summarized(
         &mut self,
         mut compacting: Box<Compacting>,
-        summary: Message,
+        summary: Assistant,
         now: Now,
     ) -> Result<()> {
-        let content_valid = summary
-            .content
-            .as_ref()
-            .is_some_and(|content| !content.trim().is_empty() && text::valid(content, TEXT_LIMIT));
-        let valid =
-            summary.role == Role::Assistant && summary.tool_calls.is_empty() && content_valid;
+        let said =
+            |content: &String| !content.trim().is_empty() && text::valid(content, TEXT_LIMIT);
+        let content = summary.content.filter(said);
 
-        if !valid {
+        let Some(content) = content.filter(|_| summary.tool_calls.is_empty()) else {
             if !compacting.retried_invalid {
                 compacting.retried_invalid = true;
                 return self.request(RequestMode::Summary(compacting).into(), now);
             }
             return self.compact_failed(compacting, Error::new("InvalidSummary"), now);
-        }
-        let mut checkpoint = Message::text(Role::Assistant, summary.content.unwrap());
-        checkpoint.prompt = Some(Prompt::Checkpoint);
+        };
+        let checkpoint = Message::Checkpoint(content);
 
         let kept = compacting.kept.iter().filter_map(|entry| match entry {
             Entry::Keep(source) => Some(*source),

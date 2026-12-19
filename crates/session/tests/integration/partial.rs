@@ -2,7 +2,7 @@
 //! request goes on from it.
 use super::common::*;
 use lh_core::{
-    conversation::{Message, Prompt, Role},
+    conversation::{Message, Role},
     error::Error,
 };
 use lh_session::{
@@ -28,12 +28,7 @@ fn requests(session: &Session) -> usize {
 }
 
 fn continued(message: &Message) -> bool {
-    message.role == Role::User
-        && message.prompt == Some(Prompt::Note)
-        && message
-            .content
-            .as_deref()
-            .is_some_and(|text| text.contains(NOTE))
+    matches!(message, Message::Note(text) if text.contains(NOTE))
 }
 
 /// The messages of `request` after its first `skip`.
@@ -60,9 +55,9 @@ fn a_reasoning_only_reply_is_gone_on_from_once_then_fails() {
     let (second, request) = session.request_body();
     let added = tail(&request, before);
     assert_eq!(added.len(), 2);
-    assert_eq!(added[0].role, Role::Assistant);
-    assert_eq!(added[0].reasoning.as_deref(), Some("thought one"));
-    assert_eq!(added[0].content, None);
+    assert_eq!(added[0].role(), Role::Assistant);
+    assert_eq!(added[0].reasoning(), Some("thought one"));
+    assert_eq!(added[0].content(), None);
     assert!(continued(added[1]));
 
     session.feed(Input::Replied {
@@ -81,7 +76,7 @@ fn a_reasoning_only_reply_is_gone_on_from_once_then_fails() {
     assert_eq!(failure, Some(Error::REASONING_ONLY));
     let kept = session.log.iter().filter(|record| {
         matches!(record, Record::Message { message, .. }
-            if message.role == Role::Assistant && message.reasoning.is_some())
+            if message.role() == Role::Assistant && message.reasoning().is_some())
     });
     assert_eq!(kept.count(), 2);
     assert!(State::replay(&session.log).is_ok());
@@ -126,8 +121,8 @@ fn a_dropped_stream_keeps_text_and_reasoning_and_the_retry_carries_them() {
     let (_, request) = session.request_body();
     let added = tail(&request, before);
     assert_eq!(added.len(), 2);
-    assert_eq!(added[0].content.as_deref(), Some("half"));
-    assert_eq!(added[0].reasoning.as_deref(), Some("because"));
+    assert_eq!(added[0].content(), Some("half"));
+    assert_eq!(added[0].reasoning(), Some("because"));
     assert!(continued(added[1]));
 }
 
@@ -157,8 +152,8 @@ fn a_stall_retries_boundedly_keeping_partial_output_and_continue_builds_after_ex
     let (second, request) = session.request_body();
     let added = tail(&request, before);
     assert_eq!(added.len(), 2);
-    assert_eq!(added[0].content.as_deref(), Some("first half"));
-    assert_eq!(added[0].reasoning.as_deref(), Some("thinking"));
+    assert_eq!(added[0].content(), Some("first half"));
+    assert_eq!(added[0].reasoning(), Some("thinking"));
     assert!(continued(added[1]));
     session.feed(Input::Replied {
         request: second,
@@ -200,8 +195,8 @@ fn a_stall_retries_boundedly_keeping_partial_output_and_continue_builds_after_ex
     let (_, request) = session.request_body();
     let said = tail(&request, 0);
     let partial = said[said.len() - 2];
-    assert_eq!(partial.content.as_deref(), Some("so far"));
-    assert_eq!(partial.reasoning.as_deref(), Some("thinking"));
+    assert_eq!(partial.content(), Some("so far"));
+    assert_eq!(partial.reasoning(), Some("thinking"));
     assert!(continued(said[said.len() - 1]));
     assert!(
         !session
@@ -226,10 +221,7 @@ fn a_whole_reply_after_a_continue_needs_no_note() {
     let (_, request) = session.request_body();
     let notes = request.messages.iter().filter(|message| continued(message));
     assert_eq!(notes.count(), 1);
-    assert_eq!(
-        request.messages.last().unwrap().content.as_deref(),
-        Some("next")
-    );
+    assert_eq!(request.messages.last().unwrap().content(), Some("next"));
 }
 
 #[test]
@@ -254,7 +246,7 @@ fn only_the_reply_a_failed_request_left_is_one_that_broke_off() {
     };
 
     // What it showed is the record after it, and is the model's.
-    let shown = said(Message::text(Role::Assistant, "so far".into()));
+    let shown = said(Message::assistant("so far".into()));
     assert!(after(&shown));
     // A word put in before the retry is nobody's broken reply.
     assert!(!after(&said(Message::note("a note".into()))));

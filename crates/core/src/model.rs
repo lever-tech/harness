@@ -1,6 +1,6 @@
 //! Which wire a model speaks and what a call to it returned.
 use crate::{
-    conversation::Message,
+    conversation::Assistant,
     usage::{Speed, Usage},
 };
 use serde::{Deserialize, Serialize};
@@ -187,7 +187,7 @@ impl Effort {
 
 #[derive(Debug)]
 pub struct ModelResult {
-    pub message: Message,
+    pub message: Assistant,
     pub usage: Option<Usage>,
     /// What the server timed; the turn adds what it measured.
     pub speed: Speed,

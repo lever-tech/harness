@@ -1,5 +1,5 @@
 use super::*;
-use crate::conversation::{Status, ToolResult};
+use crate::conversation::{Status, ToolMessage, ToolResult, User};
 use crate::feed;
 /// A test request, which sends reasoning as most backends read it.
 fn request(to: &Target, tools: Vec<Value>, messages: &[Message]) -> Result<Request> {
@@ -41,11 +41,11 @@ fn tool() -> Vec<Value> {
 fn result(id: &str, text: &str) -> Message {
     Message::tool(id.into(), ToolResult::new(Status::Exited), text.into())
 }
-fn after(before: &[Message], mut reply: Message) -> Message {
+fn after(before: &[Message], mut reply: Assistant) -> Message {
     if let Some(state) = &mut reply.provider_state {
         state.prefix = send(before).prefix;
     }
-    reply
+    reply.into()
 }
 fn fed(stream: &str) -> Decoder {
     let mut decoder = Decoder::default();
@@ -62,7 +62,7 @@ fn stream(events: &[Value]) -> String {
 }
 #[test]
 fn reasoning_effort_is_encoded_and_default_is_omitted() {
-    let message = [Message::text(Role::User, "hi".into())];
+    let message = [Message::user("hi".into())];
     let body = |max_tokens, effort| {
         let to = Target {
             max_tokens,
@@ -175,14 +175,28 @@ fn files_follow_their_batch_of_calls_in_a_user_message() {
         let request = super::request(&model(), tool(), messages, &mut urls, lh_testkit::sha256);
         request.unwrap().body
     };
-    let mut user = Message::text(Role::User, "see".into());
-    user.files = vec![file('a').named("x.png".into()).unwrap()];
-    let mut calls = Message::text(Role::Assistant, String::new());
+    let user = User {
+        content: "see".into(),
+        files: vec![file('a').named("x.png".into()).unwrap()],
+        own: None,
+    };
     let call = |id: &str| Call::shell(id.into(), "{}".into());
-    calls.tool_calls = vec![call("c1"), call("c2")];
-    let mut viewed = result("c1", "exit 0");
-    viewed.files = vec![file('b')];
-    let messages = [user, calls, viewed, result("c2", "exit 0")];
+    let calls = Assistant {
+        tool_calls: vec![call("c1"), call("c2")],
+        ..Assistant::text(String::new())
+    };
+    let viewed = |files: Vec<Media>| ToolMessage {
+        tool_call_id: "c1".into(),
+        result: ToolResult::new(Status::Exited),
+        content: "exit 0".into(),
+        files,
+    };
+    let messages = [
+        user.into(),
+        calls.into(),
+        viewed(vec![file('b')]).into(),
+        result("c2", "exit 0"),
+    ];
     let body0 = body(&messages);
     let wired = body0["messages"].as_array().unwrap();
     let text = |text: &str| json!({"type":"text","text":text});
@@ -200,14 +214,14 @@ fn files_follow_their_batch_of_calls_in_a_user_message() {
     // A later reply leaves the bytes before it as they were.
     let more = [
         &messages[..],
-        &[Message::text(Role::Assistant, "done".into())],
+        &[Message::assistant("done".into())],
     ]
     .concat();
     assert_eq!(body(&more)["messages"].as_array().unwrap()[..5], wired[..]);
     // A document goes as a file, named after its stored file.
     let mut documents = messages.to_vec();
     let pdf = Media::new(crate::media::Kind::Pdf, 10, None, file('b').id().clone()).unwrap();
-    documents[2].files = vec![pdf];
+    documents[2] = viewed(vec![pdf]).into();
     let filename = format!("{}.pdf", "b".repeat(64));
     let content = json!([
         text("call c1: application/pdf, 10 bytes"),
@@ -390,7 +404,7 @@ fn gemini_calls_without_an_index_are_whole_calls() {
     // The thought signature rides in `provider_state` and replays only on the
     // signed call after the prefix it came after, without emitting empty
     // `reasoning_details`.
-    let before = [Message::text(Role::User, "go".into())];
+    let before = [Message::user("go".into())];
     let reply = after(&before, decoded.message);
     let history = [
         before[0].clone(),
@@ -407,7 +421,7 @@ fn gemini_calls_without_an_index_are_whole_calls() {
 
     // After a changed prefix, the signed call data is dropped and counted unsent.
     let edited = [
-        Message::text(Role::User, "changed".into()),
+        Message::user("changed".into()),
         reply,
         self::result("a", "ok"),
         self::result("b", "ok"),
@@ -623,16 +637,18 @@ fn a_thinking_mode_backend_gets_its_reasoning_field_on_every_reply() {
         .unwrap()
         .message;
     thought.provider_state = None;
-    let mut calls = Message::text(Role::Assistant, String::new());
-    calls.tool_calls = vec![Call::shell("c".into(), r#"{"command":"ls"}"#.into())];
+    let calls = Assistant {
+        tool_calls: vec![Call::shell("c".into(), r#"{"command":"ls"}"#.into())],
+        ..Assistant::text(String::new())
+    };
     // A reply that streamed no thinking at all, followed by the user's
     // next prompt: the field goes back empty rather than absent.
     let history = [
-        Message::text(Role::User, "look".into()),
-        thought,
-        calls,
+        Message::user("look".into()),
+        thought.into(),
+        calls.into(),
         result("c", "out"),
-        Message::text(Role::User, "go on".into()),
+        Message::user("go on".into()),
     ];
     let body = |reasoning| {
         let to = Target {
@@ -687,12 +703,12 @@ fn outgoing(to: &Target, messages: &[Message]) -> Request {
 }
 /// `reply` as the harness records it: the endpoint and model that streamed it,
 /// and the hash of the request that came before it.
-fn recorded(to: &Target, before: &[Message], mut reply: Message) -> Message {
+fn recorded(to: &Target, before: &[Message], mut reply: Assistant) -> Message {
     let first = outgoing(to, before);
     let state = reply.provider_state.as_mut().unwrap();
     (state.endpoint, state.model) = (to.endpoint.into(), to.model.into());
     state.prefix = first.prefix;
-    reply
+    reply.into()
 }
 /// A reply's reasoning goes back under the name its server streamed it in: a
 /// server that streams `reasoning_content` may read only that back, so text
@@ -700,7 +716,7 @@ fn recorded(to: &Target, before: &[Message], mut reply: Message) -> Message {
 #[test]
 fn a_replies_reasoning_goes_back_under_the_field_its_server_streamed() {
     let to = served("https://a", "m");
-    let before = [Message::text(Role::User, "go".into())];
+    let before = [Message::user("go".into())];
     // The stream carries its reasoning in one field, then answers.
     let streamed = |field: &str| {
         let mut delta = Map::new();
@@ -718,7 +734,7 @@ fn a_replies_reasoning_goes_back_under_the_field_its_server_streamed() {
         &before,
         decode(&streamed("reasoning_content")).unwrap().message,
     );
-    let state = reply.provider_state.as_ref().unwrap();
+    let state = reply.provider_state().unwrap();
     assert_eq!(
         state.reasoning_field,
         Some(ReasoningField::ReasoningContent)
@@ -734,7 +750,7 @@ fn a_replies_reasoning_goes_back_under_the_field_its_server_streamed() {
         &before,
         decode(&streamed("reasoning")).unwrap().message,
     );
-    let state = reply.provider_state.as_ref().unwrap();
+    let state = reply.provider_state().unwrap();
     assert_eq!(state.reasoning_field, Some(ReasoningField::Reasoning));
     let body = outgoing(&to, &[before[0].clone(), reply]).body;
     assert_eq!(body["messages"][1]["reasoning"], "think");
@@ -761,7 +777,7 @@ fn a_replies_reasoning_goes_back_under_the_field_its_server_streamed() {
 #[test]
 fn a_streamed_field_does_not_follow_a_reply_elsewhere() {
     let to = served("https://a", "m");
-    let before = [Message::text(Role::User, "go".into())];
+    let before = [Message::user("go".into())];
     let reply = recorded(
         &to,
         &before,
@@ -790,21 +806,23 @@ fn a_streamed_field_does_not_follow_a_reply_elsewhere() {
 /// to send.
 #[test]
 fn a_state_of_the_streamed_field_alone_round_trips_and_validates() {
-    let mut message = Message::text(Role::Assistant, "answer".into());
-    message.reasoning = Some("think".into());
     let mut state = Replay::new(Wire::ChatCompletions, Vec::new());
     state.reasoning_field = Some(ReasoningField::ReasoningContent);
-    message.provider_state = Some(state);
+    let message = Assistant {
+        reasoning: Some("think".into()),
+        provider_state: Some(state),
+        ..Assistant::text("answer".into())
+    };
     assert!(validate_replay(&message).is_ok());
 
-    let encoded = serde_json::to_value(&message).unwrap();
+    let encoded = serde_json::to_value(Message::from(message.clone())).unwrap();
     assert_eq!(encoded["provider_state"]["output"], json!([]));
     assert_eq!(
         encoded["provider_state"]["reasoning_field"],
         "reasoning_content"
     );
     let round_tripped: Message = serde_json::from_value(encoded).unwrap();
-    assert_eq!(round_tripped, message);
+    assert_eq!(round_tripped, message.clone().into());
 
     // The name with no text under it is no state: nothing goes back.
     let mut silent = message.clone();
@@ -855,9 +873,9 @@ fn reasoning_deltas_are_stored_and_replayed() {
     assert!(sent["messages"][0].get("reasoning").is_none());
     // Details that came after another prefix do not go; the text does.
     let mut text = result.message;
-    let elsewhere = body(std::slice::from_ref(&text));
+    let elsewhere = body(&[text.clone().into()]);
     text.provider_state = None;
-    for body in [elsewhere, body(&[text])] {
+    for body in [elsewhere, body(&[text.into()])] {
         let sent = &body["messages"][0];
         assert!(sent.get("reasoning_details").is_none());
         assert_eq!(sent["reasoning"], "thinking more");
@@ -956,19 +974,19 @@ fn reasoning_details_are_bounded_and_typed() {
 #[test]
 fn details_go_back_only_after_the_prefix_they_came_after() {
     let reply = |n: usize, call: bool| {
-        let mut reply = Message::text(Role::Assistant, format!("reply {n}"));
-        reply.reasoning = Some("t".into());
         let detail = json!({"type":"reasoning.text","text":"t","signature":format!("s{n}")});
-        reply.provider_state = Some(Replay::new(Wire::ChatCompletions, vec![detail]));
-        if call {
-            reply.tool_calls = vec![Call::shell(format!("c{n}"), "{}".into())];
+        let calls = call.then(|| Call::shell(format!("c{n}"), "{}".into()));
+        Assistant {
+            content: Some(format!("reply {n}")),
+            reasoning: Some("t".into()),
+            tool_calls: calls.into_iter().collect(),
+            provider_state: Some(Replay::new(Wire::ChatCompletions, vec![detail])),
         }
-        reply
     };
     // Each reply records the prefix of the request it answered.
     let mut messages = vec![
-        Message::text(Role::System, "rules".into()),
-        Message::text(Role::User, "go".into()),
+        Message::system("rules".into()),
+        Message::user("go".into()),
     ];
     messages.push(after(&messages, reply(1, true)));
     messages.push(result("c1", "exit 0"));
@@ -988,7 +1006,7 @@ fn details_go_back_only_after_the_prefix_they_came_after() {
     };
     assert_eq!(sent(&messages, tool()), [true, true]);
     let mut next = messages.clone();
-    next.push(Message::text(Role::User, "more".into()));
+    next.push(Message::user("more".into()));
     assert_eq!(sent(&next, tool()), [true, true]);
     // New instructions or tools, or an edit before both, stop both.
     let changed = |n: usize, message: Message| {
@@ -996,10 +1014,10 @@ fn details_go_back_only_after_the_prefix_they_came_after() {
         changed[n] = message;
         changed
     };
-    let rules = changed(0, Message::text(Role::System, "new rules".into()));
+    let rules = changed(0, Message::system("new rules".into()));
     assert_eq!(sent(&rules, tool()), [false, false]);
     assert_eq!(sent(&messages, shell(61)), [false, false]);
-    let edited = changed(1, Message::text(Role::User, "go on".into()));
+    let edited = changed(1, Message::user("go on".into()));
     assert_eq!(sent(&edited, tool()), [false, false]);
     // An edit between them stops only the later one.
     let mut between = changed(3, result("c1", "edited"));
@@ -1007,11 +1025,14 @@ fn details_go_back_only_after_the_prefix_they_came_after() {
     // The request counts the replies it sends with neither.
     let unsent = |messages: &[Message]| send(messages).unsent;
     assert_eq!([&messages, &rules, &between].map(|m| unsent(m)), [0, 0, 0]);
-    between[4].reasoning = None;
+    let Message::Assistant(later) = &mut between[4] else {
+        unreachable!("{:?}", between[4]);
+    };
+    later.reasoning = None;
     assert_eq!(unsent(&between), 1);
     // A compaction keeps the summary after its prompt alone: it no
     // longer has the prefix it came after.
-    let prompt = Message::text(Role::User, "Summarize.".into());
+    let prompt = Message::user("Summarize.".into());
     let before = [&messages[..], std::slice::from_ref(&prompt)].concat();
     let summary = after(&before, reply(3, false));
     assert_eq!(
@@ -1020,35 +1041,30 @@ fn details_go_back_only_after_the_prefix_they_came_after() {
     );
     // A reply after the change came after the new prefix: it goes back.
     let mut edited = edited;
-    edited.push(Message::text(Role::User, "more".into()));
+    edited.push(Message::user("more".into()));
     edited.push(after(&edited, reply(4, false)));
     assert_eq!(sent(&edited, tool()), [false, false, true]);
 }
 #[test]
 fn a_recorded_reply_state_must_be_reasoning_details() {
-    let reply = |output: Vec<Value>| {
-        let mut message = Message::text(Role::Assistant, "hi".into());
-        message.provider_state = Some(Replay::new(Wire::ChatCompletions, output));
-        message
+    let reply = |output: Vec<Value>| Assistant {
+        provider_state: Some(Replay::new(Wire::ChatCompletions, output)),
+        ..Assistant::text("hi".into())
     };
-    let with_call = |output: Vec<Value>| {
-        let mut message = reply(output);
-        message.tool_calls = vec![Call::shell("c1".into(), "{}".into())];
-        message
+    let with_call = |output: Vec<Value>| Assistant {
+        tool_calls: vec![Call::shell("c1".into(), "{}".into())],
+        ..reply(output)
     };
     let detail = json!({"type":"reasoning.text","text":"t","signature":"s"});
     let call_extra =
         json!({"type":"tool_call","id":"c1","extra_content":{"google":{"thought_signature":"s"}}});
     assert!(validate_replay(&reply(vec![detail.clone()])).is_ok());
     assert!(validate_replay(&with_call(vec![call_extra.clone()])).is_ok());
-    let mut user = reply(vec![detail.clone()]);
-    user.role = Role::User;
     let responses = json!({"type":"reasoning","id":"rs","summary":[]});
     let long = json!({"type":"reasoning.encrypted","data":"x".repeat(REPLAY_LIMIT)});
     let bad_shape = json!({"type":"tool_call","id":"c1","extra_content":"sig"});
     let extra_key = json!({"type":"tool_call","id":"c1","extra_content":{},"other":1});
     for message in [
-        user,
         reply(Vec::new()),
         reply(vec![responses]),
         reply(vec![detail; ITEM_LIMIT + 1]),
@@ -1061,7 +1077,7 @@ fn a_recorded_reply_state_must_be_reasoning_details() {
     ] {
         let error = validate_replay(&message).unwrap_err();
         assert_eq!(error.name(), "IncompatibleContinuation");
-        let sent = request(&model(), tool(), &[message]);
+        let sent = request(&model(), tool(), &[message.into()]);
         assert_eq!(sent.unwrap_err().name(), "IncompatibleContinuation");
     }
 }
@@ -1147,19 +1163,21 @@ fn a_reasoning_only_reply_names_the_field_its_reasoning_came_in() {
 fn a_reasoning_only_partial_reply_sends_an_empty_content() {
     // A reply that stopped short carries no answer content, but some servers
     // require every assistant message to carry a content string.
-    let before = [Message::text(Role::User, "go".into())];
+    let before = [Message::user("go".into())];
     for (field, key) in [
         (ReasoningField::ReasoningContent, "reasoning_content"),
         (ReasoningField::Reasoning, "reasoning"),
     ] {
-        let mut reply = Message::text(Role::Assistant, String::new());
-        reply.content = None;
-        reply.reasoning = Some("thinking".into());
         let mut state = Replay::new(Wire::ChatCompletions, Vec::new());
         state.reasoning_field = Some(field);
-        reply.provider_state = Some(state);
+        let reply = Assistant {
+            content: None,
+            reasoning: Some("thinking".into()),
+            provider_state: Some(state),
+            ..Assistant::default()
+        };
 
-        let body = body(&[before[0].clone(), reply]);
+        let body = body(&[before[0].clone(), reply.into()]);
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[1]["role"], "assistant");
         assert_eq!(messages[1]["content"], "", "{key}");

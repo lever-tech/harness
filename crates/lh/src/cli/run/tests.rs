@@ -56,8 +56,14 @@ fn done(turn: u64, outcome: Outcome) -> Record {
 }
 
 fn message(role: Role, text: &str, input: Option<u64>) -> Record {
+    let message = match role {
+        Role::User => Message::user(text.into()),
+        Role::Assistant => Message::assistant(text.into()),
+        other => unreachable!("{other:?}"),
+    };
+
     Record::Message {
-        message: Box::new(Message::text(role, text.into())),
+        message: Box::new(message),
         input,
         completions: Vec::new(),
     }

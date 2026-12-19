@@ -1,7 +1,7 @@
 //! Faithful stdout and independently bounded diagnostics through the real worker.
 use super::*;
 use lh_core::{
-    conversation::{Message, Status},
+    conversation::{Status, ToolMessage},
     tool::ShellCall,
     value::{DIAGNOSTIC_LIMIT, Ref},
 };
@@ -36,7 +36,7 @@ fn start(session: &mut Session, command: &str) {
     );
 }
 
-fn receive(session: &Session) -> Message {
+fn receive(session: &Session) -> ToolMessage {
     let Mail::Input(Input::Ran {
         ran: Ok(message), ..
     }) = session.receive()
@@ -57,7 +57,7 @@ fn stdout_and_stderr_are_exact_separate_values() {
     let mut session = Session::new("http://127.0.0.1:1");
     start(&mut session, "printf '{\"a\":1}'; printf 'warning\\n' >&2");
     let message = receive(&session);
-    let result = message.result.unwrap();
+    let result = &message.result;
     assert_eq!(result.exit_code, Some(0));
     assert_eq!(
         bytes(&session, result.value.as_ref().unwrap()),
@@ -67,12 +67,7 @@ fn stdout_and_stderr_are_exact_separate_values() {
     assert_eq!(result.parts[0].name, "stderr");
     assert_eq!(bytes(&session, &result.parts[0].value), b"warning\n");
     assert!(!result.parts[0].value.partial);
-    assert!(
-        message
-            .content
-            .unwrap()
-            .ends_with("{\"a\":1}\n[stderr]\nwarning\n")
-    );
+    assert!(message.content.ends_with("{\"a\":1}\n[stderr]\nwarning\n"));
 }
 
 #[test]
@@ -80,8 +75,8 @@ fn no_diagnostics_means_no_part() {
     let mut session = Session::new("http://127.0.0.1:1");
     start(&mut session, "printf stdout");
     let message = receive(&session);
-    assert!(message.result.unwrap().parts.is_empty());
-    assert!(!message.content.unwrap().contains("[stderr]"));
+    assert!(message.result.parts.is_empty());
+    assert!(!message.content.contains("[stderr]"));
 }
 
 #[test]
@@ -89,7 +84,7 @@ fn explicit_redirection_keeps_a_merged_value() {
     let mut session = Session::new("http://127.0.0.1:1");
     start(&mut session, "{ printf stdout; printf warning >&2; } 2>&1");
     let message = receive(&session);
-    let result = message.result.unwrap();
+    let result = &message.result;
     assert_eq!(
         bytes(&session, result.value.as_ref().unwrap()),
         b"stdoutwarning"
@@ -105,7 +100,7 @@ fn diagnostic_flood_is_clipped_but_does_not_stop_stdout_or_the_command() {
         "head -c 204800 /dev/zero >&2; printf complete",
     );
     let message = receive(&session);
-    let result = message.result.unwrap();
+    let result = &message.result;
     assert_eq!(result.status, Status::Exited);
     assert_eq!(result.exit_code, Some(0));
     let value = result.value.as_ref().unwrap();
@@ -118,7 +113,7 @@ fn diagnostic_flood_is_clipped_but_does_not_stop_stdout_or_the_command() {
         bytes(&session, diagnostic),
         vec![0; DIAGNOSTIC_LIMIT as usize]
     );
-    let text = message.content.unwrap();
+    let text = &message.content;
     assert!(text.contains("in \"7/stderr\""), "{text}");
     assert!(text.ends_with("[stderr past 64 KiB was dropped]"));
 }
@@ -137,7 +132,7 @@ fn timeout_marks_both_captures_partial() {
     assert!(lh_testkit::until(|| marker.exists()));
     session.clock.advance(Duration::from_secs(2));
     let message = receive(&session);
-    let result = message.result.unwrap();
+    let result = &message.result;
     assert_eq!(result.status, Status::Timeout);
     assert!(result.value.as_ref().unwrap().partial);
     assert!(result.parts[0].value.partial);
@@ -169,12 +164,12 @@ fn stored_stdout_and_later_diagnostic_load_never_mix() {
     let messages: Vec<_> = records
         .iter()
         .filter_map(|record| match record {
-            Record::Message { message, .. } if message.role == Role::Tool => Some(message),
+            Record::Message { message, .. } if message.role() == Role::Tool => Some(message),
             _ => None,
         })
         .collect();
     assert_eq!(messages.len(), 4);
-    let text = messages[0].content.as_deref().unwrap();
+    let text = messages[0].content().unwrap();
     assert!(
         text.contains("stored as \"data\": 7 bytes, 0 lines"),
         "{text}"
@@ -182,21 +177,18 @@ fn stored_stdout_and_later_diagnostic_load_never_mix() {
     assert!(text.contains("[stderr]\nwarning\n"), "{text}");
     for message in &messages[..2] {
         assert_eq!(
-            bytes(
-                &session,
-                message.result.as_ref().unwrap().value.as_ref().unwrap()
-            ),
+            bytes(&session, message.result().unwrap().value.as_ref().unwrap()),
             b"{\"a\":1}"
         );
     }
     assert_eq!(
         bytes(
             &session,
-            messages[2].result.as_ref().unwrap().value.as_ref().unwrap()
+            messages[2].result().unwrap().value.as_ref().unwrap()
         ),
         b"warning\n"
     );
-    let direct = messages[3].result.as_ref().unwrap();
+    let direct = messages[3].result().unwrap();
     assert_eq!(
         bytes(&session, direct.value.as_ref().unwrap()),
         b"warning\n"
@@ -213,7 +205,7 @@ fn stdout_limit_stops_the_command_and_marks_both_values_partial() {
         "printf warning >&2; head -c 17825792 /dev/zero; exec sleep 100",
     );
     let message = receive(&session);
-    let result = message.result.unwrap();
+    let result = &message.result;
     assert_eq!(result.status, Status::Limit);
     let value = result.value.as_ref().unwrap();
     assert_eq!(value.bytes, lh_core::value::VALUE_LIMIT);
@@ -238,11 +230,11 @@ fn a_shells_output_bytes_bound_what_the_model_reads() {
     session.prompt();
     let records = session.finish();
     let message = tool_message(&records);
-    let text = message.content.as_deref().unwrap();
+    let text = message.content().unwrap();
     assert!(text.contains("omitted"), "{text}");
     assert!(text.len() < 2048, "{}", text.len());
     // What the model reads is cut; what is kept is whole.
-    let value = message.result.as_ref().unwrap().value.as_ref().unwrap();
+    let value = message.result().unwrap().value.as_ref().unwrap();
     assert_eq!(bytes(&session, value).len(), 5000);
     peer.finish();
 }
@@ -263,7 +255,7 @@ fn a_shells_timeout_s_is_the_deadline_of_a_call_that_names_none() {
     session.clock.advance(Duration::from_secs(31));
     let records = session.finish();
     let message = tool_message(&records);
-    let result = message.result.as_ref().unwrap();
+    let result = message.result().unwrap();
     assert_eq!(result.status, Status::Timeout);
     // 31 seconds of the test clock passed, so a 30 second deadline ended it, not the 60 second default.
     assert!(
@@ -277,7 +269,7 @@ fn a_shells_timeout_s_is_the_deadline_of_a_call_that_names_none() {
 /// The one tool message the turn's reply produced.
 fn tool_message(records: &[Record]) -> lh_core::conversation::Message {
     let found = |record: &Record| match record {
-        Record::Message { message, .. } if message.role == Role::Tool => Some(message.clone()),
+        Record::Message { message, .. } if message.role() == Role::Tool => Some(message.clone()),
         _ => None,
     };
 
@@ -328,17 +320,16 @@ fn shell_view_preserves_value_in_objects_for_subsequent_load() {
     let messages: Vec<_> = records
         .iter()
         .filter_map(|record| match record {
-            Record::Message { message, .. } if message.role == Role::Tool => Some(message),
+            Record::Message { message, .. } if message.role() == Role::Tool => Some(message),
             _ => None,
         })
         .collect();
     assert_eq!(messages.len(), 2);
 
     // Call 0 (`view: true`) attached the PNG AND preserved `result.value` in `objects/`.
-    assert_eq!(messages[0].files.len(), 1);
+    assert_eq!(messages[0].files().len(), 1);
     let value0 = messages[0]
-        .result
-        .as_ref()
+        .result()
         .unwrap()
         .value
         .as_ref()
@@ -346,7 +337,7 @@ fn shell_view_preserves_value_in_objects_for_subsequent_load() {
     assert_eq!(bytes(&session, value0), png);
 
     // Call 1 loaded call 0 by ordinal `"0"` and got the exact PNG byte count.
-    let value1 = messages[1].result.as_ref().unwrap().value.as_ref().unwrap();
+    let value1 = messages[1].result().unwrap().value.as_ref().unwrap();
     assert_eq!(bytes(&session, value1), png.len().to_string().as_bytes());
     peer.finish();
 }

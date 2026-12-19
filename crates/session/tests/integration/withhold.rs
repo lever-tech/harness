@@ -5,7 +5,7 @@
 use super::common::*;
 use lh_core::time::Wall;
 use lh_core::{
-    conversation::{Call, Message, Role, Status, ToolResult},
+    conversation::{Assistant, Call, Message, Status, ToolMessage, ToolResult, User},
     error::{Error, Fact},
     media::{Kind, Media},
     policy::Action,
@@ -61,12 +61,12 @@ fn carried(session: &Session) -> (Vec<Media>, Vec<String>) {
     let files: Vec<Media> = request
         .messages
         .iter()
-        .flat_map(|message| message.files.clone())
+        .flat_map(|message| message.files().to_vec())
         .collect();
     let said = request
         .messages
         .iter()
-        .filter_map(|message| message.content.clone())
+        .filter_map(|message| message.content().map(str::to_owned))
         .collect();
 
     (files, said)
@@ -319,10 +319,11 @@ fn withheld_and_taken(file: &Media) -> Vec<Record> {
             at_ms: Wall::from_millis(2),
         },
         Record::Message {
-            message: Box::new(Message {
+            message: Box::new(Message::User(User {
+                content: "look".into(),
                 files: vec![file.clone()],
-                ..Message::text(Role::User, "look".into())
-            }),
+                own: None,
+            })),
             input: None,
             completions: Vec::new(),
         },
@@ -385,7 +386,7 @@ fn a_rewind_to_before_the_withholding_sends_the_file_again() {
     let at = session
         .log
         .iter()
-        .position(|record| matches!(record, Record::Message { message, .. } if message.files == [file.clone()]))
+        .position(|record| matches!(record, Record::Message { message, .. } if message.files() == [file.clone()]))
         .expect("the log holds the file") as u64;
 
     session.feed(Input::Rewind { to: at });
@@ -401,16 +402,16 @@ fn a_rewind_to_before_the_withholding_sends_the_file_again() {
 fn a_session_a_refusal_bricked_goes_on_after_one_more_refusal() {
     let file = image('c');
     let call = Call::shell("c1".into(), r#"{"command":"cat render.png"}"#.into());
-    let reply = Message {
+    let reply = Message::Assistant(Assistant {
         tool_calls: vec![call],
-        ..Message::text(Role::Assistant, String::new())
-    };
-    let mut shown = Message::tool(
-        "c1".into(),
-        ToolResult::new(Status::Exited),
-        "exit 0\n\nattached: image/png 480x300".into(),
-    );
-    shown.files = vec![file];
+        ..Assistant::text(String::new())
+    });
+    let shown = Message::Tool(ToolMessage {
+        tool_call_id: "c1".into(),
+        result: ToolResult::new(Status::Exited),
+        content: "exit 0\n\nattached: image/png 480x300".into(),
+        files: vec![file],
+    });
 
     let mut log = opening();
 
@@ -420,7 +421,7 @@ fn a_session_a_refusal_bricked_goes_on_after_one_more_refusal() {
             at_ms: Wall::from_millis(2),
         },
         Record::Message {
-            message: Box::new(Message::text(Role::User, "make a picture".into())),
+            message: Box::new(Message::user("make a picture".into())),
             input: None,
             completions: Vec::new(),
         },
@@ -496,16 +497,17 @@ fn another_endpoint_or_model_proves_nothing() {
             at_ms: Wall::from_millis(2),
         },
         Record::Message {
-            message: Box::new(Message::text(Role::User, "look".into())),
+            message: Box::new(Message::user("look".into())),
             input: None,
             completions: Vec::new(),
         },
         // The file, carried by a request this model took.
         Record::Message {
-            message: Box::new(Message {
+            message: Box::new(Message::User(User {
+                content: "and this".into(),
                 files: vec![file.clone()],
-                ..Message::text(Role::User, "and this".into())
-            }),
+                own: None,
+            })),
             input: None,
             completions: Vec::new(),
         },
@@ -551,10 +553,11 @@ fn a_turn_a_crash_left_between_the_record_and_the_retry_lets_the_file_go() {
             at_ms: Wall::from_millis(2),
         },
         Record::Message {
-            message: Box::new(Message {
+            message: Box::new(Message::User(User {
+                content: "look".into(),
                 files: vec![file.clone()],
-                ..Message::text(Role::User, "look".into())
-            }),
+                own: None,
+            })),
             input: None,
             completions: Vec::new(),
         },
@@ -595,10 +598,11 @@ fn a_request_that_failed_after_the_provider_took_it_proves_no_file() {
             at_ms: Wall::from_millis(2),
         },
         Record::Message {
-            message: Box::new(Message {
+            message: Box::new(Message::User(User {
+                content: "look".into(),
                 files: vec![file.clone()],
-                ..Message::text(Role::User, "look".into())
-            }),
+                own: None,
+            })),
             input: None,
             completions: Vec::new(),
         },
@@ -671,7 +675,7 @@ fn history_keeps_a_row_with_no_turn_open_and_says_the_file_went_again() {
                 at_ms: Wall::from_millis(2),
             },
             Record::Message {
-                message: Box::new(Message::text(Role::User, "look".into())),
+                message: Box::new(Message::user("look".into())),
                 input: None,
                 completions: Vec::new(),
             },

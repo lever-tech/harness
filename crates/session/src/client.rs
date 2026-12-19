@@ -681,11 +681,7 @@ impl Mirror {
 mod tests {
     use super::*;
     use crate::{dwell::DWELL_MS, protocol::Glance, record::Accepted};
-    use lh_core::{
-        conversation::{Message, Role},
-        record::InputOrigin,
-        time::Wall,
-    };
+    use lh_core::{conversation::Message, record::InputOrigin, time::Wall};
 
     const CLIENT: Option<&str> = Some("0123456789abcdef");
 
@@ -726,18 +722,7 @@ mod tests {
 
     fn message(text: &str) -> Arc<Record> {
         Arc::new(Record::Message {
-            message: Box::new(Message {
-                role: Role::User,
-                content: Some(text.into()),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                reasoning: None,
-                provider_state: None,
-                result: None,
-                prompt: None,
-                files: Vec::new(),
-                own: None,
-            }),
+            message: Box::new(Message::user(text.into())),
             input: None,
             completions: Vec::new(),
         })

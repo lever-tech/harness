@@ -1,7 +1,7 @@
 //! Resolved input files and the executor's common non-streaming result envelope.
 use super::Settings;
 use lh_core::{
-    conversation::{Message, Status},
+    conversation::{Status, ToolMessage},
     error::{Error, Result},
     time::Moment,
     value::{Kind, Load, Ref, VALUE_LIMIT},
@@ -29,7 +29,7 @@ pub(super) fn agent(
     id: String,
     started: Moment,
     given: std::result::Result<String, String>,
-) -> Message {
+) -> ToolMessage {
     let (code, text) = match given {
         Ok(text) => (0, text),
         Err(error) => (1, error),
@@ -42,7 +42,7 @@ pub(super) fn agent(
         started_ms: Some(settings.clock.wall().before(elapsed)),
         ..lh_core::conversation::ToolResult::new(Status::Exited)
     };
-    Message::tool(id, result, text)
+    ToolMessage::new(id, result, text)
 }
 
 /// Stores `bytes` in the session's `objects/`, opened on first use.
@@ -112,7 +112,7 @@ impl<'a> Capture<'a> {
         end: (Status, Option<&'static str>, Option<ExitStatus>),
         bytes: &[u8],
         note: Option<&str>,
-    ) -> Result<Message> {
+    ) -> Result<ToolMessage> {
         let keep = OUTPUT_BYTES;
         let run = executor::capture(&mut self.writer, end, bytes, keep)?;
         let (result, text) = report(
@@ -123,7 +123,7 @@ impl<'a> Capture<'a> {
             (self.store.as_deref(), self.timeout),
             note,
         )?;
-        Ok(Message::tool(self.id, result, text))
+        Ok(ToolMessage::new(self.id, result, text))
     }
 }
 

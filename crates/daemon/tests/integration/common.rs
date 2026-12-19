@@ -3,7 +3,7 @@
 
 use lh_core::{
     argv::{Argv, InputMode, Shell},
-    conversation::{Message, Role},
+    conversation::{Assistant, Role},
     error::Result,
     model::ModelResult,
     record::{InputOrigin, Settings},
@@ -145,7 +145,7 @@ pub fn now(ms: u64) -> Now {
     }
 }
 
-pub fn said(message: Message) -> Exchange {
+pub fn said(message: Assistant) -> Exchange {
     let reply = ModelResult {
         message,
         usage: None,
@@ -176,7 +176,7 @@ pub fn said(message: Message) -> Exchange {
 }
 
 pub fn answer(text: &str) -> Exchange {
-    said(Message::text(Role::Assistant, text.into()))
+    said(Assistant::text(text.into()))
 }
 
 pub fn prompt(key: u64, text: &str) -> Mail {
@@ -233,9 +233,9 @@ pub struct Echo;
 
 impl Workers for Echo {
     fn request(&mut self, id: u64, request: Request, back: Handle) {
-        let user = |message: &&Arc<lh_core::conversation::Message>| message.role == Role::User;
+        let user = |message: &&Arc<lh_core::conversation::Message>| message.role() == Role::User;
         let last = request.messages.iter().rev().find(user);
-        let text = last.and_then(|message| message.content.clone());
+        let text = last.and_then(|message| message.content());
 
         back.send(Input::Replied {
             request: id,

@@ -2,7 +2,7 @@
 use lh_core::time::Wall;
 use lh_core::{
     argv::{Argv, Shell},
-    conversation::{Call, Message, Prompt, Role},
+    conversation::{Assistant, Call, Message},
     error::{Error, Result},
 };
 use lh_daemon::{
@@ -38,10 +38,9 @@ fn calls(commands: &[(&str, &str)]) -> Exchange {
         })
         .collect();
 
-    said(Message {
-        content: None,
+    said(Assistant {
         tool_calls,
-        ..Message::text(Role::Assistant, String::new())
+        ..Assistant::default()
     })
 }
 
@@ -65,10 +64,10 @@ fn kind(record: &Record) -> String {
     let detail = match record {
         // What the session works with, said by nobody: a first turn's
         // first record.
-        Record::Message { message, .. } if message.prompt == Some(Prompt::Note) => {
+        Record::Message { message, .. } if matches!(**message, Message::Note(_)) => {
             return "note".to_owned();
         }
-        Record::Message { message, .. } => match &message.result {
+        Record::Message { message, .. } => match &message.result() {
             Some(result) => {
                 let status = serde_json::to_value(result.status).unwrap();
                 let reason = serde_json::to_value(result.reason).unwrap();
@@ -966,7 +965,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
         .filter_map(|record| match record {
             Record::Input(input) => Some((input.text.as_str(), input.own)),
             Record::Message { message, .. } if message.typed() => {
-                Some((message.content.as_deref()?, message.own))
+                Some((message.content()?, message.own()))
             }
             _ => None,
         })
@@ -1165,7 +1164,7 @@ fn two_hundred_records_page_in_two_round_trips() {
 
 #[test]
 fn reads_keep_to_their_byte_budget_record_limit_and_line_limit() {
-    use lh_core::conversation::{Message, Role};
+    use lh_core::conversation::Message;
     use lh_session::protocol::{Down, PAGE_BYTES, PAGE_RECORDS};
 
     let dir = Dir::new();
@@ -1179,7 +1178,7 @@ fn reads_keep_to_their_byte_budget_record_limit_and_line_limit() {
     let text = |fill: &str, bytes: usize| Record::Message {
         input: None,
         completions: Vec::new(),
-        message: Box::new(Message::text(Role::User, fill.repeat(bytes))),
+        message: Box::new(Message::user(fill.repeat(bytes))),
     };
     log.append(&text("a", lh_daemon::log::RECORD_LIMIT - (1 << 20)))
         .unwrap();

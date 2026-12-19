@@ -14,7 +14,8 @@ use crate::{
 };
 use lh_core::{
     conversation::{
-        Call, Message, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, Status, ToolResult, listed, mounted,
+        Call, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, Status, ToolMessage, ToolResult, listed,
+        mounted,
     },
     error::{Error, Fact, Result},
     grant::Gate,
@@ -549,7 +550,7 @@ impl Machine {
     pub(super) fn ran(
         &mut self,
         call: &str,
-        ran: std::result::Result<Box<Message>, String>,
+        ran: std::result::Result<Box<ToolMessage>, String>,
         now: Now,
     ) -> Result<()> {
         let mut reply = match std::mem::replace(&mut self.stage, Stage::Idle) {
@@ -564,8 +565,7 @@ impl Machine {
             Ok(message) => {
                 // The user stopped it, or the harness lost its output or its
                 // processes: nothing after it runs.
-                let stop = message.result.as_ref().and_then(ToolResult::stop);
-                if let Some(stop) = stop {
+                if let Some(stop) = message.result.stop() {
                     reply.halt.get_or_insert(stop);
                 }
 
@@ -584,23 +584,23 @@ impl Machine {
     /// Why the turn stops after `message`, when it ends [`START_FAILURES`]
     /// calls in a row that could not start. The model's own messages between
     /// them do not break the row; a person's do.
-    fn start_failures(&self, message: &Message) -> Option<Error> {
-        if !could_not_start(message) {
+    fn start_failures(&self, message: &ToolMessage) -> Option<Error> {
+        if !could_not_start(&message.result) {
             return None;
         }
 
         let earlier = (self.state.context().iter().rev())
             .map(|slot| &slot.message)
-            .filter(|message| message.role != Role::Assistant)
-            .take_while(|message| could_not_start(message))
+            .filter(|message| message.role() != Role::Assistant)
+            .take_while(|message| message.result().is_some_and(could_not_start))
             .count();
 
         if earlier + 1 < START_FAILURES {
             return None;
         }
 
-        let last = message.content.as_deref().unwrap_or_default();
-        let last = text::prefix(last.lines().next().unwrap_or_default(), 200);
+        let last = message.content.lines().next().unwrap_or_default();
+        let last = text::prefix(last, 200);
         let stop = Error::new(SPAWN_FAILED)
             .with(Fact::Detail(
                 "calls",
@@ -616,21 +616,20 @@ impl Machine {
     /// The name the call was to store is bound here, by the result line and
     /// only to a value: a target knows no names. Without a value the name is
     /// refused for the rest of the reply.
-    fn conclude(&mut self, reply: &mut Calls, mut message: Message) -> Result<()> {
+    fn conclude(&mut self, reply: &mut Calls, mut message: ToolMessage) -> Result<()> {
         let store = reply.calls[reply.next].store();
+        let result = &mut message.result;
 
-        if let Some(result) = &mut message.result {
-            result.bound = store.clone().filter(|_| result.value.is_some());
+        result.bound = store.clone().filter(|_| result.value.is_some());
 
-            if let Some(name) = store {
-                match result.bound {
-                    Some(_) => reply.refused.remove(&name),
-                    None => reply.refused.insert(name),
-                };
-            }
+        if let Some(name) = store {
+            match result.bound {
+                Some(_) => reply.refused.remove(&name),
+                None => reply.refused.insert(name),
+            };
         }
 
-        self.message(message)?;
+        self.message(message.into())?;
         reply.taken = None;
         reply.next += 1;
         Ok(())
@@ -680,26 +679,22 @@ fn policy_record(taken: &Taken) -> PolicyRecord {
 }
 
 /// Whether `message` is the result of a call whose program never started.
-fn could_not_start(message: &Message) -> bool {
-    let result = message.result.as_ref();
-
-    result.is_some_and(|result| {
-        result.status == Status::Failed && result.error.as_deref() == Some(SPAWN_FAILED)
-    })
+fn could_not_start(result: &ToolResult) -> bool {
+    result.status == Status::Failed && result.error.as_deref() == Some(SPAWN_FAILED)
 }
 
 /// Answers a call that cannot run, without a target.
-fn invalid(id: String, why: &str) -> Message {
+fn invalid(id: String, why: &str) -> ToolMessage {
     let result = ToolResult::invalid(why);
     let text = result.headline();
 
-    Message::tool(id, result, text)
+    ToolMessage::new(id, result, text)
 }
 
 /// A call that did not run. What the model reads says why, and what to do
 /// about it; a deny may carry its program's reason. A user who declined in
 /// words has said what to do.
-pub(super) fn skipped(id: String, reason: Skip, why: Option<String>) -> Message {
+pub(super) fn skipped(id: String, reason: Skip, why: Option<String>) -> ToolMessage {
     let mut result = ToolResult::skipped(reason);
     result.error = why;
 
@@ -720,5 +715,5 @@ pub(super) fn skipped(id: String, reason: Skip, why: Option<String>) -> Message 
         text.push_str(advice);
     }
 
-    Message::tool(id, result, text)
+    ToolMessage::new(id, result, text)
 }

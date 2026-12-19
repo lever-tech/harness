@@ -2,7 +2,7 @@
 //! attachments, through results, edits and rewinds.
 use lh_core::time::Wall;
 use lh_core::{
-    conversation::{Message, Role},
+    conversation::{Message, User},
     media::{Kind as MediaKind, Media},
     value::Ref,
 };
@@ -319,7 +319,10 @@ fn a_result_that_names_values_wrongly_is_refused_and_changes_nothing() {
 fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
     let mut state = one_turn();
 
-    let mut message = Message::text(Role::User, "look".into());
+    let mut message = User {
+        content: "look".into(),
+        ..User::default()
+    };
     message.files.push(
         Media::new(
             MediaKind::Png,
@@ -345,7 +348,7 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
     state.apply(&record(started(2))).unwrap();
     state
         .apply(&Record::Message {
-            message: Box::new(message),
+            message: Box::new(message.into()),
             input: None,
             completions: Vec::new(),
         })
@@ -358,7 +361,10 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
 #[test]
 fn oversized_attachments_are_omitted_from_listing() {
     let mut state = one_turn();
-    let mut message = Message::text(Role::User, "look".into());
+    let mut message = User {
+        content: "look".into(),
+        ..User::default()
+    };
     message.files.push(
         Media::new(
             lh_core::media::Kind::Png,
@@ -385,7 +391,7 @@ fn oversized_attachments_are_omitted_from_listing() {
     state.apply(&record(started(2))).unwrap();
     state
         .apply(&Record::Message {
-            message: Box::new(message),
+            message: Box::new(message.into()),
             input: None,
             completions: Vec::new(),
         })
@@ -405,7 +411,10 @@ fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
     let mut state = one_turn();
     let before = state.next() - 1;
 
-    let mut message = Message::text(Role::User, "look".into());
+    let mut message = User {
+        content: "look".into(),
+        ..User::default()
+    };
     message.files.push(
         Media::new(
             MediaKind::Png,
@@ -434,7 +443,7 @@ fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
     state.apply(&record(started(2))).unwrap();
     state
         .apply(&Record::Message {
-            message: Box::new(message),
+            message: Box::new(message.into()),
             input: None,
             completions: Vec::new(),
         })
@@ -442,7 +451,7 @@ fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
     let after_attach = state.next() - 1;
     state
         .apply(&Record::Message {
-            message: Box::new(Message::text(Role::Assistant, "seen".into())),
+            message: Box::new(Message::assistant("seen".into())),
             input: None,
             completions: Vec::new(),
         })
@@ -454,8 +463,7 @@ fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
     // the attachment binding remains reachable by `load` and listed in `/`.
     let edit = Record::Edit(lh_session::record::Edit {
         kind: lh_session::record::EditKind::Compaction,
-        entries: vec![lh_session::record::Entry::New(Box::new(Message::text(
-            Role::User,
+        entries: vec![lh_session::record::Entry::New(Box::new(Message::user(
             "fresh".into(),
         )))],
         frame: None,
@@ -528,8 +536,10 @@ fn media_only_input_is_accepted_and_gives_opening_fallback() {
     });
     state.apply(&with_file).unwrap();
     state.apply(&record(started(1))).unwrap();
-    let mut msg = Message::text(Role::User, String::new());
-    msg.files.push(media);
+    let msg = Message::User(User {
+        files: vec![media],
+        ..User::default()
+    });
     state
         .apply(&Record::Message {
             message: Box::new(msg),

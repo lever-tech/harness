@@ -2,7 +2,7 @@
 //! nothing of the conversation.
 use super::common::*;
 use lh_core::{
-    conversation::{Message, Role},
+    conversation::{Assistant, Message},
     error::{Error, Fact},
     model::{Effort, ModelResult, Wire},
     record::Purpose,
@@ -38,7 +38,7 @@ fn usage(prompt: u64, completion: u64) -> Usage {
 
 fn spoke(text: &str) -> Result<ModelResult, Error> {
     Ok(ModelResult {
-        message: Message::text(Role::Assistant, text.into()),
+        message: Assistant::text(text.into()),
         usage: None,
         speed: Speed::default(),
         replaced: Vec::new(),
@@ -298,7 +298,7 @@ fn a_prompt_that_waits_for_a_warm_takes_its_turn_after() {
     let (_, request) = session.request_body();
     assert_eq!(request.purpose, Purpose::Reply);
     let last = request.messages.last().unwrap();
-    assert_eq!(last.content.as_deref(), Some("more"));
+    assert_eq!(last.content(), Some("more"));
 }
 
 #[test]
@@ -488,8 +488,7 @@ fn stopping_a_warm_waits_for_replied_records_usage_and_does_not_strand_stopping(
             .last()
             .unwrap()
             .message
-            .content
-            .as_deref(),
+            .content(),
         Some("ok"),
     );
 }
@@ -553,10 +552,7 @@ fn steering_a_warm_records_metered_usage_and_delivers_queued_prompt() {
 
     let (_, request) = session.request_body();
     assert_eq!(request.purpose, Purpose::Reply);
-    assert_eq!(
-        request.messages.last().unwrap().content.as_deref(),
-        Some("urgent")
-    );
+    assert_eq!(request.messages.last().unwrap().content(), Some("urgent"));
 }
 
 #[test]

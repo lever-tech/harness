@@ -171,7 +171,6 @@ fn run(editor: &str, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_core::conversation::Role;
 
     /// The one file `dir` holds, and what it says.
     fn kept(dir: &Path) -> (String, String) {
@@ -222,11 +221,8 @@ mod tests {
 
     fn sample_slots() -> Vec<(Source, Message)> {
         vec![
-            (Source::record(1), Message::text(Role::User, "hello".into())),
-            (
-                Source::record(2),
-                Message::text(Role::Assistant, "world".into()),
-            ),
+            (Source::record(1), Message::user("hello".into())),
+            (Source::record(2), Message::assistant("world".into())),
         ]
     }
 

@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_core::{
     argv::{Argv, InputMode, Shell},
-    conversation::{AgentAction, Call, Message, Role, Skip, Status},
+    conversation::{AgentAction, Assistant, Call, Message, Skip, Status, ToolMessage},
     policy::{Action, Approval},
     status::Phase,
 };
@@ -43,10 +43,10 @@ fn call(id: &str, tool: &str, arguments: Value) -> Call {
 
 /// Returns one assistant batch to the current request.
 fn batch(session: &mut Session, calls: Vec<Call>) {
-    let mut message = Message::text(Role::Assistant, String::new());
-    message.tool_calls = calls;
-
-    session.reply(said(message));
+    session.reply(said(Assistant {
+        tool_calls: calls,
+        ..Assistant::text(String::new())
+    }));
 }
 
 /// Begins with a known child but no worker activity to infer from it.
@@ -75,7 +75,7 @@ fn stored(config: Config, name: &str) -> Session {
     );
     let value = serde_json::from_value(json!({"id": "ab".repeat(32), "kind": "bytes", "bytes": 1}))
         .unwrap();
-    let message = Message::tool(
+    let message = ToolMessage::new(
         "seed".into(),
         lh_core::conversation::ToolResult {
             value: Some(value),
@@ -113,7 +113,7 @@ fn result<'a>(session: &'a Session, id: &str) -> &'a Message {
         .log
         .iter()
         .find_map(|record| match record {
-            Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
+            Record::Message { message, .. } if message.tool_call_id() == Some(id) => {
                 Some(message.as_ref())
             }
             _ => None,
@@ -158,10 +158,7 @@ fn an_allowed_mcp_call_runs_and_its_result_goes_back() {
 
     session.ran("m1", Status::Exited);
     let (_, request) = session.request_body();
-    assert_eq!(
-        request.messages.last().unwrap().tool_call_id.as_deref(),
-        Some("m1")
-    );
+    assert_eq!(request.messages.last().unwrap().tool_call_id(), Some("m1"));
     assert!(State::replay(&session.log).is_ok());
 }
 
@@ -219,7 +216,7 @@ fn a_denied_mcp_call_never_runs() {
 
     assert!(!session.runs("m1"));
     assert_eq!(
-        result(&session, "m1").result.as_ref().unwrap().reason,
+        result(&session, "m1").result().unwrap().reason,
         Some(Skip::Denied)
     );
 }
@@ -277,9 +274,9 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
         assert!(!session.runs("bad"));
 
         let said = result(&session, "bad");
-        assert_eq!(said.result.as_ref().unwrap().reason, Some(Skip::Invalid));
+        assert_eq!(said.result().unwrap().reason, Some(Skip::Invalid));
         assert_eq!(
-            said.content.clone().unwrap(),
+            said.content().unwrap(),
             format!("not run: unknown tool {tool:?}; the only tool is shell")
         );
     }
@@ -308,7 +305,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
         batch(&mut session, vec![call("bad", tool, args)]);
         assert!(!session.runs("bad"));
         assert_eq!(
-            result(&session, "bad").result.as_ref().unwrap().reason,
+            result(&session, "bad").result().unwrap().reason,
             Some(Skip::Invalid)
         );
         assert!(session.machine.state().decision("bad").is_none());
@@ -442,15 +439,13 @@ fn known_names_keep_their_profile_and_new_names_require_one() {
     assert!(!session.runs("missing"));
     assert!(
         result(&session, "wrong")
-            .content
-            .as_deref()
+            .content()
             .unwrap()
             .contains("runs profile")
     );
     assert!(
         result(&session, "missing")
-            .content
-            .as_deref()
+            .content()
             .unwrap()
             .contains("give its profile")
     );
@@ -626,12 +621,12 @@ fn all_tool_kinds_recover_a_cut_log_to_sendable_context() {
     recovered.take(effects);
 
     assert_eq!(
-        result(&recovered, "send").result.as_ref().unwrap().status,
+        result(&recovered, "send").result().unwrap().status,
         Status::Interrupted
     );
     for id in ["mcp", "shell"] {
         assert_eq!(
-            result(&recovered, id).result.as_ref().unwrap().reason,
+            result(&recovered, id).result().unwrap().reason,
             Some(Skip::NotRun)
         );
     }
@@ -753,12 +748,7 @@ fn policy_program_inputs_keep_mcp_loads_and_child_profiles() {
             }),
         });
         assert_eq!(
-            result(&session, "one")
-                .result
-                .as_ref()
-                .unwrap()
-                .error
-                .as_deref(),
+            result(&session, "one").result().unwrap().error.as_deref(),
             Some("not here")
         );
         assert!(!session.runs("one"));
@@ -792,7 +782,7 @@ fn each_shell_is_a_tool_of_its_name_with_its_own_launcher_and_rules() {
     let (id, request) = session.request_body();
     assert_eq!(request.frame.tools[1]["description"], "Run a query.");
     assert_eq!(
-        request.messages[0].content.as_deref(),
+        request.messages[0].content(),
         Some(
             "[`shell`: commands run as the last argument of `sh -c`]\n\
              [`db`: commands run as the last argument of `psql -c`]\n\
@@ -801,7 +791,7 @@ fn each_shell_is_a_tool_of_its_name_with_its_own_launcher_and_rules() {
         )
     );
 
-    let mut message = Message::text(Role::Assistant, String::new());
+    let mut message = Assistant::text(String::new());
     message.tool_calls = vec![
         call("query", "db", json!({"command": "select 1"})),
         call("list", "shell", json!({"command": "ls"})),
@@ -1035,9 +1025,9 @@ fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
     // Its stdin is the command itself, so nothing else can be put there.
     assert!(!session.runs("feed"));
     let said = result(&session, "feed");
-    assert_eq!(said.result.as_ref().unwrap().reason, Some(Skip::Invalid));
+    assert_eq!(said.result().unwrap().reason, Some(Skip::Invalid));
     assert_eq!(
-        said.content.as_deref().unwrap_or_default(),
+        said.content().unwrap_or_default(),
         "not run: the tool \"raw\" reads its command on its stdin: \
          give the command as it is, without `read`"
     );
@@ -1092,7 +1082,7 @@ fn invalid_sends_and_unknown_child_actions_never_schedule_a_worker() {
         batch(&mut session, vec![call("bad", "agent", args)]);
         assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
         assert_eq!(
-            result(&session, "bad").result.as_ref().unwrap().reason,
+            result(&session, "bad").result().unwrap().reason,
             Some(Skip::Invalid)
         );
         assert_eq!(

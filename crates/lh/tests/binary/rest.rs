@@ -172,7 +172,7 @@ fn a_run_ends_with_its_parent_turn_while_a_child_still_works() {
         !parent_records.iter().any(|record| matches!(
             record,
             Record::Message { message, .. }
-                if message.content.as_deref() == Some(CHILD_WORDS)
+                if message.content() == Some(CHILD_WORDS)
         )),
         "the full child answer stays out of the parent context"
     );

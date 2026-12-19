@@ -4,7 +4,7 @@
 //! from one shared aggregation core without duplicating math or I/O.
 use crate::record::Record;
 use lh_core::{
-    conversation::{Role, Status},
+    conversation::{Message, Status},
     model::{CacheTtl, Wire},
     record::Purpose,
     time::{Day, Stretch, Wall},
@@ -728,30 +728,31 @@ impl<'a> SessionCursor<'a> {
                     self.last_ms = *at_ms;
                 }
             }
-            Record::Message { message, .. } if message.role == Role::Tool => {
+            Record::Message { message, .. } => {
+                let Message::Tool(tool) = &**message else {
+                    return;
+                };
                 // A purpose is a request's, and a tool call is none: a view
                 // that picks one leaves tools out rather than count them
                 // under it.
                 if self.agg.filter.purpose.is_some() {
                     return;
                 }
-                if let Some(result) = &message.result {
-                    let ts = result.started_ms.unwrap_or(self.last_ms);
-                    if self
-                        .agg
-                        .matches_base(ts, &self.model, &self.provider, &self.profile)
-                    {
-                        let failed = !matches!(result.status, Status::Exited);
-                        let key = bucket_key(
-                            self.agg.filter.group_by,
-                            ts,
-                            &self.model,
-                            &self.provider,
-                            &self.profile,
-                        );
-                        self.agg.summary.add_tool(failed);
-                        self.agg.buckets.entry(key).or_default().add_tool(failed);
-                    }
+                let ts = tool.result.started_ms.unwrap_or(self.last_ms);
+                if self
+                    .agg
+                    .matches_base(ts, &self.model, &self.provider, &self.profile)
+                {
+                    let failed = !matches!(tool.result.status, Status::Exited);
+                    let key = bucket_key(
+                        self.agg.filter.group_by,
+                        ts,
+                        &self.model,
+                        &self.provider,
+                        &self.profile,
+                    );
+                    self.agg.summary.add_tool(failed);
+                    self.agg.buckets.entry(key).or_default().add_tool(failed);
                 }
             }
             Record::Attempt(attempt) => {

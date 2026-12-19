@@ -152,7 +152,7 @@ pub fn recorded(mirror: &Mirror, event: &Event) -> Vec<(Key, Key)> {
     let Record::Message { message, .. } = &**record else {
         return Vec::new();
     };
-    if *seq != mirror.history().next() || message.role != Role::Assistant {
+    if *seq != mirror.history().next() || message.role() != Role::Assistant {
         return Vec::new();
     }
 
@@ -161,13 +161,13 @@ pub fn recorded(mirror: &Mirror, event: &Event) -> Vec<(Key, Key)> {
             Key::Thinking,
             Part::Thought,
             &mirror.stream.reasoning,
-            &message.reasoning,
+            &message.reasoning(),
         ),
         (
             Key::Saying,
             Part::Text,
             &mirror.stream.text,
-            &message.content,
+            &message.content(),
         ),
     ]
     .into_iter()
@@ -431,7 +431,7 @@ fn node_blocks(
         Kind::Work => work(node, &node.children, tail, depth, zoom, fresh, blocks),
 
         // A prompt sent with files holds them as its detail.
-        Kind::User(said) if said.own.is_some() => blocks.push(block(leaf, 0)),
+        Kind::User(said) if said.own().is_some() => blocks.push(block(leaf, 0)),
 
         Kind::User(_) | Kind::Text(_) => blocks.push(block(Shape::Plain, 0)),
 

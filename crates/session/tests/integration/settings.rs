@@ -3,7 +3,7 @@ use super::common::*;
 use lh_core::time::Wall;
 use lh_core::{
     argv::{Argv, InputMode, LAUNCHER_LIMIT, Shell},
-    conversation::{Call, Message, PROMPT_LIMIT, Role},
+    conversation::{Assistant, Call, PROMPT_LIMIT, Role},
     model::{Effort, Wire},
     record::{Settings, Switch},
 };
@@ -582,7 +582,7 @@ fn backoff_reply_applies_settings_immediately_and_delivers_queued_prompt_on_retr
         request
             .messages
             .iter()
-            .any(|msg| msg.content.as_deref() == Some("follow up")),
+            .any(|msg| msg.content() == Some("follow up")),
         "queued prompt must be delivered on retry"
     );
 }
@@ -672,10 +672,10 @@ fn prompts(session: &Session) -> Vec<String> {
     let context = session.machine.state().context();
     let users = context
         .iter()
-        .filter(|slot| slot.message.role == Role::User);
+        .filter(|slot| slot.message.role() == Role::User);
 
     users
-        .map(|slot| slot.message.content.clone().unwrap())
+        .map(|slot| slot.message.content().unwrap().to_owned())
         .collect()
 }
 
@@ -1153,7 +1153,7 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
 
         call
     };
-    let mut asks = Message::text(Role::Assistant, String::new());
+    let mut asks = Assistant::text(String::new());
     let helper =
         serde_json::json!({"action": "send", "name": "helper", "profile": "ops", "prompt": "go"});
     asks.tool_calls = vec![
@@ -1164,8 +1164,8 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
 
     let result = |id: &str| {
         let found = session.log.iter().find_map(|record| match record {
-            Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
-                message.result.as_ref()
+            Record::Message { message, .. } if message.tool_call_id() == Some(id) => {
+                message.result()
             }
             _ => None,
         });
@@ -1218,7 +1218,6 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
 #[test]
 fn toggling_effort_preserves_measurement_writes_no_frame_and_keeps_default_effort() {
     use lh_core::{
-        conversation::{Message, Role},
         model::ModelResult,
         usage::{Speed, Usage},
     };
@@ -1243,7 +1242,7 @@ fn toggling_effort_preserves_measurement_writes_no_frame_and_keeps_default_effor
     };
     let mut exchange = Exchange {
         result: Ok(ModelResult {
-            message: Message::text(Role::Assistant, "hi".into()),
+            message: Assistant::text("hi".into()),
             usage: None,
             speed: Speed::default(),
             replaced: Vec::new(),

@@ -7,7 +7,7 @@
 //! so prompt caches, attachments, and provider replay seals stay intact.
 use crate::record::{Entry, Seq, Source};
 use lh_core::conversation::{
-    Call, CallKind, Function, Message, Prompt, Role, Status, ToolResult, Transcript,
+    Assistant, Call, CallKind, Function, Message, Status, ToolMessage, ToolResult, Transcript, User,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -121,7 +121,7 @@ fn parse_source(word: &str) -> Option<Source> {
 /// The rendered file labels for a message, in order.
 fn block_files(message: &Message) -> Vec<String> {
     message
-        .files
+        .files()
         .iter()
         .map(|file| file.called().to_owned())
         .collect()
@@ -132,7 +132,7 @@ fn block_files(message: &Message) -> Vec<String> {
 fn resolve_files(
     line: usize,
     requested: &[String],
-    original: Option<&Message>,
+    original: Option<&[lh_core::media::Media]>,
 ) -> Result<Vec<lh_core::media::Media>, String> {
     if requested.is_empty() {
         return Ok(Vec::new());
@@ -143,7 +143,7 @@ fn resolve_files(
             requested[0]
         ));
     };
-    let mut available: Vec<Option<&lh_core::media::Media>> = orig.files.iter().map(Some).collect();
+    let mut available: Vec<Option<&lh_core::media::Media>> = orig.iter().map(Some).collect();
     let mut kept = Vec::with_capacity(requested.len());
     for wanted in requested {
         let Some(slot) = available
@@ -196,41 +196,35 @@ fn call_block(source: Source, call: &Call) -> Block {
 
 /// Render one `(Source, Message)` slot into one or more editor blocks.
 fn message_blocks(source: Source, message: &Message) -> Vec<Block> {
-    let content = message.content.as_deref().unwrap_or("");
     let files = block_files(message);
 
-    match message.role {
-        Role::System => Vec::new(),
+    match message {
+        Message::System(_) => Vec::new(),
 
-        Role::User => {
-            let kind = match message.prompt {
-                Some(Prompt::Note) => Kind::Note,
-                _ => Kind::User,
-            };
-            vec![Block {
-                files,
-                ..Block::new(kind, source, content)
-            }]
-        }
-
-        Role::Tool => vec![Block {
+        Message::User(user) => vec![Block {
             files,
-            ..Block::new(Kind::Result, source, content)
+            ..Block::new(Kind::User, source, &user.content)
         }],
 
-        Role::Assistant if message.prompt == Some(Prompt::Checkpoint) => {
-            vec![Block::new(Kind::Checkpoint, source, content)]
-        }
+        Message::Note(text) => vec![Block::new(Kind::Note, source, text)],
 
-        Role::Assistant => {
+        Message::Tool(tool) => vec![Block {
+            files,
+            ..Block::new(Kind::Result, source, &tool.content)
+        }],
+
+        Message::Checkpoint(text) => vec![Block::new(Kind::Checkpoint, source, text)],
+
+        Message::Assistant(reply) => {
+            let content = reply.content.as_deref().unwrap_or("");
             let mut blocks = Vec::new();
-            if let Some(reasoning) = &message.reasoning {
+            if let Some(reasoning) = &reply.reasoning {
                 blocks.push(Block::new(Kind::Reasoning, source, reasoning));
             }
             if !content.is_empty() {
                 blocks.push(Block::new(Kind::Assistant, source, content));
             }
-            for call in &message.tool_calls {
+            for call in &reply.tool_calls {
                 blocks.push(call_block(source, call));
             }
             if blocks.is_empty() {
@@ -348,7 +342,7 @@ pub fn parse(text: &str, slots: &[(Source, Message)]) -> Result<ParsedEdit, Stri
         .collect();
     let ids: HashSet<String> = slots
         .iter()
-        .flat_map(|(_, message)| message.tool_calls.iter().map(|call| call.id.clone()))
+        .flat_map(|(_, message)| message.tool_calls().iter().map(|call| call.id.clone()))
         .collect();
 
     let mut builder = Builder {
@@ -589,14 +583,14 @@ impl<'a> Builder<'a> {
             }
         };
 
-        if message.role != Role::Tool && !self.pending.is_empty() {
+        if !matches!(message, Message::Tool(_)) && !self.pending.is_empty() {
             return Err(format!(
                 "line {line}: a call block before this has no result"
             ));
         }
 
         self.pending
-            .extend(message.tool_calls.iter().map(|call| call.id.clone()));
+            .extend(message.tool_calls().iter().map(|call| call.id.clone()));
 
         Ok((entry, message))
     }
@@ -611,7 +605,14 @@ impl<'a> Builder<'a> {
             return Ok((Entry::Keep(source), original.clone()));
         }
 
-        let files = resolve_files(block.line, &block.files, base.map(|(_, original)| original))?;
+        // Only a user block's header may list files, so a note's lists none.
+        let files = match block.kind {
+            Kind::Note => Vec::new(),
+            _ => {
+                let had = base.map(|(_, original)| original.files());
+                resolve_files(block.line, &block.files, had)?
+            }
+        };
         if block.text.is_empty() && files.is_empty() {
             return Err(format!(
                 "line {}: a {} block needs text",
@@ -620,11 +621,13 @@ impl<'a> Builder<'a> {
             ));
         }
 
-        let prompt = (block.kind == Kind::Note).then_some(Prompt::Note);
-        let message = Message {
-            prompt,
-            files,
-            ..Message::text(Role::User, block.text.clone())
+        let message = match block.kind {
+            Kind::Note => Message::Note(block.text.clone()),
+            _ => Message::User(User {
+                content: block.text.clone(),
+                files,
+                own: None,
+            }),
         };
         Ok((Entry::New(Box::new(message.clone())), message))
     }
@@ -645,10 +648,7 @@ impl<'a> Builder<'a> {
             ));
         }
 
-        let message = Message {
-            prompt: Some(Prompt::Checkpoint),
-            ..Message::text(Role::Assistant, block.text.clone())
-        };
+        let message = Message::Checkpoint(block.text.clone());
         Ok((Entry::New(Box::new(message.clone())), message))
     }
 
@@ -665,28 +665,32 @@ impl<'a> Builder<'a> {
             ));
         };
 
-        let original = base.filter(|(_, message)| message.role == Role::Tool);
-        if let Some((source, message)) = original
+        let original = base.and_then(|(source, message)| match message {
+            Message::Tool(tool) => Some((source, tool)),
+            _ => None,
+        });
+        if let Some((source, tool)) = original
             && unchanged
-            && message.tool_call_id.as_deref() == Some(id.as_str())
+            && tool.tool_call_id == id
         {
-            return Ok((Entry::Keep(source), message.clone()));
+            return Ok((Entry::Keep(source), tool.clone().into()));
         }
 
         let message = match original {
-            Some((_, orig)) if unchanged => Message {
-                tool_call_id: Some(id),
-                ..orig.clone()
+            Some((_, tool)) if unchanged => ToolMessage {
+                tool_call_id: id,
+                ..tool.clone()
             },
             _ => {
-                let files =
-                    resolve_files(block.line, &block.files, original.map(|(_, orig)| orig))?;
-                let mut edited =
-                    Message::tool(id, ToolResult::new(Status::Edited), block.text.clone());
-                edited.files = files;
-                edited
+                let had = original.map(|(_, tool)| tool.files.as_slice());
+
+                ToolMessage {
+                    files: resolve_files(block.line, &block.files, had)?,
+                    ..ToolMessage::new(id, ToolResult::new(Status::Edited), block.text.clone())
+                }
             }
         };
+        let message = Message::Tool(message);
 
         Ok((Entry::New(Box::new(message.clone())), message))
     }
@@ -702,24 +706,24 @@ impl<'a> Builder<'a> {
         }
 
         let mut reusable: Vec<&Call> = base
-            .map(|(_, message)| message.tool_calls.iter().collect())
+            .map(|(_, message)| message.tool_calls().iter().collect())
             .unwrap_or_default();
 
-        let mut message = Message::text(Role::Assistant, String::new());
-        message.content = None;
+        let mut reply = Assistant::default();
 
         for block in blocks {
             match block.kind {
-                Kind::Reasoning => message.reasoning = Some(block.text.clone()),
-                Kind::Assistant => message.content = Some(block.text.clone()),
-                Kind::Call => message.tool_calls.push(self.call(block, &mut reusable)?),
+                Kind::Reasoning => reply.reasoning = Some(block.text.clone()),
+                Kind::Assistant => reply.content = Some(block.text.clone()),
+                Kind::Call => reply.tool_calls.push(self.call(block, &mut reusable)?),
                 _ => {}
             }
         }
 
-        if message.content.is_none() && message.tool_calls.is_empty() {
-            message.content = Some(String::new());
+        if reply.content.is_none() && reply.tool_calls.is_empty() {
+            reply.content = Some(String::new());
         }
+        let message = Message::Assistant(reply);
 
         Ok((Entry::New(Box::new(message.clone())), message))
     }
@@ -789,7 +793,7 @@ mod tests {
     use serde_json::json;
 
     fn sample_slots() -> Vec<(Source, Message)> {
-        let mut assistant_calls = Message::text(Role::Assistant, "Let me check.".into());
+        let mut assistant_calls = Assistant::text("Let me check.".into());
         assistant_calls.reasoning = Some("need to inspect files".into());
         assistant_calls.tool_calls = vec![
             Call::shell(
@@ -808,7 +812,10 @@ mod tests {
             },
         ];
 
-        let mut user_with_file = Message::text(Role::User, "check this".into());
+        let mut user_with_file = User {
+            content: "check this".into(),
+            ..User::default()
+        };
         user_with_file.files.push(
             Media::new(
                 MediaKind::Png,
@@ -822,8 +829,8 @@ mod tests {
         );
 
         vec![
-            (Source::record(1), user_with_file),
-            (Source::record(2), assistant_calls),
+            (Source::record(1), user_with_file.into()),
+            (Source::record(2), assistant_calls.into()),
             (
                 Source::record(3),
                 Message::tool(
@@ -842,7 +849,7 @@ mod tests {
             ),
             (
                 Source { seq: 5, entry: 1 },
-                Message::text(Role::Assistant, "All good.".into()),
+                Message::assistant("All good.".into()),
             ),
         ]
     }
@@ -878,9 +885,9 @@ mod tests {
         assert_eq!((parsed.changed, parsed.added, parsed.removed), (1, 0, 0));
         match &entries[0] {
             Entry::New(msg) => {
-                assert_eq!(msg.content.as_deref(), Some("check this carefully"));
-                assert_eq!(msg.files.len(), 1);
-                assert_eq!(msg.files[0].name(), Some("shot.png"));
+                assert_eq!(msg.content(), Some("check this carefully"));
+                assert_eq!(msg.files().len(), 1);
+                assert_eq!(msg.files()[0].name(), Some("shot.png"));
             }
             other => panic!("expected Entry::New, got {other:?}"),
         }
@@ -900,9 +907,9 @@ mod tests {
         assert_eq!(entries[1], Entry::Keep(Source::record(2)));
         match &entries[2] {
             Entry::New(msg) => {
-                assert_eq!(msg.tool_call_id.as_deref(), Some("c1"));
-                assert_eq!(msg.content.as_deref(), Some("trimmed output"));
-                assert_eq!(msg.result.as_ref().map(|r| r.status), Some(Status::Edited));
+                assert_eq!(msg.tool_call_id(), Some("c1"));
+                assert_eq!(msg.content(), Some("trimmed output"));
+                assert_eq!(msg.result().map(|r| r.status), Some(Status::Edited));
             }
             other => panic!("expected edited tool result, got {other:?}"),
         }
@@ -930,7 +937,10 @@ mod tests {
     #[test]
     fn files_header_strips_individual_or_all_attachments_and_rejects_unknowns() {
         let mut slots = sample_slots();
-        slots[0].1.files.push(
+        let Message::User(first) = &mut slots[0].1 else {
+            unreachable!("{:?}", slots[0].1);
+        };
+        first.files.push(
             Media::new(
                 MediaKind::Png,
                 456,
@@ -950,9 +960,9 @@ mod tests {
         let entries = parsed.entries.expect("changed");
         match &entries[0] {
             Entry::New(msg) => {
-                assert_eq!(msg.files.len(), 1);
-                assert_eq!(msg.files[0].name(), Some("second.png"));
-                assert_eq!(msg.content.as_deref(), Some("check this"));
+                assert_eq!(msg.files().len(), 1);
+                assert_eq!(msg.files()[0].name(), Some("second.png"));
+                assert_eq!(msg.content(), Some("check this"));
             }
             other => panic!("expected Entry::New, got {other:?}"),
         }
@@ -963,8 +973,8 @@ mod tests {
         let entries = parsed.entries.expect("changed");
         match &entries[0] {
             Entry::New(msg) => {
-                assert!(msg.files.is_empty());
-                assert_eq!(msg.content.as_deref(), Some("check this"));
+                assert!(msg.files().is_empty());
+                assert_eq!(msg.content(), Some("check this"));
             }
             other => panic!("expected Entry::New, got {other:?}"),
         }
@@ -977,5 +987,17 @@ mod tests {
         );
         let err = parse(&fake, &slots).unwrap_err();
         assert!(err.contains("invented.png"), "{err}");
+
+        // A note has no files: a block made one lists none, and keeps none.
+        let note = rendered.replacen(":::: user @1", ":::: note @1", 1);
+        let err = parse(&note, &slots).unwrap_err();
+        assert!(err.contains("only user and result blocks"), "{err}");
+        let bare = note.replacen(" -- files: shot.png, second.png", "", 1);
+        let parsed = parse(&bare, &slots).unwrap();
+        let entries = parsed.entries.expect("changed");
+        assert_eq!(
+            entries[0],
+            Entry::New(Box::new(Message::note("check this".into())))
+        );
     }
 }

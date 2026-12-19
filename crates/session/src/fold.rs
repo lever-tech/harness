@@ -22,7 +22,7 @@ use lh_core::{
     argv::{self, Shell},
     compaction,
     conversation::{
-        Call, Message, PROMPT_LIMIT, Prompt, Role, Skip, Status, ToolResult, Transcript,
+        Assistant, Call, Message, PROMPT_LIMIT, Role, Skip, Status, ToolResult, Transcript,
         child_named,
     },
     error::{Error, Result},
@@ -335,7 +335,7 @@ impl State {
     /// request sends: what a request of it would carry.
     fn carried(&self) -> Vec<String> {
         let withheld = self.withheld_for();
-        let files = self.context().iter().flat_map(|slot| &slot.message.files);
+        let files = self.context().iter().flat_map(|slot| slot.message.files());
         let sent =
             files.filter(|file| !withheld.is_some_and(|held| held.contains_key(file.sha256())));
 
@@ -410,12 +410,13 @@ impl State {
     pub fn open_calls(&self) -> Vec<&Call> {
         let pending = self.transcript.pending();
 
-        let reply = (self.context().iter().rev()).find(|slot| !slot.message.tool_calls.is_empty());
+        let reply =
+            (self.context().iter().rev()).find(|slot| !slot.message.tool_calls().is_empty());
         let Some(reply) = reply else {
             return Vec::new();
         };
 
-        (reply.message.tool_calls.iter())
+        (reply.message.tool_calls().iter())
             .filter(|call| pending.contains(&call.id))
             .collect()
     }
@@ -475,8 +476,8 @@ impl State {
         self.broken.contains(&source)
     }
 
-    pub fn check_reply(&self, message: &Message) -> Result<()> {
-        self.transcript.check(message)
+    pub fn check_reply(&self, reply: &Assistant) -> Result<()> {
+        self.transcript.check_reply(reply)
     }
 
     /// The context as it was after record `to`: what `Rewind { to }`
@@ -510,12 +511,12 @@ impl State {
 
         let reply = (self.context().iter().rev())
             .map(|slot| &slot.message)
-            .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty());
+            .find(|message| message.role() == Role::Assistant && !message.tool_calls().is_empty());
         let Some(reply) = reply else {
             return Vec::new();
         };
 
-        (reply.tool_calls.iter())
+        (reply.tool_calls().iter())
             .filter(|call| pending.contains(&call.id))
             .cloned()
             .collect()
@@ -586,26 +587,22 @@ impl State {
                 self.transcript.check(message)?;
                 require(self.names.fits(message))?;
 
-                if let Some(result) = &message.result {
-                    let call = message.tool_call_id.as_deref().ok_or_else(invalid)?;
+                if let Message::Tool(tool) = message.as_ref() {
+                    let (call, result) = (&tool.tool_call_id, &tool.result);
                     require(result.values_valid() && self.follows(call, result))?;
                 }
 
                 // Only a prompt has a part that is its sender's own, and
                 // that is the part the session took it with.
-                let (prompt, expected_files) = match input {
+                let own = message.own();
+                match input {
                     Some(id) => {
                         let queued = self.queue().iter().find(|input| input.id == *id);
                         let queued = queued.ok_or_else(invalid)?;
                         require(message.typed())?;
-
-                        (queued.own, Some(queued.files.as_slice()))
+                        require(own == queued.own && message.files() == queued.files)?;
                     }
-                    None => (None, None),
-                };
-                require(message.own == prompt)?;
-                if let Some(expected_files) = expected_files {
-                    require(message.files == expected_files)?;
+                    None => require(own.is_none())?,
                 }
 
                 if !completions.is_empty() {
@@ -613,15 +610,11 @@ impl State {
                     let delivered = completions
                         .iter()
                         .all(|seq| self.completions.contains_key(seq) && seen.insert(*seq));
-                    require(
-                        delivered
-                            && message.role == Role::User
-                            && message.prompt == Some(Prompt::Note)
-                            && input.is_none(),
-                    )?;
+                    let note = matches!(message.as_ref(), Message::Note(_));
+                    require(delivered && note && input.is_none())?;
                 }
 
-                if message.prompt == Some(Prompt::Note) {
+                if matches!(message.as_ref(), Message::Note(_)) {
                     self.noted(Source::record(seq));
                 }
                 for delivered in completions {
@@ -630,26 +623,22 @@ impl State {
 
                 self.transcript.commit(message);
 
-                if let Some(call) = &message.tool_call_id {
-                    if self.decision(call).is_some() {
+                if let Message::Tool(tool) = message.as_ref() {
+                    if self.decision(&tool.tool_call_id).is_some() {
                         self.decided = None;
                     }
-
-                    if let Some(result) = &message.result {
-                        self.names.result(seq, call, result);
-                    }
+                    self.names.result(seq, &tool.tool_call_id, &tool.result);
                 }
                 // What a broken reply showed is the model's, and the record
                 // after the request that failed: nothing said later is it.
                 let failed = self.failed_reply.take();
                 let shown = failed.is_some_and(|failed| failed + 1 == seq);
 
-                if shown && message.role == Role::Assistant {
+                if shown && message.role() == Role::Assistant {
                     self.broken.insert(Source::record(seq));
                 }
-                if message.role == Role::Assistant
-                    && message.prompt != Some(Prompt::Checkpoint)
-                    && let Some(text) = message.content.as_deref().filter(|text| !text.is_empty())
+                if let Message::Assistant(reply) = message.as_ref()
+                    && let Some(text) = reply.content.as_deref().filter(|text| !text.is_empty())
                 {
                     self.turn_answer = Some(Arc::from(text));
                 }
@@ -950,7 +939,7 @@ impl State {
         // A note the edit wrote: a context a checkpoint begins says what
         // the session works with before anything it keeps.
         let wrote =
-            |slot: &Slot| slot.source.seq == seq && slot.message.prompt == Some(Prompt::Note);
+            |slot: &Slot| slot.source.seq == seq && matches!(*slot.message, Message::Note(_));
         let notes: Vec<_> = slots.iter().filter(|slot| wrote(slot)).collect();
         let notes: Vec<_> = notes.into_iter().map(|slot| slot.source).collect();
 
@@ -1040,7 +1029,7 @@ mod tests {
 
     fn texts(slots: &[Slot]) -> Vec<&str> {
         (slots.iter())
-            .map(|slot| slot.message.content.as_deref().unwrap_or_default())
+            .map(|slot| slot.message.content().unwrap_or_default())
             .collect()
     }
 

@@ -9,8 +9,8 @@ fn a_reply_goes_back_as_it_came_while_its_reasoning_says_the_same() {
             let at = 2;
             // Every wire stores the reasoning as text.
             let shown = (!reasoning.is_empty()).then_some(reasoning.as_str());
-            assert_eq!(history[at].reasoning.as_deref(), shown, "{wire:?}");
-            history.push(Message::text(Role::User, "more".into()));
+            assert_eq!(history[at].reasoning(), shown, "{wire:?}");
+            history.push(Message::user("more".into()));
             // The next request extends the last byte for byte, and
             // sends the reasoning back.
             let next = send("m", &history);
@@ -36,14 +36,14 @@ fn a_reply_goes_back_as_it_came_while_its_reasoning_says_the_same() {
             // Changed reasoning goes as chat's text, unless chat sends the
             // reply's details, which hold while their prefix does. Responses
             // and Claude take it only in their seal, which no longer says it.
-            history[at].reasoning = Some("changed".into());
+            reply_at(&mut history, at).reasoning = Some("changed".into());
             let changed = send("m", &history);
             let sent = changed.body.to_string().contains("changed");
             let chat_text = wire == Wire::ChatCompletions && !reply.hidden;
             let unsent = (wire != Wire::ChatCompletions) as usize;
             assert_eq!((sent, changed.unsent), (chat_text, unsent), "{wire:?}");
             // Changed back, the seal goes again.
-            history[at].reasoning = shown.map(Into::into);
+            reply_at(&mut history, at).reasoning = shown.map(Into::into);
             assert_eq!(send("m", &history).body, next.body);
             // Responses and chat's details go back only to the model that
             // wrote them. Chat sends its text otherwise, so only a reply
@@ -52,7 +52,7 @@ fn a_reply_goes_back_as_it_came_while_its_reasoning_says_the_same() {
             let sealed = match wire {
                 Wire::OpenaiResponses => !reasoning.is_empty() || reply.hidden,
                 Wire::ChatCompletions => {
-                    history[at].provider_state.is_some() && reasoning.is_empty()
+                    history[at].provider_state().is_some() && reasoning.is_empty()
                 }
                 Wire::AnthropicMessages | Wire::GeminiInteractions => false,
             };
@@ -76,8 +76,11 @@ fn tool_history_with_viewed_media_projects_across_all_wires() {
         let reasoning = reply.reasoning.concat();
         for origin in Wire::ALL {
             let (mut history, _) = answered(origin, rng, &reply);
-            history[3].files.push(crate::media::Media::new(crate::media::Kind::Png, 3, Some((1, 1)), lh_core::value::Id::try_from("b".repeat(64)).unwrap()).unwrap());
-            history.push(Message::text(Role::User, "more".into()));
+            let Message::Tool(viewed) = &mut history[3] else {
+                unreachable!("{:?}", history[3]);
+            };
+            viewed.files.push(crate::media::Media::new(crate::media::Kind::Png, 3, Some((1, 1)), lh_core::value::Id::try_from("b".repeat(64)).unwrap()).unwrap());
+            history.push(Message::user("more".into()));
             for target in Wire::ALL {
                 let mut urls = Urls::default();
                 urls.insert(lh_core::value::Id::try_from("b".repeat(64)).unwrap(), "data:image/png;base64,AAAA".into());
@@ -231,9 +234,12 @@ fn random_gemini_replies_decode_whole_from_any_pieces() {
 #[test]
 fn media_only_user_message_encodes_on_all_wires() {
     let sha = lh_core::value::Id::try_from("a".repeat(64)).unwrap();
-    let mut user = Message::text(Role::User, String::new());
-    user.files.push(crate::media::Media::new(crate::media::Kind::Png, 3, Some((1, 1)), sha.clone()).unwrap().named("clip-1.png".into()).unwrap());
-    let history = vec![Message::text(Role::System, "rules".into()), user];
+    let png = crate::media::Media::new(crate::media::Kind::Png, 3, Some((1, 1)), sha.clone());
+    let user = User {
+        files: vec![png.unwrap().named("clip-1.png".into()).unwrap()],
+        ..User::default()
+    };
+    let history = vec![Message::system("rules".into()), user.into()];
 
     for target in Wire::ALL {
         let mut urls = Urls::default();

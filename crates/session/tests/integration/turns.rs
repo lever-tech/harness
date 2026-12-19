@@ -1,7 +1,7 @@
 //! Turns, driven by values: no thread, no sleep, no clock.
 use super::common::*;
 use lh_core::{
-    conversation::{Message, Status, ToolResult},
+    conversation::{Message, Status, ToolMessage, ToolResult},
     policy::{Action, Approval},
     record::InputOrigin,
     status::Phase,
@@ -593,12 +593,12 @@ fn what_its_sender_wrote_of_a_prompt_is_kept_with_it() {
     session.feed(sent(1, "é\n\nfile", Some(2)));
     let (_, request) = session.request_body();
     let read = request.messages.last().unwrap();
-    assert_eq!(read.content.as_deref(), Some("é\n\nfile"));
+    assert_eq!(read.content(), Some("é\n\nfile"));
 
     let kept: Vec<_> = (session.log.iter())
         .filter_map(|record| match record {
             Record::Input(input) => Some(input.own),
-            Record::Message { message, .. } if message.typed() => Some(message.own),
+            Record::Message { message, .. } if message.typed() => Some(message.own()),
             _ => None,
         })
         .collect();
@@ -658,7 +658,7 @@ fn input_files_are_delivered_and_bounded_by_files_limit() {
                 message,
                 input: Some(1),
                 completions: _,
-            } => Some(message.files.clone()),
+            } => Some(message.files()),
             _ => None,
         })
         .expect("user message delivered");
@@ -746,24 +746,16 @@ fn gemini_broken_streams_keep_shown_output_and_go_on_from_it() {
         // The partial reply, then the note.
         assert_eq!(second.messages.len(), first_len + 2, "{error}");
         let partial = &second.messages[first_len];
-        assert_eq!(partial.role, Role::Assistant, "{error}");
-        assert_eq!(partial.content.as_deref().unwrap_or(""), content, "{error}");
-        assert_eq!(
-            partial.reasoning.as_deref().unwrap_or(""),
-            reasoning,
-            "{error}"
-        );
+        assert_eq!(partial.role(), Role::Assistant, "{error}");
+        assert_eq!(partial.content().unwrap_or(""), content, "{error}");
+        assert_eq!(partial.reasoning().unwrap_or(""), reasoning, "{error}");
         let last = second.messages.last().unwrap();
         assert_eq!(
-            last.role,
+            last.role(),
             Role::User,
             "{error}: retry must not end with an assistant turn"
         );
-        assert_eq!(
-            last.prompt,
-            Some(lh_core::conversation::Prompt::Note),
-            "{error}"
-        );
+        assert!(matches!(**last, Message::Note(_)), "{error}");
 
         session.feed(Input::Replied {
             request: second_id,
@@ -791,12 +783,12 @@ fn gemini_broken_streams_keep_shown_output_and_go_on_from_it() {
     });
     assert_eq!(outcome(&session), Outcome::Cancelled);
     let thought = session.log.iter().find_map(|record| match record {
-        Record::Message { message, .. } if message.role == Role::Assistant => Some(message),
+        Record::Message { message, .. } if message.role() == Role::Assistant => Some(message),
         _ => None,
     });
     let thought = thought.expect("shown reasoning kept on cancel");
-    assert_eq!(thought.content, None);
-    assert_eq!(thought.reasoning.as_deref(), Some("half thought"));
+    assert_eq!(thought.content(), None);
+    assert_eq!(thought.reasoning(), Some("half thought"));
 
     // Cancelling after answer text streamed keeps the text and the reasoning.
     let mut session = gemini();
@@ -823,12 +815,12 @@ fn gemini_broken_streams_keep_shown_output_and_go_on_from_it() {
         .log
         .iter()
         .find_map(|record| match record {
-            Record::Message { message, .. } if message.role == Role::Assistant => Some(message),
+            Record::Message { message, .. } if message.role() == Role::Assistant => Some(message),
             _ => None,
         })
         .expect("shown text kept on cancel");
-    assert_eq!(kept.content.as_deref(), Some("Once"));
-    assert_eq!(kept.reasoning.as_deref(), Some("thought"));
+    assert_eq!(kept.content(), Some("Once"));
+    assert_eq!(kept.reasoning(), Some("thought"));
     assert!(lh_session::fold::State::replay(&session.log).is_ok());
 }
 
@@ -867,12 +859,9 @@ fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
     let (second_req, request) = session.request_body();
     let said = &request.messages;
     let thought = &said[said.len() - 2];
-    assert_eq!(thought.reasoning.as_deref(), Some("thinking..."));
-    assert_eq!(
-        said.last().unwrap().content.as_deref(),
-        Some("override now")
-    );
-    assert_eq!(said.last().unwrap().prompt, None);
+    assert_eq!(thought.reasoning(), Some("thinking..."));
+    assert_eq!(said.last().unwrap().content(), Some("override now"));
+    assert!(said.last().unwrap().typed());
 
     // 2. Steer with empty queue is a no-op (does not abort the active request).
     session.effects.clear();
@@ -898,7 +887,7 @@ fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
         request
             .messages
             .iter()
-            .any(|msg| msg.content.as_deref() == Some("skip tools"))
+            .any(|msg| msg.content() == Some("skip tools"))
     );
 
     // 4. Steer during backoff skips waiting and delivers queued prompt right away.
@@ -914,7 +903,7 @@ fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
         request
             .messages
             .iter()
-            .any(|msg| msg.content.as_deref() == Some("now please"))
+            .any(|msg| msg.content() == Some("now please"))
     );
 
     // 5. Stop after Steer upgrades to full cancellation.
@@ -953,7 +942,7 @@ fn a_fault_ends_the_turn_it_caught_as_failed() {
 
     // The host answers with a result for a call this reply never made: a
     // state the machine cannot explain, with one turn open.
-    let stray = Message::tool("c9".into(), ToolResult::new(Status::Exited), "ok".into());
+    let stray = ToolMessage::new("c9".into(), ToolResult::new(Status::Exited), "ok".into());
     let effects = session.machine.handle(
         Input::Ran {
             call: "c1".into(),
@@ -1014,7 +1003,7 @@ fn a_log_a_fault_left_recovers_to_nothing_more() {
     session.reply(calls(&[("c1", "echo one")]));
     session.prompt("after");
 
-    let stray = Message::tool("c9".into(), ToolResult::new(Status::Exited), "ok".into());
+    let stray = ToolMessage::new("c9".into(), ToolResult::new(Status::Exited), "ok".into());
     let effects = session.machine.handle(
         Input::Ran {
             call: "c1".into(),

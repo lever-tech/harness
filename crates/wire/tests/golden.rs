@@ -1,7 +1,7 @@
 //! Golden real-provider transcript corpus replayed across multiple chunk widths
 //! `[1, 7, 4096]` plus next-turn replay round-trip checks.
 use lh_core::{
-    conversation::{Message, Role, Status, ToolResult},
+    conversation::{Assistant, Message, Role, Status, ToolResult},
     diagnostic::Provider,
     error::{Error, Result},
     media::Urls,
@@ -117,10 +117,10 @@ fn frame_for(wire: Wire, dialect: Dialect, endpoint: &str, model: &str) -> Frame
     }
 }
 
-fn roundtrip_check(frame: &Frame, mut reply: Message, expect_replay_substring: &str) {
+fn roundtrip_check(frame: &Frame, mut reply: Assistant, expect_replay_substring: &str) {
     let turn1 = vec![
-        Message::text(Role::System, frame.instructions.clone()),
-        Message::text(Role::User, "go".into()),
+        Message::system(frame.instructions.clone()),
+        Message::user("go".into()),
     ];
     let body1 = request::body(
         frame,
@@ -138,7 +138,7 @@ fn roundtrip_check(frame: &Frame, mut reply: Message, expect_replay_substring: &
     }
     let mut turn2 = turn1;
     let calls = reply.tool_calls.clone();
-    turn2.push(reply);
+    turn2.push(reply.into());
     for call in calls {
         turn2.push(Message::tool(
             call.id,
@@ -146,8 +146,8 @@ fn roundtrip_check(frame: &Frame, mut reply: Message, expect_replay_substring: &
             "ok".into(),
         ));
     }
-    if turn2.last().is_some_and(|m| m.role == Role::Assistant) {
-        turn2.push(Message::text(Role::User, "next".into()));
+    if turn2.last().is_some_and(|m| m.role() == Role::Assistant) {
+        turn2.push(Message::user("next".into()));
     }
     let body2 = request::body(
         frame,

@@ -17,8 +17,7 @@ fn rewind(session: &mut Session, to: Seq) {
 fn at(session: &Session, wanted: &str) -> Seq {
     let found = session.log.iter().position(|record| match record {
         Record::Message { message, .. } => {
-            message.content.as_deref() == Some(wanted)
-                || message.tool_call_id.as_deref() == Some(wanted)
+            message.content() == Some(wanted) || message.tool_call_id() == Some(wanted)
         }
         _ => false,
     });
@@ -251,7 +250,7 @@ fn a_point_inside_a_batch_of_calls_goes_on_with_the_calls_still_to_come() {
 
     let (prompt, first, last) = (at(&session, "go"), at(&session, "a"), at(&session, "b"));
     let called = session.log.iter().position(|record| {
-        matches!(record, Record::Message { message, .. } if !message.tool_calls.is_empty())
+        matches!(record, Record::Message { message, .. } if !message.tool_calls().is_empty())
     });
     let called = called.unwrap() as Seq;
 
@@ -316,7 +315,7 @@ fn before_a_call() -> Session {
     session.effects.clear();
 
     let called = session.log.iter().position(|record| {
-        matches!(record, Record::Message { message, .. } if !message.tool_calls.is_empty())
+        matches!(record, Record::Message { message, .. } if !message.tool_calls().is_empty())
     });
     rewind(&mut session, called.unwrap() as Seq);
     session.effects.clear();

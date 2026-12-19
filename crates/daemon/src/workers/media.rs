@@ -84,14 +84,14 @@ pub(super) fn attach(
 /// Checks all metadata before allocating encoded files, then reads each once.
 pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
     let mut urls = Urls::default();
-    if !messages.iter().any(|message| !message.files.is_empty()) {
+    if !messages.iter().any(|message| !message.files().is_empty()) {
         return Ok(urls);
     }
     let mut seen = HashSet::new();
     let mut opened = Vec::new();
     let mut encoded_size = 0u64;
     let objects = Objects::open(&settings.directory)?;
-    for media in messages.iter().flat_map(|message| &message.files) {
+    for media in messages.iter().flat_map(|message| message.files()) {
         let id = media.id();
         let path = objects.path(id);
         if !settings.config.profile.media.contains(&media.kind()) {
@@ -142,7 +142,7 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
 /// Concise count and size of attached media currently in context.
 pub(super) fn summary<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<String> {
     let mut files = std::collections::HashMap::new();
-    for media in messages.flat_map(|message| &message.files) {
+    for media in messages.flat_map(|message| message.files()) {
         files.entry(media.id()).or_insert(media.bytes());
     }
     (!files.is_empty()).then(|| {
@@ -178,6 +178,7 @@ pub(super) fn annotate(error: Error, summary: Option<&str>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lh_core::conversation::ToolMessage;
     use lh_host::{clock::Clock, config::Config, mcp::Servers};
     use serde_json::json;
     use std::fs;
@@ -201,13 +202,13 @@ mod tests {
     }
 
     fn message(media: Media) -> Message {
-        let mut message = Message::tool(
+        let mut message = ToolMessage::new(
             "file".into(),
             ToolResult::new(Status::Exited),
             String::new(),
         );
         message.files.push(media);
-        message
+        message.into()
     }
 
     fn refused(settings: &Settings, messages: &[Message], expected: &str) {
@@ -377,7 +378,7 @@ mod tests {
     fn urls_with_no_files_does_not_create_objects_directory() {
         let tmp = lh_testkit::tempdir();
         let settings = settings(tmp.path());
-        let plain = Message::text(lh_core::conversation::Role::User, "hello".into());
+        let plain = Message::user("hello".into());
         let urls = urls(&settings, &[plain]).unwrap();
         assert!(!tmp.path().join("objects").exists());
         drop(urls);

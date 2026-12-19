@@ -4,7 +4,7 @@
 //! state each reply is checked against.
 use crate::{
     argv::{self, Shell},
-    conversation::{Message, PROMPT_LIMIT, Role},
+    conversation::{Message, PROMPT_LIMIT},
     error::Result,
     model::{CacheTtl, Dialect, Effort, Wire},
     policy::{Action, Approval},
@@ -252,7 +252,7 @@ impl Frame {
             && self.tools.iter().all(named)
     }
     pub fn system(&self) -> Message {
-        Message::text(Role::System, self.instructions.trim_end().to_owned())
+        Message::system(self.instructions.trim_end().to_owned())
     }
 
     pub fn tool(&self, name: &str) -> Option<&Value> {

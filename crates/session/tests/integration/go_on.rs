@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_core::{
     compaction::Policy,
-    conversation::{Prompt, Status},
+    conversation::{Assistant, Message, Status},
     model::Wire,
     record::Purpose,
     status::Phase,
@@ -39,9 +39,7 @@ fn ends_continued(session: &Session) -> bool {
     let last = request.expect("a request is out").messages.last();
     let last = last.expect("the request says something");
 
-    last.prompt == Some(Prompt::Note)
-        && (last.content.as_deref())
-            .is_some_and(|text| text.contains("stopped before it was complete"))
+    matches!(&**last, Message::Note(text) if text.contains("stopped before it was complete"))
 }
 
 fn rewound(session: &Session) -> bool {
@@ -159,7 +157,6 @@ fn a_prompt_after_a_stopped_reply_follows_it_with_no_note() {
 #[test]
 fn gemini_go_on_builds_on_a_broken_reasoning_only_assistant_turn() {
     use lh_core::{
-        conversation::{Message, Role},
         record::{Attempt, Failure, Purpose},
         status::Timing,
     };
@@ -179,10 +176,12 @@ fn gemini_go_on_builds_on_a_broken_reasoning_only_assistant_turn() {
         body_sha256: "0123456789abcdef".into(),
         ..Attempt::default()
     }));
-    let mut broken = Message::text(Role::Assistant, String::new());
-    broken.reasoning = Some("half thought".into());
+    let broken = Assistant {
+        reasoning: Some("half thought".into()),
+        ..Assistant::text(String::new())
+    };
     log.push(Record::Message {
-        message: Box::new(broken),
+        message: Box::new(broken.into()),
         input: None,
         completions: Vec::new(),
     });
@@ -264,7 +263,7 @@ fn a_rewind_to_a_prompt_and_going_on_asks_for_the_answer_again() {
     session.reply(answer("second"));
 
     let two = session.log.iter().position(|record| {
-        matches!(record, Record::Message { message, .. } if message.content.as_deref() == Some("two"))
+        matches!(record, Record::Message { message, .. } if message.content() == Some("two"))
     });
     session.feed(Input::Rewind {
         to: two.unwrap() as u64,
@@ -450,7 +449,7 @@ fn runtime_can_continue_reflects_failed_compact_rewind_and_approval_required() {
         .log
         .iter()
         .position(|record| {
-            matches!(record, Record::Message { message, .. } if message.content.as_deref() == Some("one"))
+            matches!(record, Record::Message { message, .. } if message.content() == Some("one"))
         })
         .unwrap() as u64;
     session.feed(Input::Rewind { to: prompt_seq });

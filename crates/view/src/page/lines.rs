@@ -196,13 +196,9 @@ impl<'a> Lines<'a> {
         };
 
         match &entry.node.kind {
-            Kind::User(said) => trimmed(said.content.as_deref().unwrap_or_default()).to_owned(),
-            Kind::Text(said) => {
-                trimmed_markdown(said.content.as_deref().unwrap_or_default()).to_owned()
-            }
-            Kind::Thought(said) => {
-                trimmed(said.reasoning.as_deref().unwrap_or_default()).to_owned()
-            }
+            Kind::User(said) => trimmed(said.content().unwrap_or_default()).to_owned(),
+            Kind::Text(said) => trimmed_markdown(said.content().unwrap_or_default()).to_owned(),
+            Kind::Thought(said) => trimmed(said.reasoning().unwrap_or_default()).to_owned(),
             Kind::Edit(edited) => trimmed(edited.summary().unwrap_or_default()).to_owned(),
             Kind::Failure(tried) => {
                 let mut text = trimmed(tried.error.as_deref().unwrap_or_default()).to_owned();
@@ -284,12 +280,10 @@ impl<'a> Lines<'a> {
             Kind::Call(called) => calls::detail(called),
             Kind::Failure(tried) => trimmed(tried.detail.as_deref().unwrap_or_default()).to_owned(),
             Kind::Edit(edited) => trimmed(edited.summary().unwrap_or_default()).to_owned(),
-            Kind::Thought(said) => {
-                trimmed(said.reasoning.as_deref().unwrap_or_default()).to_owned()
-            }
+            Kind::Thought(said) => trimmed(said.reasoning().unwrap_or_default()).to_owned(),
             Kind::User(said) => {
-                let mut text = trimmed(said.content.as_deref().unwrap_or_default()).to_owned();
-                for file in &said.files {
+                let mut text = trimmed(said.content().unwrap_or_default()).to_owned();
+                for file in said.files() {
                     if !text.is_empty() {
                         text.push('\n');
                     }
@@ -297,9 +291,7 @@ impl<'a> Lines<'a> {
                 }
                 text
             }
-            Kind::Text(said) => {
-                trimmed_markdown(said.content.as_deref().unwrap_or_default()).to_owned()
-            }
+            Kind::Text(said) => trimmed_markdown(said.content().unwrap_or_default()).to_owned(),
             Kind::Withheld(refused) => format::refused(refused),
             Kind::Work | Kind::Turn(_) => String::new(),
         }
@@ -325,7 +317,7 @@ impl<'a> Lines<'a> {
         match &entry.node.kind {
             Kind::Thought(said) => thought_title(
                 "thought",
-                said.reasoning.as_deref().unwrap_or_default(),
+                said.reasoning().unwrap_or_default(),
                 said.thought_ms(),
             ),
             Kind::Call(called) => calls::statement(called),
@@ -577,13 +569,10 @@ impl<'a> Lines<'a> {
             _ => return Vec::new(),
         };
 
-        let mut held: Vec<Held<'a>> = said.files.iter().map(Held::File).collect();
+        let mut held: Vec<Held<'a>> = said.files().iter().map(Held::File).collect();
 
         // A call that showed a file holds its output as that file already.
-        let output = said
-            .result
-            .as_ref()
-            .and_then(|result| result.value.as_ref());
+        let output = said.result().and_then(|result| result.value.as_ref());
         let binary = output.filter(|value| value.lines.is_none() && value.bytes > 0);
 
         if let Some(value) = binary.filter(|_| held.is_empty()) {
@@ -619,21 +608,21 @@ impl<'a> Lines<'a> {
 
                     lines.extend(format::text(&note, Style::Muted, width, next));
                 }
-                for file in &said.files {
+                for file in said.files() {
                     let note = format!("attached · {}", file.label());
                     lines.extend(format::text(&note, Style::Muted, width, next));
                 }
                 lines
             }
             Kind::Text(said) => format::markdown(
-                trimmed_markdown(said.content.as_deref().unwrap_or_default()),
+                trimmed_markdown(said.content().unwrap_or_default()),
                 width,
                 next,
             ),
             // A thought shows one clipped row of itself, whatever its length.
             Kind::Thought(said) => thought(
                 "thought",
-                trimmed(said.reasoning.as_deref().unwrap_or_default()),
+                trimmed(said.reasoning().unwrap_or_default()),
                 said.thought_ms(),
                 width,
                 next,
@@ -864,11 +853,11 @@ fn title(label: &str, text: &str) -> String {
 /// A prompt in its two parts: what its sender wrote, and the text of
 /// the files sent along with it, when there were any.
 fn parts(said: &Message) -> (&str, Option<&str>) {
-    let whole = said.content.as_deref().unwrap_or_default();
-    let written = Message::written(whole, said.own);
+    let whole = said.content().unwrap_or_default();
+    let written = Message::written(whole, said.own());
 
     let along = &whole[written.len()..];
-    let along = said.own.map(|_| along.trim_start_matches('\n'));
+    let along = said.own().map(|_| along.trim_start_matches('\n'));
 
     (written, along)
 }
@@ -970,7 +959,7 @@ impl Content<Key> for Lines<'_> {
                 )
             }
             Kind::Thought(said) => format::text(
-                trimmed(said.reasoning.as_deref().unwrap_or_default()),
+                trimmed(said.reasoning().unwrap_or_default()),
                 Style::Muted,
                 width,
                 &mut next,

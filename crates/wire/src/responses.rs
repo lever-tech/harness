@@ -4,7 +4,7 @@ use super::{
     bounded, empty_reply, ensure_non_empty, incomplete, media_parts, state_bytes, typed_event,
 };
 use crate::{
-    conversation::{self, Call, CallKind, Function, Message, Replay, Role},
+    conversation::{self, Assistant, Call, CallKind, Function, Message, Replay},
     json::{self, field, present, text},
     usage::Usage,
 };
@@ -38,7 +38,7 @@ pub struct Decoder {
     retained: usize,
     usage: Option<Usage>,
     /// The reply, set by `response.completed`.
-    reply: Option<(Message, Replaced)>,
+    reply: Option<(Assistant, Replaced)>,
     /// A valid `response.incomplete` is terminal without a usable reply; holds
     /// `incomplete_details.reason` when provided.
     incomplete: Option<Option<String>>,
@@ -428,11 +428,12 @@ fn output_text(item: &Value, content: &mut String) -> Result<()> {
     }
     Ok(())
 }
-fn assemble(items: &[Value]) -> Result<Message> {
+fn assemble(items: &[Value]) -> Result<Assistant> {
     if !bounded(items) {
         return Err(Error::new("ResponseLimit"));
     }
-    let mut message = Message::text(Role::Assistant, String::new());
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
     let mut ids = HashSet::new();
     for item in items {
         if !ids.insert(id(item, "id")?) {
@@ -442,8 +443,8 @@ fn assemble(items: &[Value]) -> Result<Message> {
             return Err(incomplete(Some(status)));
         }
         match item_kind(item)? {
-            "message" => output_text(item, message.content.as_mut().unwrap())?,
-            "function_call" => message.tool_calls.push(Call {
+            "message" => output_text(item, &mut content)?,
+            "function_call" => tool_calls.push(Call {
                 // A call ID the harness cannot send back is a dropped reply:
                 // the same request can ask again, so it is retried.
                 id: id(item, "call_id")
@@ -458,7 +459,11 @@ fn assemble(items: &[Value]) -> Result<Message> {
             _ => {}
         }
     }
-    conversation::validate_calls(&message.tool_calls)?;
+    conversation::validate_calls(&tool_calls)?;
+    let message = Assistant {
+        tool_calls,
+        ..Assistant::text(content)
+    };
     let message = super::sealed(message, Replay::new(Wire::OpenaiResponses, items.to_vec()))?;
     // Replay keeps the historical rule, so a recorded whitespace answer still
     // loads: only a reply with no text at all is refused here.
@@ -479,41 +484,46 @@ pub(crate) fn request(
 ) -> Result<Value> {
     // The system message, always first, is the request's `instructions`.
     let (instructions, messages) = match messages {
-        [system, rest @ ..] if system.role == Role::System => (system.content.as_deref(), rest),
+        [Message::System(text), rest @ ..] => (Some(text.as_str()), rest),
         _ => (None, messages),
     };
     let mut input = Vec::new();
     for message in messages {
-        validate_replay(message)?;
-        let state = message.provider_state.as_ref();
-        let output = state.map_or(&[][..], |replay| replay.output.as_slice());
-        match message.role {
-            // The provider's own items, exactly as they came.
-            _ if !only_reasoning(output) => input.extend(output.iter().cloned()),
-            Role::Assistant => {
-                // Kept reasoning of an edited reply, then the reply itself.
+        let said = |text: &str| json!({"type":"message","role":"assistant","content":text});
+        match message {
+            Message::Assistant(reply) => {
+                validate_replay(reply)?;
+                let state = reply.provider_state.as_ref();
+                let output = state.map_or(&[][..], |replay| replay.output.as_slice());
+                // The provider's own items, exactly as they came; or the
+                // kept reasoning of an edited reply, then the reply itself.
                 input.extend(output.iter().cloned());
-                if message.content.as_deref().is_some_and(|c| !c.is_empty()) {
-                    input.push(
-                        json!({"type":"message","role":"assistant","content":message.content}),
-                    );
-                }
-                for call in &message.tool_calls {
-                    input.push(json!({"type":"function_call","call_id":call.id,"name":call.function.name,"arguments":call.function.arguments}));
+                if only_reasoning(output) {
+                    if let Some(text) = reply.content.as_deref().filter(|c| !c.is_empty()) {
+                        input.push(said(text));
+                    }
+                    for call in &reply.tool_calls {
+                        input.push(json!({"type":"function_call","call_id":call.id,"name":call.function.name,"arguments":call.function.arguments}));
+                    }
                 }
             }
-            Role::Tool => {
-                let mut output = json!(message.content);
-                if !message.files.is_empty() {
-                    output = parts(message.content.as_deref(), &message.files, urls, false).into();
+            Message::Checkpoint(text) => {
+                if !text.is_empty() {
+                    input.push(said(text));
                 }
-                input.push(json!({"type":"function_call_output","call_id":message.tool_call_id,"output":output}));
             }
-            Role::System => return Err(Error::new("InvalidTranscript")),
-            Role::User => {
-                let mut content = json!(message.content);
-                if !message.files.is_empty() {
-                    content = parts(message.content.as_deref(), &message.files, urls, true).into();
+            Message::Tool(tool) => {
+                let mut output = json!(tool.content);
+                if !tool.files.is_empty() {
+                    output = parts(Some(&tool.content), &tool.files, urls, false).into();
+                }
+                input.push(json!({"type":"function_call_output","call_id":tool.tool_call_id,"output":output}));
+            }
+            Message::System(_) => return Err(Error::new("InvalidTranscript")),
+            Message::User(_) | Message::Note(_) => {
+                let mut content = json!(message.content());
+                if !message.files().is_empty() {
+                    content = parts(message.content(), message.files(), urls, true).into();
                 }
                 input.push(json!({"type":"message","role":"user","content":content}));
             }
@@ -552,7 +562,7 @@ fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) ->
 
 /// A reply's state is the provider's items, which must say exactly what the
 /// message's text and calls say, or after an edit only its reasoning items.
-pub(crate) fn validate_replay(message: &Message) -> Result<()> {
+pub(crate) fn validate_replay(message: &Assistant) -> Result<()> {
     super::replays(
         message,
         |items| only_reasoning(items).then_some(true),

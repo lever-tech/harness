@@ -44,7 +44,7 @@ fn users(records: &[Record]) -> Vec<&str> {
     records
         .iter()
         .filter_map(|record| match record {
-            Record::Message { message, .. } if message.typed() => message.content.as_deref(),
+            Record::Message { message, .. } if message.typed() => message.content(),
             _ => None,
         })
         .collect()

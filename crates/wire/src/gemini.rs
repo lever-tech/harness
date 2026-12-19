@@ -7,7 +7,7 @@ use super::{
     append, bounded, ensure_non_empty, incomplete, media_parts,
 };
 use crate::{
-    conversation::{self, Call, CallKind, Function, Message, Replay, Role},
+    conversation::{self, Assistant, Call, CallKind, Function, Message, Replay},
     digest::Digest,
     error::{Error, Fact, Result},
     json::{self, field, present, text},
@@ -433,11 +433,12 @@ fn whole_thought(step: &Value) -> bool {
     sig_ok && summary_ok && is_replayable(step)
 }
 
-fn assemble(steps: &[Value]) -> Result<Message> {
+fn assemble(steps: &[Value]) -> Result<Assistant> {
     if !bounded(steps) {
         return Err(Error::new("ResponseLimit"));
     }
-    let mut message = Message::text(Role::Assistant, String::new());
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
     for step in steps {
         match text(step, "type")? {
             "thought" if whole_thought(step) => {}
@@ -448,11 +449,7 @@ fn assemble(steps: &[Value]) -> Result<Message> {
                     .ok_or(Error::new("InvalidResponse"))?;
                 for part in parts {
                     if part.get("type").and_then(Value::as_str) == Some("text") {
-                        append(
-                            message.content.as_mut().unwrap(),
-                            text(part, "text")?,
-                            conversation::TEXT_LIMIT,
-                        )?;
+                        append(&mut content, text(part, "text")?, conversation::TEXT_LIMIT)?;
                     }
                 }
             }
@@ -462,7 +459,7 @@ fn assemble(steps: &[Value]) -> Result<Message> {
                 if !arguments.is_object() || !crate::text::valid(id, 256) {
                     return Err(Error::new("InvalidToolCall"));
                 }
-                message.tool_calls.push(Call {
+                tool_calls.push(Call {
                     id: id.into(),
                     kind: CallKind::Function,
                     function: Function {
@@ -474,7 +471,11 @@ fn assemble(steps: &[Value]) -> Result<Message> {
             _ => return Err(Error::new("UnsupportedResponseItem")),
         }
     }
-    conversation::validate_calls(&message.tool_calls)?;
+    conversation::validate_calls(&tool_calls)?;
+    let message = Assistant {
+        tool_calls,
+        ..Assistant::text(content)
+    };
     let message = super::sealed(
         message,
         Replay::new(Wire::GeminiInteractions, steps.to_vec()),
@@ -502,9 +503,7 @@ pub(crate) fn request(
     } = to;
 
     let (system, messages) = match messages {
-        [system, rest @ ..] if system.role == Role::System => {
-            (system.content.as_deref().unwrap_or_default(), rest)
-        }
+        [Message::System(text), rest @ ..] => (text.as_str(), rest),
         _ => ("", messages),
     };
 
@@ -527,12 +526,10 @@ pub(crate) fn request(
     let mut call_names: BTreeMap<String, String> = BTreeMap::new();
 
     for message in messages {
-        validate_replay(message)?;
-        match message.role {
-            Role::System => return Err(Error::new("InvalidTranscript")),
-            Role::User => {
-                let mut content =
-                    content_parts(message.content.as_deref(), &message.files, urls, true);
+        match message {
+            Message::System(_) => return Err(Error::new("InvalidTranscript")),
+            Message::User(_) | Message::Note(_) => {
+                let mut content = content_parts(message.content(), message.files(), urls, true);
                 if content.is_empty() {
                     content.push(json!({"type": "text", "text": ""}));
                 }
@@ -540,20 +537,27 @@ pub(crate) fn request(
                 prefix.add(&step);
                 steps.push(step);
             }
-            Role::Assistant => {
-                for call in &message.tool_calls {
+            Message::Assistant(reply) => {
+                validate_replay(reply)?;
+                for call in &reply.tool_calls {
                     call_names.insert(call.id.clone(), call.function.name.clone());
                 }
-                for step in assistant(message, &prefix, &mut unsent)? {
+                for step in assistant(reply, &prefix, &mut unsent)? {
                     prefix.add(&step);
                     steps.push(step);
                 }
             }
-            Role::Tool => {
-                let id = message.tool_call_id.as_deref().unwrap_or_default();
+            Message::Checkpoint(text) => {
+                if !text.is_empty() {
+                    let step = said(text);
+                    prefix.add(&step);
+                    steps.push(step);
+                }
+            }
+            Message::Tool(tool) => {
+                let id = tool.tool_call_id.as_str();
                 let name = call_names.get(id).map(String::as_str).unwrap_or("tool");
-                let mut result =
-                    content_parts(message.content.as_deref(), &message.files, urls, false);
+                let mut result = content_parts(Some(&tool.content), &tool.files, urls, false);
                 if result.is_empty() {
                     result.push(json!({"type": "text", "text": ""}));
                 }
@@ -601,7 +605,14 @@ pub(crate) fn request(
     })
 }
 
-fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<Vec<Value>> {
+/// The step that says `text` as the model's.
+fn said(text: &str) -> Value {
+    json!({
+        "type": "model_output",
+        "content": [{"type": "text", "text": text}],
+    })
+}
+fn assistant(message: &Assistant, prefix: &Prefix, unsent: &mut usize) -> Result<Vec<Value>> {
     let state = message.provider_state.as_ref();
     let holds = state.is_some_and(|replay| prefix.holds(replay));
     let thought = state.is_some_and(|replay| replay.output.iter().any(is_thought));
@@ -624,10 +635,7 @@ fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<V
 
     if only_thought(output) {
         if let Some(text) = message.content.as_deref().filter(|c| !c.is_empty()) {
-            steps.push(json!({
-                "type": "model_output",
-                "content": [{"type": "text", "text": text}],
-            }));
+            steps.push(said(text));
         }
         for call in &message.tool_calls {
             let arguments = json::strict(call.function.arguments.as_bytes())
@@ -671,7 +679,7 @@ fn content_parts(
     )
 }
 
-pub(crate) fn validate_replay(message: &Message) -> Result<()> {
+pub(crate) fn validate_replay(message: &Assistant) -> Result<()> {
     let edit = |steps: &[Value]| only_thought(steps).then(|| steps.iter().all(whole_thought));
     super::replays(message, edit, assemble)
 }
@@ -704,7 +712,7 @@ pub(crate) fn summary(replay: &Replay) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Status, ToolResult};
+    use crate::conversation::{Status, ToolMessage, ToolResult};
 
     fn events(values: &[Value], done: bool) -> String {
         let mut out = String::new();
@@ -801,8 +809,8 @@ mod tests {
             "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
         })];
         let turn1_msgs = vec![
-            Message::text(Role::System, "be concise".into()),
-            Message::text(Role::User, "check dir".into()),
+            Message::system("be concise".into()),
+            Message::user("check dir".into()),
         ];
         let req1 = request(
             &to,
@@ -834,20 +842,19 @@ mod tests {
         state.model = to.model.into();
         state.prefix = req1.prefix.clone();
 
-        let mut tool_msg = Message::tool(
-            "call_1".into(),
-            ToolResult::new(Status::Exited),
-            "ok".into(),
-        );
-        tool_msg.files.push(
-            Media::new(
-                crate::media::Kind::Png,
-                3,
-                Some((1, 1)),
-                lh_core::value::Id::try_from("a".repeat(64)).unwrap(),
-            )
-            .unwrap(),
-        );
+        let png = Media::new(
+            crate::media::Kind::Png,
+            3,
+            Some((1, 1)),
+            lh_core::value::Id::try_from("a".repeat(64)).unwrap(),
+        )
+        .unwrap();
+        let tool_msg = ToolMessage {
+            tool_call_id: "call_1".into(),
+            result: ToolResult::new(Status::Exited),
+            content: "ok".into(),
+            files: vec![png],
+        };
         let mut urls = Urls::default();
         urls.insert(
             lh_core::value::Id::try_from("a".repeat(64)).unwrap(),
@@ -857,8 +864,8 @@ mod tests {
         let turn2_msgs = vec![
             turn1_msgs[0].clone(),
             turn1_msgs[1].clone(),
-            assistant_msg,
-            tool_msg,
+            assistant_msg.into(),
+            tool_msg.into(),
         ];
         let req2 = request(
             &to,
@@ -881,7 +888,7 @@ mod tests {
 
         // Changing the system prompt changes the prefix, so the thought signature is dropped.
         let mut edited = turn2_msgs;
-        edited[0].content = Some("different rules".into());
+        edited[0] = Message::system("different rules".into());
         let req3 = request(&to, tool_schema, &edited, &mut urls, lh_testkit::sha256).unwrap();
         assert_eq!(req3.unsent, 1);
         assert!(

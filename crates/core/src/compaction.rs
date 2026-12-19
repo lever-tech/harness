@@ -1,7 +1,7 @@
 //! Pure compaction policy: whole-atom tails, optional user preservation and
 //! output masking. Selection is independent of providers and log addresses.
 use crate::{
-    conversation::{Message, Prompt, Role, Status, Transcript},
+    conversation::{Message, Role, Status, Transcript},
     error::{Error, Result},
     text,
 };
@@ -99,7 +99,7 @@ impl Policy {
         kept.reverse();
         kept.extend(
             (tail..messages.len())
-                .filter(|index| messages[*index].prompt != Some(Prompt::Checkpoint)),
+                .filter(|index| !matches!(messages[*index], Message::Checkpoint(_))),
         );
         Ok(kept)
     }
@@ -147,12 +147,11 @@ impl Policy {
 pub fn estimate(messages: &[Message]) -> u64 {
     messages.iter().fold(0_u64, |total, message| {
         let bytes = serde_json::to_vec(message).map_or(u64::MAX, |bytes| bytes.len() as u64);
-        let framing = if message.prompt == Some(Prompt::Checkpoint) {
-            (CHECKPOINT.len() as u64).div_ceil(3)
-        } else {
-            0
+        let framing = match message {
+            Message::Checkpoint(_) => (CHECKPOINT.len() as u64).div_ceil(3),
+            _ => 0,
         };
-        let media = media_tokens(&message.files);
+        let media = media_tokens(message.files());
         total.saturating_add(
             bytes
                 .div_ceil(3)
@@ -187,36 +186,31 @@ fn one_line(raw: &str, limit: usize) -> String {
 }
 
 fn strip_media(message: &mut Message) {
-    if message.files.is_empty() {
+    let Some((content, files)) = message.attached_mut() else {
+        return;
+    };
+    if files.is_empty() {
         return;
     }
-    let notes: Vec<String> = message
-        .files
+    let notes: Vec<String> = files
         .drain(..)
         .map(|file| format!("[attached: {}]", file.label()))
         .collect();
     let suffix = notes.join("\n");
-    let existing = message.content.take().unwrap_or_default();
-    let combined = if existing.trim().is_empty() {
-        suffix
+    if content.trim().is_empty() {
+        *content = suffix;
     } else {
-        format!("{existing}\n{suffix}")
-    };
-    message.content = Some(combined);
+        *content = format!("{content}\n{suffix}");
+    }
 }
 
 fn mask(message: &mut Message) {
-    if message.role == Role::User {
-        strip_media(message);
-        return;
-    }
-    if message.role != Role::Tool {
-        return;
-    }
-    let Some(result) = &message.result else {
-        message.files.clear();
-        return;
+    let tool = match message {
+        Message::User(_) => return strip_media(message),
+        Message::Tool(tool) => tool,
+        _ => return,
     };
+    let result = &tool.result;
 
     let status = match (result.status, result.exit_code) {
         (Status::Exited, None) => "exited".into(),
@@ -224,16 +218,12 @@ fn mask(message: &mut Message) {
     };
 
     let Some(value) = &result.value else {
-        if !message.files.is_empty() {
+        if !tool.files.is_empty() {
             let content = format!("[media omitted] ({status})");
-            if message
-                .content
-                .as_ref()
-                .is_none_or(|old| old.len() > content.len())
-            {
-                message.content = Some(content);
+            if tool.content.len() > content.len() {
+                tool.content = content;
             }
-            message.files.clear();
+            tool.files.clear();
         }
         return;
     };
@@ -254,20 +244,16 @@ fn mask(message: &mut Message) {
     };
     let content = format!("[{location}] ({status}, {bytes} bytes)");
 
-    if message
-        .content
-        .as_ref()
-        .is_some_and(|old| old.len() > content.len())
-    {
-        message.content = Some(content);
+    if tool.content.len() > content.len() {
+        tool.content = content;
     }
-    message.files.clear();
+    tool.files.clear();
 }
 
 fn atoms(messages: &[Message]) -> Result<Vec<Range<usize>>> {
     if messages
         .first()
-        .is_none_or(|message| message.role != Role::System)
+        .is_none_or(|message| !matches!(message, Message::System(_)))
     {
         return Err(Error::new("InvalidCompactionContext"));
     }
@@ -277,12 +263,9 @@ fn atoms(messages: &[Message]) -> Result<Vec<Range<usize>>> {
     for (index, message) in messages.iter().enumerate().skip(1) {
         transcript.check(message)?;
         transcript.commit(message);
-        let thinking = message.role == Role::Assistant
-            && message.tool_calls.is_empty()
-            && message
-                .content
-                .as_deref()
-                .is_none_or(|text| text.trim().is_empty());
+        let thinking = message.role() == Role::Assistant
+            && message.tool_calls().is_empty()
+            && message.content().is_none_or(|text| text.trim().is_empty());
         if transcript.pending().is_empty() && !thinking {
             atoms.push(start..index + 1);
             start = index + 1;
@@ -304,10 +287,28 @@ fn atoms(messages: &[Message]) -> Result<Vec<Range<usize>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Call, Status, ToolResult};
+    use crate::conversation::{Assistant, Call, Status, ToolMessage, ToolResult, User};
 
     fn text(role: Role, content: &str) -> Message {
-        Message::text(role, content.into())
+        match role {
+            Role::System => Message::system(content.into()),
+            Role::User => Message::user(content.into()),
+            Role::Assistant => Message::assistant(content.into()),
+            Role::Tool => unreachable!("a result is made of its call"),
+        }
+    }
+    /// The one result `conversation` has, to change.
+    fn tool(messages: &mut [Message]) -> &mut ToolMessage {
+        match &mut messages[5] {
+            Message::Tool(tool) => tool,
+            other => unreachable!("{other:?}"),
+        }
+    }
+    fn user(message: &mut Message) -> &mut User {
+        match message {
+            Message::User(user) => user,
+            other => unreachable!("{other:?}"),
+        }
     }
 
     /// What the checkpoint says lists the stored outputs is a parameter the
@@ -329,10 +330,10 @@ mod tests {
             text(Role::User, "old request"),
             text(Role::Assistant, &"old answer".repeat(1000)),
             text(Role::User, "latest request"),
-            Message {
+            Message::Assistant(Assistant {
                 tool_calls: vec![Call::shell("one".into(), "{}".into())],
-                ..text(Role::Assistant, "")
-            },
+                ..Assistant::text(String::new())
+            }),
             Message::tool(
                 "one".into(),
                 ToolResult::new(Status::Exited),
@@ -386,7 +387,7 @@ mod tests {
     #[test]
     fn optional_users_and_masking_are_bounded_and_leave_input_unchanged() {
         let mut messages = conversation();
-        let result = messages[5].result.as_mut().unwrap();
+        let result = &mut tool(&mut messages).result;
         result.exit_code = Some(0);
         result.output_bytes = 6000;
         result.value = Some(stored_ref(6000));
@@ -399,9 +400,9 @@ mod tests {
         };
         assert_eq!(policy.kept(&messages).unwrap(), [3, 7]);
         let input = policy.input(&messages, false).unwrap();
-        assert!(input[5].content.as_ref().unwrap().contains("[stored]"));
-        assert_eq!(input[5].result, messages[5].result);
-        assert!(messages[5].content.as_ref().unwrap().len() > 1000);
+        assert!(input[5].content().unwrap().contains("[stored]"));
+        assert_eq!(input[5].result(), messages[5].result());
+        assert!(messages[5].content().unwrap().len() > 1000);
         let reduced = policy.input(&messages, true).unwrap();
         assert!(estimate(&reduced) < estimate(&messages));
         assert_eq!(reduced.last().unwrap(), messages.last().unwrap());
@@ -411,13 +412,13 @@ mod tests {
     #[test]
     fn reasoning_and_a_batch_are_never_cut_and_old_checkpoints_do_not_accumulate() {
         let mut messages = conversation();
-        let mut thinking = Message::text(Role::Assistant, String::new());
-        thinking.reasoning = Some("reasoning".repeat(100));
-        messages.insert(4, thinking);
+        let thinking = Assistant {
+            reasoning: Some("reasoning".repeat(100)),
+            ..Assistant::text(String::new())
+        };
+        messages.insert(4, thinking.into());
         assert!(atoms(&messages).unwrap().contains(&(4..7)));
-        let mut checkpoint = Message::text(Role::Assistant, "old checkpoint".into());
-        checkpoint.prompt = Some(Prompt::Checkpoint);
-        messages.insert(1, checkpoint);
+        messages.insert(1, Message::Checkpoint("old checkpoint".into()));
         let kept = Policy::default().kept(&messages).unwrap();
         assert!(!kept.contains(&1));
         assert!(kept.contains(&4));
@@ -452,7 +453,7 @@ mod tests {
     #[test]
     fn masking_uses_compact_summary_strips_files_and_skips_unstored_values() {
         let mut messages = conversation();
-        let result = messages[5].result.as_mut().unwrap();
+        let result = &mut tool(&mut messages).result;
         result.exit_code = Some(0);
         result.output_bytes = 6000;
         result.value = Some(stored_ref(6000));
@@ -463,7 +464,7 @@ mod tests {
                 value: stored_ref(1024),
             })
             .collect();
-        messages[5].files.push(
+        tool(&mut messages).files.push(
             crate::media::Media::new(
                 crate::media::Kind::Png,
                 4096,
@@ -480,21 +481,21 @@ mod tests {
             ..Policy::default()
         };
         let input = policy.input(&messages, false).unwrap();
-        let masked = input[5].content.as_deref().unwrap();
+        let masked = input[5].content().unwrap();
         assert!(masked.contains("report"));
         assert!(masked.contains("exit 0"));
         assert!(masked.contains("6000 bytes"));
         assert!(!masked.contains(&"ab".repeat(32)));
         assert!(!masked.contains("part0"));
         assert!(masked.len() < 120);
-        assert!(input[5].files.is_empty());
-        assert!(!messages[5].files.is_empty());
+        assert!(input[5].files().is_empty());
+        assert!(!messages[5].files().is_empty());
 
         // Without `value`, masking leaves the tool message untouched.
         let mut unstored = conversation();
         unstored.push(text(Role::User, "next"));
         let kept = policy.input(&unstored, false).unwrap();
-        assert_eq!(kept[5].content, unstored[5].content);
+        assert_eq!(kept[5].content(), unstored[5].content());
     }
 
     #[test]
@@ -514,61 +515,55 @@ mod tests {
 
         // 1. `view: true` shell attachment: `files` non-empty, `value: None`.
         let mut media_only = conversation();
-        media_only[5].result.as_mut().unwrap().exit_code = Some(0);
-        media_only[5].content = Some("exit 0\nattached: image/png".into());
-        media_only[5].files.push(png.clone());
+        tool(&mut media_only).result.exit_code = Some(0);
+        tool(&mut media_only).content = "exit 0\nattached: image/png".into();
+        tool(&mut media_only).files.push(png.clone());
         media_only.push(text(Role::User, "next"));
         let masked = policy.input(&media_only, false).unwrap();
-        assert!(masked[5].files.is_empty());
-        assert_eq!(
-            masked[5].content.as_deref(),
-            Some("[media omitted] (exit 0)")
-        );
-        assert!(!masked[5].content.as_deref().unwrap().contains("[stored"));
+        assert!(masked[5].files().is_empty());
+        assert_eq!(masked[5].content(), Some("[media omitted] (exit 0)"));
+        assert!(!masked[5].content().unwrap().contains("[stored"));
 
         // 2. Unbound value with `output_bytes = 0` and `exit_code = None`.
         let mut unbound = conversation();
-        unbound[5].result.as_mut().unwrap().value = Some(stored_ref(4321));
+        tool(&mut unbound).result.value = Some(stored_ref(4321));
         unbound.push(text(Role::User, "next"));
         let masked = policy.input(&unbound, false).unwrap();
-        assert_eq!(
-            masked[5].content.as_deref(),
-            Some("[stored] (exited, 4321 bytes)")
-        );
+        assert_eq!(masked[5].content(), Some("[stored] (exited, 4321 bytes)"));
 
         // 3. Short content without files is never bloated.
         let mut short = conversation();
-        short[5].result.as_mut().unwrap().value = Some(stored_ref(2));
-        short[5].content = Some("ok".into());
+        tool(&mut short).result.value = Some(stored_ref(2));
+        tool(&mut short).content = "ok".into();
         short.push(text(Role::User, "next"));
         let masked = policy.input(&short, false).unwrap();
-        assert_eq!(masked[5].content.as_deref(), Some("ok"));
+        assert_eq!(masked[5].content(), Some("ok"));
 
         // 4. Multi-line / oversized error and bound are flattened and bounded,
         //    and short content with files is not grown when files are cleared.
         let mut noisy = conversation();
-        let res = noisy[5].result.as_mut().unwrap();
+        let res = &mut tool(&mut noisy).result;
         res.status = Status::Failed;
         res.error = Some(format!("line1\nline2\n{}", "x".repeat(500)));
         res.value = Some(stored_ref(9000));
         res.bound = Some(format!("bad\nname\t{}", "y".repeat(200)));
         noisy.push(text(Role::User, "next"));
         let masked = policy.input(&noisy, false).unwrap();
-        let line = masked[5].content.as_deref().unwrap();
+        let line = masked[5].content().unwrap();
         assert!(!line.contains('\n') && !line.contains('\t'));
         assert!(line.len() < 260, "len={}", line.len());
 
         let mut short_with_file = conversation();
-        let res = short_with_file[5].result.as_mut().unwrap();
+        let res = &mut tool(&mut short_with_file).result;
         res.status = Status::Failed;
         res.error = Some("x".repeat(500));
         res.value = Some(stored_ref(9000));
-        short_with_file[5].content = Some("ok".into());
-        short_with_file[5].files.push(png);
+        tool(&mut short_with_file).content = "ok".into();
+        tool(&mut short_with_file).files.push(png);
         short_with_file.push(text(Role::User, "next"));
         let masked = policy.input(&short_with_file, false).unwrap();
-        assert!(masked[5].files.is_empty());
-        assert_eq!(masked[5].content.as_deref(), Some("ok"));
+        assert!(masked[5].files().is_empty());
+        assert_eq!(masked[5].content(), Some("ok"));
     }
 
     #[test]
@@ -594,9 +589,9 @@ mod tests {
 
         let plain = text(Role::User, "check this");
         let mut with_image = plain.clone();
-        with_image.files.push(shot.clone());
+        user(&mut with_image).files.push(shot.clone());
         let mut with_pdf = plain.clone();
-        with_pdf.files.push(pdf);
+        user(&mut with_pdf).files.push(pdf);
 
         assert!(
             estimate(std::slice::from_ref(&with_image))
@@ -608,16 +603,15 @@ mod tests {
         );
 
         let mut messages = conversation();
-        messages[1].files.push(shot.clone());
-        messages[3].content = Some(String::new());
-        messages[3].files.push(shot);
+        user(&mut messages[1]).files.push(shot.clone());
+        user(&mut messages[3]).content = String::new();
+        user(&mut messages[3]).files.push(shot);
 
         // Forced reduced recovery strips user media and keeps readable labels.
         let reduced = Policy::default().input(&messages, true).unwrap();
-        assert!(reduced.iter().all(|m| m.files.is_empty()));
+        assert!(reduced.iter().all(|m| m.files().is_empty()));
         assert!(reduced.iter().any(|m| {
-            m.content
-                .as_deref()
+            m.content()
                 .is_some_and(|c| c.contains("[attached: clip-1.png, image/png 1600x900, 412 KiB]"))
         }));
         assert!(Transcript::sendable(reduced[1..].iter()).is_ok());
@@ -628,16 +622,15 @@ mod tests {
             ..Policy::default()
         };
         let input = summary_only.input(&messages, false).unwrap();
-        assert!(input.iter().all(|m| m.files.is_empty()));
+        assert!(input.iter().all(|m| m.files().is_empty()));
         assert!(
             input[1]
-                .content
-                .as_deref()
+                .content()
                 .unwrap()
                 .contains("[attached: clip-1.png, image/png 1600x900, 412 KiB]")
         );
         assert_eq!(
-            input[3].content.as_deref(),
+            input[3].content(),
             Some("[attached: clip-1.png, image/png 1600x900, 412 KiB]")
         );
         assert!(Transcript::sendable(input[1..].iter()).is_ok());

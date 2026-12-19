@@ -1,6 +1,6 @@
 //! Editing the active context in `$EDITOR` and applying it via `Input::Edit`.
 use super::common::*;
-use lh_core::conversation::{Message, Role};
+use lh_core::conversation::Message;
 use lh_session::{
     edit,
     machine::{Effect, Input},
@@ -70,10 +70,7 @@ fn edit_refuses_stale_base_seq_and_busy_session() {
 
     let base_seq = session.machine.state().next();
     let slots = slots_of(&session);
-    let entries = vec![Entry::New(Box::new(Message::text(
-        Role::User,
-        "replaced".into(),
-    )))];
+    let entries = vec![Entry::New(Box::new(Message::user("replaced".into())))];
 
     // Stale base_seq is refused without mutating the log.
     let records = session.log.len();

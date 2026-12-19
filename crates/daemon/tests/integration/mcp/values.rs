@@ -25,12 +25,12 @@ fn structured_bytes_are_exact_even_with_large_numbers_and_text() {
     );
     let mut fixture = fixture(&raw);
     let message = fixture.run(json!({"tool":"echo", "arguments":{}}));
-    let result = message.result.as_ref().unwrap();
+    let result = &message.result;
     let value = result.value.as_ref().unwrap();
     assert_eq!(value.kind, Kind::Json);
     assert_eq!(bytes(&fixture, value), structured.as_bytes());
     assert_eq!(bytes(&fixture, &result.parts[0].value), b"for the model");
-    let text = message.content.as_deref().unwrap();
+    let text = &message.content;
     assert!(
         text.contains("for the model\n[structured content: 46 bytes; in \"0\"]"),
         "{text}"
@@ -41,18 +41,12 @@ fn structured_bytes_are_exact_even_with_large_numbers_and_text() {
 fn structured_only_is_pretty_but_stored_exactly() {
     let mut fixture = fixture(r#"{"structuredContent": { "n" : 1 }}"#);
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    let result = message.result.as_ref().unwrap();
+    let result = &message.result;
     assert_eq!(
         bytes(&fixture, result.value.as_ref().unwrap()),
         b"{ \"n\" : 1 }"
     );
-    assert!(
-        message
-            .content
-            .as_deref()
-            .unwrap()
-            .contains("{\n  \"n\": 1\n}")
-    );
+    assert!(message.content.contains("{\n  \"n\": 1\n}"));
     assert!(result.parts.is_empty());
 }
 
@@ -61,7 +55,7 @@ fn two_text_blocks_form_one_value_and_two_parts_including_empty_text() {
     let mut fixture =
         fixture(r#"{"content":[{"type":"text","text":"\nfirst"},{"type":"text","text":""}]}"#);
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    let result = message.result.as_ref().unwrap();
+    let result = &message.result;
     assert_eq!(
         bytes(&fixture, result.value.as_ref().unwrap()),
         b"\nfirst\n"
@@ -69,13 +63,7 @@ fn two_text_blocks_form_one_value_and_two_parts_including_empty_text() {
     assert_eq!(result.parts.len(), 2);
     assert_eq!(bytes(&fixture, &result.parts[0].value), b"\nfirst");
     assert_eq!(bytes(&fixture, &result.parts[1].value), b"");
-    assert!(
-        message
-            .content
-            .as_deref()
-            .unwrap()
-            .ends_with("\n\n\nfirst\n")
-    );
+    assert!(message.content.ends_with("\n\n\nfirst\n"));
 }
 
 #[test]
@@ -84,7 +72,7 @@ fn image_audio_and_resources_keep_decoded_bytes_and_media() {
         r#"{"content":[{"type":"image","data":"+/8=","mimeType":"image/png"},{"type":"audio","data":"aGk=","mimeType":"audio/wav"},{"type":"resource","resource":{"text":"embedded","mimeType":"text/plain"}},{"type":"resource","resource":{"blob":"AA==","mimeType":"application/octet-stream"}}]}"#,
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    let result = message.result.as_ref().unwrap();
+    let result = &message.result;
     assert!(result.value.is_none());
     for (part, (expected, media)) in result.parts.iter().zip([
         (&[251, 255][..], "image/png"),
@@ -99,8 +87,6 @@ fn image_audio_and_resources_keep_decoded_bytes_and_media() {
     assert!(
         message
             .content
-            .as_deref()
-            .unwrap()
             .contains("[\"0/0\": image, image/png, 2 bytes]")
     );
 }
@@ -114,7 +100,7 @@ fn bad_base64_unknown_blocks_and_resource_links_keep_original_json() {
     ];
     let mut fixture = fixture(&format!(r#"{{"content":[{}]}}"#, blocks.join(",")));
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    for (part, original) in message.result.as_ref().unwrap().parts.iter().zip(blocks) {
+    for (part, original) in message.result.parts.iter().zip(blocks) {
         assert_eq!(part.value.kind, Kind::Json);
         assert_eq!(bytes(&fixture, &part.value), original.as_bytes());
     }
@@ -127,14 +113,8 @@ fn eighteen_blocks_keep_sixteen_and_report_the_rest() {
         .collect();
     let mut fixture = fixture(&json!({"content":blocks}).to_string());
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    assert_eq!(message.result.as_ref().unwrap().parts.len(), 16);
-    assert!(
-        message
-            .content
-            .as_deref()
-            .unwrap()
-            .ends_with("[2 more blocks were not kept]")
-    );
+    assert_eq!(message.result.parts.len(), 16);
+    assert!(message.content.ends_with("[2 more blocks were not kept]"));
 }
 
 #[test]
@@ -143,7 +123,7 @@ fn error_results_keep_values_and_parts() {
         r#"{"content":[{"type":"text","text":"failed answer"}],"structuredContent":{"error":1},"isError":true}"#,
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    let result = message.result.as_ref().unwrap();
+    let result = &message.result;
     assert_eq!(result.exit_code, Some(1));
     assert_eq!(
         bytes(&fixture, result.value.as_ref().unwrap()),
@@ -157,9 +137,9 @@ fn stored_structured_value_is_the_exact_input_of_a_later_shell() {
     use lh_core::{tool::ShellCall, value::Load};
     let mut fixture = fixture(r#"{"structuredContent": { "n" : 12345678901234567890123 }}"#);
     let message = fixture.run(json!({"tool":"echo","arguments":{},"store":"json"}));
-    let result = message.result.as_ref().unwrap();
+    let result = &message.result;
     let value = result.value.as_ref().unwrap().clone();
-    let text = message.content.as_deref().unwrap();
+    let text = &message.content;
     assert_eq!(text, "exit 0\nstored as \"json\": 33 bytes, 0 lines");
     let back = fixture.actor.handle();
     let grant = fixture.actor.machine().state().grant().unwrap().clone();
@@ -191,10 +171,7 @@ fn stored_structured_value_is_the_exact_input_of_a_later_shell() {
         back,
     );
     let loaded = fixture.finish("loaded").unwrap();
-    assert_eq!(
-        loaded.result.as_ref().unwrap().value.as_ref().unwrap().id,
-        value.id
-    );
+    assert_eq!(loaded.result.value.as_ref().unwrap().id, value.id);
     assert_eq!(
         bytes(&fixture, &value),
         b"{ \"n\" : 12345678901234567890123 }"
@@ -205,14 +182,14 @@ fn stored_structured_value_is_the_exact_input_of_a_later_shell() {
 fn no_content_has_no_value_but_an_empty_text_block_is_a_value() {
     let mut empty = fixture(r#"{"content":[],"_meta":{"ignored":true}}"#);
     let message = empty.run(json!({"tool":"echo","arguments":{},"store":"nothing"}));
-    let result = message.result.as_ref().unwrap();
+    let result = &message.result;
     assert!(result.value.is_none());
     assert!(result.parts.is_empty());
-    assert!(!message.content.as_deref().unwrap().contains("stored as"));
+    assert!(!message.content.contains("stored as"));
 
     let mut text = fixture(r#"{"content":[{"type":"text","text":""}]}"#);
     let message = text.run(json!({"tool":"echo","arguments":{}}));
-    let value = message.result.as_ref().unwrap().value.as_ref().unwrap();
+    let value = message.result.value.as_ref().unwrap();
     assert_eq!(value.bytes, 0);
     assert_eq!(bytes(&text, value), b"");
 }
@@ -222,8 +199,8 @@ fn stored_structured_only_shows_the_summary() {
     let mut fixture = fixture(r#"{"structuredContent":{"n":1}}"#);
     let message = fixture.run(json!({"tool":"echo","arguments":{},"store":"saved"}));
     assert_eq!(
-        message.content.as_deref(),
-        Some("exit 0\nstored as \"saved\": 7 bytes, 0 lines")
+        message.content,
+        "exit 0\nstored as \"saved\": 7 bytes, 0 lines"
     );
 }
 
@@ -234,10 +211,8 @@ fn stored_structured_text_and_image_shows_only_the_summary_and_image() {
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{},"store":"saved"}));
     assert_eq!(
-        message.content.as_deref(),
-        Some(
-            "exit 0\nstored as \"saved\": 7 bytes, 0 lines\n\n[\"0/1\": image, image/png, 2 bytes]"
-        )
+        message.content,
+        "exit 0\nstored as \"saved\": 7 bytes, 0 lines\n\n[\"0/1\": image, image/png, 2 bytes]"
     );
 }
 
@@ -267,7 +242,7 @@ fn mcp_image_and_resource_blocks_attach_directly_when_store_is_unset() {
     let objects = Objects::open(fixture.root.path()).unwrap();
     assert_eq!(fs::read(objects.path(message.files[0].id())).unwrap(), png);
     assert_eq!(fs::read(objects.path(message.files[1].id())).unwrap(), pdf);
-    let content = message.content.as_deref().unwrap();
+    let content = &message.content;
     assert!(
         content.contains("[\"0/0\": image, image/png,") && content.contains("; attached]"),
         "{content}"
@@ -333,7 +308,7 @@ fn mcp_attachment_respects_media_allowlist_files_limit_and_fills_missing_mime() 
     );
     let msg = fixture.run(json!({"tool": "echo", "arguments": {}}));
     assert_eq!(msg.files.len(), 1);
-    let content = msg.content.as_deref().unwrap();
+    let content = &msg.content;
     assert!(content.contains("[\"0/2\": image, image/png,"), "{content}");
     assert!(content.contains("; attached]"), "{content}");
 

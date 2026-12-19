@@ -1,6 +1,6 @@
 use super::*;
 use crate::conversation::Call;
-use crate::conversation::{Status, ToolResult};
+use crate::conversation::{Status, ToolResult, User};
 use crate::error::Error;
 use lh_testkit::{Pieces, Rng, fuzz};
 use std::io::BufReader;
@@ -30,7 +30,7 @@ fn send(wire: Wire, endpoint: &str, model: &str, messages: &[Message]) -> Reques
 fn send_a(wire: Wire, messages: &[Message]) -> Request {
     send(wire, "https://a", "m", messages)
 }
-fn record(message: &mut Message, first: &Request) {
+fn record(message: &mut Assistant, first: &Request) {
     let state = message.provider_state.as_mut().unwrap();
     (state.endpoint, state.model) = ("https://a".into(), "m".into());
     state.prefix.clone_from(&first.prefix);
@@ -38,14 +38,22 @@ fn record(message: &mut Message, first: &Request) {
 /// The system rules and the user's "go".
 fn opening() -> Vec<Message> {
     vec![
-        Message::text(Role::System, "rules".into()),
-        Message::text(Role::User, "go".into()),
+        Message::system("rules".into()),
+        Message::user("go".into()),
     ]
 }
-fn sealed_reply(wire: Wire, output: Value) -> Message {
-    let mut reply = Message::text(Role::Assistant, "answer".into());
-    reply.provider_state = Some(Replay::new(wire, serde_json::from_value(output).unwrap()));
-    reply
+fn sealed_reply(wire: Wire, output: Value) -> Assistant {
+    Assistant {
+        provider_state: Some(Replay::new(wire, serde_json::from_value(output).unwrap())),
+        ..Assistant::text("answer".into())
+    }
+}
+/// The reply at `at`, to change.
+fn reply_at(history: &mut [Message], at: usize) -> &mut Assistant {
+    match &mut history[at] {
+        Message::Assistant(reply) => reply,
+        other => unreachable!("{other:?}"),
+    }
 }
 fn len(value: &Value) -> usize {
     value.as_array().unwrap().len()
@@ -80,17 +88,17 @@ fn the_reserved_fields_are_those_the_harness_writes() {
 fn a_tool_call_after_a_final_answer_goes_on_each_wire() {
     // A final answer, then a call with no content and its result: what a
     // next turn can say once the earlier one ended.
-    let mut call = Message::text(Role::Assistant, String::new());
-    call.content = None;
-    call.tool_calls = vec![Call::shell("lh-call-1".into(), r#"{"command":"true"}"#.into())];
-    let mut result = Message::text(Role::Tool, "done".into());
-    result.tool_call_id = Some("lh-call-1".into());
+    let call = Assistant {
+        tool_calls: vec![Call::shell("lh-call-1".into(), r#"{"command":"true"}"#.into())],
+        ..Assistant::default()
+    };
+    let result = ToolResult::new(Status::Exited);
     let messages = [
-        Message::text(Role::System, "system".into()),
-        Message::text(Role::User, "delegate".into()),
-        Message::text(Role::Assistant, "final".into()),
-        call,
-        result,
+        Message::system("system".into()),
+        Message::user("delegate".into()),
+        Message::assistant("final".into()),
+        call.into(),
+        Message::tool("lh-call-1".into(), result, "done".into()),
     ];
     let body = |wire: Wire| send(wire, "http://127.0.0.1:1", "m", &messages).body;
     // Chat: the call alone, without content.
@@ -129,7 +137,7 @@ fn provider_state_goes_back_only_to_where_it_came_from() {
     );
     let state = reply.provider_state.as_mut().unwrap();
     (state.endpoint, state.model) = ("https://a".into(), "m".into());
-    let messages = [Message::text(Role::User, "hi".into()), reply];
+    let messages = [Message::user("hi".into()), reply.into()];
     let sent = send(Wire::OpenaiResponses, "https://a", "m", &messages);
     assert_eq!(sent.body["input"][1]["type"], "reasoning");
     assert_eq!(sent.unsent, 0);
@@ -154,20 +162,22 @@ fn a_recorded_state_is_checked_by_the_wire_that_wrote_it() {
     // one fails.
     assert!(super::check(&sealed_reply(Wire::AnthropicMessages, details)).is_err());
     // Reasoning without a state is text, which any wire may send.
-    let mut thought = Message::text(Role::Assistant, "answer".into());
-    thought.reasoning = Some("t".into());
+    let thought = Assistant {
+        reasoning: Some("t".into()),
+        ..Assistant::text("answer".into())
+    };
     assert!(super::check(&thought).is_ok());
 }
 
 #[test]
 fn a_seal_stays_with_its_wire_and_model() {
     let sealed = |wire: Wire, output: Value, reasoning: &str| {
-        let user = Message::text(Role::User, "hi".into());
+        let user = Message::user("hi".into());
         let first = send_a(wire, std::slice::from_ref(&user));
         let mut reply = sealed_reply(wire, output);
         reply.reasoning = Some(reasoning.into());
         record(&mut reply, &first);
-        vec![user, reply]
+        vec![user, reply.into()]
     };
     let send = |wire, model, messages: &[Message]| send(wire, "https://a", model, messages);
     // Chat's details go back only to the model that wrote them. Another
@@ -183,7 +193,7 @@ fn a_seal_stays_with_its_wire_and_model() {
     // Details with no reasoning text do not go to another model, so the
     // reply counts as unsent there.
     let mut textless = chat.clone();
-    textless[1].reasoning = None;
+    reply_at(&mut textless, 1).reasoning = None;
     assert_eq!(send(Wire::ChatCompletions, "n", &textless).unsent, 1);
     // Responses' seal goes to Responses only: Chat gets the reasoning
     // text, and Claude gets neither the seal nor the text.
@@ -224,7 +234,7 @@ fn a_seal_stays_with_its_wire_and_model() {
     assert!(body.to_string().contains("sig-synthetic"));
     // Gemini's call `extra_content` rides in `provider_state` and stays with
     // the endpoint, wire, and model that wrote it.
-    let user = Message::text(Role::User, "hi".into());
+    let user = Message::user("hi".into());
     let first = send(Wire::ChatCompletions, "m", std::slice::from_ref(&user));
     let sig = json!({"google":{"thought_signature":"gemini-sig"}});
     let mut call_reply = sealed_reply(
@@ -234,7 +244,7 @@ fn a_seal_stays_with_its_wire_and_model() {
     call_reply.tool_calls = vec![Call::shell("c1".into(), "{}".into())];
     record(&mut call_reply, &first);
     let result = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
-    let gemini = vec![user, call_reply, result];
+    let gemini = vec![user, call_reply.into(), result];
     let same = send(Wire::ChatCompletions, "m", &gemini);
     assert_eq!(same.body["messages"][1]["tool_calls"][0]["extra_content"], sig);
     assert_eq!(same.unsent, 0);
@@ -276,8 +286,8 @@ fn interleaved_claude_thinking_goes_back_verbatim() {
     reply.reasoning = Some("A\n\nB".into());
     record(&mut reply, &first);
     let output = reply.provider_state.as_ref().unwrap().output.clone();
-    history.push(reply);
-    history.push(Message::text(Role::User, "more".into()));
+    history.push(reply.into());
+    history.push(Message::user("more".into()));
     // Unedited, the whole reply goes back, thinking on both sides of its text.
     let sent = send_a(Wire::AnthropicMessages, &history);
     assert_eq!(sent.body["messages"][1]["content"], json!(output));
@@ -298,12 +308,12 @@ fn a_seal_that_no_longer_matches_its_reply_is_left_out() {
     reply.tool_calls = vec![Call::shell("c1".into(), r#"{"command":"ls"}"#.into())];
     reply.reasoning = Some("A".into());
     record(&mut reply, &first);
-    history.push(reply);
+    history.push(reply.into());
     let result = ToolResult::new(Status::Exited);
     history.push(Message::tool("c1".into(), result, "out".into()));
     // The text changed without an edit, so the seal no longer matches the
     // reply. The reply goes as its text and calls, with no thinking: no error.
-    history[2].content = Some("changed".into());
+    reply_at(&mut history, 2).content = Some("changed".into());
     let sent = send_a(Wire::AnthropicMessages, &history);
     let content = &sent.body["messages"][1]["content"];
     assert_eq!(content[0], json!({"type":"text","text":"changed"}));
@@ -337,8 +347,8 @@ fn responses_reasoning_text_stands_for_reasoning_without_a_summary() {
     let mut history = opening();
     let first = send_a(Wire::OpenaiResponses, &history);
     record(&mut message, &first);
-    history.push(message);
-    history.push(Message::text(Role::User, "more".into()));
+    history.push(message.into());
+    history.push(Message::user("more".into()));
     // Unchanged, the reasoning item goes back as it came.
     let sent = send_a(Wire::OpenaiResponses, &history);
     assert_eq!(sent.body["input"][1], reasoning);
@@ -633,8 +643,8 @@ fn check<D: Decode + Default>(rng: &mut Rng, reply: &Reply, stream: &[u8]) {
 }
 
 /// `stream`'s reply, as the decoder of `wire` reads it.
-fn decoded(wire: Wire, stream: &[u8]) -> Message {
-    fn read<D: Decode + Default>(stream: &[u8]) -> Message {
+fn decoded(wire: Wire, stream: &[u8]) -> Assistant {
+    fn read<D: Decode + Default>(stream: &[u8]) -> Assistant {
         let mut decoder = D::default();
         feed(&mut decoder, stream, 64).unwrap();
         decoder.result().unwrap().message
@@ -657,7 +667,7 @@ fn answered(wire: Wire, rng: &mut Rng, reply: &Reply) -> (Vec<Message>, Request)
     if message.provider_state.is_some() {
         record(&mut message, &first);
     }
-    history.push(message);
+    history.push(message.into());
     for (id, _) in &reply.calls {
         let result = ToolResult::new(Status::Exited);
         history.push(Message::tool(id.clone(), result, "out".into()));

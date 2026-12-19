@@ -1,7 +1,10 @@
 //! One call at a time through plan, freeze, gate, decide, run and result.
 use super::common::*;
 use lh_core::{
-    conversation::{Call, Message, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, Status, ToolResult},
+    conversation::{
+        Assistant, Call, Message, PROMPT_LIMIT, SPAWN_FAILED, Skip, Status, ToolMessage,
+        ToolResult, User,
+    },
     media::{Kind as MediaKind, Media},
     policy::{Action, Approval},
     value::{Id, Kind, Load, Ref},
@@ -18,10 +21,10 @@ fn call(id: &str, arguments: Value) -> Call {
 }
 
 fn reply(session: &mut Session, calls: Vec<Call>) {
-    let mut message = Message::text(Role::Assistant, String::new());
-    message.tool_calls = calls;
-
-    session.reply(said(message));
+    session.reply(said(Assistant {
+        tool_calls: calls,
+        ..Assistant::text(String::new())
+    }));
 }
 
 /// A reference whose digest is `byte` repeated: enough to tell values apart.
@@ -43,7 +46,7 @@ fn exited(session: &mut Session, call: &str, value: Option<Ref>) {
         value,
         ..ToolResult::new(Status::Exited)
     };
-    let message = Message::tool(call.into(), result, "shown".into());
+    let message = ToolMessage::new(call.into(), result, "shown".into());
 
     session.feed(Input::Ran {
         call: call.into(),
@@ -65,9 +68,7 @@ fn job(session: &mut Session) -> Job {
 
 fn result<'a>(session: &'a Session, id: &str) -> &'a ToolResult {
     let found = session.log.iter().find_map(|record| match record {
-        Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
-            message.result.as_ref()
-        }
+        Record::Message { message, .. } if message.tool_call_id() == Some(id) => message.result(),
         _ => None,
     });
 
@@ -330,8 +331,11 @@ fn attached() -> (Session, Media) {
     .unwrap()
     .named("note.pdf".into())
     .unwrap();
-    let mut user = Message::text(Role::User, "see the note".into());
-    user.files.push(file.clone());
+    let user = Message::User(User {
+        content: "see the note".into(),
+        files: vec![file.clone()],
+        own: None,
+    });
 
     let mut log = opening();
     log.extend([
@@ -342,7 +346,7 @@ fn attached() -> (Session, Media) {
             completions: Vec::new(),
         },
         Record::Message {
-            message: Box::new(Message::text(Role::Assistant, "seen".into())),
+            message: Box::new(Message::assistant("seen".into())),
             input: None,
             completions: Vec::new(),
         },
@@ -427,8 +431,8 @@ fn an_attachment_in_objects_resolves_directly_without_freeze_and_enforces_value_
         .log
         .iter()
         .find_map(|r| match r {
-            Record::Message { message, .. } if message.tool_call_id.as_deref() == Some("over") => {
-                message.content.as_deref()
+            Record::Message { message, .. } if message.tool_call_id() == Some("over") => {
+                message.content()
             }
             _ => None,
         })
@@ -641,8 +645,8 @@ fn a_decline_in_words_is_what_the_model_reads_of_the_call() {
 
     let read = |id: &str| {
         let found = session.log.iter().find_map(|record| match record {
-            Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
-                message.content.clone()
+            Record::Message { message, .. } if message.tool_call_id() == Some(id) => {
+                message.content()
             }
             _ => None,
         });
@@ -853,7 +857,7 @@ fn the_log_refuses_a_load_that_is_not_what_its_name_means() {
 #[test]
 fn entering_freeze_and_consult_updates_phase_and_call_label_after_approval() {
     use lh_core::{
-        conversation::{Call, Message, Role},
+        conversation::Call,
         policy::{Action, Approval},
         status::Phase,
     };
@@ -866,7 +870,7 @@ fn entering_freeze_and_consult_updates_phase_and_call_label_after_approval() {
     let mut session = Session::new(cfg);
 
     session.prompt("go");
-    let mut reply = Message::text(Role::Assistant, String::new());
+    let mut reply = Assistant::text(String::new());
     reply.tool_calls = vec![
         Call::shell("c1".into(), json!({"command": "ls"}).to_string()),
         Call::shell(
@@ -929,7 +933,7 @@ fn not_started(session: &mut Session, call: &str) {
         error: Some(SPAWN_FAILED.into()),
         ..ToolResult::new(Status::Failed)
     };
-    let message = Message::tool(call.into(), result, "/gone: no such directory".into());
+    let message = ToolMessage::new(call.into(), result, "/gone: no such directory".into());
 
     session.feed(Input::Ran {
         call: call.into(),

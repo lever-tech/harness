@@ -67,7 +67,7 @@ impl Machine {
             return false;
         };
 
-        match tail.message.role {
+        match tail.message.role() {
             Role::User | Role::Tool => true,
             Role::Assistant => {
                 self.state.broken(tail.source) || !self.state.pending_calls().is_empty()

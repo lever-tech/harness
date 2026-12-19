@@ -217,16 +217,14 @@ fn child_authority() {
     let private_call = child_log
         .iter()
         .find_map(|record| match record {
-            Record::Message { message, .. }
-                if message.tool_call_id.as_deref() == Some("private-server") =>
-            {
+            Record::Message { message, .. } if message.tool_call_id() == Some("private-server") => {
                 Some(message)
             }
             _ => None,
         })
         .unwrap();
     assert_ne!(
-        private_call.result.as_ref().unwrap().reason,
+        private_call.result().unwrap().reason,
         Some(lh_core::conversation::Skip::Invalid)
     );
     // `hidden-tool` is allowed by the child's own `servers/shared` grant,
@@ -234,16 +232,14 @@ fn child_authority() {
     let shared_call = child_log
         .iter()
         .find_map(|record| match record {
-            Record::Message { message, .. }
-                if message.tool_call_id.as_deref() == Some("hidden-tool") =>
-            {
+            Record::Message { message, .. } if message.tool_call_id() == Some("hidden-tool") => {
                 Some(message)
             }
             _ => None,
         })
         .unwrap();
     assert_ne!(
-        shared_call.result.as_ref().unwrap().reason,
+        shared_call.result().unwrap().reason,
         Some(lh_core::conversation::Skip::Invalid)
     );
     assert_eq!(parent.finish().len(), 3);
@@ -349,7 +345,7 @@ use super::common;
 
 #[test]
 fn unreadable_mount_never_freezes() {
-    use lh_core::conversation::{Call, Message, Role, Skip};
+    use lh_core::conversation::{Assistant, Call, Skip};
     use lh_session::{
         fold::State,
         machine::{Effect, Machine},
@@ -390,7 +386,7 @@ fn unreadable_mount_never_freezes() {
             _ => None,
         })
         .unwrap();
-    let mut message = Message::text(Role::Assistant, String::new());
+    let mut message = Assistant::text(String::new());
     message.tool_calls.push(Call::shell(
         "read".into(),
         json!({"read": "hidden/file"}).to_string(),
@@ -412,9 +408,7 @@ fn unreadable_mount_never_freezes() {
         .iter()
         .find_map(|effect| match effect {
             Effect::Append(record) => match record.as_ref() {
-                Record::Message { message, .. }
-                    if message.tool_call_id.as_deref() == Some("read") =>
-                {
+                Record::Message { message, .. } if message.tool_call_id() == Some("read") => {
                     Some(message)
                 }
                 _ => None,
@@ -422,11 +416,10 @@ fn unreadable_mount_never_freezes() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(refused.result.as_ref().unwrap().reason, Some(Skip::Invalid));
+    assert_eq!(refused.result().unwrap().reason, Some(Skip::Invalid));
     assert!(
         refused
-            .content
-            .as_deref()
+            .content()
             .unwrap()
             .contains("nothing is mounted as \"hidden\"")
     );

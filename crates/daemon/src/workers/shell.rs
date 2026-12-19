@@ -2,7 +2,7 @@
 use super::{Job, Settings};
 use crate::actor::Handle;
 use lh_core::{
-    conversation::{self, Message, Status, ToolResult},
+    conversation::{self, Status, ToolMessage, ToolResult},
     error::{Error, Result},
     tool::ShellCall,
     value::{DIAGNOSTIC_LIMIT, Kind, Load, Part, VALUE_LIMIT},
@@ -56,7 +56,7 @@ fn perform(
     number: usize,
     loads: &[Load],
     flag: &Flag,
-) -> Result<Message> {
+) -> Result<ToolMessage> {
     let input = super::output::shell_input(settings, loads)?;
     if !call.load.is_empty() && (input.is_none() || loads.len() != call.load.len()) {
         return Err(Error::new("MissingLoad"));
@@ -125,7 +125,7 @@ fn perform(
                 ..ToolResult::new(Status::Failed)
             };
             let text = result.headline();
-            return Ok(Message::tool(call.tool_call_id.clone(), result, text));
+            return Ok(ToolMessage::new(call.tool_call_id.clone(), result, text));
         }
     };
     let partial = run.status != Status::Exited || run.escaped;
@@ -170,7 +170,10 @@ fn perform(
             value: diagnostic,
         });
     }
-    let mut message = Message::tool(call.tool_call_id.clone(), result, text);
-    message.files = files;
-    Ok(message)
+    Ok(ToolMessage {
+        tool_call_id: call.tool_call_id.clone(),
+        result,
+        content: text,
+        files,
+    })
 }

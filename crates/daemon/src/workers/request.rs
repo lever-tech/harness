@@ -169,7 +169,7 @@ fn perform(
         .collect();
     if messages
         .first()
-        .is_none_or(|message| message.role != lh_core::conversation::Role::System)
+        .is_none_or(|message| message.role() != lh_core::conversation::Role::System)
     {
         messages.insert(0, request.frame.system());
     }

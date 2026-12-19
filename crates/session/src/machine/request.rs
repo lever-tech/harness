@@ -6,13 +6,12 @@ use super::{
     warm::{self, cut},
 };
 use crate::{
-    fold::Withholding,
     record::{Outcome, Record, Standing, Withheld},
     retry::{self, Retries},
 };
 use lh_core::{
     compaction,
-    conversation::{Message, ReasoningField, Replay, Role},
+    conversation::{Assistant, Message, ReasoningField, Replay},
     error::{Error, Fact, Result},
     media::Media,
     model::ModelResult,
@@ -33,7 +32,7 @@ const CONTINUED: &str = "Your previous reply stopped before it was complete. \
 /// carry one file.
 fn carried(messages: &[Arc<Message>]) -> Vec<Media> {
     let mut seen = BTreeSet::new();
-    let files = messages.iter().flat_map(|message| &message.files);
+    let files = messages.iter().flat_map(|message| message.files());
 
     files
         .filter(|file| seen.insert(file.id()))
@@ -235,36 +234,30 @@ impl Machine {
     /// were.
     fn without(&self, message: Arc<Message>) -> Arc<Message> {
         let said = |file: &Media| self.state.withheld(file.sha256());
-        let refused: Vec<(Media, Withholding)> = message
-            .files
-            .iter()
-            .filter_map(|file| said(file).map(|said| (file.clone(), said)))
-            .collect();
 
-        if refused.is_empty() {
+        if !message.files().iter().any(|file| said(file).is_some()) {
             return message;
         }
 
-        let mut content = message.content.clone().unwrap_or_default();
-        for (file, said) in &refused {
+        let mut sent = (*message).clone();
+        let Some((content, files)) = sent.attached_mut() else {
+            return message;
+        };
+
+        files.retain(|file| {
+            let Some(said) = said(file) else {
+                return true;
+            };
             let accepted = said.standing == Standing::Accepted;
+
             if !content.is_empty() {
                 content.push('\n');
             }
             content.push_str(&file.withheld(&said.detail, accepted));
-        }
-        let files = message
-            .files
-            .iter()
-            .filter(|file| said(file).is_none())
-            .cloned()
-            .collect();
+            false
+        });
 
-        Arc::new(Message {
-            content: Some(content),
-            files,
-            ..(*message).clone()
-        })
+        Arc::new(sent)
     }
 
     /// Says in the conversation that the reply before it stopped short, so
@@ -668,7 +661,7 @@ impl Machine {
         self.stamp(&mut message, &sent);
 
         let calls = message.tool_calls.clone();
-        self.message(message)?;
+        self.message(message.into())?;
 
         if !calls.is_empty() {
             return self.calls(calls, replaced, now);
@@ -692,7 +685,7 @@ impl Machine {
 
     /// Where the reply came from and what came before it: its provider state
     /// goes back only while that holds.
-    fn stamp(&mut self, message: &mut Message, sent: &Sent) {
+    fn stamp(&mut self, message: &mut Assistant, sent: &Sent) {
         let Some(state) = &mut message.provider_state else {
             return;
         };
@@ -737,24 +730,24 @@ impl Machine {
             _ => None,
         };
 
-        let mut message = Message {
+        let mut message = Assistant {
             content: text,
             reasoning,
+            tool_calls: Vec::new(),
             provider_state: state,
-            ..Message::text(Role::Assistant, String::new())
         };
 
         // A retry the kept output would push out of the window could not be
         // sent at all, so that output gives way to the retry. A turn that
         // ends here keeps it either way: compacting can still make room.
-        let tokens = compaction::estimate(std::slice::from_ref(&message));
+        let tokens = compaction::estimate(&[message.clone().into()]);
 
         if retrying && !self.fits_with(tokens) {
             return Ok(false);
         }
 
         self.stamp(&mut message, &sent);
-        self.message(message)?;
+        self.message(message.into())?;
 
         Ok(true)
     }

@@ -6,7 +6,7 @@
 use super::Settings;
 use lh_config::layer::MeterSpec;
 use lh_core::{
-    conversation::{Message, Status, TEXT_LIMIT},
+    conversation::{Status, TEXT_LIMIT, ToolMessage},
     text,
 };
 use lh_host::{
@@ -67,17 +67,13 @@ pub(super) fn append(
     tool: &str,
     ordinal: usize,
     cwd: Option<&Path>,
-    message: &mut Message,
+    message: &mut ToolMessage,
     flag: &Flag,
 ) {
     let Some(spec) = settings.config.profile.meter.as_ref() else {
         return;
     };
-    let elapsed_ms = message
-        .result
-        .as_ref()
-        .and_then(|result| result.elapsed_ms)
-        .unwrap_or(0);
+    let elapsed_ms = message.result.elapsed_ms.unwrap_or(0);
     let fallback = MeterSnapshot::default();
     let snap = snapshot.unwrap_or(&fallback);
     let context_pct = if snap.context_window > 0 {
@@ -123,7 +119,7 @@ pub(super) fn append(
         return;
     }
 
-    let content = message.content.get_or_insert_with(String::new);
+    let content = &mut message.content;
     let sep = if content.is_empty() || content.ends_with('\n') {
         ""
     } else {

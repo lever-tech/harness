@@ -14,7 +14,7 @@ pub(super) fn finish(
     number: usize,
     started: lh_core::time::Moment,
     raw: &RawValue,
-) -> Result<Message> {
+) -> Result<ToolMessage> {
     let fields: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get())?;
     let blocks: Vec<Box<RawValue>> = fields
         .get("content")
@@ -63,9 +63,12 @@ pub(super) fn finish(
         &mut notes,
         &result,
     );
-    let mut message = Message::tool(call.tool_call_id.clone(), result, content);
-    message.files = files;
-    Ok(message)
+    Ok(ToolMessage {
+        tool_call_id: call.tool_call_id.clone(),
+        result,
+        content,
+        files,
+    })
 }
 
 struct Retained {

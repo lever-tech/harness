@@ -2,7 +2,7 @@
 use super::common::now;
 use lh_core::{
     argv::Argv,
-    conversation::{Call, McpArguments, McpAsk, McpInput, Message, Status, Tool},
+    conversation::{Call, McpArguments, McpAsk, McpInput, Status, Tool, ToolMessage},
 };
 use lh_daemon::{
     actor::{Actor, Mail, Workers},
@@ -147,7 +147,7 @@ impl Fixture {
     }
 
     /// One terminal answer, not a stream of second attempts.
-    fn finish(&self, id: &str) -> std::result::Result<Box<Message>, String> {
+    fn finish(&self, id: &str) -> std::result::Result<Box<ToolMessage>, String> {
         let Mail::Input(Input::Ran { call, ran }) =
             self.mailbox.recv_timeout(lh_testkit::HANG).unwrap()
         else {
@@ -159,7 +159,7 @@ impl Fixture {
     }
 
     /// Runs one effect to completion within the hang guard.
-    fn run(&mut self, value: Value) -> Box<Message> {
+    fn run(&mut self, value: Value) -> Box<ToolMessage> {
         let id = self.start(value, None);
         self.finish(&id).unwrap()
     }
@@ -186,18 +186,18 @@ fn listing_description_calls_errors_and_process_reuse() {
         true,
     );
     let listed = fixture.run(json!({}));
-    let text = listed.content.as_deref().unwrap();
+    let text = &listed.content;
     assert!(text.contains("echo: Gives its arguments back."));
     assert!(!text.contains("crash:"));
     let described = fixture.run(json!({"tool":"echo","schema":true}));
-    assert!(described.content.as_deref().unwrap().contains("input:"));
+    assert!(described.content.contains("input:"));
     let echoed = fixture.run(json!({"tool":"echo","arguments":{"a":[1]}}));
-    assert!(echoed.content.as_deref().unwrap().contains(r#"{"a":[1]}"#));
+    assert!(echoed.content.contains(r#"{"a":[1]}"#));
     let failed = fixture.run(json!({"tool":"fail","arguments":{}}));
-    assert_eq!(failed.result.as_ref().unwrap().exit_code, Some(1));
-    assert!(failed.content.as_deref().unwrap().contains("it failed"));
+    assert_eq!(failed.result.exit_code, Some(1));
+    assert!(failed.content.contains("it failed"));
     let structured = fixture.run(json!({"tool":"structured","arguments":{}}));
-    assert!(structured.content.as_deref().unwrap().contains("\"n\": 1"));
+    assert!(structured.content.contains("\"n\": 1"));
     assert_eq!(
         fixture
             .received()
@@ -221,12 +221,12 @@ fn a_tool_named_without_arguments_is_called_and_schema_describes_it() {
     };
 
     let described = fixture.run(json!({"tool":"echo","schema":true}));
-    assert!(described.content.as_deref().unwrap().contains("input:"));
+    assert!(described.content.contains("input:"));
     assert_eq!(calls(&fixture), 0);
 
     let called = fixture.run(json!({"tool":"echo"}));
     assert_eq!(calls(&fixture), 1, "{:?}", called.content);
-    assert!(called.content.as_deref().unwrap().contains("{}"));
+    assert!(called.content.contains("{}"));
 
     let empty = fixture.run(json!({"tool":"echo","arguments":{}}));
     assert_eq!(calls(&fixture), 2, "{:?}", empty.content);
@@ -250,15 +250,10 @@ fn missing_servers_and_unknown_catalog_tools_are_clear_errors() {
     assert!(fixture.received().is_empty());
     let mut all = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = all.run(json!({"tool":"absent","arguments":{}}));
-    assert_eq!(
-        message.result.as_ref().unwrap().error.as_deref(),
-        Some("UnknownTool")
-    );
+    assert_eq!(message.result.error.as_deref(), Some("UnknownTool"));
     assert!(
         message
             .content
-            .as_deref()
-            .unwrap()
             .contains("not run: server \"fake\" has no tool \"absent\"")
     );
     assert!(
@@ -282,18 +277,12 @@ fn frozen_load_store_and_capture_limits() {
         Some("tool-90.bin"),
     );
     let message = fixture.finish(&id).unwrap();
-    assert!(
-        message
-            .content
-            .as_deref()
-            .unwrap()
-            .contains("stored as \"saved\"")
-    );
+    assert!(message.content.contains("stored as \"saved\""));
     assert_eq!(
         fs::read_to_string(
             lh_host::objects::Objects::open(fixture.root.path())
                 .unwrap()
-                .path(&message.result.as_ref().unwrap().value.as_ref().unwrap().id)
+                .path(&message.result.value.as_ref().unwrap().id)
         )
         .unwrap(),
         r#"{"loaded":[1]}"#
@@ -309,7 +298,7 @@ fn frozen_load_store_and_capture_limits() {
     // Text past what the model reads is cut, and the whole stays stored.
     let long = "x".repeat(40_000);
     let message = fixture.run(json!({"tool":"echo","arguments":{"text":long}}));
-    let content = message.content.as_deref().unwrap();
+    let content = &message.content;
     assert!(
         content.contains("omitted; full output in \"2\""),
         "{content}"
@@ -319,7 +308,7 @@ fn frozen_load_store_and_capture_limits() {
         fs::metadata(
             lh_host::objects::Objects::open(fixture.root.path())
                 .unwrap()
-                .path(&message.result.as_ref().unwrap().value.as_ref().unwrap().id)
+                .path(&message.result.value.as_ref().unwrap().id)
         )
         .unwrap()
         .len()
@@ -332,17 +321,8 @@ fn frozen_load_store_and_capture_limits() {
 fn failing_server_keeps_stderr_before_ran() {
     let mut fixture = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = fixture.run(json!({"tool":"crash","arguments":{}}));
-    assert_eq!(
-        message.result.as_ref().unwrap().error.as_deref(),
-        Some("ServerFailed")
-    );
-    assert!(
-        message
-            .content
-            .as_deref()
-            .unwrap()
-            .contains("its stderr is in mcp-fake.log")
-    );
+    assert_eq!(message.result.error.as_deref(), Some("ServerFailed"));
+    assert!(message.content.contains("its stderr is in mcp-fake.log"));
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("mcp-fake.log")).unwrap(),
         "crashing on purpose\n"
@@ -360,19 +340,10 @@ fn kill_cancels_mcp_and_the_server_can_answer_the_next_call() {
         .any(|value| value["method"] == "tools/call")));
     fixture.actor.workers().kill(&id);
     let message = fixture.finish(&id).unwrap();
-    assert_eq!(message.result.as_ref().unwrap().status, Status::Cancelled);
-    assert!(
-        message
-            .result
-            .as_ref()
-            .unwrap()
-            .value
-            .as_ref()
-            .unwrap()
-            .partial
-    );
+    assert_eq!(message.result.status, Status::Cancelled);
+    assert!(message.result.value.as_ref().unwrap().partial);
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+    assert_eq!(message.result.exit_code, Some(0));
     assert_eq!(
         fixture
             .received()
@@ -388,19 +359,10 @@ fn kill_cancels_mcp_and_the_server_can_answer_the_next_call() {
 fn mcp_timeout_stops_the_server_and_restarts_on_next_use() {
     let mut fixture = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = fixture.run(json!({"tool":"slow","arguments":{},"timeout":1}));
-    assert_eq!(message.result.as_ref().unwrap().status, Status::Timeout);
-    assert!(
-        message
-            .result
-            .as_ref()
-            .unwrap()
-            .value
-            .as_ref()
-            .unwrap()
-            .partial
-    );
+    assert_eq!(message.result.status, Status::Timeout);
+    assert!(message.result.value.as_ref().unwrap().partial);
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+    assert_eq!(message.result.exit_code, Some(0));
     assert_eq!(
         fixture
             .received()
@@ -420,7 +382,7 @@ fn catalog_failure_does_not_hide_a_valid_call() {
         true,
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{"a":1}}));
-    assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+    assert_eq!(message.result.exit_code, Some(0));
     assert_eq!(
         fixture
             .received()
@@ -440,17 +402,11 @@ fn oversized_answer_keeps_prefix_and_server() {
         true,
     );
     let message = fixture.run(json!({"tool":"huge","arguments":{}}));
-    let result = message.result.as_ref().unwrap();
+    let result = &message.result;
     assert_eq!(result.status, Status::Limit);
     assert!(result.value.as_ref().unwrap().partial);
     assert_eq!(result.error.as_deref(), Some("OutputLimit"));
-    assert!(
-        message
-            .content
-            .as_deref()
-            .unwrap()
-            .contains("the server is still running")
-    );
+    assert!(message.content.contains("the server is still running"));
     assert_eq!(
         fs::metadata(
             lh_host::objects::Objects::open(fixture.root.path())
@@ -462,7 +418,7 @@ fn oversized_answer_keeps_prefix_and_server() {
         lh_core::conversation::OUTPUT_LIMIT as u64
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
-    assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+    assert_eq!(message.result.exit_code, Some(0));
     assert_eq!(
         fixture
             .received()
@@ -539,10 +495,7 @@ fn failing_stdio_server_is_not_spawned_twice_on_tool_call() {
     };
     assert_eq!(call, "call-broken");
     let message = ran.unwrap();
-    assert_eq!(
-        message.result.as_ref().unwrap().error.as_deref(),
-        Some("ServerFailed")
-    );
+    assert_eq!(message.result.error.as_deref(), Some("ServerFailed"));
     let spawns = fs::read_to_string(&counter).unwrap();
     assert_eq!(
         spawns.lines().count(),
@@ -613,10 +566,7 @@ fn stdio_server_rejecting_initialize_with_jsonrpc_error_is_not_spawned_twice() {
     };
     assert_eq!(call, "call-init-err");
     let message = ran.unwrap();
-    assert_eq!(
-        message.result.as_ref().unwrap().error.as_deref(),
-        Some("ServerFailed")
-    );
+    assert_eq!(message.result.error.as_deref(), Some("ServerFailed"));
     let spawns = fs::read_to_string(&counter).unwrap();
     assert_eq!(
         spawns.lines().count(),

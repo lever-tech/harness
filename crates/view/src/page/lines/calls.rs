@@ -37,7 +37,7 @@ pub(in crate::page) fn going(called: &Called) -> bool {
 /// was skipped. A call that ran, and one whose gate has not refused it, has
 /// none: a call still waiting for the person has not been skipped yet.
 pub(super) fn skipped(called: &Called) -> Option<Skip> {
-    if let Some(result) = called.result.as_ref().and_then(|said| said.result.as_ref()) {
+    if let Some(result) = called.result.as_ref().and_then(|said| said.result()) {
         return (result.status == Status::Skipped).then(|| result.reason.unwrap_or(Skip::NotRun));
     }
 
@@ -54,8 +54,7 @@ pub(super) fn skipped(called: &Called) -> Option<Skip> {
 pub(super) fn failed(called: &Called) -> bool {
     skipped(called).is_none()
         && called.result.as_ref().is_some_and(|said| {
-            said.result
-                .as_ref()
+            said.result()
                 .is_none_or(|result| result.status != Status::Exited || result.exit_code != Some(0))
         })
 }
@@ -242,7 +241,7 @@ pub(super) fn source(called: &Called) -> String {
     if let Some(content) = called
         .result
         .as_ref()
-        .and_then(|result| result.content.as_deref())
+        .and_then(|result| result.content())
         .map(trimmed_block)
         .filter(|content| !content.is_empty())
     {
@@ -347,7 +346,7 @@ impl Facts {
         let time = called
             .result
             .as_ref()
-            .and_then(|said| said.result.as_ref())
+            .and_then(|said| said.result())
             .and_then(|result| result.elapsed_ms)
             .filter(|ms| *ms >= 100)
             .map(|ms| format::duration(ms, false));
@@ -456,7 +455,7 @@ fn state(called: &Called) -> String {
     // A child is no process: its code says whether it answered at all, and
     // what it did not do is its own text.
     let child = is_agent(called);
-    let result = called.result.as_ref().and_then(|said| said.result.as_ref());
+    let result = called.result.as_ref().and_then(|said| said.result());
     let Some(result) = result else {
         return match gate(called) {
             Some(Ok(Some(reason))) => unrun(Some(reason)).into(),
@@ -571,14 +570,13 @@ fn pieces(called: &Called, width: usize) -> (Vec<String>, bool) {
     }
     if let Some(result) = &called.result {
         if let Some(content) = result
-            .content
-            .as_deref()
+            .content()
             .map(trimmed_block)
             .filter(|content| !content.is_empty())
         {
             pieces.push(content.to_owned());
         }
-        for file in &result.files {
+        for file in result.files() {
             pieces.push(format!("attached · {}", file.label()));
         }
     }

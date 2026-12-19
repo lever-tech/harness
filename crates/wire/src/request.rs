@@ -1,7 +1,7 @@
 //! Shared request encoding and backend identity, independent of either spine.
 use crate::{
     Reasoning, base64,
-    conversation::{Message, Role},
+    conversation::Message,
     digest::{Digest, hex},
     error::{Error, Result},
     json,
@@ -36,7 +36,7 @@ pub fn body(
     // unsupported authored structure locally; never rewrite or seal it.
     let context = messages
         .iter()
-        .filter(|m| m.role != crate::conversation::Role::System);
+        .filter(|m| m.role() != crate::conversation::Role::System);
     let invalid = || {
         Error::new(match frame.wire {
             Wire::ChatCompletions => "UnrepresentableChatTranscript",
@@ -56,26 +56,16 @@ pub fn body(
         cache_ttl: frame.cache_ttl.unwrap_or_default(),
         reasoning: reasoning(frame.dialect),
     };
-    let messages = if messages
-        .iter()
-        .any(|message| message.prompt == Some(crate::conversation::Prompt::Checkpoint))
-    {
-        let mut messages = messages.to_vec();
-        for message in &mut messages {
-            if message.role == Role::Assistant
-                && message.prompt == Some(crate::conversation::Prompt::Checkpoint)
-            {
-                message.content = Some(format!(
-                    "{}\n\n{}",
-                    crate::compaction::CHECKPOINT,
-                    message.content.as_deref().unwrap_or_default()
-                ));
-                message.provider_state = None;
-            }
+    let framed = |message: &Message| match message {
+        Message::Checkpoint(summary) => {
+            Message::Checkpoint(format!("{}\n\n{summary}", crate::compaction::CHECKPOINT))
         }
-        std::borrow::Cow::Owned(messages)
-    } else {
-        std::borrow::Cow::Borrowed(messages)
+        other => other.clone(),
+    };
+    let checkpoint = |message: &Message| matches!(message, Message::Checkpoint(_));
+    let messages = match messages.iter().any(checkpoint) {
+        true => std::borrow::Cow::Owned(messages.iter().map(framed).collect()),
+        false => std::borrow::Cow::Borrowed(messages),
     };
     let tools = frame.tools.clone();
     let mut request = crate::request(frame.wire, &to, tools, &messages, urls, digest)?;

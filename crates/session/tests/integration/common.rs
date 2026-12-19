@@ -1,5 +1,5 @@
 use lh_core::{
-    conversation::{Call, Message, Prompt, Role, Status, ToolResult},
+    conversation::{Assistant, Call, Message, Status, ToolMessage, ToolResult},
     error::{Error, Fact},
     grant::{Grant, Layer, Tree},
     model::ModelResult,
@@ -243,7 +243,7 @@ impl Session {
     pub fn ran(&mut self, call: &str, status: Status) {
         let result = ToolResult::new(status);
         let text = result.headline();
-        let message = Message::tool(call.into(), result, text);
+        let message = ToolMessage::new(call.into(), result, text);
 
         self.feed(Input::Ran {
             call: call.into(),
@@ -277,9 +277,9 @@ impl Session {
 /// What `messages` say, a text each. The notes are left out: see `kinds`.
 pub fn texts<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Vec<String> {
     let said = messages.into_iter();
-    let said = said.filter(|message| message.prompt != Some(Prompt::Note));
+    let said = said.filter(|message| !matches!(message, Message::Note(_)));
 
-    said.map(|message| message.content.clone().unwrap_or_default())
+    said.map(|message| message.content().unwrap_or_default().to_owned())
         .collect()
 }
 
@@ -289,12 +289,12 @@ pub fn kind(record: &Record) -> String {
 
     let detail = match record {
         // What the conversation works with, said by nobody.
-        Record::Message { message, .. } if message.prompt == Some(Prompt::Note) => {
+        Record::Message { message, .. } if matches!(**message, Message::Note(_)) => {
             return "note".to_owned();
         }
         Record::Message { message, .. } => {
             let role = value["message"]["role"].as_str().unwrap().to_owned();
-            match &message.result {
+            match &message.result() {
                 Some(result) => {
                     let status = serde_json::to_value(result.status).unwrap();
                     let reason = serde_json::to_value(result.reason).unwrap();
@@ -348,8 +348,7 @@ pub fn exchange(result: Result<ModelResult, Error>, status: u16) -> Exchange {
 }
 
 pub fn answer(text: &str) -> Exchange {
-    let message = Message::text(Role::Assistant, text.into());
-    said(message)
+    said(Assistant::text(text.into()))
 }
 
 pub fn calls(commands: &[(&str, &str)]) -> Exchange {
@@ -360,14 +359,13 @@ pub fn calls(commands: &[(&str, &str)]) -> Exchange {
         })
         .collect();
 
-    said(Message {
-        content: None,
+    said(Assistant {
         tool_calls,
-        ..Message::text(Role::Assistant, String::new())
+        ..Assistant::default()
     })
 }
 
-pub fn said(message: Message) -> Exchange {
+pub fn said(message: Assistant) -> Exchange {
     let reply = ModelResult {
         message,
         usage: None,

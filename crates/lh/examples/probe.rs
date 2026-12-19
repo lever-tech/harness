@@ -3,7 +3,7 @@
 //! and `lh-host` and reports wire/dialect/latency/usage/decoded output.
 use lh_config::settings::{IDLE_TIMEOUT_S, frame};
 use lh_core::{
-    conversation::{Message, Role},
+    conversation::Message,
     diagnostic::Provider,
     error::{Error, Fact, Result},
     media::Urls,
@@ -101,8 +101,8 @@ fn run() -> Result<()> {
     let clock = Clock::from_env();
     let flag = Flag::new(false);
     let messages = vec![
-        Message::text(Role::System, "Reply with the single word OK.".into()),
-        Message::text(Role::User, "Ping.".into()),
+        Message::system("Reply with the single word OK.".into()),
+        Message::user("Ping.".into()),
     ];
     let frame = frame(&cfg, &messages);
     let encoded = body(

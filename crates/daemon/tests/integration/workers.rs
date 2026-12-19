@@ -856,14 +856,14 @@ fn shell_store_load_and_objects_match_executor() {
     let tools: Vec<_> = records
         .iter()
         .filter_map(|record| match record {
-            Record::Message { message, .. } if message.role == Role::Tool => Some(message),
+            Record::Message { message, .. } if message.role() == Role::Tool => Some(message),
             _ => None,
         })
         .collect();
     assert_eq!(tools.len(), 2);
     let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
     for message in &tools {
-        let result = message.result.as_ref().unwrap();
+        let result = message.result().unwrap();
         assert!(result.started_ms.is_some());
         let value = result.value.as_ref().unwrap();
         objects.verify(value).unwrap();
@@ -875,7 +875,7 @@ fn shell_store_load_and_objects_match_executor() {
     }
     assert!(!session.root.path().join("tool-0.bin").exists());
     assert!(!session.root.path().join("tool-1.bin").exists());
-    assert!(tools[1].content.as_deref().unwrap().contains("abc"));
+    assert!(tools[1].content().unwrap().contains("abc"));
     let requests = peer.finish();
     assert_eq!(
         body(&requests[1])["messages"]
@@ -910,7 +910,7 @@ fn kill_cancels_running_shell() {
     session.actor.workers().kill("sleeping");
     let records = session.finish();
     assert!(records.iter().any(|record| matches!(record, Record::Message { message, .. }
-        if message.role == Role::Tool && message.result.as_ref().is_some_and(|result| result.status == lh_core::conversation::Status::Cancelled))));
+        if message.role() == Role::Tool && message.result().is_some_and(|result| result.status == lh_core::conversation::Status::Cancelled))));
     peer.finish();
 }
 
@@ -1044,7 +1044,7 @@ fn shell_timeout_and_effect_slot_bound() {
     session.clock.advance(Duration::from_secs(2));
     let records = session.finish();
     assert!(records.iter().any(|record| matches!(record, Record::Message { message, .. }
-        if message.role == Role::Tool && message.result.as_ref().is_some_and(|result| result.status == lh_core::conversation::Status::Timeout))));
+        if message.role() == Role::Tool && message.result().is_some_and(|result| result.status == lh_core::conversation::Status::Timeout))));
     peer.finish();
 }
 
@@ -1235,7 +1235,7 @@ fn jobs_read_frozen_bytes_and_lost_objects_never_start_commands() {
     else {
         panic!()
     };
-    let value = message.result.as_ref().unwrap().value.as_ref().unwrap();
+    let value = message.result.value.as_ref().unwrap();
     assert_eq!(fs::read(objects.path(&value.id)).unwrap(), b"old");
     assert!(marker.exists());
     fs::remove_file(&marker).unwrap();

@@ -20,7 +20,7 @@ pub mod stream;
 
 use crate::sse::Events;
 use crate::{
-    conversation::{Message, ReasoningField, Replay, Role},
+    conversation::{Assistant, Message, ReasoningField, Replay, Role},
     digest::{Digest, hex},
     error::{Error, Result},
     media::Urls,
@@ -134,7 +134,7 @@ pub(crate) fn typed_event<T>(
 /// Rejects a completed reply that carries neither non-whitespace text nor any
 /// tool call, naming what it did have: `ReasoningOnly` where the model
 /// reasoned, so the next request can go on from it.
-pub(crate) fn ensure_non_empty(message: &Message) -> Result<()> {
+pub(crate) fn ensure_non_empty(message: &Assistant) -> Result<()> {
     let blank = message
         .content
         .as_deref()
@@ -147,7 +147,7 @@ pub(crate) fn ensure_non_empty(message: &Message) -> Result<()> {
 }
 /// The error a reply that answers nothing gives: one that reasoned can be
 /// gone on from, and one that did not has nothing to keep.
-pub(crate) fn empty_reply(message: &Message) -> Error {
+pub(crate) fn empty_reply(message: &Assistant) -> Error {
     let reasoned = message
         .reasoning
         .as_deref()
@@ -210,8 +210,10 @@ impl<'a> ToolBatch<'a> {
         wired: &mut Vec<Value>,
         render: impl FnOnce(std::vec::Drain<'_, (String, &'a media::Media)>) -> Vec<Value>,
     ) {
-        let end = messages[index].role == Role::Tool
-            && messages.get(index + 1).is_none_or(|m| m.role != Role::Tool);
+        let end = messages[index].role() == Role::Tool
+            && messages
+                .get(index + 1)
+                .is_none_or(|m| m.role() != Role::Tool);
         if !end || (self.blocks.is_empty() && self.files.is_empty()) {
             return;
         }
@@ -229,7 +231,7 @@ fn index(value: &Value, key: &str) -> Result<usize> {
         .map(|i| i as usize)
         .ok_or(Error::new("InvalidResponseIndex"))
 }
-fn sealed(mut message: Message, replay: Replay) -> Result<Message> {
+fn sealed(mut message: Assistant, replay: Replay) -> Result<Assistant> {
     message.reasoning = summary(&replay).filter(|text| !text.is_empty());
     let long = |text: &String| text.len() > crate::conversation::TEXT_LIMIT;
     if message.reasoning.as_ref().is_some_and(long) {
@@ -241,17 +243,14 @@ fn sealed(mut message: Message, replay: Replay) -> Result<Message> {
 /// A reply's state must say exactly what its message says, as `assemble`
 /// reads it, or be reasoning an edit kept, as `edit` checks it.
 fn replays(
-    message: &Message,
+    message: &Assistant,
     edit: impl Fn(&[Value]) -> Option<bool>,
-    assemble: impl Fn(&[Value]) -> Result<Message>,
+    assemble: impl Fn(&[Value]) -> Result<Assistant>,
 ) -> Result<()> {
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
     let incompatible = || Error::new("IncompatibleContinuation");
-    if message.role != Role::Assistant {
-        return Err(incompatible());
-    }
     // `Some` when the state is only reasoning: whether it is whole.
     if let Some(whole) = edit(&replay.output) {
         return match whole && !replay.output.is_empty() && bounded(&replay.output) {
@@ -329,7 +328,7 @@ pub struct Request {
 /// Checks a recorded message's provider state, if it has one: Responses'
 /// output items, chat's `reasoning_details`, or Claude's content blocks, by
 /// the wire that wrote it.
-fn check(message: &Message) -> Result<()> {
+fn check(message: &Assistant) -> Result<()> {
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
@@ -358,24 +357,27 @@ pub(crate) fn request(
         cache_key,
         ..
     } = to;
-    // Whether each message's seal goes, worked out once. One that does
-    // not is left out: the reply goes as its text, reasoning, and calls.
-    let seals: Vec<bool> = (messages.iter())
-        .map(|m| seals(wire, endpoint, model, m))
+    // The replies whose seal does not go, worked out once. Such a seal is
+    // left out: the reply goes as its text, reasoning, and calls.
+    let unsealed: Vec<Option<&Assistant>> = (messages.iter())
+        .map(|message| match message {
+            Message::Assistant(reply) if !seals(wire, endpoint, model, reply) => Some(reply),
+            _ => None,
+        })
         .collect();
-    let unsent = (messages.iter().zip(&seals))
-        .filter(|(m, sealed)| !**sealed && drops(wire, to.reasoning, m))
+    let unsent = (unsealed.iter().flatten())
+        .filter(|reply| drops(wire, to.reasoning, reply))
         .count();
-    let left = |(m, sealed): (&Message, &bool)| m.provider_state.is_some() && !sealed;
-    let messages: Cow<[Message]> = match messages.iter().zip(&seals).any(left) {
+    let left = |reply: &&Assistant| reply.provider_state.is_some();
+    let messages: Cow<[Message]> = match unsealed.iter().flatten().any(left) {
         false => Cow::Borrowed(messages),
-        true => (messages.iter().zip(&seals))
-            .map(|(m, sealed)| {
-                let mut m = m.clone();
-                if !sealed {
-                    m.provider_state = None;
-                }
-                m
+        true => (messages.iter().zip(&unsealed))
+            .map(|(message, unsealed)| match unsealed {
+                Some(reply) => Message::Assistant(Assistant {
+                    provider_state: None,
+                    ..(*reply).clone()
+                }),
+                None => message.clone(),
             })
             .collect(),
     };
@@ -470,7 +472,7 @@ pub fn reserved(wire: Wire, key: &str) -> bool {
 /// does, and while the seal matches the reply's text and calls (`check`).
 /// Claude's API keeps what another model can read. Each wire checks whether the
 /// prefix holds as it builds the request.
-fn seals(wire: Wire, endpoint: &str, model: &str, message: &Message) -> bool {
+fn seals(wire: Wire, endpoint: &str, model: &str, message: &Assistant) -> bool {
     let Some(replay) = &message.provider_state else {
         return false;
     };
@@ -488,7 +490,7 @@ fn seals(wire: Wire, endpoint: &str, model: &str, message: &Message) -> bool {
 /// and Claude send reasoning only in their own seal, so every other reply
 /// with reasoning counts. Chat sends reasoning as text, so only a sealed
 /// reply with no reasoning text counts, except to Gemini, which takes none.
-fn drops(wire: Wire, reasoning: Reasoning, message: &Message) -> bool {
+fn drops(wire: Wire, reasoning: Reasoning, message: &Assistant) -> bool {
     let sealed = (message.provider_state.as_ref())
         .is_some_and(|r| r.wire == Wire::ChatCompletions || summary(r).is_some());
     match wire {
@@ -663,7 +665,7 @@ mod tests {
 
     #[test]
     fn reserved_lists_match_full_request_top_level_keys_for_every_wire() {
-        let system = Message::text(Role::System, "-".into());
+        let system = Message::system("-".into());
         let digest: Digest = |_| [0; 32];
 
         for wire in Wire::ALL {

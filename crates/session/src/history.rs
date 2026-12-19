@@ -13,7 +13,7 @@
 //! turn shown is whole, and a node is the same node whatever the window.
 use crate::record::{Done, Edit, EditKind, Entry, Outcome, Record, Seq, Standing, Withheld};
 use lh_core::{
-    conversation::{Call, Message, Prompt, Role, ToolResult},
+    conversation::{Call, Message, ToolResult, User},
     error::Error,
     record::{Attempt, Failure, PolicyRecord, Purpose},
     time::{Stretch, Wall},
@@ -440,10 +440,9 @@ impl Timeline {
     /// from. One sent where a branch ended goes on with that branch: what
     /// stood there as the end of it is no end any more, and the prompt takes
     /// its row.
-    fn asked(&mut self, seq: Seq, message: &Message) {
+    fn asked(&mut self, seq: Seq, prompt: &User) {
         let origin = self.origin;
-        let written = Message::written(message.content.as_deref().unwrap_or_default(), message.own)
-            .to_owned();
+        let written = prompt.written().to_owned();
         let to = seq.saturating_sub(1);
 
         // The branch goes on where it ended: the end it stood at is no end
@@ -488,20 +487,20 @@ impl Timeline {
     /// calls left. The states before the calls a reply made are points of
     /// their own, hung under the prompt the reply answers.
     fn said(&mut self, seq: Seq, message: &Message) {
-        if let Some(id) = message.tool_call_id.clone() {
-            return self.answered(seq, &id, message.result.as_ref());
+        if let Message::Tool(tool) = message {
+            return self.answered(seq, &tool.tool_call_id, &tool.result);
         }
 
         self.changed(seq);
         self.batch = None;
 
-        let (Some(first), Some(tip)) = (message.tool_calls.first(), self.path.last().copied())
+        let (Some(first), Some(tip)) = (message.tool_calls().first(), self.path.last().copied())
         else {
             return;
         };
 
         self.batch = Some(Batch {
-            calls: message.tool_calls.clone(),
+            calls: message.tool_calls().to_vec(),
             answered: 0,
             point: tip,
             parent: self.prompt_of(tip),
@@ -538,7 +537,7 @@ impl Timeline {
     /// The call `id` left `result`: the point before it says how it went, and
     /// the state it left is the point before the call after it, where one is
     /// still to come.
-    fn answered(&mut self, seq: Seq, id: &str, result: Option<&ToolResult>) {
+    fn answered(&mut self, seq: Seq, id: &str, result: &ToolResult) {
         let answered = self.batch.as_mut().filter(|batch| {
             batch
                 .calls
@@ -559,7 +558,7 @@ impl Timeline {
         };
 
         if let What::Call(called) = &mut self.points[at].what {
-            called.result = result.cloned();
+            called.result = Some(result.clone());
         }
 
         self.changed(seq);
@@ -727,7 +726,7 @@ pub struct Called {
 
 impl Called {
     pub fn call(&self) -> &Call {
-        &self.said.tool_calls[self.index]
+        &self.said.tool_calls()[self.index]
     }
 }
 
@@ -747,9 +746,10 @@ impl Edited {
     /// The summary a compaction wrote.
     pub fn summary(&self) -> Option<&str> {
         self.record.entries.iter().find_map(|entry| match entry {
-            Entry::New(message) if message.prompt == Some(Prompt::Checkpoint) => {
-                message.content.as_deref()
-            }
+            Entry::New(message) => match message.as_ref() {
+                Message::Checkpoint(summary) => Some(summary.as_str()),
+                _ => None,
+            },
             _ => None,
         })
     }
@@ -896,9 +896,9 @@ impl History {
 
         match &**record {
             Record::Message { message, .. } => {
-                match message.typed() {
-                    true => self.timeline.asked(seq, message),
-                    false => self.timeline.said(seq, message),
+                match message.as_ref() {
+                    Message::User(prompt) => self.timeline.asked(seq, prompt),
+                    _ => self.timeline.said(seq, message),
                 }
 
                 self.message(seq, record, message);
@@ -1023,33 +1023,31 @@ impl History {
             kind,
             children: Vec::new(),
         };
-        let some = |text: &Option<String>| text.as_ref().is_some_and(|text| !text.is_empty());
+        let some = |text: Option<&str>| text.is_some_and(|text| !text.is_empty());
 
-        match message.role {
-            Role::User => {
+        match message {
+            Message::User(_) => {
                 self.flush_unreplied();
-
-                // Nobody sent a note: it tells the model what the session
-                // works with, which the person set and needs no telling of.
-                if message.prompt == Some(Prompt::Note) {
-                    return;
-                }
 
                 if let Some((_, children)) = self.turn() {
                     children.push(leaf(Part::User, Kind::User(said)));
                 }
             }
 
-            Role::Assistant => {
-                let visible = some(&message.reasoning)
-                    || some(&message.content)
-                    || !message.tool_calls.is_empty();
+            // Nobody sent a note: it tells the model what the session works
+            // with, which the person set and needs no telling of.
+            Message::Note(_) => self.flush_unreplied(),
+
+            Message::Assistant(_) | Message::Checkpoint(_) => {
+                let visible = some(message.reasoning())
+                    || some(message.content())
+                    || !message.tool_calls().is_empty();
 
                 if visible {
                     self.unreplied = None;
                 }
 
-                if some(&message.reasoning)
+                if some(message.reasoning())
                     && let Some(work) = self.work(id(Part::Thought))
                 {
                     let thought = match thought_ms {
@@ -1059,13 +1057,13 @@ impl History {
                     work.push(leaf(Part::Thought, Kind::Thought(thought)));
                 }
 
-                if some(&message.content)
+                if some(message.content())
                     && let Some((_, children)) = self.turn()
                 {
                     children.push(leaf(Part::Text, Kind::Text(said.clone())));
                 }
 
-                for index in 0..message.tool_calls.len() {
+                for index in 0..message.tool_calls().len() {
                     let called = Called {
                         said: said.clone(),
                         index,
@@ -1080,15 +1078,13 @@ impl History {
                 }
             }
 
-            Role::Tool => {
-                let call = message.tool_call_id.as_deref().unwrap_or_default();
-
-                if let Some(called) = self.called(call) {
+            Message::Tool(tool) => {
+                if let Some(called) = self.called(&tool.tool_call_id) {
                     called.result = Some(said);
                 }
             }
 
-            Role::System => {}
+            Message::System(_) => {}
         }
     }
 

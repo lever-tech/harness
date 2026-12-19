@@ -456,10 +456,10 @@ fn an_mcp_call_lists_describes_or_calls() {
     assert_eq!(parameters["required"], json!(["server"]));
     assert_eq!(parameters["properties"]["arguments"]["type"], "object");
     // Once a conversation called it, it stays declared.
-    let mut reply = Message::text(Role::Assistant, String::new());
-    assert!(!used(std::slice::from_ref(&reply), "mcp"));
+    let mut reply = Assistant::text(String::new());
+    assert!(!used(&[reply.clone().into()], "mcp"));
     reply.tool_calls.push(call("mcp", "{}"));
-    assert!(used(&[reply], "mcp"));
+    assert!(used(&[reply.into()], "mcp"));
 }
 
 #[test]
@@ -522,8 +522,10 @@ fn the_mcp_declaration_stays_small() {
 #[test]
 fn incremental_transcript_requires_ordered_results_and_globally_unique_ids() {
     let call = |id: &str| Call::shell(id.into(), r#"{"command":"pwd"}"#.into());
-    let mut assistant = Message::text(Role::Assistant, String::new());
-    assistant.tool_calls = vec![call("one"), call("two")];
+    let assistant = Message::Assistant(Assistant {
+        tool_calls: vec![call("one"), call("two")],
+        ..Assistant::text(String::new())
+    });
     let result = ToolResult::skipped(Skip::NotRun);
     let tool = |id: &str| Message::tool(id.into(), result.clone(), "not run".into());
     let mut transcript = Transcript::new([&assistant]).unwrap();
@@ -533,7 +535,7 @@ fn incremental_transcript_requires_ordered_results_and_globally_unique_ids() {
     let mut transcript = Transcript::new(&messages).unwrap();
     let duplicate = transcript.push(&assistant).unwrap_err();
     assert_eq!(duplicate.name(), "DuplicateToolCall");
-    let user = Message::text(Role::User, "next".into());
+    let user = Message::user("next".into());
     let mut transcript = Transcript::new([&assistant]).unwrap();
     assert_eq!(
         transcript.push(&user).unwrap_err().name(),
@@ -649,12 +651,11 @@ fn tool_messages_accept_up_to_files_limit_and_reject_more() {
     let make = |index: usize| Media::new(Kind::Png, 64, Some((1, 1)), crate::value::Id::try_from(format!("{index:064x}")).unwrap()).unwrap();
 
     let mut transcript = Transcript::default();
-    let user = Message::text(Role::User, "go".into());
+    let user = Message::user("go".into());
     transcript.check(&user).unwrap();
     transcript.commit(&user);
 
-    let assistant = Message {
-        role: Role::Assistant,
+    let assistant = Message::Assistant(Assistant {
         tool_calls: vec![Call {
             id: "c1".into(),
             kind: CallKind::Function,
@@ -663,19 +664,143 @@ fn tool_messages_accept_up_to_files_limit_and_reject_more() {
                 arguments: "{}".into(),
             },
         }],
-        ..Message::text(Role::Assistant, String::new())
-    };
+        ..Assistant::text(String::new())
+    });
     transcript.check(&assistant).unwrap();
     transcript.commit(&assistant);
 
-    let mut at_limit = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
-    at_limit.files = (0..FILES_LIMIT).map(make).collect();
+    let holding = |files: Vec<Media>| {
+        Message::Tool(ToolMessage {
+            tool_call_id: "c1".into(),
+            result: ToolResult::new(Status::Exited),
+            content: "ok".into(),
+            files,
+        })
+    };
+    let at_limit = holding((0..FILES_LIMIT).map(make).collect());
     assert!(transcript.check(&at_limit).is_ok());
 
-    let mut over_limit = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
-    over_limit.files = (0..=FILES_LIMIT).map(make).collect();
+    let over_limit = holding((0..=FILES_LIMIT).map(make).collect());
     assert_eq!(
         transcript.check(&over_limit).unwrap_err().name(),
         "InvalidTranscript"
     );
+}
+
+/// The written fields the message tests build lines from.
+const FILE: &str = r#"{"type":"image/png","bytes":64,"width":1,"height":1,"sha256":"00000000000000000000000000000000000000000000000000000000000000aa"}"#;
+const CALL: &str = r#"{"id":"c","type":"function","function":{"name":"shell","arguments":"{}"}}"#;
+const SEAL: &str = r#"{"output":[],"endpoint":"e","wire":"openai_responses","model":"m"}"#;
+const RESULT: &str = r#"{"status":"exited"}"#;
+/// `line` with each `$NAME` replaced by that field's written form.
+fn written(line: &str) -> String {
+    line.replace("$FILE", FILE)
+        .replace("$CALL", CALL)
+        .replace("$SEAL", SEAL)
+        .replace("$RESULT", RESULT)
+}
+
+#[test]
+fn a_message_reads_back_as_the_line_that_wrote_it() {
+    type Is = fn(&Message) -> bool;
+    let lines: [(&str, Is); 9] = [
+        (r#"{"role":"system","content":"s"}"#, |m| {
+            matches!(m, Message::System(_))
+        }),
+        (r#"{"role":"user","content":"u"}"#, |m| {
+            matches!(m, Message::User(_))
+        }),
+        (
+            r#"{"role":"user","content":"u f","files":[$FILE],"own":1}"#,
+            |m| matches!(m, Message::User(user) if user.files.len() == 1 && user.own == Some(1)),
+        ),
+        (r#"{"role":"user","content":"n","prompt":"note"}"#, |m| {
+            matches!(m, Message::Note(_))
+        }),
+        (r#"{"role":"assistant","content":"a"}"#, |m| {
+            matches!(m, Message::Assistant(_))
+        }),
+        (
+            r#"{"role":"assistant","tool_calls":[$CALL],"reasoning":"r","provider_state":$SEAL}"#,
+            |m| matches!(m, Message::Assistant(reply) if reply.content.is_none()),
+        ),
+        (r#"{"role":"assistant"}"#, |m| {
+            matches!(m, Message::Assistant(_))
+        }),
+        (
+            r#"{"role":"assistant","content":"c","prompt":"checkpoint"}"#,
+            |m| matches!(m, Message::Checkpoint(_)),
+        ),
+        (
+            r#"{"role":"tool","content":"t","tool_call_id":"c","result":$RESULT,"files":[$FILE]}"#,
+            |m| matches!(m, Message::Tool(tool) if tool.files.len() == 1),
+        ),
+    ];
+    for (line, is) in lines {
+        let line = written(line);
+        let message: Message =
+            serde_json::from_str(&line).unwrap_or_else(|error| panic!("{line}: {error}"));
+        assert!(is(&message), "{line}");
+        assert_eq!(serde_json::to_string(&message).unwrap(), line);
+    }
+}
+
+#[test]
+fn a_line_holding_what_is_another_kinds_is_no_message() {
+    for line in [
+        // No text, where only a reply may be without.
+        r#"{"role":"system"}"#,
+        r#"{"role":"user"}"#,
+        r#"{"role":"user","prompt":"note"}"#,
+        r#"{"role":"assistant","prompt":"checkpoint"}"#,
+        r#"{"role":"tool","tool_call_id":"c","result":$RESULT}"#,
+        // A framing its role has none of.
+        r#"{"role":"system","content":"s","prompt":"note"}"#,
+        r#"{"role":"system","content":"s","prompt":"checkpoint"}"#,
+        r#"{"role":"user","content":"u","prompt":"checkpoint"}"#,
+        r#"{"role":"assistant","content":"a","prompt":"note"}"#,
+        r#"{"role":"tool","content":"t","tool_call_id":"c","result":$RESULT,"prompt":"note"}"#,
+        // What only a reply has.
+        r#"{"role":"system","content":"s","reasoning":"r"}"#,
+        r#"{"role":"user","content":"u","tool_calls":[$CALL]}"#,
+        r#"{"role":"user","content":"u","reasoning":"r"}"#,
+        r#"{"role":"user","content":"u","provider_state":$SEAL}"#,
+        r#"{"role":"user","content":"n","reasoning":"r","prompt":"note"}"#,
+        r#"{"role":"assistant","content":"c","tool_calls":[$CALL],"prompt":"checkpoint"}"#,
+        r#"{"role":"assistant","content":"c","reasoning":"r","prompt":"checkpoint"}"#,
+        r#"{"role":"assistant","content":"c","provider_state":$SEAL,"prompt":"checkpoint"}"#,
+        r#"{"role":"tool","content":"t","tool_calls":[$CALL],"tool_call_id":"c","result":$RESULT}"#,
+        r#"{"role":"tool","content":"t","tool_call_id":"c","reasoning":"r","result":$RESULT}"#,
+        r#"{"role":"tool","content":"t","tool_call_id":"c","provider_state":$SEAL,"result":$RESULT}"#,
+        // What only a result has, and a result short of either.
+        r#"{"role":"system","content":"s","tool_call_id":"c"}"#,
+        r#"{"role":"user","content":"u","tool_call_id":"c"}"#,
+        r#"{"role":"user","content":"u","result":$RESULT}"#,
+        r#"{"role":"user","content":"n","result":$RESULT,"prompt":"note"}"#,
+        r#"{"role":"assistant","content":"a","tool_call_id":"c"}"#,
+        r#"{"role":"assistant","content":"a","result":$RESULT}"#,
+        r#"{"role":"assistant","content":"c","tool_call_id":"c","prompt":"checkpoint"}"#,
+        r#"{"role":"tool","content":"t","tool_call_id":"c"}"#,
+        r#"{"role":"tool","content":"t","result":$RESULT}"#,
+        // Files, and whose part of the text is whose.
+        r#"{"role":"system","content":"s","files":[$FILE]}"#,
+        r#"{"role":"system","content":"s","own":1}"#,
+        r#"{"role":"user","content":"n","prompt":"note","files":[$FILE]}"#,
+        r#"{"role":"user","content":"n","prompt":"note","own":1}"#,
+        r#"{"role":"assistant","content":"a","files":[$FILE]}"#,
+        r#"{"role":"assistant","content":"a","own":1}"#,
+        r#"{"role":"assistant","content":"c","prompt":"checkpoint","files":[$FILE]}"#,
+        r#"{"role":"assistant","content":"c","prompt":"checkpoint","own":1}"#,
+        r#"{"role":"tool","content":"t","tool_call_id":"c","result":$RESULT,"own":1}"#,
+        // A field no kind has.
+        r#"{"role":"user","content":"u","name":"n"}"#,
+    ] {
+        let line = written(line);
+        let refused = json::parse::<Message>(line.as_bytes()).map(|_| ());
+        assert_eq!(
+            refused.map_err(|error| error.name()),
+            Err("InvalidJson"),
+            "{line}"
+        );
+    }
 }

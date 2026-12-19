@@ -2,7 +2,7 @@
 //! prompt, and the own layer that decides every call.
 use super::common::*;
 use lh_core::{
-    conversation::{Call, Message, Role, Skip, ToolResult},
+    conversation::{Assistant, Call, Skip, ToolResult},
     grant::{Grant, Layer, Tree},
     policy::Action,
     record::{Dispatch, InputOrigin, PolicyRecord},
@@ -90,8 +90,7 @@ fn grants(session: &Session) -> Vec<&Grant> {
 }
 
 fn reply(session: &mut Session, calls: Vec<(&str, &str, Value)>) {
-    let mut message = Message::text(Role::Assistant, String::new());
-    message.tool_calls = (calls.into_iter())
+    let tool_calls = (calls.into_iter())
         .map(|(id, tool, arguments)| {
             let mut call = Call::shell(id.into(), arguments.to_string());
             call.function.name = tool.into();
@@ -100,14 +99,15 @@ fn reply(session: &mut Session, calls: Vec<(&str, &str, Value)>) {
         })
         .collect();
 
-    session.reply(said(message));
+    session.reply(said(Assistant {
+        tool_calls,
+        ..Assistant::text(String::new())
+    }));
 }
 
 fn result<'a>(session: &'a Session, id: &str) -> &'a ToolResult {
     let found = session.log.iter().find_map(|record| match record {
-        Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
-            message.result.as_ref()
-        }
+        Record::Message { message, .. } if message.tool_call_id() == Some(id) => message.result(),
         _ => None,
     });
 

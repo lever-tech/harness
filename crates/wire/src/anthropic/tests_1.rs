@@ -6,8 +6,8 @@ fn a_sealed_reply_sends_its_call_ids_as_its_results_do() {
         state.output[3]["id"] = "a.b".into();
     }
     let history = [
-        Message::text(Role::User, "list".into()),
-        reply,
+        Message::user("list".into()),
+        reply.into(),
         result("a.b", "a b"),
     ];
     let (uses, results) = sent_ids(&sent(&history).body);

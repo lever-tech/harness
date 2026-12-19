@@ -6,7 +6,7 @@ use super::{
     media_parts, thinking, typed_event,
 };
 use crate::{
-    conversation::{self, Call, CallKind, Function, Message, Prompt, Replay, Role},
+    conversation::{self, Assistant, Call, CallKind, Function, Message, Replay},
     json::{self, field, text},
     usage::Usage,
 };
@@ -346,18 +346,15 @@ fn whole(block: &Value) -> bool {
         _ => false,
     }
 }
-fn assemble(blocks: &[Value]) -> Result<Message> {
+fn assemble(blocks: &[Value]) -> Result<Assistant> {
     if !bounded(blocks) {
         return Err(Error::new("ResponseLimit"));
     }
-    let mut message = Message::text(Role::Assistant, String::new());
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
     for block in blocks {
         match text(block, "type")? {
-            "text" => append(
-                message.content.as_mut().unwrap(),
-                text(block, "text")?,
-                conversation::TEXT_LIMIT,
-            )?,
+            "text" => append(&mut content, text(block, "text")?, conversation::TEXT_LIMIT)?,
             "tool_use" => {
                 let input = field(block, "input")?;
                 let id = text(block, "id")?;
@@ -365,7 +362,7 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
                     // The same request can ask again, so it is retried.
                     return Err(Error::new("InvalidToolCall"));
                 }
-                message.tool_calls.push(Call {
+                tool_calls.push(Call {
                     id: id.into(),
                     kind: CallKind::Function,
                     function: Function {
@@ -379,7 +376,11 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
             _ => return Err(Error::new("UnsupportedResponseItem")),
         }
     }
-    conversation::validate_calls(&message.tool_calls)?;
+    conversation::validate_calls(&tool_calls)?;
+    let message = Assistant {
+        tool_calls,
+        ..Assistant::text(content)
+    };
     let message = super::sealed(
         message,
         Replay::new(Wire::AnthropicMessages, blocks.to_vec()),
@@ -410,9 +411,7 @@ pub(crate) fn request(
     let max_tokens = max_tokens.ok_or(Error::new("InvalidConfig").field("max_tokens"))?;
     // The system message, always first, is the request's `system`.
     let (system, messages) = match messages {
-        [system, rest @ ..] if system.role == Role::System => {
-            (system.content.as_deref().unwrap_or_default(), rest)
-        }
+        [Message::System(text), rest @ ..] => (text.as_str(), rest),
         _ => ("", messages),
     };
     let tools: Vec<_> = (tools.into_iter())
@@ -434,31 +433,34 @@ pub(crate) fn request(
     // A batch of tool results, and the files they viewed, in one user message.
     let mut batch = ToolBatch::default();
     for (index, message) in messages.iter().enumerate() {
-        validate_replay(message)?;
-        let value = match message.role {
-            Role::System => return Err(Error::new("InvalidTranscript")),
-            Role::User => {
-                let text = message.content.as_deref().unwrap_or_default();
-                let files = message.files.iter().map(|file| (String::new(), file));
-                Some(json!({"role":"user","content":blocks(text, files, urls)}))
+        let value = match message {
+            Message::System(_) => return Err(Error::new("InvalidTranscript")),
+            Message::User(user) => {
+                let files = user.files.iter().map(|file| (String::new(), file));
+                Some(json!({"role":"user","content":blocks(&user.content, files, urls)}))
+            }
+            Message::Note(text) => {
+                Some(json!({"role":"user","content":blocks(text, std::iter::empty(), urls)}))
             }
             // Anthropic requires the first message to use the `user` role.
             // A compaction checkpoint is plain text with no tool calls or
             // provider state, so send it as `user`.
-            Role::Assistant if message.prompt == Some(Prompt::Checkpoint) => {
-                let text = message.content.as_deref().unwrap_or_default();
+            Message::Checkpoint(text) => {
                 let content = blocks(text, std::iter::empty(), urls);
                 (!content.is_empty()).then(|| json!({"role":"user","content":content}))
             }
-            Role::Assistant => assistant(message, &prefix, &mut unsent, digest)?,
-            Role::Tool => {
-                let id = tool_id(message.tool_call_id.as_deref().unwrap_or_default(), digest);
+            Message::Assistant(reply) => {
+                validate_replay(reply)?;
+                assistant(reply, &prefix, &mut unsent, digest)?
+            }
+            Message::Tool(tool) => {
+                let id = tool_id(&tool.tool_call_id, digest);
                 let mut result = json!({"type":"tool_result","tool_use_id":id});
-                if let Some(content) = message.content.as_deref().filter(|c| !c.trim().is_empty()) {
-                    result["content"] = content.into();
+                if !tool.content.trim().is_empty() {
+                    result["content"] = tool.content.as_str().into();
                 }
                 batch.push_block(result);
-                batch.push_files(&id, &message.files);
+                batch.push_files(&id, &tool.files);
                 None
             }
         };
@@ -494,7 +496,7 @@ pub(crate) fn request(
 /// after the thinking an edit kept. Thinking goes only after the prefix it
 /// came after; once that changed, the API would refuse it.
 fn assistant(
-    message: &Message,
+    message: &Assistant,
     prefix: &Prefix,
     unsent: &mut usize,
     digest: Digest,
@@ -573,7 +575,7 @@ fn blocks<'a>(
 
 /// A reply's state is its content blocks, which must say exactly what the
 /// message's text and calls say, or after an edit only its thinking.
-pub(crate) fn validate_replay(message: &Message) -> Result<()> {
+pub(crate) fn validate_replay(message: &Assistant) -> Result<()> {
     let edit = |blocks: &[Value]| only_thinking(blocks).then(|| blocks.iter().all(whole));
     super::replays(message, edit, assemble)
 }

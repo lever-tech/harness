@@ -2,7 +2,7 @@
 //! nothing, so each test says exactly what it is about.
 use lh_core::time::Wall;
 use lh_core::{
-    conversation::{Call, Message, Prompt, Role, Status, ToolResult},
+    conversation::{Assistant, Call, Message, Status, ToolResult},
     record::{Attempt, Purpose},
     status::Timing,
     usage::Usage,
@@ -31,7 +31,7 @@ fn said(message: Message) -> Record {
 
 fn user(text: &str) -> Record {
     Record::Message {
-        message: Box::new(Message::text(Role::User, text.into())),
+        message: Box::new(Message::user(text.into())),
         input: Some(1),
         completions: Vec::new(),
     }
@@ -41,12 +41,12 @@ fn reply(reasoning: &str, text: &str, calls: &[&str]) -> Record {
     let some = |text: &str| (!text.is_empty()).then(|| text.to_owned());
     let call = |id: &&str| Call::shell((*id).into(), json!({ "command": id }).to_string());
 
-    said(Message {
+    said(Message::Assistant(Assistant {
         reasoning: some(reasoning),
         content: some(text),
         tool_calls: calls.iter().map(call).collect(),
-        ..Message::text(Role::Assistant, String::new())
-    })
+        provider_state: None,
+    }))
 }
 
 fn result(call: &str) -> Record {
@@ -93,10 +93,7 @@ fn done(turn: u64) -> Record {
 }
 
 fn compacted(keep: &[u64], summary: &str) -> Record {
-    let checkpoint = Message {
-        prompt: Some(Prompt::Checkpoint),
-        ..Message::text(Role::Assistant, summary.into())
-    };
+    let checkpoint = Message::Checkpoint(summary.into());
 
     let mut entries: Vec<Entry> = vec![Entry::New(Box::new(checkpoint))];
     entries.extend(keep.iter().map(|seq| Entry::Keep(Source::record(*seq))));
@@ -125,10 +122,10 @@ fn outline(nodes: &[Node]) -> Vec<String> {
                     };
                     format!("turn {} {end}", turn.number)
                 }
-                Kind::User(said) => format!("user {}", said.content.as_deref().unwrap()),
+                Kind::User(said) => format!("user {}", said.content().unwrap()),
                 Kind::Work => "work".into(),
-                Kind::Thought(said) => format!("thought {}", said.reasoning.as_deref().unwrap()),
-                Kind::Text(said) => format!("text {}", said.content.as_deref().unwrap()),
+                Kind::Thought(said) => format!("thought {}", said.reasoning().unwrap()),
+                Kind::Text(said) => format!("text {}", said.content().unwrap()),
                 Kind::Call(called) => {
                     let decided = match &called.decision {
                         Some(_) => " decided",

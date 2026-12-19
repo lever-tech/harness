@@ -2,7 +2,7 @@
 //! an idle parent and a digest carries its bounded summary.
 use super::common::*;
 use lh_core::{
-    conversation::{Prompt, Role},
+    conversation::{Message, Role},
     record::InputOrigin,
     status::Phase,
     value::LOADS_LIMIT,
@@ -37,9 +37,9 @@ fn replied(session: &mut Session, id: u64, text: &str) {
 /// The digest note last in the request, with the completion records it names.
 fn digest(session: &Session, request: &lh_session::machine::Request) -> (String, Vec<u64>) {
     let last = request.messages.last().unwrap();
-    assert_eq!(last.role, Role::User);
-    assert_eq!(last.prompt, Some(Prompt::Note));
-    let text = last.content.as_deref().unwrap();
+    assert_eq!(last.role(), Role::User);
+    assert!(matches!(**last, Message::Note(_)));
+    let text = last.content().unwrap();
     let completions = session
         .log
         .iter()
@@ -49,7 +49,7 @@ fn digest(session: &Session, request: &lh_session::machine::Request) -> (String,
                 message,
                 completions,
                 ..
-            } if !completions.is_empty() && message.content.as_deref() == Some(text) => {
+            } if !completions.is_empty() && message.content() == Some(text) => {
                 Some(completions.clone())
             }
             _ => None,

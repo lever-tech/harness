@@ -1153,7 +1153,7 @@ impl Stream {
     /// The reply became a record, the context was edited, or the turn ended without one.
     pub fn record(&mut self, record: &Record) {
         let over = match record {
-            Record::Message { message, .. } => message.role == Role::Assistant,
+            Record::Message { message, .. } => message.role() == Role::Assistant,
             Record::Done(_) | Record::Edit(_) => true,
             _ => false,
         };

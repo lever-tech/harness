@@ -491,9 +491,8 @@ impl Mine {
                     return Ok(Step::Wait);
                 }
 
-                if message.role == Role::Assistant && message.tool_calls.is_empty() {
-                    self.answer
-                        .push_str(message.content.as_deref().unwrap_or_default());
+                if message.role() == Role::Assistant && message.tool_calls().is_empty() {
+                    self.answer.push_str(message.content().unwrap_or_default());
                 } else {
                     self.answer.clear();
                 }

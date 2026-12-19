@@ -5,7 +5,9 @@ use super::{Job, Settings, output};
 use crate::actor::Handle;
 use lh_config::layer::McpTransport;
 use lh_core::{
-    conversation::{McpAsk, McpInput, Message, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolResult},
+    conversation::{
+        McpAsk, McpInput, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolMessage, ToolResult,
+    },
     error::{Error, Fact, Result},
     grant::Grant,
     value::Load,
@@ -109,7 +111,7 @@ fn perform(
     loads: &[Load],
     grant: &Grant,
     flag: &Flag,
-) -> Result<Message> {
+) -> Result<ToolMessage> {
     cancel::check(flag)?;
 
     let config = &settings.config;
@@ -225,14 +227,14 @@ fn perform(
 }
 
 /// The answer to a call of a `tool` its server does not list: nothing ran.
-fn absent(call: &McpCall, server: &str, tool: &str) -> Message {
+fn absent(call: &McpCall, server: &str, tool: &str) -> ToolMessage {
     let result = ToolResult {
         error: Some("UnknownTool".into()),
         ..ToolResult::new(Status::Failed)
     };
     let text = format!("not run: server {server:?} has no tool {tool:?}");
 
-    Message::tool(call.tool_call_id.clone(), result, text)
+    ToolMessage::new(call.tool_call_id.clone(), result, text)
 }
 
 /// What `tool` takes, and whether that could not be said.

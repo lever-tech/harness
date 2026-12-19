@@ -30,6 +30,15 @@ fn result(id: &str, text: &str) -> Message {
     let result = conversation::ToolResult::new(conversation::Status::Exited);
     Message::tool(id.into(), result, text.into())
 }
+/// The result of a call that showed `png`.
+fn viewed(id: &str, text: &str) -> Message {
+    Message::Tool(conversation::ToolMessage {
+        tool_call_id: id.into(),
+        result: conversation::ToolResult::new(conversation::Status::Exited),
+        content: text.into(),
+        files: vec![png()],
+    })
+}
 fn send_png(messages: &[Message]) -> Result<Request> {
     let mut urls = Urls::default();
     urls.insert(png().id().clone(), "data:image/png;base64,AAAA".into());
@@ -95,12 +104,12 @@ fn failure(values: &[Value]) -> &'static str {
     decoded(values).unwrap_err().name()
 }
 /// `reply` as the provider gave it to a request of `before`.
-fn after(before: &[Message], mut reply: Message) -> Message {
+fn after(before: &[Message], mut reply: Assistant) -> Message {
     let sent = send(before, CacheTtl::OneHour).unwrap();
     if let Some(state) = &mut reply.provider_state {
         state.prefix = sent.prefix;
     }
-    reply
+    reply.into()
 }
 fn send(messages: &[Message], cache_ttl: CacheTtl) -> Result<Request> {
     send_to(messages, Some(64), Some(Effort::High), cache_ttl)
@@ -369,8 +378,8 @@ fn broken_or_unfinished_replies_fail_by_name() {
 #[test]
 fn a_request_marks_the_cache_and_needs_a_limit() {
     let messages = [
-        Message::text(Role::System, "Be brief.".into()),
-        Message::text(Role::User, "hi".into()),
+        Message::system("Be brief.".into()),
+        Message::user("hi".into()),
     ];
     let body = sent(&messages).body;
     let marker = json!({"type":"ephemeral","ttl":"1h"});
@@ -394,14 +403,14 @@ fn a_request_marks_the_cache_and_needs_a_limit() {
     assert_eq!(error.name(), "InvalidConfig");
     assert!(error.to_string().contains("max_tokens"));
     let mut late = messages.to_vec();
-    late.push(Message::text(Role::System, "more".into()));
+    late.push(Message::system("more".into()));
     let error = send(&late, CacheTtl::OneHour).unwrap_err();
     assert_eq!(error.name(), "InvalidTranscript");
 }
 #[test]
 fn thinking_goes_back_only_after_the_history_it_came_after() {
-    let system = Message::text(Role::System, "Be brief.".into());
-    let user = Message::text(Role::User, "list".into());
+    let system = Message::system("Be brief.".into());
+    let user = Message::user("list".into());
     let mut history = vec![system, user];
     let reply = decoded(&calling()).unwrap().message;
     history.push(after(&history, reply));
@@ -409,23 +418,20 @@ fn thinking_goes_back_only_after_the_history_it_came_after() {
     let first = sent(&history);
     let wired = &first.body["messages"];
     assert_eq!(first.unsent, 0);
-    let output = &history[2].provider_state.as_ref().unwrap().output;
+    let output = &history[2].provider_state().unwrap().output;
     assert_eq!(wired[1]["content"], json!(output));
     let results = json!([{"type":"tool_result","tool_use_id":"toolu_1","content":"a b"}]);
     assert_eq!(wired[2], json!({"role":"user","content":results}));
     // The next request extends this one byte for byte.
-    history.push(after(
-        &history,
-        Message::text(Role::Assistant, "done".into()),
-    ));
-    history.push(Message::text(Role::User, "more".into()));
+    history.push(after(&history, Assistant::text("done".into())));
+    history.push(Message::user("more".into()));
     let (next, was) = (
         sent(&history).body["messages"].to_string(),
         wired.to_string(),
     );
     assert!(next.starts_with(&was[..was.len() - 1]));
     // An edit before the reply drops its thinking, and says so.
-    history[1].content = Some("list all".into());
+    history[1] = Message::user("list all".into());
     let edited = sent(&history);
     assert_eq!(edited.unsent, 1);
     let unsealed = json!([
@@ -434,22 +440,22 @@ fn thinking_goes_back_only_after_the_history_it_came_after() {
     ]);
     assert_eq!(edited.body["messages"][1]["content"], unsealed);
     // So do new instructions; a reply without thinking is not counted.
-    history[1].content = Some("list".into());
-    history[0].content = Some("Be terse.".into());
+    history[1] = Message::user("list".into());
+    history[0] = Message::system("Be terse.".into());
     assert_eq!(sent(&history).unsent, 1);
 }
 #[test]
 fn empty_assistant_projections_are_omitted_without_empty_result_batches() {
     for text in ["", " \n"] {
-        let empty = Message::text(Role::Assistant, text.into());
-        let list = vec![Message::text(Role::User, "list".into())];
+        let empty = Message::assistant(text.into());
+        let list = vec![Message::user("list".into())];
         for mut history in [list, called(&["c".into()])] {
             let before = sent(&history).body;
             history.push(empty.clone());
             let again = sent(&history);
             assert_eq!((again.body, again.unsent), (before, 0));
-            history.push(Message::text(Role::Assistant, "answer".into()));
-            history.push(Message::text(Role::User, "more".into()));
+            history.push(Message::assistant("answer".into()));
+            history.push(Message::user("more".into()));
             let body = sent(&history).body;
             let messages = body["messages"].as_array().unwrap();
             assert_eq!(messages.last().unwrap()["role"], "user");
@@ -457,7 +463,7 @@ fn empty_assistant_projections_are_omitted_without_empty_result_batches() {
             assert!(messages.iter().all(|m| !blocks(m).is_empty()));
             let blocks = messages.iter().flat_map(blocks);
             let results = blocks.filter(|b| b["type"] == "tool_result").count();
-            let called = history.iter().any(|m| m.role == Role::Tool);
+            let called = history.iter().any(|m| matches!(m, Message::Tool(_)));
             assert_eq!(results, usize::from(called));
         }
     }
@@ -470,8 +476,8 @@ fn blank_text_is_not_sent_back() {
     reply.provider_state.as_mut().unwrap().output[2]["text"] = "\n\n".into();
     reply.content = Some("\n\n".into());
     let history = [
-        Message::text(Role::User, "list".into()),
-        reply,
+        Message::user("list".into()),
+        reply.into(),
         result("toolu_1", "a b"),
     ];
     let body = sent(&history).body;
@@ -486,9 +492,7 @@ fn a_state_that_differs_from_its_message_is_refused() {
     let mut unsigned = reply.clone();
     let thinking = vec![json!({"type":"thinking","thinking":"x"})];
     unsigned.provider_state = Some(Replay::new(Wire::AnthropicMessages, thinking));
-    let mut user = Message::text(Role::User, "hi".into());
-    user.provider_state = reply.provider_state.clone();
-    for message in [changed, unsigned, user] {
+    for message in [changed, unsigned] {
         let error = validate_replay(&message).unwrap_err();
         assert_eq!(error.name(), "IncompatibleContinuation");
     }
@@ -496,9 +500,8 @@ fn a_state_that_differs_from_its_message_is_refused() {
 #[test]
 fn tool_results_and_their_files_go_in_one_user_message() {
     let mut messages = called(&["c1".into(), "c2".into()]);
-    messages[2].content = Some("exit 0".into());
-    messages[2].files = vec![png()];
-    messages[3].content = Some(String::new());
+    messages[2] = viewed("c1", "exit 0");
+    messages[3] = result("c2", "");
     let body = send_png(&messages).unwrap().body;
     let wired = body["messages"].as_array().unwrap();
     assert_eq!(wired.len(), 3);
@@ -519,13 +522,13 @@ fn tool_results_and_their_files_go_in_one_user_message() {
 }
 /// A reply that calls `ids`, after a user message, and their results.
 fn called(ids: &[String]) -> Vec<Message> {
-    let mut reply = Message::text(Role::Assistant, String::new());
-    reply.tool_calls = ids
-        .iter()
-        .map(|id| Call::shell(id.clone(), "{}".into()))
-        .collect();
+    let calls = ids.iter().map(|id| Call::shell(id.clone(), "{}".into()));
+    let reply = Assistant {
+        tool_calls: calls.collect(),
+        ..Assistant::text(String::new())
+    };
     let results = ids.iter().map(|id| result(id, "ok"));
-    let start = [Message::text(Role::User, "go".into()), reply];
+    let start = [Message::user("go".into()), reply.into()];
     start.into_iter().chain(results).collect()
 }
 /// The call IDs a request sends, in its `tool_use` and its `tool_result`
@@ -597,7 +600,7 @@ fn call_ids_go_as_claude_takes_them_in_use_and_result() {
 #[test]
 fn a_chat_call_id_goes_to_claude_hashed_and_a_hash_lookalike_is_hashed_again() {
     let mut messages = called(&["functions.shell:0".into()]);
-    messages[2].files = vec![png()];
+    messages[2] = viewed("functions.shell:0", "ok");
     let png = send_png(&messages).unwrap();
     let (uses, results) = sent_ids(&png.body);
     assert_eq!(uses, ["lh_0e09fe379e5a69a5"]);
@@ -717,13 +720,12 @@ fn incomplete_stop_reasons_preserve_detail_and_tool_use_records_call_names() {
 
 #[test]
 fn compaction_checkpoint_is_encoded_as_user_message() {
-    let mut checkpoint = Message::text(Role::Assistant, "Summary of earlier work.".into());
-    checkpoint.prompt = Some(Prompt::Checkpoint);
+    let checkpoint = Message::Checkpoint("Summary of earlier work.".into());
 
     let messages = vec![
-        Message::text(Role::System, "You are helpful.".into()),
+        Message::system("You are helpful.".into()),
         checkpoint,
-        Message::text(Role::User, "Continue.".into()),
+        Message::user("Continue.".into()),
     ];
 
     let body = sent(&messages).body;

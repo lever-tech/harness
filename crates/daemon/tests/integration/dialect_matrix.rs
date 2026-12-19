@@ -359,7 +359,7 @@ fn fault_matrix_classifies_retries_and_final_errors_uniformly_across_all_wires()
         );
         let kept = records.iter().any(|r| {
             matches!(r, Record::Message { message, .. }
-                if message.role == Role::Assistant && message.content.as_deref() == Some("half"))
+                if message.role() == Role::Assistant && message.content() == Some("half"))
         });
         assert!(kept, "{wire:?} partial text must be kept in the log");
         assert!(

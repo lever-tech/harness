@@ -247,7 +247,7 @@ fn context_command_fetches_context_opens_editor_and_applies_edit() {
 
     let slots = vec![(
         lh_session::record::Source::record(1),
-        lh_core::conversation::Message::text(lh_core::conversation::Role::User, "hello".into()),
+        lh_core::conversation::Message::user("hello".into()),
     )];
     let intents = app.handle(
         Occurrence::Down(Down::Context {
@@ -268,10 +268,7 @@ fn context_command_fetches_context_opens_editor_and_applies_edit() {
     );
 
     let entries = vec![lh_session::record::Entry::New(Box::new(
-        lh_core::conversation::Message::text(
-            lh_core::conversation::Role::User,
-            "hello edited".into(),
-        ),
+        lh_core::conversation::Message::user("hello edited".into()),
     ))];
     let intents = app.handle(
         Occurrence::ContextEdited(lh_view::app::ContextEdit::Apply {

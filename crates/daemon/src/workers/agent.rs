@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use lh_core::{
-    conversation::{AgentAction, Message},
+    conversation::{AgentAction, ToolMessage},
     error::Error,
     grant::Grant,
     model::Effort,
@@ -34,7 +34,7 @@ struct Terminal {
 
 impl Terminal {
     /// Marks completion before sending, so the actor can immediately start its next call.
-    fn send(mut self, ran: std::result::Result<Message, String>) -> bool {
+    fn send(mut self, ran: std::result::Result<ToolMessage, String>) -> bool {
         self.sent = true;
         self.done.store(true, Ordering::Release);
         self.back.send(Input::Ran {
@@ -407,8 +407,8 @@ mod tests {
             panic!("the call ended with its answer");
         };
         assert_eq!(call, "c4");
-        assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
-        assert_eq!(message.content.as_deref(), Some("full child output"));
+        assert_eq!(message.result.exit_code, Some(0));
+        assert_eq!(message.content, "full child output");
         job.join();
     }
 
@@ -447,7 +447,7 @@ mod tests {
             panic!("the stop ended with its answer");
         };
         assert_eq!(call, "c5");
-        assert_eq!(message.content.as_deref(), Some("stopped"));
+        assert_eq!(message.content, "stopped");
         job.join();
     }
 
@@ -479,8 +479,8 @@ mod tests {
             panic!("the call ended with an error result");
         };
         assert_eq!(call, "c6");
-        assert_eq!(message.result.as_ref().unwrap().exit_code, Some(1));
-        assert_eq!(message.content.as_deref(), Some("MissingDispatch"));
+        assert_eq!(message.result.exit_code, Some(1));
+        assert_eq!(message.content, "MissingDispatch");
         job.join();
     }
 

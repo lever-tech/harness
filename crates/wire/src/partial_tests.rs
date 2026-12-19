@@ -26,12 +26,12 @@ fn partial(content: Option<&str>, reasoning: &str, field: Option<ReasoningField>
         replay
     });
 
-    Message {
+    Message::Assistant(Assistant {
         content: content.map(str::to_owned),
         reasoning: Some(reasoning.into()),
+        tool_calls: Vec::new(),
         provider_state: state,
-        ..Message::text(Role::Assistant, String::new())
-    }
+    })
 }
 
 fn conversation(reply: Message) -> Vec<Message> {
@@ -39,7 +39,7 @@ fn conversation(reply: Message) -> Vec<Message> {
                 Continue from where it stopped, without repeating what it already contains.";
 
     vec![
-        Message::text(Role::User, "go".into()),
+        Message::user("go".into()),
         reply,
         Message::note(note.into()),
     ]
@@ -91,12 +91,12 @@ fn no_request_ends_with_a_partial_reply_on_any_wire() {
                 let body = body(wire, reasoning, &conversation(reply.clone()));
                 let entries = entries(wire, &body);
                 let last = entries.last().expect("the request says something");
-                let case = format!("{wire:?} {reasoning:?} {:?}", reply.content);
+                let case = format!("{wire:?} {reasoning:?} {:?}", reply.content());
 
                 assert!(from_person(wire, last), "{case}: {last}");
 
                 // What the model showed as text always goes.
-                if reply.content.is_some() {
+                if reply.content().is_some() {
                     assert!(body.to_string().contains("half"), "{case}");
                 }
             }

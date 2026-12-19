@@ -2,7 +2,7 @@
 use super::common::*;
 use lh_core::{
     compaction::{Policy, estimate, overhead},
-    conversation::{Message, PROMPT_LIMIT, Prompt, Replay, Role, Status},
+    conversation::{Assistant, Message, PROMPT_LIMIT, Replay, Role, Status},
     error::{Error, Fact},
     model::Wire,
     record::Purpose,
@@ -74,7 +74,7 @@ fn a_summary_is_one_stable_edit_and_continues_through_step() {
         effect,
         Effect::Live(lh_session::machine::Live::Delta(Delta::Text(text))) if text == "shown"
     )));
-    let mut summary = Message::text(Role::Assistant, "summary only".into());
+    let mut summary = Assistant::text("summary only".into());
     summary.reasoning = Some("discard".into());
     send(&mut session, id, said(summary));
     assert_eq!(edits(&session), 1);
@@ -94,23 +94,23 @@ fn a_summary_is_one_stable_edit_and_continues_through_step() {
     let Entry::New(checkpoint) = &edit.entries[0] else {
         panic!("checkpoint first")
     };
-    assert_eq!(checkpoint.content.as_deref(), Some("summary only"));
-    assert_eq!(checkpoint.prompt, Some(Prompt::Checkpoint));
-    assert!(checkpoint.reasoning.is_none());
+    assert_eq!(**checkpoint, Message::Checkpoint("summary only".into()));
     let (reply_id, reply) = session.request_body();
     assert_eq!(reply.purpose, Purpose::Reply);
     assert_eq!(session.phase(), Some(Phase::Requested));
     assert_eq!(reply.frame.model, "m");
     // The wire frames a checkpoint for the provider; the request carries it as stored.
-    assert_eq!(reply.messages[0].content.as_deref(), Some("summary only"));
-    assert_eq!(reply.messages[0].prompt, Some(Prompt::Checkpoint));
+    assert_eq!(
+        *reply.messages[0],
+        Message::Checkpoint("summary only".into())
+    );
     // The note went with what was summarized: the context the checkpoint
     // begins says it again before the prompt it keeps, as the first did,
     // and that is no new work to summarize.
     assert_eq!(reply.messages.len(), 3);
-    assert_eq!(reply.messages[1].prompt, Some(Prompt::Note));
-    assert_eq!(reply.messages[1].content, request.messages[0].content);
-    assert_eq!(reply.messages[2].content.as_deref(), Some("task"));
+    assert!(matches!(*reply.messages[1], Message::Note(_)));
+    assert_eq!(reply.messages[1].content(), request.messages[0].content());
+    assert_eq!(reply.messages[2].content(), Some("task"));
     send(&mut session, reply_id, answer("done"));
     assert_eq!(outcome(&session), Outcome::Completed);
     let done = session.log.last().unwrap();
@@ -160,7 +160,7 @@ fn a_counted_context_below_the_window_compacts_despite_opaque_replay() {
         written.prompt(&format!("task {turn}"));
         let (id, request) = written.request_body();
         assert_eq!(request.purpose, Purpose::Reply);
-        let mut message = Message::text(Role::Assistant, "answer".into());
+        let mut message = Assistant::text("answer".into());
         message.provider_state = Some(Replay::new(
             Wire::OpenaiResponses,
             vec![json!({"type": "reasoning", "encrypted_content": "x".repeat(600_000)})],
@@ -324,7 +324,7 @@ fn manual_compaction_is_a_standalone_turn_and_focus_augments_the_prompt() {
     });
     let (id, request) = session.request_body();
     assert_eq!(request.purpose, Purpose::Summary);
-    let instruction = request.messages.last().unwrap().content.as_deref().unwrap();
+    let instruction = request.messages.last().unwrap().content().unwrap();
     assert!(instruction.contains("Summarize"));
     assert!(instruction.contains("Additional focus from the user:\nretain paths"));
     send(&mut session, id, answer("checkpoint"));
@@ -873,13 +873,7 @@ fn deferred_compact_mid_turn_runs_at_next_step_and_latest_focus_wins() {
     assert!(!session.machine.runtime().pending.compact);
     let (summary_id, summary_req) = session.request_body();
     assert_eq!(summary_req.purpose, Purpose::Summary);
-    let prompt = summary_req
-        .messages
-        .last()
-        .unwrap()
-        .content
-        .as_deref()
-        .unwrap();
+    let prompt = summary_req.messages.last().unwrap().content().unwrap();
     assert!(prompt.contains("keep tool outputs"), "{prompt}");
     assert!(!prompt.contains("stale focus"), "{prompt}");
 
@@ -1070,12 +1064,12 @@ fn overflow_forced_compaction_keeps_shown_output_for_the_summary() {
     // stream, so nothing is dropped and the summary reads it.
     assert!(!session.has(|effect| matches!(effect, Effect::Live(Live::Dropped))));
     let kept = session.log.iter().rev().find_map(|record| match record {
-        Record::Message { message, .. } if message.role == Role::Assistant => Some(message),
+        Record::Message { message, .. } if message.role() == Role::Assistant => Some(message),
         _ => None,
     });
     let kept = kept.expect("the shown output is kept");
-    assert_eq!(kept.content.as_deref(), Some("partial text"));
-    assert_eq!(kept.reasoning.as_deref(), Some("partial reasoning"));
+    assert_eq!(kept.content(), Some("partial text"));
+    assert_eq!(kept.reasoning(), Some("partial reasoning"));
     let (_, summary_req) = session.request_body();
     assert_eq!(summary_req.purpose, Purpose::Summary);
 }
@@ -1416,7 +1410,7 @@ fn continue_waking_backoff_settles_settings_delivers_queue_and_runs_staged_compa
     let summary_text = summary_req
         .messages
         .last()
-        .and_then(|msg| msg.content.as_deref())
+        .and_then(|msg| msg.content())
         .unwrap_or_default();
     assert!(
         summary_text.contains("keep continue focus"),
@@ -1426,7 +1420,7 @@ fn continue_waking_backoff_settles_settings_delivers_queue_and_runs_staged_compa
         summary_req
             .messages
             .iter()
-            .any(|msg| msg.content.as_deref() == Some("queued before retry")),
+            .any(|msg| msg.content() == Some("queued before retry")),
         "queued prompt must be delivered before summary"
     );
 
@@ -1477,7 +1471,7 @@ fn forced_overflow_compaction_uses_active_config_not_unsettled_profile_prompt() 
     let instruction = summary_req
         .messages
         .last()
-        .and_then(|msg| msg.content.as_deref())
+        .and_then(|msg| msg.content())
         .unwrap_or_default();
     assert!(
         instruction.contains("ACTIVE_PROMPT_MARKER"),

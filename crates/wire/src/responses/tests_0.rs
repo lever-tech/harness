@@ -1,4 +1,5 @@
 use super::*;
+use crate::conversation::User;
 use crate::feed;
 fn tool() -> Vec<Value> {
     let prompt = include_str!("../../../config/src/prompts/shell.md");
@@ -49,7 +50,7 @@ fn terminal_items_supply_late_encrypted_reasoning_and_unstreamed_items_exactly()
             decoded.message.provider_state.as_ref().unwrap().output,
             output.as_array().unwrap().clone()
         );
-        let body = sent(&[decoded.message]).unwrap();
+        let body = sent(&[decoded.message.into()]).unwrap();
         assert_eq!(body["input"], output);
     }
 }
@@ -92,7 +93,7 @@ fn terminal_reconciliation_rejects_identity_content_reordering_and_duplicate_con
 
 #[test]
 fn reasoning_effort_is_encoded_and_default_is_omitted() {
-    let message = [Message::text(Role::User, "hi".into())];
+    let message = [Message::user("hi".into())];
     for (level, sent) in [
         (Effort::High, json!({"effort": "high", "summary": "auto"})),
         (Effort::Disabled, json!({"effort": "none"})),
@@ -105,8 +106,8 @@ fn reasoning_effort_is_encoded_and_default_is_omitted() {
 #[test]
 fn the_system_message_is_the_instructions_and_nothing_else_is_added() {
     let messages = [
-        Message::text(Role::System, "be brief".into()),
-        Message::text(Role::User, "hi".into()),
+        Message::system("be brief".into()),
+        Message::user("hi".into()),
     ];
     let body = sent(&messages).unwrap();
     assert_eq!(body["instructions"], "be brief");
@@ -129,16 +130,23 @@ fn files_go_in_the_call_output_and_the_user_content() {
     for sha in ['a', 'b', 'c'] {
         urls.insert(lh_core::value::Id::try_from(sha.to_string().repeat(64)).unwrap(), format!("data:{sha}"));
     }
-    let mut user = Message::text(Role::User, String::new());
-    user.files = vec![file('a', png, Some("x.png"))];
-    let mut call = Message::text(Role::Assistant, String::new());
-    call.tool_calls = vec![Call::shell("c1".into(), "{}".into())];
-    let result = conversation::ToolResult::new(conversation::Status::Exited);
-    let mut viewed = Message::tool("c1".into(), result, "exit 0".into());
-    viewed.files = vec![file('b', png, None)];
-    let mut document = Message::text(Role::User, String::new());
-    document.files = vec![file('c', crate::media::Kind::Pdf, Some("x.pdf"))];
-    let messages = [user, call, viewed, document];
+    let showing = |files: Vec<Media>| User {
+        files,
+        ..User::default()
+    };
+    let user = showing(vec![file('a', png, Some("x.png"))]);
+    let call = Assistant {
+        tool_calls: vec![Call::shell("c1".into(), "{}".into())],
+        ..Assistant::text(String::new())
+    };
+    let viewed = conversation::ToolMessage {
+        tool_call_id: "c1".into(),
+        result: conversation::ToolResult::new(conversation::Status::Exited),
+        content: "exit 0".into(),
+        files: vec![file('b', png, None)],
+    };
+    let document = showing(vec![file('c', crate::media::Kind::Pdf, Some("x.pdf"))]);
+    let messages = [user.into(), call.into(), viewed.into(), document.into()];
     let body = request("m", tool(), &messages, &mut urls, None, None).unwrap();
     // A document goes as a file, under the user's name for it.
     let text = |text: &str| json!({"type":"input_text","text":text});
@@ -171,9 +179,9 @@ fn compact_terminal_replay_and_splits_and_a_modified_or_incomplete_replay_is_rej
         let result = d.result().unwrap();
         assert_eq!(result.message.content.as_deref(), Some("hello"));
         let mut message = result.message;
-        assert!(sent(std::slice::from_ref(&message)).is_ok());
+        assert!(sent(&[message.clone().into()]).is_ok());
         message.content = Some("different".into());
-        assert!(sent(&[message]).is_err());
+        assert!(sent(&[message.into()]).is_err());
     }
     let trailing = stream + "oops";
     assert!(feed(&mut Decoder::default(), trailing.as_bytes(), 64).is_err());
@@ -208,7 +216,7 @@ fn reasoning_summary_deltas_are_streamed_but_not_replayed() {
     state.model = "test".into();
     let state = state.clone();
     assert_eq!(summary(&state).as_deref(), Some("why not"));
-    let body = sent(std::slice::from_ref(&result.message)).unwrap();
+    let body = sent(&[result.message.into()]).unwrap();
     assert_eq!(body["input"], json!([reasoning, message]));
 
     // Hidden reasoning is still reasoning; a reply without any has none.

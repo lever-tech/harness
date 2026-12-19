@@ -1,9 +1,5 @@
 //! Streaming cold reports share the owner's framing, and keep answers at Done.
-use lh_core::{
-    conversation::{Message, Role},
-    error::Error,
-    record::InputOrigin,
-};
+use lh_core::{conversation::Message, error::Error, record::InputOrigin};
 use lh_daemon::{
     actor::Report,
     log::{self, Log, RECORD_LIMIT},
@@ -111,10 +107,7 @@ fn report_keeps_answer_at_done_before_a_later_context_edit() {
     records.push(Record::Edit(Edit {
         kind: EditKind::Manual,
         frame: None,
-        entries: vec![Entry::New(Box::new(Message::text(
-            Role::Assistant,
-            "rewritten".into(),
-        )))],
+        entries: vec![Entry::New(Box::new(Message::assistant("rewritten".into())))],
     }));
     State::replay(&records).unwrap();
     write(&dir, &records);

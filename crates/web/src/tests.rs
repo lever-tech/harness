@@ -2308,9 +2308,11 @@ fn web_blocks_include_attached_media_labels() {
     .unwrap()
     .named("chart.png".into())
     .unwrap();
-    let mut user =
-        lh_core::conversation::Message::text(lh_core::conversation::Role::User, "look".into());
-    user.files.push(media);
+    let user = lh_core::conversation::User {
+        content: "look".into(),
+        files: vec![media],
+        own: None,
+    };
 
     page.down(&record(
         1,
@@ -2322,7 +2324,7 @@ fn web_blocks_include_attached_media_labels() {
     let answer = page.down(&record(
         2,
         Record::Message {
-            message: Box::new(user),
+            message: Box::new(user.into()),
             input: None,
             completions: Vec::new(),
         },
