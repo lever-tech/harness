@@ -224,7 +224,10 @@ pub enum Post {
         archived: bool,
         reply: Sink<Result<String>>,
     },
-    /// A deferred completion may be ready for its filesystem slot.
+    /// A filesystem job's thread is done with its slot: a deferred
+    /// completion may take it.
+    FsFreed(fs::Freed),
+    /// The time `deadline` named came.
     Tick,
     /// A client that would start another lh as the owner came, and nobody
     /// else is here. With no turn running the owner leaves for it, as on
@@ -382,6 +385,7 @@ impl<H: Host> Registry<H> {
 
         beside::sweep(&root);
 
+        let fs = fs::FsJobs::new(inbox.clone());
         let registry = Self {
             root,
             host,
@@ -396,7 +400,7 @@ impl<H: Host> Registry<H> {
             used: 0,
             asked_seq: 0,
             shutdown_at: None,
-            fs: fs::FsJobs::new(),
+            fs,
         };
         (registry, mailbox)
     }
@@ -564,6 +568,8 @@ impl<H: Host> Registry<H> {
                 archived,
                 reply,
             } => self.fork(&id, archived, reply),
+
+            Post::FsFreed(freed) => self.fs.release(freed),
 
             Post::Tick => {}
 

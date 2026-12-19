@@ -201,7 +201,8 @@ impl Stage {
         self.registry.fs_most(1);
         assert!(self.registry.deliver(Post::Tick, at(0)));
         loop {
-            let post = self.posts.recv().unwrap();
+            let post = self.posts.recv_timeout(lh_testkit::HANG);
+            let post = post.expect("the answer is never stored");
             if matches!(post, Post::CompletionStored { .. }) {
                 self.registry.fs_most(0);
                 assert!(self.registry.deliver(post, at(0)));
