@@ -115,6 +115,18 @@ struct Reading {
     limit: usize,
 }
 
+/// Where a mirror is with its session's events.
+#[derive(Clone, Copy, Debug)]
+enum Link {
+    /// Nothing follows: no event is taken until a `Head`.
+    Apart,
+    /// A subscription is asked for, and its `Head` has not come.
+    Subscribing,
+    /// Events follow the `Head` whose `next` is `head`, with at most one
+    /// backward read in flight.
+    Following { head: Seq, reading: Option<Reading> },
+}
+
 /// Result of [`Mirror::apply`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventOutcome {
@@ -171,16 +183,12 @@ pub struct Mirror {
     pub stream: Stream,
     pub question: Option<Question>,
     pub fault: Option<WireError>,
-    /// `next` of the current subscription's `Head`: none before it, or once
-    /// an event did not follow the last, until the next `Head`.
-    head: Option<Seq>,
+    link: Link,
     /// The first record of the window a loss interrupted: after the next
     /// `Head`, the window is read back at least this far again. Set only by
     /// a loss after a `Head`, so it also says there is a window to catch up.
     resume: Option<Seq>,
     bytes: WindowBytes,
-    subscribing: bool,
-    reading: Option<Reading>,
     capped: bool,
     trimmed: bool,
     oversize_at: Option<Seq>,
@@ -206,11 +214,9 @@ impl Mirror {
             stream: Stream::default(),
             question: None,
             fault: None,
-            head: None,
+            link: Link::Apart,
             resume: None,
             bytes: WindowBytes::default(),
-            subscribing: false,
-            reading: None,
             capped: false,
             trimmed: false,
             oversize_at: None,
@@ -253,12 +259,29 @@ impl Mirror {
 
     /// `next` of the current subscription's `Head`, if it is followed.
     pub fn head(&self) -> Option<Seq> {
-        self.head
+        match self.link {
+            Link::Following { head, .. } => Some(head),
+            Link::Apart | Link::Subscribing => None,
+        }
     }
 
     /// Whether a backward read is in flight.
     pub fn reading(&self) -> bool {
-        self.reading.is_some()
+        matches!(
+            self.link,
+            Link::Following {
+                reading: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// The backward read in flight, taken if it went out under `tag`.
+    fn read(&mut self, tag: u64) -> Option<Reading> {
+        match &mut self.link {
+            Link::Following { reading, .. } => reading.take_if(|reading| reading.tag == tag),
+            Link::Apart | Link::Subscribing => None,
+        }
     }
 
     pub fn capped(&self) -> bool {
@@ -359,8 +382,8 @@ impl Mirror {
     /// reaches back to where it was sent.
     pub fn replay_pending(&mut self, tag: &mut u64, generation: u64) -> Option<Up> {
         let pending = self.pending.as_ref()?;
-        if self.head.is_none() || pending.sent_in == generation || self.history.first() > pending.at
-        {
+        let apart = self.head().is_none();
+        if apart || pending.sent_in == generation || self.history.first() > pending.at {
             return None;
         }
         self.retry_prompt(tag, generation)
@@ -386,7 +409,7 @@ impl Mirror {
                 // `history.next()..next` cleanly. `glance` is already at
                 // `next`, so `catchup` is never re-applied to it. A first
                 // `Head` (none before, no loss after one) replaces.
-                let held = self.head.is_some() || self.resume.is_some();
+                let held = self.head().is_some() || self.resume.is_some();
                 let joins =
                     held && self.history.next().checked_add(catchup.len() as Seq) == Some(next);
                 if joins {
@@ -405,9 +428,10 @@ impl Mirror {
                     self.trimmed = false;
                 }
 
-                self.head = Some(next);
-                self.subscribing = false;
-                self.reading = None;
+                self.link = Link::Following {
+                    head: next,
+                    reading: None,
+                };
                 self.capped = false;
                 self.oversize_at = None;
                 self.status_ms = now_ms;
@@ -432,7 +456,7 @@ impl Mirror {
                 Some(joins)
             }
 
-            _ if self.head.is_none() => return EventOutcome::Ignored,
+            _ if self.head().is_none() => return EventOutcome::Ignored,
 
             Event::Record { seq, record } => {
                 if seq != self.history.next() {
@@ -510,7 +534,7 @@ impl Mirror {
         client: Option<&str>,
         bytes: usize,
     ) -> PageOutcome {
-        let Some(reading) = self.reading.take_if(|reading| reading.tag == tag) else {
+        let Some(reading) = self.read(tag) else {
             return PageOutcome::Unmatched;
         };
 
@@ -544,7 +568,7 @@ impl Mirror {
 
     /// Settles a failed `Up::Read` request matching `tag`.
     pub fn settle_read_failed(&mut self, tag: u64) -> bool {
-        let own = self.reading.take_if(|reading| reading.tag == tag).is_some();
+        let own = self.read(tag).is_some();
         self.capped |= own;
         own
     }
@@ -554,17 +578,22 @@ impl Mirror {
     /// says the user wants to see further back than the tree goes; without
     /// it, a window is read back only until it shows a turn.
     pub fn want(&mut self, tag: &mut u64, more: bool) -> WantStep {
-        if self.head.is_none() {
-            if self.subscribing {
-                return WantStep::Idle;
+        let head = match self.link {
+            Link::Apart => {
+                self.link = Link::Subscribing;
+                return WantStep::Send(Up::Subscribe {
+                    session: self.session.clone(),
+                    after: self.resume.map(|_| self.history.next()),
+                });
             }
-            self.subscribing = true;
-            return WantStep::Send(Up::Subscribe {
-                session: self.session.clone(),
-                after: self.resume.map(|_| self.history.next()),
-            });
-        }
-        if self.reading.is_some() || (self.capped && !more) {
+            Link::Following {
+                head,
+                reading: None,
+            } => head,
+            // One request at a time.
+            Link::Subscribing | Link::Following { .. } => return WantStep::Idle,
+        };
+        if self.capped && !more {
             return WantStep::Idle;
         }
 
@@ -591,11 +620,12 @@ impl Mirror {
         }
 
         *tag = tag.saturating_add(1);
-        self.reading = Some(Reading {
+        let reading = Some(Reading {
             tag: *tag,
             before: first,
             limit,
         });
+        self.link = Link::Following { head, reading };
 
         WantStep::Send(Up::Read {
             tag: *tag,
@@ -631,11 +661,10 @@ impl Mirror {
     /// After a gap `Done`/`Failed` still settle it, and the `Head` that
     /// follows decides its uncertainty again.
     pub fn lose(&mut self) {
-        if self.head.take().is_some() {
+        if self.head().is_some() {
             self.resume = Some(self.history.first());
         }
-        self.subscribing = false;
-        self.reading = None;
+        self.link = Link::Apart;
         self.status = None;
         self.runtime = Runtime::default();
         self.stream = Stream::default();
