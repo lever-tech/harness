@@ -238,6 +238,18 @@ impl Machine {
         !self.pending_settings.empty()
     }
 
+    /// The model the session runs on, by the name the configuration gives
+    /// it, once what it has taken is in force: none is its profile's own.
+    /// A change it refused was never taken, and says nothing here.
+    pub fn model(&self) -> Option<&str> {
+        let model = match &self.pending_settings.change.model {
+            Some(model) => Some(model.as_str()),
+            None => (self.state.settings()).and_then(|settings| settings.model.as_deref()),
+        };
+
+        model.filter(|model| !model.is_empty())
+    }
+
     /// The shells in force, taking any validated deferred shell change into
     /// account so a follow-up shell launch resolves against it.
     pub fn effective_shells(&self) -> &[Shell] {

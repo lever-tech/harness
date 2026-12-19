@@ -870,6 +870,57 @@ fn a_profile_switch_keeps_the_chosen_model() {
     assert_eq!(body(&requests[2])["model"], "override-model");
 }
 
+/// A model chosen while a request is out waits for the next step, and is
+/// the session's already: a profile switched to before that step is read for
+/// it, not for the model still in force.
+#[test]
+fn a_profile_switch_keeps_a_model_still_waiting_to_be_in_force() {
+    let root = tempdir();
+    let (go, held) = mpsc::channel::<()>();
+    let replies = [says("one"), says("two")];
+    let peer = Peer::serve(replies.len(), move |n, stream| {
+        if n == 0 {
+            held.recv_timeout(lh_testkit::HANG).unwrap();
+        }
+        let _ = stream.write_all(&replies[n]);
+    });
+    let config = keeps_config(
+        root.path(),
+        &peer.url,
+        json!({"other": prof("base-model", &peer.url, json!({}))}),
+    );
+
+    let options = Options {
+        auto: true,
+        ..Options::default()
+    };
+    let running = Running::with_options(root.path(), &config, options);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "first"), Ok(()));
+
+    let model = SettingsChange {
+        model: Some("override".into()),
+        ..SettingsChange::default()
+    };
+    assert_eq!(running.change(2, model), Ok(()));
+    let profile = SettingsChange {
+        profile: Some("other".into()),
+        ..SettingsChange::default()
+    };
+    assert_eq!(running.change(3, profile), Ok(()));
+
+    go.send(()).unwrap();
+    wait_completed(&events);
+    assert_eq!(running.submit_prompt(4, "second"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(body(&requests[0])["model"], "base-model");
+    assert_eq!(body(&requests[1])["model"], "override-model");
+}
+
 /// An empty model name resets the session to its profile's own model.
 #[test]
 fn an_empty_model_resets_a_session_to_its_profile() {

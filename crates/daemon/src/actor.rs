@@ -94,9 +94,8 @@ pub trait Workers {
     }
 
     /// The session is to go on as `profile`, or as the default with none
-    /// named, on the model `model` names: a name is the model of this file
-    /// that it runs on, the empty name is the profile's own again, and none
-    /// is the one in force. What the profile asks of it as the configuration
+    /// named, on the model `model` names, by its name in this file: none is
+    /// the profile's own. What the profile asks of it as the configuration
     /// is now, and its shells, each running where the session's shell of that
     /// name does, else where its own launcher says. What was read for it is
     /// kept until `adopt` says whether the session took it. Workers that know
@@ -107,9 +106,9 @@ pub trait Workers {
 
     /// Reloads the session's current profile if any loaded configuration file
     /// changed on disk and the session's effective configuration actually
-    /// changed. Returns `Ok(None)` when nothing changed or the session is a
-    /// child session.
-    fn refresh(&mut self, _state: &State) -> Result<Option<Remade>> {
+    /// changed, read for the model `model` names as `remake` reads it. Returns
+    /// `Ok(None)` when nothing changed or the session is a child session.
+    fn refresh(&mut self, _model: Option<&str>, _state: &State) -> Result<Option<Remade>> {
         Ok(None)
     }
 
@@ -1182,7 +1181,8 @@ impl<W: Workers> Actor<W> {
             return Ok(());
         }
 
-        let remade = match self.workers.refresh(self.machine.state()) {
+        let model = self.machine.model();
+        let remade = match self.workers.refresh(model, self.machine.state()) {
             Ok(Some(remade)) => remade,
             Ok(None) => return Ok(()),
             Err(error) => {
@@ -1368,10 +1368,14 @@ impl<W: Workers> Actor<W> {
         }
 
         if change.profile.is_some() || change.model.is_some() {
-            // A change that names no model keeps the one the session has:
-            // a profile switch does not reset a chosen model. Only an empty
-            // name (`Some("")`) returns the session to its profile's model.
-            let model = change.model.as_deref();
+            // A change that names no model keeps the one the session has,
+            // in force or waiting to be: a profile switch does not reset a
+            // chosen model. Only an empty name returns the session to its
+            // profile's own.
+            let model = match change.model.as_deref() {
+                Some(named) => Some(named).filter(|named| !named.is_empty()),
+                None => self.machine.model(),
+            };
             // No profile named is the one the session is of now.
             let profile = change
                 .profile

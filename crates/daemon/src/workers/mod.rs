@@ -75,11 +75,6 @@ struct Registry {
 
 struct Settings {
     config: Config,
-    /// The name `config` was read for a model by, where the person chose one
-    /// over the profile's own. It is these settings', so a change the machine
-    /// refuses takes its name with it, and a file that changed is read again
-    /// for the model the session has.
-    model: Option<String>,
     directory: PathBuf,
     /// What the session's requests are named by to a provider's cache.
     key: String,
@@ -154,22 +149,12 @@ fn spawn_job<K: Clone + Send + 'static>(
 impl Host {
     /// Binds effects to immutable resolved configuration, a session
     /// directory, and the record the session's log begins with.
-    ///
-    /// `model` is the name `config` was read for a model by, if the person
-    /// chose one over the profile's own.
-    pub fn new(
-        config: Config,
-        model: Option<String>,
-        directory: &Path,
-        born: &Record,
-        clock: Clock,
-    ) -> Self {
+    pub fn new(config: Config, directory: &Path, born: &Record, clock: Clock) -> Self {
         let files = config.loaded_files().clone();
         let servers = Arc::new(Servers::configured(clock.clone(), &config));
         Self {
             settings: Arc::new(Settings {
                 config,
-                model,
                 directory: directory.into(),
                 key: request::key(born),
                 servers,
@@ -232,13 +217,7 @@ impl Host {
         })
     }
 
-    /// The settings a change is read against: those the machine took last,
-    /// in force or waiting to be.
-    fn latest(&self) -> &Settings {
-        self.pending.as_ref().unwrap_or(&self.settings)
-    }
-
-    fn stage(&mut self, config: Config, model: Option<String>) {
+    fn stage(&mut self, config: Config) {
         let old = &self.settings;
         // Reuse live MCP servers and HTTP client whenever server definitions
         // and transport settings are unchanged.
@@ -252,7 +231,6 @@ impl Host {
         };
         self.remade = Some(Arc::new(Settings {
             config,
-            model,
             directory: old.directory.clone(),
             key: old.key.clone(),
             clock: old.clock.clone(),
@@ -436,9 +414,8 @@ impl Workers for Host {
     }
 
     /// Reads the configuration again, for `profile` and the model `model`
-    /// names. What the person set for the whole tree stays. A name is the
-    /// model the session runs on from now on, the empty name is the
-    /// profile's own again, and none is the one in force.
+    /// names: none is the profile's own. What the person set for the whole
+    /// tree stays.
     fn remake(&mut self, profile: &str, model: Option<&str>, state: &State) -> Result<Remade> {
         // An agent is carved out of the session that started it, which
         // alone says what profile it is of.
@@ -447,18 +424,13 @@ impl Workers for Host {
             return Err(Error::new("NotARootSession").with(Fact::Reason(why.into())));
         }
 
-        let model = match model {
-            Some(model) => Some(model).filter(|model| !model.is_empty()),
-            None => self.latest().model.as_deref(),
-        }
-        .map(str::to_owned);
         let profile = Some(profile).filter(|profile| !profile.is_empty());
         let path = &self.settings.config.path;
-        let mut config = Config::load(path, profile, model.as_deref())?;
+        let mut config = Config::load(path, profile, model)?;
         config.auto = self.settings.config.auto;
 
         let remade = self.resolve(&config, state)?;
-        self.stage(config, model);
+        self.stage(config);
 
         Ok(remade)
     }
@@ -471,7 +443,7 @@ impl Workers for Host {
     /// As with `remake` and session resume, shells the session already has
     /// keep their resolved launch target/cwd (`lh_host::config::shells`), while
     /// added or removed shells take effect immediately.
-    fn refresh(&mut self, state: &State) -> Result<Option<Remade>> {
+    fn refresh(&mut self, model: Option<&str>, state: &State) -> Result<Option<Remade>> {
         if self.is_child() || !self.files.changed() {
             return Ok(None);
         }
@@ -482,8 +454,7 @@ impl Workers for Host {
             .map(|settings| settings.profile.as_str())
             .filter(|profile| !profile.is_empty());
 
-        let model = self.latest().model.clone();
-        let mut config = Config::load(&old.config.path, profile, model.as_deref())?;
+        let mut config = Config::load(&old.config.path, profile, model)?;
         config.auto = old.config.auto;
 
         // Preserve `--effort`, `/effort <level>`, and `/effort off` overrides
@@ -528,7 +499,7 @@ impl Workers for Host {
             return Ok(None);
         }
 
-        self.stage(config, model);
+        self.stage(config);
         Ok(Some(remade))
     }
 

@@ -232,7 +232,6 @@ mod tests {
         Settings {
             servers: std::sync::Arc::new(Servers::configured(clock.clone(), &config)),
             config,
-            model: None,
             clock,
             directory: path.into(),
             key: String::new(),

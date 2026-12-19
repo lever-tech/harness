@@ -1648,3 +1648,60 @@ fn the_runtime_names_the_shells_a_target_moves_as_the_profile_now_is() {
         Some(vec!["shell".to_owned()])
     );
 }
+
+/// The one place that says which model a session runs on once what it took
+/// is in force: the host reads a profile or a changed file for that model,
+/// and keeps no copy of its own.
+#[test]
+fn the_model_a_session_took_is_the_one_in_force_or_the_one_waiting() {
+    let on = |session: &Session, model: &str| {
+        let mut frame = session.machine.state().frame().unwrap().clone();
+        frame.model = format!("{model}-id");
+
+        SettingsChange {
+            model: Some(model.into()),
+            frame: Some(frame),
+            config: Some(auto()),
+            ..SettingsChange::default()
+        }
+    };
+
+    // None chosen is the profile's own.
+    let mut session = Session::new(auto());
+    assert_eq!(session.machine.model(), None);
+
+    // Taken while idle, it is in force.
+    let fast = on(&session, "fast");
+    change(&mut session, fast);
+    assert!(!session.machine.settings_pending());
+    assert_eq!(session.machine.model(), Some("fast"));
+
+    // Taken while a request is out, it waits, and is the one already.
+    session.prompt("busy");
+    let deep = on(&session, "deep");
+    change(&mut session, deep);
+    assert!(session.machine.settings_pending());
+    assert_eq!(settings(&session).model.as_deref(), Some("fast"));
+    assert_eq!(session.machine.model(), Some("deep"));
+
+    // A change that names none leaves it, and one refused says nothing.
+    change(&mut session, effort(Some(Effort::High)));
+    assert_eq!(session.machine.model(), Some("deep"));
+    let unread = SettingsChange {
+        model: Some("nowhere".into()),
+        ..SettingsChange::default()
+    };
+    assert!(!session.has(|effect| matches!(effect, Effect::Refused(_))));
+    change(&mut session, unread);
+    assert!(session.has(|effect| matches!(effect, Effect::Refused(_))));
+    assert_eq!(session.machine.model(), Some("deep"));
+
+    // The empty name is the profile's own again, waiting or in force.
+    let own = on(&session, "");
+    change(&mut session, own);
+    assert_eq!(session.machine.model(), None);
+    session.reply(answer("done"));
+    assert!(session.machine.is_idle());
+    assert_eq!(settings(&session).model, None);
+    assert_eq!(session.machine.model(), None);
+}

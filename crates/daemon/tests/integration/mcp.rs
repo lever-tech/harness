@@ -87,7 +87,7 @@ impl Fixture {
         config.variables = Arc::new(Variables::new(variables));
         let clock = Clock::test(shared_clock.then_some(clock_path));
         let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
-        let workers = Host::new(config, None, root.path(), &opening[0], clock);
+        let workers = Host::new(config, root.path(), &opening[0], clock);
         let dir = Directory::open(root.path()).unwrap();
         let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers, now(0)).unwrap();
         Self {
@@ -483,7 +483,7 @@ fn failing_stdio_server_is_not_spawned_twice_on_tool_call() {
     let config = Config::load(&path, None, None).unwrap();
     let clock = Clock::test(None);
     let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
-    let workers = Host::new(config, None, root.path(), &opening[0], clock);
+    let workers = Host::new(config, root.path(), &opening[0], clock);
     let dir = Directory::open(root.path()).unwrap();
     let (mut actor, mailbox) = Actor::create(&dir, &opening, machine, workers, now(0)).unwrap();
 
@@ -557,7 +557,7 @@ fn stdio_server_rejecting_initialize_with_jsonrpc_error_is_not_spawned_twice() {
     let config = Config::load(&path, None, None).unwrap();
     let clock = Clock::test(None);
     let (opening, machine) = open::configured(&config, super::common::here(), "root", &clock);
-    let workers = Host::new(config, None, root.path(), &opening[0], clock);
+    let workers = Host::new(config, root.path(), &opening[0], clock);
     let dir = Directory::open(root.path()).unwrap();
     let (mut actor, mailbox) = Actor::create(&dir, &opening, machine, workers, now(0)).unwrap();
 
