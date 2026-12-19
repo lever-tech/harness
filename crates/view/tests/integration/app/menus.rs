@@ -6,6 +6,7 @@ use super::{
     *,
 };
 use lh_core::time::Wall;
+use lh_core::tool::Builtin;
 
 fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
     vec![Intent::Send(Up::Set {
@@ -976,7 +977,7 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
             profile: None,
             shell: None,
             switch: Some(Box::new(lh_core::record::Switch {
-                tool: "mcp".into(),
+                tool: Builtin::Mcp,
                 name: name.into(),
                 on,
             })),
@@ -1719,12 +1720,12 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
         shells: Some(vec![new_shell, same_shell]),
         switches: vec![
             Switch {
-                tool: "mcp".into(),
+                tool: Builtin::Mcp,
                 name: "docs".into(),
                 on: false,
             },
             Switch {
-                tool: "mcp".into(),
+                tool: Builtin::Mcp,
                 name: "db".into(),
                 on: true,
             },
@@ -1843,7 +1844,7 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
     assert_eq!(
         *switch,
         Switch {
-            tool: "mcp".into(),
+            tool: Builtin::Mcp,
             name: "docs".into(),
             on: true,
         },
@@ -2239,7 +2240,7 @@ fn border_shows_settings_pending_for_unshown_staged_changes() {
                 pending_settings: true,
                 pending: PendingGlance {
                     switches: vec![Switch {
-                        tool: "mcp".into(),
+                        tool: Builtin::Mcp,
                         name: "docs".into(),
                         on: false,
                     }],
@@ -2265,7 +2266,7 @@ fn border_shows_settings_pending_for_unshown_staged_changes() {
                 pending_settings: true,
                 pending: PendingGlance {
                     switches: vec![Switch {
-                        tool: "mcp".into(),
+                        tool: Builtin::Mcp,
                         name: "docs".into(),
                         on: true,
                     }],

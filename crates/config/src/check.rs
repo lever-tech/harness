@@ -6,6 +6,7 @@ use crate::{
     tree::{At, Found, Tree, scalar},
 };
 use lh_core::error::{Error, Result};
+use lh_core::tool::Builtin;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -359,7 +360,8 @@ fn check_policy_tools(
         if !group.complete || group.shells.contains(group.tool) {
             continue;
         }
-        let available = ["mcp", "agent"]
+        let available = Builtin::ALL
+            .map(Builtin::name)
             .into_iter()
             .chain(group.shells.iter().copied())
             .collect::<Vec<_>>()

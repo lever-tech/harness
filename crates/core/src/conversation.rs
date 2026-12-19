@@ -6,6 +6,7 @@ use crate::{
     media::{self, Kind, Media},
     model::Wire,
     text,
+    tool::Builtin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -170,6 +171,10 @@ impl Call {
             },
         }
     }
+    /// The tool it calls, when that is none of a profile's shells.
+    pub fn builtin(&self) -> Option<Builtin> {
+        Builtin::named(&self.function.name)
+    }
     /// A call any provider takes back: an ID, a plain name, and arguments
     /// that are a JSON object (`repair` makes them so). It may still be
     /// unable to run; `arguments` says why.
@@ -191,10 +196,10 @@ impl Call {
     /// frame's to say (`Frame::unknown`). `view` is a shell argument only
     /// where the model was offered it.
     pub fn tool(&self, view: bool) -> std::result::Result<Tool, String> {
-        match self.function.name.as_str() {
-            "mcp" => self.mcp().map(Tool::Mcp),
-            "agent" => self.agent().map(Tool::Agent),
-            _ => self.arguments(view).map(Tool::Shell),
+        match self.builtin() {
+            Some(Builtin::Mcp) => self.mcp().map(Tool::Mcp),
+            Some(Builtin::Agent) => self.agent().map(Tool::Agent),
+            None => self.arguments(view).map(Tool::Shell),
         }
     }
     /// The shell arguments, or why the call cannot run, in words for the
@@ -601,9 +606,9 @@ pub fn child_named(name: &str) -> bool {
     server_named(name)
 }
 /// A shell's name, which is its tool's: 1 to 64 of A-Z a-z 0-9 _ -, and
-/// neither of the two tools lh has under any profile.
+/// none of the tools lh has under any profile.
 pub fn shell_named(name: &str) -> bool {
-    server_named(name) && !["mcp", "agent"].contains(&name)
+    server_named(name) && Builtin::named(name).is_none()
 }
 /// An MCP server's name in the config: 1 to 64 of A-Z a-z 0-9 _ -.
 pub fn server_named(name: &str) -> bool {

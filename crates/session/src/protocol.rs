@@ -12,6 +12,7 @@ use crate::{
     roster::{Brief, Ended},
 };
 use lh_core::time::Wall;
+use lh_core::tool::Builtin;
 use lh_core::{
     argv::Shell,
     conversation::{Message, Role},
@@ -961,11 +962,11 @@ impl Glance {
             }
 
             Record::Grant(grant) => {
-                for tool in ["mcp", "agent"] {
-                    let held = grant.held(tool).unwrap_or_default();
+                for tool in Builtin::ALL {
+                    let held = grant.held(tool);
                     let held = held.into_iter().map(str::to_owned).collect();
 
-                    self.held.insert(tool.to_owned(), held);
+                    self.held.insert(tool.name().to_owned(), held);
                 }
             }
 

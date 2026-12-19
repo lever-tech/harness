@@ -2,6 +2,7 @@
 //! steps of `call.rs` need. Nothing here reads a file or runs anything.
 use super::{AgentCall, Machine, McpCall, ToolRequest};
 use crate::record::Record;
+use lh_core::tool::Builtin;
 use lh_core::{
     argv::InputMode,
     conversation::{AgentAction, Call, McpAsk, McpInput, Tool, agent_text, mcp_line},
@@ -100,13 +101,13 @@ impl ToolRequest {
                 let args = &call.arguments;
                 let text = mcp_line(&args.server, args.tool(), None, args.from());
 
-                Some(("mcp", text))
+                Some((Builtin::Mcp.name(), text))
             }
             Self::Agent(call) => match &call.arguments.action {
                 AgentAction::Send { profile, .. } => {
                     let profile = profile.clone().expect("a planned send has a profile");
 
-                    Some(("agent", profile))
+                    Some((Builtin::Agent.name(), profile))
                 }
                 AgentAction::Stop { .. } => None,
             },
@@ -286,8 +287,8 @@ impl Machine {
                 let server = &arguments.server;
 
                 // One the person turned off is as one the grant lacks.
-                if self.state.off("mcp", server) || !grant.shows(server, None) {
-                    let servers = self.state.has("mcp").unwrap_or_default();
+                if self.state.off(Builtin::Mcp, server) || !grant.shows(server, None) {
+                    let servers = self.state.has(Builtin::Mcp).unwrap_or_default();
                     let servers = match servers.as_slice() {
                         [] => "none is available now".into(),
                         names => format!("the servers are {}", names.join(", ")),
@@ -310,17 +311,17 @@ impl Machine {
                 match &mut arguments.action {
                     AgentAction::Send { name, profile, .. } => {
                         let known = self.state.child(name);
-                        let profiles = self.state.has("agent").unwrap_or_default();
+                        let profiles = self.state.has(Builtin::Agent).unwrap_or_default();
                         let sole = match profiles.as_slice() {
                             [only] => Some(*only),
                             _ => None,
                         };
                         let resolved = Self::child_profile(name, profile.as_deref(), known, sole)?;
 
-                        let off = self.state.off("agent", &resolved);
+                        let off = self.state.off(Builtin::Agent, &resolved);
 
                         if off || !self.grant().starts(&resolved) {
-                            let profiles = self.state.has("agent").unwrap_or_default();
+                            let profiles = self.state.has(Builtin::Agent).unwrap_or_default();
 
                             return Err(unstartable(&resolved, &profiles));
                         }

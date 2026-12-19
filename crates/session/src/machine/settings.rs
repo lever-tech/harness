@@ -147,11 +147,7 @@ impl PendingSettings {
     }
 
     pub(super) fn prune_switches(&mut self, grant: &Grant) {
-        let held = |switch: &Switch| {
-            grant
-                .held(&switch.tool)
-                .is_some_and(|held| held.contains(&switch.name.as_str()))
-        };
+        let held = |switch: &Switch| grant.held(switch.tool).contains(&switch.name.as_str());
 
         self.switches.retain(held);
 
@@ -357,7 +353,7 @@ impl Machine {
             .map(|config| &config.grant)
             .unwrap_or_else(|| self.grant().as_ref());
         for Switch { tool, name, .. } in pending.all_switches() {
-            let held = grant.held(tool).unwrap_or_default();
+            let held = grant.held(*tool);
 
             if !held.contains(&name.as_str()) {
                 let held = Fact::Detail("held", held.join(", "));

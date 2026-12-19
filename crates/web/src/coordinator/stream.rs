@@ -11,6 +11,7 @@ use crate::{
     blocks::name,
     state::{ConflictOut, DraftOut, Returned},
 };
+use lh_core::tool::Builtin;
 use lh_session::{
     client::{EventOutcome, PageOutcome, WantStep},
     protocol::{Down, Event, Loadable, Up},
@@ -117,7 +118,7 @@ impl Coordinator {
                 if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
                     // The profile's own is the first choice: the empty name
                     // takes the model away.
-                    let agent = command.action == lh_view::command::Action::Switch("agent");
+                    let agent = command.action == lh_view::command::Action::Switch(Builtin::Agent);
                     let own = (
                         "profile's own".to_owned(),
                         if agent {

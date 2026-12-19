@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use super::{CHOICES_MOST, Connection, Coordinator, notice::Severity};
 use crate::state::Ask;
+use lh_core::tool::Builtin;
 use lh_core::{
     conversation::PROMPT_LIMIT,
     model::Effort,
@@ -347,7 +348,7 @@ impl Coordinator {
                 self.tell(GOING_BACK);
             }
 
-            (Action::Switch("agent"), None) => {
+            (Action::Switch(Builtin::Agent), None) => {
                 let (model, effort, max) = {
                     let runtime = &self.current_mirror().runtime;
                     (
@@ -370,15 +371,15 @@ impl Coordinator {
                     (format!("max · {max}"), "max".to_owned()),
                 ];
                 let mirror = self.current_mirror();
-                if let Some(held) = glance.held.get("agent") {
+                if let Some(held) = glance.held.get(Builtin::Agent.name()) {
                     for name in held {
-                        let (_, now) = lh_view::switch_state(mirror, "agent", name);
+                        let (_, now) = lh_view::switch_state(mirror, Builtin::Agent, name);
                         choices.push((format!("{name} · {now}"), format!("toggle {name}")));
                     }
                 }
                 self.ask(command, None, choices);
             }
-            (Action::Switch("agent"), Some(arg)) => {
+            (Action::Switch(Builtin::Agent), Some(arg)) => {
                 if arg == "model" {
                     self.asking = self.models().map(|tag| (tag, command));
                 } else if arg == "effort" {
@@ -470,7 +471,7 @@ impl Coordinator {
                         self.set(session, change);
                     }
                 } else if let Some(name) = arg.strip_prefix("toggle ") {
-                    self.toggle_switch(session, "agent", name.to_owned());
+                    self.toggle_switch(session, Builtin::Agent, name.to_owned());
                 } else if let Ok(max) = arg.trim().parse::<u32>()
                     && (1..=AGENT_MAX_LIMIT).contains(&max)
                 {
@@ -495,7 +496,7 @@ impl Coordinator {
                 let mirror = self.current_mirror();
                 let held = glance
                     .held
-                    .get(tool)
+                    .get(tool.name())
                     .into_iter()
                     .flatten()
                     .map(|name| {
@@ -769,10 +770,10 @@ impl Coordinator {
     }
 
     /// Turns `name` of `tool` the other way for `session`.
-    fn toggle_switch(&mut self, session: String, tool: &str, name: String) {
+    fn toggle_switch(&mut self, session: String, tool: Builtin, name: String) {
         let (effective_on, _) = lh_view::switch_state(self.current_mirror(), tool, &name);
         let switch = Switch {
-            tool: tool.into(),
+            tool,
             name,
             on: !effective_on,
         };

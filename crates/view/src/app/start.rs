@@ -2,6 +2,7 @@
 //! name and version, shells, and MCP servers. It sits at the top of the
 //! scrollable history and stays there as the conversation grows.
 use super::App;
+use lh_core::tool::Builtin;
 use lh_front::{
     Line,
     line::{Span, Style},
@@ -144,17 +145,14 @@ fn shells(glance: &Glance, width: usize) -> String {
 /// `width` with `[N more]` when servers overflow, and says `no mcp` where it
 /// holds none.
 fn mcp(glance: &Glance, width: usize) -> String {
-    let held = glance
-        .held
-        .get("mcp")
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    const MCP: &str = Builtin::Mcp.name();
+    let held = glance.held.get(MCP).map(Vec::as_slice).unwrap_or_default();
 
     if held.is_empty() {
         return "no mcp".into();
     }
 
-    let is_off = |name: &&String| glance.off.get("mcp").is_some_and(|off| off.contains(*name));
+    let is_off = |name: &&String| glance.off.get(MCP).is_some_and(|off| off.contains(*name));
     let (off, on): (Vec<_>, Vec<_>) = held.iter().partition(is_off);
 
     if off.is_empty() {

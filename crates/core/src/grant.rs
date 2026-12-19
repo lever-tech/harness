@@ -16,6 +16,7 @@ use crate::{
     policy::{Action, Policy, Verdict},
     record::WHY_LIMIT,
     text,
+    tool::Builtin,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,11 +211,10 @@ impl Grant {
 
     /// What the grant holds of the tool `tool` that a conversation may be
     /// without: the servers of `mcp`, the profiles of `agent`.
-    pub fn held(&self, tool: &str) -> Option<Vec<&str>> {
+    pub fn held(&self, tool: Builtin) -> Vec<&str> {
         match tool {
-            "mcp" => Some(self.servers()),
-            "agent" => Some(self.profiles()),
-            _ => None,
+            Builtin::Mcp => self.servers(),
+            Builtin::Agent => self.profiles(),
         }
     }
 

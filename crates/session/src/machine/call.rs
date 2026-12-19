@@ -12,6 +12,7 @@ use crate::{
     fold::Meaning,
     record::{Outcome, Record},
 };
+use lh_core::tool::Builtin;
 use lh_core::{
     conversation::{
         Call, End, PROMPT_LIMIT, Role, SPAWN_FAILED, Skip, ToolMessage, ToolResult, listed, mounted,
@@ -111,7 +112,8 @@ impl Calls {
     /// Agents own the phase once no other tool's call is left.
     fn phase(&self) -> Phase {
         let remaining = &self.calls[self.next..];
-        let other = remaining.iter().any(|call| call.function.name != "agent");
+        let other = |call: &Call| call.builtin() != Some(Builtin::Agent);
+        let other = remaining.iter().any(other);
 
         match other {
             true => Phase::Tool,

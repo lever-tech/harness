@@ -8,7 +8,7 @@
 //! edit or a rewind that drops a note leaves it to be said again.
 use super::State;
 use crate::record::Source;
-use lh_core::{argv::Shell, conversation::told};
+use lh_core::{argv::Shell, conversation::told, tool::Builtin};
 use std::collections::BTreeMap;
 
 /// What a note says of the shell `shell`: how it shows itself, and the
@@ -32,15 +32,15 @@ impl State {
     /// What the conversation has of the tool `tool`, `mcp` or `agent`: the
     /// servers or the profiles its grant holds, but for those the person
     /// turned off.
-    pub fn has(&self, tool: &str) -> Option<Vec<&str>> {
-        let held = self.grant.as_ref()?.held(tool)?;
+    pub fn has(&self, tool: Builtin) -> Option<Vec<&str>> {
+        let held = self.grant.as_ref()?.held(tool);
         let on = |name: &&str| !self.off(tool, name);
 
         Some(held.into_iter().filter(on).collect())
     }
 
     /// Whether the person turned `name` of `tool` off for this conversation.
-    pub fn off(&self, tool: &str, name: &str) -> bool {
+    pub fn off(&self, tool: Builtin, name: &str) -> bool {
         let settings = self.settings.as_ref();
 
         settings.is_some_and(|settings| settings.off(tool, name))
@@ -61,10 +61,12 @@ impl State {
         let mut facts = Vec::new();
 
         for name in names {
-            let now = match name {
-                "mcp" => self.has(name).map(listed),
-                "agent" => self.has(name).map(|names| self.agents_listed(names)),
-                shell => self.shell(shell).map(shown),
+            let now = match Builtin::named(name) {
+                Some(tool @ Builtin::Mcp) => self.has(tool).map(listed),
+                Some(tool @ Builtin::Agent) => {
+                    self.has(tool).map(|names| self.agents_listed(names))
+                }
+                None => self.shell(name).map(shown),
             };
 
             facts.extend(now.map(|now| (name, now)));

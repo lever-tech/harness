@@ -1,4 +1,5 @@
 //! Keys reach commands through the one table.
+use lh_core::tool::Builtin;
 use lh_front::keys::{Code, Key};
 use lh_view::{
     command::{Action, COMMANDS, Focus, Scroll, Way},
@@ -228,8 +229,8 @@ fn a_two_key_row_runs_on_the_letter_that_completes_it() {
         ('b', Action::Archive { listed: false }),
         ('d', Action::Delete { listed: false }),
         ('o', Action::Shell),
-        ('m', Action::Switch("mcp")),
-        ('a', Action::Switch("agent")),
+        ('m', Action::Switch(Builtin::Mcp)),
+        ('a', Action::Switch(Builtin::Agent)),
         ('k', Action::Warm),
         ('w', Action::Withdraw),
         ('l', Action::Attach),

@@ -460,9 +460,9 @@ fn an_mcp_call_lists_describes_or_calls() {
     assert_eq!(parameters["properties"]["arguments"]["type"], "object");
     // Once a conversation called it, it stays declared.
     let mut reply = Assistant::text(String::new());
-    assert!(!used(&[reply.clone().into()], "mcp"));
+    assert!(!used(&[reply.clone().into()], Builtin::Mcp));
     reply.tool_calls.push(call("mcp", "{}"));
-    assert!(used(&[reply.into()], "mcp"));
+    assert!(used(&[reply.into()], Builtin::Mcp));
 }
 
 #[test]

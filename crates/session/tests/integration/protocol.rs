@@ -1,6 +1,7 @@
 //! What goes over a connection reads back as it was sent, in a form that
 //! is written down here so that it does not change by accident.
 use lh_core::time::Wall;
+use lh_core::tool::Builtin;
 use lh_core::{
     model::Effort,
     policy::Approval,
@@ -168,7 +169,7 @@ fn every_message_up_reads_back_as_it_was() {
             profile: None,
             shell: None,
             switch: Some(Box::new(Switch {
-                tool: "mcp".into(),
+                tool: Builtin::Mcp,
                 name: "github".into(),
                 on: false,
             })),
@@ -970,7 +971,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
             env: BTreeMap::new(),
         }]),
         switches: vec![Switch {
-            tool: "mcp".into(),
+            tool: Builtin::Mcp,
             name: "jira".into(),
             on: false,
         }],

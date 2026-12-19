@@ -12,6 +12,7 @@ use crate::{
     page::{self, lines::live::Live},
 };
 use lh_core::policy::Approval;
+use lh_core::tool::Builtin;
 use lh_front::keys::{Code, Key};
 use lh_session::{history::Kind, protocol::Up};
 
@@ -388,8 +389,10 @@ impl App {
                 }
                 None => self.tell("there is no prompt to go back to yet".into()),
             },
-            Action::Switch("mcp") => self.tell("this session has no MCP server".into()),
-            Action::Switch(_) => self.tell("this session has no profile for agents".into()),
+            Action::Switch(Builtin::Mcp) => self.tell("this session has no MCP server".into()),
+            Action::Switch(Builtin::Agent) => {
+                self.tell("this session has no profile for agents".into())
+            }
             Action::Explain => {}
             Action::Compact
             | Action::Name

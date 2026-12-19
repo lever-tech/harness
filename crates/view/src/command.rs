@@ -79,7 +79,7 @@ pub enum Action {
     Shell,
     /// Turn off for this conversation, or on again, one thing its grant
     /// holds of this tool: `mcp` or `agent`.
-    Switch(&'static str),
+    Switch(Builtin),
     /// Paste an image, file, or text from the local clipboard.
     Paste,
     /// Attach a local file from the client machine to the prompt.
@@ -212,6 +212,7 @@ const fn key(
 }
 
 use Focus::{Composer as C, Menu as M, Question as Q};
+use lh_core::tool::Builtin;
 
 pub static COMMANDS: &[Command] = &[
     // The session.
@@ -311,14 +312,14 @@ pub static COMMANDS: &[Command] = &[
     named(
         "mcp",
         "turn an MCP server off for this conversation, or on again",
-        Action::Switch("mcp"),
+        Action::Switch(Builtin::Mcp),
         Argument::Held,
         &[(C, "alt+g m")],
     ),
     named(
         "agent",
         "change sub-agents: model, effort, max running, or turn a profile off",
-        Action::Switch("agent"),
+        Action::Switch(Builtin::Agent),
         Argument::Held,
         &[(C, "alt+g a")],
     ),

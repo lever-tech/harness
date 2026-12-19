@@ -33,6 +33,7 @@ mod limits;
 pub use limits::{Plan, limits, next_reset};
 
 use lh_core::time::Wall;
+use lh_core::tool::Builtin;
 use lh_core::{
     argv::{InputMode, Shell},
     conversation::Message,
@@ -350,11 +351,11 @@ pub fn effective_shells(mirror: &Mirror) -> &[Shell] {
 
 /// Effective on/off state and display label (`"on"`, `"off"`, `"on (next)"`,
 /// `"off (next)"`) for a switch, accounting for staged mid-turn changes.
-pub fn switch_state(mirror: &Mirror, tool: &str, name: &str) -> (bool, &'static str) {
+pub fn switch_state(mirror: &Mirror, tool: Builtin, name: &str) -> (bool, &'static str) {
     let committed_on = !mirror
         .glance
         .off
-        .get(tool)
+        .get(tool.name())
         .is_some_and(|off| off.contains(name));
     let staged = mirror
         .runtime
@@ -401,9 +402,9 @@ pub fn has_unshown_pending_settings(
     let switches_staged = pending.switches.iter().any(|sw| {
         let committed_on = !glance
             .off
-            .get(&sw.tool)
+            .get(sw.tool.name())
             .is_some_and(|off| off.contains(&sw.name));
-        let (effective_on, _) = switch_state(mirror, &sw.tool, &sw.name);
+        let (effective_on, _) = switch_state(mirror, sw.tool, &sw.name);
         effective_on != committed_on
     });
     let shells_staged = pending

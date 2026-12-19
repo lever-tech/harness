@@ -1,6 +1,7 @@
 //! Settings transitions use values, including the crash prefixes.
 use super::common::*;
 use lh_core::time::Wall;
+use lh_core::tool::Builtin;
 use lh_core::{
     argv::{Argv, InputMode, LAUNCHER_LIMIT, Shell},
     conversation::{Assistant, Call, PROMPT_LIMIT, Role},
@@ -1086,9 +1087,9 @@ fn a_context_a_checkpoint_begins_says_what_the_messages_it_keeps_do_not() {
     assert!(note.contains("`bash -c` until now"), "{note}");
 }
 
-fn switched(tool: &str, name: &str, on: bool) -> SettingsChange {
+fn switched(tool: Builtin, name: &str, on: bool) -> SettingsChange {
     let switch = Switch {
-        tool: tool.into(),
+        tool,
         name: name.into(),
         on,
     };
@@ -1115,8 +1116,11 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
     let records = session.log.len();
 
     // Only what the grant holds is there to turn off, and of these two
-    // tools alone: nothing is written of anything else.
-    for (tool, name) in [("mcp", "nosuch"), ("agent", "jira"), ("shell", "shell")] {
+    // tools alone: a switch of anything else is none, and nothing is
+    // written of it.
+    let shell = r#"{"tool":"shell","name":"shell","on":false}"#;
+    assert!(serde_json::from_str::<Switch>(shell).is_err());
+    for (tool, name) in [(Builtin::Mcp, "nosuch"), (Builtin::Agent, "jira")] {
         change(&mut session, switched(tool, name, false));
         refused(&mut session, "NotHeld");
     }
@@ -1124,9 +1128,9 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
 
     // Turned off before anything was said, a thing was never there: the
     // conversation begins with what is left, and says nothing of the rest.
-    change(&mut session, switched("mcp", "slack", false));
-    change(&mut session, switched("agent", "ops", false));
-    change(&mut session, switched("agent", "ops", false));
+    change(&mut session, switched(Builtin::Mcp, "slack", false));
+    change(&mut session, switched(Builtin::Agent, "ops", false));
+    change(&mut session, switched(Builtin::Agent, "ops", false));
     assert_eq!(
         session.log.len(),
         records + 2,
@@ -1143,7 +1147,7 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
 
     // During a request, a switch defers until the next step, so calls from
     // this reply still see the grant as it stood when the model was asked.
-    change(&mut session, switched("mcp", "jira", false));
+    change(&mut session, switched(Builtin::Mcp, "jira", false));
     assert!(session.machine.settings_pending());
 
     // A call of what is off is answered as one of what the grant lacks.
@@ -1187,12 +1191,12 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
     let state = session.machine.state();
     let grant = state.grant().unwrap();
     assert!(grant.shows("slack", None) && grant.starts("ops"));
-    assert!(state.has("mcp").unwrap().is_empty());
+    assert!(state.has(Builtin::Mcp).unwrap().is_empty());
     assert_eq!(settings(&session).off["agent"].len(), 1);
 
     // On again, it is said once, and nothing is kept of a tool all on.
-    change(&mut session, switched("mcp", "jira", true));
-    change(&mut session, switched("mcp", "slack", true));
+    change(&mut session, switched(Builtin::Mcp, "jira", true));
+    change(&mut session, switched(Builtin::Mcp, "slack", true));
     assert!(!settings(&session).off.contains_key("mcp"));
     session.prompt("second");
     session.reply(answer("done"));
@@ -1209,10 +1213,11 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
 
     // And a reader of the log alone knows the same.
     let replayed = State::replay(&session.log).unwrap();
-    assert_eq!(replayed.has("agent").unwrap(), ["dev"]);
+    assert_eq!(replayed.has(Builtin::Agent).unwrap(), ["dev"]);
     assert_eq!(replayed.note(), None);
     assert_eq!(replayed.glance().off, settings(&session).off);
     assert_eq!(replayed.glance().held["mcp"], ["jira", "slack"]);
+    assert_eq!(replayed.glance().held["agent"], ["dev", "ops"]);
 }
 
 #[test]
@@ -1411,7 +1416,7 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
     session.prompt("go");
     session.reply(answer("done"));
 
-    change(&mut session, switched("agent", "cheap", false));
+    change(&mut session, switched(Builtin::Agent, "cheap", false));
     let note = session.machine.state().note().unwrap();
     assert_eq!(note, "[`agent` profiles from now on: strong]");
 
@@ -1419,7 +1424,7 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
     session.reply(answer("done"));
 
     // Turning `cheap` back on restores its description.
-    change(&mut session, switched("agent", "cheap", true));
+    change(&mut session, switched(Builtin::Agent, "cheap", true));
     let note = session.machine.state().note().unwrap();
     assert_eq!(
         note,
@@ -1518,8 +1523,8 @@ fn a_parents_grant_prunes_no_switch_mid_turn_and_the_childs_own_does() {
     session.prompt("busy");
 
     // Stage two switches while busy: both are held for the next step.
-    change(&mut session, switched("agent", "helper", false));
-    change(&mut session, switched("agent", "extra", false));
+    change(&mut session, switched(Builtin::Agent, "helper", false));
+    change(&mut session, switched(Builtin::Agent, "extra", false));
     assert_eq!(session.machine.runtime().pending.switches.len(), 2);
 
     // A parent sends a prompt carrying a grant that only holds `helper`: its
@@ -1574,7 +1579,14 @@ fn a_parents_grant_prunes_no_switch_mid_turn_and_the_childs_own_does() {
     session.reply(answer("first"));
     assert!(session.machine.fault().is_none());
     assert!(!session.machine.settings_pending());
-    assert!(session.machine.state().has("mcp").unwrap().is_empty());
+    assert!(
+        session
+            .machine
+            .state()
+            .has(Builtin::Mcp)
+            .unwrap()
+            .is_empty()
+    );
 
     // Finish the follow-up reply cleanly.
     session.reply(answer("second"));

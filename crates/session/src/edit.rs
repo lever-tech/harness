@@ -9,6 +9,7 @@ use crate::record::{Entry, Seq, Source};
 use lh_core::conversation::{
     Assistant, Call, CallKind, End, Function, Message, ToolMessage, ToolResult, Transcript, User,
 };
+use lh_core::tool::Builtin;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -161,10 +162,10 @@ fn resolve_files(
 
 /// Body key pulled out of a tool call's JSON arguments for natural editing.
 fn body_key(tool: &str) -> Option<&'static str> {
-    match tool {
-        "mcp" => None,
-        "agent" => Some("prompt"),
-        _ => Some("command"),
+    match Builtin::named(tool) {
+        Some(Builtin::Mcp) => None,
+        Some(Builtin::Agent) => Some("prompt"),
+        None => Some("command"),
     }
 }
 
@@ -844,6 +845,31 @@ mod tests {
                 Message::assistant("All good.".into()),
             ),
         ]
+    }
+
+    #[test]
+    fn an_agent_call_shows_its_prompt_as_its_body() {
+        let arguments = json!({"action": "send", "name": "kid", "prompt": "look into it"});
+        let mut reply = Assistant::text("On it.".into());
+        reply.tool_calls = vec![Call {
+            id: "c1".into(),
+            kind: CallKind::Function,
+            function: Function {
+                name: "agent".into(),
+                arguments: arguments.to_string(),
+            },
+        }];
+        let started = Message::tool("c1".into(), ToolResult::exited(0), "started".into());
+        let slots = vec![
+            (Source::record(1), Message::user("go".into())),
+            (Source::record(2), reply.into()),
+            (Source::record(3), started),
+        ];
+        let text = render(&slots);
+
+        let call = "::: call agent {\"action\":\"send\",\"name\":\"kid\"}\nlook into it\n";
+        assert!(text.contains(call), "{text}");
+        assert_eq!(parse(&text, &slots).unwrap().entries, None);
     }
 
     #[test]

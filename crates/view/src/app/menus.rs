@@ -11,6 +11,7 @@ use crate::{
     page,
     settings::Change,
 };
+use lh_core::tool::Builtin;
 use lh_core::{
     argv::Shell,
     model::Effort,
@@ -52,7 +53,7 @@ pub(super) enum StageKind {
     },
     /// It lists what the session holds of this tool, each as it is now,
     /// and stays open for the next one to turn.
-    Held(&'static str),
+    Held(Builtin),
     /// The sub-agent settings and profiles held for this conversation.
     Agent,
     /// The models sub-agents may run on.
@@ -604,12 +605,12 @@ impl App {
 
             // The sub-agent settings come first, then what the grant holds
             // of the tool, each as it is now.
-            (Argument::Held, Action::Switch("agent")) => self.agent_stage(),
+            (Argument::Held, Action::Switch(Builtin::Agent)) => self.agent_stage(),
 
             // What the grant holds of the tool, each as it is now. With
             // nothing held there is nothing to ask.
             (Argument::Held, Action::Switch(tool)) => {
-                let asks = format!("{tool} · off for this conversation, or on again");
+                let asks = format!("{} · off for this conversation, or on again", tool.name());
 
                 Stage {
                     menu: Menu::new(&asks, self.held(tool)?),
@@ -703,19 +704,19 @@ impl App {
     /// What the grant holds of `tool`, each as it is now (or staged for the
     /// next request) and with the switch that turns its effective state the
     /// other way. Nothing held is nothing to list.
-    fn held(&self, tool: &str) -> Option<Vec<Item<Choice>>> {
+    fn held(&self, tool: Builtin) -> Option<Vec<Item<Choice>>> {
         let held = self
             .view
             .mirror
             .glance
             .held
-            .get(tool)
+            .get(tool.name())
             .filter(|held| !held.is_empty())?;
 
         let items = held.iter().map(|name| {
             let (effective_on, aside) = crate::switch_state(&self.view.mirror, tool, name);
             let switch = Switch {
-                tool: tool.to_owned(),
+                tool,
                 name: name.clone(),
                 on: !effective_on,
             };
@@ -762,7 +763,7 @@ impl App {
                 Choice::AgentSetting(AgentSetting::Max),
             ),
         ];
-        if let Some(mut held) = self.held("agent") {
+        if let Some(mut held) = self.held(Builtin::Agent) {
             items.append(&mut held);
         }
         items

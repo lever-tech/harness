@@ -577,7 +577,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     // A profile, a shell and a switch go as they are named. Words no line
     // could be run with are refused here, and no session hears of them.
     let off = lh_core::record::Switch {
-        tool: "mcp".into(),
+        tool: lh_core::tool::Builtin::Mcp,
         name: "jira".into(),
         on: false,
     };

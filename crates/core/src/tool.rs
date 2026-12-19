@@ -1,7 +1,30 @@
 //! Portable, checked tool execution values. Files and processes stay in the host.
 use crate::argv::{Argv, InputMode};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// The tools lh has under any profile, beside the profile's shells: a tool
+/// of any other name is a shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Builtin {
+    Mcp,
+    Agent,
+}
+impl Builtin {
+    pub const ALL: [Self; 2] = [Self::Mcp, Self::Agent];
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::Agent => "agent",
+        }
+    }
+    /// The one `name` is the name of.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+}
 
 /// One shell call, decoded before policy runs. It and the turn's variables
 /// stay fixed while awaiting approval.

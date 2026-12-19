@@ -6,6 +6,7 @@
 //! profile list not read — leaves the command offered as it always was.
 use crate::command::{Action, Command};
 use lh_core::model::Effort;
+use lh_core::tool::Builtin;
 use lh_session::{client::Mirror, history::Kind, protocol::Offer};
 use std::collections::BTreeMap;
 
@@ -125,11 +126,11 @@ impl Facts {
             Action::Shell => self.shell_moves(),
             // Sub-agent settings act wherever a session is; a tool's
             // switches need something held.
-            Action::Switch("agent") => true,
-            Action::Switch(tool) => self
+            Action::Switch(Builtin::Agent) => true,
+            Action::Switch(tool @ Builtin::Mcp) => self
                 .held
                 .as_ref()
-                .is_none_or(|held| held.get(tool).is_some_and(|names| !names.is_empty())),
+                .is_none_or(|held| (held.get(tool.name())).is_some_and(|names| !names.is_empty())),
             Action::Withdraw => self.queue.is_none_or(|queue| queue > 0),
             Action::Compact => self.can_compact.unwrap_or(true),
             Action::Warm => self.can_warm.unwrap_or(true),
@@ -165,7 +166,7 @@ pub fn acts(command: &Command, facts: &Facts) -> bool {
 mod tests {
     use super::{Facts, acts};
     use crate::command::{Action, COMMANDS, Command};
-    use lh_core::model::Effort;
+    use lh_core::{model::Effort, tool::Builtin};
     use std::collections::BTreeMap;
 
     /// The command the table names `action` with.
@@ -240,8 +241,8 @@ mod tests {
     #[test]
     fn a_tool_acts_only_where_something_is_held() {
         let mut facts = quiet();
-        let mcp = command(Action::Switch("mcp"));
-        let agent = command(Action::Switch("agent"));
+        let mcp = command(Action::Switch(Builtin::Mcp));
+        let agent = command(Action::Switch(Builtin::Agent));
         assert!(!acts(mcp, &facts));
         assert!(acts(agent, &facts), "sub-agent settings always act");
 

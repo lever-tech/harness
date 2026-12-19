@@ -7,6 +7,7 @@
 //! types, so that a fixture cannot drift from what `lh serve` writes.
 use crate::abi::{Engine, ROOM_MOST};
 use lh_core::time::Wall;
+use lh_core::tool::Builtin;
 use lh_core::{
     argv::{Argv, InputMode, Shell},
     model::{Dialect, Effort, Wire},
@@ -3779,12 +3780,12 @@ fn web_switch_commands_reflect_and_revert_staged_mid_turn_switches() {
         pending: PendingGlance {
             switches: vec![
                 Switch {
-                    tool: "mcp".into(),
+                    tool: Builtin::Mcp,
                     name: "jira".into(),
                     on: false,
                 },
                 Switch {
-                    tool: "mcp".into(),
+                    tool: Builtin::Mcp,
                     name: "slack".into(),
                     on: true,
                 },
@@ -3935,7 +3936,7 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
                 pending: PendingGlance {
                     profile: Some("fast".into()),
                     switches: vec![Switch {
-                        tool: "mcp".into(),
+                        tool: Builtin::Mcp,
                         name: "slack".into(),
                         on: false,
                     }],
@@ -3966,7 +3967,7 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
                 pending: PendingGlance {
                     profile: Some("fast".into()),
                     switches: vec![Switch {
-                        tool: "mcp".into(),
+                        tool: Builtin::Mcp,
                         name: "slack".into(),
                         on: true,
                     }],

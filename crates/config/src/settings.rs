@@ -4,6 +4,7 @@ use crate::{
     prompts::Prompts,
     tree::Tree,
 };
+use lh_core::tool::Builtin;
 use lh_core::{
     argv::InputMode,
     conversation::Message,
@@ -413,8 +414,8 @@ fn loopback(url: &Url) -> bool {
 pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
     frame_with_tools(
         cfg,
-        lh_core::conversation::used(messages, "mcp"),
-        lh_core::conversation::used(messages, "agent"),
+        lh_core::conversation::used(messages, Builtin::Mcp),
+        lh_core::conversation::used(messages, Builtin::Agent),
     )
 }
 /// `text`, a tool's description, with what `read` names after it, as

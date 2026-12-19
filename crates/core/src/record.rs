@@ -10,6 +10,7 @@ use crate::{
     policy::{Action, Approval},
     text,
     time::{Stretch, Wall},
+    tool::Builtin,
     url::Url,
     usage::{Rate, Speed, Usage},
 };
@@ -158,7 +159,7 @@ pub struct Settings {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Switch {
-    pub tool: String,
+    pub tool: Builtin,
     pub name: String,
     pub on: bool,
 }
@@ -169,7 +170,7 @@ impl Settings {
         let switched = |(tool, names): (&String, &BTreeSet<String>)| {
             let named = names.iter().all(|name| text::valid_label(name));
 
-            matches!(tool.as_str(), "mcp" | "agent") && named && !names.is_empty()
+            Builtin::named(tool).is_some() && named && !names.is_empty()
         };
 
         let described = |(name, desc): (&String, &String)| {
@@ -198,8 +199,8 @@ impl Settings {
     }
 
     /// Whether the person turned `name` of `tool` off.
-    pub fn off(&self, tool: &str, name: &str) -> bool {
-        self.off.get(tool).is_some_and(|off| off.contains(name))
+    pub fn off(&self, tool: Builtin, name: &str) -> bool {
+        (self.off.get(tool.name())).is_some_and(|off| off.contains(name))
     }
 
     /// Turns one thing on or off. Nothing is kept of a tool all of which
@@ -207,11 +208,12 @@ impl Settings {
     pub fn switch(&mut self, switch: &Switch) {
         let Switch { tool, name, on } = switch;
 
+        let tool = tool.name();
+
         if !on {
-            self.off
-                .entry(tool.clone())
-                .or_default()
-                .insert(name.clone());
+            let off = self.off.entry(tool.to_owned()).or_default();
+
+            off.insert(name.clone());
         } else if let Some(off) = self.off.get_mut(tool) {
             off.remove(name);
 
@@ -543,6 +545,18 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn settings_turn_off_only_what_is_of_mcp_or_agent() {
+        let settings = |tool: &str| -> Settings {
+            let line = json!({"profile": "lead", "effort": null, "off": {tool: ["jira"]}});
+
+            serde_json::from_value(line).unwrap()
+        };
+
+        assert!(settings("mcp").valid() && settings("agent").valid());
+        assert!(!settings("shell").valid());
     }
 
     #[test]

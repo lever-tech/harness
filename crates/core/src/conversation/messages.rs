@@ -1155,18 +1155,18 @@ fn shell_how(shown: &str) -> (&'static str, String) {
 }
 
 pub fn told(name: &str, before: Option<&str>, now: &str) -> String {
-    match (name, before) {
-        ("mcp", None) => format!("[`mcp` servers: {now}]"),
-        ("mcp", Some(_)) => format!("[`mcp` servers from now on: {now}]"),
+    match (Builtin::named(name), before) {
+        (Some(Builtin::Mcp), None) => format!("[`mcp` servers: {now}]"),
+        (Some(Builtin::Mcp), Some(_)) => format!("[`mcp` servers from now on: {now}]"),
 
-        ("agent", None) => format!("[`agent` profiles: {now}]"),
-        ("agent", Some(_)) => format!("[`agent` profiles from now on: {now}]"),
+        (Some(Builtin::Agent), None) => format!("[`agent` profiles: {now}]"),
+        (Some(Builtin::Agent), Some(_)) => format!("[`agent` profiles from now on: {now}]"),
 
-        (_, None) => {
+        (None, None) => {
             let (how, shown) = shell_how(now);
             format!("[`{name}`: commands run {how} `{shown}`]")
         }
-        (_, Some(before)) => {
+        (None, Some(before)) => {
             let (was, before) = shell_how(before);
             let (how, now) = shell_how(now);
             format!(
@@ -1216,7 +1216,7 @@ pub fn mcp_schema(text: &str, timeout: u32) -> Value {
         })),
         store: Some(stores()),
     };
-    json!({"name":"mcp","description":description,"parameters":{
+    json!({"name":Builtin::Mcp.name(),"description":description,"parameters":{
         "type":"object",
         "properties":properties.properties(),
         "required":[McpFields::NAMES.server.now],
@@ -1254,7 +1254,7 @@ pub fn agent_schema(text: &str, cap: u32, shell: Option<&str>) -> Value {
         attach: Some(said(&format!("For send: {attach}"))),
     };
 
-    json!({"name":"agent","description":description,"parameters":{
+    json!({"name":Builtin::Agent.name(),"description":description,"parameters":{
         "type":"object",
         "properties":properties.properties(),
         "required":[AgentFields::NAMES.action.now],
@@ -1263,7 +1263,7 @@ pub fn agent_schema(text: &str, cap: u32, shell: Option<&str>) -> Value {
 }
 /// Whether `messages` call `tool`: then it stays declared, as providers may
 /// refuse calls to a tool they were not offered.
-pub fn used(messages: &[Message], tool: &str) -> bool {
+pub fn used(messages: &[Message], tool: Builtin) -> bool {
     let calls = messages.iter().flat_map(Message::tool_calls);
-    calls.into_iter().any(|call| call.function.name == tool)
+    calls.into_iter().any(|call| call.builtin() == Some(tool))
 }

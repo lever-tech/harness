@@ -4,6 +4,7 @@ mod values;
 use super::{Job, Settings, output};
 use crate::actor::Handle;
 use lh_config::layer::McpTransport;
+use lh_core::tool::Builtin;
 use lh_core::{
     conversation::{
         End, Limit, McpAsk, McpInput, OUTPUT_LIMIT, SERVER_FAILED, ToolMessage, ToolResult,
@@ -43,7 +44,7 @@ pub(super) fn start(
                     super::meter::append(
                         &settings,
                         meter.as_ref(),
-                        "mcp",
+                        Builtin::Mcp.name(),
                         number,
                         None,
                         &mut message,
