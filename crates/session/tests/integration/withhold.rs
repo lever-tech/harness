@@ -277,6 +277,36 @@ fn a_file_an_earlier_request_carried_goes_again_while_a_new_one_is_withheld() {
 }
 
 #[test]
+fn a_withholding_the_retry_got_past_is_no_word_on_a_later_refusal_of_the_turn() {
+    let mut session = Session::new(auto());
+    let (first, second) = (image('a'), image('b'));
+
+    // The retry without the first file is taken, and the turn goes on.
+    asked(&mut session, "look", vec![first]);
+    session.reply(refused());
+    session.reply(calls(&[("c1", "ls")]));
+
+    // A prompt that came meanwhile brings a file of its own, and the next
+    // request is refused for it.
+    asked(&mut session, "and this", vec![second.clone()]);
+    session.ran("c1", End::exited(0));
+    let (files, _) = carried(&session);
+    assert_eq!(files, vec![second.clone()]);
+    session.reply(refused());
+
+    // That refusal is the new file's to answer: the first one was settled
+    // when its retry was taken, and ends no turn now.
+    let records = withheld(&session);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].files, vec![second]);
+    let (files, _) = carried(&session);
+    assert!(files.is_empty());
+
+    session.reply(answer("done"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+}
+
+#[test]
 fn a_stop_that_meets_the_retry_says_nothing_about_the_file() {
     let mut session = Session::new(auto());
     let file = image('e');

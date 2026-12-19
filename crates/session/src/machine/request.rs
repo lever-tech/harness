@@ -61,6 +61,11 @@ pub(super) struct Call {
     pub(super) mode: RequestMode,
     attempt: u32,
     retries: Retries,
+    /// The error the attempt before this one got, when this one is that
+    /// request again without the files a provider refused: refused the same
+    /// way, it says the files were not the cause, and the turn ends with
+    /// this error. Only the attempt that answers it holds it.
+    answers: Option<Error>,
 }
 
 impl From<RequestMode> for Call {
@@ -69,6 +74,7 @@ impl From<RequestMode> for Call {
             mode,
             attempt: 1,
             retries: Retries::default(),
+            answers: None,
         }
     }
 }
@@ -218,12 +224,12 @@ impl Machine {
         };
 
         self.append(Record::Withheld(Withheld { files, detail }))?;
-        self.refusal = Some(error);
 
         let call = Call {
             mode: attempted.call.mode,
             attempt: attempted.call.attempt + 1,
             retries: attempted.call.retries,
+            answers: Some(error),
         };
 
         self.request(call, now)
@@ -407,7 +413,7 @@ impl Machine {
     /// Records the exchange once, then routes it to its purpose or the shared
     /// retry path. A stop wins over any content that arrived meanwhile.
     pub(super) fn replied(&mut self, request: u64, exchange: Exchange, now: Now) -> Result<()> {
-        let requesting = match std::mem::replace(&mut self.stage, Stage::Idle) {
+        let mut requesting = match std::mem::replace(&mut self.stage, Stage::Idle) {
             Stage::Request(requesting) if requesting.id == request => requesting,
             other => {
                 self.stage = other;
@@ -417,6 +423,7 @@ impl Machine {
 
         let purpose = requesting.call.mode.purpose();
         let mut retries = requesting.call.retries;
+        let answers = requesting.call.answers.take();
 
         let Exchange {
             result,
@@ -577,7 +584,7 @@ impl Machine {
 
         // The files were not what it refused: they go again from the next
         // request, and the turn ends as the request that carried them did.
-        if let Some(refusal) = self.refusal.take()
+        if let Some(refusal) = answers
             && refused_again
         {
             return self.finish(Outcome::Failed, Some(refusal), now);
@@ -602,6 +609,7 @@ impl Machine {
                     mode: requesting.call.mode,
                     attempt,
                     retries,
+                    answers: None,
                 };
 
                 if wait == 0 {
