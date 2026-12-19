@@ -22,7 +22,7 @@ use lh_core::{
     argv::{self, Shell},
     compaction,
     conversation::{
-        Assistant, Call, End, Message, PROMPT_LIMIT, Role, Skip, ToolResult, Transcript,
+        Assistant, Call, End, Fact, Message, PROMPT_LIMIT, Role, Skip, ToolResult, Transcript,
         child_named,
     },
     error::{Error, Result},
@@ -101,8 +101,8 @@ pub struct State {
     measured_len: usize,
     names: names::Names,
 
-    /// What each note told the model, by the tool it is of.
-    notes: BTreeMap<Source, Vec<(String, String)>>,
+    /// What each note told the model.
+    notes: BTreeMap<Source, Vec<Fact>>,
 
     /// Files a provider refused, by their digest, with what it said of each
     /// and what the attempt that answered proved: no request to it carries

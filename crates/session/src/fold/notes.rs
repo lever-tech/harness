@@ -8,25 +8,11 @@
 //! edit or a rewind that drops a note leaves it to be said again.
 use super::State;
 use crate::record::Source;
-use lh_core::{argv::Shell, conversation::told, tool::Builtin};
+use lh_core::{
+    conversation::{Fact, told},
+    tool::Builtin,
+};
 use std::collections::BTreeMap;
-
-/// What a note says of the shell `shell`: how it shows itself, and the
-/// names of the variables it adds. A value is never said, as it may hold a
-/// credential; the names are, so that a shell changed in nothing else is
-/// noticed and said too.
-fn shown(shell: &Shell) -> String {
-    // The directory is told whole: a fold knows no host's home.
-    let mut line = shell.display(None);
-
-    if !shell.env.is_empty() {
-        let names: Vec<&str> = (shell.env.keys()).map(String::as_str).collect();
-
-        line.push_str(&format!(" (env: {})", names.join(", ")));
-    }
-
-    line
-}
 
 impl State {
     /// What the conversation has of the tool `tool`, `mcp` or `agent`: the
@@ -50,29 +36,24 @@ impl State {
     /// tool it is of, for each tool the frame offers: what a shell's
     /// commands run through and where, and the MCP servers and the
     /// profiles for an agent that the conversation has.
-    fn standing(&self) -> Vec<(&str, String)> {
+    fn standing(&self) -> Vec<Fact> {
         let tools = self.frame().into_iter().flat_map(|frame| &frame.tools);
         let names = tools.filter_map(|tool| tool["name"].as_str());
         let listed = |names: Vec<&str>| match names.as_slice() {
             [] => "none".into(),
             names => names.join(", "),
         };
+        let now = |name| match Builtin::named(name) {
+            Some(tool @ Builtin::Mcp) => self.has(tool).map(listed).map(Fact::Servers),
+            Some(tool @ Builtin::Agent) => {
+                let profiles = self.has(tool).map(|names| self.agents_listed(names));
 
-        let mut facts = Vec::new();
+                profiles.map(Fact::Profiles)
+            }
+            None => self.shell(name).map(Fact::shell),
+        };
 
-        for name in names {
-            let now = match Builtin::named(name) {
-                Some(tool @ Builtin::Mcp) => self.has(tool).map(listed),
-                Some(tool @ Builtin::Agent) => {
-                    self.has(tool).map(|names| self.agents_listed(names))
-                }
-                None => self.shell(name).map(shown),
-            };
-
-            facts.extend(now.map(|now| (name, now)));
-        }
-
-        facts
+        names.filter_map(now).collect()
     }
 
     fn agents_listed(&self, names: Vec<&str>) -> String {
@@ -93,32 +74,27 @@ impl State {
 
     /// What a context of `sources` says of each tool: what the last note
     /// in it that spoke of the tool told.
-    fn said(&self, sources: impl IntoIterator<Item = Source>) -> BTreeMap<&str, &str> {
+    fn said(&self, sources: impl IntoIterator<Item = Source>) -> BTreeMap<&str, &Fact> {
         let sources = sources.into_iter();
         let notes = sources.filter_map(|source| self.notes.get(&source));
         let facts = notes.flatten();
 
-        facts
-            .map(|(tool, told)| (tool.as_str(), told.as_str()))
-            .collect()
+        facts.map(|fact| (fact.tool(), fact)).collect()
     }
 
     /// What a context of `sources` does not say of what the session works
-    /// with: each such tool, what the context says of it, and what holds
-    /// now. A context says nothing where it begins, and after a change
-    /// says what was so before.
-    fn untold(
-        &self,
-        sources: impl IntoIterator<Item = Source>,
-    ) -> Vec<(&str, Option<&str>, String)> {
+    /// with: for each such tool, what the context says of it, and what
+    /// holds now. A context says nothing where it begins, and after a
+    /// change says what was so before.
+    fn untold(&self, sources: impl IntoIterator<Item = Source>) -> Vec<(Option<&Fact>, Fact)> {
         let said = self.said(sources);
         let mut untold = Vec::new();
 
-        for (tool, now) in self.standing() {
-            let before = said.get(tool).copied();
+        for now in self.standing() {
+            let before = said.get(now.tool()).copied();
 
-            if before != Some(now.as_str()) {
-                untold.push((tool, before, now));
+            if before != Some(&now) {
+                untold.push((before, now));
             }
         }
 
@@ -128,7 +104,7 @@ impl State {
     /// The note that brings a context of `sources` up to date, when it is
     /// not: a line for each tool it does not say the truth of.
     pub fn note_in(&self, sources: impl IntoIterator<Item = Source>) -> Option<String> {
-        let line = |(tool, before, now): &(&str, Option<&str>, String)| told(tool, *before, now);
+        let line = |(before, now): &(Option<&Fact>, Fact)| told(*before, now);
         let lines: Vec<_> = self.untold(sources).iter().map(line).collect();
 
         (!lines.is_empty()).then(|| lines.join("\n"))
@@ -146,8 +122,8 @@ impl State {
     /// A note says all that its context does not: the context as it is
     /// without what this note says.
     pub(super) fn noted(&mut self, source: Source) {
-        let told = |(tool, _, now): (&str, _, String)| (tool.to_owned(), now);
-        let facts = self.untold(self.sources()).into_iter().map(told).collect();
+        let untold = self.untold(self.sources());
+        let facts = untold.into_iter().map(|(_, now)| now).collect();
 
         self.notes.insert(source, facts);
     }

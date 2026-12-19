@@ -573,29 +573,41 @@ fn incremental_transcript_requires_ordered_results_and_globally_unique_ids() {
 
 #[test]
 fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
+    use crate::argv::InputMode::{Arg, Stdin};
+    let shell = |name: &str, through: &str, input| {
+        let through = through.to_owned();
+
+        Fact::Shell(name.into(), Runs { through, input })
+    };
+    let servers = |names: &str| Fact::Servers(names.into());
+    let profiles = |names: &str| Fact::Profiles(names.into());
+
     // Where a conversation begins: a line for each tool.
     assert_eq!(
-        told("bash", None, "env -C '/srv/a b'"),
+        told(None, &shell("bash", "env -C '/srv/a b'", Arg)),
         "[`bash`: commands run as the last argument of `env -C '/srv/a b'`]"
     );
     assert_eq!(
-        told("mcp", None, "git, files"),
+        told(None, &servers("git, files")),
         "[`mcp` servers: git, files]"
     );
-    assert_eq!(told("agent", None, "none"), "[`agent` profiles: none]");
+    assert_eq!(told(None, &profiles("none")), "[`agent` profiles: none]");
 
     // Where it changed: what was so until now, for what was made there.
     assert_eq!(
-        told("bash", Some("env -C '/srv/a b'"), "sh -c"),
+        told(
+            Some(&shell("bash", "env -C '/srv/a b'", Arg)),
+            &shell("bash", "sh -c", Arg)
+        ),
         "[the tool `bash` changed: commands ran as the last argument of \
          `env -C '/srv/a b'` until now, and run as the last argument of `sh -c` from now on]"
     );
     assert_eq!(
-        told("mcp", Some("git, files"), "git"),
+        told(Some(&servers("git, files")), &servers("git")),
         "[`mcp` servers from now on: git]"
     );
     assert_eq!(
-        told("agent", Some("cheap"), "cheap, strong"),
+        told(Some(&profiles("cheap")), &profiles("cheap, strong")),
         "[`agent` profiles from now on: cheap, strong]"
     );
 
@@ -631,31 +643,48 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
 
     // Stdin shells say "on stdin of" and their `load` only promises bare reads.
     assert_eq!(
-        told("db", None, "psql (cwd: /srv) (stdin)"),
+        told(None, &shell("db", "psql (cwd: /srv)", Stdin)),
         "[`db`: commands run on stdin of `psql (cwd: /srv)`]"
     );
     assert_eq!(
         told(
-            "db",
-            Some("psql (stdin)"),
-            "psql (cwd: /srv) (stdin) (env: PGDATABASE)"
+            Some(&shell("db", "psql", Stdin)),
+            &shell("db", "psql (cwd: /srv) (env: PGDATABASE)", Stdin)
         ),
-        "[the tool `db` changed: commands ran on stdin of `psql` until now, and run on stdin of `psql (cwd: /srv) (env: PGDATABASE)` from now on]"
+        "[the tool `db` changed: commands ran on stdin of `psql` until now, \
+         and run on stdin of `psql (cwd: /srv) (env: PGDATABASE)` from now on]"
     );
     assert_eq!(
-        told("sh", Some("sh -c"), "sh (stdin)"),
-        "[the tool `sh` changed: commands ran as the last argument of `sh -c` until now, and run on stdin of `sh` from now on]"
+        told(Some(&shell("sh", "sh -c", Arg)), &shell("sh", "sh", Stdin)),
+        "[the tool `sh` changed: commands ran as the last argument of `sh -c` until now, \
+         and run on stdin of `sh` from now on]"
     );
-    // An Arg shell whose cwd contains `" (stdin) "` is not misclassified as stdin.
+
+    // What is told of a shell is where its command goes, whatever its
+    // launcher, directory and variables spell; a variable's value is never
+    // told.
+    let spelled = |input| {
+        let launcher = vec!["sh".to_owned(), "(stdin)".to_owned()];
+
+        Shell {
+            name: "sh".into(),
+            launcher: crate::argv::Argv::try_from(launcher).unwrap(),
+            cwd: Some("/tmp/a (stdin) (env: b)".into()),
+            input,
+            env: [("FOO".to_owned(), "secret".to_owned())].into(),
+        }
+    };
+    let through = "sh '(stdin)' (cwd: /tmp/a (stdin) (env: b)) (env: FOO)";
+    assert_eq!(Fact::shell(&spelled(Arg)), shell("sh", through, Arg));
+    assert_eq!(Fact::shell(&spelled(Stdin)), shell("sh", through, Stdin));
     assert_eq!(
-        told("sh", None, "sh -c (cwd: /tmp/a (stdin) b)"),
-        "[`sh`: commands run as the last argument of `sh -c (cwd: /tmp/a (stdin) b)`]"
+        told(None, &Fact::shell(&spelled(Arg))),
+        format!("[`sh`: commands run as the last argument of `{through}`]")
     );
-    // A Stdin shell whose cwd also contains `" (stdin) "` strips only the trailing marker.
-    assert_eq!(
-        told("sh", None, "sh (cwd: /tmp/a (stdin) b) (stdin) (env: FOO)"),
-        "[`sh`: commands run on stdin of `sh (cwd: /tmp/a (stdin) b) (env: FOO)`]"
-    );
+    // A fact is of the tool a conversation is told it under.
+    assert_eq!(servers("a").tool(), "mcp");
+    assert_eq!(profiles("a").tool(), "agent");
+    assert_eq!(shell("db", "psql", Stdin).tool(), "db");
     let stdin = shell_schema(
         "db",
         "Run.",

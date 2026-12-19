@@ -1126,10 +1126,10 @@ pub fn shell_schema(
         "additionalProperties":false,
     }})
 }
-/// What a conversation is told of the tool `name`, in one line: for a
-/// shell, what its commands run through; for `mcp`, its servers; for
-/// `agent`, the profiles a child may run with. `before` is what the
-/// conversation said of it last, when that holds no longer.
+/// What a conversation is told of one tool, in one line: for a shell,
+/// what its commands run through; for `mcp`, its servers; for `agent`,
+/// the profiles a child may run with. `before` is what the conversation
+/// said of the tool last, when that holds no longer.
 ///
 /// No description says any of this. A description is its profile's alone,
 /// the same bytes for every conversation of the profile and for as long as
@@ -1142,37 +1142,79 @@ pub fn shell_schema(
 /// run of eight began in the right place and three of five left a file in
 /// the wrong one; with it five of ten began right, one left a file, and a
 /// task took 2.5 requests for 4.1.
-fn shell_how(shown: &str) -> (&'static str, String) {
-    if let Some(clean) = shown.strip_suffix(" (stdin)") {
-        ("on stdin of", clean.to_owned())
-    } else if let Some((before, after)) = shown.rsplit_once(" (stdin) (env: ")
-        && after.ends_with(')')
-    {
-        ("on stdin of", format!("{before} (env: {after}"))
-    } else {
-        ("as the last argument of", shown.to_owned())
+pub fn told(before: Option<&Fact>, now: &Fact) -> String {
+    let how = |input: &InputMode| match input {
+        InputMode::Arg => "as the last argument of",
+        InputMode::Stdin => "on stdin of",
+    };
+
+    match (now, before) {
+        (Fact::Servers(now), None) => format!("[`mcp` servers: {now}]"),
+        (Fact::Servers(now), Some(_)) => format!("[`mcp` servers from now on: {now}]"),
+
+        (Fact::Profiles(now), None) => format!("[`agent` profiles: {now}]"),
+        (Fact::Profiles(now), Some(_)) => format!("[`agent` profiles from now on: {now}]"),
+
+        (Fact::Shell(name, now), Some(Fact::Shell(_, before))) => format!(
+            "[the tool `{name}` changed: commands ran {} `{}` \
+             until now, and run {} `{}` from now on]",
+            how(&before.input),
+            before.through,
+            how(&now.input),
+            now.through
+        ),
+        // What was said last is of a tool that is no shell: of this one
+        // nothing was said.
+        (Fact::Shell(name, now), _) => format!(
+            "[`{name}`: commands run {} `{}`]",
+            how(&now.input),
+            now.through
+        ),
     }
 }
+/// What a conversation is told it works with, of one tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fact {
+    /// The servers of `mcp`, listed.
+    Servers(String),
+    /// The profiles a child of `agent` may run with, listed.
+    Profiles(String),
+    /// How the shell of this name runs a command.
+    Shell(String, Runs),
+}
+/// How a shell runs a command, as a conversation is told it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Runs {
+    /// What the command runs through: the launcher's line, the directory,
+    /// and the names of the variables the shell adds.
+    pub through: String,
+    /// Where the command goes.
+    pub input: InputMode,
+}
+impl Fact {
+    /// What is told of `shell`. The directory is told whole: a
+    /// conversation knows no host's home. A variable's value is never
+    /// said, as it may hold a credential; the names are, so that a shell
+    /// changed in nothing else is noticed and said too.
+    pub fn shell(shell: &Shell) -> Self {
+        let mut through = shell.through(None);
 
-pub fn told(name: &str, before: Option<&str>, now: &str) -> String {
-    match (Builtin::named(name), before) {
-        (Some(Builtin::Mcp), None) => format!("[`mcp` servers: {now}]"),
-        (Some(Builtin::Mcp), Some(_)) => format!("[`mcp` servers from now on: {now}]"),
+        if !shell.env.is_empty() {
+            let names: Vec<&str> = (shell.env.keys()).map(String::as_str).collect();
 
-        (Some(Builtin::Agent), None) => format!("[`agent` profiles: {now}]"),
-        (Some(Builtin::Agent), Some(_)) => format!("[`agent` profiles from now on: {now}]"),
-
-        (None, None) => {
-            let (how, shown) = shell_how(now);
-            format!("[`{name}`: commands run {how} `{shown}`]")
+            through.push_str(&format!(" (env: {})", names.join(", ")));
         }
-        (None, Some(before)) => {
-            let (was, before) = shell_how(before);
-            let (how, now) = shell_how(now);
-            format!(
-                "[the tool `{name}` changed: commands ran {was} `{before}` \
-                 until now, and run {how} `{now}` from now on]"
-            )
+
+        let input = shell.input;
+
+        Self::Shell(shell.name.clone(), Runs { through, input })
+    }
+    /// The name of the tool it is of.
+    pub fn tool(&self) -> &str {
+        match self {
+            Self::Servers(_) => Builtin::Mcp.name(),
+            Self::Profiles(_) => Builtin::Agent.name(),
+            Self::Shell(name, _) => name,
         }
     }
 }

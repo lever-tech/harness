@@ -191,13 +191,21 @@ impl Shell {
     /// it runs in and what reads the command. `home` is the directory the host
     /// that runs it calls home, shown as `~`.
     pub fn display(&self, home: Option<&Path>) -> String {
+        let mut line = self.through(home);
+
+        if self.input == InputMode::Stdin {
+            line.push_str(" (stdin)");
+        }
+
+        line
+    }
+    /// What its commands run through: its launcher's line, then the
+    /// directory it runs in.
+    pub fn through(&self, home: Option<&Path>) -> String {
         let mut line = self.launcher.line();
 
         if let Some(cwd) = &self.cwd {
             line.push_str(&format!(" (cwd: {})", crate::path::shown(cwd, home)));
-        }
-        if self.input == InputMode::Stdin {
-            line.push_str(" (stdin)");
         }
 
         line
