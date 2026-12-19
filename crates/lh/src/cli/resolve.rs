@@ -339,6 +339,7 @@ pub(super) fn matched(briefs: &[Brief], text: &str) -> Result<Brief> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lh_core::time::Wall;
     use std::sync::mpsc;
 
     #[test]
@@ -411,7 +412,7 @@ mod tests {
             usage: Default::default(),
             context_tokens: None,
             context_used: None,
-            active_ms: 0,
+            active_ms: Wall::from_millis(0),
             phase: None,
             call: None,
             ended: None,

@@ -4,6 +4,7 @@
 //! it changes. Every client lists them with [`order`], so the terminal, the
 //! page and the phone agree on what comes first.
 use crate::record::{Outcome, Seq};
+use lh_core::time::Wall;
 use lh_core::{status::Phase, usage::UsageTotal};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Reverse, collections::BTreeMap};
@@ -75,7 +76,7 @@ pub struct Brief {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_used: Option<u64>,
     /// When it last took a prompt, or began or ended a turn.
-    pub active_ms: u64,
+    pub active_ms: Wall,
     /// The running turn's phase.
     pub phase: Option<Phase>,
     /// The call that turn is at: the one that runs, or the one it asks
@@ -97,7 +98,7 @@ impl Brief {
 
     /// Where it stands in the list: by what needs the person, then by how
     /// lately it was active.
-    pub fn rank(&self) -> (Attention, Reverse<u64>) {
+    pub fn rank(&self) -> Rank {
         (self.attention(), Reverse(self.active_ms))
     }
 
@@ -287,7 +288,7 @@ fn ordered<'a>(
 }
 
 /// Where a session stands: see `Brief::rank`.
-type Rank = (Attention, Reverse<u64>);
+type Rank = (Attention, Reverse<Wall>);
 
 /// The session a person began, of which `session` is one or an agent.
 fn root(session: &str) -> &str {
@@ -326,7 +327,7 @@ mod tests {
             usage: UsageTotal::default(),
             context_tokens: None,
             context_used: None,
-            active_ms,
+            active_ms: Wall::from_millis(active_ms),
             phase: None,
             call: None,
             ended: None,

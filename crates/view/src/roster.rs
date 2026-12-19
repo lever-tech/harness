@@ -1,6 +1,7 @@
 //! How the sessions are told to a person: one order and one set of words,
 //! for the list in the app and for the one a command prints.
 use lh_core::status::Phase;
+use lh_core::time::Wall;
 use lh_session::{
     record::Outcome,
     roster::{self, Attention, Brief},
@@ -23,65 +24,61 @@ pub struct Row {
     pub aside: String,
 }
 
-/// The list at `now_unix_ms`, in the order of `roster::list`, as read from
+/// The list at `now`, in the order of `roster::list`, as read from
 /// within the session `shown`. `profiles` is how many the owner lists a
 /// person may choose from, where it has said: with one, a row has no profile
 /// to tell it from the others.
 pub fn rows(
     briefs: &BTreeMap<String, Brief>,
     shown: Option<&str>,
-    now_unix_ms: u64,
+    now: Wall,
     profiles: Option<usize>,
 ) -> Vec<Row> {
     let listed = roster::list(briefs.values(), shown);
 
     listed
         .into_iter()
-        .map(|(_, brief)| row(briefs, brief, shown, now_unix_ms, profiles))
+        .map(|(_, brief)| row(briefs, brief, shown, now, profiles))
         .collect()
 }
 
 /// The rows of every session, put away ones included, in the order of
 /// `roster::all`: what `lh sessions` prints.
-pub fn all_rows(
-    briefs: &BTreeMap<String, Brief>,
-    now_unix_ms: u64,
-    profiles: Option<usize>,
-) -> Vec<Row> {
+pub fn all_rows(briefs: &BTreeMap<String, Brief>, now: Wall, profiles: Option<usize>) -> Vec<Row> {
     roster::all(briefs.values())
         .into_iter()
-        .map(|(_, brief)| row(briefs, brief, None, now_unix_ms, profiles))
+        .map(|(_, brief)| row(briefs, brief, None, now, profiles))
         .collect()
 }
 
-/// The whole tree at `now_unix_ms`, in the order of `roster::tree`: every
+/// The whole tree at `now`, in the order of `roster::tree`: every
 /// saved session, each with how far beneath its root it stands and the
 /// name it is called. Where a list sets a name in by that depth is the
 /// list's to decide.
 pub fn tree(
     briefs: &BTreeMap<String, Brief>,
     shown: Option<&str>,
-    now_unix_ms: u64,
+    now: Wall,
     profiles: Option<usize>,
 ) -> Vec<Row> {
     let listed = roster::tree(briefs.values(), shown);
 
     listed
         .into_iter()
-        .map(|(_, brief)| worded(briefs, brief, shown, now_unix_ms, profiles))
+        .map(|(_, brief)| worded(briefs, brief, shown, now, profiles))
         .collect()
 }
 
-/// One session of `briefs` as a printed line words it at `now_unix_ms`:
+/// One session of `briefs` as a printed line words it at `now`:
 /// its name set in by how far beneath its root it is.
 pub fn row(
     briefs: &BTreeMap<String, Brief>,
     brief: &Brief,
     shown: Option<&str>,
-    now_unix_ms: u64,
+    now: Wall,
     profiles: Option<usize>,
 ) -> Row {
-    let mut row = worded(briefs, brief, shown, now_unix_ms, profiles);
+    let mut row = worded(briefs, brief, shown, now, profiles);
 
     row.name = format!("{}{}", "  ".repeat(row.depth), row.name);
     row
@@ -93,7 +90,7 @@ fn worded(
     briefs: &BTreeMap<String, Brief>,
     brief: &Brief,
     shown: Option<&str>,
-    now_unix_ms: u64,
+    now: Wall,
     profiles: Option<usize>,
 ) -> Row {
     let depth = brief.id.matches('/').count();
@@ -119,7 +116,7 @@ fn worded(
     .flatten()
     .collect();
 
-    let since = since(now_unix_ms.saturating_sub(brief.active_ms));
+    let since = since(now.since(brief.active_ms));
     let id = short(briefs, &brief.id);
     let aside = if name == id {
         since

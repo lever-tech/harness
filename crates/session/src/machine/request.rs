@@ -528,7 +528,7 @@ impl Machine {
             unsent_thinking: sent.unsent_thinking,
             cost_usd_estimate,
             cold_usd_estimate,
-            ended_unix_ms: now.wall.millis(),
+            ended_unix_ms: Some(now.wall),
         }))?;
 
         let error = match result {

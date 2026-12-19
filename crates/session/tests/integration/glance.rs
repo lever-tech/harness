@@ -1,5 +1,6 @@
 //! Checked state and view state share one fold, including rejection boundaries.
 use super::common::*;
+use lh_core::time::Wall;
 use lh_core::{
     conversation::Status,
     model::CacheTtl,
@@ -52,7 +53,7 @@ fn tried(prompt: u64, read: Option<u64>, wrote: Option<u64>, started: u64, took:
         unsent_thinking: 0,
         cost_usd_estimate: None,
         cold_usd_estimate: Some(0.5),
-        ended_unix_ms: WALL + started + took,
+        ended_unix_ms: Some(Wall::from_millis(WALL + started + took)),
     })
 }
 
@@ -281,7 +282,7 @@ fn the_count_runs_from_when_the_provider_got_the_prefix() {
     // The request took 900ms to answer, and the provider counted the cache
     // from when it got the prompt: the end has spent that much of it.
     let glance = Glance::of(&log);
-    assert_eq!(glance.measured_ms, WALL + 1_000);
+    assert_eq!(glance.measured_ms, Wall::from_millis(WALL + 1_000));
 }
 
 #[test]

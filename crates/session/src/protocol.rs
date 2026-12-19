@@ -11,6 +11,7 @@ use crate::{
     record::{Accepted, Record, Seq},
     roster::{Brief, Ended},
 };
+use lh_core::time::Wall;
 use lh_core::{
     argv::Shell,
     conversation::{Message, Role},
@@ -907,7 +908,7 @@ pub struct Glance {
     pub queue: Vec<Accepted>,
     pub turns: u64,
     /// When it last took a prompt, or began or ended a turn.
-    pub active_ms: u64,
+    pub active_ms: Wall,
     pub usage: UsageTotal,
     /// What the provider counted for the context, until it is made anew.
     pub measured: Option<Usage>,
@@ -917,7 +918,7 @@ pub struct Glance {
     /// answered, so the end of an exchange has already spent some of its
     /// lifetime: `Attempt::ms` is the request's own duration, and the start
     /// is the recorded end less it.
-    pub measured_ms: u64,
+    pub measured_ms: Wall,
     pub cold_usd: Option<f64>,
     /// What that request found of the provider's cache, read from the counts
     /// it reported and from the records since the one before it.
@@ -1011,7 +1012,10 @@ impl Glance {
                     && attempt.error.is_none()
                     && attempt.purpose != Purpose::Summary
                 {
-                    let started = attempt.ended_unix_ms.saturating_sub(attempt.ms);
+                    // An attempt of a log that does not say when it ended began
+                    // at no time, which measures nothing.
+                    let ended = attempt.ended_unix_ms.unwrap_or_default();
+                    let started = ended.before(attempt.ms);
 
                     self.cache_outcome = Some(self.read(usage, started));
                     self.measured = attempt.usage;
@@ -1043,7 +1047,7 @@ impl Glance {
     /// What a request that measured the context found of the provider's
     /// cache: the counts it reported, and what the records since the last
     /// such request say of the prompt this one sent.
-    fn read(&self, usage: &Usage, started: u64) -> CacheOutcome {
+    fn read(&self, usage: &Usage, started: Wall) -> CacheOutcome {
         let (read, wrote) = (usage.cached_tokens, usage.cache_write_tokens);
 
         // A wire that counts no cache at all says nothing either way.
@@ -1062,7 +1066,7 @@ impl Glance {
         // nothing here for it to fall out of. A wire that keeps a prefix
         // without counting writes leaves the next request a warm one whether
         // it says so or not, and lh cannot see which.
-        if self.measured_ms == 0 {
+        if self.measured_ms == Wall::default() {
             return CacheOutcome::Unknown;
         }
 
@@ -1091,8 +1095,8 @@ impl Glance {
 
     /// Whether lh's own countdown for the last request that measured the
     /// context had run out before this one began.
-    fn lapsed(&self, started: u64) -> bool {
-        if self.measured_ms == 0 {
+    fn lapsed(&self, started: Wall) -> bool {
+        if self.measured_ms == Wall::default() {
             return false;
         }
 
@@ -1100,7 +1104,7 @@ impl Glance {
             return false;
         };
 
-        started >= self.measured_ms.saturating_add(ttl.millis())
+        started >= self.measured_ms.after(ttl.millis())
     }
 }
 

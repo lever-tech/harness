@@ -19,6 +19,7 @@ use crate::{
     state::{Ask, ConflictOut, DraftOut, QuestionOut, Recovered, Refused, Returned},
 };
 use lh_core::model::Effort;
+use lh_core::time::Wall;
 use lh_session::{
     client::{Mirror, Pending},
     protocol::{Loadable, Offer, Recalled, Up},
@@ -140,7 +141,7 @@ pub struct Coordinator {
     /// Local offset from UTC supplied by the page on connect.
     utc_offset_seconds: i32,
     /// Optional wall clock milliseconds supplied by the page for cache warmth.
-    wall_ms: Option<u64>,
+    wall_ms: Option<Wall>,
     /// When the page last said what it was looking at, on its own clock:
     /// what a reset is counted from.
     now_ms: Option<u64>,

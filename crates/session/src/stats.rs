@@ -7,7 +7,7 @@ use lh_core::{
     conversation::{Role, Status},
     model::{CacheTtl, Wire},
     record::Purpose,
-    time::Stretch,
+    time::{Stretch, Wall},
     url::Url,
     usage::{Billing, Billings, Price, dollars, price},
 };
@@ -69,8 +69,8 @@ impl GroupBy {
 /// Filter applied while aggregating session logs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StatsFilter {
-    pub since_ms: Option<u64>,
-    pub until_ms: Option<u64>,
+    pub since_ms: Option<Wall>,
+    pub until_ms: Option<Wall>,
     /// The range the caller asked for, as it was given (`7d`, `2026-04-01`):
     /// shown in a title and never parsed. None is all time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,7 +86,7 @@ pub struct StatsFilter {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AttemptRow {
     pub session_id: String,
-    pub timestamp_ms: u64,
+    pub timestamp_ms: Wall,
     pub profile: String,
     pub model: String,
     pub provider: String,
@@ -275,7 +275,7 @@ struct Accumulator {
     completion_tokens: u64,
     reasoning_tokens: u64,
     cache_misses: u64,
-    last_miss_end_ms: u64,
+    last_miss_end_ms: Wall,
     recached_tokens: u64,
     reported: u64,
     included: u64,
@@ -431,7 +431,7 @@ impl Accumulator {
     fn finish(
         mut self,
         key: String,
-        now_ms: u64,
+        now: Wall,
         total_cost: f64,
         total_tokens_all: u64,
     ) -> StatsBucket {
@@ -501,8 +501,7 @@ impl Accumulator {
             total_tokens,
             cache_hit_pct,
             cache_misses: self.cache_misses,
-            last_miss_age_ms: (self.cache_misses > 0)
-                .then(|| now_ms.saturating_sub(self.last_miss_end_ms)),
+            last_miss_age_ms: (self.cache_misses > 0).then(|| now.since(self.last_miss_end_ms)),
             recached_tokens: self.recached_tokens,
             cost_usd: self.cost_usd,
             estimated_usd: self.estimated_usd,
@@ -538,7 +537,7 @@ impl Accumulator {
 #[derive(Clone, Copy, Debug)]
 struct Warm {
     tokens: u64,
-    ended_ms: u64,
+    ended: Wall,
     ttl: Option<CacheTtl>,
 }
 
@@ -597,8 +596,8 @@ impl Named {
 pub struct SessionCursor<'a> {
     agg: &'a mut Aggregator,
     session_id: String,
-    created_ms: u64,
-    last_ms: u64,
+    created_ms: Wall,
+    last_ms: Wall,
     profile: String,
     model: String,
     provider: String,
@@ -683,13 +682,16 @@ impl<'a> SessionCursor<'a> {
         prompt: u64,
         read: u64,
         write: u64,
-        ended_ms: u64,
+        ended: Option<Wall>,
         ttl: Option<CacheTtl>,
     ) -> bool {
+        // An attempt that does not say when it ended measures nothing.
+        let Some(ended) = ended else {
+            return false;
+        };
         let miss = self.warm.is_some_and(|warm| {
             warm.tokens >= CACHE_MISS_MIN_TOKENS
-                && ended_ms > 0
-                && ended_ms.saturating_sub(warm.ended_ms) <= warm.kept_ms()
+                && ended.since(warm.ended) <= warm.kept_ms()
                 && prompt >= warm.tokens
                 && read.saturating_mul(10) < warm.tokens
                 && write.saturating_mul(2) >= prompt
@@ -698,13 +700,11 @@ impl<'a> SessionCursor<'a> {
         // Whatever it sent is the prefix that stands now, longer or shorter:
         // a rewritten context replaced what was warm, and is what the next
         // attempt begins with.
-        if ended_ms > 0 {
-            self.warm = Some(Warm {
-                tokens: prompt,
-                ended_ms,
-                ttl,
-            });
-        }
+        self.warm = Some(Warm {
+            tokens: prompt,
+            ended,
+            ttl,
+        });
         miss
     }
 
@@ -724,7 +724,7 @@ impl<'a> SessionCursor<'a> {
                 }
             }
             Record::Started { at_ms, .. } => {
-                if *at_ms > 0 {
+                if at_ms.millis() > 0 {
                     self.last_ms = *at_ms;
                 }
             }
@@ -755,12 +755,8 @@ impl<'a> SessionCursor<'a> {
                 }
             }
             Record::Attempt(attempt) => {
-                let ts = if attempt.ended_unix_ms > 0 {
-                    self.last_ms = attempt.ended_unix_ms;
-                    attempt.ended_unix_ms
-                } else {
-                    self.last_ms
-                };
+                let ts = attempt.ended_unix_ms.unwrap_or(self.last_ms);
+                self.last_ms = ts;
                 let usage = attempt.usage;
                 let prompt_tokens = usage.map_or(0, |u| u.prompt_tokens);
                 let cached_tokens = usage.and_then(|u| u.cached_tokens).unwrap_or(0);
@@ -928,8 +924,8 @@ impl Aggregator {
         SessionCursor {
             agg: self,
             session_id,
-            created_ms: 0,
-            last_ms: 0,
+            created_ms: Wall::default(),
+            last_ms: Wall::default(),
             profile: "default".into(),
             model: "unknown".into(),
             provider: "unknown".into(),
@@ -943,7 +939,7 @@ impl Aggregator {
         }
     }
 
-    fn matches_base(&self, ts: u64, model: &str, provider: &str, profile: &str) -> bool {
+    fn matches_base(&self, ts: Wall, model: &str, provider: &str, profile: &str) -> bool {
         if let Some(since) = self.filter.since_ms
             && ts < since
         {
@@ -979,7 +975,7 @@ impl Aggregator {
 
     fn matches_attempt(
         &self,
-        ts: u64,
+        ts: Wall,
         model: &str,
         provider: &str,
         profile: &str,
@@ -993,9 +989,9 @@ impl Aggregator {
         self.matches_base(ts, model, provider, profile)
     }
 
-    /// The report, with ages counted back from `now_ms`: the aggregator holds
+    /// The report, with ages counted back from `now`: the aggregator holds
     /// no clock of its own.
-    pub fn finish(self, now_ms: u64) -> StatsReport {
+    pub fn finish(self, now: Wall) -> StatsReport {
         let total_cost = self.summary.cost_usd;
         let total_tokens = self
             .summary
@@ -1004,11 +1000,11 @@ impl Aggregator {
         let group_by = self.filter.group_by;
         let summary = self
             .summary
-            .finish("total".into(), now_ms, total_cost, total_tokens);
+            .finish("total".into(), now, total_cost, total_tokens);
         let mut buckets: Vec<StatsBucket> = self
             .buckets
             .into_iter()
-            .map(|(k, acc)| acc.finish(k, now_ms, total_cost, total_tokens))
+            .map(|(k, acc)| acc.finish(k, now, total_cost, total_tokens))
             .collect();
 
         match group_by {
@@ -1042,14 +1038,14 @@ fn provider_name(endpoint: &str) -> String {
     Url::parse(endpoint).map_or_else(|_| endpoint.to_owned(), |url| url.host().to_owned())
 }
 
-fn bucket_key(group_by: GroupBy, ts_ms: u64, model: &str, provider: &str, profile: &str) -> String {
+fn bucket_key(group_by: GroupBy, ts: Wall, model: &str, provider: &str, profile: &str) -> String {
     match group_by {
         GroupBy::Model => model.to_owned(),
         GroupBy::Provider => provider.to_owned(),
         GroupBy::Profile => profile.to_owned(),
-        GroupBy::Day => format_day(ts_ms),
-        GroupBy::Week => format_week(ts_ms),
-        GroupBy::Month => format_month(ts_ms),
+        GroupBy::Day => format_day(ts),
+        GroupBy::Week => format_week(ts),
+        GroupBy::Month => format_month(ts),
     }
 }
 
@@ -1063,7 +1059,7 @@ fn percentile(sorted: &[u64], pct: u64) -> Option<u64> {
 
 /// Parses `--since` / `--until` values: `YYYY-MM-DD`, `<N>d`, `<N>h`, or `all`.
 /// `end_of_day` shifts bare `YYYY-MM-DD` dates to `23:59:59.999` UTC for `--until`.
-pub fn parse_time_bound(text: &str, now_ms: u64, end_of_day: bool) -> Result<Option<u64>, String> {
+pub fn parse_time_bound(text: &str, now: Wall, end_of_day: bool) -> Result<Option<Wall>, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
         return Ok(None);
@@ -1071,12 +1067,12 @@ pub fn parse_time_bound(text: &str, now_ms: u64, end_of_day: bool) -> Result<Opt
     if let Some(days) = trimmed.strip_suffix('d')
         && let Ok(n) = days.parse::<u64>()
     {
-        return Ok(Some(now_ms.saturating_sub(n.saturating_mul(MS_PER_DAY))));
+        return Ok(Some(now.before(n.saturating_mul(MS_PER_DAY))));
     }
     if let Some(hours) = trimmed.strip_suffix('h')
         && let Ok(n) = hours.parse::<u64>()
     {
-        return Ok(Some(now_ms.saturating_sub(n.saturating_mul(MS_PER_HOUR))));
+        return Ok(Some(now.before(n.saturating_mul(MS_PER_HOUR))));
     }
     if let Some(days) = parse_ymd(trimmed) {
         let base = (days as u64).saturating_mul(MS_PER_DAY);
@@ -1085,7 +1081,7 @@ pub fn parse_time_bound(text: &str, now_ms: u64, end_of_day: bool) -> Result<Opt
         } else {
             base
         };
-        return Ok(Some(ms));
+        return Ok(Some(Wall::from_millis(ms)));
     }
     Err(format!(
         "invalid time bound {text:?}; use YYYY-MM-DD, <N>d, <N>h, or all"
@@ -1130,19 +1126,19 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-pub fn format_day(ts_ms: u64) -> String {
-    let (y, m, d) = civil_from_days((ts_ms / MS_PER_DAY) as i64);
+pub fn format_day(ts: Wall) -> String {
+    let (y, m, d) = civil_from_days((ts.millis() / MS_PER_DAY) as i64);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-pub fn format_month(ts_ms: u64) -> String {
-    let (y, m, _) = civil_from_days((ts_ms / MS_PER_DAY) as i64);
+pub fn format_month(ts: Wall) -> String {
+    let (y, m, _) = civil_from_days((ts.millis() / MS_PER_DAY) as i64);
     format!("{y:04}-{m:02}")
 }
 
-pub fn format_week(ts_ms: u64) -> String {
+pub fn format_week(ts: Wall) -> String {
     // Anchor to Monday of the UTC week (1970-01-01 was Thursday -> +3).
-    let days = (ts_ms / MS_PER_DAY) as i64;
+    let days = (ts.millis() / MS_PER_DAY) as i64;
     let dow = (days + 3).rem_euclid(7);
     let monday = days - dow;
     let (y, m, d) = civil_from_days(monday);
@@ -1804,7 +1800,7 @@ mod tests {
             output_ms: Some(Stretch::at(200).through(900)),
             answer_ms: Some(Stretch::at(300).through(900)),
             usage,
-            ended_unix_ms: ended_ms,
+            ended_unix_ms: Some(Wall::from_millis(ended_ms)),
             body_sha256: "0".repeat(16),
             ..Attempt::default()
         })
@@ -1844,7 +1840,7 @@ mod tests {
         let mut agg = Aggregator::new(StatsFilter::default(), billings);
 
         read(&mut agg, "s1", records, &mut Vec::new());
-        agg.finish(now)
+        agg.finish(Wall::from_millis(now))
     }
 
     fn report_of(records: &[Record]) -> StatsReport {
@@ -1853,15 +1849,19 @@ mod tests {
 
     #[test]
     fn aggregates_tokens_cache_cost_ttft_speeds_and_date_filters() {
-        let day1 = parse_time_bound("2026-04-01", 0, false).unwrap().unwrap();
-        let day2 = parse_time_bound("2026-04-02", 0, false).unwrap().unwrap();
+        let day1 = parse_time_bound("2026-04-01", Wall::from_millis(0), false)
+            .unwrap()
+            .unwrap();
+        let day2 = parse_time_bound("2026-04-02", Wall::from_millis(0), false)
+            .unwrap()
+            .unwrap();
         assert_eq!(format_day(day1), "2026-04-01");
         assert_eq!(format_month(day2), "2026-04");
 
         let mut agg = Aggregator::new(
             StatsFilter {
                 since_ms: Some(day1),
-                until_ms: parse_time_bound("2026-04-02", 0, true).unwrap(),
+                until_ms: parse_time_bound("2026-04-02", Wall::from_millis(0), true).unwrap(),
                 group_by: GroupBy::Model,
                 range: Some("2026-04-01".into()),
                 ..StatsFilter::default()
@@ -1900,14 +1900,14 @@ mod tests {
                     decode: None,
                 }),
                 cold_usd_estimate: Some(0.15),
-                ended_unix_ms: day1 + 1000,
+                ended_unix_ms: Some(day1.after(1000)),
                 ..Attempt::default()
             }),
         ];
         let mut rows = Vec::new();
         read(&mut agg, "s1", &records, &mut rows);
 
-        let report = agg.finish(NOW);
+        let report = agg.finish(Wall::from_millis(NOW));
         assert_eq!(rows.len(), 1);
         assert_eq!(report.summary.attempts, 1);
         assert_eq!(report.summary.requests, 1);
@@ -2069,7 +2069,7 @@ mod tests {
             cursor.line(&attempt, &mut emit);
         }
 
-        let report = agg.finish(NOW);
+        let report = agg.finish(Wall::from_millis(NOW));
         assert_eq!(report.skipped_lines, 0);
         assert_eq!(rows[0].model, "deepseek-v4.1-flash");
         assert_eq!(rows[0].provider, "opencode.ai");
@@ -2098,7 +2098,7 @@ mod tests {
             }
         }
 
-        let report = agg.finish(NOW);
+        let report = agg.finish(Wall::from_millis(NOW));
         assert_eq!(report.skipped_lines, 2);
         assert_eq!(report.all_time_attempts, 0);
         // What was lost is said, not merely dropped.
@@ -2130,7 +2130,7 @@ mod tests {
 
             cursor.line(&attempt, &mut emit);
             drop(cursor);
-            let report = agg.finish(NOW);
+            let report = agg.finish(Wall::from_millis(NOW));
             let page = render_text(&report, 80);
 
             (report.summary.tool_calls, page)
@@ -2166,7 +2166,7 @@ mod tests {
         // group began with an attempt the view cannot see.
         let mut agg = Aggregator::new(
             StatsFilter {
-                since_ms: Some(NOW - 1),
+                since_ms: Some(Wall::from_millis(NOW - 1)),
                 ..StatsFilter::default()
             },
             Billings::default(),
@@ -2177,7 +2177,7 @@ mod tests {
             &[retried(1, NOW - 10), retried(2, NOW)],
             &mut Vec::new(),
         );
-        let report = agg.finish(NOW);
+        let report = agg.finish(Wall::from_millis(NOW));
         assert_eq!(report.summary.attempts, 1);
         assert_eq!(report.summary.requests, 1);
     }
@@ -2199,14 +2199,14 @@ mod tests {
         );
         let mut agg = Aggregator::new(
             StatsFilter {
-                since_ms: Some(NOW - 5),
+                since_ms: Some(Wall::from_millis(NOW - 5)),
                 ..StatsFilter::default()
             },
             Billings::default(),
         );
         read(&mut agg, "s1", &[first, retry], &mut Vec::new());
 
-        let report = agg.finish(NOW);
+        let report = agg.finish(Wall::from_millis(NOW));
         assert_eq!(report.summary.attempts, 1);
         assert_eq!(report.summary.requests, 1);
     }
@@ -2359,7 +2359,7 @@ mod tests {
         // first one's, and the miss is still the session's fact.
         let mut agg = Aggregator::new(
             StatsFilter {
-                since_ms: Some(NOW + 1),
+                since_ms: Some(Wall::from_millis(NOW + 1)),
                 ..StatsFilter::default()
             },
             Billings::default(),
@@ -2374,7 +2374,7 @@ mod tests {
             &mut Vec::new(),
         );
 
-        let report = agg.finish(NOW + 60_000);
+        let report = agg.finish(Wall::from_millis(NOW + 60_000));
         assert_eq!(report.summary.attempts, 1);
         assert_eq!(report.summary.cache_misses, 1);
         assert_eq!(report.summary.last_miss_age_ms, Some(0));
@@ -2403,7 +2403,7 @@ mod tests {
             ],
             &mut Vec::new(),
         );
-        let page = render_text(&agg.finish(NOW), 200);
+        let page = render_text(&agg.finish(Wall::from_millis(NOW)), 200);
 
         assert!(page.contains("$1234.50"), "{page}");
         assert!(!page.contains("$1234.5000"), "{page}");
@@ -2431,7 +2431,7 @@ mod tests {
         );
 
         read(&mut agg, "s1", &records, &mut Vec::new());
-        agg.finish(NOW)
+        agg.finish(Wall::from_millis(NOW))
     }
 
     /// The table alone: its heading, its rule, and its rows.
@@ -2543,7 +2543,7 @@ mod tests {
             &[frame("claude-opus"), estimated],
             &mut Vec::new(),
         );
-        let report = agg.finish(NOW);
+        let report = agg.finish(Wall::from_millis(NOW));
 
         assert_eq!(report.summary.estimated, 1);
         let whole = "usage · until 2026-04-01 · local rates";
@@ -2677,7 +2677,7 @@ mod tests {
             &mut Vec::new(),
         );
 
-        let report = agg.finish(NOW);
+        let report = agg.finish(Wall::from_millis(NOW));
         assert_eq!(report.summary.attempts, 0);
         assert_eq!(report.all_time_attempts, 1);
         assert_eq!(
@@ -2702,7 +2702,7 @@ mod tests {
             &[attempt(Some(usage(1_000, 0, 0, Some(0.25))), NOW)],
             &mut Vec::new(),
         );
-        let report = agg.finish(NOW);
+        let report = agg.finish(Wall::from_millis(NOW));
 
         assert_eq!(report.scope(), "30d");
         let page = render_text(&report, 80);

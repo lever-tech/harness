@@ -265,7 +265,7 @@ fn read_tail(file: &mut File, length: u64) -> io::Result<Vec<u8>> {
 /// line is JSON whatever `client` holds: it is written as a string of it,
 /// never trusted to be one already.
 fn keep(file: &Mutex<File>, clock: &Clock, client: &str, name: &str, line: &[u8]) {
-    let at = clock.wall_ms();
+    let at = clock.wall().millis();
     let client = serde_json::Value::from(client);
     let head = format!(r#"{{"at":{at},"client":{client},"{name}":"#);
 

@@ -2,7 +2,7 @@
 use super::*;
 
 /// The reading of a spec whose headers are `values`, at `now`.
-fn read(spec: &Spec, values: &[(&str, &str)], now: u64) -> Limits {
+fn read(spec: &Spec, values: &[(&str, &str)], now: Wall) -> Limits {
     spec.read(now, |name| {
         values
             .iter()
@@ -21,9 +21,9 @@ fn window(label: &str, used: &str, scale: Scale) -> WindowSpec {
 }
 
 /// The test epoch: a wall time these readings are taken at.
-const NOW: u64 = 1_700_000_000_000;
+const NOW: Wall = Wall::from_millis(1_700_000_000_000);
 /// 2027-01-01T00:00:00Z, as Unix milliseconds.
-const JAN_2027: u64 = 1_798_761_600_000;
+const JAN_2027: Wall = Wall::from_millis(1_798_761_600_000);
 
 #[test]
 fn a_percent_header_and_a_fraction_header_read_the_same_window() {
@@ -82,13 +82,16 @@ fn a_reset_reads_as_epoch_rfc3339_or_seconds_after() {
     );
     assert_eq!(
         reset(Form::Rfc3339, "2027-01-01T00:00:00.250Z"),
-        Some(JAN_2027 + 250)
+        Some(JAN_2027.after(250))
     );
     assert_eq!(
         reset(Form::Rfc3339, "2026-12-31T19:00:00-05:00"),
         Some(JAN_2027)
     );
-    assert_eq!(reset(Form::SecondsAfter, "3600"), Some(NOW + 3_600_000));
+    assert_eq!(
+        reset(Form::SecondsAfter, "3600"),
+        Some(NOW.after(3_600_000))
+    );
     // A reset that does not read is no reset.
     assert_eq!(reset(Form::Epoch, ""), None);
 }
@@ -194,7 +197,7 @@ fn a_window_past_its_reset_is_dropped_and_never_shown_stale() {
             Window {
                 label: "5h".into(),
                 used: 0.37,
-                reset_ms: Some(NOW + 1),
+                reset_ms: Some(NOW.after(1)),
             },
             Window {
                 label: "7d".into(),
@@ -205,7 +208,7 @@ fn a_window_past_its_reset_is_dropped_and_never_shown_stale() {
     };
 
     assert_eq!(reading.line(NOW).as_deref(), Some("5h 37% · 7d 12%"));
-    assert_eq!(reading.line(NOW + 1).as_deref(), Some("7d 12%"));
+    assert_eq!(reading.line(NOW.after(1)).as_deref(), Some("7d 12%"));
 
     let spent = Limits {
         windows: vec![Window {

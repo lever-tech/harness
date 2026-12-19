@@ -1,6 +1,7 @@
 //! The zoom changes how every block is folded, and a press on a block's own
 //! head folds that block alone.
 use super::*;
+use lh_core::time::Wall;
 use lh_view::page::Zoom;
 
 /// The first rows of the history: the block a person is reading. A zoom
@@ -270,7 +271,7 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
                 run: 1,
                 phase: lh_core::status::Phase::Thinking,
                 phase_elapsed_ms: 0,
-                turn_started_unix_ms: 0,
+                turn_started_unix_ms: Wall::from_millis(0),
                 turn_elapsed_ms: 0,
                 attempt: 1,
                 retry: None,

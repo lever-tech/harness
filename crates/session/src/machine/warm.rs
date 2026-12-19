@@ -50,7 +50,7 @@ impl Machine {
         // says so to every view, and keeps it from being put away while the
         // prefix is on its way.
         let turn = self.state.turns();
-        self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
+        self.ledger = Some(Ledger::new(turn, now.at, now.wall));
 
         self.request(RequestMode::Warm.into(), now)
     }

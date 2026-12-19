@@ -1,5 +1,6 @@
 //! What goes over a connection reads back as it was sent, in a form that
 //! is written down here so that it does not change by accident.
+use lh_core::time::Wall;
 use lh_core::{
     model::Effort,
     policy::Approval,
@@ -422,7 +423,7 @@ fn every_message_down_reads_back_as_it_was() {
         run: 1,
         phase: Phase::Thinking,
         phase_elapsed_ms: 10,
-        turn_started_unix_ms: 1_700_000_000_000,
+        turn_started_unix_ms: Wall::from_millis(1_700_000_000_000),
         turn_elapsed_ms: 20,
         attempt: 1,
         retry: None,
@@ -480,7 +481,7 @@ fn every_message_down_reads_back_as_it_was() {
         usage: UsageTotal::default(),
         context_tokens: Some(200_000),
         context_used: Some(42_000),
-        active_ms: 5,
+        active_ms: Wall::from_millis(5),
         phase: None,
         call: None,
         ended: Some(Ended {

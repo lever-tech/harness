@@ -201,7 +201,7 @@ pub struct ToolResult {
     pub error: Option<String>,
     /// When the call began, on the wall clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_ms: Option<u64>,
+    pub started_ms: Option<crate::time::Wall>,
     /// The call's primary value, when it produced one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<crate::value::Ref>,

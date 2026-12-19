@@ -1,4 +1,5 @@
 //! One session's actor over a real file, with workers that only take notes.
+use lh_core::time::Wall;
 use lh_core::{
     argv::{Argv, Shell},
     conversation::{Call, Message, Prompt, Role},
@@ -1406,7 +1407,7 @@ fn window(used: f64, reset_ms: Option<u64>) -> lh_core::limits::Window {
     lh_core::limits::Window {
         label: "5h".into(),
         used,
-        reset_ms,
+        reset_ms: reset_ms.map(Wall::from_millis),
     }
 }
 
@@ -1445,7 +1446,7 @@ fn a_reading_says_nothing_new_again_until_it_says_another_thing() {
     assert_eq!(
         told[0]
             .as_ref()
-            .and_then(|limits| limits.line(1_000_000))
+            .and_then(|limits| limits.line(Wall::from_millis(1_000_000)))
             .as_deref(),
         Some("5h 37%")
     );
@@ -1458,7 +1459,7 @@ fn a_reading_says_nothing_new_again_until_it_says_another_thing() {
     assert_eq!(
         told[0]
             .as_ref()
-            .and_then(|limits| limits.line(1_000_000))
+            .and_then(|limits| limits.line(Wall::from_millis(1_000_000)))
             .as_deref(),
         Some("5h 40%")
     );

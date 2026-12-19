@@ -2,6 +2,7 @@
 //!
 //! Shared by CLI (`lh stats`), `lh serve` (`GET /api/stats`), and TUI (`/stats`).
 use super::{Invocation, state_dir};
+use lh_core::time::Wall;
 use lh_core::{
     error::{Error, Fact, Result},
     record::Purpose,
@@ -19,8 +20,8 @@ use std::{
 
 const MAX_AGENT_DEPTH: usize = 16;
 
-pub(crate) fn now_ms() -> u64 {
-    lh_host::clock::Clock::default().wall_ms()
+pub(crate) fn now() -> Wall {
+    lh_host::clock::Clock::default().wall()
 }
 
 pub(crate) fn parse_purpose(text: &str) -> std::result::Result<Purpose, String> {
@@ -35,7 +36,7 @@ pub(crate) fn parse_purpose(text: &str) -> std::result::Result<Purpose, String> 
 }
 
 /// Scans the session logs under `state_dir`, nested child agents included,
-/// and produces one `StatsReport`, its ages counted back from `now_ms`. Every
+/// and produces one `StatsReport`, its ages counted back from `now`. Every
 /// session is under `sessions/`; a put-away root is marked, and is left out
 /// when `include_archived` is false.
 pub(crate) fn collect(
@@ -43,16 +44,16 @@ pub(crate) fn collect(
     filter: StatsFilter,
     billings: &Billings,
     include_archived: bool,
-    now_ms: u64,
+    now: Wall,
     emit_row: &mut dyn FnMut(&AttemptRow),
 ) -> Result<StatsReport> {
     let mut agg = Aggregator::new(filter, billings.clone());
     let root = state_dir.join("sessions");
     if !root.is_dir() {
-        return Ok(agg.finish(now_ms));
+        return Ok(agg.finish(now));
     }
     let Ok(entries) = fs::read_dir(&root) else {
-        return Ok(agg.finish(now_ms));
+        return Ok(agg.finish(now));
     };
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else {
@@ -68,7 +69,7 @@ pub(crate) fn collect(
         let id = entry.file_name().to_string_lossy().into_owned();
         scan_session(&dir, &id, 0, &mut agg, emit_row);
     }
-    Ok(agg.finish(now_ms))
+    Ok(agg.finish(now))
 }
 
 fn scan_session(
@@ -121,7 +122,7 @@ fn scan_session(
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let state = state_dir(invocation)?;
     let billings = super::setup::billings(invocation)?;
-    let now = now_ms();
+    let now = now();
 
     let since_ms = match invocation.get("since") {
         Some(text) => parse_time_bound(text, now, false)

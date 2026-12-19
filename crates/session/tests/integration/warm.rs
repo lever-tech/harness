@@ -248,7 +248,10 @@ fn a_reply_the_budget_cut_is_what_a_warm_asked_for() {
     let glance = session.machine.state().glance();
     assert_eq!(glance.measured.unwrap().prompt_tokens, 100);
     assert_eq!(attempt.ms, 700);
-    assert_eq!(glance.measured_ms, attempt.ended_unix_ms - attempt.ms);
+    assert_eq!(
+        glance.measured_ms,
+        attempt.ended_unix_ms.unwrap().before(attempt.ms)
+    );
 
     assert_eq!(
         session.machine.state().measured_len(),
@@ -641,7 +644,10 @@ fn a_cut_warm_keeps_usage_clean_and_updates_measured_len_after_rewind() {
     let glance = session.machine.state().glance();
     assert_eq!(glance.measured.unwrap().prompt_tokens, 80);
     assert_eq!(attempt.ms, 700);
-    assert_eq!(glance.measured_ms, attempt.ended_unix_ms - attempt.ms);
+    assert_eq!(
+        glance.measured_ms,
+        attempt.ended_unix_ms.unwrap().before(attempt.ms)
+    );
     assert!(glance.usage.complete);
     assert_eq!(glance.usage.unknown, 0);
     assert_eq!(
@@ -731,7 +737,10 @@ fn a_non_cut_warm_after_rewind_updates_measured_len() {
     let glance = session.machine.state().glance();
     assert_eq!(glance.measured.unwrap().prompt_tokens, 80);
     assert_eq!(attempt.ms, 700);
-    assert_eq!(glance.measured_ms, attempt.ended_unix_ms - attempt.ms);
+    assert_eq!(
+        glance.measured_ms,
+        attempt.ended_unix_ms.unwrap().before(attempt.ms)
+    );
     assert_eq!(
         session.machine.state().measured_len(),
         session.machine.state().context().len()

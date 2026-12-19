@@ -1,6 +1,7 @@
 //! The records of a session log: one JSON object per line, appended and never
 //! rewritten. A record's place in the log is its address, and every other
 //! fact about a session is derived from the records before it.
+use lh_core::time::Wall;
 use lh_core::{
     argv::Shell,
     conversation::{Message, child_named, store_named},
@@ -90,7 +91,7 @@ pub enum Record {
     /// Queued prompts given back unused: their senders hold the text again.
     Withdrawn { inputs: Vec<u64> },
     /// A turn begins.
-    Started { turn: u64, at_ms: u64 },
+    Started { turn: u64, at_ms: Wall },
     /// A message enters the context. `input` names the queued prompt a user
     /// message consumes; `completions` names the completion records a digest
     /// message delivers.
@@ -194,7 +195,7 @@ pub struct Header {
     /// what a shell set anew, or one of an agent the session starts, reads
     /// `$PWD` and its relative directories from.
     pub directory: PathBuf,
-    pub created_ms: u64,
+    pub created_ms: Wall,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -214,7 +215,7 @@ pub struct Accepted {
     /// Media files attached to the prompt, stored in `objects/`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Media>,
-    pub at_ms: u64,
+    pub at_ms: Wall,
     #[serde(default, skip_serializing_if = "InputOrigin::is_view")]
     pub origin: InputOrigin,
 }

@@ -46,8 +46,8 @@ pub(super) fn finish(
         started_ms: Some(
             settings
                 .clock
-                .wall_ms()
-                .saturating_sub(settings.clock.since_moment(started)),
+                .wall()
+                .before(settings.clock.since_moment(started)),
         ),
         ..ToolResult::new(Status::Exited)
     };

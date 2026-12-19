@@ -2,6 +2,7 @@
 //! same figures in JSON, a line an attempt in JSONL, and a page too narrow to
 //! hold the table. The state is crafted, so what the numbers are is known
 //! before the binary is asked.
+use lh_core::time::Wall;
 use lh_core::{
     model::{CacheTtl, Wire},
     record::{Attempt, Frame, Purpose},
@@ -50,7 +51,7 @@ fn header() -> Record {
         version: VERSION,
         shells: Vec::new(),
         directory: "/".into(),
-        created_ms: 1,
+        created_ms: Wall::from_millis(1),
     })
 }
 
@@ -82,7 +83,7 @@ fn attempt(prompt: u64, completion: u64, cost: Option<f64>, estimate: Option<f64
         unsent_thinking: 0,
         cost_usd_estimate: estimate,
         cold_usd_estimate: None,
-        ended_unix_ms: 1_000,
+        ended_unix_ms: Some(Wall::from_millis(1_000)),
     })
 }
 

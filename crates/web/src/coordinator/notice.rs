@@ -10,6 +10,7 @@
 //! terminal's help does.
 use super::Coordinator;
 use crate::state::NoticeOut;
+use lh_core::time::Wall;
 use std::collections::VecDeque;
 
 /// How long a notice stands in the status slot.
@@ -52,9 +53,9 @@ pub(super) struct Notice {
     /// are another saying: a page times the one it is showing, and starts
     /// again when this changes.
     id: u64,
-    /// When it was said, milliseconds since 1970 as far as this client has
-    /// been told, where it has been told at all.
-    at_unix_ms: Option<u64>,
+    /// When it was said, as far as this client has been told, where it has
+    /// been told at all.
+    at_unix_ms: Option<Wall>,
 }
 
 impl Notice {
@@ -88,7 +89,7 @@ impl Notice {
         let Some(at) = self.at_unix_ms else {
             return String::new();
         };
-        let day = i128::from(at / 1000) + i128::from(utc_offset_seconds);
+        let day = i128::from(at.millis() / 1000) + i128::from(utc_offset_seconds);
         let day = day.rem_euclid(86_400);
         let (hour, minute, second) = (day / 3600, day % 3600 / 60, day % 60);
 
@@ -108,7 +109,7 @@ impl Log {
     /// Numbers `text` as the next saying, keeps it, and answers it: the words
     /// are what the person would read, cut where they are longer than
     /// [`TEXT_MOST`] and marked so, and `at_unix_ms` is when they were said.
-    fn say(&mut self, severity: Severity, text: String, at_unix_ms: Option<u64>) -> Notice {
+    fn say(&mut self, severity: Severity, text: String, at_unix_ms: Option<Wall>) -> Notice {
         self.number = self.number.saturating_add(1);
 
         let notice = Notice {

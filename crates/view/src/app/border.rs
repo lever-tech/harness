@@ -248,11 +248,11 @@ impl App {
                 muted((running > 0).then(|| format!("{running} running")))
             }
             Part::Plan => {
-                let plan = crate::limits(mirror, self.wall_ms())?;
+                let plan = crate::limits(mirror, self.wall())?;
 
                 Some((plan.style, plan.text))
             }
-            Part::Cache => muted(crate::cache_warmth(mirror, self.wall_ms())),
+            Part::Cache => muted(crate::cache_warmth(mirror, self.wall())),
             Part::Zoom => muted((self.zoom != self.usual).then(|| self.zoom.name().to_owned())),
         }
     }
@@ -330,9 +330,9 @@ impl App {
     /// nothing was counted at, and nothing past either — or when a plan's
     /// window resets, whichever comes first.
     pub(super) fn border_due(&self, now_ms: u64) -> Option<u64> {
-        let cache = crate::cache_due_in(&self.view.mirror, self.wall_ms())
+        let cache = crate::cache_due_in(&self.view.mirror, self.wall())
             .map(|in_ms| now_ms.saturating_add(in_ms));
-        let reset = crate::next_reset(&self.view.mirror, self.wall_ms())
+        let reset = crate::next_reset(&self.view.mirror, self.wall())
             .map(|left| now_ms.saturating_add(left));
 
         match (cache, reset) {

@@ -8,6 +8,7 @@ use crate::{
     executor::{self, Variables},
 };
 use crate::{config::Config, error::PathLabel};
+use lh_core::time::Wall;
 use lh_core::{
     error::{Error, Fact, Result},
     lock,
@@ -140,7 +141,7 @@ type Name = (PathBuf, String, [u8; 32]);
 struct Held {
     key: String,
     /// When it was printed, by the wall: a clock that went back makes it stale.
-    at_ms: u64,
+    at_ms: Wall,
 }
 impl Default for Keys {
     fn default() -> Self {
@@ -158,8 +159,8 @@ impl Keys {
             return api_key(cfg, command, flag, clock);
         }
         let hold = u64::from(lh_config::settings::API_KEY_HOLD_S) * 1000;
-        let now = clock.wall_ms();
-        let fresh = |held: &Held| now >= held.at_ms && now - held.at_ms < hold;
+        let now = clock.wall();
+        let fresh = |held: &Held| now >= held.at_ms && now.since(held.at_ms) < hold;
 
         let slot = {
             let mut slots = lock(&self.0);
@@ -182,7 +183,7 @@ impl Keys {
         let key = api_key(cfg, command, flag, clock)?;
         *held = Some(Held {
             key: key.clone(),
-            at_ms: clock.wall_ms(),
+            at_ms: clock.wall(),
         });
         Ok(key)
     }

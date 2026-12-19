@@ -700,6 +700,7 @@ mod tests {
     use super::*;
     use crate::page::lines::{Env, Lines};
     use lh_core::status::{Phase, Status};
+    use lh_core::time::Wall;
     use lh_session::{
         machine::{Delta, Live},
         protocol::Event as MachineEvent,
@@ -733,7 +734,7 @@ mod tests {
                     run: 1,
                     phase: Phase::Thinking,
                     phase_elapsed_ms: 0,
-                    turn_started_unix_ms: 0,
+                    turn_started_unix_ms: Wall::from_millis(0),
                     turn_elapsed_ms: 0,
                     attempt: 1,
                     retry: None,

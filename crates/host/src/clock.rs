@@ -114,22 +114,19 @@ impl Clock {
         Moment::from_millis(millis(elapsed))
     }
     /// The wall clock as the portable value a session header or a `done`
-    /// carries.
+    /// carries: the start of 1970 if the system's clock is before it.
     pub fn wall(&self) -> Wall {
-        Wall::from_millis(self.wall_ms())
-    }
-    pub fn since(&self, then: Instant) -> Duration {
-        self.now().saturating_duration_since(then)
-    }
-    /// The wall time in Unix milliseconds; 0 if the system's clock is
-    /// before 1970.
-    pub fn wall_ms(&self) -> u64 {
-        match &self.test {
+        let ms = match &self.test {
             Some(test) => TEST_START_MS.saturating_add(test.elapsed_ms()),
             None => SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, millis),
-        }
+        };
+
+        Wall::from_millis(ms)
+    }
+    pub fn since(&self, then: Instant) -> Duration {
+        self.now().saturating_duration_since(then)
     }
     /// Waits `duration`, ending early with `Cancelled` once `flag` is set.
     /// A test clock moves forward by it at once.
@@ -415,7 +412,7 @@ mod tests {
         let file = dir.path().join("clock");
         let clock = Clock::test(Some(file.clone()));
         let start = clock.now();
-        assert_eq!(clock.wall_ms(), TEST_START_MS);
+        assert_eq!(clock.wall(), Wall::from_millis(TEST_START_MS));
         // An hour of sleep takes no time, and cancellation still counts.
         clock
             .sleep(&Flag::new(false), Duration::from_secs(3600))
@@ -431,7 +428,7 @@ mod tests {
             assert_eq!(clock.since(start), Duration::from_millis(3_601_500));
         }
         clock.advance(Duration::from_millis(500));
-        assert_eq!(clock.wall_ms(), TEST_START_MS + 3_602_000);
+        assert_eq!(clock.wall(), Wall::from_millis(TEST_START_MS + 3_602_000));
         // Copies share one time.
         assert_eq!(clock.clone().since(start), Duration::from_millis(3_602_000));
     }

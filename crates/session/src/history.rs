@@ -16,7 +16,7 @@ use lh_core::{
     conversation::{Call, Message, Prompt, Role, ToolResult},
     error::Error,
     record::{Attempt, Failure, PolicyRecord, Purpose},
-    time::Stretch,
+    time::{Stretch, Wall},
     usage::UsageTotal,
 };
 use std::{ops::Deref, sync::Arc};
@@ -218,7 +218,7 @@ impl Deref for Refused {
 #[derive(Clone)]
 pub struct Turn {
     pub number: u64,
-    pub started_ms: u64,
+    pub started_ms: Wall,
     /// What its requests counted so far.
     pub usage: UsageTotal,
     /// First output from the first reply attempt with an observed stream.

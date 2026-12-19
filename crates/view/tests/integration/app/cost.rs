@@ -2,6 +2,7 @@
 use super::sessions::{at, brief, known};
 use super::*;
 use crate::common::attempt;
+use lh_core::time::Wall;
 use lh_core::usage::{Billing, UsageTotal};
 use serde_json::json;
 
@@ -49,7 +50,7 @@ fn spending(app: &mut App) {
             }))
             .unwrap(),
         ),
-        measured_ms: 1,
+        measured_ms: Wall::from_millis(1),
         ..Glance::default()
     };
     let head = Event::Head {
@@ -371,7 +372,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     let measured = json!({"prompt_tokens": 41_000, "completion_tokens": 1_400});
     let glance = Glance {
         measured: Some(serde_json::from_value(measured).unwrap()),
-        measured_ms: 1,
+        measured_ms: Wall::from_millis(1),
         ..Glance::default()
     };
     let frame = json!({

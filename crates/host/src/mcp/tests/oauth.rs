@@ -88,8 +88,8 @@ pub(crate) fn token(clock: &Clock, fresh: bool) -> Token {
     Token {
         access_token: "synthetic-access".into(),
         refresh_token: Some("synthetic-refresh".into()),
-        expires_at_ms: clock.wall_ms() + 60_000,
-        refresh_at_ms: clock.wall_ms() + if fresh { 30_000 } else { 0 },
+        expires_at_ms: clock.wall().after(60_000),
+        refresh_at_ms: clock.wall().after(if fresh { 30_000 } else { 0 }),
         scopes: vec!["tools".into()],
         client_id: "registered-client".into(),
         token_endpoint: ENDPOINT.into(),

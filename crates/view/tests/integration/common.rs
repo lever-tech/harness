@@ -1,5 +1,6 @@
 //! Records written by hand, shared by the page and its line snapshots.
 use lh_core::status::{Phase, Status};
+use lh_core::time::Wall;
 use lh_session::{
     client::Mirror,
     protocol::{Event, Glance},
@@ -76,7 +77,7 @@ pub fn working() -> Status {
         run: 1,
         phase: Phase::Tool,
         phase_elapsed_ms: 0,
-        turn_started_unix_ms: 0,
+        turn_started_unix_ms: Wall::from_millis(0),
         turn_elapsed_ms: 0,
         attempt: 1,
         retry: None,

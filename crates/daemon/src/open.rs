@@ -27,7 +27,7 @@ pub fn configured(
             version: VERSION,
             shells,
             directory,
-            created_ms: clock.wall_ms(),
+            created_ms: clock.wall(),
         }),
         Record::Frame(frame),
         Record::Settings(Settings {

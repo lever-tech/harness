@@ -39,7 +39,7 @@ pub(super) fn agent(
         output_bytes: 0,
         exit_code: Some(code),
         elapsed_ms: Some(elapsed),
-        started_ms: Some(settings.clock.wall_ms().saturating_sub(elapsed)),
+        started_ms: Some(settings.clock.wall().before(elapsed)),
         ..lh_core::conversation::ToolResult::new(Status::Exited)
     };
     Message::tool(id, result, text)
@@ -208,7 +208,7 @@ pub(super) fn report(
         run.status,
         Status::Limit | Status::Timeout | Status::Cancelled | Status::Signaled | Status::Failed
     ) || run.escaped;
-    let started_ms = settings.clock.wall_ms().saturating_sub(run.elapsed_ms);
+    let started_ms = settings.clock.wall().before(run.elapsed_ms);
     let value = writer.finish(Kind::Bytes, None, partial)?;
     let (mut result, text) = run.report(store, number, note);
     result.value = Some(value);

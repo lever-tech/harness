@@ -92,7 +92,7 @@ fn capture(settings: &Settings, endpoint: &str, response: &http::Response<'_>, b
     if spec.headers.is_empty() {
         return;
     }
-    let reading = spec.read(settings.clock.wall_ms(), |name| {
+    let reading = spec.read(settings.clock.wall(), |name| {
         inference::header(response, name)
     });
 

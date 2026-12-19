@@ -34,6 +34,7 @@ use crate::{
     },
     paint, roster, selection,
 };
+use lh_core::time::Wall;
 use lh_core::{
     conversation::{Call, Message},
     policy::Approval,
@@ -260,7 +261,7 @@ pub struct Origin {
     pub status: Status,
     /// The time, in milliseconds since 1970, at which the clock `handle`
     /// and `screen` are given read 0.
-    pub started_unix_ms: u64,
+    pub started_unix_ms: Wall,
     /// Whether this client is attached to a remote daemon (`--host`), so local
     /// client paths do not exist on the daemon's host.
     pub remote: bool,
@@ -1061,8 +1062,8 @@ impl App {
     }
 
     /// The time on the wall, as far as this client has counted it.
-    fn wall_ms(&self) -> u64 {
-        self.origin.started_unix_ms.saturating_add(self.now_ms)
+    fn wall(&self) -> Wall {
+        self.origin.started_unix_ms.after(self.now_ms)
     }
 
     /// Tells the person what happened; `handle` gives it the occurrence's
@@ -1083,7 +1084,7 @@ impl App {
         let said = notice::Notice {
             text: lh_front::line::safe_borrowed(&text).into_owned(),
             severity,
-            at_unix_ms: self.wall_ms(),
+            at_unix_ms: self.wall(),
         };
 
         self.notices.push(said.clone());

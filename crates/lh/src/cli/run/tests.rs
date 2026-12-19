@@ -1,5 +1,6 @@
 use super::resume::{Class, KEY, LOOK, SLICE, STOP_LIMIT, SUBMIT, TAIL_PAGES};
 use super::*;
+use lh_core::time::Wall;
 use lh_core::{
     conversation::{Message, Role},
     record::{Failure, InputOrigin},
@@ -23,7 +24,7 @@ fn accepted(id: u64) -> Accepted {
         text: "go".into(),
         own: None,
         files: Vec::new(),
-        at_ms: 0,
+        at_ms: Wall::from_millis(0),
         origin: InputOrigin::View,
     }
 }
@@ -136,7 +137,13 @@ fn the_catchup_that_holds_the_end_ends_the_run_with_its_code() {
     let mut mine = begun(Some("go"));
     for down in [
         at(4, Record::Input(accepted(1))),
-        at(5, Record::Started { turn: 1, at_ms: 0 }),
+        at(
+            5,
+            Record::Started {
+                turn: 1,
+                at_ms: Wall::from_millis(0),
+            },
+        ),
         at(6, message(Role::Assistant, "finished", Some(1))),
     ] {
         assert!(matches!(mine.take(down, SESSION, CLIENT), Ok(Step::Wait)));
@@ -196,7 +203,10 @@ fn a_turn_that_ended_below_the_catchup_is_read_back_and_ends_the_run() {
                     30 => Record::Input(accepted(1)),
                     31 => message(Role::Assistant, "finished", Some(1)),
                     32 => done(1, Outcome::Completed),
-                    _ => Record::Started { turn: 1, at_ms: 0 },
+                    _ => Record::Started {
+                        turn: 1,
+                        at_ms: Wall::from_millis(0),
+                    },
                 })
                 .collect(),
         ),
@@ -374,7 +384,10 @@ fn a_replayed_tail_prints_the_answer_once() {
                 .map(|seq| match seq {
                     6 => message(Role::Assistant, "finished", None),
                     7 => done(1, Outcome::Completed),
-                    _ => Record::Started { turn: 1, at_ms: 0 },
+                    _ => Record::Started {
+                        turn: 1,
+                        at_ms: Wall::from_millis(0),
+                    },
                 })
                 .collect(),
         ),
@@ -407,7 +420,10 @@ fn a_page_that_overlaps_its_catchup_prints_the_answer_once() {
     let carried = (7..100)
         .map(|seq| match seq {
             90 => message(Role::Assistant, " and more", None),
-            _ => Record::Started { turn: 1, at_ms: 0 },
+            _ => Record::Started {
+                turn: 1,
+                at_ms: Wall::from_millis(0),
+            },
         })
         .collect::<Vec<_>>();
     let step = mine.take(
@@ -437,7 +453,10 @@ fn a_page_that_overlaps_its_catchup_prints_the_answer_once() {
                 .map(|seq| match seq {
                     90 => message(Role::Assistant, " and more", None),
                     150 => done(1, Outcome::Completed),
-                    _ => Record::Started { turn: 1, at_ms: 0 },
+                    _ => Record::Started {
+                        turn: 1,
+                        at_ms: Wall::from_millis(0),
+                    },
                 })
                 .collect(),
         ),
@@ -461,7 +480,10 @@ fn hole(from: Seq, to: Seq, said: &[(Seq, Record)]) -> Vec<Record> {
     (from..to)
         .map(|seq| match said.iter().find(|(at, _)| *at == seq) {
             Some((_, record)) => record.clone(),
-            None => Record::Started { turn: 1, at_ms: 0 },
+            None => Record::Started {
+                turn: 1,
+                at_ms: Wall::from_millis(0),
+            },
         })
         .collect()
 }
@@ -885,7 +907,13 @@ fn what_ending_this_run_takes_follows_what_the_session_says() {
     // A turn took it, and only the session's stop ends that turn.
     assert!(matches!(
         mine.take(
-            at(5, Record::Started { turn: 1, at_ms: 0 }),
+            at(
+                5,
+                Record::Started {
+                    turn: 1,
+                    at_ms: Wall::from_millis(0)
+                }
+            ),
             SESSION,
             CLIENT
         ),

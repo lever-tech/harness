@@ -28,7 +28,7 @@ fn exchange(
     until: Until<'_>,
 ) -> Result<std::result::Result<Token, u16>> {
     lh_config::layer::mcp_oauth_url(endpoint)?;
-    let issued = net.clock.wall_ms();
+    let issued = net.clock.wall();
     let response = net.request(
         "POST",
         endpoint,
@@ -57,8 +57,8 @@ fn exchange(
     let token = Token {
         access_token: grant.access_token,
         refresh_token: grant.refresh_token.or(previous),
-        expires_at_ms: issued.saturating_add(grant.expires_in * 1000),
-        refresh_at_ms: issued.saturating_add(grant.expires_in * 900),
+        expires_at_ms: issued.after(grant.expires_in * 1000),
+        refresh_at_ms: issued.after(grant.expires_in * 900),
         scopes: received,
         client_id: client_id.into(),
         token_endpoint: endpoint.into(),

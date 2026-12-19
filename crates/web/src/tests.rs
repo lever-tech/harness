@@ -6,6 +6,7 @@
 //! delivers it: whole lines of the protocol, built by the protocol's own
 //! types, so that a fixture cannot drift from what `lh serve` writes.
 use crate::abi::{Engine, ROOM_MOST};
+use lh_core::time::Wall;
 use lh_core::{
     argv::{Argv, InputMode, Shell},
     model::{Dialect, Effort, Wire},
@@ -136,7 +137,7 @@ fn brief(id: &str) -> Brief {
         usage: UsageTotal::default(),
         context_tokens: None,
         context_used: None,
-        active_ms: 0,
+        active_ms: Wall::from_millis(0),
         phase: None,
         call: None,
         ended: None,
@@ -258,7 +259,7 @@ fn status_of(phase: Phase) -> Status {
         run: 0,
         phase,
         phase_elapsed_ms: 0,
-        turn_started_unix_ms: 0,
+        turn_started_unix_ms: Wall::from_millis(0),
         turn_elapsed_ms: 0,
         attempt: 0,
         retry: None,
@@ -381,7 +382,7 @@ fn accepted(client: &str, key: u64, text: &str) -> Accepted {
         text: text.into(),
         own: None,
         files: Vec::new(),
-        at_ms: 0,
+        at_ms: Wall::from_millis(0),
         origin: Default::default(),
     }
 }
@@ -2311,7 +2312,13 @@ fn web_blocks_include_attached_media_labels() {
         lh_core::conversation::Message::text(lh_core::conversation::Role::User, "look".into());
     user.files.push(media);
 
-    page.down(&record(1, Record::Started { turn: 1, at_ms: 0 }));
+    page.down(&record(
+        1,
+        Record::Started {
+            turn: 1,
+            at_ms: Wall::from_millis(0),
+        },
+    ));
     let answer = page.down(&record(
         2,
         Record::Message {
@@ -2447,7 +2454,7 @@ fn fault_retry_and_phase_labels_are_surfaced_in_state() {
                 run: 1,
                 phase: Phase::Retrying,
                 phase_elapsed_ms: 0,
-                turn_started_unix_ms: 0,
+                turn_started_unix_ms: Wall::from_millis(0),
                 turn_elapsed_ms: 0,
                 attempt: 2,
                 retry: Some(lh_core::status::Retry {
@@ -2641,7 +2648,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
         model: "claude-opus".into(),
         effort: Some(Effort::High),
         measured: Usage::from_anthropic(100, 10, None, None, None),
-        measured_ms: 1_000_000,
+        measured_ms: Wall::from_millis(1_000_000),
         cold_usd: Some(0.12),
         cache_ttl: Some(CacheTtl::FiveMinutes),
         ..Glance::default()
@@ -6140,7 +6147,7 @@ fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
                 Window {
                     label: "5h".into(),
                     used,
-                    reset_ms,
+                    reset_ms: reset_ms.map(Wall::from_millis),
                 },
                 Window {
                     label: "7d".into(),
@@ -6180,7 +6187,7 @@ fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
         windows: vec![Window {
             label: "5h".into(),
             used: 0.37,
-            reset_ms: Some(999_000),
+            reset_ms: Some(Wall::from_millis(999_000)),
         }],
     }));
 
@@ -6214,7 +6221,7 @@ fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
                 windows: vec![Window {
                     label: "5h".into(),
                     used: 0.37,
-                    reset_ms: Some(1_030_000),
+                    reset_ms: Some(Wall::from_millis(1_030_000)),
                 }],
             }),
             ..Runtime::default()
@@ -6261,7 +6268,7 @@ fn an_idle_page_looks_again_when_the_cache_word_changes() {
             measured: Usage::from_anthropic(1, 0, None, None, None),
             // Counted seventeen minutes before the wall the page sent, of an
             // hour: forty-three are left of the countdown lh keeps.
-            measured_ms: 100_000_000 - 17 * 60_000,
+            measured_ms: Wall::from_millis(100_000_000 - 17 * 60_000),
             cold_usd: Some(0.34),
             cache_ttl: Some(CacheTtl::OneHour),
             cache_outcome: Some(CacheOutcome::Unexplained),
@@ -6303,7 +6310,7 @@ fn an_idle_page_looks_again_when_the_cache_word_changes() {
                 profile: "dev".into(),
                 model: "m".into(),
                 measured: Usage::from_anthropic(1, 0, None, None, None),
-                measured_ms: 100_000_000 - 17 * 60_000,
+                measured_ms: Wall::from_millis(100_000_000 - 17 * 60_000),
                 cold_usd: Some(0.34),
                 cache_ttl: Some(CacheTtl::OneHour),
                 cache_outcome: Some(CacheOutcome::Hit),

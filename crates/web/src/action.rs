@@ -4,6 +4,7 @@
 //! the coordinator works out the line of the protocol, from the state it
 //! holds and the action it is given. A page that has just loaded says
 //! `connect`, and everything else follows from the list the owner sends.
+use lh_core::time::Wall;
 use serde::{Deserialize, Serialize};
 
 /// Which way the approval queue is stepped: to the one after the one shown,
@@ -27,7 +28,7 @@ pub enum Action {
         #[serde(default)]
         utc_offset_seconds: i32,
         #[serde(default)]
-        wall_ms: Option<u64>,
+        wall_ms: Option<Wall>,
     },
     /// The stream went. What only a connection tells is gone with it, and
     /// a prompt in flight is unresolved until something says otherwise.
@@ -107,7 +108,7 @@ pub enum Action {
         now_ms: f64,
         /// Optional wall clock milliseconds for cache-warmth display.
         #[serde(default)]
-        wall_ms: Option<u64>,
+        wall_ms: Option<Wall>,
     },
     /// Run the palette's command `name`. One that needs an argument and
     /// is given none asks for it.

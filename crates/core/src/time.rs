@@ -30,7 +30,9 @@ impl Moment {
 }
 
 /// A wall-clock instant, in Unix milliseconds: when a session began, or what
-/// `started` and `done` carry. Zero, for a time before 1970.
+/// `started` and `done` carry. Zero, for a time before 1970. A wall clock is
+/// set by whoever owns the machine, so one instant less another is a hint
+/// and never a measurement: a duration is the difference of two [`Moment`]s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Wall(u64);
@@ -40,6 +42,19 @@ impl Wall {
     }
     pub const fn millis(self) -> u64 {
         self.0
+    }
+    /// This instant moved later by `ms`: when what lasts that long ends.
+    pub const fn after(self, ms: u64) -> Self {
+        Self(self.0.saturating_add(ms))
+    }
+    /// This instant moved earlier by `ms`, and no earlier than 1970.
+    pub const fn before(self, ms: u64) -> Self {
+        Self(self.0.saturating_sub(ms))
+    }
+    /// The milliseconds from `earlier` to this instant: zero if it is the
+    /// later one, as a clock set back makes it.
+    pub const fn since(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
     }
 }
 
@@ -145,6 +160,15 @@ mod tests {
             Wall::from_millis(1_700_000_000_000)
         );
         assert_eq!(Wall::default(), Wall::from_millis(0));
+
+        // A wall instant moves and spans without leaving its range.
+        let wall = Wall::from_millis(1_000);
+        assert_eq!(wall.after(500), Wall::from_millis(1_500));
+        assert_eq!(wall.before(400), Wall::from_millis(600));
+        assert_eq!(wall.before(2_000), Wall::from_millis(0));
+        assert_eq!(Wall::from_millis(u64::MAX).after(1).millis(), u64::MAX);
+        assert_eq!(wall.after(500).since(wall), 500);
+        assert_eq!(wall.since(wall.after(500)), 0, "a clock set back");
     }
 
     #[test]

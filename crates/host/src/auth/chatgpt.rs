@@ -55,7 +55,7 @@ impl Record {
     }
     /// Whether the token still has a minute left.
     fn usable(&self, clock: &Clock) -> Result<bool> {
-        let now = clock.wall_ms() / 1000;
+        let now = clock.wall().millis() / 1000;
         if now == 0 {
             return Err(Error::new("InvalidClock"));
         }

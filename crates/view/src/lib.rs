@@ -32,6 +32,7 @@ mod limits;
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use limits::{Plan, limits, next_reset};
 
+use lh_core::time::Wall;
 use lh_core::{
     argv::{InputMode, Shell},
     conversation::Message,
@@ -151,16 +152,16 @@ pub fn withdrawn_own(
 /// go. `None` where nothing says: the model's record states no lifetime, no
 /// request was counted, or a turn is at work, whose requests keep the context
 /// there.
-pub fn cache_held_ms(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
+pub fn cache_held_ms(mirror: &Mirror, wall: Wall) -> Option<u64> {
     let glance = &mirror.glance;
 
-    let counted = glance.measured.is_some() && glance.measured_ms > 0;
+    let counted = glance.measured.is_some() && glance.measured_ms.millis() > 0;
     if !counted || mirror.status.is_some() {
         return None;
     }
 
     let lifetime = glance.cache_ttl?.millis();
-    let age = wall_ms.saturating_sub(glance.measured_ms);
+    let age = wall.since(glance.measured_ms);
 
     Some(lifetime.saturating_sub(age))
 }
@@ -177,8 +178,8 @@ enum Warmth {
 }
 
 /// What the cache part is, where it says anything.
-fn warmth(mirror: &Mirror, wall_ms: u64) -> Option<Warmth> {
-    let held = cache_held_ms(mirror, wall_ms)?;
+fn warmth(mirror: &Mirror, wall: Wall) -> Option<Warmth> {
+    let held = cache_held_ms(mirror, wall)?;
 
     // A request that read nothing and wrote nothing is the provider's own
     // word, and it stands while lh's countdown for that request has anything
@@ -196,8 +197,8 @@ fn warmth(mirror: &Mirror, wall_ms: u64) -> Option<Warmth> {
 /// where that request said so; and, where lh's countdown is out and nothing
 /// has measured the cache since, that it is out and what a request that finds
 /// none costs.
-pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
-    Some(match warmth(mirror, wall_ms)? {
+pub fn cache_warmth(mirror: &Mirror, wall: Wall) -> Option<String> {
+    Some(match warmth(mirror, wall)? {
         Warmth::Warm(held) => format!("warm {}m", held.div_ceil(60_000)),
         Warmth::Cold { said, .. } => said.to_owned(),
         // Whether the provider still holds it, nothing says: the border says
@@ -214,8 +215,8 @@ pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
 /// minute a countdown turns over, or the moment a miss is older than the
 /// lifetime lh counted for it and the part says so. Nothing once that is past:
 /// no minute changes it.
-pub fn cache_due_in(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
-    match warmth(mirror, wall_ms)? {
+pub fn cache_due_in(mirror: &Mirror, wall: Wall) -> Option<u64> {
+    match warmth(mirror, wall)? {
         Warmth::Warm(held) => Some((held - 1) % 60_000 + 1),
         Warmth::Cold { held, .. } => Some(held),
         Warmth::Stale => None,
@@ -553,6 +554,7 @@ mod tests {
     };
     use crate::motion::Crown;
     use lh_core::record::InputOrigin;
+    use lh_core::time::Wall;
     use lh_core::{model::CacheTtl, usage::Usage};
     use lh_session::client::Mirror;
     use lh_session::{
@@ -598,7 +600,7 @@ mod tests {
             text: text.into(),
             own,
             files: Vec::new(),
-            at_ms: 0,
+            at_ms: Wall::from_millis(0),
             origin: InputOrigin::View,
         };
         let mut mirror = Mirror::new("s");
@@ -629,7 +631,7 @@ mod tests {
         let mut mirror = Mirror::new("s").paged(0);
         mirror.glance.measured = Usage::from_anthropic(1, 0, None, None, None);
         // The request began a minute ago, and the provider counts from then.
-        mirror.glance.measured_ms = 10_000;
+        mirror.glance.measured_ms = Wall::from_millis(10_000);
         mirror.glance.cache_ttl = Some(CacheTtl::FiveMinutes);
         mirror.glance.cold_usd = Some(0.34);
         mirror.glance.cache_outcome = outcome;
@@ -640,27 +642,42 @@ mod tests {
     #[test]
     fn cache_warmth_formats_warm_stale_and_unmeasured() {
         let mut mirror = Mirror::new("s").paged(0);
-        assert_eq!(cache_warmth(&mirror, 100_000), None);
+        assert_eq!(cache_warmth(&mirror, Wall::from_millis(100_000)), None);
 
         mirror = telling(None);
 
-        assert_eq!(cache_held_ms(&mirror, 70_000), Some(240_000));
-        assert_eq!(cache_warmth(&mirror, 70_000), Some("warm 4m".into()));
-        assert_eq!(cache_due_in(&mirror, 70_000), Some(60_000));
+        assert_eq!(
+            cache_held_ms(&mirror, Wall::from_millis(70_000)),
+            Some(240_000)
+        );
+        assert_eq!(
+            cache_warmth(&mirror, Wall::from_millis(70_000)),
+            Some("warm 4m".into())
+        );
+        assert_eq!(
+            cache_due_in(&mirror, Wall::from_millis(70_000)),
+            Some(60_000)
+        );
 
         // lh's countdown is out, and nothing has measured the cache since:
         // what the provider still holds, nothing says, so the part says only
         // that lh's own clock is past it, and what a miss would cost.
-        assert_eq!(cache_held_ms(&mirror, 400_000), Some(0));
-        assert_eq!(cache_warmth(&mirror, 400_000), Some("stale $0.34".into()));
-        assert_eq!(cache_due_in(&mirror, 400_000), None);
+        assert_eq!(cache_held_ms(&mirror, Wall::from_millis(400_000)), Some(0));
+        assert_eq!(
+            cache_warmth(&mirror, Wall::from_millis(400_000)),
+            Some("stale $0.34".into())
+        );
+        assert_eq!(cache_due_in(&mirror, Wall::from_millis(400_000)), None);
     }
 
     #[test]
     fn a_request_that_found_the_cache_says_warm_and_one_that_wrote_it_too() {
         for found in [CacheOutcome::Hit, CacheOutcome::Wrote] {
             let mirror = telling(Some(found));
-            assert_eq!(cache_warmth(&mirror, 70_000), Some("warm 4m".into()));
+            assert_eq!(
+                cache_warmth(&mirror, Wall::from_millis(70_000)),
+                Some("warm 4m".into())
+            );
             assert_eq!(cache_miss(&mirror), None);
         }
 
@@ -668,8 +685,14 @@ mod tests {
         // request found nothing to read: neither is a cache lh saw go, so both
         // leave lh's own countdown to say what it says.
         let unknown = telling(Some(CacheOutcome::Unknown));
-        assert_eq!(cache_warmth(&unknown, 70_000), Some("warm 4m".into()));
-        assert_eq!(cache_warmth(&unknown, 400_000), Some("stale $0.34".into()));
+        assert_eq!(
+            cache_warmth(&unknown, Wall::from_millis(70_000)),
+            Some("warm 4m".into())
+        );
+        assert_eq!(
+            cache_warmth(&unknown, Wall::from_millis(400_000)),
+            Some("stale $0.34".into())
+        );
     }
 
     #[test]
@@ -683,12 +706,18 @@ mod tests {
 
             // The countdown still has it warm, and the provider's own count
             // says otherwise: the count is the fact.
-            assert_eq!(cache_warmth(&mirror, 70_000), Some(said.into()));
+            assert_eq!(
+                cache_warmth(&mirror, Wall::from_millis(70_000)),
+                Some(said.into())
+            );
             assert_eq!(cache_miss(&mirror), Some(said));
             assert!(said.chars().count() <= 10, "{said}");
 
             // Nothing changes until lh's countdown for that request is out.
-            assert_eq!(cache_due_in(&mirror, 70_000), Some(240_000));
+            assert_eq!(
+                cache_due_in(&mirror, Wall::from_millis(70_000)),
+                Some(240_000)
+            );
         }
     }
 
@@ -698,11 +727,20 @@ mod tests {
 
         // A miss stands while lh's countdown for that request has anything
         // left, and gives way to the countdown's own word past it.
-        assert_eq!(cache_warmth(&mirror, 309_999), Some("miss".into()));
-        assert_eq!(cache_warmth(&mirror, 310_000), Some("stale $0.34".into()));
+        assert_eq!(
+            cache_warmth(&mirror, Wall::from_millis(309_999)),
+            Some("miss".into())
+        );
+        assert_eq!(
+            cache_warmth(&mirror, Wall::from_millis(310_000)),
+            Some("stale $0.34".into())
+        );
 
         mirror.glance.cold_usd = None;
-        assert_eq!(cache_warmth(&mirror, 310_000), Some("stale".into()));
+        assert_eq!(
+            cache_warmth(&mirror, Wall::from_millis(310_000)),
+            Some("stale".into())
+        );
     }
 
     /// The columns of `row` whose crown is on them: the light at its

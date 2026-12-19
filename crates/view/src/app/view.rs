@@ -755,6 +755,7 @@ fn turned(was: &Off, now: &Off) -> Option<String> {
 mod tests {
     use super::View;
     use lh_core::record::InputOrigin;
+    use lh_core::time::Wall;
     use lh_session::{
         protocol::{Event, Glance, Runtime},
         record::{Accepted, Record},
@@ -804,7 +805,7 @@ mod tests {
             text: "queued".into(),
             own: None,
             files: Vec::new(),
-            at_ms: 0,
+            at_ms: Wall::from_millis(0),
             origin: InputOrigin::View,
         });
         view.event(

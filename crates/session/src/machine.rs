@@ -706,7 +706,7 @@ impl Machine {
                     text,
                     own,
                     files,
-                    at_ms: now.wall.millis(),
+                    at_ms: now.wall,
                     origin,
                 },
                 grant,
@@ -873,10 +873,10 @@ impl Machine {
 
         self.append(Record::Started {
             turn,
-            at_ms: now.wall.millis(),
+            at_ms: now.wall,
         })?;
 
-        self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
+        self.ledger = Some(Ledger::new(turn, now.at, now.wall));
         self.interrupt = Interrupt::None;
         self.summary_failed = false;
 
@@ -1003,9 +1003,9 @@ impl Machine {
         self.conclude_calls()?;
 
         let timing = match self.ledger.take() {
-            Some(ledger) => ledger.finish(now.at, now.wall.millis()),
+            Some(ledger) => ledger.finish(now.at, now.wall),
             None => Timing {
-                ended_unix_ms: now.wall.millis(),
+                ended_unix_ms: now.wall,
                 ..Timing::default()
             },
         };

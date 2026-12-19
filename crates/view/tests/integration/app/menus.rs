@@ -5,6 +5,7 @@ use super::{
     withdrawing::queue_input,
     *,
 };
+use lh_core::time::Wall;
 
 fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
     vec![Intent::Send(Up::Set {
@@ -1150,7 +1151,7 @@ fn a_command_is_offered_once_the_session_states_what_it_acts_on() {
             run: 1,
             phase: Phase::Generating,
             phase_elapsed_ms: 0,
-            turn_started_unix_ms: 0,
+            turn_started_unix_ms: Wall::from_millis(0),
             turn_elapsed_ms: 0,
             attempt: 1,
             retry: None,
@@ -1742,7 +1743,7 @@ fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
                 run: 1,
                 phase: Phase::Generating,
                 phase_elapsed_ms: 0,
-                turn_started_unix_ms: 0,
+                turn_started_unix_ms: Wall::from_millis(0),
                 turn_elapsed_ms: 0,
                 attempt: 1,
                 retry: None,

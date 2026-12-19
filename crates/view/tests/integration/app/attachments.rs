@@ -3,6 +3,7 @@
 //! withdrawal recovery, per-session scoping, and remote `--host` media drops.
 use super::*;
 use crate::app::sessions::brief;
+use lh_core::time::Wall;
 use lh_core::{
     media::{Kind as MediaKind, Media},
     record::InputOrigin,
@@ -375,7 +376,7 @@ fn refused_and_withdrawn_prompts_restore_attachments_and_session_switch_preserve
             .named("restored.png".into())
             .unwrap(),
         ],
-        at_ms: 0,
+        at_ms: Wall::from_millis(0),
         origin: InputOrigin::View,
     });
     app.handle(
@@ -386,7 +387,7 @@ fn refused_and_withdrawn_prompts_restore_attachments_and_session_switch_preserve
                 run: 1,
                 phase: Phase::Thinking,
                 phase_elapsed_ms: 0,
-                turn_started_unix_ms: 0,
+                turn_started_unix_ms: Wall::from_millis(0),
                 turn_elapsed_ms: 0,
                 attempt: 1,
                 retry: None,

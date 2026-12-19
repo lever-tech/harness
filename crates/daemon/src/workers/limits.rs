@@ -9,6 +9,7 @@
 //! log hears it.
 use super::Settings;
 use crate::actor::{Handle, Mail};
+use lh_core::time::Wall;
 use lh_core::{conversation::Status, limits, limits::Limits};
 use lh_host::{
     cancel::Flag,
@@ -30,17 +31,17 @@ const ERROR_LIMIT: usize = 4096;
 /// When the declared command last began, by the wall: its interval counts
 /// from there, so two runs never overlap.
 #[derive(Default)]
-pub(super) struct Runs(Mutex<Option<u64>>);
+pub(super) struct Runs(Mutex<Option<Wall>>);
 impl Runs {
-    /// Whether a run may begin at `now_ms`, which it marks as begun. The
+    /// Whether a run may begin at `now`, which it marks as begun. The
     /// first is always due.
-    fn due(&self, now_ms: u64, interval_s: u32) -> bool {
+    fn due(&self, now: Wall, interval_s: u32) -> bool {
         let mut last = lh_core::lock(&self.0);
         let interval = u64::from(interval_s).saturating_mul(1000);
-        if last.is_some_and(|last| now_ms < last.saturating_add(interval)) {
+        if last.is_some_and(|last| now < last.after(interval)) {
             return false;
         }
-        *last = Some(now_ms);
+        *last = Some(now);
 
         true
     }
@@ -57,7 +58,7 @@ pub(super) fn start(settings: &Arc<Settings>, endpoint: &str, back: &Handle) {
     };
     if !settings
         .limits
-        .due(settings.clock.wall_ms(), command.interval_s)
+        .due(settings.clock.wall(), command.interval_s)
     {
         return;
     }

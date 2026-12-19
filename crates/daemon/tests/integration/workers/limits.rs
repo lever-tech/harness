@@ -48,7 +48,7 @@ fn only_the_declared_headers_are_kept_and_a_view_is_told_them() {
         panic!("the reading came first");
     };
     assert_eq!(endpoint, peer.url);
-    let wall = session.clock.wall_ms();
+    let wall = session.clock.wall();
 
     assert_eq!(reading.line(wall).as_deref(), Some("5h 37% · 7d 12%"));
     // Nothing else of the response is in it.

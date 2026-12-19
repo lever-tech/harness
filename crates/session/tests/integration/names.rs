@@ -1,5 +1,6 @@
 //! What a name means at every point of the log: ordinals, bindings and
 //! attachments, through results, edits and rewinds.
+use lh_core::time::Wall;
 use lh_core::{
     conversation::{Message, Role},
     media::{Kind as MediaKind, Media},
@@ -501,7 +502,7 @@ fn media_only_input_is_accepted_and_gives_opening_fallback() {
         own: None,
         files: Vec::new(),
         origin: lh_core::record::InputOrigin::View,
-        at_ms: 10,
+        at_ms: Wall::from_millis(10),
     });
     assert!(state.apply(&empty).is_err());
 
@@ -523,7 +524,7 @@ fn media_only_input_is_accepted_and_gives_opening_fallback() {
         own: None,
         files: vec![media.clone()],
         origin: lh_core::record::InputOrigin::View,
-        at_ms: 10,
+        at_ms: Wall::from_millis(10),
     });
     state.apply(&with_file).unwrap();
     state.apply(&record(started(1))).unwrap();

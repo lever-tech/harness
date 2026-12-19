@@ -3,6 +3,7 @@
 //! request that carried it is no proof that the file was why it was refused,
 //! so what the retry without it gets is what says so.
 use super::common::*;
+use lh_core::time::Wall;
 use lh_core::{
     conversation::{Call, Message, Role, Status, ToolResult},
     error::{Error, Fact},
@@ -313,7 +314,10 @@ fn withheld_and_taken(file: &Media) -> Vec<Record> {
     let mut log = opening();
 
     log.extend([
-        Record::Started { turn: 1, at_ms: 2 },
+        Record::Started {
+            turn: 1,
+            at_ms: Wall::from_millis(2),
+        },
         Record::Message {
             message: Box::new(Message {
                 files: vec![file.clone()],
@@ -411,7 +415,10 @@ fn a_session_a_refusal_bricked_goes_on_after_one_more_refusal() {
     let mut log = opening();
 
     log.extend([
-        Record::Started { turn: 1, at_ms: 2 },
+        Record::Started {
+            turn: 1,
+            at_ms: Wall::from_millis(2),
+        },
         Record::Message {
             message: Box::new(Message::text(Role::User, "make a picture".into())),
             input: None,
@@ -484,7 +491,10 @@ fn another_endpoint_or_model_proves_nothing() {
     let mut log = opening();
 
     log.extend([
-        Record::Started { turn: 1, at_ms: 2 },
+        Record::Started {
+            turn: 1,
+            at_ms: Wall::from_millis(2),
+        },
         Record::Message {
             message: Box::new(Message::text(Role::User, "look".into())),
             input: None,
@@ -536,7 +546,10 @@ fn a_turn_a_crash_left_between_the_record_and_the_retry_lets_the_file_go() {
     let mut log = opening();
 
     log.extend([
-        Record::Started { turn: 1, at_ms: 2 },
+        Record::Started {
+            turn: 1,
+            at_ms: Wall::from_millis(2),
+        },
         Record::Message {
             message: Box::new(Message {
                 files: vec![file.clone()],
@@ -577,7 +590,10 @@ fn a_request_that_failed_after_the_provider_took_it_proves_no_file() {
     let mut log = opening();
 
     log.extend([
-        Record::Started { turn: 1, at_ms: 2 },
+        Record::Started {
+            turn: 1,
+            at_ms: Wall::from_millis(2),
+        },
         Record::Message {
             message: Box::new(Message {
                 files: vec![file.clone()],
@@ -650,7 +666,10 @@ fn history_keeps_a_row_with_no_turn_open_and_says_the_file_went_again() {
     let log: Vec<Record> = (opening())
         .into_iter()
         .chain([
-            Record::Started { turn: 1, at_ms: 2 },
+            Record::Started {
+                turn: 1,
+                at_ms: Wall::from_millis(2),
+            },
             Record::Message {
                 message: Box::new(Message::text(Role::User, "look".into())),
                 input: None,

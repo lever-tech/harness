@@ -1514,7 +1514,7 @@ impl<W: Workers> Actor<W> {
                             cost: glance.usage.money().unwrap_or_default(),
                             limits: self
                                 .limits()
-                                .and_then(|limits| limits.line(now.wall.millis()))
+                                .and_then(|limits| limits.line(now.wall))
                                 .unwrap_or_default(),
                         });
                     self.workers.run(*request, self.inbox.clone());

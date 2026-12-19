@@ -1,6 +1,7 @@
 //! Supplied observation times drive the status surface, not clocks or history events.
 use super::common::*;
 use lh_core::status::{Phase, Retry, Status};
+use lh_core::time::Wall;
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     client::Mirror,
@@ -25,7 +26,7 @@ fn status(phase: Phase) -> Status {
         run: 1,
         phase,
         phase_elapsed_ms: 4000,
-        turn_started_unix_ms: 9_000_000,
+        turn_started_unix_ms: Wall::from_millis(9_000_000),
         turn_elapsed_ms: 17000,
         attempt: 1,
         retry: None,

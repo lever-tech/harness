@@ -6,6 +6,7 @@
 
 use super::{Connection, Coordinator, Fresh, Hello};
 use crate::state::Recovered;
+use lh_core::time::Wall;
 use lh_session::{
     client::Pending,
     protocol::{Up, Uploaded, VERSION, WireError, valid_client},
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 impl Coordinator {
     /// The stream a page opened is up: greet the owner as this page, and
     /// ask for the list.
-    pub(super) fn connect(&mut self, client: &str, utc_offset_seconds: i32, wall_ms: Option<u64>) {
+    pub(super) fn connect(&mut self, client: &str, utc_offset_seconds: i32, wall_ms: Option<Wall>) {
         if !valid_client(client) {
             self.tell_problem("a page's name is sixteen hex digits, not all zero");
             return;

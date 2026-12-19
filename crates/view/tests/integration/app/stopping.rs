@@ -1,5 +1,6 @@
 //! Stop and leave are driven through the same keys a terminal sends.
 use super::*;
+use lh_core::time::Wall;
 use lh_front::width::columns;
 
 /// Give the app the owner's live-turn status without a question.
@@ -301,7 +302,7 @@ fn child_running(app: &mut App, phase: Option<Phase>) {
         usage: Default::default(),
         context_tokens: None,
         context_used: None,
-        active_ms: 1,
+        active_ms: Wall::from_millis(1),
         phase,
         call: None,
         ended: None,

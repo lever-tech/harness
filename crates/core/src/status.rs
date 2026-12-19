@@ -1,5 +1,5 @@
 //! One foreground phase and one partition of a turn's elapsed time.
-use crate::time::Moment;
+use crate::time::{Moment, Wall};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -50,7 +50,7 @@ pub struct Status {
     pub run: u64,
     pub phase: Phase,
     pub phase_elapsed_ms: u64,
-    pub turn_started_unix_ms: u64,
+    pub turn_started_unix_ms: Wall,
     pub turn_elapsed_ms: u64,
     pub attempt: u32,
     pub retry: Option<Retry>,
@@ -60,7 +60,7 @@ pub struct Status {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Timing {
     pub total_ms: u64,
-    pub ended_unix_ms: u64,
+    pub ended_unix_ms: Wall,
     pub by_phase: BTreeMap<Phase, u64>,
 }
 impl Timing {
@@ -81,13 +81,13 @@ pub struct Ledger {
     retry_due: Option<Moment>,
 }
 impl Ledger {
-    pub fn new(run: u64, now: Moment, unix_ms: u64) -> Self {
+    pub fn new(run: u64, now: Moment, wall: Wall) -> Self {
         Self {
             status: Status {
                 run,
                 phase: Phase::Queued,
                 phase_elapsed_ms: 0,
-                turn_started_unix_ms: unix_ms,
+                turn_started_unix_ms: wall,
                 turn_elapsed_ms: 0,
                 attempt: 0,
                 retry: None,
@@ -167,7 +167,7 @@ impl Ledger {
         self.status.retry = Some(retry);
     }
 
-    pub fn finish(mut self, now: Moment, ended_unix_ms: u64) -> Timing {
+    pub fn finish(mut self, now: Moment, ended_unix_ms: Wall) -> Timing {
         self.accrue(now);
         let total_ms = self.by_phase.values().sum();
         Timing {
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn labels_are_bounded_attempts_reset_and_invalid_partitions_are_rejected() {
-        let mut ledger = Ledger::new(1, Moment::from_millis(0), 0);
+        let mut ledger = Ledger::new(1, Moment::from_millis(0), Wall::from_millis(0));
         ledger.requested(Moment::from_millis(0), 1);
         ledger.retrying(
             Moment::from_millis(1),
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!((label.len(), label.ends_with("é…")), (199, true));
         ledger.requested(Moment::from_millis(13), 1);
         assert_eq!(ledger.snapshot(Moment::from_millis(13)).attempt, 1);
-        let mut timing = ledger.finish(Moment::from_millis(14), 14);
+        let mut timing = ledger.finish(Moment::from_millis(14), Wall::from_millis(14));
         timing.total_ms += 1;
         assert!(!timing.valid());
         timing.by_phase = BTreeMap::from([(Phase::Tool, u64::MAX), (Phase::Queued, 1)]);
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn every_millisecond_has_one_phase_and_reads_do_not_spend_it() {
-        let mut ledger = Ledger::new(7, Moment::from_millis(0), 1000);
+        let mut ledger = Ledger::new(7, Moment::from_millis(0), Wall::from_millis(1000));
         let phases = [
             Phase::Requested,
             Phase::Thinking,
@@ -234,19 +234,19 @@ mod tests {
             assert_eq!(attached.phase, phase);
             assert_eq!(attached.phase_elapsed_ms, 5);
             assert_eq!(attached.turn_elapsed_ms, now.millis() + 5);
-            assert_eq!(attached.turn_started_unix_ms, 1000);
+            assert_eq!(attached.turn_started_unix_ms, Wall::from_millis(1000));
             assert_eq!(ledger.snapshot(now.after(5)), attached);
         }
-        let timing = ledger.finish(Moment::from_millis(90), 1090);
+        let timing = ledger.finish(Moment::from_millis(90), Wall::from_millis(1090));
         assert!(timing.valid());
         assert_eq!(timing.total_ms, 90);
-        assert_eq!(timing.ended_unix_ms, 1090);
+        assert_eq!(timing.ended_unix_ms, Wall::from_millis(1090));
         assert!(timing.by_phase.values().all(|ms| *ms == 10));
     }
 
     #[test]
     fn no_reasoning_parallel_tools_and_retry_countdown_need_no_extra_clock() {
-        let mut ledger = Ledger::new(1, Moment::from_millis(0), 0);
+        let mut ledger = Ledger::new(1, Moment::from_millis(0), Wall::from_millis(0));
         ledger.requested(Moment::from_millis(0), 1);
         ledger.transition(Moment::from_millis(25), Phase::Generating, None);
         ledger.transition(Moment::from_millis(30), Phase::Tool, Some("shell"));
@@ -266,7 +266,7 @@ mod tests {
                 .in_ms,
             75
         );
-        let timing = ledger.finish(Moment::from_millis(80), 80);
+        let timing = ledger.finish(Moment::from_millis(80), Wall::from_millis(80));
         assert_eq!(timing.by_phase[&Phase::Requested], 25);
         assert_eq!(timing.by_phase[&Phase::Tool], 20);
         assert_eq!(timing.total_ms, 80);

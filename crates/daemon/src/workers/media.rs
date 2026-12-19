@@ -68,7 +68,7 @@ pub(super) fn attach(
     run.total = 0;
     run.lines = 0;
     run.elapsed_ms = settings.clock.since_moment(started);
-    let started_ms = settings.clock.wall_ms().saturating_sub(run.elapsed_ms);
+    let started_ms = settings.clock.wall().before(run.elapsed_ms);
     let (mut result, text) = run.report((None, call.timeout), number, Some(&note));
     result.started_ms = Some(started_ms);
     if let Some(value) = value {

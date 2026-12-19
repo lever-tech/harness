@@ -2,6 +2,7 @@
 //! palette's voice, and nothing at all where no reading stands or every
 //! window it held has reset.
 use lh_core::limits::Level;
+use lh_core::time::Wall;
 use lh_front::line::Style;
 use lh_session::client::Mirror;
 
@@ -15,13 +16,13 @@ pub struct Plan {
     pub word: &'static str,
 }
 
-/// The session's plan windows at `wall_ms`: what the provider last said, less
+/// The session's plan windows at `wall`: what the provider last said, less
 /// every window that has reset since. Nothing where the record declares no
 /// limits, no reading has come, or nothing is left to say.
-pub fn limits(mirror: &Mirror, wall_ms: u64) -> Option<Plan> {
+pub fn limits(mirror: &Mirror, wall: Wall) -> Option<Plan> {
     let reading = mirror.runtime.limits.as_ref()?;
-    let text = reading.line(wall_ms)?;
-    let (style, word) = match reading.level(wall_ms) {
+    let text = reading.line(wall)?;
+    let (style, word) = match reading.level(wall) {
         None => (Style::Muted, "muted"),
         Some(Level::Near) => (Style::Ask, "ask"),
         Some(Level::Over) => (Style::Fault, "fault"),
@@ -32,12 +33,12 @@ pub fn limits(mirror: &Mirror, wall_ms: u64) -> Option<Plan> {
 
 /// How long until the next window of the reading resets, where one is still
 /// to: the border redraws then, so a spent window is never shown stale.
-pub fn next_reset(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
+pub fn next_reset(mirror: &Mirror, wall: Wall) -> Option<u64> {
     let reading = mirror.runtime.limits.as_ref()?;
     let least = reading
-        .open(wall_ms)
+        .open(wall)
         .filter_map(|window| window.reset_ms)
-        .map(|reset| reset.saturating_sub(wall_ms))
+        .map(|reset| reset.since(wall))
         .min();
 
     least.filter(|left| *left > 0)

@@ -65,12 +65,12 @@ impl OAuth {
         {
             return Err(Error::new("LoginRequired"));
         }
-        if old.expires_at_ms > self.net.clock.wall_ms().saturating_add(31_536_000_000)
+        if old.expires_at_ms > self.net.clock.wall().after(31_536_000_000)
             || oauth.scopes.iter().any(|s| !old.scopes.contains(s))
         {
             return Err(Error::new("LoginRequired"));
         }
-        if old.refresh_at_ms > self.net.clock.wall_ms() {
+        if old.refresh_at_ms > self.net.clock.wall() {
             let identity = self.identity(&oauth.issuer, &old);
             self.generation = Some(record.generation);
             return Ok((old.access_token, identity));
@@ -129,7 +129,7 @@ impl OAuth {
         let refresh_at = next.refresh_at_ms;
         let generation = held.put(Some(next), Some(expected))?;
         check(&self.net.clock, until)?;
-        if refresh_at <= self.net.clock.wall_ms() {
+        if refresh_at <= self.net.clock.wall() {
             return Err(Error::new("LoginRequired"));
         }
         self.generation = Some(generation);

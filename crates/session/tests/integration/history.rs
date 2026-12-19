@@ -1,5 +1,6 @@
 //! The tree a log folds to, from records written by hand: the fold checks
 //! nothing, so each test says exactly what it is about.
+use lh_core::time::Wall;
 use lh_core::{
     conversation::{Call, Message, Prompt, Role, Status, ToolResult},
     record::{Attempt, Purpose},
@@ -14,7 +15,10 @@ use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
 
 fn started(turn: u64) -> Record {
-    Record::Started { turn, at_ms: 1 }
+    Record::Started {
+        turn,
+        at_ms: Wall::from_millis(1),
+    }
 }
 
 fn said(message: Message) -> Record {
@@ -529,7 +533,10 @@ fn a_window_places_a_point_the_records_it_holds_say() {
     records.push(Arc::new(Record::Rewind { to: 1 })); // 20
     // A turn of its own where the conversation went, which begins with the
     // note that says what it works with: a record the window holds.
-    records.push(Arc::new(Record::Started { turn: 3, at_ms: 1 })); // 21
+    records.push(Arc::new(Record::Started {
+        turn: 3,
+        at_ms: Wall::from_millis(1),
+    })); // 21
     records.push(Arc::new(said(Message::note("these tools".into())))); // 22
     records.push(Arc::new(user("third"))); // 23
 
@@ -554,19 +561,22 @@ fn a_window_places_a_point_the_records_it_holds_say() {
 #[test]
 fn a_branch_that_goes_on_takes_the_row_its_end_stood_at() {
     let records = log(vec![
-        started(1),                                // 0
-        user("one"),                               // 1
-        reply("", "first", &[]),                   // 2
-        done(1),                                   // 3
-        started(2),                                // 4
-        user("two"),                               // 5
-        reply("", "second", &[]),                  // 6
-        done(2),                                   // 7
-        Record::Rewind { to: 4 },                  // 8
-        Record::Rewind { to: 7 },                  // 9
-        Record::Started { turn: 3, at_ms: 1 },     // 10
+        started(1),               // 0
+        user("one"),              // 1
+        reply("", "first", &[]),  // 2
+        done(1),                  // 3
+        started(2),               // 4
+        user("two"),              // 5
+        reply("", "second", &[]), // 6
+        done(2),                  // 7
+        Record::Rewind { to: 4 }, // 8
+        Record::Rewind { to: 7 }, // 9
+        Record::Started {
+            turn: 3,
+            at_ms: Wall::from_millis(1),
+        }, // 10
         said(Message::note("these tools".into())), // 11
-        user("again"),                             // 12
+        user("again"),            // 12
     ]);
 
     let history = History::of(0, &records);
@@ -847,7 +857,7 @@ mod mirror {
             run: 1,
             phase: Phase::Tool,
             phase_elapsed_ms: 2_000,
-            turn_started_unix_ms: 1_690_000_000_000,
+            turn_started_unix_ms: Wall::from_millis(1_690_000_000_000),
             turn_elapsed_ms: 3_000,
             attempt: 1,
             retry: None,

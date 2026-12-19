@@ -17,6 +17,7 @@ use crate::{
     },
     roster::{Ended, SAID},
 };
+use lh_core::time::Wall;
 use lh_core::{
     argv::{self, Shell},
     compaction,
@@ -64,7 +65,7 @@ struct Context {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Turn {
     pub number: u64,
-    pub started_ms: u64,
+    pub started_ms: Wall,
 }
 
 pub struct State {

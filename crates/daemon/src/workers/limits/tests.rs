@@ -49,7 +49,7 @@ fn what_the_command_prints_on_stdout_is_the_reading() {
 
     assert_eq!(reading.windows.len(), 2);
     assert_eq!(
-        reading.line(clock.wall_ms()).as_deref(),
+        reading.line(clock.wall()).as_deref(),
         Some("5h 37% · 7d 12%")
     );
 
@@ -65,7 +65,7 @@ fn what_the_command_prints_on_stdout_is_the_reading() {
         16384,
     );
     let reading = read(&spec(noisy), &clock).expect("a reading");
-    let line = reading.line(clock.wall_ms()).unwrap();
+    let line = reading.line(clock.wall()).unwrap();
 
     assert_eq!(line, "5h 37%");
 }
@@ -127,11 +127,20 @@ fn a_run_is_bounded_by_its_deadline() {
 fn the_interval_counts_from_the_run_that_began() {
     let runs = Runs::default();
 
-    assert!(runs.due(1_000, 60), "the first run is always due");
-    assert!(!runs.due(1_000 + 59_999, 60), "the interval has not passed");
-    assert!(runs.due(1_000 + 60_000, 60), "the interval has passed");
+    assert!(
+        runs.due(Wall::from_millis(1_000), 60),
+        "the first run is always due"
+    );
+    assert!(
+        !runs.due(Wall::from_millis(1_000 + 59_999), 60),
+        "the interval has not passed"
+    );
+    assert!(
+        runs.due(Wall::from_millis(1_000 + 60_000), 60),
+        "the interval has passed"
+    );
     // Two requests at once say one run: the mark is taken as it begins.
-    assert!(!runs.due(1_000 + 60_000, 60));
+    assert!(!runs.due(Wall::from_millis(1_000 + 60_000), 60));
 }
 
 #[test]

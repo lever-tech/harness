@@ -9,7 +9,7 @@ use crate::{
     model::{CacheTtl, Dialect, Effort, Wire},
     policy::{Action, Approval},
     text,
-    time::Stretch,
+    time::{Stretch, Wall},
     url::Url,
     usage::{Rate, Speed, Usage, UsageTotal},
 };
@@ -341,11 +341,9 @@ pub struct Attempt {
     /// When the exchange ended, on the wall: a provider's own records are
     /// found by it. Its cache is not counted from it but from when it got the
     /// prefix, which is `ms` before this.
-    #[serde(default, skip_serializing_if = "is_zero_ms")]
-    pub ended_unix_ms: u64,
-}
-fn is_zero_ms(ms: &u64) -> bool {
-    *ms == 0
+    /// A log from before it was kept has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_unix_ms: Option<Wall>,
 }
 fn is_own(layer: &u32) -> bool {
     *layer == 0
@@ -506,6 +504,23 @@ mod tests {
             assert_eq!(total.prompt, if metered { 100 } else { 0 });
             assert_eq!(total.completion, u64::from(metered));
         }
+    }
+
+    #[test]
+    fn an_attempt_says_when_it_ended_as_a_number_or_not_at_all() {
+        // A log from before the end was kept has no such field.
+        let old = serde_json::to_value(Attempt::default()).unwrap();
+        assert!(old.get("ended_unix_ms").is_none());
+        let read: Attempt = serde_json::from_value(old).unwrap();
+        assert_eq!(read.ended_unix_ms, None);
+
+        let ended = Attempt {
+            ended_unix_ms: Some(Wall::from_millis(1_700_000_000_000)),
+            ..Attempt::default()
+        };
+        let written = serde_json::to_value(&ended).unwrap();
+        assert_eq!(written["ended_unix_ms"], json!(1_700_000_000_000u64));
+        assert_eq!(serde_json::from_value::<Attempt>(written).unwrap(), ended);
     }
 
     #[test]

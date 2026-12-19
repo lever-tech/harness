@@ -868,7 +868,7 @@ impl Served {
 
     /// `GET {public}/api/stats`: aggregated token/cost/cache/latency analytics.
     fn stats(&self, request: &http::Request) -> Answered<'_> {
-        let now = super::stats::now_ms();
+        let now = super::stats::now();
         let parsed = (|| -> std::result::Result<(lh_session::stats::StatsFilter, bool), String> {
             let mut filter = lh_session::stats::StatsFilter::default();
             let mut include_archived = true;

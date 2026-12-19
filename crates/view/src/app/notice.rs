@@ -1,5 +1,6 @@
 //! What the draft's status slot says: the last thing said, for a moment,
 //! and the ones before it kept to be read again.
+use lh_core::time::Wall;
 use lh_front::{Line, line::Style, width::columns};
 use std::collections::VecDeque;
 
@@ -56,8 +57,8 @@ impl Severity {
 pub(super) struct Notice {
     pub(super) text: String,
     pub(super) severity: Severity,
-    /// When it was said: milliseconds since 1970, on this client's clock.
-    pub(super) at_unix_ms: u64,
+    /// When it was said, on this client's clock.
+    pub(super) at_unix_ms: Wall,
 }
 
 /// The notices said, the oldest first, the newest last: bounded to `LOG`,

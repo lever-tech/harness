@@ -3,6 +3,7 @@
 use super::sessions::{brief, known};
 use super::*;
 use crate::common::{call, started, user};
+use lh_core::time::Wall;
 use lh_core::{model::CacheTtl, usage::UsageTotal};
 use lh_front::{border::Part, keys::MouseKind, width::columns};
 use lh_session::protocol::CacheOutcome;
@@ -484,7 +485,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
         model: "m".into(),
         measured: Some(serde_json::from_value(counted).unwrap()),
         // Counted 17 minutes before this client began.
-        measured_ms: 10 * DAY_MS - 17 * 60_000,
+        measured_ms: Wall::from_millis(10 * DAY_MS - 17 * 60_000),
         cold_usd: Some(0.34),
         cache_ttl: Some(CacheTtl::OneHour),
         usage,
@@ -889,7 +890,7 @@ fn the_border_says_why_the_cache_is_cold() {
         model: "m".into(),
         measured: Some(serde_json::from_value(counted.clone()).unwrap()),
         // Counted 17 minutes before this client began.
-        measured_ms: 10 * DAY_MS - 17 * 60_000,
+        measured_ms: Wall::from_millis(10 * DAY_MS - 17 * 60_000),
         cold_usd: Some(0.34),
         cache_ttl: Some(CacheTtl::OneHour),
         cache_outcome: outcome,

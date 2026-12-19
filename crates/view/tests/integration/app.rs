@@ -1,6 +1,7 @@
 //! The controller, driven the way a surface drives it: occurrences in,
 //! intents and screens out.
 use super::common::*;
+use lh_core::time::Wall;
 use lh_core::{
     argv::{InputMode, Shell},
     model::Effort,
@@ -41,7 +42,7 @@ fn origin() -> Origin {
                 right: vec![Phase, Profile, Model, Effort, Cache, Zoom],
             }
         },
-        started_unix_ms: 10 * DAY_MS,
+        started_unix_ms: Wall::from_millis(10 * DAY_MS),
         remote: false,
     }
 }
@@ -339,7 +340,7 @@ fn asking(call: &str) -> [Occurrence; 2] {
         run: 1,
         phase: Phase::Approval,
         phase_elapsed_ms: 0,
-        turn_started_unix_ms: 0,
+        turn_started_unix_ms: Wall::from_millis(0),
         turn_elapsed_ms: 0,
         attempt: 1,
         retry: None,
@@ -378,7 +379,7 @@ fn status(app: &mut App, phase: Phase, call: Option<&str>) {
         run: 1,
         phase,
         phase_elapsed_ms: 0,
-        turn_started_unix_ms: 0,
+        turn_started_unix_ms: Wall::from_millis(0),
         turn_elapsed_ms: 0,
         attempt: 1,
         retry: None,

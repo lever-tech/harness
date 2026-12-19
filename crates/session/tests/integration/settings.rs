@@ -1,5 +1,6 @@
 //! Settings transitions use values, including the crash prefixes.
 use super::common::*;
+use lh_core::time::Wall;
 use lh_core::{
     argv::{Argv, InputMode, LAUNCHER_LIMIT, Shell},
     conversation::{Call, Message, PROMPT_LIMIT, Role},
@@ -1261,7 +1262,7 @@ fn toggling_effort_preserves_measurement_writes_no_frame_and_keeps_default_effor
     let measured_ms_before = session.machine.state().glance().measured_ms;
     let measured_len_before = session.machine.state().measured_len();
     assert_eq!(measured_before.unwrap().prompt_tokens, 120);
-    assert!(measured_ms_before > 0);
+    assert!(measured_ms_before > Wall::from_millis(0));
     assert_eq!(measured_len_before, 2);
 
     let log_before = session.log.len();

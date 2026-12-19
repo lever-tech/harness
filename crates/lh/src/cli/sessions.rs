@@ -6,6 +6,7 @@ use super::{
     resolve::{self, Wanted},
 };
 use lh_core::error::{Error, Fact, Result};
+use lh_core::time::Wall;
 use lh_daemon::client::{self, Connection};
 use lh_front::{line::safe, width::columns};
 use lh_host::{clock::Clock, output, session::id};
@@ -559,7 +560,7 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let clock = Clock::from_env();
     let json = invocation.has("json");
     let only = Only::read(invocation);
-    print(out, &briefs, None, json, only, clock.wall_ms())?;
+    print(out, &briefs, None, json, only, clock.wall())?;
 
     if !invocation.has("watch") {
         return Ok(0);
@@ -575,14 +576,7 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                 for brief in changed {
                     let id = brief.id.clone();
                     briefs.insert(id.clone(), brief);
-                    print(
-                        out,
-                        &briefs,
-                        Some(&briefs[&id]),
-                        json,
-                        only,
-                        clock.wall_ms(),
-                    )?;
+                    print(out, &briefs, Some(&briefs[&id]), json, only, clock.wall())?;
                 }
             }
 
@@ -644,7 +638,7 @@ fn print(
     changed: Option<&Brief>,
     json: bool,
     only: Only,
-    now: u64,
+    now: Wall,
 ) -> Result<()> {
     // A session nothing was sent to is not in the list until its first
     // record, and no brief of it is printed.

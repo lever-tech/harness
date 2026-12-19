@@ -5,6 +5,7 @@ use crate::{
     file::{self, Directory, Locked, Open},
 };
 use lh_config::layer::RemoteMcp;
+use lh_core::time::Wall;
 use lh_core::{
     base64,
     error::{Error, Result},
@@ -29,8 +30,8 @@ pub(super) struct Record {
 pub(super) struct Token {
     pub access_token: String,
     pub refresh_token: Option<String>,
-    pub expires_at_ms: u64,
-    pub refresh_at_ms: u64,
+    pub expires_at_ms: Wall,
+    pub refresh_at_ms: Wall,
     pub scopes: Vec<String>,
     pub client_id: String,
     pub token_endpoint: String,
@@ -52,7 +53,7 @@ impl Token {
             || !self.client_id.bytes().all(|b| (33..127).contains(&b))
             || self.scopes.len() > 32
             || self.scopes.iter().any(|s| !lh_config::layer::mcp_scope(s))
-            || self.refresh_at_ms == 0
+            || self.refresh_at_ms == Wall::default()
             || self.refresh_at_ms > self.expires_at_ms
         {
             return Err(Error::new("InvalidCredential"));

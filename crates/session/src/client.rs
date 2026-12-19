@@ -684,6 +684,7 @@ mod tests {
     use lh_core::{
         conversation::{Message, Role},
         record::InputOrigin,
+        time::Wall,
     };
 
     const CLIENT: Option<&str> = Some("0123456789abcdef");
@@ -714,7 +715,7 @@ mod tests {
             text: "hello".into(),
             own: None,
             files: Vec::new(),
-            at_ms: 10,
+            at_ms: Wall::from_millis(10),
             origin: InputOrigin::View,
         }
     }
@@ -1066,7 +1067,13 @@ mod tests {
         // A turn beginning is, and its end says what became of it.
         let mut mirror = faulted();
         mirror.apply(
-            record(0, Arc::new(Record::Started { turn: 1, at_ms: 10 })),
+            record(
+                0,
+                Arc::new(Record::Started {
+                    turn: 1,
+                    at_ms: Wall::from_millis(10),
+                }),
+            ),
             CLIENT,
             3,
             0,
@@ -1081,7 +1088,7 @@ mod tests {
                     run: 1,
                     phase: lh_core::status::Phase::Requested,
                     phase_elapsed_ms: 0,
-                    turn_started_unix_ms: 0,
+                    turn_started_unix_ms: Wall::from_millis(0),
                     turn_elapsed_ms: 0,
                     attempt: 1,
                     retry: None,

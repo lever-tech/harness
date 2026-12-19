@@ -9,6 +9,7 @@
 //! a test holds without locking the words.
 use super::sessions::{at, brief, known};
 use super::*;
+use lh_core::time::Wall;
 use lh_core::usage::UsageTotal;
 use lh_front::line::Style;
 use lh_session::protocol::Runtime;
@@ -339,7 +340,7 @@ fn a_miss_gives_up_the_minute_tick_and_not_the_plans() {
         model: "m".into(),
         measured: Some(serde_json::from_value(counted.clone()).unwrap()),
         // Counted 17 minutes before this client began, of an hour.
-        measured_ms: 10 * DAY_MS - 17 * 60_000,
+        measured_ms: Wall::from_millis(10 * DAY_MS - 17 * 60_000),
         cold_usd: Some(0.34),
         cache_ttl: Some(CacheTtl::OneHour),
         cache_outcome: Some(outcome),
@@ -412,7 +413,7 @@ fn window(used: f64, reset_ms: Option<u64>) -> lh_core::limits::Window {
     lh_core::limits::Window {
         label: "5h".into(),
         used,
-        reset_ms,
+        reset_ms: reset_ms.map(Wall::from_millis),
     }
 }
 
@@ -621,7 +622,7 @@ fn the_border_is_due_when_its_window_has_reset() {
             lh_core::limits::Window {
                 label: "7d".into(),
                 used: 0.12,
-                reset_ms: Some(10 * DAY_MS + 30_000),
+                reset_ms: Some(Wall::from_millis(10 * DAY_MS + 30_000)),
             },
         ],
     );

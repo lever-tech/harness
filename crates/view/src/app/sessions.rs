@@ -435,7 +435,7 @@ impl App {
         let rows = roster::tree(
             &self.briefs,
             Some(&self.view.session),
-            self.wall_ms(),
+            self.wall(),
             self.listed_profiles(),
         );
 

@@ -22,7 +22,7 @@ pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
         usage: Default::default(),
         context_tokens: None,
         context_used: None,
-        active_ms,
+        active_ms: Wall::from_millis(active_ms),
         phase: None,
         call: None,
         ended: None,

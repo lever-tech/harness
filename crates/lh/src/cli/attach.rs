@@ -9,6 +9,7 @@ use super::{
     resolve::{self, Wanted},
     setup,
 };
+use lh_core::time::Wall;
 use lh_core::{
     error::{Error, Fact, Result},
     text::shell_word,
@@ -60,7 +61,7 @@ const KEEP_MS: u64 = 400;
 struct Lived {
     started: Instant,
     /// The count and the wall when last read.
-    read: (u64, u64),
+    read: (u64, Wall),
     slept: u64,
 }
 
@@ -71,7 +72,7 @@ impl Lived {
     fn begin(clock: &Clock) -> Self {
         Self {
             started: clock.now(),
-            read: (0, clock.wall_ms()),
+            read: (0, clock.wall()),
             slept: 0,
         }
     }
@@ -79,7 +80,7 @@ impl Lived {
     /// The milliseconds since it began.
     fn millis(&mut self, clock: &Clock) -> u64 {
         let counted = u64::try_from(clock.since(self.started).as_millis()).unwrap_or(u64::MAX);
-        let read = (counted, clock.wall_ms());
+        let read = (counted, clock.wall());
 
         self.slept = self.slept.saturating_add(slept(self.read, read));
         self.read = read;
@@ -89,9 +90,9 @@ impl Lived {
 }
 
 /// What the machine slept between two reads of the count and the wall.
-fn slept((counted, wall): (u64, u64), (counted_now, wall_now): (u64, u64)) -> u64 {
+fn slept((counted, wall): (u64, Wall), (counted_now, wall_now): (u64, Wall)) -> u64 {
     let counted = counted_now.saturating_sub(counted);
-    let passed = wall_now.saturating_sub(wall);
+    let passed = wall_now.since(wall);
 
     Some(passed.saturating_sub(counted))
         .filter(|ahead| *ahead >= SLEEP_MS)
@@ -240,7 +241,7 @@ fn open(
         auto: invocation.has("auto"),
         program: format!("{} {}", lh_host::TITLE, lh_host::VERSION),
         status: looks.status,
-        started_unix_ms: clock.wall_ms(),
+        started_unix_ms: clock.wall(),
         remote: invocation.has("host"),
     };
     let name: String = connection.identity().into();
@@ -1165,7 +1166,7 @@ fn run_tui_stats(
     query: &str,
 ) -> std::result::Result<lh_session::stats::StatsReport, String> {
     let state = state.ok_or_else(|| "stats unavailable: no local state directory".to_owned())?;
-    let now = super::stats::now_ms();
+    let now = super::stats::now();
     let mut filter = lh_session::stats::StatsFilter {
         since_ms: lh_session::stats::parse_time_bound("30d", now, false)?,
         range: Some("30d".into()),
@@ -1191,6 +1192,7 @@ fn run_tui_stats(
 #[cfg(test)]
 mod tests {
     use super::{Owed, Sent, slept};
+    use lh_core::time::Wall;
     use lh_session::protocol::{Down, Event};
 
     #[test]
@@ -1297,14 +1299,32 @@ mod tests {
         const NIGHT: u64 = 8 * 3_600_000;
 
         // Awake, both run alike, and a wall put right is no sleep.
-        assert_eq!(slept((0, 1000), (500, 1500)), 0);
-        assert_eq!(slept((0, 1000), (500, 3499)), 0);
+        assert_eq!(
+            slept((0, Wall::from_millis(1000)), (500, Wall::from_millis(1500))),
+            0
+        );
+        assert_eq!(
+            slept((0, Wall::from_millis(1000)), (500, Wall::from_millis(3499))),
+            0
+        );
 
         // Asleep, the count stood.
-        assert_eq!(slept((500, 1500), (600, NIGHT + 1600)), NIGHT);
+        assert_eq!(
+            slept(
+                (500, Wall::from_millis(1500)),
+                (600, Wall::from_millis(NIGHT + 1600))
+            ),
+            NIGHT
+        );
 
         // A wall set back takes nothing away.
-        assert_eq!(slept((500, 9000), (600, 100)), 0);
+        assert_eq!(
+            slept(
+                (500, Wall::from_millis(9000)),
+                (600, Wall::from_millis(100))
+            ),
+            0
+        );
     }
 
     #[test]

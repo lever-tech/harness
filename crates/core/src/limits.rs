@@ -5,6 +5,7 @@
 //! process: the time and the bytes arrive as values.
 use crate::argv::Argv;
 use crate::error::{Error, Fact, Result};
+use crate::time::Wall;
 use serde::{Deserialize, Serialize};
 
 /// The most windows one provider may declare, and one reading may hold.
@@ -91,11 +92,7 @@ impl Spec {
     /// declares are asked for: nothing else of a response is kept. A window
     /// whose reset has passed stays in the reading, which is a record of what
     /// the provider said; [`Limits::open`] leaves it out of what is shown.
-    pub fn read<'a>(
-        &self,
-        now_ms: u64,
-        mut header: impl FnMut(&str) -> Option<&'a [u8]>,
-    ) -> Limits {
+    pub fn read<'a>(&self, now: Wall, mut header: impl FnMut(&str) -> Option<&'a [u8]>) -> Limits {
         let mut windows = Vec::new();
 
         for spec in self.headers.iter().take(WINDOWS) {
@@ -105,7 +102,7 @@ impl Spec {
             let reset_ms = spec.reset.as_ref().and_then(|reset| {
                 let bytes = header(&reset.name)?;
 
-                at(bytes, reset.form, now_ms)
+                at(bytes, reset.form, now)
             });
 
             windows.push(Window {
@@ -129,12 +126,12 @@ pub struct Window {
     pub used: f64,
     /// When the window resets, in Unix milliseconds, where the provider says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reset_ms: Option<u64>,
+    pub reset_ms: Option<Wall>,
 }
 impl Window {
-    /// Whether the window reset at or before `now_ms`: what it said is past.
-    fn spent(&self, now_ms: u64) -> bool {
-        self.reset_ms.is_some_and(|reset| now_ms >= reset)
+    /// Whether the window reset at or before `now`: what it said is past.
+    fn spent(&self, now: Wall) -> bool {
+        self.reset_ms.is_some_and(|reset| now >= reset)
     }
 
     /// How much of the window is used, in whole percent.
@@ -166,16 +163,16 @@ pub struct Limits {
     pub windows: Vec<Window>,
 }
 impl Limits {
-    /// The windows that have not reset by `now_ms`, in the order read. One
+    /// The windows that have not reset by `now`, in the order read. One
     /// past its reset is dropped, never shown stale.
-    pub fn open(&self, now_ms: u64) -> impl Iterator<Item = &Window> {
-        self.windows.iter().filter(move |w| !w.spent(now_ms))
+    pub fn open(&self, now: Wall) -> impl Iterator<Item = &Window> {
+        self.windows.iter().filter(move |w| !w.spent(now))
     }
 
     /// The windows as a border says them: `5h 37% · 7d 12%`, and nothing at
     /// all where none is left to say.
-    pub fn line(&self, now_ms: u64) -> Option<String> {
-        let said: Vec<_> = self.open(now_ms).map(Window::said).collect();
+    pub fn line(&self, now: Wall) -> Option<String> {
+        let said: Vec<_> = self.open(now).map(Window::said).collect();
 
         match said.is_empty() {
             true => None,
@@ -184,8 +181,8 @@ impl Limits {
     }
 
     /// How near the limit the fullest window still open is.
-    pub fn level(&self, now_ms: u64) -> Option<Level> {
-        let fullest = self.open(now_ms).map(|w| w.used).fold(0.0, f64::max);
+    pub fn level(&self, now: Wall) -> Option<Level> {
+        let fullest = self.open(now).map(|w| w.used).fold(0.0, f64::max);
 
         if fullest >= OVER {
             return Some(Level::Over);
@@ -246,14 +243,13 @@ fn used(bytes: &[u8], scale: Scale) -> Option<f64> {
     })
 }
 
-/// When `bytes` says the window resets, in Unix milliseconds, from a
-/// response received at `now_ms`. A form that does not read is no reset.
-fn at(bytes: &[u8], form: Form, now_ms: u64) -> Option<u64> {
+/// When `bytes` says the window resets, from a response received at `now`. A form that does not read is no reset.
+fn at(bytes: &[u8], form: Form, now: Wall) -> Option<Wall> {
     let text = std::str::from_utf8(bytes).ok()?.trim();
 
     match form {
-        Form::Epoch => epoch(text),
-        Form::Rfc3339 => date(text),
+        Form::Epoch => epoch(text).map(Wall::from_millis),
+        Form::Rfc3339 => date(text).map(Wall::from_millis),
         Form::SecondsAfter => {
             let seconds: f64 = text.parse().ok()?;
             if !seconds.is_finite() || seconds < 0.0 {
@@ -261,7 +257,7 @@ fn at(bytes: &[u8], form: Form, now_ms: u64) -> Option<u64> {
             }
             let after = (seconds * 1000.0).round().min(u64::MAX as f64);
 
-            Some(now_ms.saturating_add(after as u64))
+            Some(now.after(after as u64))
         }
     }
 }
