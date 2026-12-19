@@ -418,11 +418,33 @@ impl Machine {
         Ok((settings, frame))
     }
 
-    /// Makes `frame` the one in force, as a line of the log, unless it is.
-    /// The owner read the profile again: the session goes on with the
-    /// model, the prompts and the tools the profile names now, and falls back
-    /// to `fallback_effort` if the saved effort is no longer offered.
-    pub fn reframe(&mut self, frame: Frame, fallback_effort: Option<Effort>) -> Result<()> {
+    /// The machine with what the profile names now in force. The owner read
+    /// the profile again: each of the frame, the shells and what is said of
+    /// the agents that differs from the log becomes a line of it. The effects
+    /// are those lines; a machine that could not take one is not returned,
+    /// since its log would lack what it holds.
+    pub fn reprofiled(
+        mut self,
+        frame: Frame,
+        fallback_effort: Option<Effort>,
+        shells: Vec<Shell>,
+        agent_descriptions: BTreeMap<String, String>,
+    ) -> Result<(Self, Vec<Effect>)> {
+        debug_assert!(self.effects.is_empty(), "effects nobody took");
+
+        self.reframe(frame, fallback_effort)?;
+        self.reshell(shells)?;
+        self.redescribe(agent_descriptions)?;
+        let effects = std::mem::take(&mut self.effects);
+
+        Ok((self, effects))
+    }
+
+    /// Makes `frame` the one in force, as a line of the log, unless it is:
+    /// the session goes on with the model, the prompts and the tools the
+    /// profile names now, and falls back to `fallback_effort` if the saved
+    /// effort is no longer offered.
+    fn reframe(&mut self, frame: Frame, fallback_effort: Option<Effort>) -> Result<()> {
         let offered = self
             .config
             .efforts
@@ -451,9 +473,9 @@ impl Machine {
     }
 
     /// Makes `shells` the ones in force, as a line of the log, unless they
-    /// are. The owner read the profile again: it may have a shell the
-    /// session lacks, and lack one the session has.
-    pub fn reshell(&mut self, shells: Vec<Shell>) -> Result<()> {
+    /// are: the profile may have a shell the session lacks, and lack one the
+    /// session has.
+    fn reshell(&mut self, shells: Vec<Shell>) -> Result<()> {
         if self.state.shells() == shells {
             return Ok(());
         }
@@ -469,7 +491,7 @@ impl Machine {
 
     /// Makes `agent_descriptions` the ones in force, as a line of the log,
     /// unless they are.
-    pub fn redescribe(&mut self, agent_descriptions: BTreeMap<String, String>) -> Result<()> {
+    fn redescribe(&mut self, agent_descriptions: BTreeMap<String, String>) -> Result<()> {
         if self
             .state
             .settings()

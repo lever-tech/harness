@@ -622,6 +622,8 @@ impl Machine {
     }
 
     pub fn handle(&mut self, input: Input, now: Now) -> Vec<Effect> {
+        debug_assert!(self.effects.is_empty(), "effects nobody took");
+
         if self.fault.is_some() {
             return Vec::new();
         }
@@ -662,6 +664,8 @@ impl Machine {
     /// gone, and a call without a result may have run, which its result
     /// says. A prompt that was taken and never started gets its turn.
     pub fn recover(&mut self, now: Now) -> Vec<Effect> {
+        debug_assert!(self.effects.is_empty(), "effects nobody took");
+
         let recovered = self.close_open_turn(now).and_then(|()| {
             let waits =
                 !self.state.queue().is_empty() || !self.state.unread_completions().is_empty();

@@ -877,6 +877,55 @@ fn a_shell_the_profile_dropped_and_has_again_is_said_against_what_was_said_of_it
 }
 
 #[test]
+fn a_profile_read_again_is_the_lines_it_differs_by_and_none_waits_for_an_input() {
+    let session = two();
+    let now = session.now();
+    let mut frame = session.machine.state().frame().unwrap().clone();
+    frame.tools.remove(1);
+    let said = BTreeMap::from([("review".to_owned(), "reads".to_owned())]);
+    let reread = |machine: Machine| {
+        machine
+            .reprofiled(frame.clone(), None, shells("sh"), said.clone())
+            .unwrap()
+    };
+
+    // The frame, the shells and what is said of the agents each differ.
+    let (machine, lines) = reread(session.machine);
+    let kinds: Vec<_> = lines
+        .iter()
+        .map(|effect| match effect {
+            Effect::Append(record) => match **record {
+                Record::Frame(_) => "frame",
+                Record::Settings(_) => "settings",
+                _ => "other",
+            },
+            Effect::Sync => "sync",
+            _ => "other",
+        })
+        .collect();
+    // Each is written and synced by itself, the session's first settings
+    // with the frame.
+    let each = [
+        "settings", "frame", "sync", "settings", "sync", "settings", "sync",
+    ];
+    assert_eq!(kinds, each);
+    assert_eq!(machine.state().frame(), Some(&frame));
+    assert_eq!(machine.state().shells(), shells("sh"));
+    let settings = machine.state().settings().unwrap();
+    assert_eq!(settings.agent_descriptions, said);
+
+    // The same profile differs by nothing, and no line was left for an input.
+    let (mut machine, lines) = reread(machine);
+    assert!(lines.is_empty());
+    let left = machine.handle(Input::Tick, now);
+    assert!(
+        !left
+            .iter()
+            .any(|effect| matches!(effect, Effect::Append(_)))
+    );
+}
+
+#[test]
 fn the_servers_and_profiles_said_are_those_the_grant_holds_and_a_change_is_said() {
     let held = |servers: &[&str], agents: &[&str]| {
         let mut config = auto();

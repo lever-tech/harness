@@ -712,14 +712,16 @@ impl<W: Workers> Actor<W> {
         workers: W,
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
-        let (mut machine, first) = Machine::new(config, state)?;
+        let (mut machine, mut first) = Machine::new(config, state)?;
 
         // What the profile asks for now, when the owner read it again.
         let mut switch = None;
         if let Some(profile) = profile {
-            machine.reframe(profile.frame, profile.default_effort)?;
-            machine.reshell(profile.shells)?;
-            machine.redescribe(profile.agent_descriptions)?;
+            let (frame, effort) = (profile.frame, profile.default_effort);
+            let (shells, said) = (profile.shells, profile.agent_descriptions);
+            let reread;
+            (machine, reread) = machine.reprofiled(frame, effort, shells, said)?;
+            first.extend(reread);
             switch = profile.model;
         }
 
