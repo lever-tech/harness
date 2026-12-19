@@ -13,10 +13,10 @@ pub(crate) fn target<'a>(endpoint: &'a str, model: &'a str) -> Target<'a> {
         effort: None,
         cache_key: "key",
         cache_ttl: CacheTtl::OneHour,
-        reasoning: Reasoning::Text,
+        dialect: Dialect::Standard,
     }
 }
-fn send_with(wire: Wire, to: &Target, messages: &[Message], urls: &mut Urls) -> Request {
+fn send_with(wire: Wire, to: &Target, messages: &[Message], urls: &Urls) -> Request {
     request(wire, to, Vec::new(), messages, urls, lh_testkit::sha256).unwrap()
 }
 fn send(wire: Wire, endpoint: &str, model: &str, messages: &[Message]) -> Request {
@@ -24,7 +24,7 @@ fn send(wire: Wire, endpoint: &str, model: &str, messages: &[Message]) -> Reques
         wire,
         &target(endpoint, model),
         messages,
-        &mut Urls::default(),
+        &Urls::default(),
     )
 }
 fn send_a(wire: Wire, messages: &[Message]) -> Request {
@@ -190,6 +190,13 @@ fn a_seal_stays_with_its_wire_and_model() {
     assert_eq!(other.body["messages"][1]["reasoning"], "t");
     assert_eq!(other.body["messages"][1].get("reasoning_details"), None);
     assert_eq!(other.unsent, 0);
+    // Google's shim takes no reasoning text back, so there it is unsent.
+    let gemini = Target {
+        dialect: Dialect::Gemini,
+        ..target("https://a", "n")
+    };
+    let sent = send_with(Wire::ChatCompletions, &gemini, &chat, &Urls::default());
+    assert_eq!(sent.unsent, 1);
     // Details with no reasoning text do not go to another model, so the
     // reply counts as unsent there.
     let mut textless = chat.clone();
@@ -257,7 +264,7 @@ fn a_seal_stays_with_its_wire_and_model() {
                 &target("https://b", "m"),
                 Vec::new(),
                 &gemini,
-                &mut Urls::default(),
+                &Urls::default(),
                 lh_testkit::sha256,
             )
             .unwrap(),

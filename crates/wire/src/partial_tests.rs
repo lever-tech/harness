@@ -4,12 +4,12 @@ use super::*;
 
 const ENDPOINT: &str = "https://a.test/v1";
 
-fn target(reasoning: Reasoning) -> Target<'static> {
+fn target(dialect: Dialect) -> Target<'static> {
     Target {
         endpoint: ENDPOINT,
         model: "m",
         max_tokens: Some(1024),
-        reasoning,
+        dialect,
         ..Target::default()
     }
 }
@@ -45,10 +45,10 @@ fn conversation(reply: Message) -> Vec<Message> {
     ]
 }
 
-fn body(wire: Wire, reasoning: Reasoning, messages: &[Message]) -> Value {
-    let to = target(reasoning);
+fn body(wire: Wire, dialect: Dialect, messages: &[Message]) -> Value {
+    let to = target(dialect);
     let digest: Digest = |_| [0; 32];
-    let built = request(wire, &to, vec![], messages, &mut Urls::default(), digest);
+    let built = request(wire, &to, vec![], messages, &Urls::default(), digest);
 
     built.unwrap().body
 }
@@ -86,12 +86,12 @@ fn no_request_ends_with_a_partial_reply_on_any_wire() {
     ];
 
     for wire in Wire::ALL {
-        for reasoning in [Reasoning::Text, Reasoning::Content, Reasoning::Gemini] {
+        for dialect in Dialect::ALL {
             for reply in &replies {
-                let body = body(wire, reasoning, &conversation(reply.clone()));
+                let body = body(wire, dialect, &conversation(reply.clone()));
                 let entries = entries(wire, &body);
                 let last = entries.last().expect("the request says something");
-                let case = format!("{wire:?} {reasoning:?} {:?}", reply.content());
+                let case = format!("{wire:?} {dialect:?} {:?}", reply.content());
 
                 assert!(from_person(wire, last), "{case}: {last}");
 
@@ -108,10 +108,10 @@ fn no_request_ends_with_a_partial_reply_on_any_wire() {
 fn a_partial_reply_with_nothing_the_wire_reads_is_left_out() {
     let reply = partial(None, "half thought", None);
     let wires = [
-        (Wire::ChatCompletions, Reasoning::Gemini),
-        (Wire::AnthropicMessages, Reasoning::Text),
-        (Wire::OpenaiResponses, Reasoning::Text),
-        (Wire::GeminiInteractions, Reasoning::Text),
+        (Wire::ChatCompletions, Dialect::Gemini),
+        (Wire::AnthropicMessages, Dialect::Standard),
+        (Wire::OpenaiResponses, Dialect::Standard),
+        (Wire::GeminiInteractions, Dialect::Standard),
     ];
 
     for (wire, reasoning) in wires {
@@ -133,7 +133,7 @@ fn partial_reasoning_goes_back_under_the_field_it_streamed_in() {
         (ReasoningField::Reasoning, "reasoning", "reasoning_content"),
     ] {
         let reply = partial(None, "half thought", Some(field));
-        let body = body(wire, Reasoning::Text, &conversation(reply));
+        let body = body(wire, Dialect::Standard, &conversation(reply));
         let said = &body["messages"][1];
 
         assert_eq!(said["role"], "assistant");

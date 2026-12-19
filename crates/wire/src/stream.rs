@@ -1,11 +1,14 @@
 //! Shared stream reconciliation, accounting and visible output.
 use crate::{
-    Decode, ModelResult,
+    Decode, ModelResult, anthropic, chat,
     conversation::ReasoningField,
     diagnostic::{self, ProviderKind},
     error::{Error, Fact, Result},
     event::Event,
-    json,
+    gemini, json,
+    model::Wire,
+    record::Frame,
+    responses,
     time::{Moment, Stretch},
     usage::Usage,
 };
@@ -74,6 +77,15 @@ pub trait Reply: std::io::Read {
 }
 
 /// Reconciles one framed provider response and returns its evidence.
+/// `reply` decoded as `frame`'s wire and dialect read it.
+pub fn exchange(frame: &Frame, reply: &mut dyn Reply, started: Moment) -> Exchange {
+    match frame.wire {
+        Wire::ChatCompletions => decode(chat::Decoder::new(frame.dialect), reply, started),
+        Wire::OpenaiResponses => decode(responses::Decoder::default(), reply, started),
+        Wire::AnthropicMessages => decode(anthropic::Decoder::default(), reply, started),
+        Wire::GeminiInteractions => decode(gemini::Decoder::default(), reply, started),
+    }
+}
 pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment) -> Exchange {
     let head = reply.head();
     let mut retry_after = head
@@ -148,20 +160,12 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
             let error = if status == 200 {
                 Error::new("NotEventStream")
             } else {
-                match provider.kind() {
-                    Some(ProviderKind::Overflow) => {
+                match named(&provider) {
+                    Some(error) => {
                         retry_after = None;
-                        Error::new(Error::CONTEXT_TOO_LARGE).with(Fact::Status(status))
+                        error.with(Fact::Status(status))
                     }
-                    Some(ProviderKind::Quota) => {
-                        retry_after = None;
-                        Error::new(Error::QUOTA_EXCEEDED).with(Fact::Status(status))
-                    }
-                    Some(ProviderKind::Rejected) => {
-                        retry_after = None;
-                        Error::new(Error::PROVIDER_REJECTED).with(Fact::Status(status))
-                    }
-                    _ => {
+                    None => {
                         let error = Error::new(Error::HTTP_STATUS).with(Fact::Status(status));
                         match retry_after {
                             Some(wait) => error
@@ -192,19 +196,13 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         }
         let provider = decoder.provider().cloned().unwrap_or_default();
         let provider = provider.within(head.status, head.request_id.clone());
-        let error = if error.name() == Error::PROVIDER_ERROR {
-            match provider.kind() {
-                Some(ProviderKind::Overflow) => Error::new(Error::CONTEXT_TOO_LARGE),
-                Some(ProviderKind::Quota) => Error::new(Error::QUOTA_EXCEEDED),
-                Some(ProviderKind::Rejected) => Error::new(Error::PROVIDER_REJECTED),
-                _ => error,
-            }
-        } else {
-            error
+        let error = match error.name() == Error::PROVIDER_ERROR {
+            true => named(&provider).unwrap_or(error),
+            false => error,
         };
         reply.provider_error(error, provider)
     });
-    let usage = accounted.then(|| decoder.usage().ok().flatten()).flatten();
+    let usage = accounted.then(|| decoder.usage()).flatten();
     let (text, thought) = decoder.shown();
     let ms = |span: Option<(Moment, Moment)>| {
         span.map(|(first, last)| Stretch::at(first.since(started)).through(last.since(started)))
@@ -223,6 +221,15 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         request_id: head.request_id,
         affinity: head.affinity,
     }
+}
+/// The final error the provider's own word names, where it names one.
+fn named(provider: &diagnostic::Provider) -> Option<Error> {
+    Some(Error::new(match provider.kind()? {
+        ProviderKind::Overflow => Error::CONTEXT_TOO_LARGE,
+        ProviderKind::Quota => Error::QUOTA_EXCEEDED,
+        ProviderKind::Rejected => Error::PROVIDER_REJECTED,
+        ProviderKind::Transient => return None,
+    }))
 }
 #[derive(Default)]
 struct Timed {
@@ -283,7 +290,7 @@ fn plain_body(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{anthropic, chat, diagnostic::Provider, responses};
+    use crate::{diagnostic::Provider, model::Dialect};
     use serde_json::json;
 
     struct FakeReply<'a> {
@@ -361,24 +368,45 @@ mod tests {
     }
 
     #[test]
-    fn non_200_rejected_maps_to_provider_rejected_and_clears_retry_after() {
-        let body = br#"{"error":{"type":"invalid_request_error","message":"bad field"}}"#;
-        let head = Head {
-            status: 500,
-            event_stream: false,
-            retry_after: Some(30),
-            request_id: Some("req-rej".into()),
-            affinity: None,
-        };
-        let mut reply = FakeReply::new(head, body);
+    fn a_refusal_is_named_by_what_the_provider_said_and_clears_retry_after() {
+        for (status, kind, message, name) in [
+            (
+                500,
+                "invalid_request_error",
+                "bad field",
+                Error::PROVIDER_REJECTED,
+            ),
+            (
+                400,
+                "invalid_request_error",
+                "prompt is too long",
+                Error::CONTEXT_TOO_LARGE,
+            ),
+            (
+                429,
+                "insufficient_quota",
+                "over your quota",
+                Error::QUOTA_EXCEEDED,
+            ),
+        ] {
+            let body = json!({"error":{"type":kind,"message":message}}).to_string();
+            let head = Head {
+                status,
+                event_stream: false,
+                retry_after: Some(30),
+                request_id: Some("req-rej".into()),
+                affinity: None,
+            };
+            let mut reply = FakeReply::new(head, body.as_bytes());
 
-        let exchange = decode(chat::Decoder::default(), &mut reply, Moment::from_millis(0));
-        let err = exchange.result.unwrap_err();
+            let exchange = decode(chat::Decoder::default(), &mut reply, Moment::from_millis(0));
+            let err = exchange.result.unwrap_err();
 
-        assert_eq!(err.name(), Error::PROVIDER_REJECTED);
-        assert!(err.facts().contains(&Fact::Status(500)));
-        assert_eq!(exchange.retry_after, None);
-        assert_eq!(provider_fact(&err).message.as_deref(), Some("bad field"));
+            assert_eq!(err.name(), name);
+            assert!(err.facts().contains(&Fact::Status(status)));
+            assert_eq!(exchange.retry_after, None);
+            assert_eq!(provider_fact(&err).message.as_deref(), Some(message));
+        }
     }
 
     #[test]
@@ -655,7 +683,7 @@ mod tests {
             + "data: [DONE]\n\n";
         let mut reply = FakeReply::new(head.clone(), gemini_chat.as_bytes());
         decode(
-            chat::Decoder::new(crate::Reasoning::Gemini),
+            chat::Decoder::new(Dialect::Gemini),
             &mut reply,
             Moment::from_millis(0),
         );

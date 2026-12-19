@@ -36,7 +36,6 @@ pub struct Decoder {
     /// Whether streamed arguments passed `ARGUMENT_LIMIT`.
     args_long: bool,
     out: Streamed,
-    retained: usize,
     usage: Option<Usage>,
     /// Terminal interaction status from `interaction.completed`.
     status: Option<String>,
@@ -94,8 +93,8 @@ impl Decode for Decoder {
         }
     }
 
-    fn usage(&self) -> Result<Option<Usage>> {
-        Ok(self.usage)
+    fn usage(&self) -> Option<Usage> {
+        self.usage
     }
 
     fn out(&self) -> &Streamed {
@@ -107,17 +106,11 @@ impl Decode for Decoder {
             self.slots.len(),
             usize::from(self.open.is_some()),
             usize::from(self.status.is_some()),
-            self.retained,
+            self.out.retained,
         ]
     }
 
-    fn result(&self) -> Result<ModelResult> {
-        if let Some(error) = self.rejection() {
-            return Err(error);
-        }
-        if self.status.is_none() {
-            return Err(Error::new("IncompleteStream"));
-        }
+    fn ended(&self) -> Result<ModelResult> {
         let steps: Vec<Value> = self
             .slots
             .iter()
@@ -194,7 +187,7 @@ impl Decoder {
                     .filter(|v| v.is_object())
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                self.retain(id.len() + name.len())?;
+                self.out.retain(id.len() + name.len())?;
                 self.out.push_call(name);
                 json!({"type": "function_call", "id": id, "name": name, "arguments": arguments})
             }
@@ -311,7 +304,7 @@ impl Decoder {
         let bytes = json::encode(&self.slots[index].step["arguments"], REPLAY_LIMIT)
             .map_err(|_| Error::new("ResponseLimit"))?
             .len();
-        self.retain(bytes)?;
+        self.out.retain(bytes)?;
         Ok(())
     }
 
@@ -333,16 +326,8 @@ impl Decoder {
         Ok(())
     }
 
-    fn retain(&mut self, bytes: usize) -> Result<()> {
-        if bytes > REPLAY_LIMIT - self.retained {
-            return Err(Error::new("ResponseLimit"));
-        }
-        self.retained += bytes;
-        Ok(())
-    }
-
     fn add_text(&mut self, index: usize, piece: &str) -> Result<()> {
-        self.retain(piece.len())?;
+        self.out.retain(piece.len())?;
         append(&mut self.out.content, piece, conversation::TEXT_LIMIT)?;
         let content = self.slots[index].step["content"]
             .as_array_mut()
@@ -360,7 +345,7 @@ impl Decoder {
         if piece.is_empty() {
             return Ok(());
         }
-        self.retain(piece.len())?;
+        self.out.retain(piece.len())?;
         if !self.slots[index].summarized && !self.out.reasoning.is_empty() {
             append(&mut self.out.reasoning, "\n\n", conversation::TEXT_LIMIT)?;
         }
@@ -385,7 +370,7 @@ impl Decoder {
         if signature.is_empty() {
             return Ok(());
         }
-        self.retain(signature.len())?;
+        self.out.retain(signature.len())?;
         let step = &mut self.slots[index].step;
         match &mut step["signature"] {
             Value::String(existing) => existing.push_str(signature),
@@ -492,7 +477,7 @@ pub(crate) fn request(
     to: &Target,
     tools: Vec<Value>,
     messages: &[Message],
-    urls: &mut Urls,
+    urls: &Urls,
     digest: Digest,
 ) -> Result<Request> {
     let &Target {
@@ -652,12 +637,7 @@ fn assistant(message: &Assistant, prefix: &Prefix, unsent: &mut usize) -> Result
     Ok(steps)
 }
 
-fn content_parts(
-    text: Option<&str>,
-    files: &[Media],
-    urls: &mut Urls,
-    labeled: bool,
-) -> Vec<Value> {
+fn content_parts(text: Option<&str>, files: &[Media], urls: &Urls, labeled: bool) -> Vec<Value> {
     media_parts(
         "text",
         text.filter(|text| !text.is_empty()),
@@ -801,7 +781,7 @@ mod tests {
             effort: Some(Effort::High),
             cache_key: "sess",
             cache_ttl: Default::default(),
-            reasoning: Default::default(),
+            dialect: Default::default(),
         };
         let tool_schema = vec![json!({
             "name": "shell",
@@ -816,7 +796,7 @@ mod tests {
             &to,
             tool_schema.clone(),
             &turn1_msgs,
-            &mut Urls::default(),
+            &Urls::default(),
             lh_testkit::sha256,
         )
         .unwrap();
@@ -871,7 +851,7 @@ mod tests {
             &to,
             tool_schema.clone(),
             &turn2_msgs,
-            &mut urls,
+            &urls,
             lh_testkit::sha256,
         )
         .unwrap();
@@ -889,7 +869,7 @@ mod tests {
         // Changing the system prompt changes the prefix, so the thought signature is dropped.
         let mut edited = turn2_msgs;
         edited[0] = Message::system("different rules".into());
-        let req3 = request(&to, tool_schema, &edited, &mut urls, lh_testkit::sha256).unwrap();
+        let req3 = request(&to, tool_schema, &edited, &urls, lh_testkit::sha256).unwrap();
         assert_eq!(req3.unsent, 1);
         assert!(
             req3.body["input"]

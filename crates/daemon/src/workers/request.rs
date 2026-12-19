@@ -20,9 +20,8 @@ use lh_session::{
     retry,
 };
 use lh_wire::{
-    self as wire,
     event::Event,
-    request::{body, cache_key, reasoning},
+    request::{body, cache_key},
     stream::{self, Head, Reply},
 };
 use std::{
@@ -173,12 +172,12 @@ fn perform(
     {
         messages.insert(0, request.frame.system());
     }
-    let mut urls = super::media::urls(settings, &messages)?;
+    let urls = super::media::urls(settings, &messages)?;
     let encoded = body(
         &request.frame,
         request.effort,
         &messages,
-        &mut urls,
+        &urls,
         key,
         file::sha256,
     )?;
@@ -243,21 +242,7 @@ fn perform(
         settled: 0,
         shown: evidence,
     };
-    let decoded = match request.frame.wire {
-        lh_core::model::Wire::ChatCompletions => {
-            let decoder = wire::chat::Decoder::new(reasoning(dialect));
-            stream::decode(decoder, &mut reply, started)
-        }
-        lh_core::model::Wire::OpenaiResponses => {
-            stream::decode(wire::responses::Decoder::default(), &mut reply, started)
-        }
-        lh_core::model::Wire::AnthropicMessages => {
-            stream::decode(wire::anthropic::Decoder::default(), &mut reply, started)
-        }
-        lh_core::model::Wire::GeminiInteractions => {
-            stream::decode(wire::gemini::Decoder::default(), &mut reply, started)
-        }
-    };
+    let decoded = stream::exchange(&request.frame, &mut reply, started);
     evidence.result = decoded.result.map_err(|error| {
         if decoded.status == 401 {
             if let Some(command) = &config.profile.api_key_command {

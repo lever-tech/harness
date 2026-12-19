@@ -10,9 +10,7 @@ use lh_core::{
     time::Moment,
 };
 use lh_wire::{
-    Decode, anthropic, chat, gemini,
-    request::{self, reasoning},
-    responses,
+    Decode, anthropic, chat, gemini, request, responses,
     stream::{self, Head, Reply},
 };
 use serde_json::json;
@@ -126,7 +124,7 @@ fn roundtrip_check(frame: &Frame, mut reply: Assistant, expect_replay_substring:
         frame,
         None,
         &turn1,
-        &mut Urls::default(),
+        &Urls::default(),
         "sess",
         lh_testkit::sha256,
     )
@@ -149,7 +147,7 @@ fn roundtrip_check(frame: &Frame, mut reply: Assistant, expect_replay_substring:
         frame,
         None,
         &turn2,
-        &mut Urls::default(),
+        &Urls::default(),
         "sess",
         lh_testkit::sha256,
     )
@@ -211,7 +209,7 @@ fn golden_gemini_interactions_text_with_hidden_signature() {
 fn golden_gemini_chat_shim_thought_and_call() {
     let raw = include_bytes!("fixtures/gemini_chat_shim_thought_and_call.sse");
     let res = decode_all_widths(
-        || chat::Decoder::new(reasoning(Dialect::Gemini)),
+        || chat::Decoder::new(Dialect::Gemini),
         raw,
         &[Some("shell")],
     );
@@ -235,11 +233,7 @@ fn golden_gemini_chat_shim_thought_and_call() {
 #[test]
 fn golden_openrouter_chat_accounting_with_empty_refusal_and_reasoning_details() {
     let raw = include_bytes!("fixtures/openrouter_chat_accounting.sse");
-    let res = decode_all_widths(
-        || chat::Decoder::new(reasoning(Dialect::Standard)),
-        raw,
-        &[],
-    );
+    let res = decode_all_widths(|| chat::Decoder::new(Dialect::Standard), raw, &[]);
     assert_eq!(
         res.message.reasoning.as_deref(),
         Some("Step one. Step two.")

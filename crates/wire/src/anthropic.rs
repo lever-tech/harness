@@ -30,8 +30,6 @@ pub struct Decoder {
     input: String,
     /// The reasoning is the thinking text, empty where the model hides it.
     out: Streamed,
-    /// Bytes of block content kept.
-    retained: usize,
     /// Cumulative token counts reported across `message_start` and
     /// `message_delta`.
     usage: AnthropicCounts,
@@ -55,10 +53,8 @@ impl Decode for Decoder {
             Some(reason) => Some(incomplete(Some(reason))),
         }
     }
-    fn usage(&self) -> Result<Option<Usage>> {
-        // Accounting is not the reply: a usage that never named its counts
-        // leaves them unknown rather than failing a stream that answered.
-        Ok(self.usage.to_usage())
+    fn usage(&self) -> Option<Usage> {
+        self.usage.to_usage()
     }
     fn out(&self) -> &Streamed {
         &self.out
@@ -68,17 +64,10 @@ impl Decode for Decoder {
             self.blocks.len(),
             usize::from(self.open.is_some()),
             usize::from(self.stop.is_some()),
-            self.retained,
+            self.out.retained,
         ]
     }
-    fn result(&self) -> Result<ModelResult> {
-        if let Some(error) = self.rejection() {
-            return Err(error);
-        }
-        if !self.done {
-            // Missing message_stop is transient only without a semantic end.
-            return Err(Error::new("IncompleteStream"));
-        }
+    fn ended(&self) -> Result<ModelResult> {
         let message = assemble(&self.blocks)?;
         // A finish that contradicts the calls is the provider's own
         // word: the same request gets it again, so it is final (TRN07).
@@ -87,7 +76,7 @@ impl Decode for Decoder {
         }
         Ok(ModelResult {
             message,
-            usage: self.usage()?,
+            usage: self.usage(),
             speed: Default::default(),
             replaced: self.replaced.clone(),
         })
@@ -230,10 +219,7 @@ impl Decoder {
         self.add(index, key, text(delta, name)?)
     }
     fn add(&mut self, index: usize, key: &str, piece: &str) -> Result<()> {
-        if piece.len() > REPLAY_LIMIT - self.retained {
-            return Err(Error::new("ResponseLimit"));
-        }
-        self.retained += piece.len();
+        self.out.retain(piece.len())?;
         let block = &mut self.blocks[index];
         match key {
             "text" => append(&mut self.out.content, piece, conversation::TEXT_LIMIT)?,
@@ -398,7 +384,7 @@ pub(crate) fn request(
     to: &Target,
     tools: Vec<Value>,
     messages: &[Message],
-    urls: &mut Urls,
+    urls: &Urls,
     digest: Digest,
 ) -> Result<Request> {
     let &Target {
@@ -555,7 +541,7 @@ fn tool_id(id: &str, digest: Digest) -> String {
 fn blocks<'a>(
     text: &str,
     files: impl Iterator<Item = (String, &'a Media)>,
-    urls: &mut Urls,
+    urls: &Urls,
 ) -> Vec<Value> {
     media_parts(
         "text",

@@ -492,16 +492,9 @@ fn a_log_rebuilds_every_request_it_sent_byte_for_byte() {
                 let mut messages = vec![frame.system()];
                 let context = state.context().iter();
                 messages.extend(context.map(|slot| (*slot.message).clone()));
-                let mut urls = Urls::default();
-                let encoded = body(
-                    frame,
-                    effort,
-                    &messages,
-                    &mut urls,
-                    &key,
-                    lh_host::file::sha256,
-                )
-                .unwrap();
+                let urls = Urls::default();
+                let encoded =
+                    body(frame, effort, &messages, &urls, &key, lh_host::file::sha256).unwrap();
 
                 assert_eq!(
                     encoded.sha256, attempt.body_sha256,

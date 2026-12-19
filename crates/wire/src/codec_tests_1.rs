@@ -85,7 +85,7 @@ fn tool_history_with_viewed_media_projects_across_all_wires() {
                 let mut urls = Urls::default();
                 urls.insert(lh_core::value::Id::try_from("b".repeat(64)).unwrap(), "data:image/png;base64,AAAA".into());
                 let to = self::target("https://a", "m");
-                let sent = send_with(target, &to, &history, &mut urls);
+                let sent = send_with(target, &to, &history, &urls);
                 let body = &sent.body;
                 let list = |key: &str| body[key].as_array().unwrap().iter().collect::<Vec<_>>();
                 let (uses, results) = match target {
@@ -245,7 +245,7 @@ fn media_only_user_message_encodes_on_all_wires() {
         let mut urls = Urls::default();
         urls.insert(sha.clone(), "data:image/png;base64,AAAA".into());
         let to = self::target("https://a", "m");
-        let sent = send_with(target, &to, &history, &mut urls);
+        let sent = send_with(target, &to, &history, &urls);
         let serialized = sent.body.to_string();
         assert!(
             serialized.contains("clip-1.png"),

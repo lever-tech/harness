@@ -7,7 +7,6 @@ use lh_core::{
     diagnostic::Provider,
     error::{Error, Fact, Result},
     media::Urls,
-    model::Wire,
     time::Moment,
 };
 use lh_host::{
@@ -18,11 +17,8 @@ use lh_host::{
     file, http, inference,
 };
 use lh_wire::{
-    anthropic, chat,
     event::Event,
-    gemini,
-    request::{body, reasoning},
-    responses,
+    request::body,
     stream::{self, Head, Reply},
 };
 use std::{env, io::Read, path::PathBuf, process::ExitCode};
@@ -109,7 +105,7 @@ fn run() -> Result<()> {
         &frame,
         cfg.effort(),
         &messages,
-        &mut Urls::default(),
+        &Urls::default(),
         "lh-canary-probe",
         file::sha256,
     )?;
@@ -154,18 +150,7 @@ fn run() -> Result<()> {
         clock: &clock,
         secret: secret.as_deref(),
     };
-    let outcome = match frame.wire {
-        Wire::ChatCompletions => stream::decode(
-            chat::Decoder::new(reasoning(frame.dialect)),
-            &mut reply,
-            started,
-        ),
-        Wire::OpenaiResponses => stream::decode(responses::Decoder::default(), &mut reply, started),
-        Wire::AnthropicMessages => {
-            stream::decode(anthropic::Decoder::default(), &mut reply, started)
-        }
-        Wire::GeminiInteractions => stream::decode(gemini::Decoder::default(), &mut reply, started),
-    };
+    let outcome = stream::exchange(&frame, &mut reply, started);
     let elapsed_ms = clock.moment().millis().saturating_sub(started.millis());
     println!(
         "profile={} wire={} dialect={} model={} status={} bytes={} elapsed_ms={} output_ms={:?} answer_ms={:?} request_id={:?}",

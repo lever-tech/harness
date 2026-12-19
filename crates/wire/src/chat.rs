@@ -1,7 +1,6 @@
 use super::{
-    Decode, Effort, ITEM_LIMIT, ModelResult, PROVIDER_REFUSAL, Prefix, REPLAY_LIMIT, Reasoning,
-    Request, Streamed, Target, ToolBatch, Wire, append, bounded, ensure_non_empty, incomplete,
-    media_parts,
+    Decode, Effort, ITEM_LIMIT, ModelResult, PROVIDER_REFUSAL, Prefix, REPLAY_LIMIT, Request,
+    Streamed, Target, ToolBatch, Wire, append, bounded, ensure_non_empty, incomplete, media_parts,
 };
 use crate::{
     conversation::{self, Assistant, Call, Function, Message, ReasoningField, Replay, Role},
@@ -12,6 +11,7 @@ use crate::{
     digest::Digest,
     error::{Error, Result},
     media::{Media, Urls},
+    model::Dialect,
     sse,
 };
 use serde_json::{Map, Value, json};
@@ -36,10 +36,8 @@ pub struct Decoder {
     /// The field the first reasoning fragment of this stream came in, which is
     /// the one the server reads the text back under.
     reasoning_field: Option<ReasoningField>,
-    /// `reasoning_details` with their fragments joined, and the bytes retained
-    /// across details and call extras.
+    /// `reasoning_details` with their fragments joined.
     details: Vec<Value>,
-    retained: usize,
     /// Tool calls by index, built from fragments.
     calls: Vec<Option<Slot>>,
     /// Where content stands against a leading `<thought>` block, and the
@@ -70,8 +68,8 @@ impl Decode for Decoder {
             Some(reason) => Some(incomplete(Some(reason))),
         }
     }
-    fn usage(&self) -> Result<Option<Usage>> {
-        Ok(self.usage)
+    fn usage(&self) -> Option<Usage> {
+        self.usage
     }
     fn out(&self) -> &Streamed {
         &self.out
@@ -80,18 +78,11 @@ impl Decode for Decoder {
         [
             self.phase as usize,
             usize::from(self.finish.is_some()),
-            self.retained,
+            self.out.retained,
             0,
         ]
     }
-    fn result(&self) -> Result<ModelResult> {
-        if let Some(error) = self.rejection() {
-            return Err(error);
-        }
-        if !self.done {
-            // Missing [DONE] is retryable only without a semantic rejection.
-            return Err(Error::new("IncompleteStream"));
-        }
+    fn ended(&self) -> Result<ModelResult> {
         let mut content = self.out.content.clone();
         let mut reasoning = self.out.reasoning.clone();
         let held = match self.phase {
@@ -156,9 +147,9 @@ impl Decode for Decoder {
     }
 }
 impl Decoder {
-    pub fn new(reasoning: Reasoning) -> Self {
-        let phase = match reasoning {
-            Reasoning::Gemini => Phase::Start,
+    pub fn new(dialect: Dialect) -> Self {
+        let phase = match dialect {
+            Dialect::Gemini => Phase::Start,
             _ => Phase::Answer,
         };
         Self {
@@ -339,10 +330,7 @@ impl Decoder {
             let bytes = json::encode(detail, REPLAY_LIMIT)
                 .map_err(|_| Error::new("ResponseLimit"))?
                 .len();
-            if bytes > REPLAY_LIMIT - self.retained {
-                return Err(Error::new("ResponseLimit"));
-            }
-            self.retained += bytes;
+            self.out.retain(bytes)?;
             let index = fields.get("index").filter(|index| !index.is_null());
             let (count, last) = (self.details.len(), self.details.last_mut());
             let same = |last: &&mut Value| {
@@ -417,11 +405,9 @@ impl Decoder {
             let bytes = json::encode(extra, REPLAY_LIMIT)
                 .map_err(|_| Error::new("ResponseLimit"))?
                 .len();
-            let used = self.retained.saturating_sub(slot.extra_bytes);
-            if bytes > REPLAY_LIMIT - used {
-                return Err(Error::new("ResponseLimit"));
-            }
-            self.retained = used + bytes;
+            // An extra sent again replaces the one before it.
+            self.out.retained = self.out.retained.saturating_sub(slot.extra_bytes);
+            self.out.retain(bytes)?;
             slot.extra_bytes = bytes;
             slot.extra = Some(extra.clone());
         }
@@ -586,15 +572,21 @@ fn accounting(value: &Value, finish: &str) -> Result<bool> {
     }
     Ok(matches!(optional(delta, "role")?, None | Some("assistant")))
 }
-/// The key a reply's reasoning text goes back under: the dialect's, unless the
-/// reply recorded the field its server streamed the text in and that server is
-/// the one this request goes to. A reply to another endpoint or model has lost
-/// its state by here (`lib::request`), so it goes under the dialect's name.
-fn key(reasoning: Reasoning, state: Option<&Replay>) -> Option<&'static str> {
+/// The key a reply's reasoning text goes back under. Google's shim takes
+/// none back: it asks for thinking in `thinking_config` and streams its
+/// summaries as `<thought>` text. OpenCode's gateway reads
+/// `reasoning_content`. Every other server reads `reasoning`, unless the
+/// reply recorded the field its server streamed the text in and that server
+/// is the one this request goes to. A reply to another endpoint or model has
+/// lost its state by here (`lib::request`), so it goes under `reasoning`.
+fn key(dialect: Dialect, state: Option<&Replay>) -> Option<&'static str> {
     let observed = state.and_then(|replay| replay.reasoning_field);
-    match reasoning {
-        Reasoning::Text => Some(observed.map_or("reasoning", ReasoningField::key)),
-        _ => reasoning.field(),
+    match dialect {
+        Dialect::Gemini => None,
+        Dialect::OpenCode => Some("reasoning_content"),
+        Dialect::Standard | Dialect::ChatGpt => {
+            Some(observed.map_or("reasoning", ReasoningField::key))
+        }
     }
 }
 /// The request body without `extra_body`, which the caller merges, and the
@@ -603,14 +595,14 @@ pub(crate) fn request(
     to: &Target,
     tools: Vec<Value>,
     messages: &[Message],
-    urls: &mut Urls,
+    urls: &Urls,
     digest: Digest,
 ) -> Result<Request> {
     let &Target {
         model,
         max_tokens,
         effort,
-        reasoning,
+        dialect,
         ..
     } = to;
     for message in messages {
@@ -650,7 +642,7 @@ pub(crate) fn request(
             }
         }
         let detailed = !details.is_empty();
-        let thought = match (detailed, message.reasoning(), key(reasoning, state)) {
+        let thought = match (detailed, message.reasoning(), key(dialect, state)) {
             (true, text, _) => {
                 value["reasoning_details"] = details.into();
                 text
@@ -684,7 +676,7 @@ pub(crate) fn request(
         // A thinking-mode gateway checks every replayed assistant message for
         // the field, so one that carried no reasoning says so with an empty
         // one rather than leaving it out.
-        if reasoning == Reasoning::Content && message.role() == Role::Assistant {
+        if dialect == Dialect::OpenCode && message.role() == Role::Assistant {
             value["reasoning_content"] = thought.unwrap_or_default().into();
         }
         prefix.add(&value);
@@ -704,7 +696,7 @@ pub(crate) fn request(
     }
     // Google withholds the response head while it thinks unless asked for
     // thought summaries, which `reasoning_effort` cannot be combined with.
-    if reasoning == Reasoning::Gemini && effort != Some(Effort::Disabled) {
+    if dialect == Dialect::Gemini && effort != Some(Effort::Disabled) {
         let mut config = json!({"include_thoughts": true});
         if let Some(level) = effort.and_then(Effort::wire) {
             config["thinking_level"] = level.into();
@@ -722,7 +714,7 @@ pub(crate) fn request(
 
 /// A message as the wire takes it: without the tool result's record or its
 /// reasoning (see `request`). A user message's files follow its text.
-fn wire(message: &Message, urls: &mut Urls) -> Value {
+fn wire(message: &Message, urls: &Urls) -> Value {
     let mut value = json!({"role":message.role()});
     if let Some(content) = message.content() {
         value["content"] = content.into();
@@ -753,7 +745,7 @@ fn wire(message: &Message, urls: &mut Urls) -> Value {
 fn parts<'a>(
     text: &str,
     files: impl Iterator<Item = (String, &'a Media)>,
-    urls: &mut Urls,
+    urls: &Urls,
 ) -> Vec<Value> {
     media_parts(
         "text",

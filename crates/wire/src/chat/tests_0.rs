@@ -7,7 +7,7 @@ fn request(to: &Target, tools: Vec<Value>, messages: &[Message]) -> Result<Reque
         to,
         tools,
         messages,
-        &mut Urls::default(),
+        &Urls::default(),
         lh_testkit::sha256,
     )
 }
@@ -82,7 +82,7 @@ fn reasoning_effort_is_encoded_and_default_is_omitted() {
     let gemini = |effort| {
         let to = Target {
             effort,
-            reasoning: Reasoning::Gemini,
+            dialect: Dialect::Gemini,
             ..model()
         };
         request(&to, tool(), &message).unwrap().body
@@ -104,7 +104,7 @@ fn a_leading_thought_block_is_reasoning_on_gemini_however_it_is_split() {
     let text = |chunks: &[&str]| -> Vec<Value> {
         chunks.iter().map(|text| json!({"content": text})).collect()
     };
-    let (gemini, other) = (Reasoning::Gemini, Reasoning::Text);
+    let (gemini, other) = (Dialect::Gemini, Dialect::Standard);
     for (backend, mut deltas, called, content, reasoning) in [
         (
             gemini,
@@ -172,7 +172,7 @@ fn files_follow_their_batch_of_calls_in_a_user_message() {
         let mut urls = Urls::default();
         urls.insert(file('a').id().clone(), "data:a".into());
         urls.insert(file('b').id().clone(), "data:b".into());
-        let request = super::request(&model(), tool(), messages, &mut urls, lh_testkit::sha256);
+        let request = super::request(&model(), tool(), messages, &urls, lh_testkit::sha256);
         request.unwrap().body
     };
     let user = User {
@@ -456,6 +456,7 @@ fn gemini_calls_without_an_index_are_whole_calls() {
         ),
         stop.clone(),
     ]);
+    assert_eq!(fed(&early).state()[2], extra.to_string().len());
     let early = decode(&early).unwrap().message;
     assert_eq!(
         early.provider_state.as_ref().unwrap().output,
@@ -650,27 +651,27 @@ fn a_thinking_mode_backend_gets_its_reasoning_field_on_every_reply() {
         result("c", "out"),
         Message::user("go on".into()),
     ];
-    let body = |reasoning| {
+    let body = |dialect| {
         let to = Target {
-            reasoning,
+            dialect,
             ..model()
         };
         request(&to, tool(), &history).unwrap().body
     };
-    let content = body(Reasoning::Content);
+    let content = body(Dialect::OpenCode);
     let messages = &content["messages"];
     assert_eq!(messages[1]["reasoning_content"], "half");
     assert!(messages[1].get("reasoning").is_none());
     assert_eq!(messages[2]["reasoning_content"], "");
     // Every other backend gets the field it streams, and only when there
     // is thinking to replay.
-    let text = body(Reasoning::Text);
+    let text = body(Dialect::Standard);
     let messages = &text["messages"];
     assert_eq!(messages[1]["reasoning"], "half");
     assert!(messages[1].get("reasoning_content").is_none());
     assert!(messages[2].get("reasoning").is_none());
     // Google's thought summaries are not sent back.
-    let gemini = body(Reasoning::Gemini);
+    let gemini = body(Dialect::Gemini);
     assert!(gemini["messages"][1].get("reasoning").is_none());
     // Nothing else in the request moves: only the reasoning field differs.
     let (mut before, mut after) = (content.clone(), text.clone());
@@ -696,7 +697,7 @@ fn outgoing(to: &Target, messages: &[Message]) -> Request {
         to,
         tool(),
         messages,
-        &mut Urls::default(),
+        &Urls::default(),
         lh_testkit::sha256,
     )
     .unwrap()
@@ -759,7 +760,7 @@ fn a_replies_reasoning_goes_back_under_the_field_its_server_streamed() {
     // A dialect with a field of its own wins over the recorded one, even
     // where the server streamed the other name.
     let opencode = Target {
-        reasoning: crate::request::reasoning(lh_core::model::Dialect::OpenCode),
+        dialect: Dialect::OpenCode,
         ..served("https://a", "m")
     };
     let reply = recorded(

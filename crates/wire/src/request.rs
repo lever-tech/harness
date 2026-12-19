@@ -1,12 +1,12 @@
 //! Shared request encoding and backend identity, independent of either spine.
 use crate::{
-    Reasoning, base64,
+    base64,
     conversation::Message,
     digest::{Digest, hex},
     error::{Error, Result},
     json,
     media::Urls,
-    model::{Dialect, Effort, Wire},
+    model::{Effort, Wire},
     record::Frame,
 };
 
@@ -28,7 +28,7 @@ pub fn body(
     frame: &Frame,
     effort: Option<Effort>,
     messages: &[Message],
-    urls: &mut Urls,
+    urls: &Urls,
     cache_key: &str,
     digest: Digest,
 ) -> Result<Body> {
@@ -54,7 +54,7 @@ pub fn body(
         effort,
         cache_key,
         cache_ttl: frame.cache_ttl.unwrap_or_default(),
-        reasoning: reasoning(frame.dialect),
+        dialect: frame.dialect,
     };
     let framed = |message: &Message| match message {
         Message::Checkpoint(summary) => {
@@ -86,22 +86,4 @@ pub fn body(
 /// one name are one to a provider's cache.
 pub fn cache_key(digest: Digest, session: &[u8]) -> String {
     base64::encode(&digest(session))
-}
-
-/// The name a backend reads a replayed reply's reasoning under, by its
-/// `Dialect`. OpenCode's gateway runs thinking-mode models behind Chat
-/// Completions and checks each assistant message for `reasoning_content`, so
-/// there the field is sent even empty, which keeps a reply that streamed no
-/// thinking from failing the next request. Google's OpenAI shim takes thinking
-/// in `thinking_config`, streams it as `<thought>` text and takes none back.
-/// Every other endpoint takes `reasoning` unless the reply recorded the field
-/// its own server streamed its reasoning in, which then names the field it goes
-/// back under (`chat::key`): servers differ, and one that streams
-/// `reasoning_content` reads only that back.
-pub fn reasoning(dialect: Dialect) -> Reasoning {
-    match dialect {
-        Dialect::OpenCode => Reasoning::Content,
-        Dialect::Gemini => Reasoning::Gemini,
-        Dialect::Standard | Dialect::ChatGpt => Reasoning::Text,
-    }
 }

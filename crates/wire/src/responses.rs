@@ -1,7 +1,8 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
 use super::{
-    Decode, Effort, ModelResult, PROVIDER_REFUSAL, REPLAY_LIMIT, Replaced, Streamed, Wire, append,
-    bounded, empty_reply, ensure_non_empty, incomplete, media_parts, state_bytes, typed_event,
+    Decode, Effort, ModelResult, PROVIDER_REFUSAL, REPLAY_LIMIT, Replaced, Request, Streamed,
+    Target, Wire, append, bounded, empty_reply, ensure_non_empty, incomplete, media_parts,
+    state_bytes, typed_event,
 };
 use crate::{
     conversation::{self, Assistant, Call, CallKind, Function, Message, Replay},
@@ -35,7 +36,6 @@ pub struct Decoder {
     /// The reasoning is a display-only summary: the item itself stays in the
     /// opaque replay.
     out: Streamed,
-    retained: usize,
     usage: Option<Usage>,
     /// The reply, set by `response.completed`.
     reply: Option<(Assistant, Replaced)>,
@@ -61,8 +61,8 @@ impl Decode for Decoder {
             reason => Some(incomplete(reason)),
         }
     }
-    fn usage(&self) -> Result<Option<Usage>> {
-        Ok(self.usage)
+    fn usage(&self) -> Option<Usage> {
+        self.usage
     }
     fn out(&self) -> &Streamed {
         &self.out
@@ -74,14 +74,9 @@ impl Decode for Decoder {
             .iter()
             .filter(|slot| slot.item.is_none() && slot.summary_done)
             .count();
-        [self.slots.len(), done, summary, self.retained]
+        [self.slots.len(), done, summary, self.out.retained]
     }
-    fn result(&self) -> Result<ModelResult> {
-        if let Some(error) = self.rejection() {
-            return Err(error);
-        }
-        // Without a terminal event the stream is transiently incomplete,
-        // unlike the provider's own semantic end above.
+    fn ended(&self) -> Result<ModelResult> {
         let (message, replaced) = self.reply.clone().ok_or(Error::new("IncompleteStream"))?;
         // Fresh replies must answer or call a tool. Replay assembly keeps the
         // historical rule so already-recorded whitespace answers still load.
@@ -197,10 +192,7 @@ impl Decoder {
         let item = field(value, "item")?;
         // `retained` sums the items' encodings, the measure `state_bytes`
         // holds the provider's final array to.
-        let bytes = json::encode(item, REPLAY_LIMIT)?.len();
-        if bytes > REPLAY_LIMIT - self.retained {
-            return Err(Error::new("ResponseLimit"));
-        }
+        self.out.retain(json::encode(item, REPLAY_LIMIT)?.len())?;
         let mut new_name = None;
         let slot = self.streaming(value, id(item, "id")?)?;
         if slot.kind != item_kind(item)? {
@@ -214,7 +206,6 @@ impl Decoder {
             new_name = Some(name);
         }
         slot.item = Some(item.clone());
-        self.retained += bytes;
         if let Some(name) = new_name {
             self.out.push_call(name);
         }
@@ -328,7 +319,7 @@ impl Decoder {
             }
         }
         // The output array, by the same measure a streamed item added.
-        self.retained = bytes;
+        self.out.retained = bytes;
         Ok(())
     }
 
@@ -475,13 +466,18 @@ fn assemble(items: &[Value]) -> Result<Assistant> {
 }
 /// The request body without `extra_body`, which the caller merges.
 pub(crate) fn request(
-    model: &str,
+    to: &Target,
     mut tools: Vec<Value>,
     messages: &[Message],
-    urls: &mut Urls,
-    max_tokens: Option<u32>,
-    effort: Option<Effort>,
-) -> Result<Value> {
+    urls: &Urls,
+) -> Result<Request> {
+    let &Target {
+        model,
+        max_tokens,
+        effort,
+        cache_key,
+        ..
+    } = to;
     // The system message, always first, is the request's `instructions`.
     let (instructions, messages) = match messages {
         [Message::System(text), rest @ ..] => (Some(text.as_str()), rest),
@@ -533,7 +529,7 @@ pub(crate) fn request(
         tool["type"] = "function".into();
         tool["strict"] = false.into();
     }
-    let mut request = json!({"model":model,"instructions":instructions.unwrap_or_default(),"input":input,"stream":true,"store":false,"include":["reasoning.encrypted_content"],"parallel_tool_calls":true,"tools":tools});
+    let mut request = json!({"model":model,"instructions":instructions.unwrap_or_default(),"input":input,"stream":true,"store":false,"include":["reasoning.encrypted_content"],"parallel_tool_calls":true,"tools":tools,"prompt_cache_key":cache_key});
     // Summaries stream while the model thinks: progress to show.
     match effort.and_then(Effort::wire) {
         Some("none") => request["reasoning"] = json!({"effort": "none"}),
@@ -543,11 +539,15 @@ pub(crate) fn request(
     if let Some(count) = max_tokens {
         request["max_output_tokens"] = count.into();
     }
-    Ok(request)
+    Ok(Request {
+        body: request,
+        prefix: None,
+        unsent: 0,
+    })
 }
 
 /// Content parts: the text, then each file, after its label if `labeled`.
-fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) -> Vec<Value> {
+fn parts(text: Option<&str>, files: &[Media], urls: &Urls, labeled: bool) -> Vec<Value> {
     media_parts(
         "input_text",
         text.filter(|text| !text.is_empty()),

@@ -47,7 +47,7 @@ fn send_png(messages: &[Message]) -> Result<Request> {
         max_tokens: Some(8),
         ..Target::default()
     };
-    request(&to, tool(), messages, &mut urls, lh_testkit::sha256)
+    request(&to, tool(), messages, &urls, lh_testkit::sha256)
 }
 fn sent(messages: &[Message]) -> Request {
     send(messages, CacheTtl::OneHour).unwrap()
@@ -131,7 +131,7 @@ fn send_to(
         &to,
         tool(),
         messages,
-        &mut Urls::default(),
+        &Urls::default(),
         lh_testkit::sha256,
     )
 }

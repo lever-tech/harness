@@ -17,7 +17,12 @@ fn sent(messages: &[Message]) -> Result<Value> {
     effort(messages, None)
 }
 fn effort(messages: &[Message], effort: Option<Effort>) -> Result<Value> {
-    request("test", tool(), messages, &mut Urls::default(), None, effort)
+    let to = Target {
+        model: "test",
+        effort,
+        ..Target::default()
+    };
+    request(&to, tool(), messages, &Urls::default()).map(|request| request.body)
 }
 fn events(values: &[Value]) -> String {
     values.iter().map(|v| format!("data: {v}\n\n")).collect()
@@ -147,7 +152,7 @@ fn files_go_in_the_call_output_and_the_user_content() {
     };
     let document = showing(vec![file('c', crate::media::Kind::Pdf, Some("x.pdf"))]);
     let messages = [user.into(), call.into(), viewed.into(), document.into()];
-    let body = request("m", tool(), &messages, &mut urls, None, None).unwrap();
+    let body = request(&Target::default(), tool(), &messages, &urls).unwrap().body;
     // A document goes as a file, under the user's name for it.
     let text = |text: &str| json!({"type":"input_text","text":text});
     let image = |url: &str| json!({"type":"input_image","image_url":url});
@@ -321,7 +326,7 @@ fn a_partial_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
                 "output":[message.clone()],"usage":usage.clone()}}),
         ];
         let decoder = decoder(&events(&values)).unwrap();
-        assert!(decoder.usage().unwrap().is_none(), "{usage}");
+        assert!(decoder.usage().is_none(), "{usage}");
         let reply = decoder.result().unwrap();
         assert_eq!(reply.message.content.as_deref(), Some("answer"));
     }
@@ -397,7 +402,7 @@ fn incomplete_details_reason_maps_content_filter_and_preserves_detail() {
     ];
     let dec = decoder(&events(&filter)).unwrap();
     assert!(dec.terminal());
-    assert_eq!(dec.usage().unwrap().unwrap().prompt_tokens, 10);
+    assert_eq!(dec.usage().unwrap().prompt_tokens, 10);
     assert_eq!(dec.result().err().unwrap().name(), "ProviderRefusal");
 
     let max_out = [

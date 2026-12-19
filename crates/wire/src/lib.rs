@@ -24,7 +24,7 @@ use crate::{
     digest::{Digest, hex},
     error::{Error, Result},
     media::Urls,
-    model::{CacheTtl, Effort, ModelResult, Replaced, Wire},
+    model::{CacheTtl, Dialect, Effort, ModelResult, Replaced, Wire},
     sse::Event,
     usage::Usage,
 };
@@ -40,29 +40,6 @@ pub(crate) fn thinking(block: &Value) -> bool {
         block["type"].as_str(),
         Some("thinking" | "redacted_thinking")
     )
-}
-
-/// The name a backend reads a replayed reply's reasoning under. On the chat
-/// wire, most take `reasoning`; a gateway whose thinking mode checks every
-/// assistant message takes `reasoning_content`, present even when the reply
-/// had no reasoning text. Google's takes none back: it asks for thinking in
-/// `thinking_config` and streams its summaries as `<thought>` text.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Reasoning {
-    #[default]
-    Text,
-    Content,
-    Gemini,
-}
-impl Reasoning {
-    /// `None` where the backend takes no reasoning text back.
-    pub(crate) fn field(self) -> Option<&'static str> {
-        match self {
-            Self::Text => Some("reasoning"),
-            Self::Content => Some("reasoning_content"),
-            Self::Gemini => None,
-        }
-    }
 }
 
 /// Bytes of one reply's provider state.
@@ -166,7 +143,7 @@ pub(crate) fn media_parts<'a>(
     text_type: &str,
     text: Option<&str>,
     files: impl IntoIterator<Item = (Option<String>, &'a media::Media)>,
-    urls: &mut Urls,
+    urls: &Urls,
     render: impl Fn(&media::Media, &str) -> Value,
 ) -> Vec<Value> {
     let part = |text: &str| json!({"type": text_type, "text": text});
@@ -301,7 +278,7 @@ impl Prefix {
 /// Where a request goes and what it carries besides the tools and the
 /// conversation. `cache_key` routes every turn of a session to the same
 /// prompt cache, where the wire has one; `cache_ttl` is how long Claude keeps
-/// it; `reasoning` is how the backend asks for thinking and takes it back.
+/// it; `dialect` is how a chat backend asks for thinking and takes it back.
 #[derive(Clone, Copy, Default)]
 pub struct Target<'a> {
     pub endpoint: &'a str,
@@ -310,7 +287,7 @@ pub struct Target<'a> {
     pub effort: Option<Effort>,
     pub cache_key: &'a str,
     pub cache_ttl: CacheTtl,
-    pub reasoning: Reasoning,
+    pub dialect: Dialect,
 }
 /// A request body, without `extra_body`, and what its reply records of it.
 #[derive(Debug)]
@@ -346,16 +323,11 @@ pub(crate) fn request(
     to: &Target,
     tools: Vec<Value>,
     messages: &[Message],
-    urls: &mut Urls,
+    urls: &Urls,
     digest: Digest,
 ) -> Result<Request> {
     let &Target {
-        endpoint,
-        model,
-        max_tokens,
-        effort,
-        cache_key,
-        ..
+        endpoint, model, ..
     } = to;
     // The replies whose seal does not go, worked out once. Such a seal is
     // left out: the reply goes as its text, reasoning, and calls.
@@ -366,7 +338,7 @@ pub(crate) fn request(
         })
         .collect();
     let unsent = (unsealed.iter().flatten())
-        .filter(|reply| drops(wire, to.reasoning, reply))
+        .filter(|reply| drops(wire, to.dialect, reply))
         .count();
     let left = |reply: &&Assistant| reply.provider_state.is_some();
     let messages: Cow<[Message]> = match unsealed.iter().flatten().any(left) {
@@ -383,15 +355,7 @@ pub(crate) fn request(
     };
     let mut request = match wire {
         Wire::ChatCompletions => chat::request(to, tools, &messages, urls, digest)?,
-        Wire::OpenaiResponses => {
-            let mut body = responses::request(model, tools, &messages, urls, max_tokens, effort)?;
-            body["prompt_cache_key"] = cache_key.into();
-            Request {
-                body,
-                prefix: None,
-                unsent: 0,
-            }
-        }
+        Wire::OpenaiResponses => responses::request(to, tools, &messages, urls)?,
         Wire::AnthropicMessages => anthropic::request(to, tools, &messages, urls, digest)?,
         Wire::GeminiInteractions => gemini::request(to, tools, &messages, urls, digest)?,
     };
@@ -490,11 +454,11 @@ fn seals(wire: Wire, endpoint: &str, model: &str, message: &Assistant) -> bool {
 /// and Claude send reasoning only in their own seal, so every other reply
 /// with reasoning counts. Chat sends reasoning as text, so only a sealed
 /// reply with no reasoning text counts, except to Gemini, which takes none.
-fn drops(wire: Wire, reasoning: Reasoning, message: &Assistant) -> bool {
+fn drops(wire: Wire, dialect: Dialect, message: &Assistant) -> bool {
     let sealed = (message.provider_state.as_ref())
         .is_some_and(|r| r.wire == Wire::ChatCompletions || summary(r).is_some());
     match wire {
-        Wire::ChatCompletions if reasoning != Reasoning::Gemini => {
+        Wire::ChatCompletions if dialect != Dialect::Gemini => {
             sealed && message.reasoning.is_none()
         }
         _ => sealed || message.reasoning.is_some(),
@@ -528,7 +492,7 @@ pub trait Decode {
     /// establishes trustworthy usage or permits an assistant reply.
     fn rejection(&self) -> Option<Error>;
     /// Metering observed so far, independently of a usable assistant message.
-    fn usage(&self) -> Result<Option<Usage>>;
+    fn usage(&self) -> Option<Usage>;
     fn out(&self) -> &Streamed;
     /// The text and reasoning streamed so far.
     fn shown(&self) -> (&str, &str) {
@@ -557,9 +521,19 @@ pub trait Decode {
     fn state(&self) -> [usize; 4] {
         [0; 4]
     }
-    /// An observed semantic rejection, or a reply only after the end marker.
-    /// The caller still validates transport framing before accepting a reply.
-    fn result(&self) -> Result<ModelResult>;
+    /// An observed semantic rejection, or a reply only after the end marker:
+    /// without the marker the stream is transiently incomplete, unlike the
+    /// provider's own semantic end. The caller still validates transport
+    /// framing before accepting a reply.
+    fn result(&self) -> Result<ModelResult> {
+        match self.rejection() {
+            Some(error) => Err(error),
+            None if !self.terminal() => Err(Error::new("IncompleteStream")),
+            None => self.ended(),
+        }
+    }
+    /// The reply of a stream that reached its end marker unrejected.
+    fn ended(&self) -> Result<ModelResult>;
     /// The field a server streamed this reply's reasoning text in, where the
     /// wire keeps that name: what a reply that stopped short must go back
     /// under for the server to read it again.
@@ -583,6 +557,8 @@ pub struct Streamed {
     /// reading before the first token.
     read: Option<u64>,
     failure: Option<crate::diagnostic::Provider>,
+    /// Bytes of provider state kept for the reply's replay.
+    retained: usize,
 }
 
 impl Streamed {
@@ -594,6 +570,14 @@ impl Streamed {
             return;
         }
         self.calls.push(text::prefix(name, CALL_NAME_LIMIT).into());
+    }
+    /// Counts `bytes` more of provider state kept, within `REPLAY_LIMIT`.
+    pub(crate) fn retain(&mut self, bytes: usize) -> Result<()> {
+        if bytes > REPLAY_LIMIT - self.retained {
+            return Err(Error::new("ResponseLimit"));
+        }
+        self.retained += bytes;
+        Ok(())
     }
 }
 /// Feeds `input`'s events to `decoder` up to its end marker, calling `each`
@@ -638,43 +622,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_replys_reasoning_goes_in_the_field_its_backend_reads() {
-        assert_eq!(Reasoning::default(), Reasoning::Text);
-        assert_eq!(Reasoning::Text.field(), Some("reasoning"));
-        assert_eq!(Reasoning::Content.field(), Some("reasoning_content"));
-        assert_eq!(Reasoning::Gemini.field(), None);
-        for (endpoint, reasoning) in [
-            (
-                "https://generativelanguage.googleapis.com/v1beta/openai",
-                Reasoning::Gemini,
-            ),
-            (
-                "https://opencode.ai/zen/v1/chat/completions",
-                Reasoning::Content,
-            ),
-            (
-                "https://openrouter.ai/api/v1/chat/completions",
-                Reasoning::Text,
-            ),
-        ] {
-            let dialect = model::Dialect::detect(Wire::ChatCompletions, endpoint);
-            assert_eq!(request::reasoning(dialect), reasoning);
-        }
-        assert_eq!(request::reasoning(model::Dialect::ChatGpt), Reasoning::Text);
-    }
-
-    #[test]
     fn reserved_lists_match_full_request_top_level_keys_for_every_wire() {
         let system = Message::system("-".into());
         let digest: Digest = |_| [0; 32];
 
         for wire in Wire::ALL {
             let mut actual = std::collections::BTreeSet::new();
-            for reasoning in [Reasoning::Text, Reasoning::Content, Reasoning::Gemini] {
+            for dialect in Dialect::ALL {
                 let to = Target {
                     max_tokens: Some(1),
                     effort: Some(Effort::High),
-                    reasoning,
+                    dialect,
                     ..Target::default()
                 };
                 let built = request(
@@ -682,7 +640,7 @@ mod tests {
                     &to,
                     vec![json!({})],
                     std::slice::from_ref(&system),
-                    &mut Urls::default(),
+                    &Urls::default(),
                     digest,
                 )
                 .unwrap();
@@ -717,6 +675,14 @@ mod tests {
             streamed.push_call(&format!("tool_{i}"));
         }
         assert_eq!(streamed.calls.len(), conversation::CALL_LIMIT);
+    }
+
+    #[test]
+    fn provider_state_is_kept_up_to_the_replay_limit() {
+        let mut streamed = Streamed::default();
+        streamed.retain(REPLAY_LIMIT - 1).unwrap();
+        streamed.retain(1).unwrap();
+        assert_eq!(streamed.retain(1).unwrap_err().name(), "ResponseLimit");
     }
 
     #[test]
