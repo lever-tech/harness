@@ -21,6 +21,8 @@ pub fn honors_retry_after(status: u16) -> bool {
     matches!(status, 429 | 500..=599)
 }
 
+/// What a provider said of a failure, and the HTTP status of the response
+/// it said it in: 0 until [`Provider::within`] names the response.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
@@ -31,6 +33,7 @@ pub struct Provider {
     pub message: Option<String>,
 }
 impl Provider {
+    /// What an error body or a streamed error frame says, of no response yet.
     pub fn parse(value: &Value) -> Self {
         // Google surfaces may wrap an error object in a 1-element array.
         let root = value
@@ -59,11 +62,21 @@ impl Provider {
         }
     }
 
+    /// The evidence as the response of `status` carried it, under the request
+    /// id of its head where it has one. It is classified only from here on,
+    /// so no class is read off a status the evidence does not hold.
+    pub fn within(mut self, status: u16, request_id: Option<String>) -> Self {
+        self.status = status;
+        self.request_id = request_id.or(self.request_id);
+        self
+    }
+
     /// Classifies structured provider evidence uniformly across HTTP and SSE
     /// error paths so overflow, quota depletion, and final rejections are
     /// never retried blindly.
-    pub fn kind(&self, status: u16) -> Option<ProviderKind> {
-        if self.is_overflow_for(status) {
+    pub fn kind(&self) -> Option<ProviderKind> {
+        let status = self.status;
+        if self.is_overflow() {
             return Some(ProviderKind::Overflow);
         }
 
@@ -162,10 +175,7 @@ impl Provider {
 
     /// True when this provider diagnostic describes context-window overflow.
     pub fn is_overflow(&self) -> bool {
-        self.is_overflow_for(self.status)
-    }
-
-    fn is_overflow_for(&self, status: u16) -> bool {
+        let status = self.status;
         let code = self
             .code
             .as_deref()
@@ -312,29 +322,44 @@ mod tests {
         let quota_429 = Provider::parse(&json!({
             "error": {"type": "insufficient_quota", "code": "insufficient_quota", "message": "You exceeded your current quota"}
         }));
-        assert_eq!(quota_429.kind(429), Some(ProviderKind::Quota));
+        assert_eq!(
+            quota_429.clone().within(429, None).kind(),
+            Some(ProviderKind::Quota)
+        );
 
         let throttle_429 = Provider::parse(&json!({
             "error": {"type": "rate_limit_error", "message": "Too many requests"}
         }));
-        assert_eq!(throttle_429.kind(429), Some(ProviderKind::Transient));
+        assert_eq!(
+            throttle_429.clone().within(429, None).kind(),
+            Some(ProviderKind::Transient)
+        );
 
         let openrouter_402 = Provider::parse(&json!({
             "error": {"code": 402, "message": "Insufficient credits"}
         }));
         assert_eq!(openrouter_402.code.as_deref(), Some("402"));
-        assert_eq!(openrouter_402.kind(200), Some(ProviderKind::Quota));
+        assert_eq!(
+            openrouter_402.clone().within(200, None).kind(),
+            Some(ProviderKind::Quota)
+        );
 
         let sse_overflow = Provider::parse(&json!({
             "error": {"type": "invalid_request_error", "message": "prompt is too long: 210000 tokens > 200000 maximum"}
         }));
-        assert_eq!(sse_overflow.kind(200), Some(ProviderKind::Overflow));
+        assert_eq!(
+            sse_overflow.clone().within(200, None).kind(),
+            Some(ProviderKind::Overflow)
+        );
         assert!(sse_overflow.is_overflow());
 
         let sse_rejected = Provider::parse(&json!({
             "error": {"type": "authentication_error", "message": "invalid x-api-key"}
         }));
-        assert_eq!(sse_rejected.kind(200), Some(ProviderKind::Rejected));
+        assert_eq!(
+            sse_rejected.clone().within(200, None).kind(),
+            Some(ProviderKind::Rejected)
+        );
 
         assert!(honors_retry_after(429));
         assert!(honors_retry_after(503));

@@ -133,7 +133,7 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         (status, _) => {
             let mut bytes = Vec::new();
             let read = reply.take(8 * 1024).read_to_end(&mut bytes);
-            let mut provider = match read {
+            let provider = match read {
                 Ok(_) => match json::value(&bytes) {
                     Ok(value) => diagnostic::Provider::parse(&value),
                     Err(_) => diagnostic::Provider {
@@ -143,11 +143,12 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
                 },
                 Err(_) => diagnostic::Provider::default(),
             };
+            let provider = provider.within(status, head.request_id.clone());
 
             let error = if status == 200 {
                 Error::new("NotEventStream")
             } else {
-                match provider.kind(status) {
+                match provider.kind() {
                     Some(ProviderKind::Overflow) => {
                         retry_after = None;
                         Error::new(Error::CONTEXT_TOO_LARGE).with(Fact::Status(status))
@@ -171,8 +172,6 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
                 }
             };
 
-            provider.status = status;
-            provider.request_id = head.request_id.clone().or(provider.request_id);
             Err(reply.provider_error(error, provider))
         }
     };
@@ -191,11 +190,10 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         {
             return error;
         }
-        let mut provider = decoder.provider().cloned().unwrap_or_default();
-        provider.status = head.status;
-        provider.request_id = head.request_id.clone().or(provider.request_id);
+        let provider = decoder.provider().cloned().unwrap_or_default();
+        let provider = provider.within(head.status, head.request_id.clone());
         let error = if error.name() == Error::PROVIDER_ERROR {
-            match provider.kind(head.status) {
+            match provider.kind() {
                 Some(ProviderKind::Overflow) => Error::new(Error::CONTEXT_TOO_LARGE),
                 Some(ProviderKind::Quota) => Error::new(Error::QUOTA_EXCEEDED),
                 Some(ProviderKind::Rejected) => Error::new(Error::PROVIDER_REJECTED),
