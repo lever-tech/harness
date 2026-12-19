@@ -197,7 +197,7 @@ impl Workers for Notes {
         };
 
         let mut config = config();
-        config.grant.layers[0].profile = profile.into();
+        config.grant.own.profile = profile.into();
 
         let effort = config.default_effort;
         Ok(Remade {
@@ -822,7 +822,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
         ("other", "other")
     );
     assert_eq!(
-        actor.machine().state().grant().unwrap().own().profile,
+        actor.machine().state().grant().unwrap().own.profile,
         "other"
     );
 

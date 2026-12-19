@@ -297,9 +297,9 @@ impl Host for Threads {
                 }));
 
                 let mut config = config();
-                config.grant.layers[0].profile = birth.profile.clone();
+                config.grant.own.profile = birth.profile.clone();
                 if let Some(parent) = &birth.grant {
-                    config.grant = parent.carve(config.grant.own().clone()).unwrap();
+                    config.grant = parent.carve(config.grant.own.clone()).unwrap();
                 }
                 Actor::create(dir, &records, config, Echo, now(0))?
             }

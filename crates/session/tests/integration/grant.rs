@@ -142,17 +142,6 @@ fn a_machine_writes_its_grant_first_and_again_only_when_it_changed() {
         reopened.machine.state().grant().map(|g| &**g),
         Some(held[1])
     );
-
-    // A grant that binds through no layer is nobody's.
-    let state = State::replay(&session.log).unwrap();
-    let empty = Config {
-        grant: Grant {
-            tree: Tree::default(),
-            layers: Vec::new(),
-        },
-        ..config(json!({}))
-    };
-    assert!(Machine::new(empty, state).is_err());
 }
 
 #[test]
@@ -165,8 +154,8 @@ fn a_parents_prompt_carves_the_session_before_the_prompt_is_taken() {
     assert_eq!(kinds[..2], ["grant", "input"]);
 
     let held = session.machine.state().grant().unwrap();
-    let profiles: Vec<_> = held.layers.iter().map(|l| l.profile.as_str()).collect();
-    assert_eq!(profiles, ["dev", "lead"]);
+    let above: Vec<_> = held.above().iter().map(|l| l.profile.as_str()).collect();
+    assert_eq!((held.own.profile.as_str(), above), ("dev", vec!["lead"]));
     assert_eq!(held.tree, lead().tree, "the tree's values are the root's");
 
     session.reply(answer("done"));
@@ -180,12 +169,12 @@ fn a_parents_prompt_carves_the_session_before_the_prompt_is_taken() {
     // that stands for the lead, and the child's own profile still decides
     // what it may do.
     let mut narrowed = lead();
-    narrowed.layers[0].mounts.clear();
+    narrowed.own.mounts.clear();
     sent(&mut session, 9, Some(narrowed));
     assert_eq!(grants(&session).len(), 3);
     let held = session.machine.state().grant().unwrap();
     assert!(
-        held.layers[1].mounts.is_empty(),
+        held.above()[0].mounts.is_empty(),
         "the lead's own is as it is"
     );
     assert_eq!(held.mounts(), ["ROOT", "private"], "the child's own is");
@@ -209,7 +198,7 @@ fn a_prompt_that_cannot_be_carved_is_refused_and_changes_nothing() {
 
     // A parent that may not start this profile.
     let mut stranger = lead();
-    stranger.layers[0].agents.clear();
+    stranger.own.agents.clear();
     sent(&mut session, 8, Some(stranger));
 
     let refused = |effect: &&Effect| matches!(effect, Effect::Refused(error) if error.name() == "NotStartable");
@@ -260,11 +249,7 @@ fn the_decision_names_the_sessions_own_layer_and_rule() {
         Effect::Run(job) => Some(job),
         _ => None,
     });
-    assert_eq!(
-        job.unwrap().grant.layers.len(),
-        2,
-        "a target gets the grant"
-    );
+    assert_eq!(job.unwrap().grant.depth(), 2, "a target gets the grant");
     session.ran("status", lh_core::conversation::Status::Exited);
 
     // The lead allows a push; the child's own layer denies it, and stands.
@@ -287,18 +272,11 @@ fn the_decision_names_the_sessions_own_layer_and_rule() {
     assert!(asked);
 
     // The written layer is one of the grant in force, or the log is refused.
-    let mut log = session.log.clone();
-    let mut state = State::replay(&log).unwrap();
+    let mut state = State::replay(&session.log).unwrap();
     let mut forged = push.clone();
     forged.tool_call_id = "make".into();
     forged.layer = 2;
     assert!(state.apply(&Record::Policy(forged)).is_err());
-
-    log.push(Record::Grant(Box::new(Grant {
-        tree: Tree::default(),
-        layers: Vec::new(),
-    })));
-    assert!(State::replay(&log).is_err());
 }
 
 #[test]
@@ -335,7 +313,7 @@ fn only_the_own_layers_program_is_asked() {
         "policy": {"shell": ["/bin/own"]},
     }));
     let mut parent = lead();
-    parent.layers[0].policy = serde_json::from_value(json!({"shell": ["/bin/lead"]})).unwrap();
+    parent.own.policy = serde_json::from_value(json!({"shell": ["/bin/lead"]})).unwrap();
 
     let consulted = |session: &Session| -> Vec<String> {
         let program = |effect: &Effect| match effect {

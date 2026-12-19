@@ -176,11 +176,11 @@ fn child_authority() {
     let parent_log = log::read(&parent_dir).unwrap();
     let child_log = log::read(&child_dir).unwrap();
     let own = grant(&child_log);
-    assert_eq!(own.layers.len(), 2);
+    assert_eq!(own.depth(), 2);
     assert_eq!(own.tree, grant(&parent_log).tree);
     assert_eq!(own.tree.running, 2);
     assert!(!own.tree.auto);
-    assert!(own.own().servers.contains_key("private"));
+    assert!(own.own.servers.contains_key("private"));
     assert!(own.shows("private", None));
     assert_eq!(own.servers(), ["private", "shared"]);
     assert_eq!(
@@ -313,7 +313,7 @@ fn reopened_child_keeps_tree() {
     child_start(&mut host, &child_dir, Some(&birth));
     drop(host);
     let first = log::read(&child_dir).unwrap();
-    assert_eq!(grant(&first).layers.len(), 2);
+    assert_eq!(grant(&first).depth(), 2);
     assert_eq!(grant(&first).tree, tree);
 
     settings["profiles"]["parent"]["max_running_agents"] = json!(7);
@@ -340,8 +340,8 @@ fn reopened_child_keeps_tree() {
         })
         .unwrap();
     assert_eq!(last.tree, tree);
-    assert_eq!(last.layers[1], grant(&first).layers[1]);
-    assert_ne!(last.own().policy, grant(&first).own().policy);
+    assert_eq!(last.above(), grant(&first).above());
+    assert_ne!(last.own.policy, grant(&first).own.policy);
     assert_eq!(reopened.len(), first.len() + 1);
 }
 
@@ -365,8 +365,8 @@ fn unreadable_mount_never_freezes() {
     let mut config = Config::load(&path, Some("parent"), None).unwrap();
     config.auto = true;
     let (opening, config) = open::configured(&config, common::here(), "parent", &Clock::test(None));
-    assert!(config.grant.own().mounts.contains("readable"));
-    assert!(!config.grant.own().mounts.contains("hidden"));
+    assert!(config.grant.own.mounts.contains("readable"));
+    assert!(!config.grant.own.mounts.contains("hidden"));
 
     let (mut machine, mut effects) =
         Machine::new(config, State::replay(&opening).unwrap()).unwrap();

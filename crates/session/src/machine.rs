@@ -796,7 +796,7 @@ impl Machine {
         let carved = match (&input.origin, grant) {
             (InputOrigin::View | InputOrigin::Children, _) => Ok(None),
             (InputOrigin::Parent { .. }, Some(parent)) => {
-                let own = self.grant().own().clone();
+                let own = self.grant().own.clone();
                 parent.carve(own).map(Some)
             }
             (InputOrigin::Parent { .. }, None) => Err("a parent's prompt brings its grant".into()),

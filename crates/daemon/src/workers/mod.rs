@@ -205,7 +205,7 @@ impl Host {
             .ok_or(Error::new("InvalidSession"))?
             .as_ref()
             .clone();
-        grant.layers[0] = machine.grant.own().clone();
+        grant.own = machine.grant.own.clone();
         machine.grant = grant;
 
         Ok(Remade {

@@ -70,9 +70,7 @@ struct Asked {
 #[derive(Default)]
 struct Decided {
     decision: Option<Action>,
-    /// The layer that decided, always the session's own, and the number
-    /// from 1 of its rule.
-    layer: u32,
+    /// The number from 1 of the own layer's rule that decided.
     rule: Option<u32>,
     why: Option<String>,
     approval: Option<Approval>,
@@ -381,34 +379,34 @@ impl Machine {
             return self.settle(reply, now);
         };
 
-        if let Some(program) = asked.gate.program() {
-            let profile = &self.grant().own().profile;
-            let request = &taken.request;
-            let label = request.label();
-            let input = request.policy_input(&asked.tool, &asked.text, profile, &taken.loads);
-            let program = program.clone();
+        match &asked.gate {
+            Gate::Asks(asking) => {
+                let profile = &self.grant().own.profile;
+                let request = &taken.request;
+                let label = request.label();
+                let input = request.policy_input(&asked.tool, &asked.text, profile, &taken.loads);
+                let program = asking.program().clone();
 
-            self.phase(now, phase, Some(&label));
-            self.effects.push(Effect::Consult {
-                call: id,
-                program,
-                input,
-            });
-            self.stage = Stage::Consult(reply);
-            return Ok(None);
+                self.phase(now, phase, Some(&label));
+                self.effects.push(Effect::Consult {
+                    call: id,
+                    program,
+                    input,
+                });
+                self.stage = Stage::Consult(reply);
+                Ok(None)
+            }
+            Gate::Decided(found) => {
+                taken.decided = Decided {
+                    decision: Some(found.action),
+                    rule: found.rule,
+                    why: found.why.clone(),
+                    approval: None,
+                    reason: found.reason.clone(),
+                };
+                self.settle(reply, now)
+            }
         }
-
-        let found = asked.gate.decision();
-
-        taken.decided = Decided {
-            decision: Some(found.action),
-            layer: found.layer,
-            rule: found.rule,
-            why: found.why,
-            approval: None,
-            reason: found.reason,
-        };
-        self.settle(reply, now)
     }
 
     /// A policy program ruled on the call, or could not.
@@ -428,10 +426,14 @@ impl Machine {
 
         match ruling {
             Ok(Ruling { action, why }) => {
-                let asked = reply.planned().asked.as_mut();
+                let taken = reply.planned();
+                let asked = taken.asked.take();
                 let asked = asked.expect("a program was asked about the call");
 
-                asked.gate.ruled(action, why);
+                taken.asked = Some(Asked {
+                    gate: asked.gate.ruled(action, why),
+                    ..asked
+                });
             }
             // No ruling, no decision: the reply ends with the program's failure.
             Err(error) => {
@@ -668,7 +670,8 @@ fn policy_record(taken: &Taken) -> PolicyRecord {
         mcp,
         agent,
         decision: decided.decision,
-        layer: decided.layer,
+        // No layer but the session's own decides.
+        layer: 0,
         rule: decided.rule,
         why: decided.why.clone(),
         approval: decided.approval,

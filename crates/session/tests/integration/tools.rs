@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, path::Path};
 /// these tests name in the grant.
 fn offered(policy: Value) -> Config {
     let mut config = config(policy);
-    let own = &mut config.grant.layers[0];
+    let own = &mut config.grant.own;
 
     own.servers.insert("server".into(), vec!["*".into()]);
     for profile in ["coder", "other"] {
@@ -466,7 +466,7 @@ fn known_names_keep_their_profile_and_new_names_require_one() {
 #[test]
 fn a_new_child_takes_the_one_allowed_profile_when_none_is_given() {
     let mut cfg = unasked(offered(json!({})));
-    cfg.grant.layers[0].agents.remove("other");
+    cfg.grant.own.agents.remove("other");
     let mut session = parent(cfg);
     session.prompt("delegate");
     batch(

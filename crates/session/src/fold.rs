@@ -548,7 +548,6 @@ impl State {
             }
 
             Record::Grant(grant) => {
-                require(grant.valid())?;
                 self.grant = Some(Arc::new((**grant).clone()));
             }
 
@@ -733,7 +732,7 @@ impl State {
                 require(open && self.decided.is_none() && bounded && decides)?;
 
                 // The layer that decided is one of the grant in force.
-                let layers = self.grant.as_ref().map_or(1, |grant| grant.layers.len());
+                let layers = self.grant.as_ref().map_or(1, |grant| grant.depth());
                 require((policy.layer as usize) < layers)?;
 
                 let given = |load| self.names.gives(load);

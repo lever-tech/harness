@@ -76,14 +76,14 @@ pub(super) fn send(
                 parent_bytes: record,
             },
             attachment: None,
-            grant: Arc::new(lh_core::grant::Grant {
-                tree: lh_core::grant::Tree {
+            grant: Arc::new(lh_core::grant::Grant::root(
+                lh_core::grant::Tree {
                     auto: true,
                     running: limit as u32,
                     attended: false,
                 },
-                ..grant(true)
-            }),
+                grant(true).own,
+            )),
         })),
         reply,
     }

@@ -1205,7 +1205,7 @@ impl<W: Workers> Actor<W> {
         let agent_descriptions = (current_descriptions != Some(&remade.agent_descriptions))
             .then_some(remade.agent_descriptions);
         let change = SettingsChange {
-            profile: Some(remade.config.grant.own().profile.clone()),
+            profile: Some(remade.config.grant.own.profile.clone()),
             effort,
             frame: Some(remade.frame),
             config: Some(remade.config),
@@ -1386,7 +1386,7 @@ impl<W: Workers> Actor<W> {
                 .unwrap_or_default();
             let remade = self.workers.remake(&profile, model, state)?;
 
-            change.profile = Some(remade.config.grant.own().profile.clone());
+            change.profile = Some(remade.config.grant.own.profile.clone());
             // An effort asked for with the profile is the one, not the
             // profile's.
             change.effort.get_or_insert(remade.effort);

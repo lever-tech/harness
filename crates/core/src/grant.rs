@@ -23,14 +23,50 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Layers one session may run under: how deep carving goes.
 pub(crate) const LAYERS: usize = 16;
 
-/// A session's authority: the values that hold for its whole tree, and the
-/// layers of the profiles it was carved from, its own first. The first alone
-/// decides what it may do; those after it say how deep it stands.
+/// A session's authority: the values that hold for its whole tree, its own
+/// layer, which alone decides what it may do, and the layers of the sessions
+/// it was carved out of, which say how deep it stands. Written as the tree
+/// and the layers, its own first.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "Written", into = "Written")]
 pub struct Grant {
     pub tree: Tree,
-    pub layers: Vec<Layer>,
+    pub own: Layer,
+    /// The nearest first, and at most `LAYERS - 1`.
+    above: Vec<Layer>,
+}
+/// A grant as a record writes it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Written {
+    tree: Tree,
+    layers: Vec<Layer>,
+}
+impl TryFrom<Written> for Grant {
+    type Error = String;
+    fn try_from(written: Written) -> std::result::Result<Self, String> {
+        let mut layers = written.layers.into_iter();
+        let own = layers.next().ok_or("a grant has a layer of its own")?;
+        let above: Vec<Layer> = layers.collect();
+
+        if above.len() >= LAYERS {
+            return Err(format!("a grant has at most {LAYERS} layers"));
+        }
+
+        Ok(Self {
+            tree: written.tree,
+            own,
+            above,
+        })
+    }
+}
+impl From<Grant> for Written {
+    fn from(grant: Grant) -> Self {
+        Self {
+            tree: grant.tree,
+            layers: std::iter::once(grant.own).chain(grant.above).collect(),
+        }
+    }
 }
 
 /// What the person set at the root. Every session of the tree has the same,
@@ -125,18 +161,19 @@ impl Grant {
     pub fn root(tree: Tree, own: Layer) -> Self {
         Self {
             tree,
-            layers: vec![own],
+            own,
+            above: Vec::new(),
         }
     }
 
-    /// A grant binds through at least one layer, and through a bounded
-    /// number.
-    pub fn valid(&self) -> bool {
-        (1..=LAYERS).contains(&self.layers.len())
+    /// The layers of the sessions it was carved out of, the nearest first.
+    pub fn above(&self) -> &[Layer] {
+        &self.above
     }
 
-    pub fn own(&self) -> &Layer {
-        &self.layers[0]
+    /// How deep it stands: 1 for a session a person started.
+    pub fn depth(&self) -> usize {
+        1 + self.above.len()
     }
 
     /// The grant of a child that asks for `own`, started from here: its own
@@ -149,27 +186,26 @@ impl Grant {
             return Err(unstartable(&own.profile, &self.profiles()));
         }
 
-        let layers: Vec<Layer> = std::iter::once(own)
-            .chain(self.layers.iter().cloned())
-            .collect();
-
-        if layers.len() > LAYERS {
+        let depth = self.depth() + 1;
+        if depth > LAYERS {
             return Err(format!(
-                "a child here would be {} sessions deep, and {LAYERS} is the most",
-                layers.len()
+                "a child here would be {depth} sessions deep, and {LAYERS} is the most"
             ));
         }
 
+        let above = std::iter::once(&self.own).chain(&self.above);
+
         Ok(Self {
             tree: self.tree,
-            layers,
+            own,
+            above: above.cloned().collect(),
         })
     }
 
     /// Whether a session of `profile` may be started: this session's own
     /// layer names it, itself or shadowed under one of its own names.
     pub fn starts(&self, profile: &str) -> bool {
-        self.layers.first().is_some_and(|own| own.starts(profile))
+        self.own.starts(profile)
     }
 
     /// What the grant holds of the tool `tool` that a conversation may be
@@ -185,20 +221,14 @@ impl Grant {
     /// The profiles that may be started, each by the name the session's own
     /// layer shows it under.
     pub fn profiles(&self) -> Vec<&str> {
-        self.layers
-            .first()
-            .map(|own| own.agents.iter().map(String::as_str).collect())
-            .unwrap_or_default()
+        self.own.agents.iter().map(String::as_str).collect()
     }
 
     /// Whether `server` may be reached, and `tool` of it when one is named:
     /// resolved from this session's own configured layer, independent of
     /// parent layers' `mcp` lists.
     pub fn shows(&self, server: &str, tool: Option<&str>) -> bool {
-        let Some(layer) = self.layers.first() else {
-            return false;
-        };
-        let Some(patterns) = layer.servers.get(server) else {
+        let Some(patterns) = self.own.servers.get(server) else {
             return false;
         };
         let Some(tool) = tool else {
@@ -215,25 +245,17 @@ impl Grant {
 
     /// The servers that may be reached by this session's own configured layer.
     pub fn servers(&self) -> Vec<&str> {
-        self.layers
-            .first()
-            .map(|layer| layer.servers.keys().map(String::as_str).collect())
-            .unwrap_or_default()
+        self.own.servers.keys().map(String::as_str).collect()
     }
 
     /// Whether `load` may read from `mount`: this session's own layer has it.
     pub fn reads(&self, mount: &str) -> bool {
-        self.layers
-            .first()
-            .is_some_and(|own| own.mounts.contains(mount))
+        self.own.mounts.contains(mount)
     }
 
     /// The mounts `load` may read: those of this session's own layer.
     pub fn mounts(&self) -> Vec<&str> {
-        self.layers
-            .first()
-            .map(|own| own.mounts.iter().map(String::as_str).collect())
-            .unwrap_or_default()
+        self.own.mounts.iter().map(String::as_str).collect()
     }
 
     /// Asks this session's own layer its rules of `tool` about a call whose
@@ -242,51 +264,37 @@ impl Grant {
     /// describes, is allowed when no rule matches it. Under the person's
     /// `auto`, what would ask is allowed, and what is denied stays denied.
     pub fn gate(&self, tool: &str, text: &str, discovery: bool) -> Gate {
-        let mut gate = Gate {
-            found: None,
-            program: None,
-            auto: self.tree.auto,
-        };
-
-        let Some(own) = self.layers.first() else {
-            return gate;
-        };
-
-        let matched = own.policy.rules(tool).decide(text);
+        let matched = self.own.policy.rules(tool).decide(text);
         if discovery && !matched.matched() {
-            gate.found = Some(Finding::allowed());
-
-            return gate;
+            return Gate::Decided(Finding::allowed());
         }
 
         let finding = Finding {
-            layer: 0,
             rule: matched.number().map(|rule| rule as u32),
             action: Action::Ask,
             why: Some(text::prefix(&matched.describe(tool), WHY_LIMIT).into()),
             reason: None,
         };
+        let auto = self.tree.auto;
 
         match matched.verdict() {
             // A deny is no program's to lift, so none is asked.
             Verdict::Action(action) => {
-                gate.found = Some(Finding {
-                    action: *action,
-                    ..finding
-                });
+                let action = *action;
+                Gate::Decided(Finding { action, ..finding }.under(auto))
             }
-            Verdict::Program(program) => gate.program = Some((finding, program.clone())),
+            Verdict::Program(program) => Gate::Asks(Asking {
+                finding,
+                program: program.clone(),
+                auto,
+            }),
         }
-
-        gate
     }
 }
 
 /// The own layer's answer about a call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
-    /// The layer's place in the grant: always the session's own, 0.
-    pub layer: u32,
     /// The number from 1 of its rule that decided, if one did.
     pub rule: Option<u32>,
     pub action: Action,
@@ -301,39 +309,68 @@ impl Finding {
     /// Allowed with no rule consulted.
     pub(crate) fn allowed() -> Self {
         Self {
-            layer: 0,
             rule: None,
             action: Action::Allow,
             why: None,
             reason: None,
         }
     }
+
+    /// The answer under the person's `auto`: an ask is allowed, whether a
+    /// rule, a program or no rule at all asked it; a deny is never lifted.
+    fn under(mut self, auto: bool) -> Self {
+        if auto && self.action == Action::Ask {
+            self.action = Action::Allow;
+
+            let why = match self.why.take() {
+                Some(why) => format!("{why}; allowed by --auto"),
+                None => "allowed by --auto".into(),
+            };
+            self.why = Some(text::prefix(&why, WHY_LIMIT).into());
+        }
+
+        self
+    }
 }
 
-/// A call on its way through the session's own layer. Its rules that are
+/// A call on its way through the session's own layer: its rules that are
 /// plain actions have answered, or its one program is asked and has not
 /// ruled yet.
 #[derive(Debug)]
-pub struct Gate {
-    /// The own layer's answer, once it stands.
-    found: Option<Finding>,
-    /// The own layer's program, until it rules.
-    program: Option<(Finding, Argv)>,
-    /// The person's `auto`: what would ask is allowed, a deny stands.
+pub enum Gate {
+    Decided(Finding),
+    Asks(Asking),
+}
+
+/// The own layer's program, asked about a call, until it rules.
+#[derive(Debug)]
+pub struct Asking {
+    /// The rule that named the program.
+    finding: Finding,
+    program: Argv,
+    /// The person's `auto`.
     auto: bool,
 }
 
 impl Gate {
-    /// The program to ask now. `None`: the call is decided.
-    pub fn program(&self) -> Option<&Argv> {
-        self.program.as_ref().map(|(_, program)| program)
+    /// The gate once the program asked has ruled, perhaps with a reason. A
+    /// gate that asked none stays as it is.
+    pub fn ruled(self, action: Action, reason: Option<String>) -> Self {
+        match self {
+            Self::Asks(asking) => Self::Decided(asking.ruled(action, reason)),
+            decided @ Self::Decided(_) => decided,
+        }
+    }
+}
+
+impl Asking {
+    pub fn program(&self) -> &Argv {
+        &self.program
     }
 
-    /// The program asked has ruled, perhaps with a reason.
-    pub fn ruled(&mut self, action: Action, reason: Option<String>) {
-        let Some((mut finding, _)) = self.program.take() else {
-            return;
-        };
+    /// What the own layer says now that its program has ruled.
+    pub fn ruled(self, action: Action, reason: Option<String>) -> Finding {
+        let mut finding = self.finding;
         finding.action = action;
 
         match (action, reason) {
@@ -347,24 +384,7 @@ impl Gate {
             _ => {}
         }
 
-        self.found = Some(finding);
-    }
-
-    /// What the own layer says: its answer. Under the person's `auto` an ask
-    /// is allowed, whether a rule, a program or no rule at all asked it; a
-    /// deny is never lifted.
-    pub fn decision(&self) -> Finding {
-        let mut finding = self.found.clone().expect("a grant has a layer");
-        if self.auto && finding.action == Action::Ask {
-            finding.action = Action::Allow;
-
-            let why = match finding.why.take() {
-                Some(why) => format!("{why}; allowed by --auto"),
-                None => "allowed by --auto".into(),
-            };
-            finding.why = Some(text::prefix(&why, WHY_LIMIT).into());
-        }
-        finding
+        finding.under(self.auto)
     }
 }
 
@@ -375,6 +395,22 @@ mod tests {
 
     fn layer(value: Value) -> Layer {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// What a gate that asks no program found.
+    fn found(gate: Gate) -> Finding {
+        match gate {
+            Gate::Decided(finding) => finding,
+            Gate::Asks(asking) => panic!("asks {:?}", asking.program().words()),
+        }
+    }
+
+    /// The program a gate asks.
+    fn asking(gate: Gate) -> Asking {
+        match gate {
+            Gate::Asks(asking) => asking,
+            Gate::Decided(finding) => panic!("decided: {finding:?}"),
+        }
     }
 
     fn tree() -> Tree {
@@ -418,13 +454,54 @@ mod tests {
         let read: Grant = serde_json::from_str(&line).unwrap();
 
         assert_eq!(read, grant);
-        assert_eq!(read.layers.len(), 2);
+        assert_eq!(read.depth(), 2);
         assert!(line.contains(r#"{"git .*":"allow","git push.*":"deny"}"#));
         assert!(line.contains(r#""shell":"allow""#));
 
         // The last matching rule decides, so the order is the meaning.
         let gate = lead().gate("shell", "git push origin", false);
-        assert_eq!(gate.decision().action, Action::Deny);
+        assert_eq!(found(gate).action, Action::Deny);
+    }
+
+    #[test]
+    fn a_grant_is_written_as_its_tree_and_its_layers_its_own_first() {
+        let grant = lead().carve(dev()).unwrap();
+        let written = serde_json::to_value(&grant).unwrap();
+
+        assert_eq!(written["tree"], json!({"running": 4}));
+        assert_eq!(written["layers"][0]["profile"], "dev");
+        assert_eq!(written["layers"][1]["profile"], "lead");
+        assert_eq!(written.as_object().unwrap().len(), 2);
+
+        assert_eq!(grant.own.profile, "dev");
+        assert_eq!(grant.above().len(), 1);
+        assert_eq!(grant.above()[0].profile, "lead");
+
+        // The nearest layer above comes first.
+        let deeper = grant.carve(layer(json!({"profile": "ops"}))).unwrap();
+        let above: Vec<_> = deeper.above().iter().map(|l| l.profile.as_str()).collect();
+        assert_eq!(
+            (deeper.own.profile.as_str(), above),
+            ("ops", vec!["dev", "lead"])
+        );
+    }
+
+    #[test]
+    fn a_grant_without_a_layer_of_its_own_or_too_deep_is_not_read() {
+        let read = |layers: usize| {
+            let layers = vec![json!({"profile": "dev"}); layers];
+            let line = json!({"tree": {"running": 4}, "layers": layers});
+
+            serde_json::from_value::<Grant>(line).map_err(|error| error.to_string())
+        };
+
+        assert_eq!(read(0).unwrap_err(), "a grant has a layer of its own");
+        assert_eq!(read(1).unwrap().depth(), 1);
+        assert_eq!(read(LAYERS).unwrap().depth(), LAYERS);
+        assert_eq!(
+            read(LAYERS + 1).unwrap_err(),
+            "a grant has at most 16 layers"
+        );
     }
 
     #[test]
@@ -434,7 +511,7 @@ mod tests {
 
         // The tree crosses, and so does how deep the child stands.
         assert_eq!(child.tree, lead.tree);
-        assert_eq!(child.layers.len(), 2);
+        assert_eq!(child.depth(), 2);
 
         // Servers, mounts and profiles are its own profile's, neither
         // narrowed nor widened by the lead's.
@@ -484,7 +561,7 @@ mod tests {
 
         // The daemon hands `carve` the profile that name runs.
         let child = lead.carve(layer(json!({"profile": "review"}))).unwrap();
-        assert_eq!(child.layers.len(), 2);
+        assert_eq!(child.depth(), 2);
         assert!(lead.starts("review"));
 
         // A profile no name of this layer shows or runs is refused, and
@@ -530,7 +607,7 @@ mod tests {
         // lead names or shadows.
         assert_eq!(child.profiles(), ["dev", "worker"]);
         assert!(child.starts("dev"));
-        assert_eq!(child.layers[0].target("worker"), "review");
+        assert_eq!(child.own.target("worker"), "review");
 
         // The lead's alias adds no name to the child's, and the lead keeps
         // only the names it made.
@@ -575,47 +652,36 @@ mod tests {
         // allowed, though the lead's profile denies a push and asks of what
         // it has no rule for.
         for text in ["git push", "make", "git status"] {
-            let decided = child.gate("shell", text, false).decision();
-            assert_eq!(
-                (decided.layer, decided.action),
-                (0, Action::Allow),
-                "{text}"
-            );
+            let decided = found(child.gate("shell", text, false));
+            assert_eq!(decided.action, Action::Allow, "{text}");
         }
         assert_eq!(
-            child.gate("shell", "make", false).decision().why.as_deref(),
+            found(child.gate("shell", "make", false)).why.as_deref(),
             Some("shell rule for every call: allow")
         );
 
         // One layer says it as before.
-        let alone = lead().gate("shell", "git status", false).decision();
+        let alone = found(lead().gate("shell", "git status", false));
         assert_eq!(alone.why.as_deref(), Some("shell rule 1 \"git .*\": allow"));
 
         // A deny the own layer writes stands, and the record keeps its rule.
         let own = layer(json!({"profile": "dev", "policy": {"shell": {"rm .*": "deny"}}}));
         let child = lead().carve(own).unwrap();
-        let denied = child.gate("shell", "rm -rf /", false).decision();
-        assert_eq!(
-            (denied.layer, denied.rule, denied.action),
-            (0, Some(1), Action::Deny)
-        );
+        let denied = found(child.gate("shell", "rm -rf /", false));
+        assert_eq!((denied.rule, denied.action), (Some(1), Action::Deny));
 
         // A tool only the child has: no rule of the lead's for `db` reaches it.
         let mut lead = lead();
         let rules = json!({"db": {"select .*": "allow", "drop .*": "deny"}});
-        lead.layers[0].policy = serde_json::from_value(rules).unwrap();
+        lead.own.policy = serde_json::from_value(rules).unwrap();
 
         let own = layer(json!({"profile": "dev", "policy": {"db": "allow"}}));
         let child = lead.carve(own).unwrap();
-        let decided = |text: &str| {
-            let decision = child.gate("db", text, false).decision();
+        let decided = |text: &str| found(child.gate("db", text, false)).action;
 
-            (decision.layer, decision.action)
-        };
-
-        assert_eq!(decided("drop table t"), (0, Action::Allow));
-        assert_eq!(decided("select 1"), (0, Action::Allow));
-        assert_eq!(decided("vacuum"), (0, Action::Allow));
+        assert_eq!(decided("drop table t"), Action::Allow);
+        assert_eq!(decided("select 1"), Action::Allow);
+        assert_eq!(decided("vacuum"), Action::Allow);
     }
 
     #[test]
@@ -633,8 +699,7 @@ mod tests {
             }
         }
 
-        assert_eq!(grant.layers.len(), LAYERS);
-        assert!(grant.valid());
+        assert_eq!(grant.depth(), LAYERS);
         assert_eq!(
             deepest.unwrap_err(),
             "a child here would be 17 sessions deep, and 16 is the most"
@@ -660,31 +725,33 @@ mod tests {
     fn the_own_program_is_asked_and_never_about_a_denied_call() {
         let grant = programs();
 
-        let denied = grant.gate("shell", "rm -rf /", false);
-        assert!(denied.program().is_none());
-        assert_eq!(denied.decision().layer, 0);
-        assert_eq!(denied.decision().action, Action::Deny);
+        let denied = found(grant.gate("shell", "rm -rf /", false));
+        assert_eq!(denied.action, Action::Deny);
 
-        let mut gate = grant.gate("shell", "ls", false);
-        assert_eq!(gate.program().unwrap().words(), ["/bin/own"]);
-        gate.ruled(Action::Ask, Some("look at it".into()));
-        assert!(gate.program().is_none(), "no program of the lead's follows");
+        // Once it rules the call is decided: no program of the lead's follows.
+        let gate = grant.gate("shell", "ls", false);
+        let Gate::Asks(asked) = &gate else {
+            panic!("{gate:?}")
+        };
+        assert_eq!(asked.program().words(), ["/bin/own"]);
 
-        let decision = gate.decision();
-        assert_eq!((decision.layer, decision.action), (0, Action::Ask));
+        let decision = found(gate.ruled(Action::Ask, Some("look at it".into())));
+        assert_eq!(decision.action, Action::Ask);
         assert_eq!(
             decision.why.as_deref(),
             Some("shell rule 1 \".*\": program [\"/bin/own\"]; look at it")
         );
 
         // Its deny ends it, with its reason.
-        let mut gate = grant.gate("shell", "ls", false);
-        gate.ruled(Action::Deny, Some("not here".into()));
-        assert!(gate.program().is_none());
-
-        let decision = gate.decision();
-        assert_eq!((decision.layer, decision.action), (0, Action::Deny));
+        let asked = asking(grant.gate("shell", "ls", false));
+        let decision = asked.ruled(Action::Deny, Some("not here".into()));
+        assert_eq!(decision.action, Action::Deny);
         assert_eq!(decision.reason.as_deref(), Some("not here"));
+
+        // A gate that asked no program is not ruled over.
+        let denied = grant.gate("shell", "rm -rf /", false);
+        let ruled = found(denied.ruled(Action::Allow, None));
+        assert_eq!(ruled.action, Action::Deny);
     }
 
     #[test]
@@ -699,27 +766,24 @@ mod tests {
         let child = opened.carve(own).unwrap();
 
         // The lead's deny of a push is not the child's to meet.
-        let push = child.gate("shell", "git push", false).decision();
-        assert_eq!((push.layer, push.action), (0, Action::Allow));
+        let push = found(child.gate("shell", "git push", false));
+        assert_eq!(push.action, Action::Allow);
 
         // The child's own deny stands: no tree value lifts a deny.
-        let rm = child.gate("shell", "rm -rf /", false).decision();
-        assert_eq!((rm.layer, rm.rule, rm.action), (0, Some(2), Action::Deny));
+        let rm = found(child.gate("shell", "rm -rf /", false));
+        assert_eq!((rm.rule, rm.action), (Some(2), Action::Deny));
 
         // A rule of its own that asks is promoted, and the record keeps the
         // rule that asked.
-        let make = child.gate("shell", "make all", false).decision();
-        assert_eq!(
-            (make.layer, make.rule, make.action),
-            (0, Some(1), Action::Allow)
-        );
+        let make = found(child.gate("shell", "make all", false));
+        assert_eq!((make.rule, make.action), (Some(1), Action::Allow));
         assert_eq!(
             make.why.as_deref(),
             Some("shell rule 1 \"make .*\": ask; allowed by --auto")
         );
 
         // One layer says it as before, and no rule at all asks the same way.
-        let alone = opened.gate("shell", "make all", false).decision();
+        let alone = found(opened.gate("shell", "make all", false));
         assert_eq!(
             alone.why.as_deref(),
             Some("no shell rule matches: ask; allowed by --auto")
@@ -736,42 +800,37 @@ mod tests {
         grant.tree.auto = true;
 
         // The program is asked as it is without auto: an ask is allowed.
-        let mut gate = grant.gate("shell", "ls", false);
-        assert_eq!(gate.program().unwrap().words(), ["/bin/own"]);
-        gate.ruled(Action::Ask, Some("look at it".into()));
-        assert!(gate.program().is_none());
+        let asked = asking(grant.gate("shell", "ls", false));
+        assert_eq!(asked.program().words(), ["/bin/own"]);
 
-        let decision = gate.decision();
-        assert_eq!((decision.layer, decision.action), (0, Action::Allow));
+        let decision = asked.ruled(Action::Ask, Some("look at it".into()));
+        assert_eq!(decision.action, Action::Allow);
         assert_eq!(
             decision.why.as_deref(),
             Some("shell rule 1 \".*\": program [\"/bin/own\"]; look at it; allowed by --auto")
         );
 
         // A program's deny is never lifted.
-        let mut gate = grant.gate("shell", "ls", false);
-        gate.ruled(Action::Deny, Some("not here".into()));
-        assert!(gate.program().is_none());
-
-        let decision = gate.decision();
-        assert_eq!((decision.layer, decision.action), (0, Action::Deny));
+        let asked = asking(grant.gate("shell", "ls", false));
+        let decision = asked.ruled(Action::Deny, Some("not here".into()));
+        assert_eq!(decision.action, Action::Deny);
         assert_eq!(decision.reason.as_deref(), Some("not here"));
     }
 
     #[test]
     fn a_discovery_call_is_allowed_when_no_rule_of_the_own_layer_matches() {
         let quiet = Grant::root(tree(), layer(json!({"profile": "a"})));
-        let listed = quiet.gate("mcp", "jira", true).decision();
+        let listed = found(quiet.gate("mcp", "jira", true));
         assert_eq!(listed, Finding::allowed());
 
-        let called = quiet.gate("mcp", "jira get_issue", false).decision();
+        let called = found(quiet.gate("mcp", "jira get_issue", false));
         assert_eq!(called.action, Action::Ask);
 
         let strict = Grant::root(
             tree(),
             layer(json!({"profile": "a", "policy": {"mcp": {"jira.*": "deny"}}})),
         );
-        let listed = strict.gate("mcp", "jira", true).decision();
+        let listed = found(strict.gate("mcp", "jira", true));
         assert_eq!(listed.action, Action::Deny);
     }
 
@@ -779,22 +838,13 @@ mod tests {
     fn the_default_grant_asks_about_everything_and_offers_nothing() {
         let grant = Grant::default();
 
-        assert!(grant.valid());
+        assert_eq!(grant.depth(), 1);
         assert_eq!(
-            grant.gate("shell", "true", false).decision().action,
+            found(grant.gate("shell", "true", false)).action,
             Action::Ask
         );
         assert!(!grant.shows("jira", None) && !grant.reads("skills") && !grant.starts("dev"));
-
-        let empty = Grant {
-            tree: Tree::default(),
-            layers: Vec::new(),
-        };
-        assert!(!empty.valid());
-
-        // A grant binding through nothing trusts no layer that is not there.
-        assert!(!empty.shows("jira", None) && !empty.reads("skills") && !empty.starts("dev"));
-        assert!(empty.servers().is_empty() && empty.mounts().is_empty());
-        assert!(empty.profiles().is_empty());
+        assert!(grant.servers().is_empty() && grant.mounts().is_empty());
+        assert!(grant.profiles().is_empty());
     }
 }

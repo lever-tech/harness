@@ -862,7 +862,7 @@ fn entering_freeze_and_consult_updates_phase_and_call_label_after_approval() {
     // 1. Approval (call 1) -> declined -> Freeze (call 2 loading a mount):
     //    phase leaves Approval for Tool and updates the label to call 2.
     let mut cfg = config(json!({"shell": {"ls": "ask", "cat": "allow"}}));
-    cfg.grant.layers[0].mounts.insert("docs".into());
+    cfg.grant.own.mounts.insert("docs".into());
     let mut session = Session::new(cfg);
 
     session.prompt("go");

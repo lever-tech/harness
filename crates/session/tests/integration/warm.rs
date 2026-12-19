@@ -330,7 +330,7 @@ fn unresolved_settings_during_a_warm_are_refused_and_resolved_ones_settle_after(
     let mut frame = session.machine.state().frame().unwrap().clone();
     frame.model = "other-model".into();
     let mut next_config = auto();
-    next_config.grant.layers[0].profile = "other".into();
+    next_config.grant.own.profile = "other".into();
     session.effects.clear();
     session.feed(Input::Settings {
         change: Box::new(SettingsChange {

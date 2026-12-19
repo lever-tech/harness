@@ -1210,7 +1210,7 @@ fn compact_and_deferred_profile_switch_validate_summary_prompt_limit_in_both_ord
     let switch_to_long = |frame| {
         let mut cfg = auto();
         cfg.compact_prompt = Some(long_prompt.clone());
-        let profile = cfg.grant.own().profile.clone();
+        let profile = cfg.grant.own.profile.clone();
         Input::Settings {
             change: Box::new(SettingsChange {
                 profile: Some(profile),
@@ -1454,7 +1454,7 @@ fn forced_overflow_compaction_uses_active_config_not_unsettled_profile_prompt() 
     let frame = session.machine.state().frame().unwrap().clone();
 
     // Stage a profile switch with a distinct compact_prompt while Reply is in flight.
-    let profile_name = staged_profile.grant.own().profile.clone();
+    let profile_name = staged_profile.grant.own.profile.clone();
     session.feed(Input::Settings {
         change: Box::new(SettingsChange {
             profile: Some(profile_name.clone()),

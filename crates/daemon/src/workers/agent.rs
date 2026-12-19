@@ -164,7 +164,7 @@ fn ask(
         } => {
             // The model names the child by whatever its own profile shows it
             // by; what runs is the profile that name shadows, if any.
-            let profile = grant.own().target(profile.as_deref().unwrap_or_default());
+            let profile = grant.own.target(profile.as_deref().unwrap_or_default());
             let profile = profile.to_owned();
             Ok(Ask::Send(Box::new(Sent {
                 name: name.clone(),

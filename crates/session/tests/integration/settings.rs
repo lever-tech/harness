@@ -348,7 +348,7 @@ fn an_idle_profile_installs_resolved_frame_and_policy_together() {
     let mut frame = session.machine.state().frame().unwrap().clone();
     frame.model = "other-model".into();
     let mut config = config(serde_json::json!({}));
-    config.grant.layers[0].profile = "other".into();
+    config.grant.own.profile = "other".into();
     config.grant.tree.attended = false;
     change(
         &mut session,
@@ -507,7 +507,7 @@ fn effort_profile_and_shells_apply_on_the_next_request_mid_turn() {
     let mut frame = session.machine.state().frame().unwrap().clone();
     frame.model = "next-model".into();
     let mut next_config = auto();
-    next_config.grant.layers[0].profile = "next".into();
+    next_config.grant.own.profile = "next".into();
     change(
         &mut session,
         SettingsChange {
@@ -929,7 +929,7 @@ fn a_profile_read_again_is_the_lines_it_differs_by_and_none_waits_for_an_input()
 fn the_servers_and_profiles_said_are_those_the_grant_holds_and_a_change_is_said() {
     let held = |servers: &[&str], agents: &[&str]| {
         let mut config = auto();
-        let own = &mut config.grant.layers[0];
+        let own = &mut config.grant.own;
 
         own.servers = (servers.iter())
             .map(|name| ((*name).to_owned(), vec!["*".to_owned()]))
@@ -1101,7 +1101,7 @@ fn switched(tool: &str, name: &str, on: bool) -> SettingsChange {
 #[test]
 fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_is_as_it_was() {
     let mut config = auto();
-    let own = &mut config.grant.layers[0];
+    let own = &mut config.grant.own;
 
     for server in ["jira", "slack"] {
         own.servers.insert(server.into(), vec!["*".into()]);
@@ -1320,7 +1320,7 @@ fn profile_switch_inherits_new_default_effort_unless_explicitly_overridden() {
     frame.model = "other-model".into();
 
     let mut other_cfg = config(serde_json::json!({}));
-    other_cfg.grant.layers[0].profile = "other".into();
+    other_cfg.grant.own.profile = "other".into();
     other_cfg.default_effort = Some(Effort::Medium);
 
     change(
@@ -1349,7 +1349,7 @@ fn profile_switch_inherits_new_default_effort_unless_explicitly_overridden() {
 
     // Switching with an explicit effort override keeps the override instead of the default.
     let mut third_cfg = other_cfg;
-    third_cfg.grant.layers[0].profile = "third".into();
+    third_cfg.grant.own.profile = "third".into();
     third_cfg.default_effort = Some(Effort::Low);
 
     change(
@@ -1370,10 +1370,24 @@ fn profile_switch_inherits_new_default_effort_unless_explicitly_overridden() {
     assert_eq!(request.effort, Some(Effort::High));
 }
 
+/// `grant` carved out of a parent that starts its profile and `other`.
+fn under(grant: &lh_core::grant::Grant, other: &str) -> lh_core::grant::Grant {
+    let own = grant.own.clone();
+    let parent = lh_core::grant::Layer {
+        profile: "parent".into(),
+        agents: [own.profile.clone(), other.into()].into(),
+        ..Default::default()
+    };
+
+    lh_core::grant::Grant::root(grant.tree, parent)
+        .carve(own)
+        .unwrap()
+}
+
 #[test]
 fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
     let mut cfg = auto();
-    cfg.grant.layers[0].agents = ["cheap".into(), "strong".into()].into();
+    cfg.grant.own.agents = ["cheap".into(), "strong".into()].into();
     let mut session = Session::new(cfg);
 
     change(
@@ -1439,12 +1453,8 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
     // A carved child speaks of the profiles its own layer names, and of no
     // other: the layer of the parent it was carved from adds none.
     let mut carved = auto();
-    carved.grant.layers[0].agents = ["cheap".into()].into();
-    carved.grant.layers.push(lh_core::grant::Layer {
-        profile: "parent".into(),
-        agents: ["strong".into()].into(),
-        ..Default::default()
-    });
+    carved.grant.own.agents = ["cheap".into()].into();
+    carved.grant = under(&carved.grant, "strong");
     let mut child = Session::new(carved);
     change(
         &mut child,
@@ -1467,12 +1477,8 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
     // And the same the other way around: it is the own layer's names that
     // are spoken of, whichever names the layer above it has.
     let mut swapped = auto();
-    swapped.grant.layers[0].agents = ["strong".into()].into();
-    swapped.grant.layers.push(lh_core::grant::Layer {
-        profile: "parent".into(),
-        agents: ["cheap".into()].into(),
-        ..Default::default()
-    });
+    swapped.grant.own.agents = ["strong".into()].into();
+    swapped.grant = under(&swapped.grant, "cheap");
     let mut child = Session::new(swapped);
     change(
         &mut child,
@@ -1504,7 +1510,7 @@ fn a_parents_grant_prunes_no_switch_mid_turn_and_the_childs_own_does() {
     };
 
     let mut cfg = auto();
-    let own = &mut cfg.grant.layers[0];
+    let own = &mut cfg.grant.own;
     own.agents.insert("helper".into());
     own.agents.insert("extra".into());
 
@@ -1519,9 +1525,9 @@ fn a_parents_grant_prunes_no_switch_mid_turn_and_the_childs_own_does() {
     // A parent sends a prompt carrying a grant that only holds `helper`: its
     // profile is the parent's, so both switches the child staged stay.
     let mut parent_grant = Grant::default();
-    parent_grant.layers[0].profile = "parent".into();
-    parent_grant.layers[0].agents.insert("default".into());
-    parent_grant.layers[0].agents.insert("helper".into());
+    parent_grant.own.profile = "parent".into();
+    parent_grant.own.agents.insert("default".into());
+    parent_grant.own.agents.insert("helper".into());
 
     session.feed(Input::Prompt {
         attended: false,
@@ -1550,7 +1556,7 @@ fn a_parents_grant_prunes_no_switch_mid_turn_and_the_childs_own_does() {
     // The child's own profile drops `extra`: that switch is pruned, and
     // `helper` stays.
     let mut narrowed = auto();
-    narrowed.grant.layers[0].agents.insert("helper".into());
+    narrowed.grant.own.agents.insert("helper".into());
     change(
         &mut session,
         SettingsChange {
@@ -1590,7 +1596,7 @@ fn runtime_efforts_reflect_staged_profile_switch_mid_turn() {
 
     // Narrowing staged profile exposes only the staged profile's efforts.
     let mut narrow_cfg = auto();
-    narrow_cfg.grant.layers[0].profile = "narrow".into();
+    narrow_cfg.grant.own.profile = "narrow".into();
     narrow_cfg.efforts = Some(vec![Effort::Low, Effort::High]);
     let mut narrow_frame = session.machine.state().frame().unwrap().clone();
     narrow_frame.wire = Wire::AnthropicMessages;
@@ -1610,7 +1616,7 @@ fn runtime_efforts_reflect_staged_profile_switch_mid_turn() {
 
     // Staged profile without explicit efforts falls back to the staged frame's wire efforts.
     let mut wire_cfg = auto();
-    wire_cfg.grant.layers[0].profile = "wire-default".into();
+    wire_cfg.grant.own.profile = "wire-default".into();
     wire_cfg.efforts = None;
     let mut wire_frame = session.machine.state().frame().unwrap().clone();
     wire_frame.wire = Wire::OpenaiResponses;
