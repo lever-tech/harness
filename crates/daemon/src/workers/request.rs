@@ -492,10 +492,11 @@ impl Reply for Response<'_, '_> {
 }
 
 impl Response<'_, '_> {
-    /// Fails a reply held open without progress: `STALL_S` after its last,
-    /// `IDLE_TIMEOUT_S` from the start before any, or `STALL_S` to finish an
-    /// event once its first bytes have arrived. A server that only sends
-    /// keepalives is waiting on something, and says nothing of what.
+    /// Fails a reply held open without progress: `IDLE_TIMEOUT_S` after its
+    /// last, or from the start before any, or `STALL_S` to finish an event
+    /// once its first bytes have arrived. A server that only sends keepalives
+    /// is waiting on something, and says nothing of what: it is given as
+    /// long as one that sends nothing.
     ///
     /// Only bytes that arrived and did not advance the reply are what this
     /// fails: a wait that reads nothing is the transport's idle bound to end,
@@ -511,22 +512,16 @@ impl Response<'_, '_> {
         self.waited()
     }
 
-    /// The reply's own bound, and what it waited past: `STALL_S` after its
-    /// last progress, `IDLE_TIMEOUT_S` from its start before any, or `STALL_S`
-    /// to finish an event its first bytes began.
+    /// The reply's own bound, and what it waited past: `IDLE_TIMEOUT_S`
+    /// after its last progress or from its start before any, or `STALL_S` to
+    /// finish an event its first bytes began.
     fn waited(&self) -> Result<()> {
+        use lh_config::settings::{IDLE_TIMEOUT_S, STALL_S};
+
         let (since, limit_s, how) = match (self.receiving, self.progress) {
-            (Some(at), _) => (at, lh_config::settings::STALL_S, "for an unfinished event"),
-            (None, Some(at)) => (
-                at,
-                lh_config::settings::STALL_S,
-                "since the provider's last progress",
-            ),
-            (None, None) => (
-                self.started,
-                lh_config::settings::IDLE_TIMEOUT_S,
-                "and no progress",
-            ),
+            (Some(at), _) => (at, STALL_S, "for an unfinished event"),
+            (None, Some(at)) => (at, IDLE_TIMEOUT_S, "since the provider's last progress"),
+            (None, None) => (self.started, IDLE_TIMEOUT_S, "and no progress"),
         };
         let quiet_ms = self.clock.moment().since(since);
 
@@ -753,12 +748,17 @@ mod tests {
         ));
         assert!(reply.alive().is_ok());
 
-        // Bytes that arrive and do not advance it are what it fails.
+        // Bytes that arrive and do not advance it are what it fails, once
+        // the provider has shown no progress for as long as it may show
+        // nothing at all: a minute of them is a model that thinks.
         let mut bytes = [0u8; 5];
         reply.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"hello");
         assert_eq!((reply.response.bytes, reply.settled), (5, 0));
+        assert!(reply.alive().is_ok());
 
+        let idle = lh_config::settings::IDLE_TIMEOUT_S - lh_config::settings::STALL_S;
+        clock.advance(std::time::Duration::from_secs(idle.into()));
         let stalled = reply.alive().unwrap_err();
         let waited = stalled.facts().iter().find_map(|fact| match fact {
             Fact::Detail("waited", said) => Some(said.clone()),
@@ -768,7 +768,7 @@ mod tests {
         assert_eq!(stalled.name(), "Stalled");
         assert_eq!(
             waited.as_deref(),
-            Some("74s since the provider's last progress")
+            Some("314s since the provider's last progress")
         );
         peer.finish();
     }

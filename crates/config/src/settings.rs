@@ -28,16 +28,18 @@ use std::{
 
 /// Bytes of a configuration file.
 pub const LIMIT: usize = 1024 * 1024;
-/// The longest silence allowed on a live connection while waiting for a
-/// provider response or its next chunk, in seconds. Dead paths, dropped
+/// The longest a provider may show no progress on a live connection, in
+/// seconds: since it last read the prompt, reasoned, wrote or named a call,
+/// or since the request's start before any of that. Dead paths, dropped
 /// sends, and machine sleep fail much sooner via TCP keepalive, unacked-send
 /// limits, and sleep detection; this bound only governs a peer that keeps
-/// TCP alive while prefilling, thinking, or buffering tool calls.
+/// TCP alive while prefilling, thinking, or buffering tool calls. Keepalives
+/// are no progress, and no sign of a fault either: a server sends them while
+/// its model thinks, so a reply that gets them is given no less time than
+/// one that gets nothing.
 pub const IDLE_TIMEOUT_S: u32 = 300;
-/// The longest a provider may hold a reply open without progress once it has
-/// made some (read the prompt, reasoned, written or named a call), in
-/// seconds. Before any, `IDLE_TIMEOUT_S` bounds it from the request's start.
-/// Keepalives are no progress: a server sends them while it waits too.
+/// The longest a provider may take to finish an event once its first bytes
+/// have arrived, in seconds.
 pub const STALL_S: u32 = 60;
 /// The `mcp` tool's call limit when neither the call nor the server names
 /// one, in seconds.

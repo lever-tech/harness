@@ -314,13 +314,12 @@ fn hung_up(error: &std::io::Error) -> bool {
     )
 }
 
-/// A reply held open by keepalives alone fails `STALL_S` after the provider's
-/// last progress, or `IDLE_TIMEOUT_S` from the start before any; progress
-/// keeps it alive past both. A step the worker does not answer is followed by
-/// one it does, so the clock never runs ahead of what it has read.
+/// A reply held open by keepalives alone fails `IDLE_TIMEOUT_S` after the
+/// provider's last progress, or from the start before any; progress keeps it
+/// alive past that. A step the worker does not answer is followed by one it
+/// does, so the clock never runs ahead of what it has read.
 #[test]
 fn a_reply_held_open_without_progress_stalls() {
-    let stall = u64::from(lh_config::settings::STALL_S);
     let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S);
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
     let keepalive = ": ping\n\n".to_owned();
@@ -346,23 +345,24 @@ fn a_reply_held_open_without_progress_stalls() {
         // Keepalives alone, after the provider made progress.
         vec![
             (0, format!("{head}{}", thought("a")), Then::Thought("a")),
-            (stall - 1, keepalive.clone(), Then::Nothing),
-            (1, keepalive.clone(), Then::Stalled("60s since")),
+            (idle - 1, keepalive.clone(), Then::Nothing),
+            (1, keepalive.clone(), Then::Stalled("300s since")),
         ],
         // Single-line keepalive comments (without a blank line) still stall.
         vec![
             (0, format!("{head}{}", thought("a")), Then::Thought("a")),
-            (stall - 1, ": ping\n".to_owned(), Then::Nothing),
-            (1, ": ping\n".to_owned(), Then::Stalled("60s since")),
+            (idle - 1, ": ping\n".to_owned(), Then::Nothing),
+            (1, ": ping\n".to_owned(), Then::Stalled("300s since")),
         ],
-        // Reasoning, each within `STALL_S` of the last, past `IDLE_TIMEOUT_S`.
-        std::iter::once((0, format!("{head}{}", thought("a")), Then::Thought("a")))
-            .chain((0..idle / (stall - 1)).map(|_| {
-                let more = format!("{keepalive}{}", thought("b"));
-                (stall - 1, more, Then::Thought("b"))
-            }))
-            .chain([(stall - 1, format!("{keepalive}{end}"), Then::Replied)])
-            .collect(),
+        // A model that thinks says nothing for minutes while its server
+        // pings: what it says next is read, and so is its end, each within
+        // the bound of the last and together past it.
+        vec![
+            (0, format!("{head}{}", thought("a")), Then::Thought("a")),
+            (idle - 1, keepalive.clone(), Then::Nothing),
+            (0, thought("b"), Then::Thought("b")),
+            (idle - 1, format!("{keepalive}{end}"), Then::Replied),
+        ],
     ];
 
     for steps in scenarios {
