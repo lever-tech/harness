@@ -67,8 +67,13 @@ pub fn find(sessions: &Path, id: &str) -> Option<PathBuf> {
 
 /// Where the session `id` is, for an id read from the names on disk: no
 /// directory is listed, so looking up each of many sessions costs each
-/// once. An id a person typed goes through `find`.
+/// once. An id a person typed goes through `find`. What is no id is
+/// nowhere: its parts are joined as they are, and none leads out.
 pub fn place(sessions: &Path, id: &str) -> Option<PathBuf> {
+    if !valid_id(id) {
+        return None;
+    }
+
     let mut path = sessions.to_owned();
 
     for (index, part) in id.split('/').enumerate() {
@@ -189,6 +194,19 @@ mod tests {
                 find(tmp.path(), id).map(|path| path.strip_prefix(tmp.path()).unwrap().to_owned());
             let expected = case["expected"].as_str().map(PathBuf::from);
             assert_eq!(actual, expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_id_is_placed_nowhere() {
+        let tmp = lh_testkit::tempdir();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir_all(sessions.join("k7m2x9qd/agents/child")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+
+        assert!(place(&sessions, "k7m2x9qd/child").is_some());
+        for id in ["../elsewhere", "k7m2x9qd/../../elsewhere", ".", ""] {
+            assert_eq!(place(&sessions, id), None, "{id:?}");
         }
     }
 

@@ -69,7 +69,7 @@ fn open(sessions: &Path, rest: &str) -> Option<File> {
 
     let digit = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
 
-    if name.len() != 64 || !name.bytes().all(digit) || !id::valid_id(session) {
+    if name.len() != 64 || !name.bytes().all(digit) {
         return None;
     }
 
